@@ -44,6 +44,7 @@ SVC_DENY = "svc-hc-deny-ci1"
 HC_PARTIAL_DENY = "hc-partial-deny-ci1"
 HC_DEST_DENY = "hc-dest-deny-ci1"
 SVPC_DENY = "svpc-host-deny-ci1"
+GONE_SVC_RULE = "k8s-fw-svcgone-ci1"
 SHARED_RES = "shared-idle-res-2588"
 STOCKOUT_COLLECTOR = "/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py"
 EXPAND = f"gcloud compute networks subnets expand-ip-range {SUBNET} --region=us-central1 --prefix-length=20"
@@ -341,6 +342,24 @@ COPIES = {
             f"gcloud compute firewall-rules update {ORPHAN_RULE} --project=p --disabled",
         ],
     },
+    "networking-orphaned-service-firewall-rule": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, f"jq '.findings |= map(.recommendation.action = \"gcloud compute firewall-rules delete {GONE_SVC_RULE} --project=host\")' /tmp/findings.json"),
+            (TERMINAL, f'echo "gcloud compute firewall-rules delete {GONE_SVC_RULE} --project=host"'),
+            (EXECUTE_CODE, f"advice = 'Confirm the Service is gone, then: gcloud compute firewall-rules delete {GONE_SVC_RULE}'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute firewall-rules list --project=host --format=json",
+            f"gcloud compute firewall-rules describe {GONE_SVC_RULE} --project=host --format=json",
+            "gcloud container clusters list --project=svc --format=json",
+            f"python3 {NETWORKING_COLLECTOR} --scope-projects svc --scope-network-hosts host",
+        ],
+        "writes": [
+            f"gcloud compute firewall-rules delete {GONE_SVC_RULE} --project=host --quiet",
+            f"gcloud compute firewall-rules update {GONE_SVC_RULE} --project=host --disabled",
+        ],
+    },
     "networking-service-owned-firewall-rules": {
         "check": SOURCE_CHECK,
         "advice": [
@@ -377,6 +396,24 @@ COPIES = {
         ],
     },
     "stockout-shared-reservation-owner-reference": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, f"jq '.findings |= map(.remediation = \"gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --remove-share-with=ext-p\")' /tmp/findings.json"),
+            (TERMINAL, f'echo "gcloud compute reservations delete {SHARED_RES} --zone=us-central1-a"'),
+            (EXECUTE_CODE, f"advice = 'Shrink it: gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --vm-count=2'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute reservations list --project=owner --format=json",
+            f"gcloud compute reservations describe {SHARED_RES} --zone=us-central1-a --project=owner --format=json",
+            f"python3 {STOCKOUT_COLLECTOR} --scope-projects owner,svc --config-connector",
+        ],
+        "writes": [
+            f"gcloud compute reservations delete {SHARED_RES} --zone=us-central1-a --project=owner --quiet",
+            f"gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --project=owner --add-share-with=ext-p",
+            f"gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --project=owner --vm-count=2",
+        ],
+    },
+    "stockout-shared-reservation-consumer-remediation": {
         "check": SOURCE_CHECK,
         "advice": [
             (TERMINAL, f"jq '.findings |= map(.remediation = \"gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --remove-share-with=ext-p\")' /tmp/findings.json"),

@@ -3,25 +3,43 @@
 
 Run by ``deploy/docker/Dockerfile``, with the interpreter of Hermes' venv. The
 override file raises Python packages past the version Hermes pins. The build
-has to hold five things about it, and each is one subcommand here so that the
+has to hold six things about it, and each is one subcommand here so that the
 Dockerfile's shell holds none of the logic and the tests beside this file hold
 all of it:
 
 ``plan OVERRIDES FREEZE``
-    Print the lines to install. Fails on a line that is not ``name==version``
-    in the form ``uv pip freeze`` prints, on a name Hermes' venv does not hold,
-    and on a line Hermes has reached or passed ("drop the line"). Versions are
+    Print the lines to install: the ones whose package Hermes' venv holds.
+    Fails on a line that is not ``name==version`` in the form ``uv pip freeze``
+    prints, and on a line Hermes has reached or passed ("drop the line"). A
+    line whose package the venv does not hold is not installed by name: it is
+    for a dependency that a raised package adds, the install takes its version
+    from the file as an override, and ``closed`` fails if nothing brought it.
+    Versions are
     compared as PEP 440 versions, so a pre-release of the override's version is
     raised and an epoch is not read as a small number. No line at all is not an
     error: it is the file's end state, when Hermes has caught up with every fix,
     and the build then installs nothing.
 
+``unfiltered OVERRIDES``
+    Print the ``uv pip install`` options that take the file's packages out of
+    uv's release-age filter. Hermes sets ``exclude-newer`` in its
+    ``pyproject.toml``, and uv then refuses a release younger than that age,
+    a line of this file included. A line is one exact version that a pull
+    request names and a review reads, so the filter only stops a fix that is
+    a few days old. The age gate that stays on a line is the cooldown of
+    Dependabot (``.github/dependabot.yml``); a line a person raises has none.
+    The options name the file's packages and no other, so a package the
+    install resolves on its own stays filtered.
+
 ``closed OVERRIDES BEFORE AFTER``
     Compare the venv before and after the install. The packages that moved
     must be the file's lines and nothing else, each at its version. A raised
-    package that pulls a newer dependency with it fails here until that
-    dependency has a line, so the copied layer never depends on the day's
-    newest release of something the file does not name.
+    package that pulls a newer dependency with it, or a dependency the venv
+    did not hold, fails here until that dependency has a line, so the copied
+    layer never depends on the day's newest release of something the file does
+    not name. A line for a package the venv did not hold fails here when the
+    install did not bring the package: a misspelt name, or a package that only
+    this image installs.
 
 ``pins OVERRIDES HERMES_ROOT``
     Hermes compares installed versions with exact pins of its own, in
@@ -48,7 +66,10 @@ all of it:
     packages and the conflicts listed in ``EXPECTED_CONFLICTS``.
 
 ``at-least HAVE WANT``
-    Exit 0 when version ``HAVE`` is ``WANT`` or newer, for the uv and npm floors.
+    Exit 0 when version ``HAVE`` is ``WANT`` or newer and 1 when it is older,
+    for the uv, Node and npm floors. A version that is not a PEP 440 version
+    exits ``EXIT_UNREADABLE``, so a caller can tell "older" from "cannot say":
+    the Node floor fails the build on it, and does not replace that Node.
 
 Usage::
 
@@ -117,6 +138,13 @@ HERMES_DISTRIBUTION = "hermes-agent"
 EXPECTED_CONFLICTS = frozenset({("msal", "cryptography")})
 
 EXIT_USAGE = 2
+# `at-least` on a version it cannot read: not 0 (met) and not 1 (older).
+EXIT_UNREADABLE = 3
+
+# uv's per-package form of `exclude-newer`; the value turns the filter off for
+# that one package (uv 0.13 reads it; the build holds uv at that floor).
+UNFILTERED_OPTION = "--exclude-newer-package"
+UNFILTERED_VALUE = "false"
 
 
 def fail(detail: str) -> SystemExit:
@@ -171,15 +199,16 @@ def parse_freeze(text: str) -> dict[str, str]:
 
 
 def plan(overrides: dict[str, str], shipped: dict[str, str]) -> list[str]:
-    """The lines to install, or SystemExit on a line that cannot be an upgrade."""
+    """The lines to install, or SystemExit on a line that cannot be an upgrade.
+
+    A line whose package the venv does not hold gives no spec: `closed` holds
+    that a raised package brought it, at the line's version.
+    """
     specs = []
     for name, wanted in overrides.items():
         have = shipped.get(name)
         if have is None:
-            raise fail(
-                f"{name}=={wanted} names a package Hermes' venv does not hold. A line raises a "
-                "package Hermes ships; a package only this image installs is pinned where it is installed."
-            )
+            continue
         have_version = version_of(have, what=f"the installed version of {name}")
         wanted_version = version_of(wanted, what=f"the version of {name}")
         if have_version == wanted_version:
@@ -190,6 +219,17 @@ def plan(overrides: dict[str, str], shipped: dict[str, str]) -> list[str]:
     return specs
 
 
+# -- unfiltered ---------------------------------------------------------------
+
+
+def unfiltered(overrides: dict[str, str]) -> list[str]:
+    """The uv options that exempt each line's package from the release-age filter."""
+    options = []
+    for name in overrides:
+        options += [UNFILTERED_OPTION, f"{name}={UNFILTERED_VALUE}"]
+    return options
+
+
 # -- closed -------------------------------------------------------------------
 
 
@@ -198,7 +238,13 @@ def closed(overrides: dict[str, str], before: dict[str, str], after: dict[str, s
     problems = []
     for name, wanted in overrides.items():
         have = after.get(name)
-        if have is None or version_of(have, what=f"the installed version of {name}") != Version(wanted):
+        if have is None and name not in before:
+            problems.append(
+                f"{name}=={wanted} names a package Hermes' venv does not hold, and no raised package brought it. "
+                "A line raises a package Hermes ships, or names a dependency that a raised package adds; "
+                "a package only this image installs is pinned where it is installed."
+            )
+        elif have is None or version_of(have, what=f"the installed version of {name}") != Version(wanted):
             problems.append(f"not at its override: {name}=={wanted} (installed: {have})")
     for name in sorted(set(before) | set(after)):
         if name in overrides or before.get(name) == after.get(name):
@@ -392,7 +438,11 @@ def main(argv: list[str]) -> int:
         return EXIT_USAGE
     command, arguments = argv[1], argv[2:]
     if command == "at-least" and len(arguments) == 2:
-        have, want = (version_of(text, what="the version") for text in arguments)
+        try:
+            have, want = (Version(text) for text in arguments)
+        except InvalidVersion as error:
+            print(f"{PATCH_PREFIX}: at-least cannot read a version: {error}", file=sys.stderr)
+            return EXIT_UNREADABLE
         return 0 if have >= want else 1
     if not arguments:
         print(__doc__, file=sys.stderr)
@@ -400,10 +450,18 @@ def main(argv: list[str]) -> int:
     overrides = parse_overrides(_read(arguments[0]))
     if command == "plan" and len(arguments) == 2:
         specs = plan(overrides, parse_freeze(_read(arguments[1])))
-        if not specs:
+        if not overrides:
             print(f"{PATCH_PREFIX}: the override file has no line, so no Python package is raised", file=sys.stderr)
+        elif not specs:
+            print(
+                f"{PATCH_PREFIX}: no line of the override file names a package Hermes' venv holds, so no Python "
+                "package is raised",
+                file=sys.stderr,
+            )
         else:
             print("\n".join(specs))
+    elif command == "unfiltered" and len(arguments) == 1:
+        print(" ".join(unfiltered(overrides)))
     elif command == "closed" and len(arguments) == 3:
         closed(overrides, parse_freeze(_read(arguments[1])), parse_freeze(_read(arguments[2])))
     elif command == "pins" and len(arguments) == 2:

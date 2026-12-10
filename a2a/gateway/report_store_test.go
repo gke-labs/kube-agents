@@ -202,7 +202,7 @@ func TestOnlyABuiltinScheduleRunReadsTheStore(t *testing.T) {
 		"an entry with no stream": {TriggerOrigin: lib.TriggerOriginBuiltin, StartedAt: started, ID: goodRunTask},
 		"an entry with no origin": {TriggerStream: "compliance-audit", StartedAt: started, ID: goodRunTask},
 	} {
-		if got := g.storedReportFor(context.Background(), ref, nil); got != nil {
+		if got, _ := g.storedReportFor(context.Background(), ref, nil); got != nil {
 			t.Errorf("%s: read %+v from the store", name, got)
 		}
 	}
@@ -210,11 +210,11 @@ func TestOnlyABuiltinScheduleRunReadsTheStore(t *testing.T) {
 		t.Fatalf("asked the store for %q", asked)
 	}
 	builtin := TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: started, ID: goodRunTask}
-	if got := g.storedReportFor(context.Background(), builtin, nil); got == nil || string(got.Card) != storedCard {
+	if got, _ := g.storedReportFor(context.Background(), builtin, nil); got == nil || string(got.Card) != storedCard {
 		t.Fatalf("builtin run read %+v, want the stored report", got)
 	}
 	g.reportStore = nil
-	if got := g.storedReportFor(context.Background(), builtin, nil); got != nil {
+	if got, _ := g.storedReportFor(context.Background(), builtin, nil); got != nil {
 		t.Fatalf("no reader read %+v", got)
 	}
 }
@@ -228,7 +228,7 @@ func TestAStoredCardOverItsCapPostsTheTextAlone(t *testing.T) {
 	g.reportStore = &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
 		return storedEnvelope(t, id, time.Now().UTC(), `"report":{"schema":"kube-agents.report/v1","card":`+big+`,"text":"Two findings."}`), nil
 	}}
-	got := g.storedReportFor(context.Background(), TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}, nil)
+	got, _ := g.storedReportFor(context.Background(), TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}, nil)
 	if got == nil || got.Text != "Two findings." || len(got.Card) != 0 {
 		t.Fatalf("read %+v, want the text with no card", got)
 	}
@@ -331,7 +331,7 @@ func TestASilentStoredReportNeedsNoText(t *testing.T) {
 	g.reportStore = &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
 		return storedEnvelope(t, id, time.Now().UTC(), `"report":{"schema":"kube-agents.report/v1","card":null,"text":"","silent":true}`), nil
 	}}
-	got := g.storedReportFor(context.Background(), TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}, nil)
+	got, _ := g.storedReportFor(context.Background(), TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}, nil)
 	if got == nil || !got.Silent || got.Text != scheduledSilentMarker || len(got.Card) != 0 {
 		t.Fatalf("read %+v, want a silent report with no card", got)
 	}
@@ -541,5 +541,178 @@ func TestTheBrokerReaderIsARelayClient(t *testing.T) {
 	}
 	if reader.client.CheckRedirect == nil {
 		t.Fatal("the reader follows redirects")
+	}
+}
+
+// canaryStream is compliance-audit's canary's stream: its AgentSchedule's
+// name, the audit's with the operator's canary suffix.
+const canaryStream = "compliance-audit-canary"
+
+// canaryScheduleView is the operator's canary row for compliance-audit as
+// the schedule watch reads it.
+func canaryScheduleView() scheduleView {
+	return scheduleView{Name: canaryStream, Builtin: true, Profile: "fleet-audit",
+		Parameters: map[string]string{"dry_run": "true", "scope": "all"}}
+}
+
+// canaryWatch is a synced schedule watch holding views.
+func canaryWatch(views ...scheduleView) *fakeScheduleSource {
+	src := &fakeScheduleSource{isSynced: true, schedules: map[string]scheduleView{}}
+	for _, v := range views {
+		src.schedules[v.Name] = v
+	}
+	return src
+}
+
+// shadowEnvelope is a canary's shadow publish as audit_report.py writes it:
+// audit_id the audit, shadow and shadow_stream naming the stream, stamped
+// by the broker with writer.
+func shadowEnvelope(t *testing.T, writer, auditID string, shadow bool, shadowStream, text string) *reportEnvelope {
+	t.Helper()
+	env := reportEnvelopeOf(t, fmt.Sprintf(`{"audit_id":%q,"finished_at":"2026-12-08T12:00:00Z","status":"OK","shadow":%t,"shadow_stream":%q,"report":{"schema":"kube-agents.report/v1","text":%q}}`,
+		auditID, shadow, shadowStream, text))
+	env.Writer = writer
+	return env
+}
+
+// TestAShadowCanarysStoredReportIsItsRunsOnlyFromItsOwnCanarySchedule
+// (#8623): a canary's envelope keeps audit_id <audit> and names its stream
+// <audit>-canary in shadow_stream. It is the run's report only when all of
+// shadow, shadow_stream, the canary suffix, and a built-in dry-run
+// AgentSchedule of that name hold; every later check still applies, and the
+// store is read by the run's stream whatever the envelope says.
+func TestAShadowCanarysStoredReportIsItsRunsOnlyFromItsOwnCanarySchedule(t *testing.T) {
+	t.Parallel()
+	canaryStamp := reportStoreWriterSchedule + canaryStream + ":" + goodRunTask
+	notBuiltin := canaryScheduleView()
+	notBuiltin.Builtin = false
+	noDryRun := canaryScheduleView()
+	noDryRun.Parameters = map[string]string{"scope": "all"}
+	dryRunFalse := canaryScheduleView()
+	dryRunFalse.Parameters = map[string]string{"dry_run": "false"}
+	shadowNamed := canaryScheduleView()
+	shadowNamed.Name = "compliance-audit-shadow"
+	unsynced := canaryWatch(canaryScheduleView())
+	unsynced.isSynced = false
+	cases := map[string]struct {
+		stream    string
+		env       *reportEnvelope
+		schedules scheduleSource
+		why       string // a fragment of the refusal, "" for the run's report
+	}{
+		"the base audit's own envelope": {
+			stream: "compliance-audit", env: storedEnvelope(t, "compliance-audit", time.Now().UTC(), storedReportJSON), schedules: nil,
+		},
+		"a shadow canary's envelope": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(canaryScheduleView()),
+		},
+		"not shadow": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", false, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(canaryScheduleView()), why: "another audit's envelope",
+		},
+		"a non-shadow envelope of another audit": {
+			stream: "compliance-audit", env: stampedEnvelope(t, reportStoreWriterSchedule+"compliance-audit:"+goodRunTask, "cost-audit", time.Now().UTC(), storedReportJSON),
+			schedules: canaryWatch(canaryScheduleView()), why: "another audit's envelope",
+		},
+		"shadow_stream not the run's stream": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, "compliance-audit-shadow", "Canary: clean."),
+			schedules: canaryWatch(canaryScheduleView()), why: "a shadow envelope of another stream",
+		},
+		"the stream not the audit's canary": {
+			stream: "compliance-audit-shadow", env: shadowEnvelope(t, reportStoreWriterSchedule+"compliance-audit-shadow:"+goodRunTask, "compliance-audit", true, "compliance-audit-shadow", "Canary: clean."),
+			schedules: canaryWatch(shadowNamed), why: "not its audit's canary",
+		},
+		"another audit's canary stream": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "cost-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(canaryScheduleView()), why: "not its audit's canary",
+		},
+		"no canary schedule": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(complianceSchedule()), why: "no AgentSchedule " + canaryStream,
+		},
+		"a canary schedule that is not a built-in": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(notBuiltin), why: "not a built-in",
+		},
+		"a canary schedule with no dry_run": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(noDryRun), why: "not a dry run",
+		},
+		"a canary schedule with dry_run false": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(dryRunFalse), why: "not a dry run",
+		},
+		"no schedule watch": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: nil, why: "no schedule watch",
+		},
+		"a schedule watch not synced": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: unsynced, why: "no schedule watch",
+		},
+		"a canary envelope another task wrote": {
+			stream: canaryStream, env: shadowEnvelope(t, reportStoreWriterSchedule+canaryStream+":task-0123456789abcdef", "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(canaryScheduleView()), why: "another run's envelope",
+		},
+		"a canary envelope stamped for the base audit's stream": {
+			stream: canaryStream, env: shadowEnvelope(t, reportStoreWriterSchedule+"compliance-audit:"+goodRunTask, "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(canaryScheduleView()), why: "another run's envelope",
+		},
+		"a canary envelope the shell wrote": {
+			stream: canaryStream, env: shadowEnvelope(t, "shell", "compliance-audit", true, canaryStream, "Canary: clean."),
+			schedules: canaryWatch(canaryScheduleView()), why: "not written by a builtin schedule's run",
+		},
+		"a canary envelope with an empty report": {
+			stream: canaryStream, env: shadowEnvelope(t, canaryStamp, "compliance-audit", true, canaryStream, " "),
+			schedules: canaryWatch(canaryScheduleView()), why: "an empty report",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store := &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return c.env, nil }}
+			g := &Gateway{reportStore: store, schedules: c.schedules, scheduleClock: time.Now, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			ref := TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: c.stream, StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}
+			why := g.envelopeMismatch(c.env, ref)
+			if c.why == "" && why != "" {
+				t.Fatalf("refused: %s", why)
+			}
+			if c.why != "" && !strings.Contains(why, c.why) {
+				t.Fatalf("why = %q, want it to say %q", why, c.why)
+			}
+			got, _ := g.storedReportFor(context.Background(), ref, nil)
+			if (got != nil) != (c.why == "") {
+				t.Fatalf("storedReportFor = %+v, want a report %t", got, c.why == "")
+			}
+			if asked := store.calls(); len(asked) != 1 || asked[0] != c.stream {
+				t.Fatalf("asked the store for %q, want the run's stream %q", asked, c.stream)
+			}
+		})
+	}
+}
+
+// TestACanaryRunReadsItsOwnStreamNotItsAudits: the store is read under the
+// run's trigger stream, never the audit the envelope names, so a canary
+// posts its own stream's report and never the base audit's.
+func TestACanaryRunReadsItsOwnStreamNotItsAudits(t *testing.T) {
+	t.Parallel()
+	store := &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
+		switch id {
+		case canaryStream:
+			return shadowEnvelope(t, reportStoreWriterSchedule+canaryStream+":"+goodRunTask, "compliance-audit", true, canaryStream, "Canary: clean."), nil
+		case "compliance-audit":
+			return storedEnvelope(t, "compliance-audit", time.Now().UTC(), storedReportJSON), nil
+		}
+		return nil, errReportStoreMissing
+	}}
+	g := &Gateway{reportStore: store, schedules: canaryWatch(canaryScheduleView()), scheduleClock: time.Now, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	ref := TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: canaryStream, StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}
+	got, _ := g.storedReportFor(context.Background(), ref, nil)
+	if got == nil || got.Text != "Canary: clean." {
+		t.Fatalf("read %+v, want the canary's own report", got)
+	}
+	if asked := store.calls(); len(asked) != 1 || asked[0] != canaryStream {
+		t.Fatalf("asked the store for %q, want only %q", asked, canaryStream)
 	}
 }

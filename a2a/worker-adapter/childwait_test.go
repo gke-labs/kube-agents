@@ -14,6 +14,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 )
 
 // childWaitPause is how long a test waits to see that the wait did NOT
@@ -47,11 +48,12 @@ func runDispatched(ctx context.Context, cfg Config) <-chan runOutcome {
 	return done
 }
 
-// parentStub is a harness for a profile parent. It arms, reads its prompt,
-// writes pre.jsonl (lines before the delegation, a tool result say), waits
-// for the test to touch "delegated", ends its turn, then reads one line (the
-// delivery) into delivery.json, writes final.jsonl (the answer), and copies
-// whatever else reaches its stdin into rest.txt until stdin closes.
+// parentStub is a harness for a profile parent, one turn per process. Each
+// run arms and reads its envelope. The first writes pre.jsonl (lines before
+// the delegation, a tool result say), waits for the test to touch
+// "delegated" and ends its turn; the second is the delivery, whose envelope
+// it records in delivery.json before writing final.jsonl (the answer); any
+// later run appends its envelope to rest.txt.
 type parentStub struct {
 	dir  string
 	argv []string
@@ -75,20 +77,34 @@ func newParentStub(t *testing.T, pre []string, final ...string) parentStub {
 	}
 	write("pre.jsonl", pre)
 	write("final.jsonl", final)
+	// One turn per process, as core-agent runs: the first run delegates and
+	// ends its turn; the next is the delivery, whose envelope it records;
+	// any run after that appends its envelope to rest.txt.
 	argv := stub(t, `
 dir='`+dir+`'
+n=$(( $(cat "$dir/n" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$dir/n"
+[ "$n" = 1 ] && : > "$dir/rest.txt"
 touch "$dir/armed"
-echo '{"type":"system","subtype":"init","session_id":"parent-1"}'
 read -r first || exit 1
-cat "$dir/pre.jsonl"
-i=0
-while [ ! -f "$dir/delegated" ] && [ "$i" -lt 1800 ]; do sleep 0.05; i=$((i+1)); done
-echo '{"type":"result","subtype":"success","result":"handed the audit out"}'
-read -r -t 60 delivery || exit 1
-printf '%s\n' "$delivery" > "$dir/delivery.tmp"
-mv "$dir/delivery.tmp" "$dir/delivery.json"
-cat "$dir/final.jsonl"
-cat > "$dir/rest.txt"
+echo '{"type":"init","session":"parent-1","model":"m"}'
+case "$n" in
+1)
+  cat "$dir/pre.jsonl"
+  i=0
+  while [ ! -f "$dir/delegated" ] && [ "$i" -lt 1800 ]; do sleep 0.05; i=$((i+1)); done
+  echo '{"type":"result","text":"handed the audit out"}'
+  ;;
+2)
+  printf '%s\n' "$first" > "$dir/delivery.tmp"
+  mv "$dir/delivery.tmp" "$dir/delivery.json"
+  cat "$dir/final.jsonl"
+  ;;
+*)
+  printf '%s\n' "$first" >> "$dir/rest.txt"
+  echo '{"type":"result","text":"another turn"}'
+  ;;
+esac
 `)
 	return parentStub{dir: dir, argv: argv}
 }
@@ -112,32 +128,26 @@ func (p parentStub) delivered() bool {
 	return err == nil
 }
 
-// delivery is the user turn the adapter wrote: the content of the one line.
+// delivery is the delivery turn's message: the second run's envelope.
 func (p parentStub) delivery(t *testing.T) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(p.dir, "delivery.json"))
 	if err != nil {
 		t.Fatalf("no delivery turn reached the harness: %v", err)
 	}
-	var line struct {
-		Type    string `json:"type"`
-		Message struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		} `json:"message"`
+	var env coreagentwire.Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("the delivery turn's envelope %q doesn't parse: %v", raw, err)
 	}
-	if err := json.Unmarshal(raw, &line); err != nil || line.Type != "user" || line.Message.Role != "user" {
-		t.Fatalf("the delivery line %q isn't a user turn: %v", raw, err)
-	}
-	return line.Message.Content
+	return env.Message
 }
 
-// rest is what reached the harness's stdin after the delivery.
+// rest is the envelopes of any turn after the delivery's.
 func (p parentStub) rest(t *testing.T) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(p.dir, "rest.txt"))
 	if err != nil {
-		t.Fatalf("the stub never saw its stdin close: %v", err)
+		t.Fatalf("the stub never ran: %v", err)
 	}
 	return string(raw)
 }
@@ -194,12 +204,45 @@ func waitWorkingNote(t *testing.T, url, addressee, taskID, want string) {
 				t.Fatalf("a final status (%s) went out while the task waited on its children", s.Status.State)
 			}
 			if s.Status.State == lib.StateWorking && s.Status.Message != nil && joinParts(s.Status.Message.Parts) == want {
+				// The note carries the childWait part beside its text, so a
+				// gateway that knows it doesn't post it: the delegated child's
+				// line shows the wait (#7904).
+				if w, ok := lib.ChildWaitOf(s.Status.Message.Parts); !ok || w.Outstanding < 1 {
+					t.Fatalf("the working note %q carries no childWait part", want)
+				}
 				return
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("no working note %q", want)
+}
+
+// waitClosedParts is every closed childWait part on the task's statuses, in
+// order. Each must ride a working status with no text, so a gateway that
+// doesn't know the part has nothing to post.
+func waitClosedParts(t *testing.T, url, addressee, taskID string) []lib.ChildWait {
+	t.Helper()
+	var out []lib.ChildWait
+	for _, env := range replayEvents(t, url, addressee, taskID) {
+		if env.Kind != lib.KindStatusUpdate {
+			continue
+		}
+		s := statusOf(t, env)
+		if s.Status.Message == nil {
+			continue
+		}
+		w, ok := lib.ChildWaitOf(s.Status.Message.Parts)
+		if !ok || !w.Closed {
+			continue
+		}
+		if s.Final || s.Status.State != lib.StateWorking || joinParts(s.Status.Message.Parts) != "" {
+			t.Errorf("the wait-closed part rode a %s status (final %v) with text %q, want working with none",
+				s.Status.State, s.Final, joinParts(s.Status.Message.Parts))
+		}
+		out = append(out, w)
+	}
+	return out
 }
 
 // finalStatuses is every final status on the task, in order.
@@ -286,7 +329,7 @@ func TestAProfileTaskThatDelegatesStaysOpenAndGetsItsResultAsOneTurn(t *testing.
 			t.Errorf("the child's text reached the turn unquoted: %q", line)
 		}
 	}
-	if strings.Contains(p.rest(t), `"type":"user"`) {
+	if p.rest(t) != "" {
 		t.Errorf("a second turn reached the harness after the delivery: %q", p.rest(t))
 	}
 	task := foldTask(t, c, addressee, taskID)
@@ -295,6 +338,10 @@ func TestAProfileTaskThatDelegatesStaysOpenAndGetsItsResultAsOneTurn(t *testing.
 	}
 	if f := finalStatuses(t, url, addressee, taskID); len(f) != 1 || f[0].Status.State != lib.StateCompleted {
 		t.Errorf("finals = %+v, want one completed", f)
+	}
+	// The delivery closed the wait, and the gateway was told (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 1 || w[0].Round != 0 {
+		t.Errorf("wait-closed parts = %+v, want one for round one", w)
 	}
 }
 
@@ -344,7 +391,7 @@ func TestAProfileBatchDedupesItsEndsAndDeliversOnce(t *testing.T) {
 	if strings.Count(got, "b is healthy") != 1 || strings.Contains(got, "No report arrived") {
 		t.Errorf("the delivery counts the duplicate or names a missing entry:\n%s", got)
 	}
-	if strings.Contains(p.rest(t), `"type":"user"`) {
+	if p.rest(t) != "" {
 		t.Errorf("a second turn reached the harness: %q", p.rest(t))
 	}
 }
@@ -377,6 +424,11 @@ func TestARefusalEndsTheWholeWait(t *testing.T) {
 	got := p.delivery(t)
 	if !strings.Contains(got, childRefusalHeader+"\n> ⚠️ delegation refused: auditor-refused isn't set up to hand tasks on") || strings.Contains(got, "No report arrived") {
 		t.Errorf("the delivery for a refusal:\n%s", got)
+	}
+	// A refused request minted no child, so its wait closes without telling
+	// the gateway: there is no child answer to post (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 0 {
+		t.Errorf("wait-closed parts = %+v, want none for a refusal", w)
 	}
 }
 
@@ -467,6 +519,11 @@ func TestTheDeadlineReserveDeliversWhatArrivedAndNamesTheRest(t *testing.T) {
 			t.Errorf("the reserve's delivery lacks %q:\n%s", want, got)
 		}
 	}
+	// The reserve closed the wait with entry 2 still out, and the gateway
+	// was told, so entry 2's late answer posts to the room (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 1 || w[0].Round != 0 {
+		t.Errorf("wait-closed parts = %+v, want one for round one", w)
+	}
 }
 
 // dev-3's case: a profile parent's answer after its children deliver is held
@@ -503,22 +560,18 @@ func TestAProfileParentsReasoningAnswerIsStillWithheldAfterItsChildrenDeliver(t 
 	}
 }
 
-// #7966: a profile parent that delegates gets its child's result and then
-// ends failed with reason "success", seconds after the delivery and with no
-// answer. That pairing is a Claude Code result with is_error set and the
-// subtype left at "success" (the harness's shape for a turn its model call
-// ended in an API error), answering the delivery turn. The adapter's child
-// wait doesn't end the task: it delivers and waits for the harness's next
-// result, and the failed terminal carries the harness's error text after the
-// reason, as partial output, which the gateway's "task terminal" log line
-// doesn't show.
-func TestAParentWhoseDeliveryTurnEndsInAHarnessErrorFailsWithReasonSuccess(t *testing.T) {
+// A profile parent that delegates gets its child's result, and the harness's
+// answer to that delivery turn is a failed result (its model call ended in an
+// API error). The adapter's child wait doesn't end the task: it delivers and
+// waits for the harness's next result, and the failed terminal names the
+// failure with the harness's error text (#7966, first seen on Claude Code).
+func TestAParentWhoseDeliveryTurnFailsEndsFailedWithTheHarnessError(t *testing.T) {
 	url := startServer(t)
 	c := testClient(t, url)
 	const addressee, taskID = "auditor-delivery-error", "task-wait-delivery-error"
 	const apiError = "API Error: the model stream ended with an error event"
 	submit(t, c, addressee, taskID, "audit prod")
-	p := newParentStub(t, nil, eventLine(t, map[string]any{"type": "result", "subtype": "success", "is_error": true, "result": apiError}))
+	p := newParentStub(t, nil, eventLine(t, map[string]any{"type": "result", "failed": true, "error": apiError}))
 	done := runDispatched(context.Background(), parentConfig(url, taskID, addressee, p))
 	p.armed(t)
 	if reply := askDelegate(t, p.sock(), lib.DelegateRequest{Addressee: "cluster", Text: "audit prod"}); !reply.OK {
@@ -546,8 +599,8 @@ func TestAParentWhoseDeliveryTurnEndsInAHarnessErrorFailsWithReasonSuccess(t *te
 		t.Fatalf("finals = %+v, want one failed", f)
 	}
 	msg := joinParts(f[0].Status.Message.Parts)
-	if !strings.HasPrefix(msg, "reason: success\npartial output:\n") || !strings.Contains(msg, apiError) {
-		t.Errorf("terminal message = %q, want reason success with the harness's error text after it", msg)
+	if !strings.HasPrefix(msg, "reason: "+coreAgentErrorToken) || !strings.Contains(msg, apiError) {
+		t.Errorf("terminal message = %q, want %s with the harness's error text", msg, coreAgentErrorToken)
 	}
 }
 

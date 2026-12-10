@@ -211,6 +211,14 @@ def _no_grader_sha_from_the_shell(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_lease_fleet_from_the_shell(monkeypatch):
+    """`bench-gate case` and `suite` read EVAL_LEASE_FLEET_FILE, which
+    hack/ci-eval-pr.sh exports at lease; a shell that has it would add a key
+    to every document the tests compare."""
+    monkeypatch.delenv("EVAL_LEASE_FLEET_FILE", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_judge_skip_from_the_shell(monkeypatch):
     """hack/ci-eval-pr.sh exports KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES on a pull
     request; a shell that has it would patch two devops-bench evaluators off

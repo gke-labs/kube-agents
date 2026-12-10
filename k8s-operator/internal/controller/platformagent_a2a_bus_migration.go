@@ -1238,6 +1238,12 @@ func a2aStreamPolicies(agent *agentv1alpha1.PlatformAgent, replicas int) []busmi
 		return busmigrate.StreamPolicy{Name: "KV_" + bucket, Subjects: []string{"$KV." + bucket + ".>"}, Retention: nats.LimitsPolicy, Storage: nats.FileStorage,
 			MaxBytes: maxBytes, MaxAge: ttl, Discard: nats.DiscardNew, MaxMsgsPerSubject: 1, AllowRollup: true, DenyDelete: true, AllowDirect: true, Replicas: replicas}
 	}
+	// The capability bucket's age only rises: the live stream carries its
+	// high-water mark, so a restore keeps a live age wider than this render
+	// (busmigrate's KeepWiderMaxAge) rather than drop entries a task may
+	// still resolve (gke-labs/kube-agents#8910).
+	capBucket := kv("cap", 268435456, a2aCapBucketMinAge)
+	capBucket.KeepWiderMaxAge = true
 	return []busmigrate.StreamPolicy{
 		stream("TASKS", []string{"a2a.tasks.>"}, 3*day, a2aTasksMaxBytes, 4096, a2aTasksMaxConsumers(agent)),
 		stream("DIRECTORY", []string{"a2a.agents.>"}, 0, 1073741824, 1, 64),
@@ -1245,7 +1251,7 @@ func a2aStreamPolicies(agent *agentv1alpha1.PlatformAgent, replicas int) []busmi
 		stream("TOPICS-JOURNAL", []string{"a2a.topics.shared.annotations"}, 30*day, a2aTopicsJournalMaxBytes, -1, 64),
 		kv("runtime-state", 268435456, 0),
 		kv("session-state", 268435456, 0),
-		kv("cap", 268435456, 0),
+		capBucket,
 		kv("feedback", 67108864, 30*day),
 		kv("people", 33554432, 30*day),
 		kv("PROFILE_LEASES", 67108864, 0),
@@ -1255,6 +1261,13 @@ func a2aStreamPolicies(agent *agentv1alpha1.PlatformAgent, replicas int) []busmi
 		kv(a2aScheduleThreadsBucket, 8388608, 2*day),
 	}
 }
+
+// a2aCapBucketMinAge is the capability bucket's max_age at creation, and the
+// least it is ever raised to: longer than a chat or session turn can use a
+// capability (the gateway's task deadline, 30 minutes by default, or a
+// reused session pod's lifetime, 4 hours), and than a profile task's with
+// the defaults (its queue timeout plus the install's task deadline cap).
+const a2aCapBucketMinAge = 7 * 24 * time.Hour
 
 // a2aTopicsStatePolicy is the operator's StreamPolicy for TOPICS-STATE, used
 // when appending missing rendered subjects on upgrade (busmigrate.AppendMissingSubjects).
@@ -1952,6 +1965,9 @@ type a2aBusStream struct {
 	// MaxConsumers is the stream's configured max_consumers, read with
 	// config=true; zero when the server did not report a config.
 	MaxConsumers int
+	// MaxAge is the stream's configured max_age, read the same way; zero
+	// is no age, or no config reported.
+	MaxAge time.Duration
 }
 
 // busMigrationStreamsOverCap says why a one to three migration can't start,
@@ -1993,8 +2009,19 @@ func busMigrationStreamsOverCapFrom(agent *agentv1alpha1.PlatformAgent, live map
 		if p.MaxBytes > 0 && st.Bytes > p.MaxBytes {
 			over = append(over, fmt.Sprintf("%s holds %d bytes, over its %d-byte cap", p.Name, st.Bytes, p.MaxBytes))
 		}
-		if p.MaxAge > 0 && st.Msgs > 0 && !st.FirstTime.IsZero() && now.Sub(st.FirstTime) > p.MaxAge {
-			over = append(over, fmt.Sprintf("%s keeps a message from %s, older than its %s max age", p.Name, st.FirstTime.UTC().Format(time.RFC3339), p.MaxAge))
+		// The age the restore will hold the stream to: the render's, or the
+		// live stream's own where the policy keeps a longer one, or none
+		// (the capability bucket; widenedMaxAge says why).
+		maxAge := p.MaxAge
+		if p.KeepWiderMaxAge && maxAge > 0 {
+			if st.MaxAge <= 0 {
+				maxAge = 0
+			} else {
+				maxAge = max(maxAge, st.MaxAge)
+			}
+		}
+		if maxAge > 0 && st.Msgs > 0 && !st.FirstTime.IsZero() && now.Sub(st.FirstTime) > maxAge {
+			over = append(over, fmt.Sprintf("%s keeps a message from %s, older than its %s max age", p.Name, st.FirstTime.UTC().Format(time.RFC3339), maxAge))
 		}
 	}
 	if listed == 0 {
@@ -2041,7 +2068,8 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 			Streams []struct {
 				Name   string `json:"name"`
 				Config struct {
-					MaxConsumers int `json:"max_consumers"`
+					MaxConsumers int           `json:"max_consumers"`
+					MaxAge       time.Duration `json:"max_age"`
 				} `json:"config"`
 				State struct {
 					Bytes     int64     `json:"bytes"`
@@ -2057,7 +2085,7 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 	streams := map[string]a2aBusStream{}
 	for _, account := range jsz.AccountDetails {
 		for _, stream := range account.Streams {
-			streams[stream.Name] = a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers}
+			streams[stream.Name] = a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge}
 		}
 	}
 	return streams, nil

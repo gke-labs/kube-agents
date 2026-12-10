@@ -48,14 +48,16 @@ func summaryRecords() []*SessionRecord {
 			{ID: "t3", StartedAt: ago(2 * time.Hour), Canceled: true},
 			{ID: "t4", StartedAt: ago(2 * time.Minute)},
 		}},
-		{Key: "b", Tasks: []TaskRef{
+		// A schedule's record: its runs are cron.
+		{Key: "trigger:schedule/kubeagents-system/fleet-audit", Tasks: []TaskRef{
 			{ID: "t5", StartedAt: ago(3 * 24 * time.Hour)},
 			{ID: "t6", StartedAt: ago(30 * 24 * time.Hour)}, // outside the window
 			{ID: "t7"}, // never started: not counted
 		}},
 		// A stop already sent: ActiveTask stays until the executor confirms,
 		// detached, and the TaskRef carries Canceled. Cancelled, not active.
-		{Key: "c", ActiveTask: &ActiveTask{TaskID: "t8", Detached: true}, Tasks: []TaskRef{
+		// An event trigger's run, a record of its own: event.
+		{Key: "trigger:event-watcher/k8s-event/evt-1", ActiveTask: &ActiveTask{TaskID: "t8", Detached: true}, Tasks: []TaskRef{
 			{ID: "t8", StartedAt: ago(5 * time.Minute), Canceled: true},
 		}},
 	}
@@ -79,16 +81,34 @@ func rollup(t *testing.T, records []*SessionRecord, now time.Time, window time.D
 
 func TestRollupRecordsBucketsByRecordStateWithinTheWindow(t *testing.T) {
 	got := rollup(t, summaryRecords(), summaryNow, feedbacksummary.DefaultWindow)
-	want := feedbacksummary.TaskRollup{Total: 6, Ended: 3, Cancelled: 2, Active: 1}
+	want := feedbacksummary.TaskRollup{Total: 6, Ended: 3, Cancelled: 2, Active: 1, Cron: 1, Event: 1, Chat: 4}
 	if got != want {
 		t.Fatalf("rollupRecords = %+v, want %+v", got, want)
+	}
+}
+
+// TestRollupRecordsSplitsByTheRecordsTrigger: the record's key is the trigger;
+// a key that only looks like a trigger's is a conversation's.
+func TestRollupRecordsSplitsByTheRecordsTrigger(t *testing.T) {
+	started := []TaskRef{{ID: "t1", StartedAt: summaryNow.Add(-time.Minute)}}
+	for key, want := range map[string]feedbacksummary.TaskRollup{
+		"trigger:schedule/ns/audit":     {Total: 1, Ended: 1, Cron: 1},
+		"trigger:stall-watch/stall/k-1": {Total: 1, Ended: 1, Event: 1},
+		"discord:g1/thread-1":           {Total: 1, Ended: 1, Chat: 1},
+		"a2a-ctx-1":                     {Total: 1, Ended: 1, Chat: 1},
+		"schedule/ns/audit":             {Total: 1, Ended: 1, Chat: 1},
+		"trigger:schedulex/ns/audit":    {Total: 1, Ended: 1, Event: 1},
+	} {
+		if got := rollup(t, []*SessionRecord{{Key: key, Tasks: started}}, summaryNow, feedbacksummary.DefaultWindow); got != want {
+			t.Errorf("key %q: rollupRecords = %+v, want %+v", key, got, want)
+		}
 	}
 }
 
 func TestRollupRecordsDropsATaskOutsideAShorterWindow(t *testing.T) {
 	// t5 started three days ago: a two-day window drops it.
 	got := rollup(t, summaryRecords(), summaryNow, 2*24*time.Hour)
-	if want := (feedbacksummary.TaskRollup{Total: 5, Ended: 2, Cancelled: 2, Active: 1}); got != want {
+	if want := (feedbacksummary.TaskRollup{Total: 5, Ended: 2, Cancelled: 2, Active: 1, Event: 1, Chat: 4}); got != want {
 		t.Fatalf("rollupRecords(2d) = %+v, want %+v", got, want)
 	}
 }
@@ -171,7 +191,7 @@ func TestFeedbackSummaryPostsTheBlockAndStartsNoTask(t *testing.T) {
 	}
 	// The tasks line is the live scan of the rig's bucket under the rig's
 	// SessionTTL, which this turn added nothing to.
-	if line := fmt.Sprintf("chat turns (%d days): 0", int(feedbacksummary.Window(r.g.cfg.SessionTTL).Hours())/hoursPerDay); !postedContaining(r, line)() {
+	if line := fmt.Sprintf("gateway tasks (%d days): 0", int(feedbacksummary.Window(r.g.cfg.SessionTTL).Hours())/hoursPerDay); !postedContaining(r, line)() {
 		t.Fatalf("the block must carry %q from the record scan", line)
 	}
 	if postedContaining(r, "prod-eu-1")() || postedContaining(r, "kubeagents-system")() {

@@ -44,6 +44,7 @@ if _SCRIPTS_DIR not in sys.path:
 # registered project (hack/fleet_reconcile.py) and an eval-crew approver gates
 # that module (scripts/OWNERS). The names are this script's as before.
 from pool_requirements import (  # noqa: E402,F401
+    PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE,
     PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
     PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
     PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE,
@@ -354,6 +355,9 @@ REPAIR_CALENDAR_MODE_ROLE = (
 )
 REPAIR_MINTER = "docs/ci-pool-projects.md section 5.2 (the ci-pool-minter composition owns the key)"
 REPAIR_MINTER_ROTATION = "import the version the chart pins, or bump githubMinter.kms.keyVersion in charts/kube-agents/values.yaml to an ENABLED one (docs/site/src/content/docs/deploy/token-minter.md)"
+# The same repair when the version is the project's row's (no --app-id): the
+# deploy sets the row's version over the chart's, so the chart is not the fix.
+REPAIR_MINTER_ROW_ROTATION = "import the App's private key as the version the project's row names, or change the row's key version in hack/eval/minter-apps.txt to an ENABLED one that holds that App's key (docs/ci-pool-projects.md 5.2)"
 # The one version state `kms keys versions enable` takes; a scheduled or done
 # destruction and a failed or pending import need the rotation repair.
 KMS_VERSION_DISABLED = "DISABLED"
@@ -611,13 +615,15 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | FORGE_FINDINGS | {FINDING_DNS_AP
 FINDING_CONFIG_MANAGEMENT_API = "apis/anthosconfigmanagement.googleapis.com"
 FINDING_FLEET_RECONCILER_GKEHUB = "iam/fleet-reconciler/missing/roles/gkehub.editor"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, FINDING_FLEET_RECONCILER_GKEHUB}
-# The two roles the reconciler holds for its requirements backfill and not for
-# the stack (hack/fleet_reconcile.py `backfill_requirements`): creating the
-# platform GSA's calendar-mode advice role and enabling a required API. Like
-# the gkehub grant, only the reconcile uses them, so a leased run passes
-# without them; unlike it, the fleet's re-apply does too, and only the
-# backfill warns.
+# The two roles the reconciler holds for its requirements backfill
+# (hack/fleet_reconcile.py `backfill_requirements`): creating the platform
+# GSA's calendar-mode advice role and enabling a required API. Like the gkehub
+# grant, only the reconcile uses them, so a leased run passes without them.
+# The stack needs roleAdmin too, for the billing export fixture's two custom
+# roles (bench/tf/fleet/billing-export.tf); serviceUsageAdmin is the one role
+# the fleet's re-apply passes without.
 FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
+FLEET_RECONCILER_BACKFILL_ONLY_ROLES = frozenset({"roles/serviceusage.serviceUsageAdmin"})
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
 
@@ -700,12 +706,14 @@ GITOPS_SEED_CONTENT = "# GitOps Infrastructure Repo"
 # presence-only check green -- which is why presence alone is not the check.
 # The nightly cases that fail on a project whose note is missing or unread,
 # named in this check's messages: the declared-intent case of each declaring
-# stream, and the exposure sweep, whose report must name the note's path.
+# stream, the exposure sweep, whose report must name the note's path, and the
+# compliance-audit canary, whose broker-searched report splits the token postures.
 GITOPS_INTENT_NOTE_CASES = (
     "obtainability-declared-intent-no-finding",
     "obtainability-fleet-exposure-sweep",
     "compliance-declared-intent-no-finding",
     "compliance-declared-token-shields-siblings",
+    "fleet-audit-canary-shadow-run-stores-only",
     "patch-declared-intent-no-finding",
     "cost-declared-intent-no-finding",
     "stockout-declared-intent-no-finding",
@@ -818,6 +826,39 @@ def _parse_ledger_readers(path: Path) -> Tuple[LedgerReader, ...]:
 
 
 LEDGER_READERS = _parse_ledger_readers(_LEDGER_READER_APPS_FILE)
+# The token-minter Apps, the write half: hack/eval/minter-apps.txt lists them
+# one per row (App id, installation id, the version of the project's KMS key
+# that holds the App's private key), MINTER_APP_SHARD_SIZE projects per row in
+# number order (minter_app_for), the rule hack/ci-deploy.sh deploys the leased
+# project's minter by (minter_app_for_project) and
+# hack/ci_sweep_agent_pulls.py signs by. A test holds this parse, that rule
+# and the size to theirs. The first row is DEFAULT_GITHUB_APP_ID.
+_MINTER_APPS_FILE = _ROOT / "hack" / "eval" / "minter-apps.txt"
+MinterApp = NamedTuple("MinterApp", [("app_id", int), ("installation_id", int), ("key_version", str)])
+MINTER_APP_ROW_FIELDS = 3
+MINTER_APP_ROW_SHAPE = "<App id> <installation id> <KMS key version>"
+MINTER_APP_SHARD_SIZE = 10
+MINTER_APPS_SOURCE = "hack/ci-deploy.sh (the project's row of hack/eval/minter-apps.txt)"
+CHART_PIN_SOURCE = "The chart"
+
+
+def _parse_minter_apps(path: Path) -> Tuple[MinterApp, ...]:
+    """The table's rows, with the line that breaks the shape named, as
+    _parse_ledger_readers does; an empty table is a broken one."""
+    rows = []
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        fields = raw.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != MINTER_APP_ROW_FIELDS or not all(field.isdigit() for field in fields):
+            raise ValueError(f"{path}:{number}: expected `{MINTER_APP_ROW_SHAPE}`, got {raw!r}")
+        rows.append(MinterApp(int(fields[0]), int(fields[1]), fields[2]))
+    if not rows:
+        raise ValueError(f"{path}: names no token-minter App")
+    return tuple(rows)
+
+
+MINTER_APPS = _parse_minter_apps(_MINTER_APPS_FILE)
 # The project's number as the shard rule reads it: the N of kube-agents-evals-N,
 # BARE_POOL_PROJECT_NUMBER for the bare kube-agents-evals, the pool's first.
 POOL_PROJECT_NUMBER_RE = re.compile(r"-(\d+)$")
@@ -1188,6 +1229,12 @@ PROW_RUNNER_ROLES = {
 # docs/ci-pool-projects.md by scripts/test_verify_ci_pool_project.py.
 FLEET_RECONCILER_MEMBER = "serviceAccount:seeded-fleet-reconciler@kube-agents-prow.iam.gserviceaccount.com"
 FLEET_RECONCILER_ROLES = {
+    # bigquery.dataOwner and bigquery.jobUser: the stack plants the billing
+    # export fixture (billing-export.tf): two datasets, a table and a view
+    # (bigquery.datasets.* and bigquery.tables.*), and the query job that
+    # writes the table's rows (bigquery.jobs.create, which dataOwner lacks).
+    "roles/bigquery.dataOwner",
+    "roles/bigquery.jobUser",
     # instanceAdmin.v1: the stack plants a bare VM (`startup_fail`, main.tf), and
     # the create needs instances.*, disks.*, images.useReadOnly and subnetworks.use.
     # The reconcile's reset of that VM needs compute.instances.reset, which
@@ -1217,10 +1264,11 @@ FLEET_RECONCILER_ROLES = {
     # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
     "roles/gkehub.editor",
     # iam.roleAdmin and serviceusage.serviceUsageAdmin
-    # (FLEET_RECONCILER_BACKFILL_ROLES): not the stack's. The reconcile's
-    # requirements backfill creates the platform GSA's calendar-mode advice
-    # role and enables a REQUIRED_APIS entry a registered project lacks;
-    # projectIamAdmin binds, and does neither.
+    # (FLEET_RECONCILER_BACKFILL_ROLES): the reconcile's requirements backfill
+    # creates the platform GSA's calendar-mode advice role and enables a
+    # REQUIRED_APIS entry a registered project lacks; projectIamAdmin binds,
+    # and does neither. The stack creates the billing export fixture's two
+    # custom roles with roleAdmin as well.
     "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
@@ -2063,8 +2111,8 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
                     + (
-                        "Its requirements backfill cannot enable a required API or create the calendar-mode advice role here; "
-                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ROLES
+                        "Its requirements backfill cannot enable a required API here; "
+                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ONLY_ROLES
                         else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
                     )
                     + f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
@@ -2096,7 +2144,10 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
 
             platform_expected = PLATFORM_GSA_ROLES | {calendar_mode_role}
             platform_missing = platform_expected - platform_held
-            platform_extra = platform_held - platform_expected
+            # The billing export fixture's job role is the fleet stack's to
+            # bind (bench/tf/fleet/billing-export.tf): allowed, never required.
+            platform_allowed = {PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE.format(project_id=project_id)}
+            platform_extra = platform_held - platform_expected - platform_allowed
             if platform_missing and not platform_absent:
                 passed = False
                 predefined_missing = platform_missing - {calendar_mode_role}
@@ -3245,6 +3296,24 @@ def ledger_reader_for(project_id: str) -> Tuple[int, Optional[LedgerReader]]:
     return shard, LEDGER_READERS[shard] if shard < len(LEDGER_READERS) else None
 
 
+def minter_app_for(project_id: str) -> MinterApp:
+    """The minter App a lease of this project deploys: MINTER_APP_SHARD_SIZE
+    projects per row in number order, as hack/ci-deploy.sh's
+    minter_app_for_project resolves it. One row serves the whole pool; with
+    more, a project past the last row gets the first row's, with the warning
+    the deploy prints."""
+    shard = (pool_project_number(project_id) - 1) // MINTER_APP_SHARD_SIZE
+    if shard < len(MINTER_APPS):
+        return MINTER_APPS[shard]
+    if len(MINTER_APPS) > 1:
+        print(
+            f"WARNING: {project_id} is on minter App {shard + 1} and {_MINTER_APPS_FILE.name} has "
+            f"{len(MINTER_APPS)} row(s); probing minter App 1, which a lease deploys meanwhile.",
+            file=sys.stderr,
+        )
+    return MINTER_APPS[0]
+
+
 def _load_audit_report():
     """The fleet-audit script as a module, proven able to run its note parser here.
 
@@ -4273,7 +4342,7 @@ def check_github_repo_and_app(
             details.append(f"Failed parsing gh repo view: {exc}")
 
     rc, out, err = run_cmd([
-        "gh", "api", "/orgs/gke-agentic/installations",
+        "gh", "api", "--paginate", "/orgs/gke-agentic/installations",
         "--jq", f".installations[] | select(.app_id=={app_id}) | {{id, repository_selection}}",
     ])
     # An org with no installations answers 200 with an empty list, so rc == 0
@@ -5133,14 +5202,20 @@ def _chart_pinned_key_version() -> Tuple[Optional[str], str]:
 
 
 def check_token_minter(
-    project_id: str, app_id: int = DEFAULT_GITHUB_APP_ID, location: str = "us-central1", probe_app: bool = True
+    project_id: str,
+    app_id: int = DEFAULT_GITHUB_APP_ID,
+    location: str = "us-central1",
+    probe_app: bool = True,
+    key_version: Optional[str] = None,
 ) -> CheckResult:
     """Verify the token minter KMS key holds the right App's imported material and the GSA exists.
 
     `probe_app=False` is the KMS half alone (CHECK_TOKEN_MINTER_KMS): every
     gcloud read stays, the JWT signed as the App and the call to api.github.com
     are skipped, so a caller with read-only IAM and no network to GitHub gets
-    a verdict on everything it can see.
+    a verdict on everything it can see. `key_version` is the version a lease
+    deploys when the caller knows it (the project's row of MINTER_APPS); None
+    reads the chart's pin.
     """
     details = []
     warnings: List[str] = []
@@ -5158,15 +5233,22 @@ def check_token_minter(
     sweeper_missing = False
     gsa_checked = False
 
-    # Which version matters is the chart's business, not KMS's. The pool
+    # Which version matters is the deploy's business, not KMS's. The pool
     # deploys through helm: charts/kube-agents/templates/github-minter.yaml
     # renders cryptoKeyVersions/{{ $m.kms.keyVersion }}, values.yaml pins it,
-    # and hack/ci-deploy.sh's GITHUB_MINTER_ARGS never overrides it -- so the
-    # minter every lease runs signs with that one version and no other. (The
+    # and hack/ci-deploy.sh's GITHUB_MINTER_ARGS sets it to the version in the
+    # leased project's row of hack/eval/minter-apps.txt (key_version here) --
+    # so the minter every lease runs signs with that one version and no other.
+    # A caller that names an App of its own gets the chart's pin. (The
     # k8s-operator path differs: provision_10_deploy_github_minter.sh resolves
     # the active version at deploy time, which is where "Minty picks it up"
     # after a rotation is true. It is not true here.)
-    pinned_version, pin_detail = _chart_pinned_key_version()
+    pin_source, rotation_repair = CHART_PIN_SOURCE, REPAIR_MINTER_ROTATION
+    if key_version is not None:
+        pinned_version, pin_detail, pin_source = key_version, "", MINTER_APPS_SOURCE
+        rotation_repair = REPAIR_MINTER_ROW_ROTATION
+    else:
+        pinned_version, pin_detail = _chart_pinned_key_version()
 
     rc, out, err = run_cmd([
         "gcloud", "kms", "keys", "versions", "list",
@@ -5202,15 +5284,26 @@ def check_token_minter(
             if not enabled_versions:
                 passed = False
                 _drift(details, findings, "token-minter/no-enabled-version", f"KMS key {key} has no ENABLED version (PEM import pending via minty)", minter_repair)
-            elif len(enabled_versions) > 1:
+            else:
                 # Not a failure: every one of them verifies. But only the version
-                # the chart names is ever loaded, so the rest are keys that still
-                # open the door and no longer need to.
-                pin_note = f"only {pinned_version} is deployed" if pinned_version else "only the chart's pinned version is deployed"
-                warnings.append(
-                    f"KMS key {key} has {len(enabled_versions)} ENABLED versions "
-                    f"({', '.join(sorted(enabled_versions))}); {pin_note}, so disable the others"
-                )
+                # a lease deploys is ever loaded, so the rest are keys that still
+                # open the door and no longer need to. One exception, for a
+                # project whose row names its own version: the first row's
+                # version is the first App's key, which a checkout older than
+                # the project's row still deploys while the first App's
+                # installation holds the repository.
+                kept = {pinned_version}
+                if key_version is not None:
+                    kept.add(MINTER_APPS[0].key_version)
+                extra = sorted(set(enabled_versions) - kept)
+                if len(enabled_versions) > 1 and extra:
+                    pin_note = f"only {pinned_version} is deployed" if pinned_version else "only the chart's pinned version is deployed"
+                    # Named, so the advice never reaches a version that is kept.
+                    others = f"disable {', '.join(extra)}" if pinned_version else "disable the others"
+                    warnings.append(
+                        f"KMS key {key} has {len(enabled_versions)} ENABLED versions "
+                        f"({', '.join(sorted(enabled_versions))}); {pin_note}, so {others}"
+                    )
         except Exception as exc:
             passed = False
             details.append(f"Failed parsing KMS key versions: {exc}")
@@ -5382,11 +5475,11 @@ def check_token_minter(
         passed = False
         _drift(
             details, findings, "token-minter/pinned-version/missing",
-            f"The chart deploys cryptoKeyVersion {pinned_version} of {key}, which does not exist "
+            f"{pin_source} deploys cryptoKeyVersion {pinned_version} of {key}, which does not exist "
             f"(present: {', '.join(sorted(version_states)) or 'none'}). Every lease would deploy a minter "
             "that cannot sign. The pin is read from this checkout, so try `git fetch && git rebase` "
             "first -- a stale tree reports a version main has already moved past.",
-            REPAIR_MINTER_ROTATION,
+            rotation_repair,
         )
     elif version_states[pinned_version] != "ENABLED":
         passed = False
@@ -5396,14 +5489,14 @@ def check_token_minter(
         # scheduled for destruction to destroyed.
         _drift(
             details, findings, "token-minter/pinned-version/not-enabled",
-            f"The chart deploys cryptoKeyVersion {pinned_version} of {key}, whose state is "
+            f"{pin_source} deploys cryptoKeyVersion {pinned_version} of {key}, whose state is "
             f"{version_states[pinned_version]}. Every lease would deploy a minter that cannot sign, and "
             "helm --wait would kill the run at its fifteen-minute timeout without naming the key. "
             "The pin is read from this checkout, so try `git fetch && git rebase` first -- a stale "
             "tree reports a version main has already moved past.",
             f"gcloud kms keys versions enable {pinned_version} --key={key} --keyring={keyring} --location={location} --project={project_id}"
             if state == KMS_VERSION_DISABLED
-            else REPAIR_MINTER_ROTATION,
+            else rotation_repair,
         )
     else:
         probe_version = pinned_version
@@ -5461,7 +5554,7 @@ def check_token_minter(
         message = partial
     else:
         message = (
-            f"Import-only signing key{signing_version} (the version the chart deploys) ENABLED, "
+            f"Import-only signing key{signing_version} (the version {'a lease' if key_version else 'the chart'} deploys) ENABLED, "
             f"minter GSA can sign and be impersonated{probe}"
         )
 
@@ -5478,20 +5571,27 @@ def check_token_minter(
 
 def run_checks(
     project_id: str,
-    app_id: int = DEFAULT_GITHUB_APP_ID,
+    app_id: Optional[int] = None,
     location: str = "us-central1",
     repo_membership_confirmed: bool = False,
     checks: Optional[List[str]] = None,
     deadline: Optional[float] = None,
 ) -> List[CheckResult]:
     """Run the checks named in `checks` (DEFAULT_CHECKS by default) and return
-    the results in CHECK_IDS order, each tagged with its id. Prints nothing,
-    so tests can assert on objects. `deadline` is a time.monotonic() value:
+    the results in CHECK_IDS order, each tagged with its id. Prints nothing
+    but minter_app_for's warning for a project past the last row, so tests
+    can assert on objects. `deadline` is a time.monotonic() value:
     a check not started by then is recorded as not checked (an Unread), so a
     caller with its own ceiling keeps every verdict the run did reach.
     """
     wanted = list(checks) if checks is not None else list(DEFAULT_CHECKS)
     results: List[CheckResult] = []
+    # No App named: the one a lease of this project deploys, with the key
+    # version its row names. An App the caller names keeps the chart's pin.
+    key_version: Optional[str] = None
+    if app_id is None:
+        minter = minter_app_for(project_id)
+        app_id, key_version = minter.app_id, minter.key_version
 
     def add(check_id: str, result: CheckResult) -> None:
         if check_id in wanted:
@@ -5577,9 +5677,9 @@ def run_checks(
     run(CHECK_GEMINI_KEY, lambda: check_gemini_api_key(project_id))
     run(CHECK_POST_MERGE_SYNC, lambda: check_post_merge_sync(project_id))
     if CHECK_TOKEN_MINTER in wanted:
-        run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location))
+        run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location, key_version=key_version))
     elif CHECK_TOKEN_MINTER_KMS in wanted:
-        run(CHECK_TOKEN_MINTER_KMS, lambda: check_token_minter(project_id, app_id, location, probe_app=False))
+        run(CHECK_TOKEN_MINTER_KMS, lambda: check_token_minter(project_id, app_id, location, probe_app=False, key_version=key_version))
     return sorted(results, key=lambda result: CHECK_IDS.index(result.check_id))
 
 
@@ -5783,7 +5883,7 @@ def check_toolchain(needs_gh: bool = True, needs_gcloud: bool = True) -> List[st
 
 def verify_project(
     project_id: str,
-    app_id: int = DEFAULT_GITHUB_APP_ID,
+    app_id: Optional[int] = None,
     location: str = "us-central1",
     repo_membership_confirmed: bool = False,
     checks: Optional[List[str]] = None,
@@ -5850,14 +5950,19 @@ def main() -> int:
         ),
     )
     parser.add_argument("--project-id", required=True, help="GCP project ID to verify (e.g. kube-agents-evals-3)")
-    parser.add_argument("--app-id", type=int, default=DEFAULT_GITHUB_APP_ID, help="GitHub App ID (default: 4675512)")
+    parser.add_argument(
+        "--app-id",
+        type=int,
+        default=None,
+        help="GitHub App ID (default: the project's row in hack/eval/minter-apps.txt, with that row's KMS key version)",
+    )
     parser.add_argument("--location", default="us-central1", help="GCP region/location (default: us-central1)")
     parser.add_argument(
         "--confirmed-repo-in-app-installation",
         action="store_true",
         help=(
             "Record that you have opened the GitHub App's installation settings page on github.com and "
-            "seen gke-agentic/<project>-infra in its repository list. This script cannot read that list "
+            "seen gke-agentic/<project>-infra, and gke-agentic/<project>-project beside it, in its repository list. This script cannot read that list "
             "itself -- doing so needs a token authorized to the App, which an operator PAT cannot be -- so "
             "without this flag that one item reports as unverified and the run exits 2. Pass it only after "
             "actually looking; the URL is printed in the warning. The summary still marks the item "

@@ -263,6 +263,11 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/agent-sandbox:${{ github.sha }}
 
+      # The two plugin images and the four persona images below upgrade the
+      # Debian base's packages in a RUN whose text never changes, so none of
+      # these steps takes cache-from or cache-to: a cached layer would hold the
+      # packages of the day it was first built
+      # (tests/test_persona_plugin_upgrade_not_cached.py).
       - name: Build and Push Pubsub Platform Plugin
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-pubsub-platform
@@ -284,12 +289,12 @@ jobs:
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/gke-stockout-investigator:${{ github.sha }}
 
       # The A2A next stack: the gateway, the callout, the verifier, the
-      # AgentProfile dispatcher, the console and the Teams inbound receiver built from the a2a/ module root, the worker from the repository
+      # AgentProfile dispatcher, the MCP server and curator tools image and the Teams inbound receiver built from the a2a/ module root, the worker from the repository
       # root (it copies the broker shim from agents/platform/scripts; each
       # Dockerfile's header says which) and the Hermes bridge sidecar, one Go
       # binary on the distroless base like the rest, published under this
       # commit's tag beside the platform-agent image its tag follows. The
-      # operator derives the seven it renders from its own image, else from
+      # operator derives each one it renders from its own image, else from
       # the agent image it resolves (registry and tag), so the tags here are
       # what a next install at this commit pulls.
       - name: Build and Push A2A Gateway
@@ -357,6 +362,44 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-fleet-audit:${{ github.sha }}
 
+      # The helpers profile's persona (#5622): a manifest that grants no tools,
+      # since the profile runs allowlisted scripts with no model turn.
+      - name: Build and Push Helpers Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-helpers
+        with:
+          context: agents/helpers/persona
+          file: a2a/Dockerfile.persona-helpers
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers:${{ github.sha }}
+      # The project-planner AgentProfile's persona image (#8280), the same
+      # shape: text plus the version-control skill's vcs.py.
+      - name: Build and Push Project Planner Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-project-planner
+        with:
+          context: agents/project-planner/persona
+          file: a2a/Dockerfile.persona-project-planner
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-project-planner:${{ github.sha }}
+
+      # The helpers-cluster profile's persona (#5622): the same, with the
+      # cluster target as its parameters.
+      - name: Build and Push Helpers Cluster Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-helpers-cluster
+        with:
+          context: agents/helpers-cluster/persona
+          file: a2a/Dockerfile.persona-helpers-cluster
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers-cluster:${{ github.sha }}
+
       - name: Build and Push A2A Auth Callout
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-a2a-authcallout
@@ -368,16 +411,16 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/a2a-authcallout:${{ github.sha }}
 
-      - name: Build and Push A2A Console
+      - name: Build and Push A2A Tools
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: build-a2a-console
+        id: build-a2a-tools
         with:
           context: a2a
-          file: a2a/Dockerfile.console
+          file: a2a/Dockerfile.tools
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/a2a-console:${{ github.sha }}
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/a2a-tools:${{ github.sha }}
 
       - name: Build and Push A2A Teams Inbound Receiver
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -452,8 +495,11 @@ jobs:
           PERSONA_CLUSTER_DIGEST: ${{ steps.build-persona-cluster.outputs.digest }}
           PERSONA_TSE_DIGEST: ${{ steps.build-persona-tse.outputs.digest }}
           PERSONA_FLEET_AUDIT_DIGEST: ${{ steps.build-persona-fleet-audit.outputs.digest }}
+          PERSONA_HELPERS_DIGEST: ${{ steps.build-persona-helpers.outputs.digest }}
+          PERSONA_HELPERS_CLUSTER_DIGEST: ${{ steps.build-persona-helpers-cluster.outputs.digest }}
+          PERSONA_PROJECT_PLANNER_DIGEST: ${{ steps.build-persona-project-planner.outputs.digest }}
           A2A_AUTHCALLOUT_DIGEST: ${{ steps.build-a2a-authcallout.outputs.digest }}
-          A2A_CONSOLE_DIGEST: ${{ steps.build-a2a-console.outputs.digest }}
+          A2A_TOOLS_DIGEST: ${{ steps.build-a2a-tools.outputs.digest }}
           A2A_TEAMS_INBOUND_DIGEST: ${{ steps.build-a2a-teams-inbound.outputs.digest }}
           A2A_VERIFIER_DIGEST: ${{ steps.build-a2a-verifier.outputs.digest }}
           A2A_DISPATCHER_DIGEST: ${{ steps.build-a2a-dispatcher.outputs.digest }}
@@ -473,8 +519,11 @@ jobs:
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-cluster@$PERSONA_CLUSTER_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-tse@$PERSONA_TSE_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-fleet-audit@$PERSONA_FLEET_AUDIT_DIGEST"
+          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers@$PERSONA_HELPERS_DIGEST"
+          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers-cluster@$PERSONA_HELPERS_CLUSTER_DIGEST"
+          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-project-planner@$PERSONA_PROJECT_PLANNER_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-authcallout@$A2A_AUTHCALLOUT_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-console@$A2A_CONSOLE_DIGEST"
+          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-tools@$A2A_TOOLS_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-teams-inbound@$A2A_TEAMS_INBOUND_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-verifier@$A2A_VERIFIER_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-dispatcher@$A2A_DISPATCHER_DIGEST"

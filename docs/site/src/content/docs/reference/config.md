@@ -84,6 +84,7 @@ mcp_servers:
         - list_k8s_events
         - list_node_pools
         - list_operations
+        - run_preflight_check
 
 platform_toolsets:
   cli:
@@ -160,6 +161,8 @@ plugins:
 MCP servers Hermes exposes to the agent. `developer_knowledge` is not listed here — it comes from the shared defaults this file is merged onto at image build.
 
 Every server is `lazy: true`, so none of them is started at boot. Hermes registers a server's tools from the profile's `cache/mcp_schema_cache.json` and spawns the child process on the first call to one of its tools. The agent sees an identical tool list either way; what changes is who pays the connect. It matters because most Platform Agent turns run in a throwaway kanban worker. Connecting every server eagerly cost each of those workers roughly three seconds before the agent could say anything, a cost the long-lived gateway pays once at boot and a worker re-paid every task. The trade is that a server which cannot start now fails on its first tool call rather than at startup.
+
+A server you add is started with the `command:` of its entry, in the `platform-agent` image. That image has `node` and `uv`/`uvx` but no `npm` or `npx`. A custom MCP server launched with `npx` does not start there. The exception is an unpinned `npx -y <package>` already in the agent's npm cache, which Hermes runs as that cached copy, frozen at the version cached. If the server also ships as a Python package, launch it through `uvx`. If not, run it as a separate MCP endpoint.
 
 - **`platform_control`** — In-pod Python MCP server (`agents/platform/scripts/platform_mcp_server.py`). Handles session state and agent-internal ops (chat ingress lives with the Planning Agent).
   - The `env:` block is an allowlist rather than a pass-through. Hermes gives a stdio MCP server a safe baseline (`PATH`, `HOME`, `TMPDIR`, `XDG_*`) plus exactly the keys named there and drops every other pod variable, so anything a tool needs has to be listed.

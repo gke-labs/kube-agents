@@ -125,6 +125,7 @@ SESSION_EVAL_RUN_KEY = "eval_run"
 SESSION_EVAL_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]{1,6}")
 # The board's origin stamp (`_stamp_board_task_origin`, the drift backlog's
 # writer), a side table in the kanban database that the first stamp wins.
+KANBAN_TASK_ORIGINS_TABLE = "kanban_task_origins"
 KANBAN_TASK_ORIGINS_SCHEMA = """
     CREATE TABLE IF NOT EXISTS kanban_task_origins (
         task_id TEXT PRIMARY KEY,
@@ -1198,6 +1199,9 @@ FIX_PR_REMINDER_SEND_TIMEOUT_S = 30.0
 INCIDENT_APPLY_CARD_WINDOW_S = 1800
 # How many of a thread's most recent `apply`s are read for their fix cards.
 INCIDENT_APPLIES_SCANNED = 5
+# incident_applies' columns for the fix card's own subscription, when the
+# apply came through the A2A gateway (record_incident_apply, #4381).
+INCIDENT_APPLY_CARD_COLUMNS = ("card_chat_id", "card_thread_id")
 
 # The `kind` a drift record carries, set by the drift detector
 # (`injectKindDrift` in k8s-operator/cmd/drift-detector/inject.go). It is the
@@ -1223,6 +1227,18 @@ INJECT_KIND_DRIFT = "gitops-drift"
 # skips the check has its record taken down the event path as a Pod alert with
 # reason `Unknown`.
 INJECT_KIND_STALL = "controller-stall"
+# A stall producer's note on an open episode (#8868): an object that stopped
+# making progress in a namespace whose alert is already out, or one whose
+# workload's event incident is open. One line in the alert's chat thread, and
+# nowhere a model reads: never the card, so no text of it reaches a triage
+# agent. With no thread, a ledger row alone. No quota, no agent turn.
+INJECT_KIND_STALL_UPDATE = "controller-stall-update"
+# What `_inject_stall` answers for a record whose every object folded into its
+# workload's open event incident, and what the update answers; stall_watch.py
+# reads both (FOLDED_STATUS, UPDATED_STATUS there).
+STALL_FOLDED_STATUS = "folded"
+STALL_UPDATED_STATUS = "updated"
+STALL_UPDATE_EMOJI = "↳"
 
 # What `GET /healthz` advertises, so a producer can find out whether this daemon
 # understands its kind before it sends one.
@@ -1260,7 +1276,7 @@ INJECT_KIND_STALL = "controller-stall"
 INJECT_KIND_FOLLOWUP = "k8s-event-followup"
 # The watcher's incident kind, which POST /v1/excluded-events also takes.
 INJECT_KIND_EVENT = "k8s-event"
-INJECT_KINDS_SUPPORTED = [INJECT_KIND_EVENT, INJECT_KIND_FOLLOWUP, INJECT_KIND_DRIFT, INJECT_KIND_STALL]
+INJECT_KINDS_SUPPORTED = [INJECT_KIND_EVENT, INJECT_KIND_FOLLOWUP, INJECT_KIND_DRIFT, INJECT_KIND_STALL, INJECT_KIND_STALL_UPDATE]
 # What this daemon does with an event's session beyond posting the alert,
 # advertised twice: on the event path's `injected` answer, which the watcher
 # records per session (injectResponse.Features in injector.go), and under
@@ -1818,6 +1834,27 @@ def init_db() -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_incident_applies_thread ON incident_applies (chat_id, thread_id, applied_at)"
             )
+            # The subscription the `apply`'s fix card carries, when it is not
+            # the incident's thread: an A2A gateway turn's card is subscribed
+            # to its session and conversation key (kanban_event_routing
+            # ._conversation_route), which the hermes-bridge sends (#4381).
+            # Nullable and added in place, so a row the hook wrote, and every
+            # row from before the columns, still matches on the thread alone.
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
+            apply_columns = {row[1] for row in conn.execute("PRAGMA table_info(incident_applies)")}
+            if "card_chat_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_chat_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "card_thread_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_thread_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # Every event the watcher forwards, whether or not it was announced
             # in chat. This is the only durable record of one: the watcher's
             # dedup snapshot is a rolling window of *active* incidents keyed by
@@ -2470,9 +2507,11 @@ class FixPullRequest(NamedTuple):
     url: str
 
 
-def _incident_apply_times(session_id: str) -> tuple[str, str, list[float]]:
-    """The incident's thread (chat_id, thread_id) and its most recent `apply` times, newest first.
+def _incident_apply_times(session_id: str) -> tuple[str, str, list[tuple[float, Optional[str], Optional[str]]]]:
+    """The incident's thread (chat_id, thread_id) and its most recent `apply`s, newest first.
 
+    Each `apply` is its time and the fix card's own subscription, (None, None)
+    unless the A2A gateway's bridge recorded one (INCIDENT_APPLY_CARD_COLUMNS).
     Empty when the session has no thread or the thread no `apply`.
     Best-effort, as _incident_pull_request_urls is.
     """
@@ -2482,14 +2521,14 @@ def _incident_apply_times(session_id: str) -> tuple[str, str, list[float]]:
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
             rows = conn.execute(
-                "SELECT applied_at FROM incident_applies WHERE chat_id = ? AND thread_id = ? "
-                "ORDER BY applied_at DESC LIMIT ?",
+                "SELECT applied_at, card_chat_id, card_thread_id FROM incident_applies "
+                "WHERE chat_id = ? AND thread_id = ? ORDER BY applied_at DESC LIMIT ?",
                 (chat_id, thread_id, INCIDENT_APPLIES_SCANNED),
             ).fetchall()
     except Exception as exc:
         logger.warning(f"Could not read session {session_id}'s applies: {exc!r}")
         return chat_id, thread_id, []
-    return chat_id, thread_id, [float(applied_at) for (applied_at,) in rows]
+    return chat_id, thread_id, [(float(at), card_chat, card_thread) for (at, card_chat, card_thread) in rows]
 
 
 def _incident_pull_request_urls(session_id: str) -> list[str]:
@@ -2515,9 +2554,12 @@ def _incident_pull_request_urls(session_id: str) -> list[str]:
         "SELECT e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id "
         "WHERE e.kind = ? AND t.session_id = ? ORDER BY e.created_at DESC, e.id DESC"
     )
+    # The card carries the incident's thread (the Hermes gateway's front door)
+    # or, for an `apply` through the A2A gateway, the subscription its bridge
+    # recorded with it; a row with no card address matches the thread alone.
     apply_card_sql = (
         "SELECT t.id FROM tasks t JOIN kanban_notify_subs s ON s.task_id = t.id "
-        "WHERE s.chat_id = ? AND s.thread_id = ? AND t.assignee = ? "
+        "WHERE ((s.chat_id = ? AND s.thread_id = ?) OR (s.chat_id = ? AND s.thread_id = ?)) AND t.assignee = ? "
         "AND t.created_at >= ? AND t.created_at <= ? ORDER BY t.created_at, t.id LIMIT 1"
     )
     card_sql = (
@@ -2531,10 +2573,11 @@ def _incident_pull_request_urls(session_id: str) -> list[str]:
             # Its own guard, so a board this read cannot use still answers
             # with the incident session's cards above.
             try:
-                for applied_at in applied:
+                for applied_at, card_chat_id, card_thread_id in applied:
                     card = conn.execute(
                         apply_card_sql,
-                        (chat_id, thread_id, INCIDENT_PR_ASSIGNEE, applied_at, applied_at + INCIDENT_APPLY_CARD_WINDOW_S),
+                        (chat_id, thread_id, card_chat_id, card_thread_id,
+                         INCIDENT_PR_ASSIGNEE, applied_at, applied_at + INCIDENT_APPLY_CARD_WINDOW_S),
                     ).fetchone()
                     if card:
                         payloads += [row[0] for row in conn.execute(card_sql, (PR_OPENED_EVENT_KIND, card[0])).fetchall()]
@@ -3405,6 +3448,13 @@ ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
 # of a home channel and kept it for the digest it posts once one is set
 # (chat_notify.kept). Nothing posted now; the caller must not re-send.
 ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
+# How long a chat send may run before it is killed, when its caller sets no
+# shorter deadline: the initial alert, and every _send_to_chat call that passes
+# no timeout. `hermes send` under gVisor spends over a minute on Python startup
+# alone and took minutes per alert on kube-agents-autopush (#2460), so this is
+# generous; what matters is that it is finite, so a hung send ends in a log line
+# instead of holding its thread forever.
+CHAT_SEND_TIMEOUT_SECONDS = 600
 
 
 def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") -> subprocess.CompletedProcess:
@@ -3426,7 +3476,8 @@ def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") 
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
-                env=_run_env()
+                env=_run_env(),
+                timeout=chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
             )
         except subprocess.CalledProcessError as exc:
             if delay is None or not chat_notify.route_unavailable(exc.returncode):
@@ -3469,6 +3520,14 @@ def _post_initial_alert(active_platform: str, alert_msg: str, session_id: str = 
             logger.warning(f"Alert to '{active_platform}' was refused for want of a home channel and kept by the gateway for its digest")
             return ALERT_KEPT_FOR_DIGEST
         logger.error(f"Failed to post warning alert. Stdout: {exc.stdout}. Stderr: {exc.stderr}. Exc: {exc}")
+    except subprocess.TimeoutExpired as exc:
+        # Killed mid-send: the post may have landed before the hang, so like
+        # the gateway's no-answer above it counts as sent and is not re-sent.
+        logger.error(
+            f"Alert to '{active_platform}' did not finish in {exc.timeout:g}s and was killed; "
+            "treating it as sent, unconfirmed"
+        )
+        return ALERT_SENT_WITHOUT_THREAD
     except Exception as exc:
         logger.error(f"Failed to post warning alert or parse message_id response: {exc}")
     return None
@@ -5897,7 +5956,9 @@ def _send_to_chat(
             text=True,
             stdin=subprocess.DEVNULL,
             env=_run_env(),
-            timeout=timeout,
+            # Never unbounded. `timeout` alone sets the CLI's wait above, so a
+            # caller that gave none keeps `a2a notify`'s own default wait.
+            timeout=timeout if timeout is not None else chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
         )
     except subprocess.CalledProcessError as exc:
         if chat_notify.outcome_unknown(exc.returncode):
@@ -5910,6 +5971,15 @@ def _send_to_chat(
             return None
         logger.error(f"Failed to post relayed report to {target}. Stderr: {exc.stderr}")
         return None
+    except subprocess.TimeoutExpired as exc:
+        # Killed mid-send: the post may have landed before the hang, so like
+        # the gateway's no-answer above (and _run_alert_send's kill) it counts
+        # as sent, unconfirmed. Logged without the argv, which holds the message.
+        logger.warning(
+            f"Relayed report to {target} did not finish in {exc.timeout:g}s and was killed; "
+            "treating it as sent, unconfirmed"
+        )
+        return thread_id if threaded else ALERT_SENT_WITHOUT_THREAD
     except Exception as exc:
         logger.error(f"Failed to post relayed report to {target}: {exc}")
         return None
@@ -8219,6 +8289,32 @@ def _inject_stall(
             status_code=400,
             detail="a controller-stall record needs `cluster`, `namespace` and at least one entry in `objects`",
         )
+    # A stalled workload whose event incident is open is that incident (#8868):
+    # the event watcher has announced it and its triage is running. The stall
+    # is said in that incident's thread, and the alert names only the objects
+    # no open incident covers; with none left, no alert and no turn.
+    folded = _stall_folds(cluster, namespace, names)
+    if folded:
+        for anchor_session, anchor_names in _stall_fold_threads(folded).items():
+            background_tasks.add_task(_post_stall_update, anchor_session, namespace, anchor_names)
+        names = [name for name in names if name not in folded]
+        if not names:
+            record_intercepted_event(
+                cluster=cluster,
+                namespace=namespace,
+                workload=_stall_names_text(sorted(folded)),
+                object_uid=session_id,
+                object_kind=STALL_LEDGER_OBJECT_KIND,
+                reason=STALL_LEDGER_REASON,
+                message=f"stopped making progress: {_stall_names_text(sorted(folded))}; folded into the open event incident",
+                severity=STALL_SEVERITY_LABEL,
+                occurrences=len(folded),
+                notified=False,
+                session_id=session_id,
+                duplicate_of=min(anchor for anchor, _ in folded.values()),
+            )
+            return {"status": STALL_FOLDED_STATUS}
+        payload = {**payload, "objects": [item for item in payload.get("objects") or [] if not (isinstance(item, dict) and _defang_drift_field(item.get("object")).strip() in folded)]}
     names_text = _stall_names_text(names)
 
     event_row_id = record_intercepted_event(
@@ -8247,6 +8343,126 @@ def _inject_stall(
     return {"status": "injected"}
 
 
+def _stall_fold_key(obj: str) -> tuple[str, str, str] | None:
+    """(kind, a Pod's fold key, the object's own fold key) of a stall object
+    `<Kind>/<name>`, as the event side folds them (_fold_key): a Pod on its
+    controller, a Deployment by its bare name and any other controller as
+    `<Kind>/<name>`; an event on the object itself on its own name. None for a
+    name with no kind."""
+    kind, sep, name = obj.partition("/")
+    if not sep or not kind or not name:
+        return None
+    return kind, (name if kind == DEPLOYMENT_KIND else obj), name
+
+
+def _stall_folds(cluster: str, namespace: str, names: list[str]) -> dict[str, tuple[int, str]]:
+    """The stall objects whose workload has an open event incident (#8868), as
+    {object: (anchor id, anchor session)}.
+
+    An anchor is what `_workload_incident_anchor` takes for one, inside the
+    same window: a row the route admitted, with a `fold_key`: a Pod's that
+    folds on the object as its controller, or an event on the object itself. A stall is a Warning, so it folds into a Warning or a
+    Critical incident alike. Best-effort: a failed read folds nothing, and the
+    stall is alerted as before.
+    """
+    if INCIDENT_WORKLOAD_DEDUP_SECONDS <= 0:
+        return {}
+    folded: dict[str, tuple[int, str]] = {}
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
+            for name in names:
+                key = _stall_fold_key(name)
+                if key is None:
+                    continue
+                kind, pod_key, own_key = key
+                row = conn.execute(
+                    "SELECT id, session_id FROM intercepted_events "
+                    "WHERE cluster = ? AND namespace = ? "
+                    "AND ((object_kind = 'Pod' AND fold_key = ?) OR (object_kind = ? AND fold_key = ?)) "
+                    "AND fold_key != '' "
+                    "AND (notified != 0 OR delivery_error != '') "
+                    "AND created_at >= datetime('now', ?) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (cluster, namespace, pod_key, kind, own_key, f"-{INCIDENT_WORKLOAD_DEDUP_SECONDS} seconds"),
+                ).fetchone()
+                if row:
+                    folded[name] = (int(row[0]), str(row[1] or ""))
+    except Exception as exc:
+        logger.error(f"Failed to look up open incidents for the stall in {namespace}: {exc}")
+        return {}
+    return folded
+
+
+def _stall_fold_threads(folded: dict[str, tuple[int, str]]) -> dict[str, list[str]]:
+    """The folded objects grouped by the session of the incident they folded into."""
+    threads: dict[str, list[str]] = {}
+    for name, (_, session) in sorted(folded.items()):
+        if session:
+            threads.setdefault(session, []).append(name)
+    return threads
+
+
+def _stall_update_text(namespace: str, names: list[str]) -> str:
+    return f"{STALL_UPDATE_EMOJI} Also stopped making progress in `{namespace}`: {_stall_names_text(sorted(names))}"
+
+
+def _post_stall_update(session_id: str, namespace: str, names: list[str], routing: tuple[str, str, str] | None = None) -> None:
+    """One line in the alert's chat thread, in the background; nothing else.
+
+    A reply, never an edit of the alert, for the reason `_inject_followup`
+    gives: the triage holds the alert's update key. Never a card comment: the
+    card is what a triage agent reads, and this line is for people (#8868).
+    `routing` is the session's when the caller has read it already.
+    """
+    text = _stall_update_text(namespace, names)
+    platform, chat_id, thread_id = routing if routing is not None else _lookup_session_routing(session_id)
+    if platform and thread_id and _send_to_chat(platform, text, chat_id, thread_id) is None:
+        logger.error(f"Stall update for session {session_id} did not reach {platform} thread {thread_id}")
+
+
+def _inject_stall_update(
+    session_id: str,
+    payload: Dict[str, Any],
+    background_tasks: BackgroundTasks,
+) -> Dict[str, str]:
+    """The `controller-stall-update` half of `inject_message` (#8868).
+
+    The stall watch sends one on an open episode's session when another object
+    in the namespace stops making progress: the namespace's alert is out, so
+    the object is a line in its thread, not a second alert. No quota, no agent
+    turn, and no text where a model reads it (never the card). With a thread
+    the line goes there in the background, as a follow-up's does; with none (an
+    install with no chat surface), the object is recorded as an unnotified
+    ledger row and nothing else, so the watch is answered and stops retrying.
+    """
+    typed = _stall_raw_name(payload.get("namespace")) and _stall_raw_name(payload.get("cluster"))
+    namespace = _stall_field(payload, "namespace")
+    names = _stall_object_names(_stall_rows(payload))
+    if not (typed and namespace and names):
+        raise HTTPException(
+            status_code=400,
+            detail="a controller-stall-update record needs `cluster`, `namespace` and at least one entry in `objects`",
+        )
+    routing = _lookup_session_routing(session_id)
+    if routing[0] and routing[2]:
+        background_tasks.add_task(_post_stall_update, session_id, namespace, names, routing)
+        return {"status": STALL_UPDATED_STATUS}
+    record_intercepted_event(
+        cluster=_stall_field(payload, "cluster"),
+        namespace=namespace,
+        workload=_stall_names_text(names),
+        object_uid=session_id,
+        object_kind=STALL_LEDGER_OBJECT_KIND,
+        reason=STALL_LEDGER_REASON,
+        message=f"also stopped making progress: {_stall_names_text(names)}; no chat thread to say it in",
+        severity=STALL_SEVERITY_LABEL,
+        occurrences=len(names),
+        notified=False,
+        session_id=session_id,
+    )
+    return {"status": STALL_UPDATED_STATUS}
+
+
 @app.post("/sessions/{session_id}/inject", dependencies=[Depends(verify_api_key)])
 def inject_message(
     session_id: str,
@@ -8262,7 +8478,8 @@ def inject_message(
     audit-log record of a change someone made; a stall producer
     (docs/designs/stall-watch-inject.md) sends `kind: controller-stall` and the
     objects it saw stop making progress. The
-    dispatch is an equality test against `INJECT_KIND_DRIFT`, `INJECT_KIND_STALL`
+    dispatch is an equality test against `INJECT_KIND_DRIFT`, `INJECT_KIND_STALL`,
+    `INJECT_KIND_STALL_UPDATE` (a stall episode's note, #8868)
     and `INJECT_KIND_FOLLOWUP` (the watcher's quiet follow-up, `_inject_followup`),
     so everything else — `k8s-event`, a kind a future producer invents, or no
     kind at all — takes the event path.
@@ -8302,6 +8519,8 @@ def _dispatch_inject(
         return _inject_drift(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_STALL:
         return _inject_stall(session_id, payload, background_tasks)
+    if payload.get("kind") == INJECT_KIND_STALL_UPDATE:
+        return _inject_stall_update(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_FOLLOWUP:
         return _inject_followup(session_id, payload, background_tasks)
 
@@ -9444,6 +9663,11 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
     chat_id, thread_id = body.get("chat_id"), body.get("thread_id")
     if not (chat_id and thread_id):
         raise HTTPException(status_code=400, detail="chat_id, thread_id required")
+    # The fix card's own subscription, sent by the hermes-bridge for a turn on
+    # the A2A gateway; both or neither, so the hold never matches half an address.
+    card_chat_id, card_thread_id = body.get("card_chat_id") or None, body.get("card_thread_id") or None
+    if (card_chat_id is None) != (card_thread_id is None):
+        raise HTTPException(status_code=400, detail="card_chat_id and card_thread_id go together")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
         with conn:
             if not conn.execute(
@@ -9451,8 +9675,9 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
             ).fetchone():
                 raise HTTPException(status_code=404, detail="no incident for thread")
             conn.execute(
-                "INSERT INTO incident_applies (chat_id, thread_id, applied_at) VALUES (?, ?, ?)",
-                (chat_id, thread_id, time.time()),
+                "INSERT INTO incident_applies (chat_id, thread_id, applied_at, card_chat_id, card_thread_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (chat_id, thread_id, time.time(), card_chat_id, card_thread_id),
             )
     return {"status": "recorded"}
 
@@ -9752,8 +9977,11 @@ def list_intercepted_events(
 # The task columns every feed route returns. `updated_at` is the admin
 # console's definition: the most recent of the lifecycle timestamps the row has.
 # `summary` is the latest run's, which is where `kanban_complete(summary=...)`
-# lands; `result` is the task's full report. `{extra}` is where the detail
-# route adds `body`, which the listings leave out to keep a page of them small.
+# lands; `result` is the task's full report. `origin` is the board's stamp of
+# where the card's work came from (KANBAN_TASK_ORIGINS_TABLE), NULL for a card
+# with none. `{extra}` is where the detail route adds `body`, which the
+# listings leave out to keep a page of them small; `_task_feed_select` fills
+# `{origin}` and `{origin_join}`.
 _TASK_FEED_SELECT = """
     SELECT t.id, t.title, t.assignee, t.status, t.priority, t.session_id,{extra}
            t.created_at, t.started_at, t.completed_at,
@@ -9763,9 +9991,21 @@ _TASK_FEED_SELECT = """
            COALESCE(
                (SELECT r.error FROM task_runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1),
                t.last_failure_error
-           ) AS error
-    FROM tasks t
+           ) AS error,
+           {origin} AS origin
+    FROM tasks t{origin_join}
 """
+
+
+def _task_feed_select(conn: sqlite3.Connection, extra: str = "") -> str:
+    """`_TASK_FEED_SELECT` with the origin stamp joined, or a NULL origin on a board
+    that has no stamp table yet (it is created by the first stamp)."""
+    if _has_table(conn, KANBAN_TASK_ORIGINS_TABLE):
+        return _TASK_FEED_SELECT.format(
+            extra=extra, origin="o.origin",
+            origin_join=f" LEFT JOIN {KANBAN_TASK_ORIGINS_TABLE} o ON o.task_id = t.id",
+        )
+    return _TASK_FEED_SELECT.format(extra=extra, origin="NULL", origin_join="")
 
 
 def _read_kanban(read) -> Any:
@@ -9801,7 +10041,7 @@ def _scrub_row_fields(row: Dict[str, Any], fields: tuple[str, ...]) -> Dict[str,
 
 
 def _task_rows(conn: sqlite3.Connection, where: str, params: Sequence[Any], order: str, limit: int) -> Dict[str, Any]:
-    rows = [dict(row) for row in conn.execute(f"{_TASK_FEED_SELECT.format(extra='')} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
+    rows = [dict(row) for row in conn.execute(f"{_task_feed_select(conn)} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
     visible = [_scrub_row_fields(row, _TASK_TEXT_FIELDS) for row in rows[:limit]]
     return {"tasks": visible, "truncated": len(rows) > limit}
 
@@ -10648,7 +10888,7 @@ def get_task(task_id: str) -> Dict[str, Any]:
 
     def read(conn: sqlite3.Connection) -> Dict[str, Any]:
         task = conn.execute(
-            f"{_TASK_FEED_SELECT.format(extra=' t.body,')} WHERE t.id = ?", (task_id,)
+            f"{_task_feed_select(conn, extra=' t.body,')} WHERE t.id = ?", (task_id,)
         ).fetchone()
         if task is None:
             raise HTTPException(status_code=404, detail="no such task")

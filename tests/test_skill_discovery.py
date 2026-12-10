@@ -65,8 +65,8 @@ Scope is this repository's own skills and rules, under `.agents/skills/` and
 `.agents/rules/`. The skills
 baked into the agent images (`agents/<profile>/skills/`) are loaded by Hermes
 from a profile home, not discovered from a checkout.
-`scripts/check_prompt_assets.py` holds their manifests with a line-scanning
-reader, and `tests/test_shipped_skill_frontmatter.py` holds their frontmatter
+`scripts/check_prompt_assets.py` holds their manifests, and the ones here,
+with a line-scanning reader, and `tests/test_shipped_skill_frontmatter.py` holds their frontmatter
 to a YAML parser, which is the loadability check below for the skills that
 ship.
 Nothing reads the frontmatter here: `scripts/generate_docs.py` builds the

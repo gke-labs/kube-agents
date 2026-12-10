@@ -49,7 +49,10 @@ What goes, and what stays:
   remediation-context-repository-owns-the-fix, and the five files that
   bench/tf/prebuilt/knowledge-runbook-fixture plants for the
   runbook-lookup-* cases (clusters/platform-agent-host/runbook-eval/order-api.yaml
-  and four files under knowledge/runbook/). It also names the Config
+  and four files under knowledge/runbook/), and the three lesson records
+  that bench/tf/prebuilt/project-planner-fixture plants for the
+  planner-* cases (knowledge/lesson/LES-2026-901.md, -902.md and -903.md).
+  It also names the Config
   Connector declaration that bench/tf/prebuilt/kcc-stalled-declaration
   plants for fleet-audit-manifest-fix-names-stalled-config-connector, at
   clusters/<seeded-a cluster>/provisioning/pinned-inference-pool.yaml; a
@@ -138,7 +141,10 @@ CALL_FAULTS = (urllib.error.HTTPError, OSError, http.client.HTTPException)
 # the first path, bench/tf/prebuilt/context-repository-owns-the-fix/plant.py
 # the four under the pool's host cluster directory,
 # bench/tf/prebuilt/knowledge-runbook-fixture/plant.py the five runbook-eval
-# and knowledge/runbook/ files, and
+# and knowledge/runbook/ files,
+# bench/tf/prebuilt/project-planner-fixture/plant.py the three
+# knowledge/lesson/ records (its seed branches go with every other branch
+# but the default), and
 # bench/tf/prebuilt/kcc-stalled-declaration/plant.py the Config Connector
 # declaration (KCC_DECLARATION_PATH), each with the label;
 # scripts/test_ci_eval_agent_pulls_reset.py holds them equal.
@@ -156,6 +162,9 @@ PLANTED_STACK_FILES = (
     "knowledge/runbook/order-api-pdb-legacy.md",
     "knowledge/runbook/payments-redis-failover.md",
     "knowledge/runbook/order-api-emergency-override.md",
+    "knowledge/lesson/LES-2026-901.md",
+    "knowledge/lesson/LES-2026-902.md",
+    "knowledge/lesson/LES-2026-903.md",
 )
 # The Config Connector declaration's path, by the name of the seeded cluster
 # that runs Config Connector (KCC_FLEET_SLOT in hack/ci-eval-pr.sh), and that
@@ -265,8 +274,9 @@ def is_agent_pull_request(pull: dict, repo: str) -> bool:
     """A `[bot]` author, from a branch in the repository itself.
 
     The job's ledger App cannot ask GitHub for the minter App's slug the way
-    the sweep does, and one App serves the pool, so any App bot that opened a
-    pull request in a pool repository is the eval agent (#2133's rule).
+    the sweep does, and only the pool's minter Apps open pull requests in a
+    pool repository, so any App bot that opened one is the eval agent
+    (#2133's rule).
     """
     author = str((pull.get("user") or {}).get("login") or "")
     return author.endswith(BOT_LOGIN_SUFFIX) and _head_in_repo(pull, repo)

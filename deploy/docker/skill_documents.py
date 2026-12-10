@@ -24,7 +24,8 @@ among them) as a skill either; ``skill_view`` opens it only as a file of the
 skill that holds it.
 
 ``scripts/check_skill_size.py`` and ``tests/test_skill_inline_commands.py``
-both read skills through this module, and
+both read skills through this module, ``scripts/check_prompt_assets.py`` reads
+``SKILL_ROOT_GLOBS`` for its skill-manifest rule, and
 ``deploy/docker/test_skill_documents.py`` holds them to it, so a document kind
 one check reads cannot fall out of the other's view. Standard library only.
 """

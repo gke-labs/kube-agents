@@ -1,0 +1,8 @@
+{
+  "nodes": 100,
+  "pods": 3000,
+  "namespaces": 20,
+  "services": 100,
+  "events": 5000,
+  "pod_payload_bytes": 49152
+}

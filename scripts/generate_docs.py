@@ -154,6 +154,7 @@ CRD_KINDS: dict[str, Path] = {
     "AgentPlugin": OPERATOR_DOCS_DIR / "agentplugin-fields.md",
     "Tier": OPERATOR_DOCS_DIR / "tier-fields.md",
     "AgentSchedule": OPERATOR_DOCS_DIR / "agentschedule-fields.md",
+    "TeamBinding": OPERATOR_DOCS_DIR / "teambinding-fields.md",
 }
 # The narrative guide each field page points its reader at, as a site route.
 CRD_GUIDES = {
@@ -162,6 +163,7 @@ CRD_GUIDES = {
     "AgentPlugin": "/kube-agents/operator/agentplugin-crd/",
     "Tier": "/kube-agents/operator/tier-crd/",
     "AgentSchedule": "/kube-agents/operator/agentschedule-crd/",
+    "TeamBinding": "/kube-agents/operator/teambinding-crd/",
 }
 CRD_BLOCK_PREFIX = "crd-fields-"
 # Every block read from the operator's Go source, the field pages above and the
@@ -284,6 +286,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "Workloads": [
         "gke-app-onboarding",
         "gke-batch-hpc",
+        "gke-kueue-troubleshooting",
         "gke-workload-scaling",
         "gke-workload-security",
         "gke-workload-troubleshooting",
@@ -312,11 +315,16 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "AI and inference": [
         "gke-ai-troubleshooting-handle-disruption-gpu-tpu",
         "gke-ai-troubleshooting-jobset-interruption",
+        "gke-ai-troubleshooting-node-unresponsive-timeout",
+        "gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
+        "gke-ai-troubleshooting-tpu-metrics-monitoring",
+        "gke-ai-troubleshooting-tpu-partition-overlap",
+        "gke-ai-troubleshooting-tpu-reservation-stockout",
+        "gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
         "gke-ai-troubleshooting-tpu-vbar-oom",
+        "gke-ai-troubleshooting-tpu-vm-repair-stuck",
         "gke-golden-path",
         "gke-inference",
-        "gke-tpu-dynamic-slices-monitoring",
-        "gke-tpu-metrics-monitoring",
     ],
     "Observability": [
         "gke-alert-configuration",

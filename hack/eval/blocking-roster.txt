@@ -63,3 +63,4 @@ monitoring-alert-policy-read
 agent-kanban-smoke
 vcs-spent-branch-reuse
 compliance-rbac-overgrant
+oobe-first-run-audits

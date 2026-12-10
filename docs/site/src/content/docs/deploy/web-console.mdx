@@ -1,16 +1,16 @@
 ---
 title: Web Console
-description: A browser workspace for incident triage and agent chat on installs without Slack or Google Chat, reached through kubectl port-forward.
+description: A browser workspace for incident triage and agent chat on installs without Slack or Google Chat, reached through kubectl port-forward by default.
 sidebar:
   order: 9
 ---
 
 import { Tabs, TabItem } from "@astrojs/starlight/components";
 
-The web console is a browser workspace for reviewing incident triage and talking to the agent inside your cluster. Use it on evaluation clusters, workshops, or environments where Slack or Google Chat is not set up yet. It is off by default and reached over `kubectl port-forward`.
+The web console is a browser workspace for reviewing incident triage and talking to the agent inside your cluster. Use it on evaluation clusters, workshops, or environments where Slack or Google Chat is not set up yet. It is off by default and reached over `kubectl port-forward`, unless the install [opens it to its ingress gateway](#open-it-to-an-ingress-gateway).
 
 :::note
-The web console is distinct from the A2A console, which every install that enforces NetworkPolicy serves without a flag. See [User interfaces](/kube-agents/reference/user-interfaces/) for a comparison of the browser pages.
+The web console is the supported web interface; the A2A console that earlier releases served is removed. See [User interfaces](/kube-agents/reference/user-interfaces/) for a comparison of the browser pages.
 :::
 
 ## Examples in action
@@ -149,7 +149,7 @@ For desktop alerts while the tab is in the background, select **Turn on notifica
 
 Start a thread under **Threads** to ask the Planning Agent questions across your clusters, inspect unhealthy workloads, or trace configuration drift. While a turn runs, the thread streams each reasoning excerpt and tool call live. When the turn finishes, those steps fold into a **Worked for N s · M steps** summary above the reply.
 
-If the Planning Agent delegates work to specialist kanban cards, the console waits up to 15 minutes for those cards to complete and returns the combined report. You can run turns in several threads at once, and local slash commands (`/feedback`, `/feedback summary`, `/help`) still respond while a thread turn is busy. `/feedback summary` prints the install's [usage summary](/kube-agents/concepts/chatops/#feedback-summary), the block the same command posts in chat, without the chat-turns roll-up. It needs the `PlatformAgent` read that `webConsole.environment.enabled` grants; without it the command prints a notice that the summary is unavailable. If you reload the page mid-turn, the console finishes reading the stream in the background so the reply is waiting when you return.
+If the Planning Agent delegates work to specialist kanban cards, the console waits up to 15 minutes for those cards to complete and returns the combined report. You can run turns in several threads at once, and local slash commands (`/feedback`, `/feedback summary`, `/help`) still respond while a thread turn is busy. `/feedback summary` prints the install's [usage summary](/kube-agents/concepts/chatops/#feedback-summary), the block the same command posts in chat, without the gateway's task roll-up. It needs the `PlatformAgent` read that `webConsole.environment.enabled` grants; without it the command prints a notice that the summary is unavailable. If you reload the page mid-turn, the console finishes reading the stream in the background so the reply is waiting when you return.
 
 ![Web console conversation thread and skill catalog drawer](../../../assets/web-console/web-console-chat-skills.png)
 
@@ -185,15 +185,96 @@ When a newer release is available, opening the release badge shows copyable `upg
 
 Select **Feedback** or **Bugs** to draft a bug report, feature request, question, or usage report for `gke-labs/kube-agents`. You can attach anonymized environment counts (versions, rollout dates, and counts of nodes, namespaces, workloads, and pods) with no cluster, project, or workload names.
 
-The attachment also carries the usage, tools and performance sections of the block the chat's [`/feedback summary`](/kube-agents/concepts/chatops/#feedback-summary) prints, read from the `PlatformAgent` status. Those sections hold usage counters, proposal origins, the top tools by tool name, token and spend totals since install, and the agent's and a person's last-active times. Enabled chat interfaces are listed with the versions. Use **Polish title**, **Polish details**, or the full-draft polish button (`Polish everything with <model>`) to tighten your draft through the inference gateway. Bug reports, feature requests, and questions can open a pre-filled GitHub issue; usage reports export as Markdown or email only.
+The attachment also carries the usage, tools and performance sections of the block the chat's [`/feedback summary`](/kube-agents/concepts/chatops/#feedback-summary) prints, read from the `PlatformAgent` status. Those sections hold usage counters, proposal origins, stockout proposal outcomes when present, the top tools by tool name, token and spend totals since install, and the agent's and a person's last-active times. Enabled chat interfaces are listed with the versions. Use **Polish title**, **Polish details**, or the full-draft polish button (`Polish everything with <model>`) to tighten your draft through the inference gateway. Bug reports, feature requests, and questions can open a pre-filled GitHub issue; usage reports export as Markdown or email only.
+
+## Open it to an ingress gateway
+
+The console has no login of its own. With `webConsole.gateway` set, everyone your ingress gateway lets through can drive the agent and change repository and model settings. Set it only when all of the following hold:
+
+- Every route on the ingress gateway that reaches the console's Service signs the person in and admits only the people who should use the console. kube-agents cannot see how your ingress gateway is configured and does not check this. Use an ingress gateway whose routes only your platform team can change.
+- The ingress gateway is not reachable from the internet.
+- The cluster enforces `NetworkPolicy`. On a cluster that does not, every pod reaches the console's port. A plain `helm install` does not check this.
+- The ingress gateway runs as pods in the cluster, and those pods carry the label `kubeagents.x-k8s.io/console-ingress: "true"`. No other pod may carry it. Whoever can create a pod with the label in a namespace you name reaches the console as the ingress gateway does.
+- The ingress gateway serves each listed host over HTTPS on port 443, sends `X-Forwarded-Proto: https`, and passes the `Host` and `Origin` headers on unchanged.
+
+The setting is a chart value, off by default, and the installer has no flag for it. On an `install.sh` install, set it in `TF_VAR_extra_helm_values` in `install.env`, the way [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) shows for another value. On a hand-driven Terraform apply, set it in `extra_helm_values`; on a Helm install, in your values file:
+
+```yaml
+webConsole:
+  enabled: true
+  gateway:
+    hosts:
+      - console.agents.internal.example
+    ingressFrom:
+      - namespace: istio-ingress
+    gatewayAuthenticates: true
+```
+
+All three keys are required, and the render fails on a block that lacks one.
+
+`hosts` lists the names the console answers through the ingress gateway, four at most. Each is one exact lowercase DNS name with no port, wildcard, or trailing dot. A loopback name or an IP address is refused. The console compares the whole `Host` header with the list, so a request whose `Host` carries a port is refused.
+
+`ingressFrom` lists the namespaces your ingress gateway's pods run in, four at most. The console's `NetworkPolicy` then admits pods in those namespaces that carry the label, on port 8080, and still no other pod. The release's own namespace is refused. Check each name: the policy matches a namespace by name, so a name with no namespace behind it admits whoever creates that namespace and a labelled pod in it. Add the label to the ingress gateway's pod template; an Istio ingress gateway's chart takes it as its `labels` value.
+
+`gatewayAuthenticates: true` is your statement that the ingress gateway signs every person in. The chart refuses the block without it and cannot verify it.
+
+The policy admits pods by label and namespace, so an ingress gateway that connects from an address that is not one of its own pods' is not supported. That covers an ingress gateway on the host network and a managed load balancer that reaches pods directly, such as a GKE Gateway with container-native load balancing.
+
+### What the console checks on each request
+
+With the setting on, the console accepts each kind of address only on its own kind of connection. A listed host is answered only when the connection comes from the pod network. `localhost`, `127.0.0.1` and `::1` are answered only on a connection from `127.0.0.1` or `::1`, which is how a port-forward arrives. The port-forward keeps working, and an ingress gateway that rewrites the `Host` header to `localhost` is refused. A mesh sidecar that passes traffic to the console from `127.0.0.1` is not supported, because the console reads that traffic as a port-forward.
+
+On a listed host the console also refuses a request whose last `X-Forwarded-Proto` value is not `https`, and a `POST` whose `Origin` is not `https://` followed by that host. A browser sends that `Origin` by itself. Do not route a listed host on a plain-HTTP listener, other than to redirect to HTTPS. Answers to a listed host through the ingress gateway carry `Strict-Transport-Security` with a `max-age` of one day.
+
+A refusal is HTTP 403 with a message that names what was refused. A request for a host that is not listed gets a message that lists the hosts the console answers.
+
+### Check the ingress gateway's login token
+
+`identityToken` is optional. With it, the console itself checks a signed login token on every request to a listed host, and refuses a request without a valid one whichever route it came by:
+
+```yaml
+webConsole:
+  gateway:
+    identityToken:
+      header: Authorization
+      issuer: https://login.example.com
+      audiences:
+        - kube-agents-console
+      jwksUri: https://login.example.com/.well-known/jwks.json
+      requiredClaims:
+        hd:
+          - example.com
+```
+
+The ingress gateway must pass the token on to the console in the header that `header` names. An Istio ingress gateway removes the token after it checks it unless `forwardOriginalToken` is on. A `Bearer` prefix in the header value is accepted.
+
+The token must be signed with `RS256` or `ES256` by one of the issuer's keys, name the `issuer` and one of the `audiences`, and carry an expiry (`exp`) that has not passed. A not-before time (`nbf`) is checked when the token has one. Both times allow 30 seconds of clock difference. A port-forward is not asked for a token.
+
+Set exactly one of `jwksUri` and `jwks`. With `jwksUri` the console fetches the issuer's keys over HTTPS from its own pod, without following redirects, and fetches them again when a token names a key it does not hold, at most once a minute. With `jwks` you write the issuer's key set document into the setting as one JSON string (`jwks: '{"keys":[...]}'`), the console makes no outgoing call, and you update the setting at every key change. The chart refuses a key set written as YAML, because YAML reads a key's members `n` and `y` as booleans. Each key needs a key id (`kid`), and the token's header must name the key it was signed with by that id.
+
+Set `requiredClaims` when the issuer is a general login system that signs a token for the audience for any of its accounts. Without it the check proves only that the issuer signed the token for one of the audiences, so any account at that issuer passes. `requiredClaims` names claims and the values you accept for each, such as `hd` with your organisation's domain. A token passes when every named claim equals one of its listed values, or is a list with an entry that does. Where the issuer gives out a token for the audience only after its own login for the console, `requiredClaims` is not needed.
+
+A refused token is HTTP 403 with the error `identity_token_refused`. When the console could not read the issuer's keys, the answer is HTTP 503 with `identity_token_unchecked`. Both messages name the setting, and the console never serves a listed host without the check.
+
+### What to expect
+
+The console writes one log line for each request on a listed host: the method, the path, the host, the status and the peer address, and with `identityToken` the token's subject. Each refusal is logged with its reason. Without `identityToken` the console does not know who a request is from, so your ingress gateway's logs are the record of who used it. Port-forward requests are not logged.
+
+The console serves plain HTTP on port 8080, so the hop from the ingress gateway to the console is unencrypted unless your mesh encrypts it.
+
+The console runs as one pod. With the setting on, a change to the block replaces that pod, and the old pod stops before the new one starts, so people using the console are disconnected until it is ready. The pod becomes ready only on an image that reads the setting.
+
+Give the ingress gateway's route a request timeout above 16 minutes: a turn's stream can stay open for 15 minutes and 30 seconds. When the console's own server cannot be reached, a page loaded through the ingress gateway says to ask the install's administrator to check the ingress gateway and the console's host list. When the ingress gateway's login answers in the console's place, as after a lapsed session, the page reloads so the browser goes through the login again.
 
 ## Access control and privacy
 
-The chart exposes the console only as a `ClusterIP` Service and blocks pod-network traffic to the console pod with a `NetworkPolicy`. Apart from its health check, the server refuses HTTP requests whose `Host` header is not `localhost`, `127.0.0.1`, or `::1`, and requires `X-Kube-Agents-Console: 1` plus a matching `Origin` header when present on `POST` routes. Never expose the console through an unauthenticated LoadBalancer, Ingress, or NodePort. The console holds the agent's API key on the server and (when `webConsole.environment.enabled` is true, the default) `get` and `patch` permissions on the `PlatformAgent` resource. Anyone who can reach it can drive the agent and change repository or model settings.
+By default the console is reached through `kubectl port-forward` and no other way. The chart exposes it only as a `ClusterIP` Service and blocks pod-network traffic to the console pod with a `NetworkPolicy`. Apart from its health checks, the server refuses HTTP requests whose `Host` header is not `localhost`, `127.0.0.1`, or `::1`, and requires `X-Kube-Agents-Console: 1` plus a matching `Origin` header when present on `POST` routes.
+
+The one other way in is the `webConsole.gateway` setting, described under [Open it to an ingress gateway](#open-it-to-an-ingress-gateway). Never expose the console through a LoadBalancer, an Ingress, a NodePort, or a route that does not sign people in. The console holds the agent's API key on the server and (when `webConsole.environment.enabled` is true, the default) `get` and `patch` permissions on the `PlatformAgent` resource. Anyone who can reach it can drive the agent and change repository or model settings.
 
 On Kubernetes 1.30 and later, with `admissionPolicy.enabled` (the default), an admission policy holds the console to those settings. It may change only its own annotations and `spec.integration.forges`, `repositories` and `github`, and any other change it makes to the resource is refused. Inside `forges`, it may not change where an existing forge's credential goes or the account it acts as, add a forge with a credential, or change the install's GitHub host. While the resource has a forge the operator refuses, the console may not add, remove or reorder forges until an administrator fixes it.
 
-Because `kubectl port-forward` carries no end-user identity, the console has no login screen and runs every browser turn as the console itself. Access is governed by Kubernetes RBAC: opening the port-forward requires `pods/portforward` on the install namespace, which the built-in `edit` and `admin` roles grant alongside `pods/exec`.
+Because `kubectl port-forward` carries no end-user identity, the console has no login screen and runs every browser turn as the console itself. Port-forward access is governed by Kubernetes RBAC: opening the port-forward requires `pods/portforward` on the install namespace, which the built-in `edit` and `admin` roles grant alongside `pods/exec`. With `webConsole.gateway` set, your ingress gateway also decides who gets in, and every person it admits uses the same console.
 
 Anyone who can open the console can read `# alerts`, `# scheduled`, and threads started in the console, including replies posted to an incident thread from Slack or Google Chat. Conversations started directly in Slack, Google Chat, or the A2A bridge (`a2a-ctx-*`) are listed by title only in the left rail and cannot be opened.
 

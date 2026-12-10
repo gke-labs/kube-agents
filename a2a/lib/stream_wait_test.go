@@ -240,7 +240,7 @@ func TestSubscribeDurable_WaitForStreamSurvivesARebuild(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -259,7 +259,10 @@ func TestSubscribeDurable_WaitForStreamSurvivesARebuild(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "the rebuild to complete with no stream", func() bool { return c.rebuilds.Load() == 1 })
@@ -390,6 +393,8 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	// Past two jetstream API timeouts (5s each) and the window, so attempts
 	// fail on it while the connection reconnects, and the wait would have
 	// ended had they counted.
@@ -413,6 +418,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 	if c.Connected() {
 		t.Fatal("Connected() is true during the outage")
 	}
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	provisionTasksStream(t, clientURL(s2))
@@ -478,7 +484,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageLongerThanTheWindow(t *te
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -497,6 +503,8 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageLongerThanTheWindow(t *te
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
 	time.Sleep(10 * subscribeBindWindow)
 	select {
@@ -504,6 +512,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageLongerThanTheWindow(t *te
 		t.Fatalf("the wait returned during the outage: %v", err)
 	default:
 	}
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "the rebuild to complete with no stream", func() bool { return c.rebuilds.Load() == 1 })

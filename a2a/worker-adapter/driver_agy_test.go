@@ -91,9 +91,6 @@ func TestTheAgyDecoderReadsASuccessfulTurn(t *testing.T) {
 	if u.InputTokens != 7828 || u.OutputTokens != 1 || u.DurationMs != 2349 || u.Model != "model-default" {
 		t.Errorf("usage %+v", u)
 	}
-	if r.Telemetry.hasTotal {
-		t.Error("agy reports no cost, so there must be no running total")
-	}
 }
 
 func TestAnAgyTurnWithDeniedActionsFails(t *testing.T) {
@@ -187,9 +184,6 @@ func TestTheAgyDriverKeepsItsContract(t *testing.T) {
 	}
 	if got := d.WithResume(argv, ""); !slices.Equal(got, argv) {
 		t.Errorf("no session resumes nothing: %v", got)
-	}
-	if _, ok := d.WithDelegateServerEnv(argv, "K", "V"); ok || d.ConfiguresMCP(argv) {
-		t.Error("agy's MCP configuration is #6712's; the driver configures none yet")
 	}
 	if d.ConfigDirEnv("/task/home") != "HOME=/task/home" {
 		t.Errorf("config dir env %q", d.ConfigDirEnv("/task/home"))

@@ -256,7 +256,11 @@ profiles. An `unattended` grant may also bind a `trigger` (`{name, origin, strea
 11/11, #4685): the unattended trigger whose submission the gateway minted it for. `script`, on a
 built-in schedule's run, names the profile script it executes: a label, only on a schedule's
 trigger. The readers accept it; resolving it against a profile allowlist, and writing it, are later
-changes. Only that tier carries one, and a hop carries it unchanged, as it does `profile`. The
+changes. Only that tier carries one, and a hop carries it unchanged, as it does `profile`. A
+`read` profile grant may instead bind a `childScript` (#8282): the one entry of the child profile's
+`spec.scripts` a script child may run. It never sits beside a `trigger` or `interactive`, and a hop
+carries it unchanged. A delegation's child is a fresh root, so it never inherits one; nothing mints
+it yet. The
 dispatcher asks the verb `profile.run` with request fields of its own: `profile`, `tier`, an
 optional `trigger` (the one the submission claims) and the run claims the submission's
 `authority.runClaims` names (`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway
@@ -264,9 +268,19 @@ mints `requester` and `interactive` into the root grant and the block together, 
 default-off `A2A_MINT_RUN_CLAIMS`, and never `interactive` on a profile task's child root), and a
 target scope (`project/P/location/L/cluster/C`, or the install's `namespace/N` for a task with no
 target, never empty). The verifier allows it only when the verb is in the grant's tier set, the
-target is inside the grant's scope, `tier` is the grant's own tier and `profile` is the grant's
+target is inside the grant's scope (and is that scope exactly when the grant's is a project's,
+`project/<id>`, #6667), `tier` is the grant's own tier and `profile` is the grant's
 profile, and `trigger` and each run claim equal the grant's in both directions (a claimed trigger
-the grant lacks, or a grant trigger the request omits, is refused). It answers yes or no, and on a
+the grant lacks, or a grant trigger the request omits, is refused). A target with a
+`namespace/<n>` pair after its first pair, such as `project/P/location/L/cluster/C/namespace/N`,
+must also be the grant's scope exactly, so that a cluster's grant gives a task no namespace that
+the grant itself does not name. The verifier also reads an
+optional `childScript` request field, which the dispatcher sends only from a child submission's
+authority block. It must equal the grant's the same way, with no downgrade, so a grant binding a
+child script is refused until something writes that block key. A permit that compared a named child script says so
+(`childScriptChecked`), and a caller puts the script on a credential only then, since a verifier
+from before the claim permits without comparing it. It answers
+yes or no, and on a
 yes says it compared the run claims (`runClaimsChecked`), so the dispatcher puts them on the task's
 credential only past a verifier that checked them; the dispatcher never reads a tier, a trigger or a
 claim out of the grant. One yes comes without `runClaimsChecked`: a request carrying no run claims
@@ -276,7 +290,7 @@ rolls back past the release that reads them can run one beside a gateway that mi
 there would stop every claimed run, and running without the claims only lowers the task's
 authority. A request carrying some claims that differ from the grant's, or claims the grant lacks,
 is still refused, and so is a claimless request against a grant binding a scheduled run: that
-claim restricts the task rather than granting anything, so it can't be stripped. Any other verb carrying `profile`, `tier`, `trigger` or a run claim is
+claim restricts the task rather than granting anything, so it can't be stripped. Any other verb carrying `profile`, `tier`, `trigger`, `childScript` or a run claim is
 refused rather than having the fields ignored. These refusals are verb refusals, so they keep their
 reasons. That tells the asker which tier and profile the grant carries, which the split above
 allows: the asker is the leaf delegate, already holding the capability.
@@ -701,7 +715,11 @@ principal that is usually not running, so usually nothing presents it. That is a
 topology rather than a property of the design, and it stops being true the moment a delegate
 outlives the request. Do not read it as expiry. **Amended 10/9:** that moment has come. A session
 pod serves every turn of its conversation (#2825), so an earlier turn's root names a principal that
-stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`.
+stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`. **Amended 12/9
+(#8910):** a newly created bucket has a max age, so it no longer keeps every entry. The age is the
+longest an entry can still be used, at least 7 days. It bounds the bucket's size, not a
+capability's life: a root stays a valid parent for that whole window. Do not read it as expiry
+either.
 
 **And "nothing can present it" is the wrong strength** (10/2). The entry's `delegate` is the pod
 name alone. The API server attests the pod UID too, and `a2a/authcallout` requires it to be
@@ -864,9 +882,9 @@ server, and against the shipped render rather than a hand-written config.**
   well-formed capabilities has not been tested, and the tell is a suite where every capability was
   minted by the code under test.
 - **A profile grant cannot be relabelled or repointed:** a child that changes `read` to
-  `unattended`, or changes or drops `profile` or `trigger`, fails resolution; `profile.run` naming
-  another tier, profile or trigger is refused; `profile`, `tier` or `trigger` on any other verb is
-  refused.
+  `unattended`, or changes or drops `profile`, `trigger` or `childScript`, fails resolution;
+  `profile.run` naming another tier, profile, trigger or child script is refused; `profile`, `tier`,
+  `trigger` or `childScript` on any other verb is refused.
 - **Widening is refused:** a child granting a tier or scope its parent does not hold fails
   resolution, whether it widens by one field or replaces the payload wholesale.
 - **A concurrent capability belonging to another request is refused:** one agent is handed two

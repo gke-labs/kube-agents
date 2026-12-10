@@ -392,6 +392,191 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 )
 
 
+# A token a tool wrapped across a line break (#8296, the tool-output side of
+# #8092, under the same rule the answer scrubber takes). The head is a
+# token's prefix and as much of the joiner alphabet as follows it
+# (WRAPPED_TOKEN_HEAD), ending in one of WRAPPED_TOKEN_JOINERS; then a line
+# break, the next line's indent, and the run that starts that line. The head,
+# the break and the run become one REDACTED when:
+# - the run is all its line holds up to the line's end (trailing spaces or
+#   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that blanks
+#   and then a `:` or `=` don't follow. Anything else after the run is the
+#   output's own next line and keeps it: a key and its separator, a quoted
+#   value, a sentence, a command, a URL;
+# - and the head and the run, joined, are one of WRAPPED_TOKEN_SHAPES that runs
+#   on into the run. So a head shorter than its shape's minimum length still
+#   goes, a token already whole on its line keeps the next line, and a prefix
+#   with a word after it ("ya29." then "Thanks") is not a token.
+# A token wrapped more than once goes on past its rest (`_wrapped_chain_end`):
+# while the last run ends in a joiner and is alone on its line, the next line's
+# run is more of the token when it is a rest by the same rule. There is no cap
+# on the number of lines.
+# A token that ends in a letter or digit before the break isn't read as
+# wrapped, since a whole token may end there. The shapes whose alphabet holds
+# no joiner (GitHub's classic tokens, the bare sk- key, an AWS key id) can't
+# be read as wrapped; the header value, a URL's password and the PEM block
+# have forms of their own.
+WRAPPED_TOKEN_JOINERS = "-_."
+WRAPPED_TOKEN_ENDS = ")]}>"
+_WRAPPED_TOKEN_SHAPE_NAMES = (
+    "a fine-grained GitHub token",
+    "a Google API key",
+    "a Google OAuth token",
+    "a provider API key",
+    "a Slack token",
+    "a signed JWT",
+)
+WRAPPED_TOKEN_SHAPES: tuple[re.Pattern[str], ...] = tuple(
+    pattern for name, pattern in CREDENTIAL_SHAPES if name in _WRAPPED_TOKEN_SHAPE_NAMES
+)
+# The head is found by itself and the line after it is read from where the
+# head ends, so a head that isn't followed by a wrap costs no backtracking:
+# a text of many heads with no line break between them is read once. Each
+# head keeps its shape's leading boundary, in the tool-output form.
+# Each head is a lead (the token's prefix, with its shape's leading boundary)
+# and the alphabet that follows it.
+_WRAPPED_TOKEN_LEADS: tuple[tuple[str, str], ...] = (
+    (r"github_pat_", "A-Za-z0-9_"),
+    (r"\bAIza", "0-9A-Za-z_-"),
+    (r"\bya29\.", "0-9A-Za-z_.-"),
+    (r"(?<![\w-])sk-(?:ant|proj|svcacct|admin)-", "A-Za-z0-9_-"),
+    (r"\bxox[abprs]-", "A-Za-z0-9-"),
+    (r"\beyJ", "A-Za-z0-9_.-"),
+)
+# Every head runs on through the whole joiner alphabet, not only its own
+# shape's: the head finds candidates, and `_start_across` checks each shape
+# from where its token starts, so a token glued after a prefix whose own
+# alphabet stops short of it (`AIza-` before a JWT's `.`) is still inside the
+# head that reaches the break.
+_WRAPPED_HEAD_ALPHABET = "A-Za-z0-9_.-"
+WRAPPED_TOKEN_HEAD = re.compile(
+    "|".join(
+        "(?:" + _tool_output_form(re.compile(lead + "[" + _WRAPPED_HEAD_ALPHABET + "]*")).pattern + ")"
+        for lead, _ in _WRAPPED_TOKEN_LEADS
+    )
+)
+WRAPPED_TOKEN_REST = re.compile(r"\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)")
+_BLANKS = " \t"
+
+
+def _wrapped_rest_ends_its_line(text: str, at: int) -> bool:
+    """Whether what follows a wrapped token's rest, from `at`, lets the rest be taken (see WRAPPED_TOKEN_JOINERS)."""
+    end = len(text)
+    i = at
+    while i < end and text[i] in _BLANKS:
+        i += 1
+    if i == end or text[i] in "\r\n":
+        return True
+    if text[at] not in WRAPPED_TOKEN_ENDS:
+        return False
+    i = at
+    while i < end and text[i] in WRAPPED_TOKEN_ENDS:
+        i += 1
+    while i < end and text[i] in _BLANKS:
+        i += 1
+    return i == end or text[i] not in ":="
+
+
+def _wrapped_chain_end(text: str, end: int) -> int:
+    """Where a wrapped token whose rest ends at `end` ends, past any further lines it was wrapped across.
+
+    While the run before `end` ends in a joiner and only blanks follow it to
+    its line's end, the next line's run is taken too if it is a rest by the
+    same rule (`WRAPPED_TOKEN_REST`, `_wrapped_rest_ends_its_line`). No cap:
+    each line taken is consumed, so the work is linear in what is taken.
+
+    What this may swallow: after a wrapped token, a line that is one word
+    ending in a joiner ("pre-", "v1.") is read as more of it, and so is the
+    line after by the same rule, up to the first line that is not one run
+    alone or doesn't end in a joiner; that line, if it is a lone run (a word,
+    a bare key whose separator is on the next line), goes as the token's last
+    part. A false positive redacts text rather than leaking a credential.
+    A value folded at a fixed width (base64 at 64 or 76 characters) breaks
+    wherever the width falls, usually not after a joiner, so it isn't joined.
+    Whether it is a token is decided by the head and its first rest alone
+    (`_wrapped_token_span`), so a token wrapped so narrowly that those two
+    fall short of its shape isn't taken.
+    """
+    while text[end - 1] in WRAPPED_TOKEN_JOINERS:
+        at = end
+        while at < len(text) and text[at] in _BLANKS:
+            at += 1
+        rest = WRAPPED_TOKEN_REST.match(text, at)
+        if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
+            break
+        end = rest.end()
+    return end
+
+
+def _start_across(shape: Any, joined: str, split: int) -> int | None:
+    """Where the first match of `shape` in `joined` that runs from before `split` to past it starts, or None.
+
+    Matches are taken left to right without overlap, as `subn` takes them, so
+    a token whole before `split` is passed over and the search goes on after
+    it. Linear in `joined`: each search starts where the last match ended,
+    and the JWT shape searches in linear time itself (`_JwtShape`).
+    """
+    pos = 0
+    while pos < split:
+        match = shape.search(joined, pos)
+        if match is None or match.start() >= split:
+            return None
+        if match.end() > split:
+            return match.start()
+        pos = max(match.end(), match.start() + 1)
+    return None
+
+
+def _wrapped_token_span(text: str, head: re.Match[str]) -> tuple[int, int] | None:
+    """Where the wrapped token in `head` starts and ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS).
+
+    The head and its first rest decide whether it is a token; the lines it
+    was wrapped across after that are taken by `_wrapped_chain_end`.
+    The token may start after the head does: an earlier prefix glued to it by
+    a joiner (`eyJAAAA.` before a JWT, `AIza-` before a Slack token) starts
+    the head too, and fails its own shape.
+    """
+    if head.end() == head.start() or text[head.end() - 1] not in WRAPPED_TOKEN_JOINERS:
+        return None
+    rest = WRAPPED_TOKEN_REST.match(text, head.end())
+    if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
+        return None
+    joined = head.group(0) + rest.group(1)
+    starts = [
+        start for start in (_start_across(shape, joined, len(head.group(0))) for shape in WRAPPED_TOKEN_SHAPES)
+        if start is not None
+    ]
+    if not starts:
+        return None
+    return head.start() + min(starts), _wrapped_chain_end(text, rest.end())
+
+
+def redact_wrapped_tokens(text: str) -> tuple[str, int]:
+    """Tool output with each wrapped token replaced whole by REDACTED, and the count.
+
+    A head that isn't wrapped leaves its text alone, and the search resumes
+    at its end: the run after it may start the next token.
+    """
+    parts, last, pos, count = [], 0, 0, 0
+    while True:
+        head = WRAPPED_TOKEN_HEAD.search(text, pos)
+        if head is None:
+            break
+        span = _wrapped_token_span(text, head)
+        if span is None:
+            pos = max(head.end(), head.start() + 1)
+            continue
+        start, end = span
+        parts.append(text[last:start])
+        parts.append(REDACTED)
+        last = pos = end
+        count += 1
+    if not count:
+        return text, 0
+    parts.append(text[last:])
+    return "".join(parts), count
+
+
 def _kept_lead(match: re.Match[str]) -> str:
     """The part of a tool-output match that stays: a header's name, or nothing."""
     return match.groupdict().get(KEPT_LEAD_GROUP) or ""
@@ -411,8 +596,12 @@ def redact_counted(text: str) -> tuple[str, int]:
 
 
 def redact_tool_output_counted(text: str) -> tuple[str, int]:
-    """Tool output with every shape, in its tool-output form, replaced by REDACTED, and the count."""
-    total = 0
+    """Tool output with every shape, in its tool-output form, replaced by REDACTED, and the count.
+
+    Wrapped tokens go first, so the single-line shapes don't take a wrapped
+    token's head and leave its rest behind.
+    """
+    text, total = redact_wrapped_tokens(text)
     for pattern in TOOL_OUTPUT_SHAPES:
         text, replaced = pattern.subn(_tool_output_replacement, text)
         total += replaced
@@ -424,13 +613,76 @@ def redact(text: str) -> str:
     return redact_counted(text)[0]
 
 
+# A cut inside a wrapped token's rest (or right after its line break): the
+# text ends in a line break, the next line's indent and the start of a run,
+# and the line before the break ends in a joiner.
+# A cut between a `\r` and its `\n` ends in the `\r`; a bare `\r` is no line
+# break, as for `WRAPPED_TOKEN_REST`.
+_CUT_WRAPPED_REST = re.compile(r"(?:\r?\n[ \t]*(?:[A-Za-z0-9][A-Za-z0-9_.-]*)?|\r)\Z")
+
+
+def _character_set(ranges: str) -> frozenset[str]:
+    """The characters a regex class body such as `A-Za-z0-9_.-` names (a `-` last or first is itself)."""
+    chars: set[str] = set()
+    i = 0
+    while i < len(ranges):
+        if i + 2 < len(ranges) and ranges[i + 1] == "-":
+            chars.update(chr(c) for c in range(ord(ranges[i]), ord(ranges[i + 2]) + 1))
+            i += 3
+        else:
+            chars.add(ranges[i])
+            i += 1
+    return frozenset(chars)
+
+
+_CUT_WRAPPED_LEADS: tuple[tuple[re.Pattern[str], frozenset[str]], ...] = tuple(
+    (_tool_output_form(re.compile(lead)), _character_set(alphabet)) for lead, alphabet in _WRAPPED_TOKEN_LEADS
+)
+
+
+def _cut_wrapped_start(text: str) -> int | None:
+    """Where a wrapped token that a cut left at the end of `text` starts, or None.
+
+    The cut kept the head, its line break and part of the run after it, which
+    `redact_wrapped_tokens` can't read as wrapped (the run doesn't end its
+    line, and the joined value may be short of its shape's minimum) and the
+    single-line `CUT_PREFIX_SHAPES` can't reach (they stop at the break). What
+    goes starts at the earliest lead whose alphabet runs from it to the joiner
+    before the break, so a prefix glued to the token goes with it here, which
+    the uncut pass keeps: a cut text is redacted failing closed, and it goes when the head and the kept run hold at least
+    CUT_BODY_MIN_CHARS characters after the lead. Each lead's run is read back
+    from the break once, so the work is linear in the last line.
+    """
+    tail = _CUT_WRAPPED_REST.search(text, max(0, len(text) - CUT_TAIL_WINDOW_CHARS))
+    if tail is None or tail.start() == 0 or text[tail.start() - 1] not in WRAPPED_TOKEN_JOINERS:
+        return None
+    brk = tail.start()
+    run = len(tail.group(0).lstrip("\r\n \t"))
+    line_start = max(text.rfind("\n", 0, brk) + 1, brk - CUT_TAIL_WINDOW_CHARS)
+    best = None
+    for lead, alphabet in _CUT_WRAPPED_LEADS:
+        run_start = brk
+        while run_start > line_start and text[run_start - 1] in alphabet:
+            run_start -= 1
+        found = lead.search(text, run_start, brk)
+        if found is None or (best is not None and found.start() >= best):
+            continue
+        if brk - found.end() + run >= CUT_BODY_MIN_CHARS:
+            best = found.start()
+    return best
+
+
 def redact_cut_tail(text: str) -> tuple[str, int]:
     """A text a byte cap cut, with a shape's partial start at its end replaced by REDACTED.
 
     Run after `redact_tool_output_counted`, which has already taken every whole shape, so
     what is left at the end is a token the cap cut short of its minimum
-    length. Returns the text and 1 when it replaced a tail, else 0.
+    length, or one the cap cut inside its wrapped rest (`_cut_wrapped_start`).
+    Returns the text and 1 when it replaced a tail, else 0.
     """
+    start = _cut_wrapped_start(text)
+    if start is not None:
+        return text[:start] + REDACTED, 1
     offset = max(0, len(text) - CUT_TAIL_WINDOW_CHARS)
     window = text[offset:]
     for pattern in CUT_PREFIX_SHAPES:

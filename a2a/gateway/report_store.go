@@ -61,6 +61,15 @@ const (
 	// schedule run's: builtin-schedule:<audit id>:<task id>.
 	reportStoreWriterHeader   = "X-Report-Writer"
 	reportStoreWriterSchedule = "builtin-schedule:"
+	// reportStoreCanarySuffix ends a canary schedule's name, and so its
+	// stream: the operator's builtinCanarySuffix
+	// (k8s-operator/internal/controller/platformagent_builtin_schedules.go).
+	// A canary of audit A runs on stream A-canary and its envelope keeps
+	// audit_id A, with shadow and shadow_stream naming the stream.
+	reportStoreCanarySuffix = "-canary"
+	// reportStoreDryRunParameter is the task parameter every canary row
+	// carries, set to "true": the operator's builtinDryRunParameter.
+	reportStoreDryRunParameter = "dry_run"
 )
 
 // storedReport is the report a run wrote to the store.
@@ -80,6 +89,13 @@ type reportStoreReader interface {
 type reportEnvelope struct {
 	AuditID    string `json:"audit_id"`
 	FinishedAt string `json:"finished_at"`
+	// Shadow and ShadowStream are a canary's shadow publish (audit_report.py
+	// report_envelope): audit_id stays the audit, and shadow_stream names
+	// the canary's own stream. They are the body's word, so they only let
+	// envelopeMismatch match a canary's stream that the schedule watch
+	// shows is a built-in dry-run canary of that audit.
+	Shadow       bool   `json:"shadow,omitempty"`
+	ShadowStream string `json:"shadow_stream,omitempty"`
 	// Writer is the broker's stamp of who wrote the envelope, from the
 	// X-Report-Writer response header, not the body: the broker sets it on
 	// each write from the caller it verified (builtin-schedule:<audit
@@ -181,9 +197,15 @@ func readReportStoreToken(path string) (string, error) {
 // to the trailing message. Only a builtin schedule's run reads, by its own
 // stream, and only an envelope the broker stamped as this run's task's is
 // its report (envelopeMismatch).
-func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []any) *storedReport {
+//
+// miss says why there is none when the store answered and holds no report
+// of this run's: none at all, or the envelopeMismatch reason, fixed words
+// only. It is "" when a report was found and when nothing is known: a run
+// that reads no store, or a read that failed. A failed read is not an
+// absence, so the caller never fails a run on one (scheduledCauseNoStoredReport).
+func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []any) (report *storedReport, miss string) {
 	if g.reportStore == nil || ref.TriggerOrigin != lib.TriggerOriginBuiltin || ref.TriggerStream == "" {
-		return nil
+		return nil, ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, reportStoreTimeout)
 	defer cancel()
@@ -191,14 +213,19 @@ func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []an
 	switch {
 	case errors.Is(err, errReportStoreMissing):
 		g.log.Info("scheduled report: none in the store; posting the run's result", logArgs...)
-		return nil
+		return nil, reportStoreNoneMiss
 	case err != nil:
 		g.log.Warn("scheduled report: store read failed; posting the run's result", append(logArgs, "err", err)...)
-		return nil
+		return nil, ""
 	}
 	if why := g.envelopeMismatch(env, ref); why != "" {
 		g.log.Info("scheduled report: stored report is not this run's; posting the run's result", append(logArgs, "why", why)...)
-		return nil
+		if strings.HasSuffix(why, shadowNoScheduleWatch) {
+			// The gateway can't tell whether a shadow envelope is this
+			// canary's without a synced watch: not known absent.
+			return nil, ""
+		}
+		return nil, why
 	}
 	out := &storedReport{Text: env.Report.Text, Silent: env.Report.Silent}
 	if out.Silent && strings.TrimSpace(out.Text) == "" {
@@ -211,17 +238,36 @@ func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []an
 			g.log.Warn("scheduled report: stored card over its cap; posting the text", append(logArgs, "bytes", len(card))...)
 		}
 	}
-	return out
+	return out, ""
 }
+
+// shadowNoScheduleWatch is shadowCanaryMismatch's refusal when no synced
+// schedule watch can check a canary: a refusal for want of knowing, which
+// storedReportFor never reports as a miss.
+const shadowNoScheduleWatch = "a shadow envelope with no schedule watch to check its canary"
+
+// reportStoreNoneMiss is storedReportFor's miss when the store holds no
+// envelope at all for the run's stream.
+const reportStoreNoneMiss = "none in the store"
 
 // envelopeMismatch says why env is not ref's run's report, "" when it is:
 // it must be this audit's, and stamped by the broker as written by this
 // run's own task. latest may still be an earlier run's when this one's
 // store write failed, and an on-demand run of the same audit (the shell, or
 // another task) writes the same stream.
+//
+// A shadow canary's envelope names its audit, not its stream
+// (shadowCanaryMismatch): it is read from the canary's own stream, as every
+// envelope is read from the run's, and the broker's writer stamp below
+// still ties it to this run's task.
 func (g *Gateway) envelopeMismatch(env *reportEnvelope, ref TaskRef) string {
 	if env.AuditID != ref.TriggerStream {
-		return "another audit's envelope"
+		if !env.Shadow {
+			return "another audit's envelope"
+		}
+		if why := g.shadowCanaryMismatch(env, ref); why != "" {
+			return "another audit's envelope: " + why
+		}
 	}
 	if !strings.HasPrefix(env.Writer, reportStoreWriterSchedule) {
 		return "not written by a builtin schedule's run"
@@ -234,6 +280,36 @@ func (g *Gateway) envelopeMismatch(env *reportEnvelope, ref TaskRef) string {
 	}
 	if strings.TrimSpace(env.Report.Text) == "" && !env.Report.Silent {
 		return "an empty report"
+	}
+	return ""
+}
+
+// shadowCanaryMismatch says why env, a shadow envelope whose audit_id is not
+// ref's stream, is not a shadow canary's of that audit, "" when it is: its
+// shadow_stream is ref's stream, that stream is the audit's name with the
+// canary suffix, and the install holds a built-in AgentSchedule of that name
+// with dry_run "true" (the operator renders canary rows, and only it may
+// mark one built-in). A gateway whose schedule watch isn't armed, or hasn't
+// synced, can't tell, and refuses.
+func (g *Gateway) shadowCanaryMismatch(env *reportEnvelope, ref TaskRef) string {
+	if env.ShadowStream != ref.TriggerStream {
+		return "a shadow envelope of another stream"
+	}
+	if env.AuditID == "" || ref.TriggerStream != env.AuditID+reportStoreCanarySuffix {
+		return "a shadow envelope whose stream is not its audit's canary"
+	}
+	if g.schedules == nil || !g.schedules.synced() {
+		return shadowNoScheduleWatch
+	}
+	sched, ok := g.schedules.get(ref.TriggerStream)
+	if !ok {
+		return "a shadow envelope with no AgentSchedule " + ref.TriggerStream
+	}
+	if !sched.Builtin {
+		return "a shadow envelope whose AgentSchedule is not a built-in"
+	}
+	if sched.Parameters[reportStoreDryRunParameter] != "true" {
+		return "a shadow envelope whose AgentSchedule is not a dry run"
 	}
 	return ""
 }

@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""The weekly project review's memory between runs, and the rules its digest keeps.
+
+The project planner's built-in schedule (`project-review`, and its canary) runs
+once a week at the Unattended tier. Between runs it keeps one state record in
+the audit-report store, under its own trigger's stream, through the credential
+broker's report routes. Nothing else writes that stream.
+
+    planner_state.py load
+        Prints the current state (the newest published run's, else the
+        shell's one-time seed), or {} on a first run.
+    planner_state.py window [--config planner.yaml]
+        Prints the stall window in days and, when the file's value was refused,
+        the one note the state keeps about it.
+    planner_state.py fingerprint --items items.json
+        Prints the digest's fingerprint: a hash of its items' refs and
+        standings, never its text.
+    planner_state.py save --file state.json [--digest digest.md]
+        Checks the state and the digest against the rules below, prunes
+        `named`, and writes `state-<task>`, the ring entry and `latest`. With
+        --digest it writes `report-<task>` too. A silent run passes no --digest.
+    planner_state.py proposal --type lesson --id LES-2026-014 --title ... \
+            --source pr:acme/infra#12 --managed acme/infra --project-repo acme/records \
+            --scope-resource Deployment/shop/checkout-api --body-file body.md
+        For a person who asked in chat: prints a proposed record's file, its
+        path and a GitHub new-file link on the project repository. Writes
+        nothing anywhere. Refuses a record that wouldn't pass the source check.
+
+The rules `save` holds, so a run can't break them by wording:
+
+- At most CANDIDATE_CAP candidates newly named per run, and none while
+  UNRECORDED_CAP or more named candidates are still unrecorded.
+- Each candidate the digest names is one line,
+  `- candidate (<label>): <link> <link> ...`, with a label from
+  CANDIDATE_LABELS and full https links. The candidates the digest names are
+  exactly the state's new `named` keys.
+- No proposed record text in the digest.
+- `named` drops an entry when every link in its key is closed (the run lists
+  them in `closed_links`; a merged pull request is closed), or when it's older
+  than NAMED_MAX_AGE_DAYS.
+
+Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
+refusal (the object's `error` says why), 1 on a store that can't answer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+# The worker image's fleet-audit scripts (a2a/Dockerfile.worker): the report
+# store's client and the install's store-key rule. Last, so a test's own path
+# comes first.
+WORKER_REPORT_SCRIPTS = "/opt/kube-agents/scripts/fleet-audit"
+
+STATE_VERSION = 1
+# The labels a candidate fact is named by. Neutral on purpose: a label says
+# what kind of evidence there is, never what the proposed record would claim.
+CANDIDATE_LABELS = (
+    "repeated incident with a merged fix",
+    "review comment stating a rule",
+)
+CANDIDATE_CAP = 3
+UNRECORDED_CAP = 5
+NAMED_MAX_AGE_DAYS = 90
+REPORTED_MAX_AGE_DAYS = 90
+
+# The stall window: an item counts as stalled after this many days with no
+# activity. planner.yaml at the project repository's root may set it.
+STALL_DAYS_DEFAULT = 30
+STALL_DAYS_MAX = 365
+CONFIG_KEY = "stall_days"
+CONFIG_NOTE = "planner.yaml's stall_days was not an integer from 0 to 365; the review used 30"
+
+# The digest stays a chat message.
+DIGEST_MAX_BYTES = 4096
+STATE_MAX_BYTES = 1 << 20
+SILENT = "[SILENT]"
+
+LINK_RE = re.compile(r"\Ahttps://[^\s/]+/[^\s]+\Z")
+CANDIDATE_LINE_RE = re.compile(r"^- candidate \((?P<label>[^)]*)\):(?P<links>.*)$")
+TIME_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\Z")
+FINGERPRINT_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+# Text only a proposed record carries: its frontmatter.
+PROPOSED_TEXT_RE = re.compile(r"(?im)^\s*(?:---\s*$|status:\s*proposed\b|type:\s*(?:decision|lesson|incident)\b)")
+
+RING_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
+STATE_KEYS = {"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "closed_links"}
+
+
+class Refused(Exception):
+    """The run asked for something the rules don't allow. Exit 2."""
+
+
+class StoreError(Exception):
+    """The store couldn't answer. Exit 1."""
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def fmt_time(when: datetime) -> str:
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(text: Any) -> datetime | None:
+    if not isinstance(text, str) or not TIME_RE.match(text):
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+# --- the stall window ---------------------------------------------------------
+
+
+def stall_days(config_text: str | None) -> tuple[int, str | None]:
+    """The window from planner.yaml's text (None: no file, or no project repo), and the note when refused.
+
+    Only `stall_days: <integer 0-365>` on a line of its own is read; the file
+    is otherwise free. Anything else is the default, with a note.
+    """
+    if config_text is None:
+        return STALL_DAYS_DEFAULT, None
+    values = [m.group(1) for m in re.finditer(rf"(?m)^{CONFIG_KEY}:[ \t]*(\S*)[ \t]*(?:#.*)?$", config_text)]
+    if not values:
+        return STALL_DAYS_DEFAULT, None
+    if len(values) == 1 and re.fullmatch(r"\d{1,3}", values[0]) and int(values[0]) <= STALL_DAYS_MAX:
+        return int(values[0]), None
+    return STALL_DAYS_DEFAULT, CONFIG_NOTE
+
+
+def is_stalled(last_activity: datetime, now: datetime, days: int) -> bool:
+    """Whether an item quiet since ``last_activity`` is stalled at ``now``: ``days`` full days or more."""
+    return now - last_activity >= timedelta(days=days)
+
+
+# --- the digest -----------------------------------------------------------------
+
+
+def fingerprint(items: list[dict]) -> str:
+    """A hash of the items' refs and standings, in no particular order."""
+    lines = sorted(f"{item.get('ref', '')}\t{item.get('standing', '')}" for item in items)
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def candidate_key(links: list[str]) -> str:
+    return " ".join(sorted(links))
+
+
+def digest_candidates(digest: str) -> list[tuple[str, str]]:
+    """Each candidate line's (label, key). Refuses a malformed line, an unknown label or a bad link."""
+    found = []
+    for line in digest.splitlines():
+        match = CANDIDATE_LINE_RE.match(line)
+        if not match:
+            if line.lower().lstrip("-* ").startswith("candidate"):
+                raise Refused(f"a candidate line must read `- candidate (<label>): <links>`: {line[:120]!r}")
+            continue
+        label = match.group("label")
+        if label not in CANDIDATE_LABELS:
+            raise Refused(f"candidate label {label!r} is not one of {list(CANDIDATE_LABELS)}")
+        links = match.group("links").split()
+        if not links or not all(LINK_RE.match(link) for link in links):
+            raise Refused(f"a candidate is named by full https links only: {line[:120]!r}")
+        if len(set(links)) != len(links):
+            raise Refused(f"a candidate names a link twice: {line[:120]!r}")
+        found.append((label, candidate_key(links)))
+    return found
+
+
+def check_digest(digest: str) -> None:
+    if digest.strip() == SILENT:
+        raise Refused("a silent run passes no --digest")
+    if not digest.strip():
+        raise Refused("the digest is empty")
+    if len(digest.encode("utf-8")) > DIGEST_MAX_BYTES:
+        raise Refused(f"the digest is over {DIGEST_MAX_BYTES} bytes; it's a chat message")
+    if PROPOSED_TEXT_RE.search(digest):
+        raise Refused("the digest carries proposed record text; name a candidate by its links and label only")
+
+
+# --- the state --------------------------------------------------------------------
+
+
+def check_state(state: Any) -> dict:
+    """The state as `save` was given it, checked. Refuses any other shape."""
+    if not isinstance(state, dict):
+        raise Refused("the state is not a JSON object")
+    unknown = set(state) - STATE_KEYS
+    if unknown:
+        raise Refused(f"unknown state keys: {sorted(unknown)}")
+    if state.get("v") != STATE_VERSION:
+        raise Refused(f"the state's v must be {STATE_VERSION}")
+    if parse_time(state.get("window_end")) is None:
+        raise Refused("window_end must be an RFC 3339 UTC time ending in Z")
+    if not isinstance(state.get("digest_fingerprint"), str) or not FINGERPRINT_RE.match(state["digest_fingerprint"]):
+        raise Refused("digest_fingerprint must be the fingerprint subcommand's hex")
+    for field in ("reported", "named"):
+        table = state.get(field, {})
+        if not isinstance(table, dict) or not all(isinstance(k, str) and parse_time(v) for k, v in table.items()):
+            raise Refused(f"{field} maps each ref to an RFC 3339 UTC time ending in Z")
+    for key in state.get("named", {}):
+        links = key.split(" ")
+        if not all(LINK_RE.match(link) for link in links) or key != candidate_key(links) or len(set(links)) != len(links):
+            raise Refused(f"a named key is its links, sorted, joined by one space: {key[:120]!r}")
+    closed = state.get("closed_links", [])
+    if not isinstance(closed, list) or not all(isinstance(link, str) for link in closed):
+        raise Refused("closed_links is a list of links")
+    note = state.get("config_note")
+    if note is not None and note != CONFIG_NOTE:
+        raise Refused("config_note is only ever the window subcommand's note")
+    return state
+
+
+def prune(table: dict, closed: set[str], now: datetime, max_age_days: int, by_links: bool) -> dict:
+    kept = {}
+    for key, when in table.items():
+        first = parse_time(when)
+        if first is None or now - first > timedelta(days=max_age_days):
+            continue
+        refs = key.split(" ") if by_links else [key]
+        if all(ref in closed for ref in refs):
+            continue
+        kept[key] = when
+    return kept
+
+
+def next_state(previous: dict, given: dict, digest: str | None, now: datetime) -> dict:
+    """The state to save: ``given`` checked against ``previous`` and the digest, pruned. Refuses on a broken rule."""
+    given = check_state(given)
+    closed = set(given.get("closed_links", []))
+    before = prune(previous.get("named", {}) if isinstance(previous.get("named"), dict) else {}, closed, now, NAMED_MAX_AGE_DAYS, True)
+    named = prune(given.get("named", {}), closed, now, NAMED_MAX_AGE_DAYS, True)
+    new = sorted(set(named) - set(before))
+    if new and len(before) >= UNRECORDED_CAP:
+        raise Refused(f"{len(before)} named candidates are still unrecorded; none may be named until fewer than {UNRECORDED_CAP} are")
+    if len(new) > CANDIDATE_CAP:
+        raise Refused(f"{len(new)} candidates newly named; at most {CANDIDATE_CAP} per run")
+    for key in new:
+        if parse_time(named[key]) is None or abs(parse_time(named[key]) - now) > timedelta(days=1):
+            raise Refused(f"a newly named candidate is stamped with this run's time: {key[:120]!r}")
+    if digest is None:
+        if new:
+            raise Refused("a silent run names no candidate")
+    else:
+        check_digest(digest)
+        in_digest = digest_candidates(digest)
+        keys = [key for _, key in in_digest]
+        if len(set(keys)) != len(keys):
+            raise Refused("the digest names a candidate twice")
+        if sorted(keys) != new:
+            raise Refused("the candidates the digest names must be exactly the state's newly named ones")
+    out = {key: value for key, value in given.items() if key != "closed_links"}
+    out["named"] = named
+    out["reported"] = prune(given.get("reported", {}), closed, now, REPORTED_MAX_AGE_DAYS, False)
+    data = record_bytes(out)
+    if len(data) > STATE_MAX_BYTES:
+        raise Refused(f"the state is over {STATE_MAX_BYTES} bytes")
+    return out
+
+
+def record_bytes(doc: dict) -> bytes:
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+# --- a proposed record, for a person to commit ------------------------------------
+#
+# Brian's call on the chat path (12-07): no agent write. Asked in chat, the
+# planner replies with the ready-to-commit record file, its path, and a link to
+# GitHub's new-file page on the project repository. The person opens the pull
+# request, and a person merges it.
+
+# The record source grammar, as a2a/memory/types.go and decision_memory.py read
+# it (a2a/memory/testdata/record_sources.json holds the three to the same
+# cases): a closed set of types, each ref parsed whole.
+SOURCE_TYPES = ("pr", "issue", "incident")
+SOURCE_FORGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*")
+SOURCE_INCIDENT_REF = re.compile(
+    r"[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/"
+    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
+)
+# Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
+_GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
+REFUSAL_NO_SOURCE = "no-source"
+REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
+REFUSAL_UNPARSEABLE = "unparseable-ref"
+REFUSAL_NOT_MANAGED = "repo-not-managed"
+
+RECORD_KINDS = {"lesson": "LES", "decision": "DEC"}
+RECORD_ID_RE = re.compile(r"\A(?P<prefix>LES|DEC)-\d{4}-\d{3,4}\Z")
+REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+BRANCH_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
+TITLE_MAX = 120
+BODY_MAX_BYTES = 8192
+# Browsers and GitHub take URLs well past this; past it, the person pastes the file.
+NEW_FILE_URL_MAX = 8000
+# The record format's scope (decision_memory.py: an unscoped record never matches).
+SCOPE_KEYS = ("resources", "paths", "checks")
+SCOPE_VALUE_RE = re.compile(r"\A[^\s\x00-\x1f]{1,200}\Z")
+
+
+def source_refusal(source: Any, managed: frozenset[str]) -> str:
+    """The named refusal for one `{type, ref}` source, or "" when it stands."""
+    if not isinstance(source, dict):
+        return REFUSAL_UNKNOWN_TYPE
+    kind = _GO_EDGE_SPACE.sub("", source.get("type")) if isinstance(source.get("type"), str) else ""
+    ref = _GO_EDGE_SPACE.sub("", source.get("ref")) if isinstance(source.get("ref"), str) else ""
+    if kind not in SOURCE_TYPES:
+        return REFUSAL_UNKNOWN_TYPE
+    if kind == "incident":
+        return "" if SOURCE_INCIDENT_REF.fullmatch(ref) else REFUSAL_UNPARSEABLE
+    if not SOURCE_FORGE_REF.fullmatch(ref):
+        return REFUSAL_UNPARSEABLE
+    return "" if ref.split("#", 1)[0].lower() in managed else REFUSAL_NOT_MANAGED
+
+
+def sources_refusal(sources: list, managed: frozenset[str]) -> str:
+    if not sources:
+        return REFUSAL_NO_SOURCE
+    for source in sources:
+        refusal = source_refusal(source, managed)
+        if refusal:
+            return refusal
+    return ""
+
+
+def parse_source_arg(text: str) -> dict:
+    kind, sep, ref = text.partition(":")
+    if not sep:
+        raise Refused(f"--source is <type>:<ref>, e.g. pr:acme/infra#12: {text!r}")
+    return {"type": kind, "ref": ref}
+
+
+def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed: list[str], project_repo: str,
+             branch: str, body: str, today: str, scope: dict[str, list[str]] | None = None) -> dict:
+    """The record file, its path and the new-file link. Refuses a record that wouldn't pass the source check."""
+    if kind not in RECORD_KINDS:
+        raise Refused(f"--type is one of {sorted(RECORD_KINDS)}")
+    match = RECORD_ID_RE.match(record_id)
+    if not match or match.group("prefix") != RECORD_KINDS[kind]:
+        raise Refused(f"a {kind} record's id is {RECORD_KINDS[kind]}-YYYY-NNN: {record_id!r}")
+    if not title.strip() or len(title) > TITLE_MAX or "\n" in title or "\r" in title:
+        raise Refused(f"the title is one line of at most {TITLE_MAX} characters")
+    if not REPO_RE.match(project_repo):
+        raise Refused(f"--project-repo is owner/name: {project_repo!r}")
+    if not BRANCH_RE.match(branch) or ".." in branch:
+        raise Refused(f"--branch is a branch name: {branch!r}")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
+        raise Refused("--date is YYYY-MM-DD")
+    allowed = frozenset(repo.lower() for repo in managed)
+    refusal = sources_refusal(sources, allowed)
+    if refusal:
+        raise Refused(f"the record would fail the source check ({refusal}); every source must be a pr, issue or incident this install can see")
+    if len(body.encode("utf-8")) > BODY_MAX_BYTES:
+        raise Refused(f"the body is over {BODY_MAX_BYTES} bytes")
+    if re.search(r"(?m)^---\s*$", body):
+        raise Refused("the body carries a frontmatter fence; the script writes the frontmatter")
+    scope = {key: [v for v in values if v] for key, values in (scope or {}).items() if key in SCOPE_KEYS}
+    if not any(scope.values()):
+        raise Refused("a record needs a scope: at least one --scope-resource, --scope-path or --scope-check")
+    for values in scope.values():
+        for value in values:
+            if not SCOPE_VALUE_RE.match(value):
+                raise Refused(f"a scope entry is one token of at most 200 characters: {value[:80]!r}")
+    lines = ["---", f"type: {kind}", f"id: {record_id}", f"title: {json.dumps(title.strip())}", "status: proposed",
+             f"date: {today}", "scope:"]
+    for key in SCOPE_KEYS:
+        if scope.get(key):
+            lines.append(f"  {key}:")
+            lines += [f"    - {json.dumps(value)}" for value in scope[key]]
+    lines.append("sources:")
+    for source in sources:
+        lines += [f"  - type: {_GO_EDGE_SPACE.sub('', source['type'])}", f"    ref: {_GO_EDGE_SPACE.sub('', source['ref'])}"]
+    text = "\n".join(lines) + "\n---\n\n" + body.strip() + "\n"
+    path = f"knowledge/{kind}/{record_id}.md"
+    from urllib.parse import quote  # noqa: PLC0415 -- only this subcommand needs it
+
+    base = f"https://github.com/{project_repo}/new/{quote(branch, safe='/')}?filename={quote(path, safe='/')}"
+    link = f"{base}&value={quote(text, safe='')}"
+    with_file = len(link) <= NEW_FILE_URL_MAX
+    return {"path": path, "file": text, "link": link if with_file else base, "link_has_file": with_file}
+
+
+# --- the store --------------------------------------------------------------------
+
+
+def _report_status():
+    if WORKER_REPORT_SCRIPTS not in sys.path:
+        sys.path.append(WORKER_REPORT_SCRIPTS)
+    import report_status  # noqa: PLC0415 -- the worker image's, found above
+
+    return report_status
+
+
+class Store:
+    """This run's stream in the broker's audit-report store."""
+
+    def __init__(self, client: Any, stream: str, repo: str, run: str | None, errors: tuple = ()):
+        self.client, self.stream, self.repo, self.run, self.errors = client, stream, repo, run, errors
+
+    def current(self) -> dict:
+        rs = _report_status()
+        try:
+            found = rs.current_run_record(self.client, rs.STATE_RECORD_PREFIX, self.stream, self.repo)
+        except (*self.errors, ValueError) as exc:
+            raise StoreError(f"the review's state could not be read: {exc}") from None
+        if found is None:
+            return {}
+        run, data = found
+        try:
+            state = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise StoreError(f"state-{run} is not JSON") from None
+        if not isinstance(state, dict) or state.get("v") != STATE_VERSION:
+            raise StoreError(f"state-{run} is not a version-{STATE_VERSION} state")
+        # The store's own field (every run record names its run), not the review's.
+        state.pop("run_id", None)
+        return state
+
+    def save(self, state: dict, digest: str | None, now: datetime) -> list[str]:
+        rs = _report_status()
+        if not self.run:
+            raise StoreError("this run has no task id to name its records by")
+        # The ring's name for a run (audit_report_store.py: REPORT_STAMP_FORMAT); the store refuses any other.
+        stamp = now.strftime(RING_STAMP_FORMAT)
+        envelope = {
+            "audit_id": self.stream,
+            "repo": self.repo,
+            "finished_at": fmt_time(now),
+            "status": "ok",
+            "silent_ok": digest is None,
+            "digest_fingerprint": state["digest_fingerprint"],
+        }
+        # The store takes a run record only when its run_id is the record's run.
+        writes = [(rs.STATE_RECORD_PREFIX, record_bytes({**state, "run_id": self.run}))]
+        if digest is not None:
+            writes.append(
+                (rs.REPORT_RECORD_PREFIX, record_bytes({"version": STATE_VERSION, "run_id": self.run, "digest": digest}))
+            )
+        written = []
+        try:
+            for prefix, data in writes:
+                self.client.write_run_record(prefix, self.stream, self.repo, self.run, data)
+                written.append(prefix + self.run)
+            text = json.dumps(envelope, indent=2, sort_keys=True) + "\n"
+            # The ring entry publishes the run: only then does the next run read this state.
+            self.client.write_run(self.stream, self.repo, f"{stamp}.json", text.encode("utf-8"))
+            written.append(f"{stamp}.json")
+            self.client.write_latest(self.stream, self.repo, text.encode("utf-8"))
+            written.append("latest")
+        except (*self.errors, ValueError) as exc:
+            raise StoreError(f"the store refused a write after {written or 'none'}: {exc}") from None
+        return written
+
+
+def open_store() -> Store:
+    """This pod's run in the broker store: its task, its trigger's stream, the install's key."""
+    rs = _report_status()
+    run = rs.task_id_from_credential()
+    stream = rs.task_trigger_stream()
+    if not run or not stream:
+        raise StoreError("no scheduled task: the review's state is kept only by its built-in schedule's run")
+    store, _ = rs.select_report_store(None)
+    if not isinstance(store, rs.BrokerReportStore):
+        raise StoreError("the audit-report store is not the broker's on this worker")
+    import audit_report  # noqa: PLC0415 -- the worker image's, beside report_status
+
+    try:
+        repo = audit_report.shadow_store_repo(stream)
+    except Exception as exc:  # noqa: BLE001 -- any refusal to name the key stops the save with one line
+        raise StoreError(f"the install's report-store key could not be read: {exc}") from None
+    return Store(store, stream, repo, run, (rs.ReportStoreError,))
+
+
+# --- the command line -------------------------------------------------------------
+
+
+def _read(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused(f"{path} could not be read: {exc}") from None
+
+
+def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now) -> tuple[int, dict]:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("load")
+    window = commands.add_parser("window")
+    window.add_argument("--config")
+    fp = commands.add_parser("fingerprint")
+    fp.add_argument("--items", required=True)
+    save = commands.add_parser("save")
+    save.add_argument("--file", required=True)
+    save.add_argument("--digest")
+    prop = commands.add_parser("proposal")
+    prop.add_argument("--type", required=True, dest="kind")
+    prop.add_argument("--id", required=True, dest="record_id")
+    prop.add_argument("--title", required=True)
+    prop.add_argument("--source", action="append", default=[])
+    prop.add_argument("--managed", action="append", default=[])
+    prop.add_argument("--project-repo", required=True)
+    prop.add_argument("--branch", default="main")
+    prop.add_argument("--body-file", required=True)
+    prop.add_argument("--date")
+    prop.add_argument("--scope-resource", action="append", default=[])
+    prop.add_argument("--scope-path", action="append", default=[])
+    prop.add_argument("--scope-check", action="append", default=[])
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "proposal":
+            sources = [parse_source_arg(text) for text in args.source]
+            return 0, proposal(args.kind, args.record_id, args.title, sources, args.managed, args.project_repo,
+                               args.branch, _read(args.body_file), args.date or now().strftime("%Y-%m-%d"),
+                               {"resources": args.scope_resource, "paths": args.scope_path, "checks": args.scope_check})
+        if args.command == "window":
+            text = _read(args.config) if args.config and os.path.exists(args.config) else None
+            days, note = stall_days(text)
+            return 0, {"stall_days": days, "config_note": note}
+        if args.command == "fingerprint":
+            items = json.loads(_read(args.items))
+            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                raise Refused("--items is a JSON list of {ref, standing} objects")
+            return 0, {"digest_fingerprint": fingerprint(items)}
+        store = store_factory()
+        if args.command == "load":
+            return 0, store.current()
+        try:
+            given = json.loads(_read(args.file))
+        except ValueError:
+            raise Refused(f"{args.file} is not JSON") from None
+        digest = _read(args.digest) if args.digest else None
+        when = now()
+        state = next_state(store.current(), given, digest, when)
+        return 0, {"saved": store.save(state, digest, when), "named": len(state["named"])}
+    except Refused as exc:
+        return 2, {"error": str(exc)}
+    except StoreError as exc:
+        return 1, {"error": str(exc)}
+
+
+def main() -> int:
+    code, out = run()
+    print(json.dumps(out, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

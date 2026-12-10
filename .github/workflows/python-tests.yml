@@ -76,11 +76,11 @@ jobs:
   #
   # The sweep runs as five shards on five runners (`test-shard`), and `test`
   # joins their coverage and carries the required check's name. On three
-  # runners the slowest shard's sweep took 10 to 14 minutes on 2026-12-04,
-  # while the longest single file takes about six; five shards of about equal
-  # time come out near that file's length, and a sixth gains nothing until the
-  # file is shorter. The Makefile's PYTHON_TEST_SHARD says how a shard picks
-  # its files.
+  # runners the slowest shard's sweep took 10 to 14 minutes on 2026-12-04.
+  # On 2026-12-09 the recorded durations predict a little over six minutes
+  # for each of five shards, and the longest single file takes about five, so
+  # a sixth shard would still save about a minute for one more runner. The
+  # Makefile's PYTHON_TEST_SHARD says how a shard picks its files.
   test-shard:
     name: Run Python Unit Tests (shard ${{ matrix.shard }}/5)
     # Pinned, not ubuntu-latest: on 2026-10-26 ubuntu-latest moved to 26.04,
@@ -529,9 +529,10 @@ jobs:
   # unittest discovery `make test-python` uses -- it sat outside every glob and
   # had never once run in CI. Installing bench/ resolves devops-bench from the
   # git SHA pinned in bench/pyproject.toml. The required join above needs this
-  # job, so a red here holds the merge. Its runs on main took 12-15 minutes in
-  # December 2026, so 15 minutes cancelled it on busy runners (#8111); 25 leaves
-  # room until the bench tests are sharded or made faster.
+  # job, so a red here holds the merge. In one process its runs on main took
+  # 12-15 minutes in December 2026, so 15 minutes cancelled it on busy runners
+  # (#8111). `make test-bench` now spreads the suite over the runner's cores
+  # with pytest-xdist; the 25 stays until main's runs show what that takes.
   bench-tests:
     name: Run Bench Harness Tests
     runs-on: ubuntu-24.04 # pinned, as the test-shard job above says

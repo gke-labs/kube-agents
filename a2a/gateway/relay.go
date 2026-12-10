@@ -126,6 +126,8 @@ var reasonSentences = map[string]string{
 	"script-timeout": "the scheduled script ran past its time limit and was stopped",
 	// A script-run task naming a script its profile doesn't list (#5622).
 	"script-not-allowed": "this agent isn't set up to run the script this schedule asked for, so it didn't run; whoever manages this agent can allow the script, or change the schedule",
+	// A model turn sent to a profile that runs scripts alone (#5622).
+	"scripts-only": "this agent runs scheduled scripts only, so it didn't take this request; ask another agent",
 	// The agent ran and produced no answer.
 	"hermes-exited-nonzero":         "the agent stopped with an error before it answered",
 	"stream-ended-without-result":   "the agent stopped before it produced an answer",
@@ -205,9 +207,13 @@ const relayStopDrainTimeout = 15 * time.Second
 // is cache: a gateway restart loses it, and the terminal path falls back to
 // a stream replay to recover the result — the stream is the record.
 type relayState struct {
-	state    lib.TaskState
-	progress string
-	result   []lib.Part
+	// holdNoticeShown is the dispatcher's hold notice already shown for
+	// the task (#4362), so a repeat (the dispatcher restarting, or holding
+	// the task again later) isn't shown again.
+	holdNoticeShown bool
+	state           lib.TaskState
+	progress        string
+	result          []lib.Part
 	// lastLine is the rolling line as last rendered, so a display mode that
 	// drops the narration does not burn a backend edit per progress artifact
 	// re-rendering an unchanged line.
@@ -801,7 +807,16 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 			}
 			return
 		}
-		g.log.Error("relay: session record write failed", "session", rec.Key, "err", err)
+		if errors.Is(err, ErrRecordChanged) {
+			// The record changed after this batch read it (#8831): another
+			// writer, or a copy older than this process's last write. The
+			// newer record stands; this batch's changes to it are not
+			// stored. The batch can't render again on the newer record: its
+			// posts are out, and a terminal has retired its task's route.
+			g.log.Error("relay: record changed since the batch read it; the newer record kept, this batch's changes to it not stored", "session", rec.Key, "err", err)
+		} else {
+			g.log.Error("relay: session record write failed", "session", rec.Key, "err", err)
+		}
 	}
 	// Rendered, so acked whatever the write did: the posts are out, and a
 	// redelivery would make them again.
@@ -993,6 +1008,14 @@ func (g *Gateway) dropCanceledWrite(rec *SessionRecord, taskID, what string) {
 }
 
 func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate, source TerminalSource, render bool, try terminalTry) (redeliver bool) {
+	// A non-final status on the supervisor subject is the dispatcher's hold
+	// notice, the only one the subject's agreement lets through
+	// (lib.IsDispatcherHoldNotice, #4362). It says the task is queued, so it
+	// moves neither the task's state nor its line.
+	if !s.Final && source == TerminalFromSupervisor {
+		g.applyHoldNotice(rec, rs, taskID, s)
+		return false
+	}
 	rs.state = s.Status.State
 	switch {
 	case s.Final:
@@ -1025,6 +1048,21 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 		if s.Status.Message != nil {
 			if n, ok := lib.SteerNoticeOf(s.Status.Message.Parts); ok {
 				g.applySteerNotice(rec, rs, taskID, n)
+			} else if w, ok := lib.ChildWaitOf(s.Status.Message.Parts); ok && w.Closed {
+				// The task stopped waiting on that round: a child of it that
+				// ends later is one it drops, so its answer posts to the room
+				// (profileParentWaitsOn). The status has no text to post.
+				rec.markWaitClosed(taskID, roundOf(w.Round))
+				g.log.Info("profile task closed its wait on its delegated tasks", "taskId", taskID, "round", roundOf(w.Round))
+			} else if ok {
+				// A task waiting open on its delegated tasks is not posted
+				// (#7904): the wait shows on the status line of the task it
+				// waits on, the child's, which holds the conversation and reads
+				// "(delegated to <profile>)" while it runs. A post saying
+				// "waiting" would read as stale once the answer lands. Nothing
+				// is put on the waiting task's own line either: it is not drawn
+				// while the child holds the conversation, and it would come
+				// back stale after the hand-over.
 			} else if note := joinTextParts(s.Status.Message.Parts); note != "" {
 				g.post(rec.Key, "ℹ️ "+note)
 			}
@@ -1034,6 +1072,59 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 		}
 	}
 	return false
+}
+
+// applyHoldNotice puts the dispatcher's hold notice, in its own words, on
+// the task's status line, as showBusy puts the gateway's busy notice there:
+// an edit of the line while it is still submitted, which
+// relayState.busyShown then keeps the relay's own submitted render from
+// replacing, and a post only for a turn with no line to edit. The task's
+// start replaces it as it replaces the placeholder. It is shown once per
+// task for this gateway process: a dispatcher that restarts mid-hold, or
+// holds the task again later, may send it again, and the room has already
+// been told. The mark is in memory,
+// so a repeat after a gateway restart is shown once more. One that trails
+// the task's start is stale and isn't shown. A door conversation doesn't get
+// it, for the reasons busyNoticeBackend gives: its caller reads a line edit
+// as the task working and every post as output. Nor does a child of a batch,
+// or a task that isn't the turn's own, whose line the room isn't watching.
+func (g *Gateway) applyHoldNotice(rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate) {
+	if rs.holdNoticeShown || !lineStillSubmitted(rs) || isDoorSession(rec.Key) || s.Status.Message == nil {
+		return
+	}
+	if ref, ok := rec.TaskRefFor(taskID); ok && rec.fanOutChild(ref) {
+		return
+	}
+	active := rec.ActiveTask
+	if active == nil || active.TaskID != taskID || active.LineClosed {
+		return
+	}
+	note := joinTextParts(s.Status.Message.Parts)
+	if note == "" {
+		return
+	}
+	rs.holdNoticeShown = true
+	line := withLineNote("⏳ "+note, active.LineNote)
+	if active.StatusMsgID == "" {
+		g.post(rec.Key, line)
+		return
+	}
+	stop := taskID
+	if active.Detached {
+		stop = ""
+	}
+	if g.editLine(rec.Key, active.StatusMsgID, line, stop) {
+		rs.lastLine = line
+		rs.busyShown = true
+		// Recorded as a waiting line, as the waiting notice records one, so
+		// at FirstEventGrace the line is closed in place (closeWaitingLine,
+		// direct turn or delegated child alike) rather than left on ⏳ with
+		// the never-started notice posted beside it. The relay saves rec
+		// after the batch, so the mark outlives this process.
+		if active.WaitingNoticeAt.IsZero() {
+			active.WaitingNoticeAt = time.Now().UTC()
+		}
+	}
 }
 
 func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *relayState, subject, taskID string, a lib.ArtifactUpdate, render bool) {
@@ -1347,6 +1438,10 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// leaves it be, and any other completed task ends it as lineDoneMark.
 	doneLine := g.answerLineFor(rec, taskID)
 	lineAnswered := false
+	// A completed child's answer held back for its waiting profile parent,
+	// posted below after all if the parent isn't sent it.
+	var heldForParent *OutMessage
+	var heldChat chatmsg.Reading
 	switch s.Status.State {
 	case lib.StateCompleted:
 		// Whole, to the adapter whose caller is a program, before the chunked
@@ -1383,6 +1478,18 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// post IS the answer.
 		if muted {
 			g.logCanceledDrop(rec, taskID, droppedResult)
+			answerChat = chatmsg.Reading{}
+		} else if forParent := g.profileParentWaitsOn(ctx, rec, ref); forParent {
+			// A profile parent waiting open on this child answers with its
+			// result (deliverChildResult hands it over below), so the room
+			// gets that answer once, from the parent, and not the child's
+			// as well (#7904; spec-profiles-dispatch.md, "Results and
+			// stop": a child's terminal goes to its parent task). A parent
+			// that already ended or was stopped reads nothing, so the
+			// child's answer posts as any task's does, and so does one the
+			// hand-over below fails to send.
+			g.log.Info("child result left to its waiting profile parent", "taskId", taskID, "parent", ref.ParentTaskID)
+			heldForParent, heldChat = &answer, answerChat
 			answerChat = chatmsg.Reading{}
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {
@@ -1596,7 +1703,21 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	}
 	// A delegated child's end wakes the session that asked, or reaches a
 	// parent addressed to an AgentProfile, which waits open, on its .in.
-	if ref, ok := rec.TaskRefFor(taskID); ok && ref.Role == taskRoleChild && !g.deliverChildResult(ctx, rec, ref, s.Status.State, result, reason) {
+	if ref, ok := rec.TaskRefFor(taskID); ok && ref.Role == taskRoleChild {
+		handled, sent := g.handChildResult(ctx, rec, ref, s.Status.State, result, reason)
+		if heldForParent != nil && !sent {
+			// The answer was held back for a parent that didn't get it (it
+			// stopped reading, or the publish failed), so the room is shown
+			// it, as before #7904, instead of nobody.
+			g.log.Info("child result posted: its waiting profile parent was not sent it", "taskId", taskID, "parent", ref.ParentTaskID)
+			if !isConsoleConversation(rec.Key) {
+				g.postMessage(rec.Key, *heldForParent)
+			}
+			g.markFrom(rec, taskID, heldChat)
+		}
+		if handled {
+			return false
+		}
 		// Only the wake's copy carries the stand-in: the room and the
 		// observers have the result and the reason as they are.
 		wakeResult, wakeReason := result, reason
@@ -1733,6 +1854,18 @@ func (g *Gateway) replayForTerminal(ctx context.Context, addressee, taskID strin
 		}
 	}
 	return g.client.TasksGet(ctx, addressee, taskID)
+}
+
+// replayForTerminalAt is replayForTerminal plus the subject the terminal
+// came on and when the stream stored it (lib.Client.TasksGetTerminal), zero
+// when the task is not final.
+func (g *Gateway) replayForTerminalAt(ctx context.Context, addressee, taskID string) (*lib.Task, string, time.Time, error) {
+	if g.terminalReplayHook != nil {
+		if err := g.terminalReplayHook(taskID); err != nil {
+			return nil, "", time.Time{}, err
+		}
+	}
+	return g.client.TasksGetTerminal(ctx, addressee, taskID)
 }
 
 // runReasonToken is the token a scheduled run's record carries for a
@@ -1930,12 +2063,22 @@ func (g *Gateway) post(conversation, text string) {
 	if strings.TrimSpace(text) == "" || g.unpostableTrigger(conversation) {
 		return
 	}
-	for _, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
-		if _, err := g.adapter.Post(conversation, chunk); err != nil {
+	for i, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
+		if _, err := g.postChunk(conversation, chunk, i > 0); err != nil {
 			g.log.Error("post failed", "conversation", conversation, "err", err)
 			return
 		}
 	}
+}
+
+// postChunk posts one chunk of a message: as a continuation of the post
+// before it when continues is set and the backend records that
+// (ContinuationPoster), otherwise as a post.
+func (g *Gateway) postChunk(conversation, chunk string, continues bool) (string, error) {
+	if cp, ok := g.adapter.(ContinuationPoster); ok && continues {
+		return cp.PostContinuation(conversation, chunk)
+	}
+	return g.adapter.Post(conversation, chunk)
 }
 
 // sessionForTask resolves a task to its conversation: the in-memory cache
@@ -1983,11 +2126,13 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID string) {
 	}
 }
 
-// withRetry runs f up to n times with a short linear-backoff pause.
+// withRetry runs f up to n times with a short linear-backoff pause. A
+// refusal another try can't change (ErrFenced, ErrRecordChanged) returns at
+// once.
 func withRetry(n int, f func() error) error {
 	var err error
 	for i := 0; i < n; i++ {
-		if err = f(); err == nil || errors.Is(err, ErrFenced) {
+		if err = f(); err == nil || errors.Is(err, ErrFenced) || errors.Is(err, ErrRecordChanged) {
 			return err
 		}
 		time.Sleep(time.Duration(i+1) * kvRetryPause)

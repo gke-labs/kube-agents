@@ -237,12 +237,17 @@ ISO_UTC_OFFSET = "+00:00"
 # page is the largest a forge serves in one call, and it is still one call.
 PROPOSAL_HISTORY_ON_A_BRANCH = MAX_PAGE_SIZE
 
-# A repository's role, as the broker's ConfigMap lists it: `managed` is in
-# `managed_repos`, whatever else it is in; `context` is in `context_repos`
-# alone; `unregistered` is in neither, or the lists could not be read. Only
-# `snapshot` reads it here, to choose the credential its clone presents.
+# A repository's role, as the broker's ConfigMap lists it, first match wins:
+# `project` is in `project_repos`, whatever else it is in; `managed` is in
+# `managed_repos`; `context` is in `context_repos`; `unregistered` is in none
+# (`snapshot` also reads an unreadable list as unregistered).
+# `snapshot` and `clone` read it here to choose the credential a clone
+# presents. A project repository's clone presents the read-only credential,
+# after the HTTP layer has admitted the caller (`project_read_refusal` in
+# credential_proxy.py). `clone` fails closed when the lists can't be read.
 ROLE_MANAGED = "managed"
 ROLE_CONTEXT = "context"
+ROLE_PROJECT = "project"
 ROLE_UNREGISTERED = "unregistered"
 
 # An empty `credential.helper` in the per-invocation config layer clears every
@@ -1457,8 +1462,15 @@ class VcsBroker:
                 "shallow boundary. Name a `branch` to fetch one line of "
                 "development instead."
             )
-        bound.ensure()
-        git = bound.git
+        role = self._clone_role(bound)
+        if role == ROLE_PROJECT:
+            # The HTTP layer admitted the planner (project_read_refusal); a
+            # project repository is read on its read-only credential, and the
+            # managed one is never made current for it.
+            git = self._read_only_git(bound, "clone")
+        else:
+            bound.ensure()
+            git = bound.git
 
         root = self._scratch("clone")
         bundle = root / f"{root.name}{SCRATCH_BUNDLE_SUFFIX}"
@@ -1563,6 +1575,22 @@ class VcsBroker:
             base = self._pinned_base(bound.forge, repo)
             role, git = self._snapshot_git(bound)
 
+        try:
+            return self._snapshot_read(git, forge_name, repo, url, base, role, ref, paths, max_unpacked)
+        except WorkspaceError as exc:
+            # The curator refuses whatever the broker labels `project`. A
+            # refusal after the role is known (over the ceiling, a path not
+            # found) carries the label too, so a project repository's 413 or
+            # 400 never reads as a repository the curator may index empty.
+            if role == ROLE_PROJECT:
+                exc.fields.setdefault("role", role)
+            raise
+
+    def _snapshot_read(
+        self, git: Callable, forge_name: str, repo: str, url: str, base: str | None,
+        role: str, ref: str | None, paths: list[str], max_unpacked: int | None,
+    ) -> dict[str, Any]:
+        """`snapshot` once the repository, its role and its credential are known."""
         root = self._scratch("snapshot")
         clone_dir = root / SNAPSHOT_CLONE_DIR
         archive = root / SNAPSHOT_ARCHIVE_FILE
@@ -1656,6 +1684,79 @@ class VcsBroker:
             "history": SNAPSHOT_HISTORY,
         }
 
+    def declared_intent_record(self, repository: str, audit_id: str, run_id: str) -> dict[str, Any]:
+        """A run's declared-intent record (#7950), computed here from the install's GitOps repository.
+
+        The broker's own read, for the report store's declared route
+        (credential_proxy): one revision of the whole of `repository`,
+        through `snapshot`, so the clone is bare, one revision deep, never
+        checked out, and held to the clone and tar ceilings `snapshot` holds
+        every caller to; the HTTP layer runs this inside the caller's request
+        slot. One read, so the intent file the search applies and the notes it
+        walks are always of the one commit the record names. A repository
+        whose tree is over the tar ceiling is refused (413), and its run has no
+        record. A stream with no declared-intent step reads nothing, and an
+        unmanaged repository is refused before any clone.
+
+        The tar is written into a scratch directory of this broker's
+        (`declared_intent_search.extract_archive`) and searched by the code
+        `start` runs on a checkout, which reads the bound from that copy.
+        Raises on any failure, and nothing is recorded: a run with no record
+        has its declarable postures withheld.
+        """
+        import declared_intent_search
+
+        # The record is named for the run's stream; a canary's is its audit's
+        # stream with the canary suffix, and searches as that audit does.
+        audit_id = declared_intent_search.stream_audit_id(audit_id)
+        # A stream with no declared-intent step searches nothing, so nothing
+        # is read, as the harness's own search returns before any copy.
+        if not declared_intent_search.declarable_checks(audit_id):
+            return declared_intent_search.unsearched_record(repo=repository, run_id=run_id)
+        # The role before any read: a repository the install does not manage
+        # is refused here, not after a clone of it.
+        self._require_managed(repository)
+        answer = self.snapshot({"repository": repository})
+        # Asked again of the answer: the role `snapshot` chose its credential by.
+        if answer.get("role") != ROLE_MANAGED:
+            raise WorkspaceError(
+                f"{repository} is not a repository this install manages; its declared intent is not read",
+                status=403,
+                code="DECLARED_INTENT_NOT_MANAGED",
+            )
+        root = self._scratch("declared")
+        try:
+            tree = root / "tree"
+            tree.mkdir()
+            declared_intent_search.extract_archive(base64.b64decode(answer["archiveBase64"], validate=True), tree)
+            return declared_intent_search.broker_record(
+                tree,
+                repo=repository,
+                revision=str(answer.get("revision") or ""),
+                audit_id=audit_id,
+                run_id=run_id,
+            )
+        finally:
+            self._discard_scratch(root)
+
+    def _require_managed(self, repository: str) -> None:
+        """Refuse a repository this install does not manage, before anything is cloned (403)."""
+        refused = WorkspaceError(
+            f"{repository} is not a repository this install manages; its declared intent is not read",
+            status=403,
+            code="DECLARED_INTENT_NOT_MANAGED",
+        )
+        source, fallback = self.snapshot_source(repository)
+        if fallback is not None or self._repository_role is None:
+            raise refused
+        bound = self._bind({"repository": source})
+        try:
+            role = self._repository_role(bound.forge, bound.repo)
+        except Exception:  # noqa: BLE001 - lists that cannot be read manage nothing
+            raise refused from None
+        if role != ROLE_MANAGED:
+            raise refused
+
     def _snapshot_too_large(
         self,
         repo: str,
@@ -1740,9 +1841,9 @@ class VcsBroker:
 
         - managed: the forge's managed credential, made current, as `clone`
           presents it;
-        - context: the forge's read-only credential, never the write one, with
-          the ambient helper cleared. A forge with no read-only credential
-          presents none;
+        - context or project: the forge's read-only credential, never the
+          write one, with the ambient helper cleared. A forge with no read-only
+          credential presents none;
         - unregistered, or lists that cannot be read: no credential, with the
           ambient helper cleared. A forge token can often read more than the
           install lists, so a private repository nobody registered fails at
@@ -1769,15 +1870,51 @@ class VcsBroker:
         if role == ROLE_MANAGED:
             bound.ensure()
             return role, bound.git
-        if role == ROLE_CONTEXT:
-            credential = forge.read_credential(repo)
-            warn_without_read_token(forge, credential, f"snapshot credential repo={repo}")
-            credential.ensure(repo)
-            config = tuple(credential.git_config(repo))
-            if HELPER_CLEARED not in config:
-                config = (HELPER_CLEARED, *config)
-            return role, self._git_with(lambda: config, allow_http)
+        if role in (ROLE_CONTEXT, ROLE_PROJECT):
+            return role, self._read_only_git(bound, "snapshot")
         return ROLE_UNREGISTERED, self._git_with(lambda: (HELPER_CLEARED,), allow_http)
+
+    def _read_only_git(self, bound: Binding, verb: str) -> Callable[..., Any]:
+        """A git runner on the forge's read-only credential, the ambient helper cleared."""
+        forge, repo = bound.forge, bound.repo
+        credential = forge.read_credential(repo)
+        warn_without_read_token(forge, credential, f"{verb} credential repo={repo}")
+        credential.ensure(repo)
+        config = tuple(credential.git_config(repo))
+        if HELPER_CLEARED not in config:
+            config = (HELPER_CLEARED, *config)
+        return self._git_with(lambda: config, forge.scheme == "http")
+
+    def _clone_role(self, bound: Binding) -> str | None:
+        """The role `clone` picks its credential by, read again here.
+
+        The HTTP layer admitted the caller on its own read of the lists: a
+        planner on a project repository, or anyone on a managed one. The lists
+        can change, or stop being readable, between that read and this one,
+        and a project repository admitted there must never fall through to
+        the managed write credential. So this read fails closed. An
+        unreadable list is a 503, and a repository that is now neither
+        project nor managed is refused as unregistered. With no role reader
+        wired (a broker with no gitops state), every clone is managed, as
+        before.
+        """
+        if self._repository_role is None:
+            return None
+        try:
+            role = self._repository_role(bound.forge, bound.repo)
+        except Exception as exc:  # noqa: BLE001 - any failure to read the lists fails closed
+            raise WorkspaceError(
+                "the repository lists could not be read",
+                status=503,
+                code="REPOSITORY_LISTS_UNAVAILABLE",
+            ) from exc
+        if role not in (ROLE_PROJECT, ROLE_MANAGED):
+            raise WorkspaceError(
+                "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+                status=403,
+                code="REPOSITORY_NOT_MANAGED",
+            )
+        return role
 
     @staticmethod
     def _snapshot_revision(git: Callable, clone_dir: Path, target: str) -> str:

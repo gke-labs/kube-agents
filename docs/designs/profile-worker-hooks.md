@@ -5,8 +5,8 @@ profile worker gets in place of the platform agent's five Hermes plugins and its
 server. The decider answers each row of [Decisions](#decisions) with yes or no. Memory recall is
 not in this design; it belongs to the memory work (#2903).
 
-Related designs: [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) (the persona format and
-the per-task configuration directory), [`spec-subagent-profiles.md`](spec-subagent-profiles.md)
+Related designs: [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) (the persona
+format), [`spec-subagent-profiles.md`](spec-subagent-profiles.md)
 (the MCP relay rule and the activity artifact),
 [`platform-as-profile-inventory.md`](platform-as-profile-inventory.md) (blocker 11). Other work
 owns a part that this design only names: the task keys of the log line of a tool call and where
@@ -58,24 +58,32 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   server is a broker relay by name; the format has no direct-URL kind. A profile reaches two
   tools of one relay server, `developer_knowledge`.
 - MCP processes. In a profile worker, the harness starts one stdio child for each relay server
-  that the persona names: the adapter's own proxy to the broker. No other MCP server starts. The
-  adapter's delegate tool is a stdio server of a session pod only: the operator sets
-  `A2A_DELEGATE_TOOL=off` on each profile worker.
-- The worker's configuration. Each task gets a new configuration directory. The worker writes
-  `settings.json` there as an empty object, read-only, and starts the harness with
-  `--model`, `--persona-dir` and `--persona-required`. The core-agent harness reads no
-  configuration directory, and no code of the worker writes a `hooks` key into `settings.json`.
+  that the persona names: the adapter's own proxy to the broker. One more server can start:
+  the adapter's delegate tool, also a stdio child. The operator sets `A2A_DELEGATE_TOOL=off`
+  on the worker of a profile that does not delegate. For a profile with `spec.delegates` it
+  sets `A2A_PROFILE_DELEGATES=true`, and a turn of that worker gets the delegate server when
+  its task lets it delegate.
+- The worker's configuration. The worker makes no configuration directory for a task, and it
+  writes no `settings.json`. This holds for each harness: the Antigravity driver has a method
+  for a per-task `HOME`, and no code outside the tests calls it. The worker starts the
+  core-agent harness with `--model`, `--persona-dir` and `--persona-required`. That harness
+  reads no configuration directory and gives
+  core-agent an empty configuration, so no file of the worker can give it a `hooks` key.
   (The hermes-bridge adds a `hooks.outbound` entry to the Hermes configuration of the
   platform agent; that path does not reach a profile worker.)
 - The worker's process. The harness and each child of it run as the adapter's user, with no
   sandbox between them. They can read the task credential file and the broker token.
-- Refusals. No platform code runs before a tool call. The harness refuses a tool that the
-  persona does not grant (the tool policy in the envelope of each turn), and the broker refuses a
-  brokered call. After a kubectl write that the broker's policy refused (`kubernetes.read-only` or
-  `caller.kubectl-flag`), the adapter stops the harness. A refused version-control write does
-  not stop it. A worker has no approval prompt: the harness runs headless.
+- Refusals. Before each tool call the core-agent harness runs its tool policy plugin
+  (`kube-agents-tool-policy`), which checks the call against the tools of the turn. The harness
+  refuses a tool that the persona does not grant (the tool policy in the envelope of each turn),
+  and the broker refuses a brokered call. After a kubectl write that the broker's policy refused
+  (`kubernetes.read-only` or `caller.kubectl-flag`), the adapter stops the harness. A refused
+  version-control write does not stop it. A worker has no approval prompt: the harness runs
+  headless.
 - The event stream. The adapter reads the harness's stream through a driver. For each tool call
-  it publishes one `activity` entry on the bus (the tool's name and input, and the call's id
+  it publishes one `activity` entry on the bus (the tool's name and a short scrubbed title, which
+  holds a shell command's program and subcommand or a file's name and no other part of the
+  input, and the call's id
   where the driver reads one). The publish is best-effort. The event for a tool result of the
   Antigravity driver carries no field: no id, no error flag, no result, no duration. The event of
   the core-agent driver carries the tool, the text, a failed flag and the call's id.
@@ -112,7 +120,7 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
 | Option                                                                                               | What it needs                                                                                                                                 | What the facts say                                                                                                                                                                                                                                                                                                                                              |
 | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A. Hooks declared in the persona manifest, rendered by the worker into `settings.json`               | A `hooks` key in the manifest, or a key below the `harness` hints map; a renderer for each harness; a rule for which commands a hook can name | One harness only. A hook is the persona author's code that runs on each tool call with no decision of the model, can refuse or change the call, and is not in the event stream. A skill script is the same author's code beside the same credential, but the model starts it as a tool call that the adapter sees. No need of the five plugins requires a hook. |
-| B. No hooks. The records that the platform needs are fixed code in the worker adapter and the broker | Driver and adapter work for a structured per-tool log line; a log line for an opened proposal at the broker                                   | The records do not depend on a persona or on a hook feature of a harness. They depend on fields of the harness's stream (the call id and the error flag of a tool result), which are not checked against the pinned version. Each harness needs its driver work, and one driver can run a profile task today. The per-tool line is what the harness reports.    |
+| B. No hooks. The records that the platform needs are fixed code in the worker adapter and the broker | Driver and adapter work for a structured per-tool log line; a log line for an opened proposal at the broker                                   | The records do not depend on a persona or on a hook feature of a harness. They depend on fields of the harness's stream (the call id and the error flag of a tool result), which the core-agent driver reads. Each harness needs its driver work, and one driver can run a profile task today. The per-tool line is what the harness reports.                   |
 | C. Hooks declared on the AgentProfile by the install's admin, from an allowed image                  | A CRD field, the operator, the worker's renderer, an image rule                                                                               | One harness only. It serves an install's own need. The five plugins give no such need, and the plugin surface for agents has its own track (#1726).                                                                                                                                                                                                             |
 
 Recommended: B. Issue #6671 asks, for each need, for a declared mechanism or for an equivalent
@@ -132,7 +140,7 @@ for an answer.
 
 | Id  | Decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Where                                                                                                   |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| 1   | No hook mechanism for profile workers. `settings.json` stays empty and the worker's own, and the persona format gets no `hooks` key. This follows the dispatch spec's rule that no persona depends on one harness's feature. Decided: yes.                                                                                                                                                                                                                                               | `a2a/lib/persona/README.md` says so; the tests stay                                                     |
+| 1   | No hook mechanism for profile workers. The worker gives the harness no settings file and no hook configuration, and the persona format gets no `hooks` key. This follows the dispatch spec's rule that no persona depends on one harness's feature. Decided: yes.                                                                                                                                                                                                                        | `a2a/lib/persona/README.md` says so; the tests stay                                                     |
 | 2   | The per-tool record. The worker adapter writes one structured log line when a tool call starts and one when its result is in: the task id, a call id, the tool's name, the status and the duration. It follows the approver's decision on the telemetry design (one line for a tool call, #7250) and the decision on row 3. See [The per-tool record](#the-per-tool-record).                                                                                                             | `a2a/worker-adapter` (the drivers and the adapter)                                                      |
 | 3   | The per-tool record holds no input and no result. It holds the skill's name as a field of its own when the tool is the harness's skill tool. Decided: yes. See [The per-tool record](#the-per-tool-record) for what the readers get.                                                                                                                                                                                                                                                     | the same                                                                                                |
 | 4   | The approval lines and the message line of `tool_call_audit` have no counterpart on a worker. A worker has no approval prompt. The message line records an inbound chat message at the Hermes gateway; a worker receives a task, not a chat message. A record of the chat message is a front-door row (#6538).                                                                                                                                                                           | none                                                                                                    |
@@ -144,7 +152,7 @@ for an answer.
 | 10  | `incident_context` has no profile counterpart. It rewrites an inbound chat message before dispatch and records an `apply`; both are on the side of the session (#6538) and the incident store.                                                                                                                                                                                                                                                                                           | none                                                                                                    |
 | 11  | `eval_run_tag` has no profile counterpart now. The tag is for one card or session. If the replay proxy must tag a profile worker's model requests, the adapter sets the headers from the task.                                                                                                                                                                                                                                                                                           | none now                                                                                                |
 | 12  | The refusal of `submit_suggestion.py` after a run ended has no profile counterpart. The adapter stops the harness and its process group when the task has its result. The broker's permit gate holds each write of a profile task; no component revokes the task credential before it expires.                                                                                                                                                                                           | none                                                                                                    |
-| 13  | No MCP server with logic or state of its own in a profile worker. The worker's one fixed stdio server stays: the adapter's proxy to a broker relay. A persona adds none. The delegate tool is off in a profile worker today; the delegation work (#6789) decides if it starts there. The rule stays as the profile spec has it: a persona names MCP servers on the broker's relay only. Which server and which tools a profile reaches is a decision of the broker-surface work (#6670). | one comment of `spec-subagent-profiles.md` (the worked `platform` profile lists `mcp-platform_control`) |
+| 13  | No MCP server with logic or state of its own in a profile worker. The worker's fixed stdio servers stay: the adapter's proxy to a broker relay and, for a profile that delegates, its delegate server (#6789). A persona adds none. The delegate tool is off for each other profile. The rule stays as the profile spec has it: a persona names MCP servers on the broker's relay only. Which server and which tools a profile reaches is a decision of the broker-surface work (#6670). | one comment of `spec-subagent-profiles.md` (the worked `platform` profile lists `mcp-platform_control`) |
 | 14  | The AgentPlugin CRD does not reach profile workers. See [What an AgentPlugin carries](#what-an-agentplugin-carries) for where each part goes. The code of an install's own plugin has no counterpart there; a yes on this row accepts that loss for work that moves to a profile.                                                                                                                                                                                                        | none; each move is its own change                                                                       |
 | 15  | A declared hook is not built now, and this design does not close it. A later design can open it when three things exist: a need that rows 2 to 12 do not meet; a second harness with a hook mechanism, or the decision that one harness is enough, which changes that rule of `spec-profiles-dispatch.md`; and a rule for whose code a hook is. Decided: yes, it stays open for a later design.                                                                                          | none now; the plugin track (#1726) is the home                                                          |
 
@@ -156,12 +164,14 @@ The adapter's per-tool line is the one line for a tool call. The hooks design
 This line is the trail of the telemetry design, and the adapter copies no activity entry to
 stderr.
 
-What the drivers get. The Claude Code driver, the core-agent driver and the adapter have it; the
+What the drivers get. The core-agent driver and the adapter have it; the
 Antigravity driver does not have it today:
 
-- The Claude Code driver reads the call's id on the tool call, and the same id and the error
-  flag on the tool result. The result event carries them to the adapter.
-- The adapter measures the duration between the two events. The Claude Code driver reads no
+- The core-agent driver reads the call's id on the tool call, and the same id, the tool's name
+  and a failed flag on the tool result. The result event carries them to the adapter. Its skill
+  call is a call of `load_skill`, and the skill's name is the `name` key of that call's input. A
+  profile task runs on that harness type.
+- The adapter measures the duration between the two events. The core-agent driver reads no
   duration for one tool.
 - An Antigravity driver gets the same from its stream. A tool step has a step index (today it
   only removes a duplicate), an end state of DONE or ERROR with an error type and message, and a
@@ -169,10 +179,6 @@ Antigravity driver does not have it today:
   fields. Until it reads the end state, each end line under that driver would say `status: ok`,
   also for a step that ends in ERROR. A denied call is a step that ends in ERROR, and it is also
   in the list of denied actions at the end. Antigravity cannot run a profile task today.
-- The core-agent driver reads the call's id on the tool call, and the same id, the tool's name
-  and a failed flag on the tool result. The result event carries them to the adapter. Its skill
-  call is a call of `load_skill`, and the skill's name is the `name` key of that call's input. A
-  profile task runs on that harness type.
 
 Limits of the record:
 
@@ -238,13 +244,13 @@ plugins; that plan stays with the plugin track (#1726).
 
 ### Where the need of each `platform_control` tool goes
 
-| Tools                                                                                  | Need on a profile                                                                          | Where it goes                                                                                                                                                                                                                                                       |
-| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `verify_gke_cluster`, the four Config Connector tools, `audit_log_searcher`            | Cluster and cloud reads                                                                    | The profile's brokered commands (#6670)                                                                                                                                                                                                                             |
-| `fleet_scope`                                                                          | The projects in scope, the declared projects that were not read, and the excluded clusters | Not decided here. The tool reads the Cluster Agent reconcile's snapshot (`fleet_scope.json` on the agent pod's volume) and, with no snapshot, the operator's render of `spec.scope`. The inventory lists it under blocker 4 (#6667); #6669 if a state home gives it |
-| `list_cluster_profiles`, `get_cluster_profile_name`                                    | None: they read Hermes profile directories                                                 | Not needed                                                                                                                                                                                                                                                          |
-| `send_notification`, `report_to_chat`                                                  | A chat post from a task                                                                    | The chat delivery work (#6668)                                                                                                                                                                                                                                      |
-| The seven findings tools, `get_first_run_report`, `get_alert_history`, `get_cron_runs` | Durable state of the agent pod                                                             | The state work (#6669)                                                                                                                                                                                                                                              |
+| Tools                                                                                  | Need on a profile                                                                          | Where it goes                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `verify_gke_cluster`, the four Config Connector tools, `audit_log_searcher`            | Cluster and cloud reads                                                                    | The profile's brokered commands (#6670)                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `fleet_scope`                                                                          | The projects in scope, the declared projects that were not read, and the excluded clusters | The home is #6667 (blocker 4). The tool reads the Cluster Agent reconcile's snapshot (`fleet_scope.json` on the agent pod's volume) and, with no snapshot, the operator's render of `spec.scope`. The list is row 11 of the reads design; that design has no row for the last two. The gateway's page of in-scope clusters names in-scope projects with no cluster listing (`unlistedProjects`); it has no outcome of a read and no excluded cluster |
+| `list_cluster_profiles`, `get_cluster_profile_name`                                    | None: they read Hermes profile directories                                                 | Not needed                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `send_notification`, `report_to_chat`                                                  | A chat post from a task                                                                    | The chat delivery work (#6668)                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| The seven findings tools, `get_first_run_report`, `get_alert_history`, `get_cron_runs` | Durable state of the agent pod                                                             | The state work (#6669)                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 In each row the surface that the model calls is a brokered command, a broker route or a tool of
 a broker relay. The named work decides which one. None is a new process in the worker.
@@ -260,8 +266,7 @@ decides each.
   beyond the fields of rows 2 and 3 (#6674).
 - The homes of the ledger and the findings queue (#6669) and of the post-merge record (#6673).
 - The broker's relay rows and verbs, apart from row 7 (#6670).
-- The home of the `fleet_scope` read (blocker 4, #6667; a state home, #6669, is the other
-  candidate).
+- The `fleet_scope` read: its home is #6667 (blocker 4).
 - A delegate tool for a profile worker (#6789).
 - A persona adapter for Antigravity. When one exists, rows 2 and 9 need its driver work, as
   [The per-tool record](#the-per-tool-record) says.
@@ -307,12 +312,16 @@ Checked in the code on `main` at `be60d590d`: the list of enabled plugins; the h
 `audit.jsonl` line and the two readers that use the arguments and the result; the count of
 `platform_control` tools and what each group calls; the two sources of the `fleet_scope` read;
 the fields of the AgentPlugin CRD and the parts of the two shipped AgentPlugins; the strict
-decode of the manifest and the refusal of `hooks` in a skill; the empty `settings.json`; that
-the harness runs as the adapter's user; the headless start and the stop after a refused kubectl
+decode of the manifest and the refusal of `hooks` in a skill; that the worker writes no
+`settings.json` and makes no configuration directory for a task (both were removed after that
+commit; read at `2db99d205`); that the harness runs as the adapter's user; the headless start
+and the stop after a refused kubectl
 write; the `harness` hints map, and for the core-agent harness its start flags, that it reads
 no configuration directory and the tool policy of a turn (the harness came to `main` after that
-commit; read at `9a9a60931`); the one stdio MCP server that a
-profile worker starts, and that the pool turns the delegate tool off; the `activity` entry of a
+commit; read at `9a9a60931`); the stdio MCP servers that a
+profile worker starts, and for which profile the pool turns the delegate tool off (a profile
+that delegates got the delegate server after that commit; read at `9261bd2d5`); the
+`activity` entry of a
 tool call and the tool-result event of each driver (the core-agent driver came to `main` after
 that commit and was read at `ca2fe48e4`); the fields of a tool step in
 the recorded Antigravity stream; the broker's records for `/v1/exec` and the MCP relay; the
@@ -331,6 +340,5 @@ not read in full); if `proposal-create` can answer with a proposal that exists a
 process in the worker can write to the harness's output pipe; that the pinned harness returns the
 stderr of a shell call to the model; if the text of a profile task's result can reach a terminal
 that `pr_opened` reads; how a worker's line reaches the reader of the skill metric, which follows
-the `audit.jsonl` files on the agent's volume today; which hook events and stream fields (the
-call id, the error flag) the pinned Claude Code version has, because the repository has
-hand-written fixtures only; if Antigravity has a hook mechanism; a running install.
+the `audit.jsonl` files on the agent's volume today; if Antigravity has a hook mechanism; a
+running install.

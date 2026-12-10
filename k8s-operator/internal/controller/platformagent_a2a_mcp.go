@@ -42,6 +42,23 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
+// The pod identity the a2a-tools pods (the MCP server and the OKF memory
+// curator) run as. Distroless, so the image's WORKDIR is /home/nonroot, 0700
+// owned by 65532, and these pods impose 1000; each server opens everything by
+// absolute path, so its container's WorkingDir is "/" (#1259,
+// hardenedSecurityContext()).
+const (
+	// a2aToolsRunAsUser and a2aToolsFSGroup both name UID 1000: one as the
+	// process owner and one as the group the kubelet grants a mounted
+	// Secret file to.
+	a2aToolsRunAsUser int64 = 1000
+	a2aToolsFSGroup   int64 = 1000
+	// a2aBusCredsFileMode is 0440 with a2aToolsFSGroup: the kubelet makes a
+	// mounted key group-owned by the pod's fsGroup, so UID 1000 reads it and
+	// nobody else in the pod exists to.
+	a2aBusCredsFileMode int32 = 0o440
+)
+
 // The MCP server (a2a/cmd/mcp): a Model Context Protocol endpoint for an
 // external coding agent, as a console client of the bus. It runs by default
 // beside every PlatformAgent, and A2A_MCP_DOOR=false (the chart's
@@ -64,7 +81,8 @@ const (
 	// a2aMCPNetpolComponent labels the MCP pod's deny-all NetworkPolicy.
 	a2aMCPNetpolComponent = a2aMCPComponent + "-netpol"
 
-	// The binary ships in the console image; the pod runs it by command.
+	// The binary ships in the tools image (a2aToolsImage); the pod runs it by
+	// command.
 	a2aMCPCommand = "/mcp"
 
 	a2aMCPPort       = 8089
@@ -123,6 +141,19 @@ const (
 func a2aMCPGoMemLimit() string {
 	limit := resource.MustParse(a2aMCPMemoryLimit)
 	return strconv.FormatInt(limit.Value()*a2aMCPGoMemLimitPercent/100, 10)
+}
+
+// The tools image (a2a/Dockerfile.tools) carries /mcp and /curator, and the
+// MCP server and curator pods run it with one of them as their command.
+const (
+	// Release surface, resolved by a2aReleaseImage like the gateway, the
+	// worker and the callout (the comment on a2aGatewayImageName says how).
+	a2aToolsImageName   = "a2a-tools"
+	a2aToolsImageEnvVar = "A2A_TOOLS_IMAGE"
+)
+
+func a2aToolsImage() string {
+	return a2aReleaseImage(a2aToolsImageEnvVar, a2aToolsImageName)
 }
 
 // a2aMCPFenceIndex and a2aMCPTokenIndex are the fence's and the token's
@@ -200,8 +231,10 @@ func buildA2AMCPDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deploymen
 		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace, Labels: a2aLabels(agent, a2aMCPComponent)},
 		Spec: appsv1.DeploymentSpec{
-			// One, and Recreate, for the console's reasons
-			// (buildA2AConsoleDeployment).
+			// One: a port-forward picks one pod anyway. Recreate, as the
+			// gateway is: at one replica the RollingUpdate default needs a
+			// surge Pod, which can stall under the namespace pod quota (#977,
+			// #1267).
 			Replicas: ptr.To(int32(1)),
 			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
 			Selector: &metav1.LabelSelector{MatchLabels: selector},
@@ -215,23 +248,22 @@ func buildA2AMCPDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deploymen
 					AutomountServiceAccountToken: ptr.To(false),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(a2aConsoleRunAsUser),
-						FSGroup:        ptr.To(a2aConsoleFSGroup),
+						RunAsUser:      ptr.To(a2aToolsRunAsUser),
+						FSGroup:        ptr.To(a2aToolsFSGroup),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Volumes: []corev1.Volume{{
 						// The MCP server's own bus password and nothing else
-						// from the creds Secret. Not optional, unlike the
-						// console's: without it the server cannot reach the
-						// bus and refuses to start, which is the honest
-						// failure.
+						// from the creds Secret. Not optional: without it the
+						// server cannot reach the bus and refuses to start,
+						// which is the honest failure.
 						Name: a2aMCPBusKeyVolume,
 						VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 							SecretName: a2aCredsSecretName(agent),
 							Items: []corev1.KeyToPath{{
 								Key:  a2aConsoleMCPPasswordKey,
 								Path: a2aConsoleMCPPasswordKey,
-								Mode: ptr.To(a2aConsoleCredsFileMode),
+								Mode: ptr.To(a2aBusCredsFileMode),
 							}},
 						}},
 					}, {
@@ -241,15 +273,15 @@ func buildA2AMCPDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deploymen
 							Items: []corev1.KeyToPath{{
 								Key:  a2aMCPAccessKey,
 								Path: a2aMCPAccessKey,
-								Mode: ptr.To(a2aConsoleCredsFileMode),
+								Mode: ptr.To(a2aBusCredsFileMode),
 							}},
 						}},
 					}, a2aNATSCABundleVolume(agent)},
 					Containers: []corev1.Container{{
 						Name:    a2aMCPContainer,
-						Image:   a2aConsoleImage(),
+						Image:   a2aToolsImage(),
 						Command: []string{a2aMCPCommand},
-						// Distroless, run as 1000: see buildA2AConsoleDeployment.
+						// Distroless, run as 1000: see a2aToolsRunAsUser.
 						WorkingDir: "/",
 						// The profile supervisor gate's env rides last, and
 						// only once the install has latched (#5301).

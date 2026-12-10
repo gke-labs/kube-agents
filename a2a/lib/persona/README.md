@@ -11,14 +11,14 @@ This is the persona format. The bus persona content (the session agent's
 persona and the `a2a-topics` skill) is a different thing and lives in
 [`a2a/persona`](../../persona/README.md).
 
-| Path                     | What it holds                                                                                                                                                                                           |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `persona.yaml`           | The manifest: `apiVersion: persona.kube-agents.x-k8s.io/v1alpha1`, `name`, `description` (at most 1024 bytes), `model` (a hint), `tools`, `parameters`, `requires.commands` (a hint), `harness` (hints) |
-| `instructions.md`        | The instructions, AGENTS.md-compatible                                                                                                                                                                  |
-| `skills/<name>/`         | Agent Skills: `SKILL.md` with `name` (the directory name) and `description` (at most 1024 bytes), optionally `license` and `metadata`, plus the skill's files                                           |
-| `mcp.yaml`               | Optional. `servers.<name>` with `broker: <relay server>` and an optional `include` tool list                                                                                                            |
-| `README.md`              | Optional, never rendered                                                                                                                                                                                |
-| `skills_manifest.sha256` | Optional. The build-time content manifest: one `sha256sum` line per file in the persona but itself (see below)                                                                                          |
+| Path                     | What it holds                                                                                                                                                                                                                                     |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `persona.yaml`           | The manifest: `apiVersion: persona.kube-agents.x-k8s.io/v1alpha1`, `name`, `description` (at most 1024 bytes), `model` (a hint), `tools`, `parameters`, `requires.commands` (a hint), `harness` (hints), `answer.opensWith` (optional; see below) |
+| `instructions.md`        | The instructions, AGENTS.md-compatible                                                                                                                                                                                                            |
+| `skills/<name>/`         | Agent Skills: `SKILL.md` with `name` (the directory name) and `description` (at most 1024 bytes), optionally `license` and `metadata`, plus the skill's files                                                                                     |
+| `mcp.yaml`               | Optional. `servers.<name>` with `broker: <relay server>` and an optional `include` tool list                                                                                                                                                      |
+| `README.md`              | Optional, never rendered                                                                                                                                                                                                                          |
+| `skills_manifest.sha256` | Optional. The build-time content manifest: one `sha256sum` line per file in the persona but itself (see below)                                                                                                                                    |
 
 `tools` is the allowlist. An entry is a built-in (`read_file`,
 `web_search`, `shell`), an MCP server from `mcp.yaml` (`gke`), or one of
@@ -29,6 +29,28 @@ A task a schedule's trigger started also gets the trigger's stream and origin
 as `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, from the
 submission's authority block, never from a parameter.
 Nothing cluster-specific is stamped into the image.
+
+`answer.opensWith` is an optional answer contract, from one to eight
+lines the persona's final answer may open with. The profile worker
+takes the answer's first non-empty line and trims it, including a leading
+byte-order mark or zero-width character. It drops `*`, `_`, `"` and `“` from
+the line's start, and `*` and `_` from the rest, so "**Yes**: …" reads as
+"Yes: …". It refuses the answer when that line starts with none of the
+openings (case-sensitive). An opening therefore can't hold `*`, `_` or an invisible character, or start with a quote mark. A refused answer fails the task as a reply that was
+the model's reasoning, with the `hermes-unstructured-reasoning` token and
+notice. None of the text is published, and a failed turn's text that doesn't
+open as declared isn't attached as partial output either. The worker never
+trims an answer down to a matching line, because a model's working can quote
+the same lines. The check reads the opening only: an answer that opens as
+declared and carries working after it passes. Every reply the persona gives
+is checked, not just verdicts: a question back to the asker, a "could not
+complete" or an empty answer fails the same way unless it opens with a
+declared line, so a persona that declares the key declares an opening for
+those replies too, or accepts that they fail. A profile task that delegates
+waits for its children, and the answer it gives once they report is checked
+like any other. A session turn that delegates ends with its delegation line,
+which isn't checked, and a persona without the key isn't checked at all.
+Every harness gets the same check.
 
 A persona holds no image references, no credentials and no secrets. Every
 MCP server is a server on the credential broker's MCP relay, which
@@ -67,16 +89,13 @@ one.
   `---` or starts with `...` or `%` is refused, and so is a byte-order mark
   or a line break other than LF or CRLF anywhere in the file, and one that
   never closes is refused too, so where it ends never depends on a parser;
-- an `@` import in `instructions.md` or a skill's markdown that could leave
-  the persona. The check fails closed rather than parse imports the way the
-  harness does: any `@` token that starts with `/` or `~`, or contains `..`,
-  a backslash or a non-ASCII character, is refused, in fenced blocks too.
-  An `@` that starts a word must also name a file the persona ships, as
-  rendered: `CLAUDE.md` or a file under `skills/`. Staying inside the
-  persona's directory is not enough, because the instructions land in the
-  harness's config directory beside files the persona does not own;
 - unknown and repeated keys in `persona.yaml` and `mcp.yaml`;
 - a file over 1 MiB, or a persona over 16 MiB in total.
+
+An `@` in `instructions.md` or a skill's markdown is plain text: the core-agent
+harness passes it to the model as written and expands no import, so the loader
+refuses none. If a harness ever expands imports, a guard that keeps them inside
+the persona comes back with it.
 
 ## Content manifest
 
@@ -112,7 +131,8 @@ Paths outside the scope are not entered, and a manifest entry outside it is
 refused.
 
 The personas this repository ships commit their manifest beside them, since
-a persona image's Dockerfile is only `FROM` and `COPY`:
+no step of a persona image's build writes one (its Dockerfile is `FROM`, a
+fixed package upgrade and `COPY`):
 `make persona-manifests` (part of `make docs-generate`) writes them with
 `persona manifest --git --in <dir>` (`a2a/cmd/persona`), which covers only
 the files a clean checkout holds and fails if that copy doesn't load. That
@@ -167,9 +187,9 @@ persona adapter yet.
     a persona's shell runs any command, so the list tells the model where the
     scripts are rather than limiting what the shell runs.
   - A profile worker's core-agent tool grant is read from this rendering
-    (`workeradapter.PersonaToolPolicy`) and grants what the Claude Code
-    rendering does: `read_file` the read tools, `shell` any command
-    (compound ones included, as Claude Code's Bash), `web_search` Gemini's
+    (`workeradapter.PersonaToolPolicy`). It grants
+    `read_file` the read tools, `shell` any command
+    (compound ones included), `web_search` Gemini's
     server-side Google Search, and each MCP server's listed tools; no
     file-write tool. A turn whose persona grants the shell runs in
     core-agent's mode that doesn't refuse an unmatched call, since its allow
@@ -184,9 +204,9 @@ persona adapter yet.
     `python3 -c`) passes unseen; and its search gate refuses a search-shaped
     command such as `grep -rn` or `find .` while the native `grep` and
     `glob` tools are registered. The shell's boundary is the pod's sandbox
-    and the broker, as on Claude Code. Without the shell, the read
+    and the broker. Without the shell, the read
     tools stay inside the workspace. Search is server-side and not gated
-    per call, as WebSearch is on Claude Code, and works only where the
+    per call, and works only where the
     model endpoint offers it beside function calls (Gemini 3 or later, by
     model name). A side call, such as the summary that compacts a long
     history, goes out with no server-side tool on any model name.
@@ -201,7 +221,8 @@ persona adapter yet.
     `-` and `/`, and a script when the persona doesn't grant `shell`.
   - The server name `a2a` is reserved, for every harness, for the worker's
     own delegate server, which the worker adds per turn (core-agent: on a
-    session turn that may delegate; a profile turn's waits on #6789).
+    session turn that may delegate, and on a turn of a profile that
+    delegates when its task may delegate).
 
 ## An example
 

@@ -105,9 +105,9 @@ WORKDIR /app
 # broker's session role refuses them anyway, and the forge is reached through
 # the version-control verbs. The forwarder itself lives under libexec, off
 # PATH, so the only shim on PATH is gcloud.
-ARG KUBECTL_VERSION=1.36.7
-ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
-ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
+ARG KUBECTL_VERSION=1.36.8
+ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY deploy/sandbox/kubectl_session_fastpath.py /tmp/kubectl_session_fastpath.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
@@ -118,7 +118,9 @@ COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexe
 # deploy/sandbox/kubectl-admit.py: its state in a directory the node user owns, the guard as a
 # library (nothing starts it as a daemon here; the worker adapter is PID 1), and a command that
 # finds the pod busy run as before, never refused, so its only refusal is a read larger than
-# the pod can ever hold. No limit file is written, so the limit is the cgroup's memory.max.
+# the pod can ever hold. No limit file is written: the limit is SANDBOX_MEMORY_LIMIT_BYTES, which
+# the gateway sets from the container's limit through the Downward API, else the cgroup's
+# memory.max, else (under gVisor with neither) a fail-closed figure (#8100).
 COPY --chmod=0644 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-admit
 COPY --chmod=0644 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-memory-guard
 # The table's directory first, so it's 0755: a COPY --chmod creates every
@@ -237,7 +239,16 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/scripts/collector_run.py \
      agents/platform/scripts/broker_admission.py \
      agents/platform/scripts/declared_intent_search.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
      /opt/kube-agents/scripts/fleet-audit/
+# The collector commands whose record a delegated child's worker returns as the
+# command printed it, not as its model retyped it (#5620,
+# a2a/worker-adapter/verbatimresult.go): read once at the worker's start, under
+# the script root and held to the script mode's file check, so neither a prompt
+# nor the agent can add one. tests/test_worker_fleet_audit_scripts.py holds each
+# entry to a collector this image ships, its flag and its record prefix.
+COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.json \
+     /opt/kube-agents/scripts/fleet-audit/verbatim-results.json
 # The compliance audit's collector (collect.py and its closure, #5623): each
 # fan-out child runs it for its one cluster (--project with --cluster),
 # read-only, on its confined
@@ -245,6 +256,10 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
 # Its webhook check imports the fleet-upgrade-verification readiness modules
 # from parents[2]/fleet-upgrade-verification/scripts, relative to collect.py,
 # so they go there as in the skill's own layout. Same tests and drift check.
+# The fleet consistency drift collector (fleet_drift.py, #5620) needs nothing
+# beyond collect.py's closure: each cluster child prints its cluster's record
+# (--cluster-record) and the parent votes over them (--vote-records), which
+# reads no cluster.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
@@ -262,6 +277,7 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect; assert collect._upgrade_readiness() is not None" \
     && PYTHONDONTWRITEBYTECODE=1 python3 audit_report.py finish --help | grep -q -- --dry-run \
     && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
@@ -335,13 +351,12 @@ ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
-# Licenses for what the image ships: the Go binaries' (from the build stage),
-# then where kubectl's and the Debian packages' are. The image has no npm
-# package.
+# Licenses for what the image ships: the Go binaries' (from the build stage,
+# whose README also points at the page listing the OS packages), then where
+# kubectl's is. The image has no npm package.
 COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
 RUN printf '%s\n' \
       "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0, the text in LICENSE; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
-      "Debian packages: /usr/share/doc/<package>/copyright." \
       >> /usr/share/licenses/kube-agents/README
 
 # Non-root as the node user created at the top of this stage (UID 1000,

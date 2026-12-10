@@ -108,7 +108,7 @@ func inferCategory(repo, role string) string {
 		return categoryWorkloads
 	case strings.Contains(lower, "monorepo") || strings.Contains(lower, "fleet"):
 		return categoryMonorepo
-	case role == "context":
+	case role == "context" || role == "project":
 		return categoryContext
 	case role == "gitops":
 		return categoryInfra
@@ -163,7 +163,9 @@ func deriveTopology(repos []repositoryInfo, explicit string) string {
 	if len(repos) > 1 && len(repos) <= 3 {
 		hasContext := false
 		for _, r := range repos {
-			if r.Role == "context" {
+			// Read-only repositories, context or project, make the
+			// layout custom rather than a split of writable ones.
+			if r.Role == "context" || r.Role == "project" {
 				hasContext = true
 				break
 			}
@@ -457,14 +459,14 @@ func (s *server) handleRepositoriesSet(w http.ResponseWriter, r *http.Request) {
 				r.Role = "managed"
 			}
 		}
-		if r.Role != "gitops" && r.Role != "managed" && r.Role != "context" {
-			writeError(w, http.StatusBadRequest, "invalid_role", fmt.Sprintf("Repository %q has invalid role %q; must be 'gitops', 'managed', or 'context'.", r.Repository, r.Role))
+		if r.Role != "gitops" && r.Role != "managed" && r.Role != "context" && r.Role != "project" {
+			writeError(w, http.StatusBadRequest, "invalid_role", fmt.Sprintf("Repository %q has invalid role %q; must be 'gitops', 'managed', 'context', or 'project'.", r.Repository, r.Role))
 			return
 		}
 		if r.Role == "gitops" {
 			gitopsCount++
 			if gitopsCount > 1 {
-				writeError(w, http.StatusBadRequest, "multiple_gitops_repos", "At most one repository may have role 'gitops'. Secondary repositories must be 'managed' or 'context'.")
+				writeError(w, http.StatusBadRequest, "multiple_gitops_repos", "At most one repository may have role 'gitops'. Secondary repositories must be 'managed', 'context', or 'project'.")
 				return
 			}
 		}
@@ -474,8 +476,8 @@ func (s *server) handleRepositoriesSet(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_base_branch", fmt.Sprintf("Repository %q has invalid base branch: %v", r.Repository, err))
 			return
 		}
-		if r.Role == "context" && r.BaseBranch != "" {
-			writeError(w, http.StatusBadRequest, "invalid_base_branch", fmt.Sprintf("Repository %q has role 'context'; context repositories cannot set a baseBranch.", r.Repository))
+		if (r.Role == "context" || r.Role == "project") && r.BaseBranch != "" {
+			writeError(w, http.StatusBadRequest, "invalid_base_branch", fmt.Sprintf("Repository %q has role '%s'; %s repositories cannot set a baseBranch.", r.Repository, r.Role, r.Role))
 			return
 		}
 
@@ -756,14 +758,14 @@ func (s *server) handleRepositoriesConnect(w http.ResponseWriter, r *http.Reques
 			role = "managed"
 		}
 	}
-	if role != "gitops" && role != "managed" && role != "context" {
-		writeError(w, http.StatusBadRequest, "invalid_role", "Role must be 'gitops', 'managed', or 'context'.")
+	if role != "gitops" && role != "managed" && role != "context" && role != "project" {
+		writeError(w, http.StatusBadRequest, "invalid_role", "Role must be 'gitops', 'managed', 'context', or 'project'.")
 		return
 	}
 
 	baseBranch := strings.TrimSpace(req.BaseBranch)
-	if role == "context" && baseBranch != "" {
-		writeError(w, http.StatusBadRequest, "invalid_base_branch", fmt.Sprintf("Repository %q has role 'context'; context repositories cannot set a baseBranch.", repoName))
+	if (role == "context" || role == "project") && baseBranch != "" {
+		writeError(w, http.StatusBadRequest, "invalid_base_branch", fmt.Sprintf("Repository %q has role '%s'; %s repositories cannot set a baseBranch.", repoName, role, role))
 		return
 	}
 	if err := validateBaseBranch(baseBranch); err != nil {

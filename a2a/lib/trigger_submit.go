@@ -137,7 +137,10 @@ type TriggerSubmit struct {
 	// reconciler's Lost deadline to follow first, or an older operator
 	// records a shorter run Lost while it still runs.
 	ActiveDeadlineSeconds int64 `json:"activeDeadlineSeconds,omitempty"`
-	// MaxTurns is validated and not yet applied: the run has the profile's.
+	// MaxTurns caps each of the run's turns' model calls below its profile's
+	// per-turn budget: the
+	// gateway carries it on the task (TaskParameters.MaxTurns), and the
+	// worker runs the task with the lower of the two (#8121).
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 	// Delivery is where the result goes.
 	Delivery ScheduleDelivery `json:"delivery"`
@@ -500,7 +503,12 @@ type TriggerStatusReply struct {
 	// Found is false when no record of the task remains: the reconciler
 	// reads that as Lost.
 	Found bool `json:"found"`
-	// State is the task's A2A state, and Terminal whether it has ended.
+	// State is the task's A2A state, and Terminal whether it has ended. A
+	// completed run the gateway fails for want of its stored report answers
+	// failed, with Reason no-stored-report; until such a run's record has
+	// decided, its terminal is held back for at most three minutes
+	// (working, not Terminal). See a2a/gateway/trigger_ingress.go
+	// handleTriggerStatus.
 	State    TaskState `json:"state,omitempty"`
 	Terminal bool      `json:"terminal,omitempty"`
 	// EndedAt is when it ended, when Terminal.
@@ -514,7 +522,9 @@ type TriggerStatusReply struct {
 	Delivery string `json:"delivery,omitempty"`
 	// Reason is why a Terminal task ended: the bare token of the executor's
 	// `reason: <token>[ - detail]` terminal message, never its detail, and
-	// only a token the gateway knows (its reason tables). Omitted otherwise.
+	// only a token the gateway knows (its reason tables); or, on a completed
+	// run the gateway fails for want of its stored report, no-stored-report.
+	// Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
 	// DeliveryReason is why the report was not posted, or may not have been:

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -70,9 +71,10 @@ func TestARefusedCallTheHarnessReportsReachesTheWorkerLog(t *testing.T) {
 	submit(t, c, session, taskID, "try it")
 	harness := stub(t, `
 read first || exit 1
+echo '{"type":"init","session":"s1","model":"m"}'
 echo 'chatter with a secret' >&2
 echo 'tool refused: "bash" (no allow rule matches)' >&2
-echo '{"type":"result","subtype":"success","result":"ok"}'
+echo '{"type":"result","text":"ok"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	var logs syncBuffer
@@ -102,8 +104,7 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 // tool call's activity entry carries the harness's call id as callId beside
 // the tool and its scrubbed title, so it joins a refused-call record; the
 // call's arguments are not published (no input key, and the title stops at
-// the subcommand). So does a Claude Code tool call's, whose id the driver
-// reads from the tool_use block. A call with no id, or with an id outside
+// the subcommand). A call with no id, or with an id outside
 // activityCallID's alphabet or length bound, gets no callId key at all.
 func TestACoreAgentToolCallsActivityCarriesItsCallID(t *testing.T) {
 	maxLenID := strings.Repeat("a", 128)
@@ -120,30 +121,35 @@ echo '{"type":"tool_call","id":"adk-42","tool":"bash","input":{"command":"kubect
 echo '{"type":"tool_result","id":"adk-42","tool":"bash","text":"ok"}'
 echo '{"type":"result","text":"done"}'
 `, NewCoreAgentDriver(coreagentwire.Policy{}, nil), "adk-42"},
-		{"claude-code", `
+		{"default-driver", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","id":"toolu_1","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, "toolu_1"},
 		{"no-id", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, ""},
 		{"off-shape-id", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu 1/../x","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","id":"toolu 1/../x","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, ""},
 		{"max-len-id", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + maxLenID + `","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","id":"` + maxLenID + `","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, maxLenID},
 		{"over-len-id", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + overLenID + `","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","id":"` + overLenID + `","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -191,5 +197,46 @@ echo '{"type":"result","subtype":"success","result":"done"}'
 				t.Errorf("callId %s, want %q", raw, c.wantCallID)
 			}
 		})
+	}
+}
+
+// TestOnlyTheExactCutRetryLineReachesTheWorkerLog: the harness's line for a
+// model call it sends again after a cut (#9058) is logged with its
+// milliseconds as a field; a line that adds anything to it, or puts anything
+// before it, is dropped whole.
+func TestOnlyTheExactCutRetryLineReachesTheWorkerLog(t *testing.T) {
+	var out bytes.Buffer
+	r := &refusalLines{log: slog.New(slog.NewJSONHandler(&out, nil)).With("task", "t1")}
+	p := coreagentwire.ModelCutRetryLogPrefix
+	for _, w := range []string{
+		p + "120004 ms; retrying once\n",
+		p + "5 ms; retrying once and the prompt was secret\n",
+		"model text: " + p + "7 ms; retrying once\n",
+		p + "-3 ms; retrying once\n",
+		p + "1234567890 ms; retrying once\n",
+		p + "secret ms; retrying once\n",
+		p + "88",
+		" ms; retrying once\n",
+	} {
+		if _, err := r.Write([]byte(w)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		if rec["task"] != "t1" {
+			t.Errorf("record %v has no task", rec)
+		}
+		got = append(got, fmt.Sprint(rec["cutAfterMs"]))
+	}
+	if want := []string{"120004", "88"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("logged cutAfterMs %q, want %q", got, want)
+	}
+	if strings.Contains(out.String(), "secret") || strings.Contains(out.String(), "model text") {
+		t.Errorf("other text reached the log: %s", out.String())
 	}
 }

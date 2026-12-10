@@ -1,25 +1,18 @@
 package workeradapter
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/url"
-	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/internal/busproxy"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -31,373 +24,43 @@ import (
 const resendWithin = terminalPublishTimeout / 2
 
 // resendTestWait bounds each wait a test makes for something the bus or the
-// adapter does on its own: a disconnect noticed, a server started, a stream
-// created. Reaching it is a failure, never a pass.
-const resendTestWait = 20 * time.Second
+// adapter does on its own. Reaching it is a failure, never a pass.
+const resendTestWait = busproxy.Wait
 
-// replicatedBusSize is the bus a default install runs: three servers, and
-// streams of three replicas. replicatedBusStarts is how many times a
-// cluster is started before the test gives up on finding free route ports.
-const (
-	replicatedBusSize   = 3
-	replicatedBusStarts = 3
-)
-
-// streamCreateAttempt bounds one call that creates TASKS; a replicated bus
-// answers none until it has elected a meta leader.
-const streamCreateAttempt = 2 * time.Second
+// ackLostToRenewal is what lib says an attempt met when its connection
+// dropped and came back before the ack.
+const ackLostToRenewal = "the connection dropped and came back before the ack"
 
 // inProcessTries is how many times the replicated-stream test puts an
 // uncommitted twin ahead of a publish before it gives up on the stream
 // answering that the twin is in process.
 const inProcessTries = 10
 
-// taskPublish opens every publish to a task subject as the client writes it:
-// "PUB a2a.tasks." matches the HPUB a JetStream publish with a message id is.
-var taskPublish = []byte("PUB a2a.tasks.")
-
-// streamAck is in every publish ack TASKS sends: the ack names its stream.
-var streamAck = []byte(`"stream":"` + lib.TasksStream + `"`)
-
-// ackLatency is how long a proxy with slowAcks holds a publish ack: several
+// ackLatency is how long a proxy with SlowAcks holds a publish ack: several
 // reads of the connection's state by a waiting publish (resendConnPoll), so
 // a publish that would be sent again on a renewed connection is, before its
 // ack arrives.
 const ackLatency = 5 * resendConnPoll
 
-// busProxy sits between the adapter and the bus, counts the task publishes
-// the adapter sends, and on request loses one publish's ack, puts an
-// uncommitted twin ahead of a publish, or refuses connections.
-type busProxy struct {
-	t        *testing.T
-	ln       net.Listener
-	upstream string
+// The bus and proxy come from internal/busproxy, shared with the lib tests.
+type busProxy = busproxy.Proxy
 
-	// loseAt, when not zero, is which task publish, counted from the first
-	// one through the proxy, loses its ack: the publish is forwarded,
-	// everything the server sends on that connection from then on is held
-	// back, and once the server's ack has come back (so the stream holds
-	// the message) cut runs and the connection is dropped, as an expired
-	// grant drops it. The stream stored the message and the publisher never
-	// hears so: gke-labs#6284.
-	loseAt atomic.Int64
-	// cut, when set, runs before the connection the ack was lost on is
-	// dropped.
-	cut func()
-	// twinNext makes the proxy write a copy of the next task publish, under
-	// another reply subject, directly ahead of it: on a replicated stream
-	// the copy is proposed and not yet committed when the publish itself
-	// arrives, as when a publish taken into the reconnect buffer is flushed
-	// and a resend follows it at once.
-	twinNext atomic.Bool
-	// shut makes the proxy close every connection it accepts at once.
-	shut atomic.Bool
-	// slowAcks makes the proxy hold each publish ack back for ackLatency
-	// before it forwards it: a bus that takes a while to answer.
-	slowAcks atomic.Bool
-
-	// pubs counts the task publishes clients sent, lost the acks lost,
-	// twinned the twins written, and noResponders the 503 answers the
-	// server sent back.
-	pubs, lost, twinned, noResponders atomic.Int64
-
-	mu    sync.Mutex
-	conns []net.Conn
-}
-
-// startBusProxy starts the proxy in front of the server at busURL and
-// returns it with the URL the adapter dials.
 func startBusProxy(t *testing.T, busURL string) (*busProxy, string) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("proxy listen: %v", err)
-	}
-	p := &busProxy{t: t, ln: ln, upstream: strings.TrimPrefix(busURL, "nats://")}
-	t.Cleanup(func() {
-		ln.Close()
-		p.dropAll()
-	})
-	go p.accept()
-	return p, "nats://" + ln.Addr().String()
+	p, proxyURL := busproxy.Start(t, busURL)
+	p.AckLatency = ackLatency
+	return p, proxyURL
 }
 
-// dropAll closes every connection through the proxy.
-func (p *busProxy) dropAll() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, c := range p.conns {
-		c.Close()
-	}
-	p.conns = nil
-}
-
-func (p *busProxy) accept() {
-	for {
-		cl, err := p.ln.Accept()
-		if err != nil {
-			return
-		}
-		if p.shut.Load() {
-			cl.Close()
-			continue
-		}
-		up, err := net.Dial("tcp", p.upstream)
-		if err != nil {
-			cl.Close()
-			continue
-		}
-		p.mu.Lock()
-		p.conns = append(p.conns, cl, up)
-		p.mu.Unlock()
-		go p.pipe(cl, up)
-	}
-}
-
-// pipe forwards one client connection both ways until either side ends.
-func (p *busProxy) pipe(cl, up net.Conn) {
-	var holding atomic.Bool
-	acked := make(chan struct{})
-	go func() { // server -> client
-		var ackOnce sync.Once
-		buf := make([]byte, 64<<10)
-		for {
-			n, err := up.Read(buf)
-			if n > 0 {
-				if holding.Load() {
-					// The publish ack names its stream; nothing else the
-					// server sends this connection after the publish does.
-					if bytes.Contains(buf[:n], streamAck) {
-						ackOnce.Do(func() { close(acked) })
-					}
-				} else {
-					p.noResponders.Add(int64(bytes.Count(buf[:n], []byte("NATS/1.0 503"))))
-					if p.slowAcks.Load() && bytes.Contains(buf[:n], streamAck) {
-						time.Sleep(ackLatency)
-					}
-					cl.Write(buf[:n])
-				}
-			}
-			if err != nil {
-				cl.Close()
-				return
-			}
-		}
-	}()
-	buf := make([]byte, 64<<10)
-	for { // client -> server
-		n, err := cl.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			if k := int64(bytes.Count(chunk, taskPublish)); k > 0 {
-				after := p.pubs.Add(k)
-				if p.twinNext.CompareAndSwap(true, false) {
-					chunk = p.withTwin(chunk)
-				}
-				if at := p.loseAt.Load(); at > after-k && at <= after {
-					holding.Store(true)
-					go func() {
-						select {
-						case <-acked:
-						case <-time.After(resendTestWait):
-							p.t.Error("proxy: the server never acked the publish it was sent")
-						}
-						p.lost.Add(1)
-						if p.cut != nil {
-							p.cut()
-						}
-						cl.Close()
-						up.Close()
-					}()
-				}
-			}
-			up.Write(chunk)
-		}
-		if err != nil {
-			up.Close()
-			return
-		}
-	}
-}
-
-// withTwin returns chunk with a copy of its first task publish written
-// directly ahead of that publish. The copy differs in the last byte of its
-// reply subject alone, so it carries the same message id and its answer
-// reaches no request.
-func (p *busProxy) withTwin(chunk []byte) []byte {
-	start := bytes.Index(chunk, taskPublish)
-	if start > 0 && chunk[start-1] == 'H' {
-		start--
-	}
-	lineEnd := bytes.Index(chunk[start:], []byte("\r\n"))
-	if lineEnd < 0 {
-		p.t.Error("proxy: the publish's control line is not whole in one read")
-		return chunk
-	}
-	// HPUB <subject> <reply> <header bytes> <total bytes>
-	fields := strings.Fields(string(chunk[start : start+lineEnd]))
-	if len(fields) != 5 {
-		p.t.Errorf("proxy: publish control line %q, want HPUB with a reply subject", chunk[start:start+lineEnd])
-		return chunk
-	}
-	total, err := strconv.Atoi(fields[4])
-	end := start + lineEnd + len("\r\n") + total + len("\r\n")
-	if err != nil || end > len(chunk) {
-		p.t.Errorf("proxy: the publish (%s bytes) is not whole in one read of %d", fields[4], len(chunk))
-		return chunk
-	}
-	twin := bytes.Clone(chunk[start:end])
-	last := len("HPUB ") + len(fields[1]) + len(" ") + len(fields[2]) - 1
-	if twin[last] == 'A' {
-		twin[last] = 'B'
-	} else {
-		twin[last] = 'A'
-	}
-	p.twinned.Add(1)
-	out := make([]byte, 0, len(chunk)+len(twin))
-	out = append(out, chunk[:start]...)
-	out = append(out, twin...)
-	return append(out, chunk[start:]...)
-}
-
-// startBareBus starts one JetStream server with no stream on it and returns
-// its URL.
-func startBareBus(t *testing.T) string {
-	t.Helper()
-	s, err := server.NewServer(&server.Options{
-		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
-	})
-	if err != nil {
-		t.Fatalf("new server: %v", err)
-	}
-	go s.Start()
-	if !s.ReadyForConnections(resendTestWait) {
-		t.Fatal("nats server not ready")
-	}
-	t.Cleanup(func() {
-		s.Shutdown()
-		s.WaitForShutdown()
-	})
-	return s.ClientURL()
-}
-
-// startBus is startBareBus with the TASKS stream on it.
-func startBus(t *testing.T) string {
-	t.Helper()
-	busURL := startBareBus(t)
-	createTasksStream(t, busURL, 1)
-	return busURL
-}
-
-// createTasksStream creates TASKS with replicas, retrying until the bus has
-// a leader to create it.
-func createTasksStream(t *testing.T, busURL string, replicas int) {
-	t.Helper()
-	nc, err := nats.Connect(busURL)
-	if err != nil {
-		t.Fatalf("provision connect: %v", err)
-	}
-	defer nc.Close()
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatalf("provision jetstream: %v", err)
-	}
-	// CreateOrUpdate and a deadline per call: a call made before the bus has
-	// a meta leader gets no answer, and one that timed out may have created
-	// the stream.
-	awaitResend(t, fmt.Sprintf("TASKS with %d replicas", replicas), func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), streamCreateAttempt)
-		defer cancel()
-		_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-			Name:      lib.TasksStream,
-			Subjects:  []string{"a2a.tasks.>"},
-			Retention: jetstream.LimitsPolicy,
-			MaxAge:    72 * time.Hour,
-			Replicas:  replicas,
-		})
-		return err == nil
-	})
-}
-
-// startReplicatedBus starts the bus a default install runs, three routed
-// JetStream servers with TASKS on three replicas, and returns the URL of
-// one of them.
+func startBareBus(t *testing.T) string { t.Helper(); return busproxy.StartBareBus(t) }
+func startBus(t *testing.T) string     { t.Helper(); return busproxy.StartBus(t) }
 func startReplicatedBus(t *testing.T) string {
 	t.Helper()
-	for attempt := 1; ; attempt++ {
-		servers, ok := tryStartReplicatedBus(t)
-		if ok {
-			busURL := servers[0].ClientURL()
-			createTasksStream(t, busURL, replicatedBusSize)
-			return busURL
-		}
-		for _, s := range servers {
-			s.Shutdown()
-			s.WaitForShutdown()
-		}
-		if attempt == replicatedBusStarts {
-			t.Fatalf("each of %d clusters had a server that was not ready or not routed", replicatedBusStarts)
-		}
-	}
+	return busproxy.StartReplicatedBus(t)
 }
-
-// tryStartReplicatedBus starts one cluster; ok is false when a server lost
-// its route port to another socket and the cluster has to start again.
-func tryStartReplicatedBus(t *testing.T) (servers []*server.Server, ok bool) {
+func createTasksStream(t *testing.T, busURL string, replicas int) {
 	t.Helper()
-	ports := make([]int, replicatedBusSize)
-	var routes []*url.URL
-	for i := range ports {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("pick a route port: %v", err)
-		}
-		ports[i] = ln.Addr().(*net.TCPAddr).Port
-		ln.Close()
-		routes = append(routes, &url.URL{Scheme: "nats-route", Host: fmt.Sprintf("127.0.0.1:%d", ports[i])})
-	}
-	for i := range ports {
-		opts := &server.Options{
-			ServerName: fmt.Sprintf("n%d", i), Host: "127.0.0.1", Port: -1,
-			JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
-			// NoAdvertise keeps the other servers' URLs from the client, so
-			// every reconnect goes through the proxy it first dialed.
-			Cluster: server.ClusterOpts{Name: "resend", Host: "127.0.0.1", Port: ports[i], NoAdvertise: true},
-			Routes:  routes,
-		}
-		// One route per peer, so NumRoutes counts peers.
-		opts.Cluster.PoolSize = -1
-		s, err := server.NewServer(opts)
-		if err != nil {
-			t.Fatalf("new server: %v", err)
-		}
-		go s.Start()
-		t.Cleanup(func() {
-			s.Shutdown()
-			s.WaitForShutdown()
-		})
-		servers = append(servers, s)
-	}
-	for _, s := range servers {
-		if !s.ReadyForConnections(resendTestWait) {
-			return servers, false
-		}
-	}
-	// Routed, and with a JetStream meta leader: a stream create sent before
-	// there is one gets no answer and waits out its deadline.
-	led := func() bool {
-		leader := false
-		for _, s := range servers {
-			if s.NumRoutes() < replicatedBusSize-1 {
-				return false
-			}
-			leader = leader || s.JetStreamIsLeader()
-		}
-		return leader
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), resendTestWait)
-	defer cancel()
-	return servers, awaitBus(ctx, led) == nil
+	busproxy.CreateTasksStream(t, busURL, replicas)
 }
 
 // resendAdapter is a task's adapter on a bus reached through proxyURL, bound
@@ -451,13 +114,14 @@ func awaitResend(t *testing.T, what string, ready func() bool) {
 // returns once the lib client has seen its connection go.
 func disconnect(t *testing.T, p *busProxy, a *adapter) {
 	t.Helper()
-	p.shut.Store(true)
-	p.dropAll()
+	p.Shut.Store(true)
+	p.DropAll()
 	awaitResend(t, "the client to see its connection drop", func() bool { return !a.c.Connected() })
 }
 
 // storedFinals is how many terminal status-updates the stream holds for the
-// task; storedResults is its result artifact-updates, in stream order.
+// task; storedStatuses is its non-final status-updates; storedResults is its
+// result artifact-updates, in stream order.
 func storedFinals(t *testing.T, busURL, session, taskID string) int {
 	t.Helper()
 	finals := 0
@@ -467,6 +131,19 @@ func storedFinals(t *testing.T, busURL, session, taskID string) int {
 		}
 	}
 	return finals
+}
+
+func storedStatuses(t *testing.T, busURL, session, taskID string, state lib.TaskState) int {
+	t.Helper()
+	count := 0
+	for _, env := range replayEvents(t, busURL, session, taskID) {
+		if env.Kind == lib.KindStatusUpdate {
+			if s := statusOf(t, env); !s.Final && s.Status.State == state {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 func storedResults(t *testing.T, busURL, session, taskID string) []lib.ArtifactUpdate {
@@ -501,8 +178,10 @@ func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
 	cases := []struct {
 		name    string
 		publish func(a *adapter) error
-		// finals and results are what the stream holds after.
+		// finals, results, and statusState/statuses are what the stream holds after.
 		finals, results int
+		statusState     lib.TaskState
+		statuses        int
 	}{
 		{
 			name:    "bare terminal",
@@ -521,6 +200,44 @@ func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
 			publish: func(a *adapter) error { _, err := a.completeWith("the answer"); return err },
 			finals:  1, results: 1,
 		},
+		{
+			name:        "submitted status",
+			publish:     func(a *adapter) error { return a.publishStatusAcked(context.Background(), lib.StateSubmitted) },
+			statusState: lib.StateSubmitted,
+			statuses:    1,
+		},
+		{
+			name:        "working status",
+			publish:     func(a *adapter) error { return a.publishStatusAcked(context.Background(), lib.StateWorking) },
+			statusState: lib.StateWorking,
+			statuses:    1,
+		},
+		{
+			name: "script turn",
+			publish: func(a *adapter) error {
+				payload, err := json.Marshal(lib.Message{
+					Role: "user", Parts: []lib.Part{{Kind: "text", Text: "go"}}, MessageID: "msg-" + a.taskID,
+					TaskID: a.taskID, ContextID: a.contextID,
+				})
+				if err != nil {
+					return err
+				}
+				origin, err := lib.NewMessageEnvelope(gatewayParty, a.taskID, a.contextID, a.correlationID,
+					payload, lib.WithTo(lib.Party{Session: a.cfg.Addressee()}))
+				if err != nil {
+					return err
+				}
+				// originSeq 0 begins consumeIn at stream sequence 1 without
+				// publishing the submission through the proxy first, so the
+				// first task publish through the proxy is runScript's working
+				// status.
+				out := a.runScript(context.Background(), origin, 0, &scriptRun{
+					name: "ok", path: "/bin/sh", env: []string{"PATH=/usr/bin:/bin"}, timeout: 10 * time.Second,
+				})
+				return out.err
+			},
+			finals: 1, results: 1, statusState: lib.StateWorking, statuses: 1,
+		},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -530,10 +247,10 @@ func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
 			a := resendAdapter(t, proxyURL, session, taskID)
 			before := a.c.Conn().Stats().Reconnects
 
-			proxy.loseAt.Store(1)
+			proxy.LoseAt.Store(1)
 			took, err := timed(func() error { return tc.publish(a) })
 
-			if got := proxy.lost.Load(); got != 1 {
+			if got := proxy.Lost.Load(); got != 1 {
 				t.Fatalf("the proxy lost %d acks, want 1: the publish never crossed it", got)
 			}
 			if err != nil {
@@ -551,6 +268,11 @@ func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
 			if got := len(storedResults(t, busURL, session, taskID)); got != tc.results {
 				t.Fatalf("the stream holds %d result chunks, want exactly %d", got, tc.results)
 			}
+			if tc.statusState != "" {
+				if got := storedStatuses(t, busURL, session, taskID, tc.statusState); got != tc.statuses {
+					t.Fatalf("the stream holds %d %s status events, want exactly %d", got, tc.statusState, tc.statuses)
+				}
+			}
 		})
 	}
 }
@@ -567,12 +289,12 @@ func TestATerminalWhoseConnectionClosesIsSentAgainOnTheRebuiltOne(t *testing.T) 
 	first := a.c.Conn()
 	// A terminal close, as nats.go makes one when it gives up on a
 	// connection: the pending request fails with nats.ErrConnectionClosed.
-	proxy.cut = first.Close
+	proxy.Cut = first.Close
 
-	proxy.loseAt.Store(1)
+	proxy.LoseAt.Store(1)
 	took, err := timed(func() error { return a.finalize(lib.StateCompleted, "", "") })
 
-	if got := proxy.lost.Load(); got != 1 {
+	if got := proxy.Lost.Load(); got != 1 {
 		t.Fatalf("the proxy lost %d acks, want 1: the publish never crossed it", got)
 	}
 	if err != nil {
@@ -604,10 +326,10 @@ func TestAResendOnAReplicatedStreamIsStoredOnce(t *testing.T) {
 		taskID := "task-resend-r3-lost"
 		a := resendAdapter(t, proxyURL, session, taskID)
 
-		proxy.loseAt.Store(1)
+		proxy.LoseAt.Store(1)
 		took, err := timed(func() error { return a.finalize(lib.StateCompleted, "", "") })
 
-		if got := proxy.lost.Load(); got != 1 {
+		if got := proxy.Lost.Load(); got != 1 {
 			t.Fatalf("the proxy lost %d acks, want 1: the publish never crossed it", got)
 		}
 		if err != nil {
@@ -632,10 +354,10 @@ func TestAResendOnAReplicatedStreamIsStoredOnce(t *testing.T) {
 			taskID := fmt.Sprintf("task-resend-r3-inflight-%d", try)
 			a := resendAdapter(t, proxyURL, session, taskID)
 
-			proxy.twinNext.Store(true)
+			proxy.TwinNext.Store(true)
 			took, err := timed(func() error { return a.finalize(lib.StateCompleted, "", "") })
 
-			if got := proxy.twinned.Load(); got != 1 {
+			if got := proxy.Twinned.Load(); got != 1 {
 				t.Fatalf("the proxy wrote %d twins, want 1: the publish never crossed it", got)
 			}
 			if err != nil {
@@ -649,7 +371,7 @@ func TestAResendOnAReplicatedStreamIsStoredOnce(t *testing.T) {
 			}
 			// The adapter's own publishes: two or more when the stream
 			// refused the first as in process and acked a later one.
-			if proxy.pubs.Load() >= 2 {
+			if proxy.Pubs.Load() >= 2 {
 				return
 			}
 		}
@@ -687,7 +409,7 @@ func publishBegunWhileDisconnected(t *testing.T, busURL, session, taskID string)
 	// A slow ack, so that a publish taken into the reconnect buffer and
 	// flushed is still unanswered when the renewed connection is noticed:
 	// the case in which a resend would double it.
-	proxy.slowAcks.Store(true)
+	proxy.SlowAcks.Store(true)
 
 	type outcome struct {
 		err  error
@@ -699,7 +421,7 @@ func publishBegunWhileDisconnected(t *testing.T, busURL, session, taskID string)
 		done <- outcome{err, took}
 	}()
 	<-begun
-	proxy.shut.Store(false)
+	proxy.Shut.Store(false)
 	out := <-done
 
 	if out.err != nil {
@@ -708,7 +430,7 @@ func publishBegunWhileDisconnected(t *testing.T, busURL, session, taskID string)
 	if out.took >= resendWithin {
 		t.Fatalf("terminal publish took %s, want under %s", out.took, resendWithin)
 	}
-	if got := proxy.pubs.Load(); got != 1 {
+	if got := proxy.Pubs.Load(); got != 1 {
 		t.Fatalf("the adapter published %d times, want exactly 1", got)
 	}
 	if got := storedFinals(t, busURL, session, taskID); got != 1 {
@@ -729,7 +451,7 @@ func TestAResultThatLosesAMiddleChunksAckKeepsItsChunksInOrder(t *testing.T) {
 	a := resendAdapter(t, proxyURL, session, taskID)
 	chunks := []string{"first chunk, ", "second chunk, ", "third chunk"}
 
-	proxy.loseAt.Store(2)
+	proxy.LoseAt.Store(2)
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
 	took, err := timed(func() error {
@@ -742,7 +464,7 @@ func TestAResultThatLosesAMiddleChunksAckKeepsItsChunksInOrder(t *testing.T) {
 		return nil
 	})
 
-	if got := proxy.lost.Load(); got != 1 {
+	if got := proxy.Lost.Load(); got != 1 {
 		t.Fatalf("the proxy lost %d acks, want 1: the second chunk never crossed it", got)
 	}
 	if err != nil {
@@ -780,7 +502,7 @@ func TestAPublishNoStreamAnswersIsSentAgainUntilOneDoes(t *testing.T) {
 	go func() { done <- a.finalize(lib.StateCompleted, "", "") }()
 	// One attempt is the publish and nats.go's two retries of it: after the
 	// third no-responders answer the attempt has failed.
-	answered := func() bool { return proxy.noResponders.Load() >= 3 }
+	answered := func() bool { return proxy.NoResponders.Load() >= 3 }
 	ctx, cancel := context.WithTimeout(context.Background(), resendTestWait)
 	defer cancel()
 	if err := awaitBus(ctx, answered); err != nil {
@@ -838,7 +560,7 @@ func TestAPublishWhoseBudgetEndsSaysWhatItMet(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "no connection to publish on") {
 			t.Fatalf("publish returned %v, want the deadline and that there was no connection to publish on", err)
 		}
-		if got := proxy.pubs.Load(); got != 0 {
+		if got := proxy.Pubs.Load(); got != 0 {
 			t.Fatalf("the adapter published %d times while disconnected, want 0", got)
 		}
 	})
@@ -866,19 +588,19 @@ func TestAPublishWhoseBudgetEndsSaysWhatItMet(t *testing.T) {
 		a := resendAdapter(t, proxyURL, "resend-rail", "task-resend-late", endAtTheFirstResend(cancel))
 		subject, env := terminal(t, a)
 
-		proxy.loseAt.Store(1)
+		proxy.LoseAt.Store(1)
 		took, err := timed(func() error { return a.publishAcked(ctx, subject, env) })
 
-		if got := proxy.lost.Load(); got != 1 {
+		if got := proxy.Lost.Load(); got != 1 {
 			t.Fatalf("the proxy lost %d acks, want 1: the publish never crossed it", got)
 		}
-		if !errors.Is(err, errAckLostToRenewal) || !errors.Is(err, context.Canceled) {
+		if !strings.Contains(err.Error(), ackLostToRenewal) || !errors.Is(err, context.Canceled) {
 			t.Fatalf("publish returned %v after %s, want the ack lost to a renewed connection and the budget's end", err, took)
 		}
-		if want := "publish " + subject + ": " + errAckLostToRenewal.Error() + " (the budget ended before the stream acked a resend: context canceled)"; err.Error() != want {
+		if want := "publish " + subject + ": " + ackLostToRenewal + " (canceled before the stream acked a resend: context canceled)"; err.Error() != want {
 			t.Fatalf("publish returned %q, want %q", err, want)
 		}
-		if got := proxy.pubs.Load(); got != 1 {
+		if got := proxy.Pubs.Load(); got != 1 {
 			t.Fatalf("the adapter published %d times, want 1: the budget ended before the resend", got)
 		}
 	})
@@ -892,21 +614,21 @@ func TestAPublishWhoseBudgetEndsSaysWhatItMet(t *testing.T) {
 		subject, env := terminal(t, a)
 		first := a.c.Conn()
 		// Shut first, so the lib client's rebuild finds no bus to dial.
-		proxy.cut = func() {
-			proxy.shut.Store(true)
+		proxy.Cut = func() {
+			proxy.Shut.Store(true)
 			first.Close()
 		}
 
-		proxy.loseAt.Store(1)
+		proxy.LoseAt.Store(1)
 		took, err := timed(func() error { return a.publishAcked(ctx, subject, env) })
 
-		if got := proxy.lost.Load(); got != 1 {
+		if got := proxy.Lost.Load(); got != 1 {
 			t.Fatalf("the proxy lost %d acks, want 1: the publish never crossed it", got)
 		}
 		if !errors.Is(err, nats.ErrConnectionClosed) || !errors.Is(err, context.Canceled) {
 			t.Fatalf("publish returned %v after %s, want the closed connection and the budget's end", err, took)
 		}
-		if !strings.Contains(err.Error(), "the budget ended before the stream acked a resend") {
+		if !strings.Contains(err.Error(), "canceled before the stream acked a resend") {
 			t.Fatalf("publish returned %q, want it to say the budget ended before a resend was acked", err)
 		}
 		if took >= resendWithin {

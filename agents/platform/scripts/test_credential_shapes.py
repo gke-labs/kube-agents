@@ -394,6 +394,267 @@ class CredentialShapesTest(unittest.TestCase):
 
 
 
+# A synthetic Slack-shaped value split after one of its hyphens, as a tool
+# wraps a long line. Not a real token.
+WRAPPED_HEAD = "xoxb-SYNTHETIC-WRAPPED-"
+WRAPPED_REST = "00-NOT-A-TOKEN"
+# Synthetic values, each wrapped before its shape's minimum length.
+SHORT_WRAPPED_TOKENS = (
+    ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop"),
+    ("ya29.SYNTHETIC-", "NOTATOKEN0123456789"),
+    ("github_pat_SYNTHETIC_", "NOTATOKEN0123456789"),
+    ("xoxb-SYN-", "NOTATOKEN0"),
+    ("eyJhbGciOiJIUzI1.eyJzdWIiOiIx.SflKxw-", "NOTATOKEN0"),
+    ("sk-proj-SYNTHETICxNOTxA-", "KEYxABCDEFGHIJKLMNOP"),
+    ("sk-ant-SYNTHETIC_", "NOTxAxKEYxABCDEFGHIJKLMNOP"),
+)
+# Wrapped tokens glued by a joiner to an earlier prefix that starts a head
+# and fails its own shape, and what's left of each.
+GLUED_WRAPPED_TOKENS = (
+    ("eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "eyJAAAA."),
+    ("AIza-xoxb-SYN-", "NOTATOKEN0", "AIza-"),
+    # A prefix whose own alphabet stops inside the token (no `.` after AIza,
+    # sk- or xox).
+    ("AIza-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "AIza-"),
+    ("sk-proj-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "sk-proj-"),
+    ("xoxb-ya29.SYN-", "NOTATOKEN0123456789", "xoxb-"),
+)
+
+
+class WrappedTokenTest(unittest.TestCase):
+    """#8296: a token a tool wrapped past a line break goes whole, under #8092's rule."""
+
+    def assert_whole(self, text: str, expected: str) -> None:
+        out, count = cs.redact_tool_output_counted(text)
+        self.assertEqual(expected, out)
+        self.assertGreaterEqual(count, 1)
+        self.assertNotIn(WRAPPED_REST, out)
+
+    def test_a_rest_alone_on_its_line_goes_with_the_head(self) -> None:
+        self.assert_whole(
+            f"slack-bot-token = {WRAPPED_HEAD}\n{WRAPPED_REST}\nchannel = #alerts\n",
+            f"slack-bot-token = {cs.REDACTED}\nchannel = #alerts\n",
+        )
+
+    def test_the_rest_may_be_indented_and_end_the_text(self) -> None:
+        self.assert_whole(f"v: {WRAPPED_HEAD}\r\n    {WRAPPED_REST}", f"v: {cs.REDACTED}")
+
+    def test_trailing_spaces_before_the_line_end_are_still_its_end(self) -> None:
+        self.assert_whole(f"v: {WRAPPED_HEAD}\n{WRAPPED_REST} \t\nnext", f"v: {cs.REDACTED} \t\nnext")
+
+    def test_the_rest_may_be_followed_by_closing_brackets(self) -> None:
+        for close in (")", "]", "}", ">", ")]", "] ", "),"):
+            with self.subTest(close=close):
+                self.assert_whole(f"({WRAPPED_HEAD}\n{WRAPPED_REST}{close}\n", f"({cs.REDACTED}{close}\n")
+
+    def test_the_next_line_is_kept_when_it_is_not_the_rest(self) -> None:
+        # The head goes by the single-line shape; the line after it is the
+        # output's own: a key and its separator, a bracket then a separator,
+        # a quoted value, a sentence, a URL, a command.
+        for line in (
+            "client_secret = other",
+            "password]: other",
+            "token) = other",
+            "token)]: other",
+            'name": "x"',
+            "next line of the log",
+            "example.com/path",
+            "kubectl get pods",
+            f"{WRAPPED_REST}\"",
+            f"{WRAPPED_REST}`",
+            f"{WRAPPED_REST}, then",
+        ):
+            with self.subTest(line=line):
+                out, _ = cs.redact_tool_output_counted(f"v: {WRAPPED_HEAD}\n{line}\n")
+                self.assertEqual(f"v: {cs.REDACTED}\n{line}\n", out)
+
+    def test_a_head_ending_in_a_letter_or_digit_keeps_the_next_line(self) -> None:
+        token = "xoxb-SYNTHETIC-WHOLE-VALUE0"
+        self.assertEqual(
+            (f"{cs.REDACTED}\nready\n", 1), cs.redact_tool_output_counted(f"{token}\nready\n")
+        )
+
+    def test_a_refused_run_may_start_the_next_wrapped_token(self) -> None:
+        # The first token ends in a digit, so it isn't wrapped; the run after
+        # it is the next token, which is.
+        text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{WRAPPED_HEAD}\n{WRAPPED_REST}\n"
+        self.assertEqual((f"{cs.REDACTED}\n{cs.REDACTED}\n", 2), cs.redact_tool_output_counted(text))
+
+    def test_every_shape_whose_alphabet_holds_a_joiner_takes_part(self) -> None:
+        for head, rest in SHORT_WRAPPED_TOKENS:
+            with self.subTest(head=head):
+                self.assertEqual((f"v: {cs.REDACTED}\n", 1), cs.redact_tool_output_counted(f"v: {head}\n{rest}\n"))
+
+    def test_a_token_glued_after_a_prefix_that_fails_its_shape_goes(self) -> None:
+        # The prefix starts the head and fails; the token inside the head is
+        # still read as wrapped, from where it starts.
+        for head, rest, kept in GLUED_WRAPPED_TOKENS:
+            with self.subTest(head=head):
+                self.assertEqual(
+                    (f"v: {kept}{cs.REDACTED}\n", 1), cs.redact_tool_output_counted(f"v: {head}\n{rest}\n")
+                )
+
+    def test_a_whole_token_before_a_glued_wrapped_one_goes_too(self) -> None:
+        # Another shape after the whole key, and the same shape again: the
+        # search goes on past a match that ends before the break.
+        key = "AIza" + "SyNOTAKEY" * 3 + "01234567"
+        for glued, rest in (("xoxb-SYN-", "NOTATOKEN0"), ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop")):
+            with self.subTest(glued=glued):
+                out, count = cs.redact_tool_output_counted(f"v: {key}-{glued}\n{rest}\n")
+                self.assertEqual((f"v: {cs.REDACTED}-{cs.REDACTED}\n", 2), (out, count))
+
+    def test_a_token_whole_on_its_line_keeps_the_next_line(self) -> None:
+        key = "AIza" + "SyNOTAKEY" * 3 + "0123456-"
+        self.assertEqual((f"{cs.REDACTED}\nREST1234\n", 1), cs.redact_tool_output_counted(f"{key}\nREST1234\n"))
+
+    def test_a_prefix_with_a_word_after_it_is_not_a_token(self) -> None:
+        for text in ("Use ya29.\nThanks\n", "the xoxb-\nprefix\n", "eyJ-\nnot\n"):
+            with self.subTest(text=text):
+                self.assertEqual((text, 0), cs.redact_tool_output_counted(text))
+
+    def test_brackets_then_blanks_then_another_bracket_still_end_the_rest(self) -> None:
+        # As the answer scrubber reads it: brackets, then blanks, then
+        # anything but `:` or `=`.
+        self.assertEqual(
+            (f"f({cs.REDACTED}) )\n", 1), cs.redact_tool_output_counted(f"f({WRAPPED_HEAD}\n{WRAPPED_REST}) )\n")
+        )
+
+    def test_many_heads_with_no_wrap_are_read_in_linear_time(self) -> None:
+        # Heads with no line break after them, one after another: a pattern
+        # that required the break after the head backtracked through the rest
+        # of the text from each one (several seconds at a tenth of this size).
+        # And heads glued into one run that wraps at its end: every start in
+        # the run is searched, from where the last match ended.
+        for text in (
+            "xoxb-" * 800_000,
+            "xoxb-AAAAAAAAAAAA-\nB " * 200_000,
+            "eyJA." * 800_000 + "-\nNOTATOKEN0\n",
+            "AIza-" * 800_000 + "\nNOTATOKEN0\n",
+        ):
+            with self.subTest(text=text[:24]):
+                started = time.monotonic()
+                cs.redact_wrapped_tokens(text)
+                # Under a second on a laptop; the bound leaves room for a loaded runner.
+                self.assertLess(time.monotonic() - started, 4.0)
+
+    def test_a_token_wrapped_across_more_lines_goes_whole(self) -> None:
+        # Each line but the last ends in a joiner and is one run alone on its
+        # line; there is no cap on the number of lines.
+        for text, expected in (
+            (f"v: {WRAPPED_HEAD}\nTHREE-\n{WRAPPED_REST}\nchannel = #alerts\n", f"v: {cs.REDACTED}\nchannel = #alerts\n"),
+            (f"v: {WRAPPED_HEAD}\nA-\nB_\nC.\nD-\nEND0\nnext\n", f"v: {cs.REDACTED}\nnext\n"),
+            (f"v: {WRAPPED_HEAD}\r\n  MID-  \r\n    {WRAPPED_REST}\r\n", f"v: {cs.REDACTED}\r\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST})\n", f"v: {cs.REDACTED})\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}", f"v: {cs.REDACTED}"),
+            # A tab, alone or after spaces, before a later line break.
+            (f"v: {WRAPPED_HEAD}\nMID-\t\n{WRAPPED_REST}\nnext\n", f"v: {cs.REDACTED}\nnext\n"),
+            (f"v: {WRAPPED_HEAD}\nMID- \t\nTWO_\t\n{WRAPPED_REST}\nnext\n", f"v: {cs.REDACTED}\nnext\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual((expected, 1), cs.redact_tool_output_counted(text))
+
+    def test_a_wrapped_token_stops_at_a_line_that_is_not_one_run_alone(self) -> None:
+        # The line after the last run taken is the output's own: a key and its
+        # separator, a sentence, a quoted value, a run after a bracket on the
+        # line before, or any line after a run ending in a letter or digit.
+        for text, expected in (
+            (f"v: {WRAPPED_HEAD}\nMID-\nclient_secret = other\n", f"v: {cs.REDACTED}\nclient_secret = other\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\nnext line of the log\n", f"v: {cs.REDACTED}\nnext line of the log\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}\"\n", f"v: {cs.REDACTED}\n{WRAPPED_REST}\"\n"),
+            (f"v: ({WRAPPED_HEAD}\nMID-)\nNEXT0\n", f"v: ({cs.REDACTED})\nNEXT0\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\nRUN) = other\n", f"v: {cs.REDACTED}\nRUN) = other\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\nRUN]: other\n", f"v: {cs.REDACTED}\nRUN]: other\n"),
+            (f"v: {WRAPPED_HEAD}\nMID0\nNEXT0\n", f"v: {cs.REDACTED}\nNEXT0\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual((expected, 1), cs.redact_tool_output_counted(text))
+
+    def test_lone_words_ending_in_a_joiner_after_a_wrapped_token_go_with_it(self) -> None:
+        # The documented cost of no cap: a line holding one word that ends in
+        # a joiner reads as more of the token, and so does the lone run after
+        # it. It fails closed: text is redacted, nothing leaks.
+        text = f"v: {WRAPPED_HEAD}\n{WRAPPED_REST}-\npre-\nThanks\nnext line\n"
+        self.assertEqual((f"v: {cs.REDACTED}\nnext line\n", 1), cs.redact_tool_output_counted(text))
+
+    def test_a_token_wrapped_across_many_lines_is_read_in_linear_time(self) -> None:
+        # Each line taken is consumed once; a chain rebuilt or rescanned per
+        # line is quadratic here.
+        for text in (
+            f"v: {WRAPPED_HEAD}\n" + "AAAA-\n" * 400_000 + "END0\n",
+            (f"v: {WRAPPED_HEAD}\n" + "AAAA-\n" * 1_000 + "END0\n") * 400,
+        ):
+            with self.subTest(text=text[:24], size=len(text)):
+                started = time.monotonic()
+                out, count = cs.redact_wrapped_tokens(text)
+                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertNotIn("AAAA", out)
+                self.assertEqual(text.count("v: "), count)
+
+    def test_a_wrapped_token_inside_a_cut_head_goes_whole(self) -> None:
+        import credential_proxy
+
+        text = f"v: {WRAPPED_HEAD}\n{WRAPPED_REST}\nmore output"
+        out, _ = credential_proxy.redact_tool_output(text, cut_at=len(text))
+        self.assertNotIn(WRAPPED_REST, out)
+
+    def test_a_cut_inside_the_rest_leaves_no_fragment(self) -> None:
+        import credential_proxy
+
+        text = f"v: {WRAPPED_HEAD}\n{WRAPPED_REST}"
+        start = text.index(WRAPPED_REST)
+        for cut in range(start + 1, len(text) + 1):
+            with self.subTest(cut=cut):
+                out, _ = credential_proxy.redact_tool_output(text[:cut], cut_at=cut)
+                self.assertNotIn("SYNTHETIC", out)
+                self.assertNotIn(text[start:cut], out.replace(cs.REDACTED, ""))
+
+    def test_a_cut_anywhere_in_a_token_wrapped_across_three_lines_leaves_no_fragment(self) -> None:
+        import credential_proxy
+
+        text = f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}"
+        for cut in range(text.index("\n"), len(text) + 1):
+            with self.subTest(cut=cut):
+                out, _ = credential_proxy.redact_tool_output(text[:cut] + "\n[cut]", cut_at=cut)
+                self.assertEqual("v: ", out.replace(cs.REDACTED, "").replace("[cut]", "").replace("\n", ""))
+
+    def test_a_cut_inside_a_short_heads_rest_leaves_no_fragment(self) -> None:
+        # Each head is short of its shape's minimum on its own line, so only
+        # the line after it makes it a token; a cut anywhere from the line
+        # break to the end of that line takes the head and what was kept.
+        import credential_proxy
+
+        for head, rest in SHORT_WRAPPED_TOKENS:
+            text = f"v: {head}\n{rest}"
+            brk = text.index("\n")
+            for cut in range(brk, len(text) + 1):
+                with self.subTest(head=head, cut=cut):
+                    out, _ = credential_proxy.redact_tool_output(text[:cut] + "\n[cut]", cut_at=cut)
+                    self.assertEqual(f"v: {cs.REDACTED}\n[cut]", out)
+
+    def test_a_cut_wrapped_head_needs_the_cut_body_minimum(self) -> None:
+        # As for a single-line cut: a lead with fewer than CUT_BODY_MIN_CHARS
+        # characters after it, here across the break, is not enough of a token.
+        # And a bare `\r` is no line break, as for the uncut pass.
+        for text in ("v: xoxb-\nab", "v: ya29.a\nb", "v: ya29.SYN-\rNOT"):
+            with self.subTest(text=text):
+                self.assertEqual((text, 0), cs.redact_cut_tail(text))
+        for text in ("v: xoxb-\nabcd", "v: xoxb-SYN-\r", "v: xoxb-SYN-\r\n  NOT"):
+            with self.subTest(text=text):
+                self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail(text))
+
+    def test_a_cut_wrapped_tail_goes_from_the_earliest_lead(self) -> None:
+        # Failing closed: a glued prefix the uncut pass keeps goes with a cut
+        # token, from the earliest lead whose alphabet runs to the break.
+        self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail("v: AIza-xoxb-SYN-\nNOT"))
+
+    def test_a_cut_wrapped_tail_is_read_in_linear_time(self) -> None:
+        for text in ("eyJ" * 1_000_000 + "-\nAB", "xoxb-" * 600_000 + "\nAB", "a" * 3_000_000 + "-\nAB"):
+            with self.subTest(text=text[:16]):
+                started = time.monotonic()
+                cs.redact_cut_tail(text)
+                self.assertLess(time.monotonic() - started, 4.0)
+
+
 def finishes_within(seconds, call, *args):
     """Whether `call(*args)` returns within `seconds`, run in a child process killed at the deadline.
 

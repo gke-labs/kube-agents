@@ -171,6 +171,60 @@ class DriftIsReportedOnChange(WatchTest):
         # The condition's title is free text a policy author writes; it stays out of chat.
         self.assertNotIn("weekdays", lines[0])
 
+    def billing_agent(self, job_project=MANAGEMENT):
+        agent = platform_agent()
+        agent["spec"]["integration"] = {"billingExport": {"jobProject": job_project}}
+        return agent
+
+    def test_the_billing_job_role_is_expected_on_the_job_project_of_an_install_that_sets_it(self):
+        for role in (
+            f"projects/{MANAGEMENT}/roles/{sa_role_watch.BILLING_JOBS_ROLE_ID}",
+            f"organizations/123456789/roles/{sa_role_watch.BILLING_JOBS_ROLE_ID}",
+        ):
+            with self.subTest(role=role):
+                policy = read_only_policy()
+                policy["bindings"].append(binding(role, AGENT_GSA))
+                sandbox = FakeSandbox(agents=[self.billing_agent()], policies={MANAGEMENT: policy})
+                self.assertEqual([], self.tick(sandbox, dry_run=True))
+
+    def test_the_billing_job_role_is_reported_where_the_install_does_not_expect_it(self):
+        role = f"projects/{MANAGEMENT}/roles/{sa_role_watch.BILLING_JOBS_ROLE_ID}"
+        policy = read_only_policy()
+        policy["bindings"].append(binding(role, AGENT_GSA))
+        cases = {
+            "no billing setting": [platform_agent()],
+            "another job project": [self.billing_agent("another-project")],
+        }
+        for name, agents in cases.items():
+            with self.subTest(case=name):
+                lines = self.tick(FakeSandbox(agents=agents, policies={MANAGEMENT: policy}), dry_run=True)
+                self.assertIn(f"`{role}`", lines[0])
+
+    def test_a_reported_job_role_that_becomes_expected_is_not_called_gone(self):
+        role = f"projects/{MANAGEMENT}/roles/{sa_role_watch.BILLING_JOBS_ROLE_ID}"
+        policy = read_only_policy()
+        policy["bindings"].append(binding(role, AGENT_GSA))
+        reported = self.tick(FakeSandbox(agents=[platform_agent()], policies={MANAGEMENT: policy}))
+        self.assertIn(f"`{role}`", reported[0])
+        # The install then sets billingExport; the account still holds the role.
+        self.assertEqual([], self.tick(FakeSandbox(agents=[self.billing_agent()], policies={MANAGEMENT: policy})))
+
+    def test_only_the_job_role_by_its_exact_name_is_expected(self):
+        for role, suffix in (
+            (f"projects/{MANAGEMENT}/roles/{sa_role_watch.BILLING_JOBS_ROLE_ID}Admin", ""),
+            (f"projects/another-project/roles/{sa_role_watch.BILLING_JOBS_ROLE_ID}", ""),
+            ("roles/bigquery.jobUser", ""),
+            ("roles/bigquery.dataViewer", ""),
+            (f"projects/{MANAGEMENT}/roles/kubeAgentsBillingExportRead", ""),
+            (f"projects/{MANAGEMENT}/roles/{sa_role_watch.BILLING_JOBS_ROLE_ID}", " (conditional)"),
+        ):
+            with self.subTest(role=role, suffix=suffix):
+                policy = read_only_policy()
+                policy["bindings"].append(binding(role, AGENT_GSA, condition="always" if suffix else None))
+                sandbox = FakeSandbox(agents=[self.billing_agent()], policies={MANAGEMENT: policy})
+                lines = self.tick(sandbox, dry_run=True)
+                self.assertIn(f"`{role}{suffix}`", lines[0])
+
     def test_member_case_does_not_hide_a_grant(self):
         policy = read_only_policy()
         policy["bindings"].append({"role": "roles/editor", "members": [f"serviceAccount:{AGENT_GSA.upper()}"]})

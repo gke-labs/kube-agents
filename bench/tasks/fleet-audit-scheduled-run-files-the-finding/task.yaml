@@ -8,9 +8,11 @@
 # a chat-dispatched audit is an on-demand run: it does not read the job's own
 # prompt, never passes the scheduled flag, cannot stay silent and is not
 # delivered by the scheduler. A fault on that path shows in none of them. This
-# case grades one stream on it, compliance-audit; the other audit jobs share
-# the scheduler and the skill and differ in their prompts, which
-# test_audit_report.py holds to the scheduled flag with no model.
+# case grades one stream on it, compliance-audit, and the other
+# fleet-audit-scheduled-*-run-files-the-finding cases grade six more the
+# same way; the audit jobs left share the scheduler and the skill and differ
+# in their prompts, which test_audit_report.py holds to the scheduled flag
+# with no model.
 #
 # How the case makes the scheduled run. bench/tf/prebuilt/audit-chat-report
 # moves the stream's stored report and the digest record of its last scheduled

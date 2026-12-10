@@ -226,3 +226,107 @@ func TestAssembleReturnsAFlagParseError(t *testing.T) {
 		}
 	}
 }
+
+func TestOptionsUserAgentSuffixIsStampedUpstream(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	const (
+		kubectlUA = "kubectl/v1.36.4 (linux/amd64) kubernetes/bb826b1"
+		suffix    = "embedder-proxy/2.0.0"
+	)
+
+	for _, tc := range []struct {
+		name   string
+		opts   Options
+		sentUA string
+		wantUA string
+	}{
+		{name: "unset preserves caller User-Agent", sentUA: kubectlUA, wantUA: kubectlUA},
+		{name: "set appends suffix to caller User-Agent", opts: Options{UserAgentSuffix: suffix}, sentUA: kubectlUA, wantUA: kubectlUA + " " + suffix},
+		{name: "set stamps suffix when caller omits User-Agent", opts: Options{UserAgentSuffix: suffix}, sentUA: "", wantUA: suffix},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newHeaderUpstream(t)
+			h := buildTestHandler(t, embedderConfig(t, up.srv.URL, tc.opts), logger)
+			req := httptest.NewRequest(http.MethodGet, testPodsPath, nil)
+			if tc.sentUA != "" {
+				req.Header.Set("User-Agent", tc.sentUA)
+			} else {
+				req.Header.Del("User-Agent")
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("code = %d, want 200; body = %s", rec.Code, rec.Body.String())
+			}
+			var got http.Header
+			select {
+			case got = <-up.seen:
+			default:
+				t.Fatal("the upstream got no request")
+			}
+			if v := got.Get("User-Agent"); v != tc.wantUA {
+				t.Errorf("upstream User-Agent = %q, want %q", v, tc.wantUA)
+			}
+		})
+	}
+}
+
+func TestOptionsInvalidUserAgentSuffixFailsStartup(t *testing.T) {
+	up := newHeaderUpstream(t)
+	logger := slog.New(slog.DiscardHandler)
+	for _, bad := range []string{"bad\r\nvalue", " padded", strings.Repeat("x", 129)} {
+		cfg := embedderConfig(t, up.srv.URL, Options{UserAgentSuffix: bad})
+		_, err := buildHandler(context.Background(), cfg, k8sapiproxy.ModeReadOnlyWithDryRun, logger, k8sapiproxy.NewMetrics(), nil)
+		if err == nil {
+			t.Fatalf("buildHandler with UserAgentSuffix %q succeeded, want startup error", bad)
+		}
+		if !strings.Contains(err.Error(), "Options.UserAgentSuffix") {
+			t.Errorf("err = %q, want it to name Options.UserAgentSuffix", err)
+		}
+	}
+}
+
+func TestInClusterConfigStampsUserAgentSuffix(t *testing.T) {
+	plain := inClusterConfig("https://kubernetes.default.svc", "/ca.crt", "/token", "")
+	if plain.UserAgent != "" {
+		t.Errorf("plain inClusterConfig.UserAgent = %q, want empty", plain.UserAgent)
+	}
+	stamped := inClusterConfig("https://kubernetes.default.svc", "/ca.crt", "/token", "embedder-proxy/2.0.0")
+	if !strings.HasSuffix(stamped.UserAgent, " embedder-proxy/2.0.0") {
+		t.Errorf("stamped inClusterConfig.UserAgent = %q, want trailing embedder suffix", stamped.UserAgent)
+	}
+}
+
+func TestOptionsUserAgentSuffixStampsTokenReview(t *testing.T) {
+	clearProxyEnv(t)
+	const suffix = "embedder-proxy/2.0.0"
+
+	var reviewUA, podLookupUA atomic.Value
+	reviewSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", testContentJSON)
+		if r.Method == http.MethodGet && r.URL.Path == testCallerPodPath {
+			podLookupUA.Store(r.Header.Get("User-Agent"))
+			_, _ = io.WriteString(w, testCallerPod)
+			return
+		}
+		reviewUA.Store(r.Header.Get("User-Agent"))
+		_, _ = io.WriteString(w, testReviewAccepted)
+	}))
+	t.Cleanup(reviewSrv.Close)
+
+	up := newHeaderUpstream(t)
+	cfg := assembled(t, tokenReviewArgs(up.srv.URL, reviewSrv.URL), Options{UserAgentSuffix: suffix})
+	h := buildTestHandler(t, cfg, slog.New(slog.DiscardHandler))
+
+	if rec := getPods(h, testCallerToken); rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	gotReviewUA, _ := reviewUA.Load().(string)
+	if !strings.HasSuffix(gotReviewUA, " "+suffix) {
+		t.Errorf("TokenReview User-Agent = %q, want trailing %q", gotReviewUA, " "+suffix)
+	}
+	gotPodUA, _ := podLookupUA.Load().(string)
+	if !strings.HasSuffix(gotPodUA, " "+suffix) {
+		t.Errorf("Pod lookup User-Agent = %q, want trailing %q", gotPodUA, " "+suffix)
+	}
+}
