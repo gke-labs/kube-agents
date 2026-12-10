@@ -903,6 +903,22 @@ class Alerts(Base):
         self.run_tick(fleet, now="2026-10-02T13:00:00+00:00")
         self.assertEqual(len(self.kv.updates), 1)
 
+    def test_a_dry_run_reports_what_a_tick_does_for_a_folded_episode(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        lines, _ = self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:30:00+00:00", dry_run=True)
+        self.assertFalse([l for l in lines if "folded episode" in l], "inside its day with nothing new, a folded episode does nothing")
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        lines, _ = self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-02T12:30:00+00:00", dry_run=True)
+        (joined,) = [l for l in lines if "folded episode" in l]
+        self.assertIn("Deployment/cart-api", joined)
+        self.assertNotIn("Deployment/checkout-api", joined)
+        lines, _ = self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-03T12:00:01+00:00", dry_run=True)
+        (whole,) = [l for l in lines if "folded episode" in l]
+        self.assertIn("past its day", whole)
+        self.assertIn("Deployment/checkout-api", whole)
+        self.assertEqual(self.kv.alerts, [], "a dry run sends nothing")
+
     def test_a_new_object_in_a_folded_episode_goes_to_the_server_again(self):
         self.kv.fold_objects = {"Deployment/checkout-api"}
         self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")

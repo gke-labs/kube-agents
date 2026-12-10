@@ -403,8 +403,8 @@ cases do; the apply step is covered by the unit test above.
   `delivery_error`; the event watcher's daily recap excludes stall rows as it excludes drift rows,
   and `get_alert_history` lists the row as `undelivered`, but only when asked. The old path's "stall noticed" line went through cron
   delivery, which `chat-delivery-watch` monitors; the alert does not.
-- **The event watcher and the stall watch can report the same defect.** A Deployment whose Pods fail
-  with a reason on the watcher's list is triaged by the watcher on the Pod and, ten minutes later,
-  by the stall watch on the Deployment. That happens today and this design does not change it.
+- **The event watcher and the stall watch can report the same defect.** Since #8868 a stall folds
+  into the workload's open event incident inside the event fold's window (§3.2's amendment), so
+  within it the defect is one alert. Past the window the stall is alerted on its own, as before.
 - **Episodes opened before the upgrade whose subscription write failed stay unsubscribed.** The
   retry goes with `subscribe_card`; such a card is still worked, its report just does not reach chat.

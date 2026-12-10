@@ -769,8 +769,9 @@ INJECT_FAILED_PREFIX = "⚠️ **Controller stall watch — alerts not raised:**
 INJECT_RECOVERED_LINE = "✅ **Controller stall watch** — alerts are raised again."
 #: The ledger's record of the last refusal, so its chat line is said once.
 INJECT_ERROR_KEY = "inject_error"
-#: A card's status once it is no longer being worked; a new object then raises
-#: a new alert rather than commenting on a finished card.
+#: A card's status once it is no longer being worked; a new object then goes in
+#: the alert's thread inside the episode's day, and raises a fresh alert past
+#: it, rather than commenting on a finished card (#8868).
 TERMINAL_CARD_STATUSES = frozenset({"done", "archived", "cancelled", "failed"})
 #: The board is whatever Hermes' own kanban_db_path() resolves (HERMES_KANBAN_DB,
 #: then kanban/current), falling back to the agent home's kanban.db, the same
@@ -2884,9 +2885,10 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
     # card finished before they reach it means a line in the alert's thread
     # inside the episode's day, a fresh alert past it (#8868). A cleared scope
     # is left to the clearing step.
-    # A folded episode past its day goes to the server again (#8868).
+    # A folded episode past its day goes to the server again (#8868); a dry run
+    # says so too, so it reports what the tick would do.
     for scope, episode in episodes.items():
-        if not dry_run and episode.get(FOLDED_KEY) and scope not in candidates and scope_rows(state, scope) and not episode_within_age(episode, now):
+        if episode.get(FOLDED_KEY) and scope not in candidates and scope_rows(state, scope) and not episode_within_age(episode, now):
             candidates[scope] = []
     for scope, episode in episodes.items():
         if not dry_run and episode.get("pending") and scope not in candidates and scope_rows(state, scope):
@@ -2908,7 +2910,11 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         seen = {(r["object"], r["heuristic"], r["detail"]) for r in new_rows}
         rows = new_rows + [e for e in scope_rows(state, scope) if (e["object"], e["heuristic"], e["detail"]) not in seen]
         if dry_run:
-            if episode and episode.get(FOLDED_KEY):
+            if episode and episode.get(FOLDED_KEY) and not episode_within_age(episode, now):
+                what, shown = "would send the whole namespace of a folded episode past its day to the server for", rows
+            elif episode and episode.get(FOLDED_KEY):
+                if not new_rows:
+                    continue
                 what, shown = "would send the objects that joined a folded episode to the server for", new_rows
             elif episode:
                 what, shown = f"would comment on card `{episode.get('card') or 'not yet filed'}`, or say in the alert's thread once it finished, for", new_rows

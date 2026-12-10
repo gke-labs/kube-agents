@@ -8375,19 +8375,18 @@ def _stall_update_text(namespace: str, names: list[str]) -> str:
     return f"{STALL_UPDATE_EMOJI} Also stopped making progress in `{namespace}`: {_stall_names_text(sorted(names))}"
 
 
-def _post_stall_update(session_id: str, namespace: str, names: list[str]) -> bool:
-    """One line in the alert's thread and on its card; whether either landed.
+def _post_stall_update(session_id: str, namespace: str, names: list[str], routing: tuple[str, str, str] | None = None) -> None:
+    """One line in the alert's thread and on its card, in the background.
 
     A reply, never an edit of the alert, for the reason `_inject_followup`
-    gives: the triage holds the alert's update key.
+    gives: the triage holds the alert's update key. `routing` is the session's
+    when the caller has read it already.
     """
     text = _stall_update_text(namespace, names)
-    platform, chat_id, thread_id = _lookup_session_routing(session_id)
-    posted = bool(platform and thread_id) and _send_to_chat(platform, text, chat_id, thread_id) is not None
-    if platform and thread_id and not posted:
+    platform, chat_id, thread_id = routing if routing is not None else _lookup_session_routing(session_id)
+    if platform and thread_id and _send_to_chat(platform, text, chat_id, thread_id) is None:
         logger.error(f"Stall update for session {session_id} did not reach {platform} thread {thread_id}")
-    commented = _comment_alert_card(session_id, text)
-    return posted or commented
+    _comment_alert_card(session_id, text)
 
 
 def _inject_stall_update(
@@ -8413,9 +8412,9 @@ def _inject_stall_update(
             status_code=400,
             detail="a controller-stall-update record needs `cluster`, `namespace` and at least one entry in `objects`",
         )
-    platform, _, thread_id = _lookup_session_routing(session_id)
-    if platform and thread_id:
-        background_tasks.add_task(_post_stall_update, session_id, namespace, names)
+    routing = _lookup_session_routing(session_id)
+    if routing[0] and routing[2]:
+        background_tasks.add_task(_post_stall_update, session_id, namespace, names, routing)
         return {"status": STALL_UPDATED_STATUS}
     if _comment_alert_card(session_id, _stall_update_text(namespace, names)):
         return {"status": STALL_UPDATED_STATUS}
