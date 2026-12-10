@@ -1,0 +1,169 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/bound-profile-policy.yaml — do not edit by hand; run `make chart-sync`.
+# See values.yaml (admissionPolicy) for the gate and for the list of principals. The
+# semverCompare half keeps a 1.29 cluster, where ValidatingAdmissionPolicy is not v1 yet,
+# installable.
+# Admission control on who writes a bound profile: one ValidatingAdmissionPolicy and its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/bound-profile-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. Like the other policies beside it, it is not in
+# config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
+# hand.
+#
+# WHY. A bound profile is an AgentProfile with spec.targetShape, the mark of a profile for tasks
+# whose target is one namespace (docs/designs/profile-namespace-bound.md, row 7). The rules of
+# the CRD hold a profile only while it has the mark. Whoever writes the profile can remove the
+# mark, or delete the profile and create a plain one with the same name. RBAC lets each
+# principal with a role for the kind do that. This policy holds each write to a bound profile to
+# the principals that the install names for a TeamBinding, with exceptions for two of the install's
+# own ServiceAccounts.
+#
+# WHAT IT MATCHES: a CREATE, an UPDATE or a DELETE of an AgentProfile, or of a subresource of
+# one, in each namespace, where the new object or the stored object has spec.targetShape. A write
+# that puts the mark on a plain profile is matched, and so is a write that removes it. A write to
+# a profile with no mark before and after is not matched.
+#
+# WHAT IT ADMITS, and it refuses each other matched write:
+#
+#   1. Each write of a requester whose user name is in the `principals` list below. The compare
+#      is on the exact text of request.userInfo.username, letter case included.
+#   2. An update of the status subresource by the operator's ServiceAccount. The API server
+#      keeps the stored spec for such an update, so it cannot change the mark.
+#   3. An update of the profile by the operator's ServiceAccount in which nothing changes but
+#      these two: the operator's own finalizer (`operatorFinalizer` below) comes or goes, and the
+#      end-tier-drain annotation (`drainAnnotation` below) of a profile that has it changes or
+#      goes. The spec, the labels, the owner references, each other finalizer and each other
+#      annotation are equal before and after, and no annotation is new. Those are the two parts
+#      of a profile that the operator writes: its finalizer, and that annotation
+#      (consumeEndTierDrain). The rule does not compare the new value of that annotation. So a
+#      write of the operator that removes the mark is refused.
+#   4. A DELETE by the ServiceAccount of the chart's pre-delete hook, in each namespace. The
+#      hook's Role, not this policy, holds the hook to its own namespace.
+#
+# The operator's ServiceAccount and the hook's are no principals: the policy refuses a create
+# by them, each other change, and a delete by the operator. An empty list leaves only 2, 3 and
+# 4. The policy has no other exception: it refuses a member of system:masters and the garbage
+# collector when the list does not name them.
+#
+# THE LIST. It is the list of the TeamBinding policy (teambinding-policy.yaml). This file names
+# no principal. The chart's copy takes the list from the value
+# admissionPolicy.teamBindingPrincipals: hack/sync-chart-manifests.sh writes that value's
+# expression in place of the empty list. On the manual install path, put the user names into the
+# list before you apply the file, as a CEL list of strings in the quoted YAML value:
+# expression: "['ana@example.com']". A new apply of this file as it is here puts the empty list
+# back.
+#
+# THE ServiceAccounts. `operators` names the operator of the kustomize path and the operator of
+# a chart release with the name kube-agents in kubeagents-system; `hooks` names the pre-delete
+# hook of that release. The kustomize path has no hook and no such release: on that path, only
+# the first name is a ServiceAccount of the install. The chart's copy has the operator of its own
+# release in place of the second operator. It has the hook of its own release in `hooks` where
+# the chart renders the hook, and an empty list where it does not.
+#
+# WHAT THEN NEEDS A NAMED PRINCIPAL BY HAND. The policy refuses these writes of a controller as
+# it refuses each identity that the list does not name:
+#
+#   - The update of the garbage collector that removes the finalizer of a delete with foreground
+#     or orphan propagation. The profile stays until a named principal removes that finalizer.
+#   - The delete of the namespace controller, for a namespace that is deleted while it holds a
+#     bound profile. The delete of the namespace does not finish until a named principal deletes
+#     the profile.
+#
+# WHAT IT DOES NOT CHECK.
+#
+#   - A write to a profile with no mark, also the create of a plain profile with the name of a
+#     bound profile that was deleted.
+#   - Who can act as a named principal or as a ServiceAccount that the policy names: an identity
+#     with the impersonate verb on that name, or one that can get a token of the ServiceAccount,
+#     run a pod as it, or create a ServiceAccount with that name where none exists, writes under
+#     that name.
+#   - Who writes this policy, its binding, the value, or the CRD of the kind.
+#
+# bound_profile_policy_envtest_test.go runs this file in a real API server.
+#
+# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-bound-profile
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["agentprofiles", "agentprofiles/*"]
+  matchConditions:
+    # `object` is null for a DELETE, and `oldObject` is null for a CREATE.
+    - name: is-a-bound-profile
+      expression: >-
+        (request.operation != 'DELETE' && has(object.spec) && has(object.spec.targetShape)) ||
+        (request.operation != 'CREATE' && has(oldObject.spec) && has(oldObject.spec.targetShape))
+  variables:
+    # The user names that may write a bound profile. The chart's copy has the install's list here
+    # (admissionPolicy.teamBindingPrincipals), as a JSON list of strings, which CEL reads as a
+    # list of strings.
+    - name: principals
+      expression: {{ .Values.admissionPolicy.teamBindingPrincipals | default list | toJson | quote }}
+    - name: operators
+      expression: >-
+        ['system:serviceaccount:kubeagents-system:kubeagents-controller',
+         'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa']
+    - name: hooks
+      expression: "[{{ if and .Values.platformAgent.enabled .Values.platformAgent.cleanupHook.enabled }}'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-cr-cleanup'{{ end }}]"
+    # agentProfileFinalizer in k8s-operator/internal/controller/agentprofile_controller.go.
+    - name: operatorFinalizer
+      expression: "'kubeagents.x-k8s.io/agentprofile-finalizer'"
+    - name: isOperator
+      expression: "request.userInfo.username in variables.operators"
+    # A request for the profile itself has no request.subResource.
+    - name: isStatusUpdate
+      expression: "request.operation == 'UPDATE' && has(request.subResource) && request.subResource == 'status'"
+    # endTierDrainAnnotation in k8s-operator/internal/controller/agentprofile_tier_drain.go.
+    - name: drainAnnotation
+      expression: "'kubeagents.x-k8s.io/end-tier-drain'"
+    # Only an UPDATE reads the next two: they are behind `request.operation == 'UPDATE'`.
+    - name: oldAnnotations
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    # An update of the profile itself in which nothing changes but these two: the operator's
+    # finalizer comes or goes, and the drain annotation that the profile has changes or goes.
+    - name: changesOnlyTheOperatorsFinalizerAndDrainAnnotation
+      expression: >-
+        request.operation == 'UPDATE' && (!has(request.subResource) || request.subResource == '') &&
+        (has(object.spec) ? object.spec : {}) == (has(oldObject.spec) ? oldObject.spec : {}) &&
+        (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+          (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+          (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []).filter(f, f != variables.operatorFinalizer) ==
+          (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []).filter(f, f != variables.operatorFinalizer) &&
+        variables.oldAnnotations.all(k, k == variables.drainAnnotation ||
+          (k in variables.newAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+        variables.newAnnotations.all(k, k in variables.oldAnnotations)
+  validations:
+    - expression: >-
+        request.userInfo.username in variables.principals ||
+        (variables.isOperator && (variables.isStatusUpdate || variables.changesOnlyTheOperatorsFinalizerAndDrainAnnotation)) ||
+        (request.operation == 'DELETE' && request.userInfo.username in variables.hooks)
+      message: "only a principal on the install's list (the chart value admissionPolicy.teamBindingPrincipals) may write a profile with spec.targetShape"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-bound-profile
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-bound-profile
+  validationActions: ["Deny"]
+  # No paramRef and no matchResources selector: each namespace.
+{{- end }}

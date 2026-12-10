@@ -39,7 +39,7 @@ A `TeamBinding` has no status. `spec`, `members` and `clusters` are each require
 
 ## Who may write one
 
-On Kubernetes 1.30 or later, with the chart's `admissionPolicy.enabled` on (the default), an admission policy lets only a named principal create or change a `TeamBinding`. Name each one in the chart value `admissionPolicy.teamBindingPrincipals`, by its user name as the API server sees it.
+On Kubernetes 1.30 or later, with the chart's `admissionPolicy.enabled` on (the default), an admission policy lets only a named principal create or change a `TeamBinding`. Name each one in the chart value `admissionPolicy.teamBindingPrincipals`, by its user name as the API server sees it. The same list names who can write an `AgentProfile` with `spec.targetShape`, so each name on it can do both ([AgentProfile CRD](/kube-agents/operator/agentprofile-crd/)).
 
 ```yaml
 admissionPolicy:
