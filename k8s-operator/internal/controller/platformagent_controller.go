@@ -367,6 +367,7 @@ const (
 	watcherTokenDroppedReason    = "WatcherTokenVolumeDropped" // #nosec G101 -- Condition reason, not a credential
 	caBundleDroppedReason        = "A2ACABundleEntryDropped"
 	gatewayVolumeDroppedReason   = "OperatorVolumeEntryDropped"
+	storageDroppedReason         = "StorageEntryDropped"
 	// hostPathDroppedEntryFormat renders one dropped entry as the author would
 	// find it in the spec: field, index, name, and the host path it asked for.
 	hostPathDroppedEntryFormat = "%s[%d] %q (hostPath %s)"
@@ -444,6 +445,18 @@ const (
 		"own containers, and by the declared bridge sidecar for the two the rendered bridge carries (" +
 		agentCredentialProxyTokenVolume + ", " + shellSandboxClientKeyVolume + "). A container that mounts any other " +
 		"operator volume by name gets the operator's volume. Remove the entries from the spec to clear this condition."
+	// storageDroppedMessageFormat is the same condition's report of the
+	// storages StorageDropped leaves out (#9045), each with why. The webhook
+	// refuses them, so a CR reaches this only when admission did not run.
+	storageDroppedMessageFormat = "Storages whose volume the API server would refuse are left out of the Pod template " +
+		"the operator renders, with their mount and claim: %s. Each storage renders a volume named after it with " +
+		"\"" + storageVolumeNameSuffix + "\" appended. That name must not be one the operator renders into the agent Pod, and must " +
+		"be a valid volume name: lowercase letters, digits and '-', at most 63 characters, so a storage name of at most " +
+		"59. Rename or remove the storage to clear this condition."
+	// storageDroppedEntryFormat names one dropped storage, its volume name and why.
+	storageDroppedEntryFormat     = "%s[%d] %q (volume %q %s)"
+	storageCollidesWhy            = "is an operator volume"
+	storageInvalidWhy             = "is not a valid volume name"
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -6506,8 +6519,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, and OperatorVolumeEntryDropped
-// when only the entries gatewayVolumeDroppedEntries names are.
+// shadowing the bus CA bundle are among them, OperatorVolumeEntryDropped
+// when the entries gatewayVolumeDroppedEntries names are, and
+// StorageEntryDropped when only storages are.
 func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(hostPathVolumes(agent)) > 0 {
 		return hostPathDroppedReason
@@ -6518,7 +6532,10 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
 	}
-	return gatewayVolumeDroppedReason
+	if len(gatewayVolumeDroppedEntries(agent)) > 0 {
+		return gatewayVolumeDroppedReason
+	}
+	return storageDroppedReason
 }
 
 // hostPathDroppedConditionCurrent reports whether the VolumesDropped condition
@@ -6682,7 +6699,33 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
+	if entries := storageDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(storageDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
 	return strings.Join(parts, " ")
+}
+
+// storageDroppedEntries names, field and index, each storage StorageDropped
+// leaves out, with its volume name and why. The same predicate as
+// renderedStorages, read back against the spec.
+func storageDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	var entries []string
+	for i, st := range agent.Spec.Deployment.Storages {
+		why := ""
+		switch {
+		case StorageVolumeNameInvalid(st.Name):
+			why = storageInvalidWhy
+		case StorageVolumeNameCollides(agent, st.Name):
+			why = storageCollidesWhy
+		default:
+			continue
+		}
+		entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), why))
+	}
+	return entries
 }
 
 // caBundleDroppedEntries names, field and index, each user entry the render
