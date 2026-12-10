@@ -11,10 +11,12 @@ re-evaluates the condition?
 A worker blocks its card with `kanban_block(reason, kind)`. `kind` is one of `dependency`,
 `needs_input`, `capability`, `transient`; `reason` is prose for the person on the board.
 `transient` is the kind upstream reserves for "a flaky failure that may clear", and upstream routes
-it to `blocked` like the two human kinds. The harness blocks cards itself in two places: the
+it to `blocked` like the two human kinds. The harness blocks cards itself in three places: the
 dispatcher's circuit breaker (`_record_task_failure`: a `gave_up` event after two non-success
-attempts) and the rate-limit exit (`deploy/docker/patches/kanban_guardrail_exit.py`:
-`block_task(kind="transient")`). In the customer's run, 13 of 16 blocked cards were breaker trips on
+attempts), the rate-limit exit (`deploy/docker/patches/kanban_guardrail_exit.py`:
+`block_task(kind="transient")`), and the dispatcher's refusal of a card for memory or slots
+(`deploy/docker/patches/kanban_admission.py`: `block_task(kind="capacity")`). In the customer's
+run, 13 of 16 blocked cards were breaker trips on
 an exhausted iteration budget; #4902 saves the worker's hand-off for the next attempt, and nothing
 starts that attempt.
 
@@ -54,9 +56,9 @@ blocks the harness files itself, so cards blocked before this job existed are co
 run: a breaker trip (`gave_up`) retries one hour after the trip; a `transient` block (the rate-limit
 exit, or a worker's `kanban_block(kind="transient")`) thirty minutes after the block
 (`RETRY_AFTER_SECONDS`). A `needs_input`, `capability`, `dependency` or untyped block is a question
-for a person and gets no record. So does a `capacity` block, the dispatcher's refusal for memory or
-slots, which the requester answers by changing the request
-([`safe-throttling.md`](safe-throttling.md) §5).
+for a person and gets no record. So does a `capacity` block, which the harness also files itself
+(the dispatcher's refusal for memory or slots): R6 of [`safe-throttling.md`](safe-throttling.md)
+rules out an automatic retry.
 
 **`k8s`** names an object on a cluster and the predicate its kind implies (`PREDICATE_BY_KIND`): a
 pod is `Ready`, a deployment is `Available`.

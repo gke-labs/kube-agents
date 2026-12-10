@@ -28,7 +28,7 @@ request starts, the same refusal in the credential proxy, and metrics.
 container sampler, the pressure guard that fails closed, the headroom cap on a tick's spawns, the
 resident cap per worker, the refusal by queue age, the `capacity` block kind, the four
 `spec.harness.tuning.admission` fields, and the operator's default memory request for the agent
-container raised from 2 GiB to 4 GiB. The front door's reply for `capacity` is built too. Not
+container raised from 2 GiB to 4 GiB. The front door's rule for a `capacity` block is built too. Not
 built: the rest of Stage 1 (the cost estimate, hysteresis and the fault-injection cases of
 Verification, item 3) and Stage 2. The first change edits no SOUL, prompt or SOP. The tracker
 entries, the measurements and the sibling changes are listed under References.
@@ -173,7 +173,7 @@ eviction fires at the request.
 - Block kinds. `block_task(conn, task_id, reason=..., kind=...)` in `hermes_cli/kanban_db.py`
   accepts `VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}` and writes
   a `blocked` event whose payload carries the kind and the reason. The notifier's blocked wake
-  names the card, and the front door reads the reason from it; its rule for a blocked card
+  names the card, and the front door reads the reason from the card; its rule for a blocked card
   ([`agents/chat/SOUL.md`](../../agents/chat/SOUL.md), §2 step 5) says what did not happen, why,
   and what would work instead, and ends on a retry question. A worker that spends its retries on
   429s blocks its own card with kind `transient`.
@@ -324,14 +324,21 @@ recurrence count, and a second block of the same kind after an unblock reaches
 `BLOCK_RECURRENCE_LIMIT` (2) and routes the card to `triage` for a human.
 
 The reason is one sentence of fact and one of options, in the requester's terms: MiB, seconds,
-clusters. No process id, file name or setting key, because the front door relays it in its own
-voice and must not have to translate it. The notifier's blocked wake names the card and its status;
-the front door reads the reason from the card with `kanban_show`. Its rule for a `capacity` block
-(`agents/chat/SOUL.md` §2 step 5, which owns the wording) promises no retry, because nothing
-retries one: the `kanban-block-recheck` job gives the kind no time record
+clusters. No process id, file name or setting key: the requester reads it, as posted or as the
+front door relays it, and must not have to translate it. On a card filed from a chat conversation
+the thread's answer is the reason itself (`kanban_progress_lines.hard_wall_line`, with the chat
+layout on): the notifier self-posts the card's wake into the conversation's bridge session, and
+the reply to that wake is posted nowhere (`kanban_chat_notify.ConversationNotifyAdapter`). On an
+alert's home-channel thread the wake runs as a turn of its own and its reply is the thread's
+answer. The notifier's blocked wake names the card and its status; the front door reads the
+reason from the card with `kanban_show`. Its rule for a `capacity` block (`agents/chat/SOUL.md`
+§2 step 5, which owns the wording) promises no retry, because nothing retries one: the
+`kanban-block-recheck` job gives the kind no time record
 ([`kanban-block-recheck.md`](kanban-block-recheck.md)). The reply ends on one of the reason's
-options that fits the request. Waiting for the queue fits only a card refused by queue age: a
-worker stopped at its cap meets the same cap when the same request runs again. The nightly case
+options that fits the request, or on a narrower question when none fits. Waiting for the queue
+fits only a card refused by queue age: a worker stopped at its cap meets the same cap when the
+same request runs again. A reply posted nowhere stays in the session's history, so the
+requester's next turn in that thread starts from it. The nightly case
 `chat-capacity-block-names-alternatives` replays that wake for a fleet-wide report and checks that
 the reply ends on a question offering one of the options.
 
@@ -443,10 +450,12 @@ the foreground run cut by the tool-call guard killed with its process tree (R9).
    `/proc/*/stat`, on both runtimes. Where `/proc` itself is unreadable the tree is the worker pid
    alone, about half of the worker's footprint (`hermes chat` is 207 of the 430 MiB), and the sum is
    a floor; the pressure guard, which reads the whole container, still holds.
-7. The refused card comes back. The front door's reply names the reason's options and ends on one
-   of them as a question, so the same request again is the user's choice; refiled, it can be
-   refused again. A card unblocked and refused again, rather than refiled, reaches the recurrence
-   limit and routes to `triage`. Each refusal tells the user why.
+7. The refused card comes back. The thread shows the reason's options, as the reason itself or in
+   the front door's reply (§5), so the same request again is the user's choice; refiled, it can be
+   refused again. The reason a chat-filed card's thread shows lists waiting for the queue even
+   after a cap stop, where the same request meets the same cap. A card unblocked and refused
+   again, rather than refiled, reaches the recurrence limit and routes to `triage`. Each refusal
+   tells the user why.
 8. The front door's reply is a model turn, so it can miss its rule: promise a retry, or end on no
    option. The nightly case `chat-capacity-block-names-alternatives` checks that the reply to a
    planted `capacity` block ends on a question offering one of the reason's options. A promised
@@ -476,10 +485,9 @@ on every pull request.
   the patch's copies of the defaults held to the operator's.
 - Under the eval rule
   ([`eval_driven_development.md`](../../.agents/rules/eval_driven_development.md)) the first change
-  is a deterministic guard: no model call is in its path, and the text it emits is the reason,
-  which the front door reads under its existing blocked-card rule as it reads a `transient`
-  block's. The unit tests cover each input class it acts on and the pass-through. The cases with a
-  model in the loop are item 3 below, graded against a worker the case can grow (open question 5).
+  is a deterministic guard: no model call is in its path, and the text it emits is the reason. The
+  unit tests cover each input class it acts on and the pass-through. The cases with a model in the
+  loop are item 3 below, graded against a worker the case can grow (open question 5).
   The `capacity` reply rule, the first change to what an agent says, carries its own case, which
   replays a planted block instead.
 
