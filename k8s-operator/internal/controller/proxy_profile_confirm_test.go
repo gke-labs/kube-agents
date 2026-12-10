@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -211,4 +212,114 @@ func sameSet(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// confirmTestDeployment is kube-proxy's Deployment pinned to pin, with ready
+// of replicas on its current template.
+func confirmTestDeployment(agent *agentv1alpha1.PlatformAgent, pin string, replicas, updated int32) *appsv1.Deployment {
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: kubeProxyName(agent), Namespace: agent.Namespace, Generation: 2},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "kube-proxy",
+				Env:  []corev1.EnvVar{{Name: credentialProxyProfileIdentitiesSHA256EnvVar, Value: pin}},
+			}}}},
+		},
+		Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: replicas, UpdatedReplicas: updated, AvailableReplicas: replicas},
+	}
+}
+
+// The planner's three conditions for a proxy's answer: a replica that can't
+// report never deadlocks (the rollout decides, as today), a replica that
+// never confirms holds nothing past the bound, and within the bound a
+// replica on another map holds the route.
+func TestProxyProfileMapHolds(t *testing.T) {
+	const want, old = "want", "old"
+	written := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	before := written.Add(-time.Hour)
+	within, past := written.Add(time.Minute), written.Add(proxyProfileMapBound)
+	for name, tc := range map[string]struct {
+		script     answers
+		operatorNS string
+		rollout    *struct {
+			pin     string
+			updated int32
+		}
+		now      time.Time
+		holds    bool
+		fallback bool
+	}{
+		"confirmed by every replica": {
+			script: answers{"kp-a": {on(want)}}, operatorNS: "op", now: within, holds: true,
+		},
+		"a replica on the old map, within the bound": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: within,
+		},
+		"a replica on the old map, past the bound, rolled out on the map": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past,
+			rollout: &struct {
+				pin     string
+				updated int32
+			}{want, 1}, holds: true, fallback: true,
+		},
+		"a replica on the old map, past the bound, still rolling": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past,
+			rollout: &struct {
+				pin     string
+				updated int32
+			}{want, 0}, fallback: true,
+		},
+		"an older image, rolled out on the map": {
+			script: answers{"kp-a": {noGauge}}, operatorNS: "op", now: within,
+			rollout: &struct {
+				pin     string
+				updated int32
+			}{want, 1}, holds: true, fallback: true,
+		},
+		"an older image, its template pinned to another map": {
+			script: answers{"kp-a": {noGauge}}, operatorNS: "op", now: within,
+			rollout: &struct {
+				pin     string
+				updated int32
+			}{old, 1}, fallback: true,
+		},
+		"no operator peer: nothing is read, the rollout decides": {
+			script: answers{}, now: within,
+			rollout: &struct {
+				pin     string
+				updated int32
+			}{want, 1}, holds: true, fallback: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := a2aTestAgent()
+			objs := []client.Object{agent, confirmTestPod(agent, "kp-a", before)}
+			if tc.rollout != nil {
+				objs = append(objs, confirmTestDeployment(agent, tc.rollout.pin, 1, tc.rollout.updated))
+			}
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
+			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: tc.operatorNS, proxyGeneration: tc.script.reader(t)}
+			got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], want, written, true, tc.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.holds != tc.holds || (got.fallback != "") != tc.fallback {
+				t.Errorf("got holds %v, fallback %q; want holds %v, fallback %v", got.holds, got.fallback, tc.holds, tc.fallback)
+			}
+		})
+	}
+}
+
+// With no write time the bound never passes on its own: a replica on another
+// map holds the route until it reports, or its rollout decides because it
+// can't.
+func TestProxyProfileMapHoldsWithoutAWriteTime(t *testing.T) {
+	agent := a2aTestAgent()
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, confirmTestPod(agent, "kp-a", time.Now().Add(-time.Hour))).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", proxyGeneration: answers{"kp-a": {on("old")}}.reader(t)}
+	got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], "want", time.Time{}, false, time.Now())
+	if err != nil || got.holds || got.fallback != "" {
+		t.Errorf("got %+v, %v; want held, no fallback", got, err)
+	}
 }

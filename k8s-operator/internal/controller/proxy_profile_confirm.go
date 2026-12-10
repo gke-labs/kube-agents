@@ -23,8 +23,10 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -124,21 +126,22 @@ func confirmedProfiles(secret *corev1.Secret, c credentialProxyProfileConfig) ma
 
 // proxyProfileTarget is one Deployment whose replicas load the map.
 type proxyProfileTarget struct {
-	name     string
-	selector map[string]string
-	port     int32
-	family   string
+	name       string
+	deployment string
+	selector   map[string]string
+	port       int32
+	family     string
 }
 
 // proxyProfileTargets are the Deployments that mount the identities Secret:
 // kube-proxy, the broker, and the broker's exec tier when it runs.
 func proxyProfileTargets(agent *agentv1alpha1.PlatformAgent) []proxyProfileTarget {
 	targets := []proxyProfileTarget{
-		{proxyNameKubeProxy, kubeProxySelector(agent), kubeProxyMetricsPort, kubeProxyProfileGateInfoMetric},
-		{proxyNameCredentialProxy, credentialProxySelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric},
+		{proxyNameKubeProxy, kubeProxyName(agent), kubeProxySelector(agent), kubeProxyMetricsPort, kubeProxyProfileGateInfoMetric},
+		{proxyNameCredentialProxy, credentialProxyName(agent), credentialProxySelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric},
 	}
 	if credentialProxyExecTierReplicas(agent) > 0 {
-		targets = append(targets, proxyProfileTarget{proxyNameExecTier, credentialProxyExecTierSelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric})
+		targets = append(targets, proxyProfileTarget{proxyNameExecTier, credentialProxyExecTierName(agent), credentialProxyExecTierSelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric})
 	}
 	return targets
 }
@@ -213,4 +216,135 @@ func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, ag
 	}
 	out.Confirmed = len(out.Pending) == 0 && out.Fallback == ""
 	return out, nil
+}
+
+const (
+	// proxyProfileMapLoadedCondition reports whether every kube-proxy,
+	// broker and exec-tier replica holds the profile identity map the
+	// operator wrote. Written on the way out of a pass that read the profile
+	// configuration, and removed when no profile role is rendered.
+	proxyProfileMapLoadedCondition = "ProxyProfileMapLoaded"
+
+	reasonProxyProfileMapAllReplicas = "AllReplicas"
+	// reasonProxyProfileMapPending: a replica has not reported the map yet,
+	// within proxyProfileMapBound of the write.
+	reasonProxyProfileMapPending = "ReplicaPending"
+	// reasonProxyProfileMapNotConfirmed: a replica still hasn't, past the
+	// bound. Its proxy falls back to its rollout, so nothing waits on it.
+	reasonProxyProfileMapNotConfirmed = "ReplicaNotConfirmed"
+	// reasonProxyProfileMapFallback: a proxy can't report generations at all
+	// (an image older than the readers, or no operator peer on its metrics
+	// port), so the map is taken as loaded once its rollout completes.
+	reasonProxyProfileMapFallback = "RolloutFallback"
+
+	// proxyProfileMapBound is how long a replica may take to report a new
+	// map before its proxy falls back to its rollout: the bus reload's bound
+	// (a2aBusReloadBound). A replica re-reads the mounted file when the
+	// kubelet syncs the Secret, typically within a minute.
+	proxyProfileMapBound = a2aBusReloadBound
+	// proxyProfileMapRecheck is the requeue while a replica is pending.
+	proxyProfileMapRecheck = a2aBusReloadRecheck
+)
+
+// proxyProfileMapWrittenAt is when the operator last wrote the identities
+// Secret (a2aBusConfigWrittenAt, which reads its own field manager's entry).
+func (r *PlatformAgentReconciler) proxyProfileMapWrittenAt(live *corev1.Secret) (time.Time, bool) {
+	if r.profileIdentitiesWrittenAt != nil {
+		return r.profileIdentitiesWrittenAt(live)
+	}
+	return a2aBusConfigWrittenAt(live)
+}
+
+// proxyProfileMapClock reads the live identities Secret and when it was
+// written. A Secret that can't be read leaves known false, so no pod counts
+// as started after the write and no bound has passed.
+func (r *PlatformAgentReconciler) proxyProfileMapClock(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*corev1.Secret, time.Time, bool, error) {
+	live := &corev1.Secret{}
+	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: profileIdentitiesSecretName(agent)}, live); err != nil {
+		return nil, time.Time{}, false, err
+	}
+	at, known := r.proxyProfileMapWrittenAt(live)
+	return live, at, known, nil
+}
+
+// proxyProfileMapUnreadable reports why the operator can't read target's
+// replicas at all, or "": with no operator peer on the metrics port
+// (operatorMetricsIngressRule renders none) a read would only time out where
+// NetworkPolicy is enforced.
+func (r *PlatformAgentReconciler) proxyProfileMapUnreadable(target proxyProfileTarget) string {
+	if _, ok := operatorMetricsIngressRule(r.OperatorNamespace, target.port); !ok {
+		return "the operator's namespace is unknown, so " + target.name + "'s policy admits no read of its metrics port"
+	}
+	return ""
+}
+
+// proxyProfileMapHeld is one proxy's answer for the holds: whether every
+// replica holds want, by its own report or, failing that, by its rollout.
+type proxyProfileMapHeld struct {
+	confirmation proxyProfileConfirmation
+	// holds: the route and the holds may take the map as loaded here.
+	holds bool
+	// fallback says why the rollout decided, or "".
+	fallback string
+}
+
+// proxyProfileMapHolds decides target's answer. Confirmed by every replica is
+// loaded. Otherwise the proxy falls back to its rollout (today's roll: the
+// map's hash on the template, every replica on the template) when it can't
+// report (a replica without the gauge, or no read possible) or when the
+// bound has passed since the write. Within the bound, a replica on another
+// map holds it.
+func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, want string, writtenAt time.Time, known bool, now time.Time) (proxyProfileMapHeld, error) {
+	log := logf.FromContext(ctx)
+	held := proxyProfileMapHeld{confirmation: proxyProfileConfirmation{Proxy: target.name}}
+	if why := r.proxyProfileMapUnreadable(target); why != "" {
+		held.fallback = why
+	} else {
+		confirmation, err := r.confirmProxyProfileMap(ctx, agent, target, want, writtenAt, known)
+		if err != nil {
+			return held, err
+		}
+		held.confirmation = confirmation
+		switch {
+		case confirmation.Confirmed:
+			held.holds = true
+			return held, nil
+		case confirmation.Fallback != "":
+			held.fallback = "replica " + confirmation.Fallback + " reports no profile map generation (an image older than the readers)"
+		case known && now.Sub(writtenAt) >= proxyProfileMapBound:
+			held.fallback = fmt.Sprintf("replica %s has not reported the map within %s of the write", confirmation.Pending[0].Pod, proxyProfileMapBound)
+		default:
+			return held, nil
+		}
+	}
+	dep := &appsv1.Deployment{}
+	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: target.deployment}, dep); err != nil {
+		return held, client.IgnoreNotFound(err)
+	}
+	held.holds = deploymentRolledOutOnProfileMap(dep, want)
+	log.Info("a proxy's loaded profile map can't be confirmed from its replicas; falling back to its rollout",
+		"name", agent.Name, "namespace", agent.Namespace, "proxy", target.name, "why", held.fallback, "rolledOut", held.holds)
+	return held, nil
+}
+
+// deploymentRolledOutOnProfileMap reports whether every replica of dep runs
+// its current template and that template carries want as the map's hash
+// (credentialProxyProfileIdentitiesSHA256EnvVar): a replica started from it
+// mounted that map, and one with that pin loads no broader one.
+func deploymentRolledOutOnProfileMap(dep *appsv1.Deployment, want string) bool {
+	pinned := false
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		for _, env := range c.Env {
+			if env.Name == credentialProxyProfileIdentitiesSHA256EnvVar && env.Value == want {
+				pinned = true
+			}
+		}
+	}
+	replicas := int32(1)
+	if dep.Spec.Replicas != nil {
+		replicas = *dep.Spec.Replicas
+	}
+	s := dep.Status
+	return pinned && s.ObservedGeneration == dep.Generation &&
+		s.UpdatedReplicas == replicas && s.AvailableReplicas >= replicas && s.Replicas == replicas
 }
