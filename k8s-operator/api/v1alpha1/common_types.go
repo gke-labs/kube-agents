@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -381,6 +382,44 @@ func IsSensitiveEnvVar(name string) bool {
 var ReservedVolumeNames = map[string]struct{}{
 	"a2a-bus-token":        {},
 	WatcherTokenVolumeName: {},
+}
+
+// A2ANATSCAVolumeName and A2ANATSCAMountPath are the agent pod's bus CA
+// bundle: the volume the operator renders from the bundle ConfigMap, and where
+// it mounts it in the platform-agent container. Reserved differently from
+// ReservedVolumeNames above (#3698). The bundle is public, so a container
+// mounting it by name is legitimate and is left alone. The reservation is on
+// shadowing: a CR volume under this name gives a pod with two volumes of one
+// name, and a mount at this path gives a container with two mounts at one
+// path, both of which the API server refuses, wedging every reconcile of the
+// CR. A mount under the path (a subPath file over the bundle's ca.crt) or
+// above it (/etc) is admitted by the API server but replaces or hides the
+// bundle the agent verifies the bus with, so those are refused too
+// (A2ANATSCAMountPathOverlaps). The webhook refuses all of them and the render
+// drops them.
+const (
+	A2ANATSCAVolumeName = "a2a-nats-ca"
+	A2ANATSCAMountPath  = "/etc/a2a-nats-ca"
+)
+
+// IsA2ANATSCAMountPath reports whether p names the bus CA bundle's mount path,
+// ignoring a trailing slash or other spelling path.Clean folds.
+func IsA2ANATSCAMountPath(p string) bool {
+	return p != "" && path.Clean(p) == A2ANATSCAMountPath
+}
+
+// A2ANATSCAMountPathOverlaps reports whether a mount at p, in the container
+// that holds the bus CA bundle, would collide with it, replace part of it, or
+// hide it: p is the bundle's mount path, a path under it, or one of its
+// parents ("/", "/etc").
+func A2ANATSCAMountPathOverlaps(p string) bool {
+	if p == "" {
+		return false
+	}
+	c := path.Clean(p)
+	return c == A2ANATSCAMountPath ||
+		strings.HasPrefix(c, A2ANATSCAMountPath+"/") ||
+		strings.HasPrefix(A2ANATSCAMountPath, strings.TrimSuffix(c, "/")+"/")
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed

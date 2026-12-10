@@ -365,12 +365,19 @@ func CreateTasksStream(t *testing.T, busURL string, replicas int) {
 // one of them.
 func StartReplicatedBus(t *testing.T) string {
 	t.Helper()
+	return StartReplicatedBusServers(t)[0].ClientURL()
+}
+
+// StartReplicatedBusServers is StartReplicatedBus returning the servers, for
+// a test that takes one of them down. Each has its own client URL, which it
+// does not advertise to its clients.
+func StartReplicatedBusServers(t *testing.T) []*server.Server {
+	t.Helper()
 	for attempt := 1; ; attempt++ {
 		servers, ok := tryStartReplicatedBus(t)
 		if ok {
-			busURL := servers[0].ClientURL()
-			CreateTasksStream(t, busURL, replicatedBusSize)
-			return busURL
+			CreateTasksStream(t, servers[0].ClientURL(), replicatedBusSize)
+			return servers
 		}
 		for _, s := range servers {
 			s.Shutdown()
