@@ -357,6 +357,16 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual([link["text"] for link in chat["links"]], ["Open PR ↗", "Files changed ↗"])
         self.assertEqual(chat["links"][1]["url"], pr + "/files")
 
+    def test_a_draft_proposal_says_it_is_a_draft(self):
+        pr = "https://github.com/acme/fleet-config/pull/412"
+        headline = "I opened draft PR #412 in fleet-config. It's yours to review and mark ready."
+        self.assertEqual(cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", draft=True)["headline"], headline)
+        self.assertTrue(cm.pr_text(pr, "fleet-config", "412", "x", draft=True).startswith(headline))
+        mr = "https://gitlab.com/platform/infra/-/merge_requests/12"
+        mr_headline = "I opened draft merge request !12 in infra. It's yours to review and mark ready."
+        self.assertEqual(cm.pr_message(mr, "infra", "12", f"Opened {mr}", draft=True)["headline"], mr_headline)
+        self.assertTrue(cm.pr_text(mr, "infra", "12", "x", draft=True).startswith(mr_headline))
+
     def test_a_merged_proposal_says_it_auto_merged(self):
         pr = "https://github.com/acme/fleet-config/pull/412"
         chat = cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", state="merged")

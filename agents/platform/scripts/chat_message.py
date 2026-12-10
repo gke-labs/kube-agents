@@ -563,20 +563,20 @@ def _evidence(url: str, number: str, line: str) -> str:
     return _presenter._clip(_line(shortened), _moments.EVIDENCE_MAX)
 
 
-def pr_message(url: str, repo: str, number: str, line: str, state: str = "") -> dict:
+def pr_message(url: str, repo: str, number: str, line: str, state: str = "", draft: bool = False) -> dict:
     """:func:`slack_moments.pr_opened`'s card: the headline, the worker's line, Open PR (Open MR) primary."""
     _, _, _, open_label, files_path = _pr_layout(url)
     return message(
-        headline=_moments.pr_headline(url, repo, number, state=state),
+        headline=_moments.pr_headline(url, repo, number, state=state, draft=draft),
         note=_evidence(url, number, line),
         tone=TONE_SUCCESS,
         links=_links([(open_label, url), (_moments.FILES_CHANGED, url + files_path)], primary_first=True),
     )
 
 
-def pr_text(url: str, repo: str, number: str, line: str, state: str = "") -> str:
+def pr_text(url: str, repo: str, number: str, line: str, state: str = "", draft: bool = False) -> str:
     """The PR card's fallback: the headline, the worker's line, the url."""
-    headline = _moments.pr_headline(url, repo, number, state=state)
+    headline = _moments.pr_headline(url, repo, number, state=state, draft=draft)
     return "\n".join(part for part in (headline, line.strip(), url) if part)
 
 
