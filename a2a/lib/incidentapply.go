@@ -78,7 +78,7 @@ var (
 	// which is consumed with it. That token is never `apply`, so nothing the
 	// apply pattern needs is eaten.
 	incidentApplyLead = regexp.MustCompile(
-		`(?i)^(?:` + incidentLeadToken + `|(?:yes|ok|okay|sure|please)(?:$|` + incidentLeadToken + `))*`)
+		`(?i)^(?:` + incidentLeadPart + `|(?:yes|ok|okay|sure|please)(?:$|` + incidentLeadPart + `))*`)
 	// incidentApplyRe is the hook's _APPLY_RE, anchored for fullmatch.
 	incidentApplyRe = regexp.MustCompile(
 		`(?is)^apply(?:[\s\p{Z}]+(?:option[\s\p{Z}]+)?[A-Z]\b)?(?::(.*)|[,.!]*(?:[\s\p{Z}]*(?:please|thanks|thank[\s\p{Z}]+you|ty)[.!]*)?[\s\p{Z}]*)$`)
@@ -88,10 +88,10 @@ var (
 	incidentApplyEscapes = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
 )
 
-// incidentLeadToken is one token of the hook's lead other than a courtesy
+// incidentLeadPart is one piece of the hook's lead other than a courtesy
 // word: space, a mention, a blockquote, an emoji code, or one character that
 // is neither a word character nor space.
-const incidentLeadToken = `[\s\p{Z}]+|<@[UWB][A-Z0-9]+>|@[^\s\p{Z}]+|&gt;|:[\p{L}\p{N}_+-]+:|[^\p{L}\p{N}_\s\p{Z}]`
+const incidentLeadPart = `[\s\p{Z}]+|<@[UWB][A-Z0-9]+>|@[^\s\p{Z}]+|&gt;|:[\p{L}\p{N}_+-]+:|[^\p{L}\p{N}_\s\p{Z}]`
 
 // triageButtonLabel is the label of an option button's reply, compared as
 // option text with a clipped label's mark removed, and whether text is one.
