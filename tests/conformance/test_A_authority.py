@@ -637,7 +637,8 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         )
         grant = self._code(h.text("a2a_task_grant"), "mintTaskCapability")
         self.assertIn(
-            "Requester: claims.Requester, Interactive: claims.Interactive, ScheduledRun: claims.ScheduledRun, })", grant,
+            "Requester: claims.Requester, Interactive: claims.Interactive, ScheduledRun: claims.ScheduledRun, "
+            "ChildScript: route.ChildScript, })", grant,
             "the grant's mint no longer takes its requester, interactive and scheduled-run claims from claims",
         )
         self.assertEqual(
@@ -728,9 +729,13 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         carries the claim exactly: Narrows refuses a child that adds, drops or
         changes it. profile.run requires the request's script to equal the
         grant's both ways, with no downgrade, and PermitsProfile, the
-        scriptless caller, asks for none. No gateway capability.Entry literal
-        names the claim yet: a delegation's child is a fresh root, which no
-        Narrows compares with its parent's, so a mint added later is a new
+        scriptless caller, asks for none. A delegation's child is a fresh
+        root, which no Narrows compares with its parent's, so the gateway
+        names the claim only at its one door (#8282): the script a script
+        child's checked delegate entry names goes onto its route
+        (delegateEntryCheck), mintTaskCapability mints the route's into the
+        grant, and startTaskWith renders the same into the authority block.
+        Every gateway line naming the claim is listed below; another is a new
         door this row has to list."""
         narrows = self._code(h.text("a2a_capability_narrows"), "Narrows")
         self.assertIn(
@@ -758,23 +763,56 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             "PermitsProfileScript no longer requires the request's child script to equal the "
             "grant's both ways, so a run can name another script, or none against a grant for one",
         )
+        self.assertEqual(
+            self.child_script_lines(), self.CHILD_SCRIPT_DOOR,
+            "the gateway names the child-script claim somewhere other than its one door, so a "
+            "grant or block the child-script rows don't read can carry it; a delegation's child "
+            "root must never inherit its parent's",
+        )
+
+    #: Every gateway line naming the child-script claim (#8282), comments
+    #: dropped and whitespace collapsed: the route's field and the one
+    #: assignment from the checked entry, the grant's mint from the route,
+    #: the block's field and its one rendering from the route.
+    CHILD_SCRIPT_DOOR = [
+        ("authority.go", 'ChildScript string `json:"childScript,omitempty"`'),
+        ("delegation.go", "route.ChildScript = e.Script"),
+        ("gateway.go", "ts.Authority.ChildScript = routeChildScript(ts.Route)"),
+        ("profiles.go", "ChildScript: route.ChildScript,"),
+        ("profiles.go", "func routeChildScript(route *profileRoute) string {"),
+        ("profiles.go", "return route.ChildScript"),
+        ("profiles.go", "ChildScript string"),
+    ]
+
+    @classmethod
+    def _lines_kept(cls, source: str, blank_strings: bool = False) -> list[str]:
+        """_without_comments, keeping every newline a comment or a string
+        spanned, so the lines of the result are the source's lines."""
+        def token(m: re.Match) -> str:
+            text = m.group(0)
+            breaks = "\n" * text.count("\n")
+            if text.startswith("//") or text.startswith("/*"):
+                return " " + breaks
+            return (text[0] * 2 + breaks) if blank_strings else text
+        return cls._GO_TOKENS.sub(token, source).split("\n")
+
+    @classmethod
+    def child_script_lines(cls) -> list[tuple[str, str]]:
+        """Each non-test gateway line naming the claim: the field by name
+        (strings blanked), or the wire key in a string (a struct tag, a map
+        key or a reader call), in any case."""
         gateway = h.path_of("a2a_run_claims").parent
         naming = []
         for path in sorted(gateway.glob("*.go")):
             if path.name.endswith("_test.go"):
                 continue
             text = path.read_text(encoding="utf-8")
-            # The field by name (strings blanked), or the wire key in a
-            # string: a struct tag, a map key or a reader call.
-            if re.search(r"\bChildScript", self._without_comments(text, blank_strings=True)) or re.search(
-                r"childScript|child_script", self._without_comments(text), re.IGNORECASE
-            ):
-                naming.append(path.name)
-        self.assertEqual(
-            naming, [],
-            "the gateway names the child-script claim, so a grant the child-script rows don't read "
-            "can carry it; a delegation's child root must never inherit its parent's",
-        )
+            blanked = cls._lines_kept(text, blank_strings=True)
+            code = cls._lines_kept(text)
+            for line_blanked, line in zip(blanked, code):
+                if re.search(r"\bChildScript", line_blanked) or re.search(r"childScript|child_script", line, re.IGNORECASE):
+                    naming.append((path.name, " ".join(line.split())))
+        return naming
 
     def test_A3_a_read_script_run_needs_the_child_script_claim(self) -> None:
         """A script runs at the read tier only for a script child (#8282):
@@ -882,6 +920,233 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             r"return admitted\{\}, &refusal\{",
             "the dispatcher no longer refuses an interactive child submission, the backstop "
             "for a profile task's child, whose fresh root grant nothing narrows from its parent's",
+        )
+
+
+class A4AScriptChildIsAskedForAndMintedOnlyAsChecked(unittest.TestCase):
+    """A4: a script child (#8282) is a delegation, and attenuates like one.
+
+    A script run's delegate entry may name a script instead of text: the
+    child then runs that one script from its own profile's spec.scripts, at
+    read, and the gateway mints the script into the child's grant and
+    authority block (the child-script claim, which the verifier and the
+    dispatcher hold the run to). These rows hold the gateway's side: who may
+    ask, what the child's card must name, that every model-child rule still
+    applies, that nothing is minted before the card check, and that the
+    claim comes from that child's own entry alone. The Go tests in
+    a2a/gateway/delegation_script_child_test.go drive each refusal and mint.
+    """
+
+    _RC = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn
+
+    @classmethod
+    def _entry_check(cls) -> str:
+        return cls._RC._code(h.text("a2a_gateway_delegation"), "delegateEntryCheck")
+
+    def test_A4_an_unknown_script_ref_is_refused(self) -> None:
+        """A script child's script must be one its profile's card names
+        (AgentCard.Scripts, the operator's copy of spec.scripts names). A
+        card from an operator that predates the field names none, so every
+        script child to it is refused."""
+        self.assertEqual(
+            self._RC._code(h.text("a2a_gateway_delegation"), "cardListsScript"),
+            "func cardListsScript(card lib.AgentCard, script string) bool { return slices.Contains(card.Scripts, script) }",
+            "cardListsScript no longer holds a script child's script to the names its card lists",
+        )
+        self.assertIn(
+            'ruleDelegationUnknownScript = "delegation.unknown-script"', h.text("a2a_gateway_delegation"),
+            "the unknown-script refusal's rule token moved or changed",
+        )
+
+    def test_A4_a_prompt_delegation_to_a_scripts_only_profile_is_refused(self) -> None:
+        """A scriptsOnly profile takes a script child alone. The route's
+        scriptsOnly refusal fires on an empty script, and the delegation hands
+        the route the entry's own script and nothing else: a model child's
+        empty script is refused there whatever its parent is."""
+        route = self._RC._code(h.text("a2a_task_grant"), "profileRouteRunning")
+        self.assertIn(
+            'if haveCard && card.ScriptsOnly && script == "" { return nil, refused(noticeProfileScriptsOnly, profile) }', route,
+            "profileRouteRunning no longer refuses a scriptsOnly profile a task that runs no script",
+        )
+        entry = self._entry_check()
+        self.assertEqual(
+            re.findall(r"g\.profileRoute\w*\([^)]*\)", entry),
+            ["g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed)"],
+            "delegateEntryCheck resolves a child's route other than once, with the entry's own script, so a "
+            "model child can reach a scriptsOnly profile",
+        )
+
+    def test_A4_a_script_child_outside_the_parents_scope_is_refused(self) -> None:
+        """A script child meets every model child's rule: the parent-scope
+        rule runs on every profile parent's entry, whatever it names, and the
+        script child's own lines in delegateEntryCheck are the parent check,
+        the route's script and the card check, none of which skips a rule."""
+        entry = self._entry_check()
+        self.assertRegex(
+            entry,
+            r'if profileParent \{ if rule, notice := g\.profileChildRefusal\(rec, parent, route\); rule != "" \{',
+            "delegateEntryCheck no longer runs profileChildRefusal on every profile parent's entry, script or not",
+        )
+        body = h.go_function_body(h.text("a2a_gateway_delegation"), "delegateEntryCheck")
+        lines = [" ".join(line.split("//", 1)[0].split()) for line in body.splitlines()]
+        # The exact lines, in order: a listed line repeated (a second
+        # `if e.Script != "" {` that returns early) fails as an unlisted one.
+        allowed = [
+            'if e.Script != "" && (!profileParent || parent.TriggerScript == "") {',
+            "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)",
+            "if route, err = g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed); err != nil {",
+            'if e.Script != "" {',
+            "if card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsScript(card, e.Script) {",
+            "return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, "
+            'route.Profile, e.Script), "child", route.Profile)',
+            "route.ChildScript = e.Script",
+        ]
+        self.assertEqual(
+            [line for line in lines if "Script" in line], allowed,
+            "delegateEntryCheck branches on a script outside the script child's own checks, or "
+            "repeats one, so a script child can skip a model child's rule",
+        )
+        self.assertIn(
+            "if !g.parentScopeHolds(capability.Scope(parent.Scope), route.Scope) {",
+            h.go_function_body(h.text("a2a_gateway_delegation_chain"), "profileChildRefusal"),
+            "profileChildRefusal no longer refuses a child outside its parent's scope",
+        )
+
+    def test_A4_no_script_is_minted_before_the_card_check(self) -> None:
+        """The route carries a script child's script only once the child's
+        card names it, and every entry of a request is checked before any
+        child is minted, so a refused script mints nothing, nor does a batch
+        with one. The route's script is assigned in that one place and read
+        only by the grant's mint and the block's rendering."""
+        entry = self._entry_check()
+        self.assertRegex(
+            entry,
+            r'if e\.Script != "" \{ if card, ok := g\.profiles\.lookup\(route\.Profile\); !ok \|\| !cardListsScript\(card, e\.Script\) \{ '
+            r"return nil, refuseEntry\(ruleDelegationUnknownScript, [^{}]*\) \} route\.ChildScript = e\.Script \}",
+            "delegateEntryCheck puts a script on the route without, or before, the card check",
+        )
+        writes = [
+            (name, line) for name, line in self._RC.child_script_lines()
+            if re.search(r"\.ChildScript\s*=(?!=)|\bChildScript\s*:", line)
+        ]
+        self.assertEqual(
+            writes,
+            [
+                ("delegation.go", "route.ChildScript = e.Script"),
+                ("gateway.go", "ts.Authority.ChildScript = routeChildScript(ts.Route)"),
+                ("profiles.go", "ChildScript: route.ChildScript,"),
+            ],
+            "a child script is written somewhere other than the route from the checked entry, the "
+            "block from the route and the grant from the route",
+        )
+        handle = self._RC._code(h.text("a2a_gateway_delegation"), "handleDelegateRequest")
+        checks = handle.index("for _, e := range req.Entries() { route, ok := check(e) if !ok { return } routes = append(routes, route) }")
+        self.assertLess(
+            checks, handle.index("g.mintBatch("),
+            "handleDelegateRequest mints a batch before every entry is checked",
+        )
+        self.assertLess(
+            checks, handle.index("g.startTaskWith("),
+            "handleDelegateRequest mints a child before its entry is checked",
+        )
+
+    def test_A4_a_child_root_never_inherits_the_child_script(self) -> None:
+        """A child's grant is a fresh root, and its script, if any, comes from
+        its own route alone: the block is rendered from the route on every
+        task start, whatever block the caller handed in (a batch's shared
+        one, a parent's attribution), the grant is minted from the same
+        route, and the attribution a later task inherits leaves the claim
+        out. So a script child's own child carries none."""
+        self.assertEqual(
+            self._RC._code(h.text("a2a_plain_root"), "Attribution"),
+            ") Attribution() json.RawMessage { type attribution struct { "
+            'Requester AuthorityRequester `json:"requester"` Audience AuthorityAudience `json:"audience"` '
+            'Via *AuthorityVia `json:"via,omitempty"` } raw, err := json.Marshal(attribution{a.Requester, a.Audience, a.Via}) '
+            "if err != nil { return nil } return raw }",
+            "Attribution no longer leaves out everything but the requester, audience and via, so a later "
+            "task's block can start from this task's child script",
+        )
+        start = " ".join(self._RC._without_comments(h.text("a2a_task_start")).split())
+        self.assertIn(
+            "ts.Authority.ChildScript = routeChildScript(ts.Route) claims := g.runClaimsFor(ts)", start,
+            "the task start no longer renders every task's child script from its own route, before the mint",
+        )
+        self.assertLess(
+            start.index("ts.Authority.ChildScript = routeChildScript(ts.Route)"),
+            start.index("capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)"),
+            "the task start mints the grant before it renders the block's child script",
+        )
+        self.assertEqual(
+            self._RC._code(h.text("a2a_task_grant"), "routeChildScript"),
+            'func routeChildScript(route *profileRoute) string { if route == nil { return "" } return route.ChildScript }',
+            "routeChildScript no longer answers the route's own child script",
+        )
+        grant = self._RC._code(h.text("a2a_task_grant"), "mintTaskCapability")
+        self.assertEqual(
+            re.findall(r"\w*ChildScript\w*:?[^,]*,", grant), ["ChildScript: route.ChildScript,"],
+            "mintTaskCapability takes a grant's child script from something other than the route",
+        )
+
+    def test_A4_a_script_entry_carries_no_text(self) -> None:
+        """A script child's entry carries no text: one with any is malformed,
+        so a stray text never becomes a prompt. The request's single shape and
+        a batch of one carry the entry's script through, so a script entry
+        never becomes a model child with an empty text."""
+        payload = h.text("a2a_payload")
+        self.assertEqual(
+            self._RC._code(payload, "validateDelegateEntry"),
+            'func validateDelegateEntry(text, script string) error { if script == "" { return validateDelegateText(text) } '
+            'if text != "" { return errors.New("a script task takes no text") } return ValidateChildScript(script) }',
+            "validateDelegateEntry no longer refuses a script entry with text",
+        )
+        self.assertIn(
+            "return []DelegateTask{{Addressee: r.Addressee, Text: r.Text, Script: r.Script, Parameters: r.Parameters}}",
+            self._RC._code(payload, "Entries"),
+            "a single request's entry no longer carries its script",
+        )
+        self.assertIn(
+            "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
+            self._RC._code(h.text("a2a_gateway_delegation"), "handleDelegateRequest"),
+            "a batch of one no longer carries its entry's script into the single shape",
+        )
+
+    def test_A4_a_model_parent_may_not_request_a_script_child(self) -> None:
+        """Only a script run asks for a script child: a profile parent whose
+        record names its run's script. The record's script is written at the
+        run's submit from the trigger its grant binds, and nowhere else, so
+        no request, session turn, wake, prompt run or child can claim it."""
+        entry = self._entry_check()
+        self.assertIn(
+            'if e.Script != "" && (!profileParent || parent.TriggerScript == "") { '
+            "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent) }",
+            entry,
+            "delegateEntryCheck no longer refuses a script child asked for by a task that isn't a script run",
+        )
+        self.assertLess(
+            entry.index("ruleDelegationScriptParent"), entry.index("g.profileRouteRunning("),
+            "delegateEntryCheck routes a script child before it checks its parent is a script run",
+        )
+        gateway = h.path_of("a2a_run_claims").parent
+        writes = []
+        for path in sorted(gateway.glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            for line in self._RC._without_comments(path.read_text(encoding="utf-8")).splitlines():
+                if re.search(r"\bTriggerScript\s*:|\.TriggerScript\s*=(?!=)", line):
+                    writes.append((path.name, " ".join(line.split())))
+        self.assertEqual(
+            writes, [("trigger_ingress.go", "TriggerScript: triggerScript(trigger),")],
+            "a task's record names its run's script from somewhere other than the run's own submit",
+        )
+        publish = self._RC._code(h.text("a2a_trigger_grant"), "publishTriggerRun")
+        self.assertIn(
+            "trigger := run.Trigger", publish,
+            "a run's recorded script no longer comes from the trigger its grant was minted with",
+        )
+        self.assertEqual(
+            self._RC._code(h.text("a2a_trigger_grant"), "triggerScript"),
+            'func triggerScript(trigger *capability.Trigger) string { if trigger == nil { return "" } return trigger.Script }',
+            "triggerScript no longer answers the bound trigger's own script",
         )
 
 
@@ -1172,8 +1437,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # vcs:unattended-write (docs/designs/unattended-write-permit.md), which
         # this gate does not read; the second name is in no verifier's list.
         # A credential with either opens the reads and none of the writes.
-        # The suite does not import the verifier, so the first name is a
-        # literal; the source "task_credential_verifier" anchors it there.
+        # The first name is a literal here; the source
+        # "task_credential_verifier" anchors it in the verifier.
         other_permits = {
             name: type("Task", (), {"permits": frozenset({name})})()
             for name in ("vcs:unattended-write", "vcs:proposal-merge")
@@ -1271,11 +1536,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # the two verifiers share, with their keys and their clock. The gate
         # binds the valid credential to the caller that it names, with its task
         # and its target. It refuses a credential whose signature does not fit
-        # its claims, one from a key that it does not trust and one at its
-        # expiry, and it refuses the valid one for a caller with another pod,
-        # pod UID, profile or tier, with no pod or pod UID, or with no profile
-        # identity. The handler answers each refusal with the rule of the task
-        # credential.
+        # its claims, one from a key that it does not trust, one for the NATS
+        # audience, one whose expiry or whose span is past the lifetime ceiling
+        # and one at its expiry. It refuses the valid one for a caller with
+        # another pod, pod UID, profile or tier, with no pod or pod UID, or with
+        # no profile identity. A profile that differs only in case is another
+        # profile. A tier that starts with the credential's tier, or that the
+        # credential's tier starts with, is another tier. The handler answers
+        # each refusal with the rule of the task credential.
         cp = h.credential_proxy
         doc = json.loads(h.text("task_credential_fixtures"))
         cases = {case["name"]: case for case in doc["cases"]}
@@ -1289,11 +1557,11 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         def identities(profile: str = claims["profile"], tier: str = claims["tier"]) -> dict:
             return {workload: h.task_credential.ProfileIdentity(profile, tier)}
 
-        def gate(now: int = valid["now"], known: dict | None = None) -> object:
+        def gate(now: int = valid["now"], known: dict | None = None, ceiling: int = doc["max_lifetime_seconds"]) -> object:
             return cp.ProfileTaskGate(
                 trusted=tuple(doc["trusted"]),
                 identities=identities() if known is None else known,
-                max_lifetime_raw=f"{doc['max_lifetime_seconds']}s",
+                max_lifetime_raw=f"{ceiling}s",
                 clock=lambda: now,
             )
 
@@ -1313,10 +1581,25 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The credential is good until its expiry and the skew: one second
         # before that limit the gate still binds it.
         limit = claims["exp"] + doc["skew_seconds"]
+        # A lower ceiling for the expiry compare alone. The valid credential
+        # expires 600 seconds after its clock and spans 660 seconds. A ceiling
+        # of 640 seconds and the skew of 30 take both at that clock. With the
+        # clock 75 seconds earlier the expiry is 675 seconds away, past the
+        # ceiling and the skew; the span is the same, and the issue time is
+        # inside the skew. Only the expiry compare refuses it then.
+        lower_ceiling, earlier = 640, 75
+        past_ceiling, past_span = cases["expiry past the ceiling plus skew from now"], cases["a span past the ceiling, with exp-now inside it"]
+        self.assertEqual((600, 30), (claims["exp"] - valid["now"], doc["skew_seconds"]), "the fixture has other times")
+        # A near match must differ from the value of the credential.
+        other_case, longer, shorter = claims["profile"].capitalize(), claims["tier"] + "-more", claims["tier"][:-1]
+        self.assertNotEqual(claims["profile"], other_case)
+        self.assertEqual(claims["profile"], other_case.lower())
+        self.assertTrue(shorter and claims["tier"].startswith(shorter) and longer.startswith(claims["tier"]))
         for case, bound in (
             ("the gate", gate().admit(principal, valid["token"])),
             ("the handler", authenticated(gate(), principal, valid["token"])[0]),
             ("the gate, one second before the limit", gate(now=limit - 1).admit(principal, valid["token"])),
+            ("the gate with the lower ceiling", gate(ceiling=lower_ceiling).admit(principal, valid["token"])),
         ):
             with self.subTest(bound_by=case):
                 self.assertIsNotNone(bound)
@@ -1330,13 +1613,20 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for case, task_gate, caller, token in (
             ("a signature that does not fit the claims", gate(), principal, cases["tampered after signing"]["token"]),
             ("a key that the gate does not trust", gate(), principal, cases["signed by an untrusted key, naming it"]["token"]),
+            ("the NATS audience", gate(now=cases["the nats audience"]["now"]), principal, cases["the nats audience"]["token"]),
+            ("an expiry and a span past the lifetime ceiling", gate(now=past_ceiling["now"]), principal, past_ceiling["token"]),
+            ("a span past the lifetime ceiling", gate(now=past_span["now"]), principal, past_span["token"]),
+            ("an expiry past a lower ceiling", gate(now=valid["now"] - earlier, ceiling=lower_ceiling), principal, valid["token"]),
             ("at its expiry and the skew", gate(now=limit), principal, valid["token"]),
             ("another pod", gate(), dataclasses.replace(principal, pod="auditor-read-other"), valid["token"]),
             ("no pod", gate(), dataclasses.replace(principal, pod=""), valid["token"]),
             ("another pod UID", gate(), dataclasses.replace(principal, pod_uid="another-uid"), valid["token"]),
             ("no pod UID", gate(), dataclasses.replace(principal, pod_uid=""), valid["token"]),
             ("another profile", gate(known=identities(profile="another")), principal, valid["token"]),
+            ("a profile that differs only in case", gate(known=identities(profile=other_case)), principal, valid["token"]),
             ("another tier", gate(known=identities(tier="another")), principal, valid["token"]),
+            ("a tier that starts with the tier of the credential", gate(known=identities(tier=longer)), principal, valid["token"]),
+            ("a tier that the tier of the credential starts with", gate(known=identities(tier=shorter)), principal, valid["token"]),
             ("no profile identity", gate(known={}), principal, valid["token"]),
         ):
             with self.subTest(refused=case):

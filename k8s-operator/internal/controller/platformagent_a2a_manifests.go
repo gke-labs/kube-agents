@@ -4495,17 +4495,60 @@ $NATS stream info TOPICS-JOURNAL >/dev/null 2>&1 || $NATS stream add TOPICS-JOUR
 # bucket growth eats the file store's headroom and stalls every JetStream
 # write.
 #
-# The cap bucket has no TTL and nothing deletes from it, so it fills — at a ~180-byte
-# entry that is order 1.5M tasks. KV is discard=new, so the bucket REFUSES
-# the write rather than evicting: the gateway cannot mint, and a gateway
-# that cannot mint refuses the turn. That is the fail-closed direction, and
-# it is the reason there is no TTL here — an entry that expired under a
-# running task would refuse that task mid-flight instead. Reclaiming is a
-# "nats kv del cap" against a finished task's key; no tooling ships for it
-# and the runbook says so.
+# Nothing deletes from the cap bucket, so without an age it fills — at a
+# ~180-byte entry that is order 1.5M tasks. KV is discard=new, so a full
+# bucket REFUSES the write rather than evicting: the gateway cannot mint,
+# and a gateway that cannot mint refuses the turn. So its entries age out
+# after ${` + a2aCapBucketMaxAgeEnv + `} seconds, the operator's bound on the longest
+# any of them can still be resolved (a2aCapBucketAge, #8910): at least 7
+# days, longer when a profile's queue timeout needs it. An entry that
+# expired under a running task would refuse that task mid-flight, which is
+# why the age is that bound and never less.
 $NATS kv info runtime-state >/dev/null 2>&1 || $NATS kv add runtime-state --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456
 $NATS kv info session-state >/dev/null 2>&1 || $NATS kv add session-state --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456
-$NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456
+case "${` + a2aCapBucketMaxAgeEnv + `:-}" in
+  ''|0*|*[!0-9]*) echo "` + a2aCapBucketMaxAgeEnv + `=\"${` + a2aCapBucketMaxAgeEnv + `:-}\" is not a whole number of seconds; refusing to provision the cap bucket" >&2; exit 1 ;;
+esac
+if [ "${#` + a2aCapBucketMaxAgeEnv + `}" -gt 9 ] || [ "${` + a2aCapBucketMaxAgeEnv + `}" -lt ` + strconv.Itoa(int(a2aCapBucketMinAge/time.Second)) + ` ]; then
+  echo "` + a2aCapBucketMaxAgeEnv + `=${` + a2aCapBucketMaxAgeEnv + `} is outside ` + strconv.Itoa(int(a2aCapBucketMinAge/time.Second)) + `s to 999999999s; refusing to provision the cap bucket" >&2
+  exit 1
+fi
+$NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl="${` + a2aCapBucketMaxAgeEnv + `}s"
+# An existing cap bucket keeps the age it was created with: this principal
+# cannot edit a stream (no STREAM.UPDATE; see the provision identity). One
+# created before #8910 has none; #8958 sets it.
+#
+# The limits that make the bucket what it is are held on every run: the deny
+# on deletes, discard=new, its one subject, one value per key, and a byte
+# limit not below this render's (or none). A bucket that lost one fails the
+# run, and every retry, so the Job ends Failed once its backoff is spent
+# (A2AProvisionFailed). Not exit 2: a Job failed by its podFailurePolicy is
+# what the bus reshape reads as the TASKS width refusal
+# (busProvisionRefusedOnlyForWidth), whatever the code. natscli's JSON
+# (0.1.5 and 0.5.1 alike) escapes the subject's ">" as \u003e, so both
+# spellings count.
+cap_info="$($NATS stream info KV_` + a2aCapBucket + ` --json | tr -d ' \t\r\n')"
+cap_info_cfg="$(printf '%s' "${cap_info}" | sed -e 's/,"created":.*//' -e 's/"metadata":{[^}]*}//')"
+cap_info_age="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_age":[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
+if [ -z "${cap_info_age}" ] || [ "${cap_info_cfg#\{\"config\":}" = "${cap_info_cfg}" ]; then
+  echo "could not read the config off the KV_` + a2aCapBucket + ` stream; refusing to report this install as provisioned" >&2
+  exit 1
+fi
+cap_bad=""
+case "${cap_info_cfg}" in *'"deny_delete":true'*) ;; *) cap_bad="${cap_bad} deny_delete" ;; esac
+case "${cap_info_cfg}" in *'"discard":"new"'*) ;; *) cap_bad="${cap_bad} discard" ;; esac
+case "${cap_info_cfg}" in *'"subjects":["$KV.` + a2aCapBucket + `.>"]'*|*'"subjects":["$KV.` + a2aCapBucket + `.\u003e"]'*) ;; *) cap_bad="${cap_bad} subjects" ;; esac
+case "${cap_info_cfg}" in *'"max_msgs_per_subject":1,'*|*'"max_msgs_per_subject":1}'*) ;; *) cap_bad="${cap_bad} max_msgs_per_subject" ;; esac
+cap_bytes="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_bytes":-\{0,1\}[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
+if [ -z "${cap_bytes}" ] || { [ "${cap_bytes}" != "-1" ] && [ "${cap_bytes}" -lt 268435456 ]; }; then
+  cap_bad="${cap_bad} max_bytes"
+fi
+if [ -n "${cap_bad}" ]; then
+  echo "the KV_` + a2aCapBucket + ` stream no longer holds the limits this render gives it:${cap_bad}; refusing to report this install as provisioned" >&2
+  echo "  config: ${cap_info_cfg}" >&2
+  echo "  Put them back with nats stream edit KV_` + a2aCapBucket + `, or delete the bucket and let this Job recreate it, which drops every entry." >&2
+  exit 1
+fi
 
 # feedback: the 👍 and 👎 ratings chat users gave the gateway's answers, each with
 # the exchange it rated (a2a/gateway/feedback.go). User content, so the max
@@ -4936,14 +4979,16 @@ fi
 // the third filter a2aProfileSupervisorFormAndHold gives, so code that looks
 // up the current Job by name derives the form the same way (#8956).
 func buildA2AProvisionJob(agent *agentv1alpha1.PlatformAgent) *batchv1.Job {
-	return a2aProvisionJobForm(agent, false)
+	return a2aProvisionJobForm(agent, false, a2aCapBucketMinAge)
 }
 
 // a2aProvisionJobForm is buildA2AProvisionJob with the relay durable's
-// third filter when profileForm is set (#5301). The script is part of the
-// Job's digested name, so the filter's arrival is a new Job and a fresh run,
-// and the durable add updates the existing durable to three filters.
-func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *batchv1.Job {
+// third filter when profileForm is set (#5301), and capAge the cap bucket's
+// age (a2aCapBucketAge, #8910). The script and its env are part of the Job's
+// digested name, so the filter's arrival or a new age is a new Job and a
+// fresh run, and the durable add updates the existing durable to three
+// filters.
+func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool, capAge time.Duration) *batchv1.Job {
 	script := a2aProvisionScriptForm(agent, profileForm)
 
 	job := &batchv1.Job{
@@ -5054,6 +5099,15 @@ func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *
 							// three (a2aStreamReplicas).
 							Name:  a2aStreamReplicasEnv,
 							Value: strconv.Itoa(a2aStreamReplicas(agent)),
+						}, {
+							// The cap bucket's age in seconds
+							// (a2aCapBucketAge): what the script creates
+							// the bucket with. An env var rather than script text, so a
+							// change of bound is a new Job name and a run,
+							// and a profile change that leaves it at the
+							// floor is neither.
+							Name:  a2aCapBucketMaxAgeEnv,
+							Value: strconv.FormatInt(int64(capAge/time.Second), 10),
 						}},
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: "tmp", MountPath: a2aProvisionWritablePath},
@@ -6312,6 +6366,10 @@ func a2aStreamReplicas(agent *agentv1alpha1.PlatformAgent) int {
 
 // a2aStreamReplicasEnv carries a2aStreamReplicas into the provision script.
 const a2aStreamReplicasEnv = "STREAM_REPLICAS"
+
+// a2aCapBucketMaxAgeEnv carries the cap bucket's age, in seconds, to the
+// provision Job (a2aCapBucketAge).
+const a2aCapBucketMaxAgeEnv = "CAP_BUCKET_MAX_AGE_SECONDS"
 
 const (
 	// a2aNATSLameDuckSeconds is lame_duck_duration: how long a stopping
@@ -8650,6 +8708,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 			return state, fmt.Errorf("failed to list AgentProfiles: %w", err)
 		}
 	}
+	// Every bound profile, as a2aCapBucketAgeFor reads them, so the
+	// provision Job built below has the name the supervisor form looks for.
+	capAge, _ := a2aCapBucketAge(agent, profiles)
 	// A profile's identities are ServiceAccounts in the profile namespace,
 	// so without that namespace (marked as the chart's) there are none to
 	// render: whoever made a namespace of that name must not get them. A
@@ -9013,7 +9074,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// spec-digested name; a changed render — script or pod spec — is a new
 	// name and a fresh run. The superseded generation is swept below rather
 	// than left to its TTL, for the reason the sweep's own comment gives.
-	job := a2aProvisionJobForm(agent, profileSupervisorFilter)
+	job := a2aProvisionJobForm(agent, profileSupervisorFilter, capAge)
 	state.jobName = job.Name
 	if err := ctrl.SetControllerReference(agent, job, r.Scheme); err != nil {
 		return state, err

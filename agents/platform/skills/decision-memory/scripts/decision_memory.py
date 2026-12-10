@@ -257,7 +257,7 @@ BANK_CONFIG = {
 # from the closed set and a ref that type's grammar parses; it is the only form
 # a project record's sources are read in. Any other entry OKF v0.2 allows (a
 # string, or a mapping without a closed-set type) is free-form: kept, never
-# checked, never tagged. Mirrors a2a/memory/types.go (SourceRefusal,
+# checked, never tagged, and refused on a project record. Mirrors a2a/memory/types.go (SourceRefusal,
 # SourcesRefusal); testdata/record_sources.json holds both to the same cases.
 SOURCE_TYPES = ("pr", "issue", "incident")
 SOURCE_REFUSAL_NONE = "no-source"
@@ -770,23 +770,19 @@ def source_refusal(src: Any) -> str:
 
 
 def sources_refusal(sources: Any) -> str:
-    """Why a project record's sources can't stand, or "". Every typed entry
-    must parse and at least one must be there; free-form entries are skipped.
-    With no typed entry, a mapping naming another type is unknown-source-type
-    and anything else is no-source. A shared record's sources are never refused."""
-    typed = other_type = False
-    for src in sources if isinstance(sources, list) else []:
-        stype = _source_type(src)
-        if stype not in SOURCE_TYPES:
-            other_type = other_type or bool(stype)
-            continue
+    """Why a project record's sources can't stand, or "". A project record
+    lists typed entries alone, at least one, and each must parse: the first
+    free-form entry (a string, or a mapping without a closed-set type) is
+    unknown-source-type, and the first typed entry that fails is its own
+    refusal. A sources value that isn't a list counts as none, so it is
+    no-source. A shared record's sources are never refused."""
+    if not isinstance(sources, list) or not sources:
+        return SOURCE_REFUSAL_NONE
+    for src in sources:
         why = source_refusal(src)
         if why:
             return why
-        typed = True
-    if typed:
-        return ""
-    return SOURCE_REFUSAL_UNKNOWN_TYPE if other_type else SOURCE_REFUSAL_NONE
+    return ""
 
 
 def validate_record(rec: Record, require_sources: bool = False) -> List[str]:

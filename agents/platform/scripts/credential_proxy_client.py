@@ -723,11 +723,12 @@ def authorization_headers() -> dict[str, str]:
 
 # A profile worker's task credential (#3889): the dispatcher's proxyToken, which
 # the worker adapter writes to a tmpfs file on the task's confirm and removes at
-# the task's end. Sent in this header on every exec and version-control call
-# (a report credential only on the audit-report routes), re-read on every call,
-# so a warm pod's next task presents its own. The broker confines an exec to the
-# cluster the credential names, and admits a version-control write only under
-# its permit (credential_proxy.TASK_CREDENTIAL_HEADER).
+# the task's end. Sent in this header on every exec call, version-control call
+# and Cloud API relay request (a credential that names no target only on its
+# own routes, so never on the relay), re-read on every call, so a warm pod's
+# next task presents its own. The broker confines an exec to the cluster the
+# credential names, and admits a version-control write only under its permit
+# (credential_proxy.TASK_CREDENTIAL_HEADER).
 TASK_TOKEN_FILE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
 # The broker's own ceiling on the value (task_credential.MAX_TOKEN_BYTES).
@@ -3064,7 +3065,8 @@ class ApiSession:
     The sandbox holds no Google credential, so a script that needs a Cloud
     Monitoring read cannot call `monitoring.googleapis.com` itself. This
     rewrites `https://<host>/<path>` onto the broker's `/v1/gcp/<host>/<path>`
-    route and attaches the caller token; the broker checks the read against
+    route and attaches the caller token and, in a profile task, the task
+    credential (`task_credential_headers`); the broker checks the read against
     `api_policy.API_READ_ROUTES`, forwards it on its own credential, and hands
     back the upstream status, `Content-Type` and body unchanged (or, on a route
     with a projection, a 2xx body cut down to the fields it names). A refusal
@@ -3079,7 +3081,9 @@ class ApiSession:
     unchanged. `requests` is imported here and not at module scope: it is in
     the sandbox image, where this class runs, and nowhere else this module is
     imported needs it. `http` is injectable for tests and for a caller that
-    already holds a configured session.
+    already holds a configured session; the session built here takes no
+    proxy from the environment, and a `requests` session, built here or
+    passed, follows no redirect (`max_redirects = 0`).
     """
 
     def __init__(
@@ -3106,6 +3110,12 @@ class ApiSession:
             # No proxy from the environment, as for the broker opener: through
             # a proxy every connect succeeds, and the fallback would never fire.
             http.trust_env = False
+        # No redirect is followed, as for the broker opener (`_NoRedirect`): a
+        # redirect answer raises `requests.TooManyRedirects`, and no second
+        # request leaves. A `requests` session that the caller passes gets the
+        # same limit; a stand-in with no such setting is left as it is.
+        if hasattr(http, "max_redirects"):
+            http.max_redirects = 0
         self._http = http
         self._sleep = sleep_fn
         self._rng = rng
@@ -3114,11 +3124,16 @@ class ApiSession:
     def relay_url(self, url: str, endpoint: str | None = None) -> str:
         """The broker URL that stands for `url`; the query is kept where it was."""
         parsed = urllib.parse.urlsplit(url)
-        host = rewrite_google_api_host(parsed.netloc)
-        relayed = f"{endpoint or self._endpoint}{API_RELAY_PREFIX}{host}{parsed.path}"
+        relayed = f"{endpoint or self._endpoint}{self._relay_path(url)}"
         if parsed.query:
             relayed += f"?{parsed.query}"
         return relayed
+
+    @staticmethod
+    def _relay_path(url: str) -> str:
+        """The path of the broker's relay route for `url`, as `relay_url` writes it after the endpoint."""
+        parsed = urllib.parse.urlsplit(url)
+        return f"{API_RELAY_PREFIX}{rewrite_google_api_host(parsed.netloc)}{parsed.path}"
 
     def get(self, url: str, *, params=None, timeout=None):
         """One relayed GET, sent again on the shim's schedule if the broker itself refuses it.
@@ -3195,9 +3210,14 @@ class ApiSession:
     def _get_once(self, url: str, *, params=None, timeout=None, headers=None, json_body=None):
         """One relayed GET, moved to the stateful broker when the exec tier cannot be reached.
 
-        `headers` are sent beside the caller's credential (the get-credentials
-        check's GET_CREDENTIALS_CHECK_HEADER). With `json_body` the request is
-        a POST of that body, for `post`."""
+        Each send has the caller's credential (`authorization_headers`) and, in
+        a profile task, the task credential that `task_credential_headers` gives
+        for the relay path. Both files are read again for each send, the send to
+        the stateful broker included, and a fault of either raises
+        `TokenUnavailable` before that send leaves. `headers` are sent beside
+        them and replace neither (the get-credentials check's
+        GET_CREDENTIALS_CHECK_HEADER). With `json_body` the request is a POST
+        of that body, for `post`."""
         caller_timeout = timeout
         started = time.monotonic()
         with self._lock:
@@ -3209,17 +3229,22 @@ class ApiSession:
             # refusing it.
             timeout = _exec_connect_bound(timeout)
         try:
+            sent_headers = {
+                **(headers or {}),
+                **authorization_headers(),
+                **task_credential_headers(self._relay_path(url)),
+            }
             if json_body is not None:
                 return self._http.post(
                     self.relay_url(url, endpoint),
                     json=json_body,
-                    headers={**authorization_headers(), **(headers or {})},
+                    headers=sent_headers,
                     timeout=timeout,
                 )
             return self._http.get(
                 self.relay_url(url, endpoint),
                 params=params,
-                headers={**authorization_headers(), **(headers or {})},
+                headers=sent_headers,
                 timeout=timeout,
             )
         except _connection_errors() as exc:

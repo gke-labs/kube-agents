@@ -213,10 +213,6 @@ question 11.
    `capabilities`, so this step depends on open question 1.
 5. The proposal verbs and `branch-delete`, after open question 6.
 
-At most two pull requests of this work are open on `credential_proxy.py` at one time, and the
-second opens only when the first is in review. The tests-only change, the permit gate and the
-findings route of the state homes design take turns in the same queue.
-
 ## Done When
 
 The group issue for blocker 7 is done when:

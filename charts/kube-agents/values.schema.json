@@ -11,6 +11,13 @@
       "properties": {
         "enabled": {
           "type": ["boolean", "null"]
+        },
+        "teamBindingPrincipals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     },
@@ -3376,6 +3383,33 @@
                   }
                 }
               }
+            }
+          }
+        },
+        "helpersCluster": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "description": {
+              "type": "string"
+            },
+            "persona": {
+              "$ref": "#/properties/profiles/properties/helpers/properties/persona"
+            },
+            "harness": {
+              "$ref": "#/properties/profiles/properties/helpers/properties/harness"
+            },
+            "lifecycle": {
+              "$ref": "#/properties/profiles/properties/helpers/properties/lifecycle"
+            },
+            "concurrency": {
+              "type": "integer"
+            },
+            "resources": {
+              "$ref": "#/properties/profiles/properties/helpers/properties/resources"
             }
           }
         }

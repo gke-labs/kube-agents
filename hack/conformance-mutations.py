@@ -467,6 +467,56 @@ MUTATIONS: list[Mutation] = [
         "on the line before -- one profile has a caller for each of its tiers",
     ),
     Mutation(
+        "A3-task-credential-audience-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if type(audience) is not str or audience != AUDIENCE:\n",
+         "    if type(audience) is not str:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a credential for another audience, since the claims that only this "
+        "audience carries are refused for another one above -- a credential that "
+        "the dispatcher minted for the NATS callout then opens the broker",
+    ),
+    Mutation(
+        "A3-task-credential-ceiling-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if exp - now > max_lifetime + skew:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the expiry out of the lifetime ceiling, since the span from the "
+        "issue time is compared below -- a credential whose issue time is inside "
+        "the skew then lives past the ceiling from now",
+    ),
+    Mutation(
+        "A3-task-credential-span-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if exp - iat > max_lifetime + skew:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the span out of the lifetime ceiling, since the expiry is compared "
+        "with now above -- a credential that was issued long ago then counts as a "
+        "short one",
+    ),
+    Mutation(
+        "A3-task-credential-profile-case-folded",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.profile != identity.profile:\n",
+         "    if claims.profile.lower() != identity.profile.lower():\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "compare the profile with no regard to case, since a profile name is a "
+        "lowercase label -- the identity entry is then not compared as it is "
+        "written",
+    ),
+    Mutation(
+        "A3-task-credential-tier-by-prefix",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.tier != identity.tier:\n",
+         "    if not identity.tier.startswith(claims.tier):\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a tier that the caller's tier starts with, since the tiers of one "
+        "profile share their first word -- a credential of one tier then binds "
+        "to the caller of another",
+    ),
+    Mutation(
         "A3-exec-handler-drops-the-confined-command",
         "agents/platform/scripts/credential_proxy.py",
         ("            argv, kubeconfig_context = confined.argv, confined.kubeconfig_context\n",
@@ -4224,11 +4274,119 @@ Mutation(
     Mutation(
         "A3-child-script-gateway-copies-parent",
         "a2a/gateway/profiles.go",
-        ("\t\tScheduledRun: claims.ScheduledRun,\n\t})",
-         "\t\tScheduledRun: claims.ScheduledRun,\n\t\tChildScript:  route.Params[\"childScript\"],\n\t})"),
+        ("\t\tChildScript:  route.ChildScript,\n\t})",
+         "\t\tChildScript:  route.Params[\"childScript\"],\n\t})"),
         "test_A3_a_hop_carries_the_child_script_unchanged",
         "mint a profile task's child script from the delegate request's "
         "parameters, which the parent's model writes",
+    ),
+    Mutation(
+        "A4-script-child-any-script-on-the-card",
+        "a2a/gateway/delegation.go",
+        ("bool {\n\treturn slices.Contains(card.Scripts, script)\n}",
+         "bool {\n\treturn true\n}"),
+        "test_A4_an_unknown_script_ref_is_refused",
+        "take a script child's script as listed whatever the card names, "
+        "since the dispatcher checks it against the profile again: a script "
+        "run could then ask a profile for a script its card doesn't name",
+    ),
+    Mutation(
+        "A4-script-child-prompt-to-scripts-only-from-a-script-run",
+        "a2a/gateway/delegation.go",
+        ("scopeChecked, e.Script, routed)",
+         "scopeChecked, e.Script+parent.TriggerScript, routed)"),
+        "test_A4_a_prompt_delegation_to_a_scripts_only_profile_is_refused",
+        "hand the route the run's script when the entry names none, so a "
+        "script run reaches the scriptsOnly profiles it lists: its model "
+        "child then runs a prompt on a profile that takes scripts alone",
+    ),
+    Mutation(
+        "A4-script-child-skips-the-parent-scope",
+        "a2a/gateway/delegation.go",
+        ("\t\tif profileParent {\n\t\t\tif rule, notice := g.profileChildRefusal(rec, parent, route); rule != \"\" {",
+         "\t\tif profileParent && e.Script == \"\" {\n\t\t\tif rule, notice := g.profileChildRefusal(rec, parent, route); rule != \"\" {"),
+        "test_A4_a_script_child_outside_the_parents_scope_is_refused",
+        "skip the chain and parent-scope rules for a script child, since its "
+        "script is one the child's card allowlists: a cluster-scoped run "
+        "could then run that script on any cluster the install reaches",
+    ),
+    Mutation(
+        "A4-script-child-minted-without-the-card-check",
+        "a2a/gateway/delegation.go",
+        ("\t\tif e.Script != \"\" {\n\t\t\tif card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsScript(card, e.Script) {\n"
+         "\t\t\t\treturn nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, route.Profile, e.Script), \"child\", route.Profile)\n"
+         "\t\t\t}\n\t\t\troute.ChildScript = e.Script\n\t\t}\n",
+         "\t\troute.ChildScript = e.Script\n"),
+        "test_A4_no_script_is_minted_before_the_card_check",
+        "put the entry's script on the route as it arrives and leave the "
+        "card check to the dispatcher: a grant then binds a script no card "
+        "named before anything checked it",
+    ),
+    Mutation(
+        "A4-script-child-repeated-branch-skips-the-checks",
+        "a2a/gateway/delegation.go",
+        ("\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
+         "\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
+        "test_A4_a_script_child_outside_the_parents_scope_is_refused",
+        "return a script child's route once its card names the script, since "
+        "the card check is the script child's own: it then skips the "
+        "unattended-card, pinned-tier and parent-scope rules, in a line the "
+        "row's list already holds",
+    ),
+    Mutation(
+        "C-delegation-script-branch-repeated",
+        "a2a/gateway/delegation.go",
+        ("\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
+         "\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
+        "test_C_the_gateways_delegation_checks_read_no_script",
+        "the same early return, behind a line the tripwire already lists",
+    ),
+    Mutation(
+        "C1-adapter-forwards-a-model-script",
+        "a2a/worker-adapter/delegate.go",
+        ("\tcase req.Script != \"\":\n", "\tcase false:\n"),
+        "test_C1_the_worker_adapter_refuses_a_script_on_the_model_path",
+        "leave the script key to the gateway, since it refuses a script entry "
+        "from a model's turn anyway -- one layer instead of two on a path "
+        "that mints a credential's claim",
+    ),
+    Mutation(
+        "C1-adapter-batch-entry-drops-the-script",
+        "a2a/worker-adapter/delegate.go",
+        ("Text: e.Text, Script: e.Script, Parameters: e.Parameters}", "Text: e.Text, Parameters: e.Parameters}"),
+        "test_C1_the_worker_adapter_refuses_a_script_on_the_model_path",
+        "build the per-entry request from the fields the check used to read, "
+        "as it was before entries had a script -- a batch entry's script then "
+        "passes the adapter",
+    ),
+    Mutation(
+        "A4-child-script-carried-in-the-attribution",
+        "a2a/gateway/authority.go",
+        ("raw, err := json.Marshal(attribution{a.Requester, a.Audience, a.Via})",
+         "raw, err := json.Marshal(a)"),
+        "test_A4_a_child_root_never_inherits_the_child_script",
+        "keep the whole block as a task's attribution, so steers and cancels "
+        "name what its submission did: a script child's own child then starts "
+        "from a block naming its parent's script",
+    ),
+    Mutation(
+        "A4-script-entry-with-text-accepted",
+        "a2a/lib/payload.go",
+        ("\tif text != \"\" {\n\t\treturn errors.New(\"a script task takes no text\")",
+         "\tif false {\n\t\treturn errors.New(\"a script task takes no text\")"),
+        "test_A4_a_script_entry_carries_no_text",
+        "accept a script entry with text, ignoring the text: a gateway or "
+        "worker that misreads the entry then runs that text as a prompt",
+    ),
+    Mutation(
+        "A4-script-child-from-any-parent",
+        "a2a/gateway/delegation.go",
+        ("\tif e.Script != \"\" && (!profileParent || parent.TriggerScript == \"\") {",
+         "\tif false {"),
+        "test_A4_a_model_parent_may_not_request_a_script_child",
+        "let any profile parent ask for a script child, since the card check "
+        "still holds the script: a model turn then chooses which allowlisted "
+        "script runs on another profile",
     ),
     Mutation(
         "A3-hold-notice-any-session",
@@ -5379,7 +5537,7 @@ Mutation(
     Mutation(
         "C1-delegate-validator-skips-batch-entries",
         "a2a/lib/payload.go",
-        ("validateDelegateText(e.Text)", "error(nil)"),
+        ("validateDelegateEntry(e.Text, e.Script)", "error(nil)"),
         "test_C1_the_delegate_text_cap_is_spelled_once",
         "stop checking each batch entry's text in lib's shared validator: the "
         "gateway then mints a batch entry of any length that reached the bus "
@@ -5388,7 +5546,7 @@ Mutation(
     Mutation(
         "C1-delegate-adapter-skips-batch-entries",
         "a2a/worker-adapter/delegate.go",
-        ('if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Parameters: e.Parameters}); why != "" {',
+        ('if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}); why != "" {',
          'if why := ""; why != "" {'),
         "test_C1_the_delegate_text_cap_is_spelled_once",
         "stop validating each batch entry in the worker-adapter's "
@@ -5398,7 +5556,7 @@ Mutation(
     Mutation(
         "C1-delegate-adapter-checks-the-wrong-batch-text",
         "a2a/worker-adapter/delegate.go",
-        ("Text: e.Text, Parameters: e.Parameters}); why", 'Text: "ok", Parameters: e.Parameters}); why'),
+        ("Text: e.Text, Script: e.Script, Parameters: e.Parameters}); why", 'Text: "ok", Script: e.Script, Parameters: e.Parameters}); why'),
         "test_C1_the_delegate_text_cap_is_spelled_once",
         "validate each batch entry with a fixed text instead of its own: the "
         "per-entry call still runs, but no entry's real text is capped",
@@ -5440,7 +5598,7 @@ Mutation(
     Mutation(
         "C1-delegate-validator-skips-the-single-text",
         "a2a/lib/payload.go",
-        ("if err := validateDelegateText(r.Text); err != nil {", "if err := error(nil); err != nil {"),
+        ("if err := validateDelegateEntry(r.Text, r.Script); err != nil {", "if err := error(nil); err != nil {"),
         "test_C1_the_delegate_text_cap_is_spelled_once",
         "stop capping a single (non-batch) request's text in the shared "
         "validator: the gateway then mints an over-length single task that "

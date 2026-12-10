@@ -267,6 +267,43 @@ func trimValueEdges(v string) string {
 	return strings.Trim(v, "`\"'")
 }
 
+// markerPrefix says whether s starts with a redaction marker in any letter
+// case: this package's Redacted, or the "[REDACTED]" the credential broker
+// writes into a tool result an answer may quote. A value rule's character
+// class stops before "]", so without this check it would read "[REDACTED" as
+// a value and leave the marker's "]" behind (#8920).
+func markerPrefix(s string) bool {
+	return len(s) >= len(Redacted) && strings.EqualFold(s[:len(Redacted)], Redacted)
+}
+
+// markerIsWholeValue says whether rest, the text after a key and its
+// separator, starts with a marker that is the whole value: after it the line
+// holds nothing but closing quotes, brackets or sentence punctuation, or,
+// when laterPair is set, another key and its separator. Text after the marker
+// that is not a pair may be a value glued on or written after it, so the
+// rule's own value handling reads it as before. laterPair is unset for a
+// line-leading "key: value", whose rule reads the rest of the line as the
+// value, so a pair after the marker gives it no bound there.
+func markerIsWholeValue(rest string, laterPair bool) bool {
+	if !markerPrefix(rest) {
+		return false
+	}
+	tail := rest[len(Redacted):]
+	if nl := strings.IndexAny(tail, "\r\n"); nl >= 0 {
+		tail = tail[:nl]
+	}
+	tail = strings.TrimLeft(tail, "\"'`)]}.,;!?")
+	next := strings.TrimLeft(tail, " \t")
+	if next == "" {
+		return true
+	}
+	if !laterPair || len(next) == len(tail) {
+		return false
+	}
+	loc := inlineKVLaterKeyPattern.FindStringIndex(next)
+	return loc != nil && loc[0] == 0
+}
+
 // valueNotASecret says a value after an explicit credential word is plainly
 // not a value: no letter or digit in it (a line continuation, "{",
 // markdown), a marker already placed, a placeholder, a state word, a plain
@@ -928,9 +965,11 @@ func authSchemeCredentialRedacted(s string, m []int) bool {
 	if afterAuthorizationKey(s, m[0]) {
 		return false
 	}
-	// A rule that ran first (a wrapped token) left its placeholder here;
-	// the value stops before its "]", so taking it would leave a stray one.
-	if s[m[4]:m[5]] == Redacted[:len(Redacted)-1] && strings.HasPrefix(s[m[5]:], "]") {
+	// A rule that ran first (a wrapped token) left its placeholder here, or
+	// the answer quotes the broker's marker; the value stops before its "]",
+	// so taking it would leave a stray one. Text glued after the marker is
+	// not read by this rule either way: its value class ends at the "]".
+	if markerPrefix(s[m[4]:]) {
 		return false
 	}
 	return authSchemeCredentialLooksReal(s[m[2]:m[3]], s[m[4]:m[5]])
@@ -1154,6 +1193,14 @@ func scrubProseSecrets(s string, sink secretSink) string {
 				// "]", so it would read "[redacted" as a value (#8092).
 				continue
 			}
+			if markerPrefix(n[lo:]) {
+				// A marker in another letter case, such as the broker's, is
+				// skipped the same way, unless a code span holds it with more
+				// text: that span is the value, and is read as one (#8920).
+				if end, ok := codeSpanEnd(code, lo); !ok || strings.EqualFold(n[lo:end], Redacted) {
+					continue
+				}
+			}
 			if end, ok := codeSpanEnd(code, lo); ok && n[lo:end] != Redacted && proseValueRedacted(n[lo:end]) {
 				hi = end // a code-spanned value ends at its closing backtick
 			}
@@ -1294,7 +1341,9 @@ func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
 			if closeIdx >= 0 {
 				pos++
 			}
-		case strings.HasPrefix(rest, Redacted):
+		case strings.HasPrefix(rest, Redacted), markerIsWholeValue(rest, !(sep == ':' && openQuote == "" && closeQuote == "" && lineLeading)):
+			// This package's own marker is an earlier rule's, so it is skipped
+			// as it stands; another letter case is one the answer quotes.
 			pos = matchEnd + len(Redacted)
 		default:
 			if sep == ':' && openQuote == "" && closeQuote == "" && lineLeading {

@@ -787,6 +787,11 @@ func (in *AgentScheduleStatus) DeepCopyInto(out *AgentScheduleStatus) {
 		in, out := &in.ActiveTaskStartedAt, &out.ActiveTaskStartedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.ActiveTaskDeadlineSeconds != nil {
+		in, out := &in.ActiveTaskDeadlineSeconds, &out.ActiveTaskDeadlineSeconds
+		*out = new(int64)
+		**out = **in
+	}
 	if in.LastCompletionTime != nil {
 		in, out := &in.LastCompletionTime, &out.LastCompletionTime
 		*out = (*in).DeepCopy()

@@ -32,7 +32,7 @@ Bucket 1 runs in CI on every pull request, unconditionally — no paths filter.
 A security conformance suite that only runs when someone remembers to add a
 file to a filter is a suite that stops running. It is stdlib `unittest` plus
 PyYAML and `cryptography` (the harness imports the task credential verifier,
-which needs it; the workflow installs it from the hashed lock
+which needs `cryptography`; the workflow installs both from the hashed lock
 `requirements.txt` of this folder), and `helm` for the one test that reads the chart rendered (C5's
 operator grant); it takes a few seconds.
 

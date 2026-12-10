@@ -345,6 +345,16 @@ class RecordSourceTests(unittest.TestCase):
         rc, out = self.r.run("validate")
         self.assertEqual(rc, 0, out)
 
+    def test_a_project_record_with_a_free_form_source_beside_a_typed_one_is_refused(self):
+        # Project recall serves typed sources alone, so a free-form entry that
+        # a shared record keeps would leave this record validated but never served.
+        path = "knowledge/lessons/LES-2026-020-checkout.md"
+        self.r.write(path, PROJECT_LESSON.format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n  - https://example.com/postmortem\n"))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sources: unknown-source-type", out["problems"][path])
+
     def test_validate_project_holds_every_record_to_sources(self):
         rc, out = self.r.run("validate")
         self.assertEqual(rc, 0, out)
@@ -355,7 +365,7 @@ class RecordSourceTests(unittest.TestCase):
 
     def test_a_shared_records_okf_sources_validate_and_project_mode_refuses_them(self):
         # OKF v0.2 lets any entry list free-form sources; a shared record keeps
-        # them, and only validate --project holds it to a typed source.
+        # them, and only validate --project holds it to typed sources alone.
         path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
         text = (self.r.path / path).read_text()
         self.r.write(path, text.replace(
