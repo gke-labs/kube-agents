@@ -2696,6 +2696,35 @@ class C1IsolationIsStructural(unittest.TestCase):
             "the tool schema's required list no longer matches lib.DelegateRequest's json tags",
         )
 
+    def test_C1_the_worker_adapter_refuses_a_script_on_the_model_path(self) -> None:
+        """A model's delegation names an agent and text, never a script.
+
+        A delegate entry may name a script (#8282), which the gateway mints
+        only for a script run's child. The worker adapter serves a delegation
+        only for a model's turn, so it refuses a request naming a script
+        before anything is published: the single shape, each batch entry
+        (whose script is carried into the per-entry check), and a script
+        beside a batch's tasks. The gateway refuses a script entry from any
+        parent but a script run as well; this is the adapter's own layer.
+        The Go test TestADelegateCallNamingAScriptIsRefusedAndPublishesNothing
+        runs it through the socket.
+        """
+        src = "\n".join(line.split("//", 1)[0] for line in h.text("a2a_worker_adapter_delegate").splitlines())
+        validate = " ".join(h.go_function_body(src, "validateDelegate").split())
+        self.assertIn(
+            'switch { case req.Script != "": return refuseDelegateScript', validate,
+            "validateDelegate no longer refuses a request naming a script first",
+        )
+        batch = " ".join(h.go_function_body(src, "validateDelegateFor").split())
+        self.assertIn(
+            "validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters})",
+            batch, "a batch entry's script no longer reaches the per-entry check",
+        )
+        self.assertIn(
+            'req.Addressee != "" || req.Text != "" || req.Script != "" ||', batch,
+            "a script beside a batch's tasks is no longer refused as a mixed shape",
+        )
+
     def test_C1_the_reserved_bus_token_file_env_is_spelled_the_same_in_both_modules(
         self,
     ) -> None:

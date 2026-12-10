@@ -4079,6 +4079,24 @@ Mutation(
         "the same early return, behind a line the tripwire already lists",
     ),
     Mutation(
+        "C1-adapter-forwards-a-model-script",
+        "a2a/worker-adapter/delegate.go",
+        ("\tcase req.Script != \"\":\n", "\tcase false:\n"),
+        "test_C1_the_worker_adapter_refuses_a_script_on_the_model_path",
+        "leave the script key to the gateway, since it refuses a script entry "
+        "from a model's turn anyway -- one layer instead of two on a path "
+        "that mints a credential's claim",
+    ),
+    Mutation(
+        "C1-adapter-batch-entry-drops-the-script",
+        "a2a/worker-adapter/delegate.go",
+        ("Text: e.Text, Script: e.Script, Parameters: e.Parameters}", "Text: e.Text, Parameters: e.Parameters}"),
+        "test_C1_the_worker_adapter_refuses_a_script_on_the_model_path",
+        "build the per-entry request from the fields the check used to read, "
+        "as it was before entries had a script -- a batch entry's script then "
+        "passes the adapter",
+    ),
+    Mutation(
         "A4-child-script-carried-in-the-attribution",
         "a2a/gateway/authority.go",
         ("raw, err := json.Marshal(attribution{a.Requester, a.Audience, a.Via})",
