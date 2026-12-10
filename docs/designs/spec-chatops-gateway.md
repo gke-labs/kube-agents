@@ -376,7 +376,8 @@ own line edited to "⏳ **waiting** — the cluster agent hasn't started on this
 other requests sent through me are waiting for it too" when there are others. The scan runs
 every minute, so the notice lands 30 to 90 seconds in. It claims no cause: busy workers, a
 dispatcher queue, a cold pod and a dispatcher that is down all look the same from the gateway,
-which sees only an empty stream. The line leaves out the "(delegated to …)" note the relay
+which sees only an empty stream. A child whose line already shows the dispatcher's hold notice
+(which does say why) keeps it and gets no waiting notice; that is the relay's in-memory note, so after a restart the waiting notice may replace it. The line leaves out the "(delegated to …)" note the relay
 renders, since it names the profile already; the relay's first render past submitted puts it
 back. N is this gateway's other children for the same profile and tier, single or fan-out,
 not cancelled or ended, inside their own grace (`A2A_FIRST_EVENT_GRACE`, or the fan-out
@@ -391,10 +392,15 @@ doesn't replace it; its first edit past submitted does. A restart drops the rela
 state; since the stream was just read empty, a child with none is taken as still submitted
 and given fresh state as the relay would give it, so the notice and the close below survive a
 rollout. Doors that read the line as data (`busyNoticeBackend`, by the delegating turn's
-backend) get none. At the first-event grace, a line that carries the notice is closed in place
-to "⚠️ **didn't start** — the cluster agent didn't start on this in 10 minutes; ask again to
-start a new request" instead of the grace's separate post, so no
-⏳ is left on a line nothing will move. A child first seen past the grace, after an outage, gets
+backend) get none. One rule holds at the first-event grace for every queue notice on a task's
+line (the dispatcher's hold notice, the at-limit notice below and this waiting notice), on a direct
+turn as on a child: the line is closed in place to "⚠️ **didn't start** — the cluster agent
+didn't start on this in 10 minutes; ask again to start a new request" instead of the grace's
+separate post, so no ⏳ is left on a line nothing will move. The relay marks the record
+(`waitingNoticeAt`) when it puts a hold notice on the line, so the close finds it. The closed
+line doesn't name the task, as the post did; the gateway's log line at the grace does (`taskId`).
+No notice promises a start the grace may cut off: the hold notice says, by the agent's name,
+that it is busy with other requests or isn't starting new work right now. A child first seen past the grace, after an outage, gets
 no notice and the grace's post as before. The grace itself, its marker and its release are
 unchanged, and nothing is published.
 
@@ -735,7 +741,8 @@ heal during a fan-out looks at each child still running as it looks at a single 
 on the stream or nothing past its grace, so the last one it finds wakes the session. A child's grace
 is `A2A_FIRST_EVENT_GRACE`, except for a profile child not stopped: a batch wider than its
 profile's concurrency leaves children queued at the dispatcher, which publishes nothing for a
-queued submission (it holds it back until a slot frees) and ends one itself, with a
+queued submission but its hold notice, which the heal reads past as no event (payload spec 22),
+and ends one itself, with a
 `queue-timeout` terminal the heal reads, once it has waited past the profile's queue timeout. So a
 profile child's grace is the dispatcher's default queue timeout, an hour, then
 `A2A_FIRST_EVENT_GRACE` for the pod to start after it is admitted (`batchChildQueueAllowance`):
@@ -2369,7 +2376,10 @@ conversation prefix (`inject:`): conversation requests only, each request one en
 inject conversation's transcript (a `post`, or an `edit` naming the post an `update` key made),
 carrying the whole text, `replyTo` (the chain's root, as on a console frame) and `report: true`
 on a card's report, so the harness reads a relayed report back through the door's read route; a
-report is kept for the reply under it exactly as a console report is. The gateway subscribes
+report is kept for the reply under it exactly as a console report is. A gateway post that continues
+the message posted just before it, a chunk after the first of one long message the relay split,
+carries `continues: true` on its `post` entry (#9076), so a reader joins a message's chunks as one
+and keeps separate messages on separate lines. The gateway subscribes
 only with the inject door armed (`A2A_INJECT_LISTEN` and its token, which the operator renders
 only under `A2A_INJECT_BACKEND`), and the operator grants the subject (the agent's publish, the
 gateway's subscribe, APP's export and TRUSTED's import, each beside the console's) only under the

@@ -734,15 +734,22 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   stop or not, is counted, whether the lease runs out first or the stop's grace does (the
   grace is never shorter than a renewal and two ticks, so one silent since before the stop is
   always past the count's threshold when it ends). The
-  state is in memory, and the dispatcher's health lists open and half-open breakers. A held
-  task's requester is to be told it is queued (#4362), by the dispatcher's hold notice on
+  state is in memory, and the dispatcher's health lists open and half-open breakers. A task
+  held for capacity tells its requester it is queued (#4362), by the dispatcher's hold notice on
   the task's `…supervisor` subject: a non-final `submitted` status from `DispatcherSession`,
   the one non-final status a supervisor subject carries (payload spec 22). The dispatcher
-  sends it once per hold, and a restart may repeat it; readers tolerate a repeat, and the
+  sends it from the holds that wait for capacity: a breaker holding the task back, a cap, no
+  worker taking it, or a hand-off that failed (`sayHeld`). It doesn't send one for a hold
+  that waits on something other than capacity: no config for the profile, an unread lease, a
+  draining profile or an unreachable verifier. It says, by the profile's name, that the agent is busy
+  with other requests, or for a breaker, a failed hand-off or a pool with no pod that it isn't
+  starting new work right now, with no task id, reason code or promise of when it starts. It sends it at most once per hold
+  (marked before the publish, since a timed-out publish may have been stored; kept in memory,
+  so a restart may repeat it, as may a later capacity hold after a long wait on something else), only while the task is noted waiting, so before it is dispatched
+  or ended, and under an envelope id of its own prefix with random bits, never a terminal's; readers tolerate a repeat, and the
   gateway shows it on a chat or console turn's status line once per task (a gateway restart
   may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a
-  task that hasn't started, so the gateway's never-started release is unchanged. The
-  readers ship first; until the dispatcher's sender ships after them, no notice is sent. The breaker guards the tier's runner: at an
+  task that hasn't started, so the gateway's never-started release is unchanged. The breaker guards the tier's runner: at an
   unattended tier that is Job mode, and at any other tier the warm pool. A permit-carrying
   task's own Job at a pool's tier (#5646) stays clear of that breaker: it doesn't wait on it,
   is never its probe, and its finish or lost worker neither opens nor closes it.

@@ -216,6 +216,10 @@ ENTRY_REPLY_TO_FIELD = "replyTo"
 # (InjectEntry.Cards), so its own posts are the hand-off acknowledgement and a
 # card's report is the answer. A door older than the field sets none.
 ENTRY_CARDS_FIELD = "cards"
+#: A post entry's mark that it continues the message posted just before it:
+#: a chunk after the first of one long message (gateway InjectEntry.Continues,
+#: #9076).
+ENTRY_CONTINUES_FIELD = "continues"
 
 # Trajectory entry names this transport records. The relay never posts
 # `activity` artifacts to a conversation (they are debug and audit views), so
@@ -1288,8 +1292,24 @@ class Fold:
     def shown_posts(self) -> list[str]:
         """The texts of :attr:`shown`, one per post, in order: a relayed
         child's answer is posts of its own, which the session's answer only
-        quotes inside its own (``harness._session_child_sections``)."""
-        return [post["text"] for post in self.window_posts if post["messageId"] not in self.edited]
+        quotes inside its own (``harness._session_child_sections``).
+
+        A post that starts a new message, after a post that ended without a
+        line break, carries one at its start, so the join keeps the two
+        messages on separate lines, as a chat shows them (#9076). A post the
+        door marked as continuing the one before (a chunk after the first of
+        one long message, ``continues``) carries none, so the join rebuilds
+        that message byte for byte, as the gateway split it."""
+        texts: list[str] = []
+        for post in self.window_posts:
+            if post["messageId"] in self.edited:
+                continue
+            text = post["text"]
+            if (texts and not post.get("continues") and texts[-1] and not texts[-1].endswith("\n")
+                    and text and not text.startswith("\n")):
+                text = "\n" + text
+            texts.append(text)
+        return texts
 
     @property
     def answer_chat(self) -> dict[str, Any] | None:
@@ -1457,7 +1477,8 @@ class Fold:
         elif kind == ENTRY_POST:
             self.posts.append(
                 {"messageId": entry_message_id, "text": text, "inWindow": self.in_window,
-                 "seq": entry["seq"], "recovered": entry.get("recovered") is True}
+                 "seq": entry["seq"], "recovered": entry.get("recovered") is True,
+                 "continues": entry.get(ENTRY_CONTINUES_FIELD) is True}
             )
             self._record(EVENT_ENTRY_POST, {"messageId": entry_message_id}, text)
         elif kind == ENTRY_EDIT:
