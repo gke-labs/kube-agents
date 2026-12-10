@@ -85,7 +85,7 @@ SIBLING_CASES = (
 # image either, the swap on the operator reference gives :latest.
 DIGEST_ONLY_OPERATOR = "example.com/k8s-operator@sha256:" + "c" * 64
 DIGEST_ONLY_OPERATOR_WORKER = "example.com/a2a-worker:latest"
-SECRET_KEY_REF = {"secretKeyRef": {"name": "images", "key": "worker"}}
+VALUE_FROM_REF = {"configMapKeyRef": {"name": "images", "key": "worker"}}
 
 # The directory of the worker image's stock kubectl, and the line of the hook's command that puts it first.
 STOCK_KUBECTL = "/usr/local/libexec/kubectl"
@@ -242,7 +242,7 @@ class CleanupHookImageTest(unittest.TestCase):
         )
 
     def test_a_value_from_worker_image_in_operator_env_reads_as_unset(self) -> None:
-        document = {"operator": {"extraEnv": [{"name": WORKER_ENV, "valueFrom": SECRET_KEY_REF}]}}
+        document = {"operator": {"extraEnv": [{"name": WORKER_ENV, "valueFrom": VALUE_FROM_REF}]}}
         with tempfile.TemporaryDirectory() as tmp:
             values = Path(tmp) / VALUES_FILE
             values.write_text(json.dumps(document), encoding="utf-8")
