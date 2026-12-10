@@ -1,11 +1,11 @@
 ---
 title: Third-party software in the images
-description: Where each kube-agents container image lists the operating system packages it contains, where their licenses are, and where their source code is published.
+description: Where each kube-agents container image lists the operating system packages it contains, where the license files of its other third-party software are, and where the source code is published.
 sidebar:
   order: 13
 ---
 
-The kube-agents container images are built on third-party base images: Debian and distroless. Those base images contain operating system packages, some of them under licenses such as the GNU GPL and LGPL. This page lists, for each image, where its packages, their licenses and their source code are. It covers the packages the images' package managers installed (dpkg); runtimes and tools copied in as files, such as Node.js, Python and Envoy, are not in those package lists.
+The kube-agents container images are built on third-party base images: Debian and distroless. Those base images contain operating system packages, some of them under licenses such as the GNU GPL and LGPL. This page lists, for each image, where its packages, their licenses and their source code are. It covers the packages the images' package managers installed (dpkg); runtimes and tools copied in as files, such as Node.js, Python and Envoy, are not in those package lists. [Software from outside the package manager](#software-from-outside-the-package-manager) lists where their license files are.
 
 ## Where each image lists its packages
 
@@ -23,10 +23,26 @@ In `platform-agent`, Node.js is not from Debian and not from the Hermes image. I
 
 `credential-proxy` also has software from outside Debian. `google-cloud-cli` and `google-cloud-cli-gke-gcloud-auth-plugin` come from the Google Cloud package repository (packages.cloud.google.com), and `gh` comes from its project's releases as a package; these three appear in its package list with their own maintainers. `kubectl` is the release binary from dl.k8s.io at `/usr/local/bin/kubectl` and is not in the package list. Its Python packages are in `/usr/local/lib/python3.14/site-packages`, each with its own license metadata.
 
+## Software from outside the package manager
+
+Some images install software that is not a Debian package. The image build puts the license and notice files of that software into the image. The table gives the path for each. Root owns each file under `/usr/share/licenses`, and any user can read it.
+
+| Software                             | Images         | License and notice files in the image                           |
+| ------------------------------------ | -------------- | --------------------------------------------------------------- |
+| Python packages from PyPI            | `replay-proxy` | `/usr/share/licenses/python-packages/<distribution>-<version>/` |
+| Python, from the `python` base image | `replay-proxy` | `/usr/local/lib/python3.<minor>/LICENSE.txt`                    |
+
+The `<minor>` in the path of the Python license is the minor version of the Python in the image: `python3 --version` prints it.
+
+Each directory under `python-packages` holds the files that the installed distribution carries in its own metadata. The build fails when a distribution has no license text.
+
+A Python package can include compiled libraries. For those, the image has the files that the package carries.
+
 ## Where the source code is
 
 - **Debian packages:** the current version of each package's source is at <https://sources.debian.org>. Versions it no longer carries, as an older image may contain, are in the snapshot archive at <https://snapshot.debian.org>. Use the package names and versions from the image's package list above.
 - **Packages from outside Debian** (in `credential-proxy`): the Google Cloud CLI packages are published by Google (<https://cloud.google.com/sdk>), `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, and `gh`'s at <https://github.com/cli/cli>.
+- **Python packages:** the source of each package is on PyPI (<https://pypi.org>), or in the repository that its PyPI page names. Use the name and the version of its directory under `/usr/share/licenses/python-packages/`.
 - **Node.js** (in `platform-agent`): the source of each release is at <https://github.com/nodejs/node>, under the tag of the version that `node --version` prints.
 - **distroless:** the base image's build definitions are at <https://github.com/GoogleContainerTools/distroless>. Its few packages are Debian packages, with source in the Debian archives above.
 - **kube-agents itself:** the source of every image's own code is this repository, <https://github.com/gke-labs/kube-agents>, at the commit an image is tagged with.
