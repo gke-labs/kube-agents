@@ -3267,6 +3267,56 @@ Mutation(
         "so its credential goes on to that domain's hosts",
     ),
     Mutation(
+        "C3-billing-group-unchecked",
+        "agents/platform/scripts/billing_catalogue.py",
+        ("        if not isinstance(value, str) or value not in parameter.choices:\n",
+         "        if not isinstance(value, str):\n"),
+        "test_C3_a_billing_query_carries_no_caller_text_into_its_statement",
+        "stop holding a grouping to the query's own list of choices",
+    ),
+    Mutation(
+        "C3-billing-dry-run-statement-type",
+        "agents/platform/scripts/billing_export.py",
+        ("    if query.get(\"statementType\") != STATEMENT_SELECT:\n",
+         "    if False and query.get(\"statementType\") != STATEMENT_SELECT:\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "trust the catalogue's text to be a SELECT rather than BigQuery's "
+        "classification of it",
+    ),
+    Mutation(
+        "C3-billing-dry-run-tables",
+        "agents/platform/scripts/billing_export.py",
+        ("    if not read or not read <= allowed:\n", "    if not read:\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "accept whatever tables the dry run lists, so a view in the setting's "
+        "place reads any table the broker's identity can",
+    ),
+    Mutation(
+        "C3-billing-dry-run-skipped",
+        "agents/platform/scripts/billing_export.py",
+        ("        problem = dry_run_problem(setting, plan, dry.body)\n",
+         "        problem = None\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "send the dry run and ignore what it says",
+    ),
+    Mutation(
+        "C3-billing-results-job-check",
+        "agents/platform/scripts/billing_export.py",
+        ("            refusal = self._job_problem(job_id, call, REQUEST_DEADLINE_S)\n",
+         "            refusal = None\n"),
+        "test_C3_a_billing_results_page_is_read_only_from_a_job_this_install_made",
+        "read the results page without reading the job first, on the ground "
+        "that BigQuery refuses another identity's job anyway",
+    ),
+    Mutation(
+        "C3-billing-results-labels",
+        "agents/platform/scripts/billing_export.py",
+        ("        if not isinstance(labels, Mapping) or labels.get(LABEL_OWNER) != LABEL_OWNER_VALUE or labels.get(LABEL_INSTALL) != install_label(setting):\n",
+         "        if not isinstance(labels, Mapping):\n"),
+        "test_C3_a_billing_results_page_is_read_only_from_a_job_this_install_made",
+        "accept any job the broker's identity can read as a billing query's",
+    ),
+    Mutation(
         "C3-policy-reads-a-file",
         "agents/platform/scripts/command_policy.py",
         ('    for token in argv[1:]:\n        name, _, _ = token.partition("=")\n        if name == "--kuberc":',

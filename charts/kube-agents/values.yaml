@@ -2374,6 +2374,31 @@ platformAgent:
         # neither, which the operator reads as "https". Read only while
         # enabled is true.
         delivery: ""
+    # Read-only queries on the install's Cloud Billing export, run by the
+    # credential broker from its own catalogue; the agent writes no SQL. Empty
+    # (the default) relays nothing to BigQuery. Set every key below to turn it
+    # on; the broker's Google service account also needs the two custom roles
+    # the install's Terraform creates from the same input. A table named
+    # without viewSources is the raw export, which holds every project on the
+    # billing account, and needs acknowledgeWholeAccount: true; naming views
+    # over the export is the recommended setup.
+    billingExport: {}
+    # billingExport:
+    #   jobProject: finops-queries          # the project the query jobs run in and are billed to
+    #   location: EU                        # the BigQuery location of the tables
+    #   standardTable:
+    #     table: finops-views.agent.billing_standard
+    #     viewSources:
+    #       - finops-prod.billing.gcp_billing_export_v1_0123AB_456CDE_789F01
+    #     partitionColumn: export_partition_time
+    #   detailedTable:                      # optional; the GKE queries need it
+    #     table: finops-views.agent.billing_detailed
+    #     viewSources:
+    #       - finops-prod.billing.gcp_billing_export_resource_v1_0123AB_456CDE_789F01
+    #     partitionColumn: export_partition_time
+    #   maxBytesBilledPerQuery: 10Gi        # the most one query may be billed for
+    #   maxBytesBilledPerDay: 200Gi         # the most the broker's queries may be billed for in a UTC day
+    #   acknowledgeWholeAccount: false      # true is required when a table has no viewSources
 
 # AgentPlugins deployed into the cluster.
 plugins:

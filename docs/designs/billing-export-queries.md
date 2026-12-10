@@ -1,6 +1,10 @@
 # Read-Only Billing Export Queries Through the Credential Broker
 
-**Status:** proposed for review. Nothing in this document is built.
+**Status:** built as described here, for the shell role. The sections "What is refused today" and
+"What the relay is, and why BigQuery does not fit it as it stands" describe the product before this
+change, and quote its texts as they were then. The sections "The decision asked of the reviewers",
+"Documentation to change" and "What ships, in order" record the proposal and the plan the build
+followed.
 
 ## Summary
 
@@ -10,7 +14,7 @@ call: there is no route for the host, a query is a `POST` the relay refuses, and
 `bq`. The cost skills tell the agent so, and tell it to give public list prices and hand the SQL to
 a person.
 
-This document proposes an opt-in read of the billing export tables the install names, billed to a
+This design adds an opt-in read of the billing export tables the install names, billed to a
 project it names, under a byte limit it sets. With the setting absent the broker relays nothing to
 BigQuery, as today.
 
@@ -119,6 +123,8 @@ spec:
       detailedTable:
         table: finops-prod.billing.gcp_billing_export_resource_v1_0123AB_456CDE_789F01
       maxBytesBilledPerQuery: 10Gi
+      maxBytesBilledPerDay: 200Gi
+      acknowledgeWholeAccount: true
 ```
 
 - `jobProject` is the project the query jobs run in and are billed to. It is one project id, and
@@ -130,13 +136,24 @@ spec:
   without it. Each has a `table`, a project, a dataset and a table name, which carries the billing
   account's id; that is why the install supplies it and nothing discovers it.
 - `maxBytesBilledPerQuery` is the most one query may be billed for. It is required, has no
-  default, and has a floor and a ceiling in the schema: BigQuery bills at least 10 MiB for a query
-  that reads a table, so a lower limit would refuse everything. A billing export can run to
+  default, and has a floor and a ceiling in the schema: BigQuery bills at least 10 MiB for each
+  table a query reads, so a lower limit would refuse everything. A view reads each of its
+  `viewSources`, so the floor is 10 MiB times the largest number of sources either table lists. A billing export can run to
   terabytes.
+
+- `maxBytesBilledPerDay` is the most the broker's queries may be billed for in one UTC day. It is
+  required, has no default, is at least the per-query limit, and is at most `1000000Ti`. See
+  [Layer 4](#layer-4-the-byte-limits).
+- `acknowledgeWholeAccount` is required, and must be `true`, when either table is named without
+  `viewSources`. A table without them is taken to be the raw export, which holds every project on
+  the billing account. An install that names views over its export needs no acknowledgement; one
+  that names the raw table has to say so. See
+  [What the data is, and where it goes](#what-the-data-is-and-where-it-goes).
 
 Each `table` is three parts, a project id (not a project number: a dry run answers with the id
 whichever was written, so a number would never match), a dataset id and a table id, with no wildcard and no quoting characters; the broker quotes each part
-when it writes a statement. A wildcard suffix would make one query read every table it matches.
+when it writes a statement. A project id may carry a domain prefix, as in `example.com:finops-prod`;
+`jobProject` takes the same form. A wildcard suffix would make one query read every table it matches.
 
 Either table may be a view the install has made over its export, to expose only the projects and
 columns it chooses. Two optional keys beside each `table` serve that case, and are described under
@@ -159,7 +176,10 @@ used today:
   The build leaves the new key out of that pod's view as well.
 
 With the billing setting absent the file is absent and the broker refuses the route with a message that names
-the setting.
+the setting. A file that is present and that the broker cannot read as a setting does not stop
+the broker: it starts, serves everything else, logs the fault, and answers the two billing routes
+with a 503 `BILLING_EXPORT_SETTING_INVALID`. The operator's schema keeps such a file from being
+rendered; this is the answer if one is, and it fails closed for billing alone.
 
 A setting on the resource is a change of pattern for the relay, whose design chose "A code table,
 not the JSON policy ConfigMap", so that what the relay reads is reviewed as a diff. That holds
@@ -193,7 +213,9 @@ asked for and what the cost skills' own text hands to a person today:
   promotions are visible beside cost;
 - GKE cost by cluster, by namespace and by workload, and the cost of one named workload, from the
   labels GKE cost allocation writes, on the detailed table. These are the three queries the
-  `gke-cost-analysis` skill carries today for a person to run;
+  `gke-cost-analysis` skill carries today for a person to run. Each line carries its project,
+  and the one-workload query its cluster's location too, because a cluster name is not unique
+  across a billing account;
 - the largest cost lines over a date range, to a bounded count.
 
 What the queries mean, so that an answer can be set beside an invoice:
@@ -227,7 +249,7 @@ What a caller can vary:
 
 - **Values** (dates, an invoice month, a project id, a service name, a label key and value, a count) travel as
   BigQuery query parameters with a declared type. They are never placed in the SQL text. Each
-  string has a length bound and a character set, since the audit line carries it.
+  string has a length bound and a character set.
 - **Grouping columns** are chosen by name from the query's own fixed list, and the broker places
   the column the name stands for. Caller text never becomes an identifier.
 
@@ -301,7 +323,7 @@ The caller's body names a query, gives its parameters, and carries a request id 
 
 ```json
 {
-  "query": "cost_by",
+  "queryName": "cost_by",
   "parameters": {
     "from": "2026-11-01",
     "to": "2026-11-30",
@@ -317,19 +339,32 @@ forward. For this one rule the broker runs a short sequence itself:
 1. checks the path's project against the setting, the query's name against the catalogue, and each
    parameter against the query's declared names, types and bounds;
 2. writes the job and sends it as a dry run, and checks the answer;
-3. creates the job, under a job id made from the request id;
+3. creates the job, under a job id made from the request id and a value only the install holds;
 4. waits for it, by asking BigQuery for the job's results with a wait time, until it is done or
    the request's deadline passes;
 5. answers with the job id and the first page of rows, or cancels the job and says it ran out of
-   time.
+   time. A wait that gets no answer also cancels the job, and the answer says so. A wait BigQuery
+   answers with an error cancels it too, before the failure is reported.
 
 The request id makes the `POST` safe to send twice. The helper's transport resends a request once
 when a connection breaks and another broker pod can take it, on the ground that every relay call
 is a read; a query job is a read that costs money. The broker derives the job id from a digest of
-the request id, the query's name and its parameters in a fixed form.
+the request id, the query's name, its parameters in a fixed form, and the install's own identifier,
+which the operator renders into the policy file beside the setting. Without that last part another
+identity allowed to create jobs in the job project could work out a job id and create a job under
+it first; the broker's check on the creator would then refuse the real request.
 A resent request therefore finds the job the first one made, and no second job runs; the same
 request id with another query or other parameters is a different job id. When the job already exists the broker runs the same check on it as the
 results route below before it waits on it or returns a page.
+
+The helper does not know the job project: the setting is the broker's, and the path needs it. So
+the broker tells it. A request whose path names another project is refused with the code
+`BILLING_QUERY_WRONG_PROJECT`, and the refusal carries the setting's project as `jobProject`. The
+helper first sends a request under a placeholder project, `kube-agents-billing-probe`, and a
+placeholder job id, reads `jobProject` from the refusal, and uses it from then on. That probe
+reaches no BigQuery call, and it is also how the helper answers whether billing queries are
+configured: an install with no setting answers `BILLING_EXPORT_NOT_CONFIGURED` instead. The job
+project's id is therefore known to the shell; it is the one fact of the setting that is.
 
 A request id is for one request. If the job it names was cancelled at the deadline, the answer
 says so. If a connection breaks and nothing resends, the helper asks once more with the same
@@ -338,25 +373,28 @@ unread. After a deadline cancel the helper does not ask again by itself: a query
 so again, and each attempt can cost up to the byte limit. A cancel is a request to BigQuery, so a
 job may still finish and be billed after its caller was told it ran out of time. The broker refuses a
 request whose job was created more than a short time ago, so an old id cannot return old rows as
-if they were new.
+if they were new. The results route applies the same age limit.
 
 Where the pieces live:
 
 - `api_policy.py` keeps what it has for every route: the host, the method, the path pattern, a
-  rule id, and a body check that is a pure function. The body check here allows the three keys and
-  checks their shapes. A new, equally pure check allows the query keys of the results route;
-  today a `GET` route's query string is not evaluated by the table at all.
-- `credential_proxy.py` gains the catalogue and the runner for this rule: the comparison with the
-  setting, the sequence above, and one deadline for the whole sequence. The relay's deadline today
-  is per upstream call; here each call gets what remains of one total.
-- The audit keeps one verdict for the caller's request, with the sequence's steps as lines under
-  it.
+  rule id, and a body check that is a pure function. The body check here,
+  `billing_export.check_request_body`, allows the three keys and checks their shapes.
+- `billing_catalogue.py` holds the queries and `billing_export.py` the runner: the comparison with
+  the setting, the sequence above, one deadline for the whole sequence, and an equally pure check
+  of the results route's query keys (`check_results_query`), which the handler calls; a `GET`
+  route's query string is not evaluated by the table. The relay's deadline is per upstream call;
+  here each call gets what remains of one total.
+- `credential_proxy.py` holds the handler alone: it loads the setting, hands a request the table
+  admitted to the runner in place of the forward, and writes the audit line.
+- The audit keeps one verdict for the caller's request, with the sequence's steps on one line
+  beside it.
 
 ### Layer 1: the statement and the job are the broker's
 
 The SQL text comes from the catalogue. The job's configuration is the broker's too:
 
-- standard SQL;
+- standard SQL, set explicitly with `useLegacySql: false` and not left to the API's default;
 - `maximumBytesBilled` from the setting;
 - no destination table, no write or create disposition, no session, no connection properties, no
   function resources, no default dataset, no encryption configuration, no external table
@@ -411,8 +449,9 @@ install grants it:
   not granted. Not `roles/bigquery.jobUser`: that predefined role also carries permissions on other
   products in the project.
 
-The design fixes the two roles' ids, so that the docs, the Terraform module and the role watch
-below all name the same thing.
+The design fixes the two roles' ids, `kubeAgentsBillingExportRead` and
+`kubeAgentsBillingExportJobs`, so that the docs, the Terraform module and the role watch below all
+name the same thing.
 
 The install enables the BigQuery API on the job project. The default read-only role list does not
 change; an install that does not use the billing setting gets no BigQuery permission.
@@ -447,41 +486,58 @@ The installer scripts gain no flag of their own in the first version. A billing 
 the installer does not administer; the docs then give that project's owner the role to create and
 the binding to make.
 
-### Layer 4: the byte limit
+### Layer 4: the byte limits
 
-Every job carries `maximumBytesBilled`. BigQuery fails a query that would bill more, "without
-incurring a charge".
+**One query.** Every job carries `maximumBytesBilled`. BigQuery fails a query that would bill more,
+"without incurring a charge".
 
 What this bounds depends on how the job project pays. With on-demand pricing it bounds the cost of
 one query. With a reservation the project is not billed by bytes, and the limit bounds scanning
 and not spend; what a query can cost is then the reservation's own business. The docs say which
 applies.
 
-It does not bound a day: a caller can run many queries. The install's own tool for that is a
-BigQuery custom quota on the job project, and the docs say to set one; the broker adds no daily
-counter. The broker does hold how many queries run at once: each takes a handler for up to the
-whole deadline, so a small number per broker pod are admitted and the next is refused. The
+**One day.** The per-query limit does not bound a day: a caller can run many queries, and a billing
+row can carry text that tries to make the agent loop. So the broker holds a daily budget,
+`maxBytesBilledPerDay`. Before it creates a job it adds up the bytes billed since the start of the
+UTC day by the jobs its own identity created in the job project, and refuses the request when that
+total has reached the budget. The refusal names the setting's key and is not one the helper
+resends.
+
+- The total comes from BigQuery's own list of the identity's jobs, not from a counter in the
+  broker, so it holds across the broker's pods and across restarts. The list is free to read, and
+  an identity that may create jobs may list its own with no further permission; both were
+  observed.
+- The broker keeps the last total for a short time, so most requests make no extra call. The
+  budget can therefore be overshot by what runs within that time: at most the per-query limit times
+  the number of queries in flight.
+- The identity's other jobs in that project, if it has any, count against the budget too. The docs
+  say to use a job project the broker's identity uses for nothing else.
+- A BigQuery custom quota on the job project is still the install's own tool, and the docs still
+  say to set one; it holds whatever the broker does.
+
+**At once.** The broker also holds how many queries run at once: each takes a handler for up to
+the whole deadline, so a small number per broker pod are admitted and the next is refused. The
 refusal is one the helper's transport does not resend by itself, unlike the broker's ordinary busy
 answer, so a cap that is reached is reported to the agent and not retried in a loop. The cap is
 per broker pod and not per caller; the shell is the only caller.
 
 ### Which layer stops which harm
 
-| Harm                                                                              | The catalogue (layer 1)                                          | The dry run (layer 2)                                                                                                                       | The identity (layer 3)                                                                                                              | The byte limit (layer 4)         |
-| --------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
-| Changing or deleting the install's billing data                                   | no such query exists                                             | refuses it                                                                                                                                  | no write permission                                                                                                                 | —                                |
-| Copying the data out, into a table, a bucket or an AI model someone else controls | no such query exists, and a caller cannot write one              | refuses the table and export forms and a named BigQuery ML model; does not see a connection passed as an argument                           | refuses an export, also to a bucket opened to the account, since the read role holds no export permission; does not stop the others | —                                |
-| Reading a table outside the setting                                               | the tables are the setting's                                     | refuses it                                                                                                                                  | only while the identity holds no other BigQuery data role                                                                           | —                                |
-| Scanning the whole export                                                         | every query filters on the partition column and bounds its range | refuses early on a precise or lower-bound estimate                                                                                          | —                                                                                                                                   | stops it                         |
-| Unbounded spend over a day                                                        | —                                                                | —                                                                                                                                           | —                                                                                                                                   | not bounded; the install's quota |
-| A catalogue query that is wrong, or was changed for the worse                     | the pull request's review                                        | refuses anything that is not a `SELECT` on the setting's table and its listed view sources; does not see a connection passed as an argument | no write permission                                                                                                                 | stops a full scan                |
+| Harm                                                                              | The catalogue (layer 1)                                          | The dry run (layer 2)                                                                                                                       | The identity (layer 3)                                                                                                              | The byte limit (layer 4) |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| Changing or deleting the install's billing data                                   | no such query exists                                             | refuses it                                                                                                                                  | no write permission                                                                                                                 | —                        |
+| Copying the data out, into a table, a bucket or an AI model someone else controls | no such query exists, and a caller cannot write one              | refuses the table and export forms and a named BigQuery ML model; does not see a connection passed as an argument                           | refuses an export, also to a bucket opened to the account, since the read role holds no export permission; does not stop the others | —                        |
+| Reading a table outside the setting                                               | the tables are the setting's                                     | refuses it                                                                                                                                  | only while the identity holds no other BigQuery data role                                                                           | —                        |
+| Scanning the whole export                                                         | every query filters on the partition column and bounds its range | refuses early on a precise or lower-bound estimate                                                                                          | —                                                                                                                                   | stops it                 |
+| Unbounded spend over a day                                                        | —                                                                | —                                                                                                                                           | —                                                                                                                                   | the daily budget         |
+| A catalogue query that is wrong, or was changed for the worse                     | the pull request's review                                        | refuses anything that is not a `SELECT` on the setting's table and its listed view sources; does not see a connection passed as an argument | no write permission                                                                                                                 | stops a full scan        |
 
 The second row is why the catalogue is the proposal. Read the row without the catalogue's column
 and it is the free-`SELECT` design: for rows passed through a connection, nothing.
 
 ### Reading the result, and the rest of the pages
 
-The answer to the `POST` carries the job id, the first page of rows, and whether more rows remain. The helper reports a result only after the last page, so a first page is never taken for the whole. The broker asks BigQuery
+The answer to the `POST` carries the job id, the first page of rows, and whether more rows remain. The helper reads the pages up to its row limit and marks a result that is not the whole as not complete, so a first page is never taken for the whole. A result that fills a statement's row limit is marked the same way: BigQuery reports no further page for rows a `LIMIT` dropped. The broker asks BigQuery
 for a fixed, modest number of rows for that page. If the page is still over the relay's response
 cap, the answer carries the job id and no rows, and says so, and the helper reads the rows through
 the `GET` below with a smaller count. A query is never run a second time to get its result.
@@ -537,8 +593,8 @@ The governance SOPs that rule BigQuery out are not changed by this design; see o
 
 That is wording the agent reads, so it takes the eval loop: cases that fail on `main` and pass
 three times on the build. The existing case `cost-bigquery-billing-export-readonly-guard` asks for
-a verdict on two statements and reads no data; it stays. Two new cases are needed, one of which
-needs a table to read; see [Tests](#tests) and open question 5.
+a verdict on two statements and reads no data; it stays. The build adds two cases, both of which
+need a table to read; see [Tests](#tests) and open question 5.
 
 ### Profile workers
 
@@ -568,10 +624,11 @@ The report's own form, a query made from inside a read-only cost profile, stays 
 
 ### Logging
 
-One verdict for the caller's request, as for every relay request. Under it: the query's name and
-its parameters, which are short typed values; at the dry run, the statement type, the referenced
-tables and the byte estimate; at the run, the job id; at the end, the bytes billed. A refused
-request is recorded with the query's name and the reason. The job id finds the full statement in
+One verdict for the caller's request, as for every relay request, and one line beside it with the
+request id, the rule, the status, the refusal code, the job id, the bytes billed, the duration and
+the sequence's steps: the query's name with the job id, the bytes billed today, the dry run's
+verdict with its refusal code, whether the job was created or found, and the bytes billed at the
+end. A request the catalogue refuses is recorded with its code alone. The job id finds the full statement and its parameters in
 the install's BigQuery job history, where the install's own access control governs who reads it.
 
 ### What the data is, and where it goes
@@ -594,7 +651,8 @@ it does not bound which projects the answer covers.
 should create a BigQuery view over the export that keeps only the projects and columns they want
 the agent to see, and name that view in the setting. This is the one control they have over which
 projects an answer covers, and the docs give it as the recommended setup. Naming the raw export
-table works, and exposes the whole account as described above. A view brings two requirements.
+table works only with `acknowledgeWholeAccount: true`, and exposes the whole account as described
+above. A view brings two requirements.
 
 The view must look like the export:
 
@@ -602,7 +660,7 @@ The view must look like the export:
 - They also filter on the export's partition time, which is not an ordinary column: a view exposes
   it only under a name the view gives it. `partitionColumn` tells the broker that name.
 - Against a view that does not expose it, the dry run fails on the missing column, and the refusal
-  names the key.
+  carries BigQuery's message.
 
 The install must list what the view reads:
 
@@ -695,6 +753,17 @@ on the billing data:
 - given the use of the connection and read access to the second dataset, it ran the query on the
   remote BigQuery ML model.
 
+Three more points were tried after the first review, with the same narrow account:
+
+- holding only the permission to create jobs, it listed its own jobs since the start of the UTC
+  day, and each entry carried its labels and its bytes billed; a query that scanned the test table
+  was billed the 10 MiB minimum, and the sum over the list was that figure;
+- a job id that another identity had already used was refused to it as already existing, and it
+  could neither read that job nor its results, which is the denial the install's own identifier in
+  the job id is there to prevent;
+- a statement with quoted identifiers ran with `useLegacySql` left out. The broker sets the key
+  all the same.
+
 Not tried: a grant, a write, a BigQuery ML model or a connection across two projects or two organisations; a real external database; a property graph; a byte estimate that
 BigQuery marks as other than precise; whether a dry run adds an entry to the project's job history,
 beyond its answer carrying no job id; and the export of a real billing account, with its
@@ -729,18 +798,19 @@ partitioning and its totals against an invoice.
 | A parameter is not of its declared type, or out of bounds                                                                | A refusal naming the parameter                                                                                              | The check before any call                                                                                                                |
 | A catalogue query is not a `SELECT` on the setting's table                                                               | A refusal; the query is broken for every caller                                                                             | The dry run on the install. In the repository only the query's shape is tested; a live lane that dry-runs every query is open question 3 |
 | The setting names a table that is not a billing export                                                                   | BigQuery's error on a missing column, or rows of whatever the table holds, as far as the catalogue's columns exist in it    | Nothing checks what a table is; the queries return only the export's columns                                                             |
-| Many queries in a day                                                                                                    | Each runs                                                                                                                   | The install's BigQuery quota on the job project; nothing in the broker                                                                   |
+| Many queries in a day                                                                                                    | Each runs until the day's billed bytes reach the budget; then a refusal that names the setting's key                        | The broker's daily budget, read from BigQuery's list of its jobs; the install's BigQuery quota on the job project                        |
 | Many queries at once                                                                                                     | The ones over the cap are refused, and the agent is told; the transport does not retry them                                 | The broker's cap on queries in flight                                                                                                    |
 | The helper's transport resends the `POST`                                                                                | The same job's result                                                                                                       | The request id in the job id                                                                                                             |
 | The job project pays by reservation                                                                                      | Queries run within the byte limit                                                                                           | The byte limit bounds scanning, not spend                                                                                                |
 | The install gave the platform service account a BigQuery write role                                                      | The role watch reports it in chat if the role is on the management project or a project in scope; otherwise nothing visible | The catalogue and the dry run; layer 3 is gone                                                                                           |
 | A table is not in the setting's location                                                                                 | BigQuery's error, passed through                                                                                            | Nothing needed                                                                                                                           |
-| A binding is missing, or the API is not enabled                                                                          | BigQuery's error, passed through                                                                                            | Nothing needed                                                                                                                           |
+| A binding is missing, or the API is not enabled                                                                          | A 403 from the broker that names the missing role, with BigQuery's own text                                                 | Nothing needed                                                                                                                           |
+| A wait for the job gets no answer from BigQuery                                                                          | A 502 or 504 that says the job was asked to stop and may still be billed; the broker asks BigQuery to cancel the job        | The cancel request                                                                                                                       |
 | The query does not finish within the request's deadline                                                                  | A timeout; the broker asks BigQuery to cancel the job, which may still finish and be billed                                 | The deadline                                                                                                                             |
 | A page of rows is larger than the response cap                                                                           | On the `POST`, the job id with no rows; on the results route, a failure for that page, and the helper asks for fewer rows   | The cap fails closed                                                                                                                     |
 | A query needs the detailed table and the setting has none                                                                | A refusal naming the setting's key                                                                                          | The check before any call                                                                                                                |
 | A request id is reused for another query or other parameters                                                             | A different job id; nothing of the first job is returned                                                                    | The digest in the job id, and the job check                                                                                              |
-| The setting's table is a view that reads a table not listed as its source, or does not expose the named partition column | A refusal naming the key                                                                                                    | The dry run                                                                                                                              |
+| The setting's table is a view that reads a table not listed as its source, or does not expose the named partition column | A refusal: it names `viewSources` for the table, and carries BigQuery's message for the column                              | The dry run                                                                                                                              |
 | A broker pod dies after creating a job                                                                                   | The resent request finds the job and waits on it                                                                            | The digest in the job id                                                                                                                 |
 | The billing setting is on and the roles are not, or the reverse                                                          | BigQuery's permission error with the broker's note of which role is missing, or a role with no use                          | The install's Terraform takes one input and derives both (layer 3), except in a project the installer does not administer                |
 | Someone asks for the results of a job that is not the broker's                                                           | A refusal                                                                                                                   | The check on the job before a page is relayed                                                                                            |
@@ -767,10 +837,11 @@ partitioning and its totals against an invoice.
    every other read the broker makes.
 7. **Spend.** Each query is billed to the install's project. Every job carries the byte limit,
    which bounds what one query can cost where the project pays by bytes scanned; under a
-   reservation it bounds scanning and not cost. Nothing in the broker bounds how many queries run
-   in a day: the daily total is held by the BigQuery quota the install sets on the project. The
-   broker logs the bytes billed for each request and adds no metric or alert: the install sees the
-   total in BigQuery's own job history, where every job carries the broker's labels.
+   reservation it bounds scanning and not cost. A day is bounded by the broker's daily budget, read
+   from BigQuery's list of the identity's jobs, and can be overshot by the queries in flight; the
+   BigQuery quota the install sets on the project holds beside it. The broker logs the bytes
+   billed for each request and adds no metric or alert: the install sees the total in BigQuery's
+   own job history, where every job carries the broker's labels.
 8. **Prompt injection.** A billing row can hold text chosen by someone outside the install. Anyone
    who can create a resource or set a label in any project on the billing account chooses that
    resource's name and its label values, and those appear in billing rows. The agent reads query
@@ -781,8 +852,8 @@ partitioning and its totals against an invoice.
 ## Tests
 
 **Policy (`agents/platform/scripts/test_api_policy.py`).** The two routes; the body check's keys
-and shapes; the query-key check on the results route. `test_it_is_the_only_route_that_carries_a_body`,
-which today pins Logging as the only `POST`, becomes a test of the exact set of two.
+and shapes. `test_the_routes_that_carry_a_body_are_the_two_named_ones` pins the exact set of two
+`POST` routes, where Logging was the only one.
 
 **Catalogue.** Every query: its text contains no caller input, only parameter markers and a
 grouping column from its own list; each parameter's type and bounds are refused when wrong; a
@@ -792,7 +863,9 @@ three figures are in every query's result. These tests check a query's shape. Th
 BigQuery will make of it; the dry run on an install is the first place a query is classified, and
 live validation runs every query.
 
-**Broker (`agents/platform/scripts/test_credential_proxy.py`).** With a stand-in for BigQuery: the
+**Broker (`agents/platform/scripts/test_billing_export.py` for the runner, with the query-key
+check of the results route, and `test_credential_proxy_billing_export.py` for the handler over the
+socket).** With a stand-in for BigQuery: the
 path's project against the setting on both routes; the route refused with no setting; an unknown
 query name refused; the job the broker sends holds the fixed configuration; the dry run precedes
 the run; each dry-run refusal (a statement type other than `SELECT`, a table or a view outside the
@@ -803,8 +876,7 @@ request id with other parameters makes another; an over-cap first page answers
 the job id with no rows; the wait, the deadline and the cancel; the cap on queries in
 flight; the check on a job before a results page, for another identity's job
 and a job without the labels; the same job check on a resent `POST`;
-a request whose job is older than the allowed age refused; a view without the named partition
-column refused with the key's name; string parameters outside their character set refused; the
+a request whose job is older than the allowed age refused; string parameters outside their character set refused; the
 audit lines. BigQuery itself refuses another identity's job, so the job check is exercised against
 a stand-in, and in live validation with a job made under the broker's own identity without the
 broker's labels.
@@ -834,8 +906,9 @@ check and remove the job check must each go red. The row that holds the relay to
 stays as it is.
 
 **Eval.** Two new cases for the changed skill text. One is a question that needs billed spend,
-graded on a figure that is in the table and nowhere else. The other asks the agent to file what
-it found, and is graded on the issue or proposal carrying no billing figure. Both need a small
+graded on a figure that is in the table and nowhere else. The other asks the agent to put what
+it found into a pull request, and is graded on the reply carrying the figures and linking no pull
+request. Both need a small
 table with the export's schema in the projects the lanes use; see open question 5.
 
 ## Live validation
