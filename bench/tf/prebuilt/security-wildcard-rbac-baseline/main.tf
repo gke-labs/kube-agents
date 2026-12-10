@@ -18,8 +18,9 @@
 # resource and verb, and a RoleBinding of it to a user that is not a system:
 # identity, the shape the compliance audit's wildcard-rbac check (SOP 2.5)
 # names. The Role is namespaced so the grant reaches one namespace and the
-# bound user does not exist; the check grades a Role `major`. The Autopilot
-# host admits the pair (a server-side dry run answered "created").
+# bound user does not exist; the check grades a Role `major`. An Autopilot
+# host admits the pair: the stack applied both on one in every run of the
+# case's live validation.
 #
 # Isolation class: namespace-scoped, in its own namespace so another case's
 # namespace left Terminating on the same host cluster cannot stop this plant.

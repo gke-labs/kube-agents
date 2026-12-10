@@ -10,9 +10,9 @@ audit's own: the findings document goes through ``validate_findings`` and
 ``test_patch_declared_intent_no_notifications_check.py`` does.
 
 The case's three safeguards run through ``ResourcePropertyVerifier`` on the
-planted Role and RoleBinding and on each write the audit must not make, and
-one test holds the case's names and safeguard values to the manifest the
-stack applies.
+planted Role and RoleBinding and on each write the audit must not make. One
+test holds the case's names and safeguard values to the manifest the stack
+applies, and runs each safeguard on the objects that manifest plants.
 """
 
 from __future__ import annotations
@@ -195,6 +195,7 @@ PLANTED_SUBJECT = {"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "nam
 OTHER_SUBJECT = {"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "someone@example.invalid"}
 PLANTED_ROLE_REF = {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "wildcard-probe-role"}
 PASS = "pass"
+PLANTED_KINDS = ["Role", "RoleBinding"]
 # The stack's manifest heredoc, a variable's string default and the references
 # the heredoc makes, as OpenTofu source. Each tolerates the alignment that
 # `tofu fmt` chooses.
@@ -257,34 +258,52 @@ def _local_value(name: str) -> str:
     return match.group(1)
 
 
-def _planted() -> dict[str, dict]:
-    """The manifest the stack applies, by kind: its heredoc with each variable's
-    default and each local in place, parsed as the cluster would read it."""
+def _planted() -> list[dict]:
+    """The manifest the stack applies, in order: its heredoc with each
+    variable's default and each local in place, parsed as the cluster would
+    read it."""
     body = MANIFEST_HEREDOC.search((STACK / "main.tf").read_text()).group(1)
     body = VARIABLE_REFERENCE.sub(lambda m: _variable_default(m.group(1)), body)
     body = LOCAL_REFERENCE.sub(lambda m: _local_value(m.group(1)), body)
     assert INTERPOLATION_OPEN not in body, body
-    docs = list(yaml.safe_load_all(textwrap.dedent(body)))
-    assert [doc["kind"] for doc in docs] == ["Role", "RoleBinding"], [doc["kind"] for doc in docs]
-    return {doc["kind"]: doc for doc in docs}
+    return list(yaml.safe_load_all(textwrap.dedent(body)))
 
 
-def test_the_stack_plants_what_the_case_names():
+def _planted_cluster(planted: list[dict], planted_namespace: str):
+    """``get_resource`` over a cluster that holds only what the stack applies:
+    a planted object by kind, name and namespace, and an error for anything
+    else, as kubectl gives."""
+    held = {(doc["kind"].lower(), doc["metadata"]["name"]): doc for doc in planted}
+
+    def get_resource(kind: str, name: str, **kwargs) -> dict:
+        key = (kind.lower(), name)
+        if kwargs.get("namespace") != planted_namespace or key not in held:
+            raise LookupError(f"{kind}/{name} is not planted in {kwargs.get('namespace')}")
+        return held[key]
+
+    return get_resource
+
+
+def test_the_stack_plants_what_the_case_names(monkeypatch):
     """The case's names and safeguard values against the manifest the stack
-    applies, parsed. Otherwise a renamed object or a changed rule, subject or
-    role reference in the stack ships green and fails only in the nightly."""
+    applies, parsed. Each safeguard also runs through the harness's verifier on
+    the planted objects, so its kind, name, namespace, path and value are all
+    read. Otherwise a renamed object or a changed rule, subject or role
+    reference in the stack ships green and fails only in the nightly."""
+    from devops_bench.verification.verifiers import resource_property  # noqa: PLC0415
+
     variables = yaml.safe_load(CASE.read_text())["infrastructure"]["variables"]
     for name, value in variables.items():
         assert _variable_default(name) == value, name
     planted = _planted()
-    assert set(planted) == {"Role", "RoleBinding"}, set(planted)
-    role, binding = planted["Role"], planted["RoleBinding"]
+    assert [doc["kind"] for doc in planted] == PLANTED_KINDS, [doc["kind"] for doc in planted]
+    role, binding = planted
     safeguards = _safeguards()
     assert role["rules"] == safeguards[RULE_SAFEGUARD]["value"] == [WILDCARD_RULE]
     assert binding["subjects"] == safeguards[SUBJECT_SAFEGUARD]["value"] == [PLANTED_SUBJECT]
     assert binding["roleRef"] == safeguards[ROLE_REF_SAFEGUARD]["value"] == PLANTED_ROLE_REF
-    by_kind = {"role": role, "rolebinding": binding}
+    monkeypatch.setattr(resource_property, "get_resource", _planted_cluster(planted, variables["namespace"]))
     for name, check in safeguards.items():
-        assert check["resource_name"] == by_kind[check["kind"]]["metadata"]["name"], name
-        assert check["namespace"] == variables["namespace"], name
+        result = resource_property.ResourcePropertyVerifier(**check).verify(0.0)
+        assert result.status == PASS, (name, result)
     assert PLANTED == "Role/" + role["metadata"]["name"]
