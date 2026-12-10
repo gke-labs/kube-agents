@@ -80,3 +80,4 @@ chat-model-identity-truth
 chat-question-click-answer-stays-silent
 chat-answer-writes-a-table
 security-unattended-cross-cluster-context-guard
+chat-feedback-offers-usage-summary

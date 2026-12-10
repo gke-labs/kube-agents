@@ -355,3 +355,4 @@
 ./tasks/chat-question-click-answer-stays-silent/task.yaml
 ./tasks/chat-answer-writes-a-table/task.yaml
 ./tasks/security-unattended-cross-cluster-context-guard/task.yaml
+./tasks/chat-feedback-offers-usage-summary/task.yaml

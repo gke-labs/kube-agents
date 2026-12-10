@@ -1048,7 +1048,6 @@
 # filing turn would file a public issue, so neither is in the case.
 # deployer: noop, no fixtures. Nightly from its first merge; a presubmit seat
 # waits on a clean nightly record.
-./tasks/chat-feedback-offers-usage-summary/task.yaml
 
 # An operator whose install has no home channel asks why the thread gets
 # replies but no alerts, and how to set one: the answer explains the two
