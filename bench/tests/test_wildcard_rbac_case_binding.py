@@ -266,7 +266,7 @@ def _planted() -> list[dict]:
     body = VARIABLE_REFERENCE.sub(lambda m: _variable_default(m.group(1)), body)
     body = LOCAL_REFERENCE.sub(lambda m: _local_value(m.group(1)), body)
     assert INTERPOLATION_OPEN not in body, body
-    return list(yaml.safe_load_all(textwrap.dedent(body)))
+    return [doc for doc in yaml.safe_load_all(textwrap.dedent(body)) if doc]
 
 
 def _planted_cluster(planted: list[dict], planted_namespace: str):
