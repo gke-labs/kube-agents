@@ -34,7 +34,7 @@ MOCK_REQUIRED_RELEASE_IMAGES = [
     "a2a-authcallout",
     "a2a-verifier",
     "a2a-dispatcher",
-    "a2a-console",
+    "a2a-tools",
     "a2a-teams-inbound",
     "hermes-bridge",
     "web-console",

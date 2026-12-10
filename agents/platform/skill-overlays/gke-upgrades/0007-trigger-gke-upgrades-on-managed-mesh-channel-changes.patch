@@ -1,14 +1,15 @@
 Subject: Surface release channels and managed Service Mesh skew in gke-upgrades description prefix
 
-Why: Hermes truncates each skill description in its `<available_skills>` system-prompt catalog to the first 57 characters. Upstream's opening sentence ("Plans, executes, and validates Google Kubernetes Engine (...") hides both "upgrades", "release channels", and managed Cloud Service Mesh / Istio sidecar skew past that cutoff, so the Platform Agent skipped `skill_view("gke-upgrades")` on managed-mesh release-channel downgrade questions and fell back to web search.
-Local-Issue: #2797
+Why: Hermes truncates each skill description in its `<available_skills>` system-prompt catalog to the first 57 characters. Upstream's opening sentence ("Plans, executes, and validates Google Kubernetes Engine (...") hides both "upgrades", "release channels", and managed Cloud Service Mesh / Istio sidecar skew past that cutoff, so the Platform Agent skipped `skill_view("gke-upgrades")` on managed-mesh release-channel downgrade questions and fell back to web search. The rewritten description also stays under the 1,024-byte ceiling that `scripts/check_prompt_assets.py` enforces, because Hermes `skills_list` truncates past 1,024 characters and cut the "Don't use for" boundary.
+Local-Issue: #2797, #8427
 Eval-Case: upgrades-service-mesh-channel-downgrade-probe
-Retire-When: never; kube-agents ships the managed Cloud Service Mesh release-channel pre-flight and mesh_skew_check.py workflow in append.md
+Retire-When: never; the 1,024-byte ceiling is this repository's, and kube-agents ships the managed Cloud Service Mesh release-channel pre-flight and mesh_skew_check.py workflow in append.md
 
 diff --git a/SKILL.md b/SKILL.md
 --- a/SKILL.md
 +++ b/SKILL.md
-@@ -5,14 +5,18 @@ metadata:
+@@ -4,20 +4,21 @@ metadata:
+   version: "1.1.0"
    category: Containers
  description: >-
 -  Plans, executes, and validates Google Kubernetes Engine (GKE) cluster upgrades
@@ -20,19 +21,26 @@ diff --git a/SKILL.md b/SKILL.md
 -  skill whenever the user mentions GKE upgrades, Kubernetes version bumps, node
 -  pool maintenance, GKE patching, cluster version management, release channel
 -  selection, maintenance windows, surge upgrades, stuck upgrades, or any GKE
+-  lifecycle management task — even casual mentions like "we need to upgrade our
+-  clusters" or "plan our next GKE maintenance" or "our upgrade is stuck." Don't
+-  use for GKE cluster creation, application onboarding, general networking/routing
+-  setup, or security policy configurations (use gke-basics or relevant GKE skills
+-  instead).
 +  GKE upgrades, release channels, managed Service Mesh skew, and maintenance
-+  operations for both Standard and Autopilot clusters. Produces upgrade plans,
-+  pre/post-upgrade checklists, maintenance runbooks with gcloud commands,
-+  release channel strategy (including managed Cloud Service Mesh / Istio
-+  channel-change / version-skew pre-flight and Envoy xDS NACK / istio-proxy
-+  OOMKilled triage), and troubleshooting guides. Handles node pool upgrade
-+  strategies (surge, blue-green), version compatibility, PDB management, and
-+  workload-specific concerns (stateful, GPU, operators). Use this skill
-+  whenever the user mentions GKE upgrades, Kubernetes version bumps, node pool
-+  maintenance, GKE patching, cluster version management, release channel
-+  selection or changes, managed Cloud Service Mesh / Istio sidecar skew or
-+  Envoy NACK loops, maintenance windows, surge upgrades, stuck upgrades, or any
-+  GKE
-   lifecycle management task — even casual mentions like "we need to upgrade our
-   clusters" or "plan our next GKE maintenance" or "our upgrade is stuck." Don't
-   use for GKE cluster creation, application onboarding, general networking/routing
++  operations for Standard and Autopilot clusters. Produces upgrade plans,
++  pre/post-upgrade checklists, gcloud runbooks, release channel strategy
++  (including the managed Cloud Service Mesh / Istio channel-change
++  pre-flight), and troubleshooting guides. Covers node pool upgrade strategies
++  (surge, blue-green), version compatibility, PDB management, and stateful,
++  GPU and operator workloads. Use when the user mentions GKE upgrades,
++  Kubernetes version bumps, node pool maintenance, GKE patching, cluster
++  version management, release channel selection or changes, managed Cloud
++  Service Mesh / Istio sidecar skew, Envoy xDS NACK loops or istio-proxy
++  OOMKilled, maintenance windows, surge upgrades, stuck upgrades, or any GKE
++  lifecycle task, even in passing ("our upgrade is stuck"). Don't use for GKE
++  cluster creation, application onboarding, general networking/routing setup,
++  or security policy configurations (use gke-basics or the relevant GKE
++  skill).
+ ---
+ 
+ # GKE Upgrades & Maintenance

@@ -1661,10 +1661,11 @@ require_creatable_cluster_mode() {
   fi
 }
 
-# How to open the web console. It is reached only by port-forward: its Service
-# is ClusterIP behind a deny-all NetworkPolicy, and it answers only on
-# localhost. The console pod is not sandboxed, so port-forward reaches it even
-# when the agent runs under gVisor.
+# How to open the web console. Unless the install's Helm values set
+# webConsole.gateway, it is reached only by port-forward: its Service is
+# ClusterIP behind a deny-all NetworkPolicy, and it answers only on localhost.
+# The console pod is not sandboxed, so port-forward reaches it even when the
+# agent runs under gVisor.
 print_web_console_access() {
   local namespace=$1
   echo -e "  • ${C_CYAN}Web Console:${C_RESET} ${C_GREEN}Enabled${C_RESET}"
@@ -1675,8 +1676,8 @@ print_web_console_access() {
 # The five fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
 # as "name|watcher|drift|exclude entry|exclude list". A field that the
 # PlatformAgent does not set is empty: the watcher then runs, the drift
-# detector does not, and no event is excluded. EVENT_WATCHER_STATE_UNREAD when
-# the read failed. $1 namespace, $2 context.
+# detector is not set to run, and no event is excluded.
+# EVENT_WATCHER_STATE_UNREAD when the read failed. $1 namespace, $2 context.
 live_event_watcher_state() {
   local value
   if value="$( (trap - ERR; kubectl --context "$2" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
@@ -1703,14 +1704,18 @@ alert_daily_limit_summary() {
 
 # The closing summary's lines on alerts: whether the event watcher runs, and
 # the daily alert ceilings as install.env sets them, with the keys that change
-# them. $1 is live_event_watcher_state's answer. Only a watcher field of
-# "false" stops the watcher, and only a drift field of "true" starts the drift
-# detector: with the detector off, no alert counts against the GitOpsDrift
-# ceiling. A failed read keeps the three ceilings, because it says nothing
-# about the detector. The ceilings are not read from the PlatformAgent, so an
-# entry that reached its spec.deployment.env another way is not in this text.
+# them. $1 is live_event_watcher_state's answer; an empty answer counts as a
+# failed read. Only a watcher field of "false" stops the watcher. The
+# GitOpsDrift ceiling and its key follow the drift field: "true" sets the
+# detector to run, and the summary says that it is set to run, not that the
+# operator started it. With another value, no alert counts against that
+# ceiling. A failed read keeps the three ceilings and has no line on the
+# detector, because it says nothing about it. The ceilings are not read from
+# the PlatformAgent, so an entry that reached its spec.deployment.env another
+# way is not in this text.
 print_event_watcher_summary() {
-  local agent="" watcher="${1:-}" drift="" exclude_entry="" exclude="" drift_ceiling=""
+  local agent="" watcher="${1:-$EVENT_WATCHER_STATE_UNREAD}" drift="" exclude_entry="" exclude="" drift_ceiling=""
+  local ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET}"
   if [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
     IFS='|' read -r agent watcher drift exclude_entry exclude <<<"$watcher"
   fi
@@ -1730,13 +1735,16 @@ print_event_watcher_summary() {
   esac
   if [ "$watcher" = "$EVENT_WATCHER_STATE_UNREAD" ] || [ "$drift" = "true" ]; then
     drift_ceiling=", GitOpsDrift $(alert_daily_limit_summary ALERT_DAILY_LIMIT_DRIFT "$ALERT_DAILY_LIMIT_DEFAULT_DRIFT")"
+    ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET}"
   fi
   echo -e "  • ${C_CYAN}Daily Alert Ceiling (install.env):${C_RESET} Critical $(alert_daily_limit_summary ALERT_DAILY_LIMIT_CRITICAL "$ALERT_DAILY_LIMIT_DEFAULT_CRITICAL"), Warning $(alert_daily_limit_summary ALERT_DAILY_LIMIT_WARNING "$ALERT_DAILY_LIMIT_DEFAULT_WARNING")${drift_ceiling} alerts a day, counted across all clusters"
   if [ -z "$drift_ceiling" ]; then
-    echo -e "    The drift detector is off on the PlatformAgent ${agent} (spec.harness.driftDetector.enabled is not true), so no alert counts against a GitOpsDrift ceiling."
+    echo -e "    The drift detector is not set to run on the PlatformAgent ${agent} (${C_BOLD}ENABLE_DRIFT_DETECTOR${C_RESET} in install.env), so no alert counts against a GitOpsDrift ceiling."
+  elif [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
+    echo -e "    The drift detector is set to run on the PlatformAgent ${agent}."
   fi
   echo -e "    An alert past its ceiling does not go to chat, and no triage starts. The count resets at 00:00 UTC."
-  echo -e "    Change a ceiling with ${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
+  echo -e "    Change a ceiling with ${ceiling_keys} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
 }
 
 # How GKE writes the shape. bash 3.2, still macOS's /bin/bash, has no ${var^}.
@@ -4119,6 +4127,24 @@ ROLLOUT_TIMEOUT_SECS=300
 # is the budget: below one, "not yet" and "never" are indistinguishable.
 DEPLOYMENT_APPEAR_TIMEOUT_SECS=90
 DEPLOYMENT_POLL_INTERVAL_SECS=5
+
+# The Service GKE creates once the managed-OTel scope is set, and the answer
+# the operator records on the PlatformAgent while it has not found one
+# (managedOTelEndpoint and otlpSourceNone in
+# k8s-operator/internal/controller/telemetry.go).
+MANAGED_OTEL_COLLECTOR_SERVICE="opentelemetry-collector"
+MANAGED_OTEL_COLLECTOR_NAMESPACE="gke-managed-otel"
+OTLP_SOURCE_NONE="None"
+OTLP_SOURCE_JSONPATH='{.items[*].status.telemetry.otlpEndpointSource}'
+# How long GKE gets to create that Service after the scope update returns, and
+# how long the restarted operator gets to take the leader lease, probe and
+# record the collector.
+MANAGED_OTEL_COLLECTOR_TIMEOUT_SECS=300
+OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS=180
+# How long an empty read of that status is retried before the step gives up:
+# one failed kubectl call, or an operator that has probed but not yet written
+# status, should not skip the restart.
+OTLP_SOURCE_READ_TIMEOUT_SECS=90
 
 # Number of projects listed in the interactive project picker. Accounts with
 # more projects than this can still type an ID that the list does not show.
@@ -6800,7 +6826,95 @@ apply_managed_otel_scope() {
   else
     print_warning "Could not set --managed-otel-scope on '$cluster_name' (create-only on this gcloud?)."
     print_info "Set it manually if you want managed OTel collection: gcloud container clusters update $cluster_name --location $region --managed-otel-scope=COLLECTION_AND_INSTRUMENTATION_COMPONENTS"
+    return 1
   fi
+}
+
+# Print the telemetry source the operator recorded on the PlatformAgent(s);
+# nothing when there is no status yet or the read fails.
+platform_agent_otlp_source() {
+  local namespace="$1" context="$2"
+  kubectl get platformagent -n "$namespace" --context "$context" \
+    -o jsonpath="$OTLP_SOURCE_JSONPATH" 2>/dev/null || true
+}
+
+# Take the agent restart that the scope update causes now, inside the install,
+# instead of minutes after it reports done.
+#
+# The scope is set after the apply, so the operator has already probed for a
+# collector, found none, and started the agent with telemetry off. It keeps
+# that answer for five minutes and re-probes a collector-less agent every
+# fifteen (otelDiscoveryTTL, otelRediscoverAfter), so left alone it finds the
+# new collector some time after this script has returned, rewrites the agent's
+# environment and — the Deployment being Recreate — restarts the gateway under
+# whatever is talking to it. A message sent in that window gets no reply.
+#
+# The cached answer lives in the operator's memory and nothing short of a
+# restart clears it early, so: wait for the collector Service, restart the
+# operator, and wait for the PlatformAgent to stop reporting no collector. The
+# rollout checks that follow then wait out the one gateway restart. Only an
+# agent that recorded "no collector" is touched; one with an explicit endpoint,
+# or discovery off, has nothing to pick up. Best-effort like the scope update
+# itself: every way this falls short leaves a working install that restarts
+# its agent once later, and says so.
+settle_managed_otel_discovery() {
+  local namespace="$1" context="$2"
+  local later="the operator picks the collector up within about 20 minutes and restarts the agent once when it does"
+
+  local deadline=$((SECONDS + MANAGED_OTEL_COLLECTOR_TIMEOUT_SECS))
+  while ! kubectl get service "$MANAGED_OTEL_COLLECTOR_SERVICE" -n "$MANAGED_OTEL_COLLECTOR_NAMESPACE" \
+    --context "$context" >/dev/null 2>&1; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      print_warning "The managed OpenTelemetry collector did not appear within ${MANAGED_OTEL_COLLECTOR_TIMEOUT_SECS}s; ${later}."
+      return 0
+    fi
+    sleep "$DEPLOYMENT_POLL_INTERVAL_SECS"
+  done
+
+  local otlp_source=""
+  deadline=$((SECONDS + OTLP_SOURCE_READ_TIMEOUT_SECS))
+  while :; do
+    otlp_source="$(platform_agent_otlp_source "$namespace" "$context")"
+    if [ -n "$otlp_source" ] || [ "$SECONDS" -ge "$deadline" ]; then
+      break
+    fi
+    sleep "$DEPLOYMENT_POLL_INTERVAL_SECS"
+  done
+  if [ -z "$otlp_source" ]; then
+    # Reads that kept failing, or an agent whose status the operator never
+    # wrote. Either may hide a cached "no collector"; neither is evidence
+    # enough to restart the operator.
+    print_warning "Could not read the PlatformAgent's telemetry status; if the agent is running without a collector, ${later}."
+    return 0
+  fi
+  case " $otlp_source " in
+    *" $OTLP_SOURCE_NONE "*) ;;
+    *) return 0 ;;
+  esac
+
+  print_info "Restarting the operator so the agent picks up the managed OpenTelemetry collector now..."
+  if ! kubectl rollout restart "deployment/${KUBE_AGENTS_OPERATOR_DEPLOYMENT}" -n "$namespace" \
+    --context "$context" >/dev/null 2>&1 ||
+    ! wait_for_rollout "$KUBE_AGENTS_OPERATOR_DEPLOYMENT" "$namespace" "$ROLLOUT_TIMEOUT_SECS" "$context"; then
+    print_warning "Could not restart the operator; ${later}."
+    return 0
+  fi
+
+  deadline=$((SECONDS + OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS))
+  while :; do
+    # An empty read is a failed one, not an answer: keep waiting.
+    otlp_source="$(platform_agent_otlp_source "$namespace" "$context")"
+    case " $otlp_source " in
+      "  " | *" $OTLP_SOURCE_NONE "*) ;;
+      *) break ;;
+    esac
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      print_warning "The operator did not record the collector within ${OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS}s; ${later}."
+      return 0
+    fi
+    sleep "$DEPLOYMENT_POLL_INTERVAL_SECS"
+  done
+  print_success "The agent is wired to the managed OpenTelemetry collector."
 }
 
 # One-shot import of the GitHub App private key into the minter's KMS signing
@@ -9667,8 +9781,11 @@ main() {
   # minter). The OTel scope is set only on a cluster this install created —
   # silently changing the telemetry scope of a cluster somebody else made is
   # not an install's call.
+  local otel_scope_set=false
   if [ "${TFVARS_CREATE_CLUSTER:-true}" = "true" ]; then
-    apply_managed_otel_scope "$project_id" "$cluster_name" "$region"
+    if apply_managed_otel_scope "$project_id" "$cluster_name" "$region"; then
+      otel_scope_set=true
+    fi
   else
     print_info "Existing cluster: leaving its managed-OTel scope untouched. Set it yourself if you want managed OTel collection: gcloud container clusters update $cluster_name --location $region --managed-otel-scope=COLLECTION_AND_INSTRUMENTATION_COMPONENTS"
   fi
@@ -9708,6 +9825,11 @@ main() {
     # how the minter reads it. The broker reads it on each call.
     create_gitops_ca_secret "$namespace" "$expected_ctx" || exit 1
     restart_github_minter_for_ca "$namespace" "$expected_ctx"
+  fi
+  # Before the rollout checks, which are what wait out the agent restart this
+  # causes.
+  if [ "$otel_scope_set" = "true" ]; then
+    settle_managed_otel_discovery "$namespace" "$expected_ctx"
   fi
   local slow_rollouts=()
   for deployment in "$KUBE_AGENTS_OPERATOR_DEPLOYMENT" "$LITELLM_DEPLOYMENT" "$PLATFORM_AGENT_DEPLOYMENT"; do

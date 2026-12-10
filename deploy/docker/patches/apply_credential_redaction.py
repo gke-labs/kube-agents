@@ -74,12 +74,44 @@ try:
 except Exception:  # noqa: BLE001 - a failed registration must not break import
     logger.warning("kube-agents: credential pattern registration failed", exc_info=True)
 
+# kube-agents patch: a token a tool wrapped past a line break goes whole
+# (#8484), ahead of the masking above, which would rewrite its head and keep
+# its rest. Rebound before the operator's rules wrap it, so they compose over
+# this, and whether or not a rule file is projected. A shared redactor module
+# that can't be loaded is logged by name and leaves the masking above as it
+# was. Upstream's exact-match vault scrub runs first, so the pass never
+# rewrites part of a registered vault value; then upstream's join of a token
+# split across lines, with the mask upstream picks, so the pass never takes
+# part of a span upstream would mask whole. On a line where a ya29. token runs
+# straight into = or :, upstream's assignment pass runs first too, so the
+# token's mask can't take the key's name (#8561). See
+# agent/credential_redaction.py.
+def _kube_agents_mask_split_tokens(text, file_read):
+    return _mask_control_split_tokens(text, _mask_token_nonreusable if file_read else _mask_token)
+
+
+try:
+    from agent.credential_redaction import (
+        install_wrapped_token_pass as _kube_agents_install_wrapped_token_pass,
+    )
+except Exception:  # noqa: BLE001 - the module ships in the image; a missing one is logged
+    logger.warning("kube-agents: wrapped-token redaction unavailable", exc_info=True)
+    _kube_agents_install_wrapped_token_pass = None
+if _kube_agents_install_wrapped_token_pass is not None:
+    redact_sensitive_text = _kube_agents_install_wrapped_token_pass(
+        redact_sensitive_text,
+        _redact_enabled,
+        redact_registered_vault_values,
+        _kube_agents_mask_split_tokens,
+        _redact_assignments,
+    )
+
 # kube-agents patch: the operator's redaction rules (KUBE_AGENTS_REDACTION_CONFIG,
 # the file the gateway's pre-call hook reads) applied after the masking above,
 # so agent.log, the terminal-output cache, the worker transcript and the
 # ``💻 $`` line carry them too. Rebound here, at the end of the module, so
 # every later import and every call through the module global gets the
-# composed form. Not inside the try above: a rule file that does not parse
+# composed form. The install call is in no try block: a rule file that does not parse
 # must stop the process at import, as it stops the gateway, rather than let
 # it run with the rules silently off. Nothing changes while no rule file is
 # projected or named. See agent/credential_redaction.py.
@@ -94,6 +126,19 @@ if _kube_agents_install_operator_rules is not None:
     redact_sensitive_text = _kube_agents_install_operator_rules(redact_sensitive_text)
 '''
 RULES_MARKER = "_kube_agents_install_operator_rules"
+WRAPPED_TOKENS_MARKER = "_kube_agents_install_wrapped_token_pass"
+VAULT_SCRUB_FUNCTION = "redact_registered_vault_values"
+#: The other upstream names the wrapped-token trailer calls. Each is checked
+#: before the trailer is written: a renamed one would raise NameError at
+#: import (``_redact_enabled``) or at the first multi-line redaction (the
+#: rest), so the build stops here with the name instead.
+WRAPPED_TOKENS_UPSTREAM_NAMES = (
+    ("_redact_enabled", "redaction switch the wrapped-token pass follows"),
+    ("_mask_control_split_tokens", "line-split token join the wrapped-token pass runs after"),
+    ("_mask_token", "token mask the line-split join uses"),
+    ("_mask_token_nonreusable", "file-read token mask the line-split join uses"),
+    ("_redact_assignments", "assignment pass run first on a line where a ya29. token meets its key"),
+)
 
 DISPLAY_ANCHOR = (
     '    if tool_name == "browser_type" and isinstance(args.get("text"), str):\n'
@@ -189,8 +234,11 @@ def _prologue(site, lines) -> str:
 
 def _apply_redact(root: Path) -> None:
     patch = patchlib.Patch(root, REDACT_RELATIVE, prefix=PREFIX)
-    patch.refuse_if_patched(REDACT_MARKER, RULES_MARKER)
+    patch.refuse_if_patched(REDACT_MARKER, RULES_MARKER, WRAPPED_TOKENS_MARKER)
     patch.find_def(REGISTRY_FUNCTION, label="pattern registry")
+    patch.find_def(VAULT_SCRUB_FUNCTION, label="vault scrub the wrapped-token pass runs after")
+    for name, label in WRAPPED_TOKENS_UPSTREAM_NAMES:
+        patch.find_def(name, label=label)
     patch.append(REDACT_TRAILER)
     patch.commit("kube-agents pattern registration trailer")
 

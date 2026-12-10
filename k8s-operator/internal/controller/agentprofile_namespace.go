@@ -620,19 +620,21 @@ func agentOfProfileFence(obj client.Object) (types.NamespacedName, bool) {
 // confined to it never blocks work in the agent's own namespace: the
 // render, the status, the teardown and the finalizer all carry on, and the
 // failure is logged. Each site that touches the profile namespace follows
-// that one rule, through profileNamespaceFailure, which logs it and writes a Warning Event. A status condition
-// naming the failure comes with the worker PR, when something there is
-// something a user would notice.
+// that one rule, through profileNamespaceFailure, which logs it, writes a
+// Warning Event, and adds it to the pass's collector, from which the status
+// writers set the ProfileNamespaceReady condition
+// (profile_namespace_condition.go, #3793).
 func (r *PlatformAgentReconciler) profileNamespaceFailure(ctx context.Context, agent *agentv1alpha1.PlatformAgent, what string, err error) {
 	logf.FromContext(ctx).Error(err, "profile namespace: "+what+"; the agent's own namespace carries on",
 		"namespace", profileNamespaceName(agent))
-	r.recordEvent(agent, corev1.EventTypeWarning, reasonProfileNamespaceFailed,
-		fmt.Sprintf("profile namespace %s: %s failed: %v", profileNamespaceName(agent), what, err))
+	message := fmt.Sprintf("profile namespace %s: %s failed: %v", profileNamespaceName(agent), what, err)
+	r.recordEvent(agent, corev1.EventTypeWarning, reasonProfileNamespaceFailed, message)
+	profileNamespaceFailuresFrom(ctx).add(message)
 }
 
 // reasonProfileNamespaceFailed is the Warning Event a failure confined to
-// the profile namespace writes on the PlatformAgent, so it shows in
-// kubectl describe until a status condition carries it.
+// the profile namespace writes on the PlatformAgent, and the reason of the
+// ProfileNamespaceReady condition that carries it in the status.
 const reasonProfileNamespaceFailed = "ProfileNamespaceFailed"
 
 // profileNamespaceError marks a failure confined to the profile namespace

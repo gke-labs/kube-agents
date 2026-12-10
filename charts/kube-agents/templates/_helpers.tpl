@@ -2560,9 +2560,10 @@ render rather than be refused, so the count bounds it from above. Takes a dict w
   {{- $w = append $w (dict "name" "github-minter" "standing" true "values" .Values.githubMinter "pods" (include "kube-agents.replicaCount" .Values.githubMinter.replicaCount | int64) "surges" true "maxSurge" 1) -}}
 {{- end -}}
 {{- if .Values.webConsole.enabled -}}
-  {{- /* templates/web-console.yaml renders exactly one replica; see the note there. It sets no
-         strategy, so it rolls with Kubernetes' default maxSurge of 25%. */ -}}
-  {{- $w = append $w (dict "name" "web-console" "standing" true "values" .Values.webConsole "pods" 1 "surges" true "maxSurge" "25%") -}}
+  {{- /* templates/web-console.yaml renders exactly one replica; see the note there. Without
+         webConsole.gateway it sets no strategy and rolls with Kubernetes' default maxSurge of
+         25%; with webConsole.gateway set it rolls with Recreate and adds no surge pod. */ -}}
+  {{- $w = append $w (dict "name" "web-console" "standing" true "values" .Values.webConsole "pods" 1 "surges" (not .Values.webConsole.gateway) "maxSurge" "25%") -}}
 {{- end -}}
 {{- if and .Values.platformAgent.enabled .Values.platformAgent.cleanupHook.enabled -}}
   {{- /* Pre-delete hook Job in templates/platform-agent-cr-cleanup.yaml: runs at helm uninstall
@@ -3536,12 +3537,12 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
          whole template exists to prevent. An absent value means the operator's own
          default of 1; an explicit 0 means 0, and the CRD allows it. */ -}}
   {{- $agentReplicas := include "kube-agents.replicaCount" (((.Values.platformAgent.deployment | default dict).availability | default dict).replicas) | int64 -}}
-  {{- /* The A2A stack (NATS, the auth callouts, the verifiers, the console, the A2A
+  {{- /* The A2A stack (NATS, the auth callouts, the verifiers, the A2A
          gateway, the provisioning Job, the session-state compact Job, the hermes-bridge container in the agent pod and
          the JetStream claims) sits in footprint.yaml beside the rest of the operator's
          workloads, and the generator refuses a golden without it. A footprint missing one
          of those entries would count the stack as zero, so each is required here. */ -}}
-  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}
+  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}
     {{- if not (hasKey $op $key) -}}
       {{- fail (printf "quota preflight: footprint.yaml has no operatorRendered.%s entry, so the A2A stack cannot be counted. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." $key) -}}
     {{- end -}}

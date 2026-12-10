@@ -159,8 +159,14 @@ KUBECTL_TIMEOUT_SECONDS = 120.0
 # grows with the tar: the generic one at least, more at this floor throughput.
 # The lane's seeds have run at several MiB/s per pod (a 38-58k file cache in
 # 25-40 s), so 2 MiB/s leaves room for a slow node or API server without
-# letting a stuck copy hang. The cap keeps a stuck seed inside the lane's time:
-# a 1 GiB tar at the floor needs 512 s.
+# letting a stuck copy hang. The cap keeps a stuck seed inside the lane's time.
+# The lane's fetch bounds the cache at 1.5 GiB of costed disk (1 GiB served plus
+# 512 MiB of stored messages, fetch_cache.py), which at the floor would need
+# 768 s. The tar is never larger than that costed disk, which charges every
+# file a block plus a directory entry, and at the cache's observed file sizes it
+# is about half of it. Even a worst-case 1536 MiB tar fits the cap at about
+# 2.6 MiB/s, well under the rates the lane's seeds show: the slowest pod seed of
+# the 2026-12-03 to 12-08 lanes ran at 12.3 MiB/s.
 SEED_FLOOR_BYTES_PER_SECOND = 2 * 1024 * 1024
 SEED_MAX_TIMEOUT_SECONDS = 600.0
 GCLOUD_TIMEOUT_SECONDS = 180.0

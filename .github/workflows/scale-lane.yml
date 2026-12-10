@@ -7,11 +7,19 @@ name: Scale Lane
 # when a step could not run (the tools did not install, the cluster did not
 # come up, the seeder or a read errored).
 #
-# Two profiles. A pull request that touches the lane runs the `smoke` profile
-# (100 nodes, 3,000 pods, about ten minutes); the schedule runs `large-cluster`
-# (2,000 nodes, 60,000 pods, most of the 150-minute budget); a dispatch runs
-# the profile it names, `smoke` unless told otherwise. The `Resolve the
-# profile` step is the one place that mapping lives.
+# Two profiles run on their own. A pull request that touches the lane runs the
+# `smoke` profile (100 nodes, 3,000 pods, about ten minutes); the schedule runs
+# `large-cluster` (2,000 nodes, 60,000 pods, most of the 150-minute budget); a
+# dispatch runs the profile it names, `smoke` unless told otherwise, and is the
+# only way to run `smoke-heavy` (the smoke counts with padded pods). The
+# `Resolve the profile` step is the one place that mapping lives.
+#
+# A second job, `saturation`, sweeps the proxy's in-flight cap against a
+# number of concurrent callers (saturation.sh). It always seeds a cluster of
+# its own from the `smoke` profile, whatever the baseline job measures: a
+# caller's read has to finish inside a cell, and on `large-cluster` none does.
+# A pull request runs the small sweep, the schedule and a dispatch the full
+# one; tests/scale/kwok/README.md has the cells and the estimated durations.
 #
 # The pull-request trigger filters with `paths:` at the trigger, not in a
 # step: this is not a required check, so a run that never starts blocks
@@ -27,14 +35,23 @@ on:
       # The seeder reuses this package's object generator, so a change to the
       # shapes it emits changes what the lane measures.
       - "k8s-operator/internal/testing/fakeapiserver/**"
+      # The proxy is what both jobs measure, so a change to its code runs
+      # them: two jobs on the smoke profile, about five minutes of runner
+      # time for the baseline and an estimated seven for the small sweep,
+      # on pull requests that until now started neither. Its README, examples
+      # and tests' fixtures outside these paths do not.
+      - "k8s-api-proxy/pkg/**"
+      - "k8s-api-proxy/cmd/**"
+      - "k8s-api-proxy/go.mod"
+      - "k8s-api-proxy/go.sum"
       - ".github/workflows/scale-lane.yml"
-  #checkov:skip=CKV_GHA_7:One input, the profile, a choice between the two profile files; it reaches the steps through env, nothing is built from it and it is not interpolated into a shell
+  #checkov:skip=CKV_GHA_7:One input, the profile, a choice between the profile files; it reaches the steps through env, nothing is built from it and it is not interpolated into a shell
   workflow_dispatch:
     inputs:
       profile:
         description: The profile under tests/scale/kwok/profiles/ to seed and measure
         type: choice
-        options: [smoke, large-cluster]
+        options: [smoke, smoke-heavy, large-cluster]
         default: smoke
   schedule:
     # Off the hour, because GitHub queues on-the-hour crons behind everyone
@@ -204,6 +221,134 @@ jobs:
       # runner is torn down, and a self-hosted runner never is; a cluster left
       # behind holds its ports and the next `up` reports it as existing.
       # `down` exits 0 when there is nothing to delete.
+      - name: Delete the cluster
+        if: always()
+        run: ./tests/scale/kwok/kwok-cluster.sh down "$CLUSTER_NAME"
+
+  saturation:
+    name: Seed a smoke KWOK cluster and sweep the proxy's in-flight cap
+    # The same guard as the baseline job, for the same reason: a fork
+    # inherits the schedule, and nobody there reads the table.
+    if: github.repository == 'gke-labs/kube-agents'
+    # The baseline job's runner class, so the two tables come from the same
+    # kind of machine.
+    runs-on: ubuntu-latest
+    # About two minutes to create and seed the smoke cluster and one to build
+    # the proxy, then the sweep: the README's estimate for the full one is
+    # under half an hour. Twice the sum, because the estimate is not a bound:
+    # a cell that has to be stopped the hard way takes minutes, not seconds.
+    timeout-minutes: 60
+    env:
+      CLUSTER_NAME: saturation
+      PROFILE_DIR: tests/scale/kwok/profiles
+      # Always smoke. On a larger cluster one page read outlasts a cell, and
+      # saturation.sh's calibration step stops the sweep rather than print
+      # rows of zeros; tests/test_scale_lane_wiring.py holds this value.
+      PROFILE: smoke
+      # saturation.sh reads this variable for where it writes, so the
+      # artifact step uploads the directory the script wrote into. Gitignored;
+      # it holds the JSON, the table and one proxy log per cell, and the
+      # `-rows.jsonl` file when no record was built.
+      SATURATION_OUT_DIR: tests/scale/kwok/results
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # pull_request -> the small sweep, and the memory limit demanded
+      # (`cgroup`): a runner that cannot apply it fails the step in its first
+      # seconds, on the run somebody is watching. schedule and dispatch -> the
+      # full sweep with `auto`: a night on a runner that refuses the cgroup
+      # still yields rows, each marked with the mode it ran in.
+      - name: Resolve the sweep
+        id: sweep
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_SWEEP: small
+          PULL_REQUEST_LIMIT_MODE: cgroup
+          FULL_SWEEP: full
+          FULL_LIMIT_MODE: auto
+        run: |
+          case "$EVENT_NAME" in
+            pull_request) sweep="$PULL_REQUEST_SWEEP"; limit_mode="$PULL_REQUEST_LIMIT_MODE" ;;
+            *) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE" ;;
+          esac
+          if [ ! -f "${PROFILE_DIR}/${PROFILE}.json" ]; then
+            echo "::error::No profile file ${PROFILE_DIR}/${PROFILE}.json."
+            exit 1
+          fi
+          echo "Sweep: ${sweep}; memory limit mode: ${limit_mode}; profile: ${PROFILE}"
+          echo "sweep=${sweep}" >> "$GITHUB_OUTPUT"
+          echo "limit_mode=${limit_mode}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "k8s-operator/go.mod"
+          cache: true
+          # The seeder builds from k8s-operator, the proxy (saturation.sh
+          # builds it) from k8s-api-proxy.
+          cache-dependency-path: |
+            k8s-operator/go.sum
+            k8s-api-proxy/go.sum
+
+      # The baseline job's cache, restored and never saved from here: that
+      # job's scheduled run is the one writer.
+      - name: Read the kwok pins for the cache key
+        id: pins
+        run: echo "key=${RUNNER_OS}-$(./tests/scale/kwok/kwok-cluster.sh pins)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the kwokctl download cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.kwok/cache
+          key: ${{ steps.pins.outputs.key }}
+
+      - name: Install kwokctl and kwok
+        run: ./tests/scale/kwok/kwok-cluster.sh install-tools
+
+      - name: Create the cluster
+        run: ./tests/scale/kwok/kwok-cluster.sh up "$CLUSTER_NAME"
+
+      - name: Seed the cluster
+        run: |
+          kubeconfig="$(./tests/scale/kwok/kwok-cluster.sh kubeconfig "$CLUSTER_NAME")"
+          cd k8s-operator
+          go run ./cmd/kwok-seed \
+            --profile "${GITHUB_WORKSPACE}/${PROFILE_DIR}/${PROFILE}.json" \
+            --kubeconfig "$kubeconfig" \
+            --summary-out "${RUNNER_TEMP}/seed.json"
+
+      # Prints its table and appends it to the job summary itself.
+      # `exec`: believed, and not verified, that a cancelled or timed-out job
+      # signals only the step's shell and not its children; as that shell the
+      # script would get the signal and write the record and the table for
+      # the cells that finished. Without it, or if that is wrong, the rows
+      # file is still uploaded.
+      - name: Sweep the proxy's in-flight cap
+        env:
+          SATURATION_SWEEP: ${{ steps.sweep.outputs.sweep }}
+          SATURATION_MEMORY_LIMIT_MODE: ${{ steps.sweep.outputs.limit_mode }}
+        run: exec ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"
+
+      # always(): a sweep that stopped half way still leaves the proxy logs
+      # of the cells it ran, which are what explains the stop, and their rows:
+      # in the record and the table when the script reached its exit trap (a
+      # signal, or a cell that could not be measured), else, for a run killed
+      # outright or a record that did not build, in the rows file it appends
+      # to after every cell. An artifact of its own, not the baseline's: the
+      # two jobs do not share a directory.
+      - name: Upload the sweep
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scale-saturation-${{ steps.sweep.outputs.sweep || 'unresolved' }}-${{ github.run_id }}
+          path: ${{ env.SATURATION_OUT_DIR }}
+          if-no-files-found: error
+          retention-days: 30
+
+      # always(), as in the baseline job: `down` exits 0 when there is
+      # nothing to delete.
       - name: Delete the cluster
         if: always()
         run: ./tests/scale/kwok/kwok-cluster.sh down "$CLUSTER_NAME"

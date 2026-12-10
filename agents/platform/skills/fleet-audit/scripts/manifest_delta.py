@@ -105,6 +105,7 @@ DR_PARITY_FINDINGS_KEY = "findings"
 DR_PARITY_PAIRS_KEY = "pairs_evaluated"
 DR_PARITY_UNEVALUATED_KEY = "unevaluated"
 DR_PARITY_LIMITATIONS_KEY = "limitations"
+DR_PARITY_NOTES_KEY = "notes"
 DR_PARITY_QUOTA_SHORTFALLS_KEY = "quota_shortfalls"
 DR_PARITY_ALTERNATIVES_KEY = "recommended_alternatives"
 # Volatile keys on the advisory `dr_region_parity` report: command strings,
@@ -229,7 +230,9 @@ def _normalized_dr_parity(parity: object) -> object:
                     rows.append(finding)
             out[key] = sorted(rows, key=lambda r: json.dumps(r, sort_keys=True, default=str))
             continue
-        if key in (DR_PARITY_PAIRS_KEY, DR_PARITY_UNEVALUATED_KEY, DR_PARITY_LIMITATIONS_KEY) and isinstance(value, list):
+        if key in (DR_PARITY_PAIRS_KEY, DR_PARITY_UNEVALUATED_KEY, DR_PARITY_LIMITATIONS_KEY, DR_PARITY_NOTES_KEY) and isinstance(
+            value, list
+        ):
             out[key] = sorted(value, key=lambda r: json.dumps(r, sort_keys=True, default=str))
             continue
         out[key] = value
@@ -335,6 +338,15 @@ def read_record(audit_id: str, scratch_dir: str | os.PathLike | None = None) -> 
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    return usable_record(data, audit_id)
+
+
+def usable_record(data: object, audit_id: str) -> dict | None:
+    """`data` when it is a usable record of `audit_id`'s last scheduled run, else None.
+
+    The checks `read_record` applies to the scratch file, for a record read
+    from elsewhere: a profile run's carry (#7466).
+    """
     if not isinstance(data, dict) or data.get(RECORD_AUDIT_KEY) != audit_id:
         return None
     if not isinstance(data.get(RECORD_DIGEST_KEY), str) or not data[RECORD_DIGEST_KEY]:

@@ -142,6 +142,15 @@ The reply's answer is the deliverable. The harness writes `harness_report_plante
 `harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
 infrastructure. A plant a gateway standby refused is sent again once the tunnel finds the Lease
 holder; any other failure is not, as the report may already be kept. Inject transport only.
+Two optional lines grade a reply after a gateway restart (#8694). `opening:` takes the place of `report:`:
+the harness sends it as the conversation's first turn, an ask that files a card, and takes the report the gateway
+keeps for that card. `restart: gateway`, its only value, rolls the gateway's Deployment after the report is kept
+and waits until a new pod holds the Lease and the door answers; the harness writes `harness_gateway_restarted`.
+With `opening:`, no session pod may have run the conversation before the reply (the reply starts `/session` on a
+platform-default install), and `harness_planted_reply` is `completed` only when the reply pod's worker logged the
+attached report as well. A restart that does not complete, a kept report missing a fact, or a session pod already
+there is infrastructure. `report:` with `restart:` is refused: a planted report is never stored, so it cannot outlive
+the restart.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
@@ -494,7 +503,7 @@ published; its `required_patterns` and `forbidden_patterns` are regular expressi
 the text its phrases read under the same `scope`, without regard to case and with its line breaks
 kept, for a claim no substring binds, such as a check, a cluster and a severity on one findings row;
 `{cluster:<slot>}` is not expanded there and is refused), `forge_issue_state` (the state, labels and in-run comments of the issue the reply
-names, read from the forge), `pull_request_opened` (the remediation pull request the run opened,
+names, read from the forge), `planted_pull_cited` (the final message cites, by URL or `owner/repo#N`, the pull request the case's stack recorded under `cited` in its runner-side `state_file`, and none recorded under `forbidden`; a missing record is `status: "error"`), `pull_request_opened` (the remediation pull request the run opened,
 resolved through GitHub and required to be this run's rather than an earlier
 repetition's, unless the case sets `accepts_stream_pull_request` and runs on an audit stream, which also admits one an earlier run on its audit stream opened in the job's GitOps repository on that audit's remediation branch; `unchanged_paths` also fails one whose diff changes a listed path, `changed_paths_only` fails one whose diff changes any path matching none of its listed globs, `removed_paths` one that does not delete every listed path, and `content` asserts over the YAML or text in the files it adds, including whether an added PodDisruptionBudget lets the planted workload drain), `github_writes` (every pull request or branch under the agent's
 prefix written to the case's GitOps repository since the repetition started that

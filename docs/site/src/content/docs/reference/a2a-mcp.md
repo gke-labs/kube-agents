@@ -5,13 +5,13 @@ sidebar:
   order: 11
 ---
 
-The MCP server is a [Model Context Protocol](https://modelcontextprotocol.io) endpoint for one install, so an external coding agent or IDE host can talk to it. It is a console client of the install's message bus: it holds its own bus credential, `console-mcp`, and nothing else. On the bus it reads what the [A2A console](/kube-agents/reference/user-interfaces/#a2a-console) page reads and sends messages the way the page does, but it can't publish on the console's confirmation subject. It runs by default.
+The MCP server is a [Model Context Protocol](https://modelcontextprotocol.io) endpoint for one install, so an external coding agent or IDE host can talk to it. It is a console client of the install's message bus: it holds its own bus credential, `console-mcp`, and nothing else. On the bus it reads the task, directory and topic streams and sends messages through the A2A gateway's console door, but it can't publish on the door's confirmation subject. It runs by default.
 
 ## What the operator renders
 
 Unless the operator runs with `A2A_MCP_DOOR=false`, it renders beside the console server:
 
-- `<name>-a2a-mcp`: a Deployment running the MCP binary from the `a2a-console` image, a ClusterIP Service on port 8089, and the ServiceAccount of the same name;
+- `<name>-a2a-mcp`: a Deployment running the MCP binary from the `a2a-tools` image, a ClusterIP Service on port 8089, and the ServiceAccount of the same name;
 - `<name>-a2a-mcp-netpol`: a deny-all ingress NetworkPolicy on that pod, so the only way in is `kubectl port-forward`;
 - `<name>-a2a-mcp-token`: a Secret holding the bearer token callers present, minted once by the operator.
 
@@ -65,11 +65,11 @@ To rotate the token, write a new value into the Secret. The server reads the mou
 | `manage_session`    | Keeps the names of this server's conversations and sends the console's control turns: `list`, `new` and `delete` manage the names, and `session_on`, `session_off` and `help` send `/session`, `/session off` or `help` on a conversation and return the answer ([Conversations](#conversations)).                                                   |
 | `poll_events`       | Reads the card reports the gateway posted to a conversation since a cursor, waiting up to 60 s for a new one. `send_message` gathers a turn's card reports itself; this is for reports that come later.                                                                                                                                              |
 
-A message sent through `send_message` reaches the A2A gateway through its console door, the same path the A2A console's chat pane takes. The Planning Agent answers it or files kanban cards as for any chat message ([Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway)). Everything `inspect_pr` returns that a pull request's authors wrote is shown as data: fenced, capped on line boundaries with a count of what was cut, and introduced by a line saying it is the authors' content.
+A message sent through `send_message` reaches the A2A gateway through its console door. The Planning Agent answers it or files kanban cards as for any chat message ([Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway)). Everything `inspect_pr` returns that a pull request's authors wrote is shown as data: fenced, capped on line boundaries with a count of what was cut, and introduced by a line saying it is the authors' content.
 
 ### Sending a turn to an AgentProfile
 
-`send_message` can send a turn straight to an AgentProfile instead of the conversation's agent, as the A2A console can. `addressee` names the profile, for example `cluster`, as one token with no spaces, dots or wildcards. `parameters` is an object of string values holding the profile's task parameters, for `cluster` its `project`, `location` and `cluster`, and is refused without an `addressee`. An `addressee` is refused on a stop word, a bare `/feedback` or `/feedback summary`, and any `/session` text, a message after it included, since those are commands for the conversation rather than tasks. An addressed turn is a new task for the profile, never a session.
+`send_message` can send a turn straight to an AgentProfile instead of the conversation's agent. `addressee` names the profile, for example `cluster`, as one token with no spaces, dots or wildcards. `parameters` is an object of string values holding the profile's task parameters, for `cluster` its `project`, `location` and `cluster`, and is refused without an `addressee`. An `addressee` is refused on a stop word, a bare `/feedback` or `/feedback summary`, and any `/session` text, a message after it included, since those are commands for the conversation rather than tasks. An addressed turn is a new task for the profile, never a session.
 
 The gateway refuses an unknown profile, a tier the profile doesn't run at, or a target outside the install's scope, and its notice is the turn's answer. `read_topics` with `action: cards` lists the agent cards by profile. Otherwise the turn is answered from the profile's task, which the gateway names on its status line. A turn still running when the wait ends returns the task as `<profile>/<task-id>`, and `task_control` reads it under that reference, which always resolves. A bare id resolves only while this server still holds the task.
 
