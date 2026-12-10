@@ -588,14 +588,24 @@ MUTATIONS: list[Mutation] = [
         "reviewed -- until its model output publishes a branch or calls /v1/exec",
     ),
     Mutation(
-        "A3-report-vcs-read-table-ships-a-schedule",
+        "A3-report-vcs-read-table-lists-another-schedule",
         "agents/platform/scripts/credential_proxy.py",
-        ("REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})\n",
-         "REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({\"project-review\": \"project-planner\"})\n"),
+        ("    \"project-review-canary\": \"project-planner\",\n})\n",
+         "    \"project-review-canary\": \"project-planner\",\n    \"compliance-audit\": \"fleet-audit\",\n})\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
-        "list the schedule in the same release as the readers, to save one -- "
-        "so a rollback of the broker alone leaves a table entry the older "
-        "client and verifiers never shipped beside",
+        "give one more schedule's report credential the repository reads in "
+        "passing, to save a design review -- so a fleet audit reads every "
+        "managed repository though nothing decided it should",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"project-review\": \"project-planner\",\n",
+         "    \"project-review\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "move the review to another profile in the table and not the schedule "
+        "-- so the planner's own review is refused its reads and another "
+        "profile's run of that schedule gets them",
     ),
     Mutation(
         "A3-repo-read-credential-any-route",

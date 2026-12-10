@@ -4319,9 +4319,15 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # here, on its listed profile, keeps the audit-report routes alone. Reads
 # only: a listed schedule reaches no write, no ``/v1/exec`` and no relay, and
 # on a project repository the planner-only gate (project_read_refusal) still
-# decides. Empty, so nothing reaches these reads until a later release lists
-# a schedule, a release after the broker and client learn to read it.
-REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})
+# decides. It lists the project planner's weekly review and its canary
+# (#8281), each on the project-planner profile, and nothing else. An entry
+# lands at least one daily release after the readers (#8808), so a rollback of
+# the broker alone never leaves an entry the older client and verifiers never
+# shipped beside.
+REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
+    "project-review": "project-planner",
+    "project-review-canary": "project-planner",
+})
 
 
 def report_vcs_read_permits(task: Any, method: str, path: str) -> bool:

@@ -1,0 +1,2 @@
+change: "the project planner's weekly review reads the managed repositories"
+meets: "An install that renders the project-planner AgentProfile (`profiles.projectPlanner.enabled`). The credential broker's schedule table now lists the built-in `project-review` and `project-review-canary` schedules on that profile, so their runs' report credential also reaches the version-control read verbs: who am I, clone, issue and pull request list and view, branch view. Never a write, `/v1/exec` or a relay. Other schedules and profiles are unchanged."

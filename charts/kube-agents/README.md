@@ -1902,8 +1902,9 @@ control its spec. Its default tiers are `read`, so it is a delegate target of
 chat sessions, and `unattended`, which the weekly project review's schedule
 needs. `repositoryReads: true` gives its `read` tasks a credential for the
 version-control read verbs alone, and never a write. Set to `false`, the
-planner can read no repository and says so, as it does on a task at any
-other tier. The rendered field needs the
+planner can read no repository and says so. The weekly review's scheduled
+run reads through the broker's schedule table instead, which lists it on this
+profile for the same read verbs, never a write. The rendered field needs the
 current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
 refuses to render it over an older CRD.
 
