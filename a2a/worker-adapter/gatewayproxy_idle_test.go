@@ -1,6 +1,7 @@
 package workeradapter
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -82,5 +83,88 @@ func TestASteadyAnswerOutlastsTheIdleBound(t *testing.T) {
 func TestTheStreamIdleDefault(t *testing.T) {
 	if DefaultGatewayProxyStreamIdle != 120*time.Second {
 		t.Errorf("default %v, want 120s", DefaultGatewayProxyStreamIdle)
+	}
+}
+
+// timingLines waits briefly for n "model call" records and returns them: the
+// proxy logs a call's line once its handler returns, just after the client
+// has read the end.
+func timingLines(t *testing.T, sink *syncBuffer, n int) []map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		raw := sink.String()
+		var out []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+			var rec map[string]any
+			if json.Unmarshal([]byte(line), &rec) == nil && rec["msg"] == "gateway proxy: model call" {
+				out = append(out, rec)
+			}
+		}
+		if len(out) >= n || time.Now().After(deadline) {
+			return out
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestEachModelCallLogsItsTiming: every generation call logs one line with
+// its time to headers and first byte, its total, its bytes and whether the
+// idle bound cut it (#9058), with the model route as its path and nothing
+// from the query or the bodies. A token count logs no line.
+func TestEachModelCallLogsItsTiming(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(r.URL.Path, "silent") {
+			w.(http.Flusher).Flush()
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		_, _ = io.WriteString(w, sseChunk+sseFinish)
+	}))
+	t.Cleanup(up.Close)
+	sink := &syncBuffer{}
+	p, err := StartGatewayProxyWith(up.URL, slog.New(slog.NewJSONHandler(sink, nil)), GatewayProxyOptions{StreamIdle: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	client := &http.Client{Timeout: 10 * time.Second}
+	call := func(path string) {
+		resp, err := client.Post(p.URL+path, "application/json", strings.NewReader(`{"contents":"prompt-text"}`))
+		if err == nil {
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+	}
+	call("/v1beta/models/answers:streamGenerateContent?alt=sse&key=query-secret")
+	call("/v1beta/models/answers:countTokens")
+	call("/v1beta/models/silent:streamGenerateContent")
+
+	got := timingLines(t, sink, 2)
+	if len(got) != 2 {
+		t.Fatalf("logged %d model call lines, want 2 (none for the token count): %v", len(got), got)
+	}
+	ok, cut := got[0], got[1]
+	if ok["path"] != "/v1beta/models/answers:streamGenerateContent" || ok["status"] != float64(200) || ok["idleCut"] != false ||
+		ok["bytes"] != float64(len(sseChunk+sseFinish)) || ok["firstByteMs"].(float64) < 0 || ok["headersMs"].(float64) < 0 ||
+		ok["totalMs"].(float64) < ok["firstByteMs"].(float64) {
+		t.Errorf("the answered call logged %v", ok)
+	}
+	if cut["path"] != "/v1beta/models/silent:streamGenerateContent" || cut["idleCut"] != true || cut["firstByteMs"] != float64(-1) ||
+		cut["bytes"] != float64(0) || cut["totalMs"].(float64) < 300 {
+		t.Errorf("the cut call logged %v", cut)
+	}
+	all := sink.String()
+	for _, leak := range []string{"query-secret", "prompt-text", "hello"} {
+		if strings.Contains(all, leak) {
+			t.Errorf("the log carries %q: %s", leak, all)
+		}
 	}
 }

@@ -2,13 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"iter"
+	"time"
 
 	adkmodel "google.golang.org/adk/v2/model"
 
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/models"
 	_ "github.com/go-steer/core-agent/v3/pkg/models/gemini"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 )
 
 // newModel builds the turn's model; tests replace it.
@@ -44,7 +50,7 @@ func buildModel(ctx context.Context, name string, webSearch bool) (adkmodel.LLM,
 	if err != nil {
 		return nil, err
 	}
-	return sideCallsWithoutBuiltins{m}, nil
+	return cutRetry{sideCallsWithoutBuiltins{m}}, nil
 }
 
 // sideCallsWithoutBuiltins sends each side call, a one-shot request core-agent
@@ -69,6 +75,70 @@ func (m sideCallsWithoutBuiltins) GenerateContent(ctx context.Context, req *adkm
 func (m sideCallsWithoutBuiltins) WithoutBuiltins() adkmodel.LLM {
 	if wb, ok := m.LLM.(interface{ WithoutBuiltins() adkmodel.LLM }); ok {
 		return sideCallsWithoutBuiltins{wb.WithoutBuiltins()}
+	}
+	return m
+}
+
+// cutRetryBackoff is the pause before a cut call is sent again; a variable so
+// tests need not wait it out.
+var cutRetryBackoff = 2 * time.Second
+
+// cutRetry sends a streamed model call once more when its stream was cut
+// before it yielded anything (#9058). The worker's gateway proxy cuts an
+// answer that sends nothing for its idle bound, and the harness reads the cut
+// as an unexpected EOF; core-agent's own retry takes only a provider's
+// rate-limit or overload answer, so the turn failed. A call that yielded
+// nothing has handed the turn no text and no tool call, since a tool runs only
+// from a call's final response, so sending the same request again repeats
+// nothing. A call that yielded anything, or failed any other way, ends as it
+// did; and there is one retry, not a loop, so a model that is silent every
+// time still fails the turn, one idle bound later. Each retry writes one line
+// to stderr (coreagentwire.ModelCutRetryLogPrefix), which the worker logs.
+type cutRetry struct{ adkmodel.LLM }
+
+func (m cutRetry) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	if !stream {
+		return m.LLM.GenerateContent(ctx, req, stream)
+	}
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		start := time.Now()
+		yielded := false
+		var cut error
+		for resp, err := range m.LLM.GenerateContent(ctx, req, stream) {
+			if err != nil && !yielded && errors.Is(err, io.ErrUnexpectedEOF) && ctx.Err() == nil {
+				cut = err
+				break
+			}
+			yielded = true
+			if !yield(resp, err) {
+				return
+			}
+		}
+		if cut == nil {
+			return
+		}
+		fmt.Fprintf(refusalLog, "%s%d ms; retrying once\n", coreagentwire.ModelCutRetryLogPrefix, time.Since(start).Milliseconds())
+		t := time.NewTimer(cutRetryBackoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			yield(nil, cut)
+			return
+		case <-t.C:
+		}
+		for resp, err := range m.LLM.GenerateContent(ctx, req, stream) {
+			if !yield(resp, err) {
+				return
+			}
+		}
+	}
+}
+
+// WithoutBuiltins keeps core-agent's model-level unwrap reachable through
+// the wrapper.
+func (m cutRetry) WithoutBuiltins() adkmodel.LLM {
+	if wb, ok := m.LLM.(interface{ WithoutBuiltins() adkmodel.LLM }); ok {
+		return cutRetry{wb.WithoutBuiltins()}
 	}
 	return m
 }
