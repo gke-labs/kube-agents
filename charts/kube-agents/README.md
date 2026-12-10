@@ -738,8 +738,10 @@ model annotations, custom OpenAI-compatible model metadata, applied PR
 annotations, and the `status.usage` block behind the banner's totals and the
 feedback attachment). When `litellm.enabled` is also true, the chart renders
 `Secret/litellm-custom-model-keys` (preserving existing keys across upgrades via
-`lookup`) and grants the namespaced Role write-only `patch` on that single
-Secret so optional custom endpoint API keys never touch ConfigMaps. `webConsole.resources` is
+`lookup` and omitting `data` when empty so GitOps syncs do not wipe runtime
+keys) and grants the namespaced Role `patch` on that single Secret (note that
+Kubernetes `PATCH` returns the patched object, with no access to any other
+Secret) so optional custom endpoint API keys never touch ConfigMaps. `webConsole.resources` is
 sized to run under its requests, which is what GKE Autopilot without Pod
 bursting clamps the limits to; the console reads the memory limit the cluster
 admitted through the Downward API and sets its Go soft memory limit to nine

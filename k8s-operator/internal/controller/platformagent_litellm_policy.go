@@ -95,6 +95,12 @@ const (
 	minTCPPortNumber        = 1
 	maxTCPPortNumber        = 65535
 
+	// labelInferenceEndpointOptIn is required on any cross-namespace target
+	// before litellm-policy will open egress to an in-cluster custom model
+	// Service in that namespace.
+	labelInferenceEndpointOptIn = "kubeagents.x-k8s.io/inference-endpoint"
+	labelOptInTrue              = "true"
+
 	managedByHelm      = "Helm"
 	managedByKustomize = "kustomize"
 )
@@ -365,11 +371,24 @@ func litellmUpstreamEgressRule(agent *agentv1alpha1.PlatformAgent) *networkingv1
 	return rule
 }
 
+// blockedCustomEndpointNamespaces are system namespaces that a custom model
+// annotation may never open LiteLLM egress toward.
+var blockedCustomEndpointNamespaces = map[string]bool{
+	"kube-system":        true,
+	"kube-public":        true,
+	"kube-node-lease":    true,
+	"gke-system":         true,
+	"gke-managed-system": true,
+	"istio-system":       true,
+}
+
 // litellmCustomModelEgressRules derives scoped TCP egress rules from validated
 // Web Console custom-models annotations so LiteLLM can reach in-cluster
-// Services (<svc>.<ns>.svc[.cluster.local]) and literal private/VPC IPs
-// without opening broad RFC1918 egress. Blocked loopback, link-local, metadata,
-// multicast, and unspecified addresses are rejected by parseCustomModelsAnnotation.
+// Services (<svc>, <svc>.<ns>.svc[.cluster.local]) and literal private/VPC IPs
+// without opening broad RFC1918 egress. Cross-namespace Services require the
+// target namespace to carry kubeagents.x-k8s.io/inference-endpoint=true, and
+// system namespaces plus blocked loopback/link-local/metadata/multicast/unspecified
+// addresses are rejected.
 func litellmCustomModelEgressRules(agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyEgressRule {
 	raw := trimmedAnnotation(agent, customModelsAnnotation)
 	if raw == "" {
@@ -388,24 +407,24 @@ func litellmCustomModelEgressRules(agent *agentv1alpha1.PlatformAgent) []network
 		}
 		seen[key] = true
 		rules = append(rules, networkingv1.NetworkPolicyEgressRule{
-			Ports: []networkingv1.NetworkPolicyPort{tcpPort(int32(port))},
+			Ports: []networkingv1.NetworkPolicyPort{tcpPort(port)},
 			To:    []networkingv1.NetworkPolicyPeer{peer},
 		})
 	}
 	return rules
 }
 
-func customModelEgressPeer(apiBase string, targetPort int, defaultNamespace string) (networkingv1.NetworkPolicyPeer, int, string, bool) {
+func customModelEgressPeer(apiBase string, targetPort int, defaultNamespace string) (networkingv1.NetworkPolicyPeer, int32, string, bool) {
 	u, err := url.Parse(apiBase)
 	if err != nil || u.Hostname() == "" {
 		return networkingv1.NetworkPolicyPeer{}, 0, "", false
 	}
-	port := int(httpPort)
+	port := int32(httpPort)
 	if strings.EqualFold(u.Scheme, schemeHTTPS) {
-		port = int(httpsPort)
+		port = int32(httpsPort)
 	}
 	if rawPort := u.Port(); rawPort != "" {
-		var parsed int
+		var parsed int32
 		if _, err := fmt.Sscanf(rawPort, "%d", &parsed); err != nil || parsed < minTCPPortNumber || parsed > maxTCPPortNumber {
 			return networkingv1.NetworkPolicyPeer{}, 0, "", false
 		}
@@ -441,15 +460,22 @@ func customModelEgressPeer(apiBase string, targetPort int, defaultNamespace stri
 		ns = parts[1]
 	}
 	if ns != "" {
+		if blockedCustomEndpointNamespaces[ns] {
+			return networkingv1.NetworkPolicyPeer{}, 0, "", false
+		}
 		// When the Service translates to a different container targetPort,
 		// NetworkPolicy matches the post-DNAT pod port rather than the Service port.
 		if targetPort >= minTCPPortNumber && targetPort <= maxTCPPortNumber {
-			port = targetPort
+			port = int32(targetPort) // #nosec G115 -- bounds checked to [1, 65535]
+		}
+		matchLabels := map[string]string{labelMetadataName: ns}
+		if ns != defaultNamespace {
+			matchLabels[labelInferenceEndpointOptIn] = labelOptInTrue
 		}
 		key := fmt.Sprintf("ns:%s:%d", ns, port)
 		return networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{labelMetadataName: ns},
+				MatchLabels: matchLabels,
 			},
 		}, port, key, true
 	}

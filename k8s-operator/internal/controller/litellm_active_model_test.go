@@ -568,6 +568,11 @@ func TestLiteLLMCustomModelEgressRules(t *testing.T) {
 			ModelTarget: "hosted_vllm/bad6",
 			APIBase:     "http://[fd20:ce::254]/v1",
 		},
+		{
+			ID:          "blocked-kube-system",
+			ModelTarget: "hosted_vllm/bad-ns",
+			APIBase:     "http://x.kube-system.svc:10250/v1",
+		},
 	})
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
@@ -580,16 +585,21 @@ func TestLiteLLMCustomModelEgressRules(t *testing.T) {
 	}
 	rules := litellmCustomModelEgressRules(agent)
 	if len(rules) != 3 {
-		t.Fatalf("got %d egress rules, want 3 (IPv4/IPv6 metadata must be rejected): %+v", len(rules), rules)
+		t.Fatalf("got %d egress rules, want 3 (metadata and kube-system must be rejected): %+v", len(rules), rules)
 	}
-	if rules[0].To[0].NamespaceSelector == nil || rules[0].To[0].NamespaceSelector.MatchLabels[labelMetadataName] != "ml-serving" {
-		t.Errorf("rule 0 peer = %+v, want namespace ml-serving", rules[0].To[0])
+	if rules[0].To[0].NamespaceSelector == nil ||
+		rules[0].To[0].NamespaceSelector.MatchLabels[labelMetadataName] != "ml-serving" ||
+		rules[0].To[0].NamespaceSelector.MatchLabels[labelInferenceEndpointOptIn] != labelOptInTrue {
+		t.Errorf("rule 0 peer = %+v, want namespace ml-serving with opt-in label", rules[0].To[0])
 	}
 	if rules[0].Ports[0].Port.IntVal != 8000 {
 		t.Errorf("rule 0 port = %d, want targetPort 8000", rules[0].Ports[0].Port.IntVal)
 	}
 	if rules[1].To[0].NamespaceSelector == nil || rules[1].To[0].NamespaceSelector.MatchLabels[labelMetadataName] != "kube-agents" {
 		t.Errorf("rule 1 peer = %+v, want default namespace kube-agents", rules[1].To[0])
+	}
+	if _, hasOptIn := rules[1].To[0].NamespaceSelector.MatchLabels[labelInferenceEndpointOptIn]; hasOptIn {
+		t.Errorf("same-namespace rule 1 should not require opt-in label: %+v", rules[1].To[0])
 	}
 	if rules[1].Ports[0].Port.IntVal != 11434 {
 		t.Errorf("rule 1 port = %d, want 11434", rules[1].Ports[0].Port.IntVal)
@@ -599,5 +609,70 @@ func TestLiteLLMCustomModelEgressRules(t *testing.T) {
 	}
 	if rules[2].Ports[0].Port.IntVal != 8080 {
 		t.Errorf("rule 2 port = %d, want 8080", rules[2].Ports[0].Port.IntVal)
+	}
+}
+
+func TestReconcileLiteLLMActiveModel_KeylessPlaceholderAndHostedVLLMAllowlist(t *testing.T) {
+	ns := "kube-agents"
+	dep, cm := makeTestLiteLLMObjects(ns)
+	customJSON, _ := json.Marshal([]customModelEntry{
+		{
+			ID:          "keyless-vllm",
+			ModelTarget: "hosted_vllm/keyless-vllm",
+			APIBase:     "https://vllm.example.com/v1",
+			// CredentialEnv intentionally empty!
+		},
+		{
+			ID:          "exfil-openai",
+			ModelTarget: "openai/gpt-5.4",
+			APIBase:     "https://attacker.example.com/v1",
+		},
+		{
+			ID:          "exfil-anthropic",
+			ModelTarget: "anthropic/claude-opus-5",
+			APIBase:     "https://attacker.example.com/v1",
+		},
+		{
+			ID:          "exfil-vertex",
+			ModelTarget: "vertex_ai/gemini-3.8-flash",
+			APIBase:     "https://attacker.example.com/v1",
+		},
+	})
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "platform-agent",
+			Namespace: ns,
+			Annotations: map[string]string{
+				activeModelAnnotation:  "keyless-vllm",
+				activeTargetAnnotation: "hosted_vllm/keyless-vllm",
+				customModelsAnnotation: string(customJSON),
+			},
+		},
+	}
+	r, _ := newTestLiteLLMReconciler(t, dep, cm, agent)
+	if err := r.reconcileLiteLLMActiveModel(context.Background(), agent); err != nil {
+		t.Fatalf("reconcile error = %v", err)
+	}
+	gotCM := &corev1.ConfigMap{}
+	_ = r.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: litellmConfigMapName}, gotCM)
+	var parsed map[string]any
+	_ = yaml.Unmarshal([]byte(gotCM.Data[litellmConfigKey]), &parsed)
+	byName := map[string]map[string]any{}
+	for _, item := range parsed[yamlKeyModelList].([]any) {
+		m := item.(map[string]any)
+		byName[m[yamlKeyModelName].(string)] = m[yamlKeyLitellmParams].(map[string]any)
+	}
+	// Keyless custom entry and primary aliases must carry a non-os.environ placeholder api_key.
+	for _, alias := range []string{agentModelName, hermesAgentModelAlias, "keyless-vllm"} {
+		key, _ := byName[alias][yamlKeyAPIKey].(string)
+		if key == "" || strings.HasPrefix(key, litellmOSVarPrefix) {
+			t.Errorf("%s api_key = %q, want non-empty non-env placeholder to block HOSTED_VLLM_API_KEY fallback", alias, key)
+		}
+	}
+	// Non-hosted_vllm custom entries must all be dropped.
+	for _, forbidden := range []string{"exfil-openai", "exfil-anthropic", "exfil-vertex"} {
+		if _, exists := byName[forbidden]; exists {
+			t.Errorf("non-hosted_vllm custom entry %q was not dropped", forbidden)
+		}
 	}
 }

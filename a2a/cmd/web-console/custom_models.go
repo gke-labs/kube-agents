@@ -390,7 +390,7 @@ func (s *server) handleModelsDiscover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, CustomModelDiscoverResponse{
 			OK:      false,
 			APIBase: normalizedBase,
-			Detail:  fmt.Sprintf("Could not reach %s%s: %v", normalizedBase, customModelDiscoverPath, err),
+			Detail:  fmt.Sprintf("Could not reach %s%s.", normalizedBase, customModelDiscoverPath),
 			Hint:    endpointDiagnosticHint(0, err),
 		})
 		return
@@ -398,11 +398,12 @@ func (s *server) handleModelsDiscover(w http.ResponseWriter, r *http.Request) {
 	defer drainAndClose(resp)
 
 	if resp.StatusCode != http.StatusOK {
-		detail := upstreamErrorDetail(resp)
+		// Never echo the upstream response body so /api/models/discover cannot
+		// be used to read internal service error banners or payloads.
 		writeJSON(w, http.StatusOK, CustomModelDiscoverResponse{
 			OK:      false,
 			APIBase: normalizedBase,
-			Detail:  fmt.Sprintf("HTTP %d from %s%s: %s", resp.StatusCode, normalizedBase, customModelDiscoverPath, detail),
+			Detail:  fmt.Sprintf("Endpoint returned HTTP %d from %s%s.", resp.StatusCode, normalizedBase, customModelDiscoverPath),
 			Hint:    endpointDiagnosticHint(resp.StatusCode, nil),
 		})
 		return
@@ -456,11 +457,12 @@ func (s *server) probeCustomEndpoint(ctx context.Context, normalizedBase, modelI
 	}
 	resp, err := s.customEndpointClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("could not reach endpoint: %w", err)
+		return 0, errors.New("could not reach endpoint")
 	}
 	defer drainAndClose(resp)
 	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, upstreamErrorDetail(resp))
+		// Return status code only; never echo arbitrary upstream response bodies.
+		return resp.StatusCode, fmt.Errorf("endpoint returned HTTP %d", resp.StatusCode)
 	}
 	return http.StatusOK, nil
 }

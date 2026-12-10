@@ -153,7 +153,7 @@ func TestHandleModelsDiscover(t *testing.T) {
 		t.Errorf("unexpected discover response: %+v", disc)
 	}
 
-	// 2. 401 returns clear auth hint.
+	// 2. 401 returns clear auth hint and must NOT echo upstream body.
 	req401 := httptest.NewRequest(http.MethodPost, "/api/models/discover", strings.NewReader(`{"api_base":"http://10.20.0.5:8000/auth"}`))
 	req401.Host = "localhost:8080"
 	req401.Header.Set("Content-Type", "application/json")
@@ -164,6 +164,9 @@ func TestHandleModelsDiscover(t *testing.T) {
 	_ = json.Unmarshal(rec401.Body.Bytes(), &disc401)
 	if disc401.OK || !strings.Contains(disc401.Hint, "401/403") {
 		t.Errorf("expected 401/403 auth hint, got: %+v", disc401)
+	}
+	if strings.Contains(rec401.Body.String(), "invalid token") {
+		t.Errorf("discover error echoed upstream body: %s", rec401.Body.String())
 	}
 
 	// 3. SSRF address rejected with HTTP 400.

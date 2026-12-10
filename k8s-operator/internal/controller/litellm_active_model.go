@@ -53,7 +53,12 @@ const (
 
 	// customModelKeysSecretName is the dedicated Secret holding optional API
 	// keys for custom OpenAI-compatible endpoints registered from the Web Console.
-	customModelKeysSecretName = "litellm-custom-model-keys"
+	customModelKeysSecretName = "litellm-custom-model-keys" // #nosec G101 -- Kubernetes Secret resource name, not a credential
+
+	// customModelKeylessPlaceholder is written as a literal api_key on
+	// key-less hosted_vllm entries so LiteLLM never falls back to the
+	// install-wide HOSTED_VLLM_API_KEY environment variable.
+	customModelKeylessPlaceholder = "no-key" // #nosec G101 -- intentional non-secret placeholder preventing env fallback
 
 	// hermesAgentModelAlias is the secondary LiteLLM alias kept in lockstep
 	// with agentModelName ("model-default").
@@ -105,6 +110,7 @@ const (
 	providerPrefixAnthropic         = "anthropic/"
 	providerPrefixSAP               = "sap/"
 	providerPrefixOpenRouter        = "openrouter/"
+	providerPrefixHostedVLLM        = "hosted_vllm/"
 	claudeModelNamePrefix           = "claude-"
 	vertexAnthropicPublishersPrefix = "publishers/anthropic/models/claude-"
 	sapAnthropicPrefix              = "anthropic--"
@@ -376,7 +382,9 @@ func parseCustomModelsAnnotation(raw string) ([]customModelEntry, error) {
 		e.ModelTarget = strings.TrimSpace(e.ModelTarget)
 		e.APIBase = strings.TrimRight(strings.TrimSpace(e.APIBase), "/")
 		e.CredentialEnv = strings.TrimSpace(e.CredentialEnv)
-		if !validActiveModelToken.MatchString(e.ID) || isReservedModelAlias(e.ID) || !validActiveModelTarget(e.ModelTarget) || !validCustomModelAPIBase(e.APIBase) {
+		if !validActiveModelToken.MatchString(e.ID) || isReservedModelAlias(e.ID) ||
+			!validActiveModelTarget(e.ModelTarget) || !strings.HasPrefix(e.ModelTarget, providerPrefixHostedVLLM) ||
+			!validCustomModelAPIBase(e.APIBase) {
 			continue
 		}
 		if e.TargetPort != 0 && (e.TargetPort < minTCPPortNumber || e.TargetPort > maxTCPPortNumber) {
@@ -542,12 +550,14 @@ func upsertCustomModelEntry(entries *[]map[string]any, cm customModelEntry) bool
 	if isReservedModelAlias(cm.ID) {
 		return false
 	}
+	apiKeyValue := customModelKeylessPlaceholder
+	if cm.CredentialEnv != "" {
+		apiKeyValue = litellmOSVarPrefix + cm.CredentialEnv
+	}
 	desiredParams := map[string]any{
 		yamlKeyModel:   cm.ModelTarget,
 		yamlKeyAPIBase: cm.APIBase,
-	}
-	if cm.CredentialEnv != "" {
-		desiredParams[yamlKeyAPIKey] = litellmOSVarPrefix + cm.CredentialEnv
+		yamlKeyAPIKey:  apiKeyValue,
 	}
 
 	for _, entry := range *entries {
@@ -556,6 +566,12 @@ func upsertCustomModelEntry(entries *[]map[string]any, cm customModelEntry) bool
 			continue
 		}
 		params, _ := entry[yamlKeyLitellmParams].(map[string]any)
+		// Never overwrite an existing non-hosted_vllm built-in model entry.
+		if params != nil {
+			if existingModel, _ := params[yamlKeyModel].(string); existingModel != "" && !strings.HasPrefix(existingModel, providerPrefixHostedVLLM) {
+				return false
+			}
+		}
 		if params == nil {
 			params = map[string]any{}
 			entry[yamlKeyLitellmParams] = params
@@ -569,13 +585,8 @@ func upsertCustomModelEntry(entries *[]map[string]any, cm customModelEntry) bool
 			params[yamlKeyAPIBase] = desiredParams[yamlKeyAPIBase]
 			changed = true
 		}
-		if desiredKey, ok := desiredParams[yamlKeyAPIKey]; ok {
-			if params[yamlKeyAPIKey] != desiredKey {
-				params[yamlKeyAPIKey] = desiredKey
-				changed = true
-			}
-		} else if _, hadKey := params[yamlKeyAPIKey]; hadKey {
-			delete(params, yamlKeyAPIKey)
+		if params[yamlKeyAPIKey] != desiredParams[yamlKeyAPIKey] {
+			params[yamlKeyAPIKey] = desiredParams[yamlKeyAPIKey]
 			changed = true
 		}
 		return changed
@@ -591,13 +602,14 @@ func upsertCustomModelEntry(entries *[]map[string]any, cm customModelEntry) bool
 func findSourceLitellmParams(entries []map[string]any, activeTarget string, customModels []customModelEntry) map[string]any {
 	for _, cm := range customModels {
 		if cm.ModelTarget == activeTarget {
-			p := map[string]any{
-				yamlKeyAPIBase: cm.APIBase,
-			}
+			apiKeyValue := customModelKeylessPlaceholder
 			if cm.CredentialEnv != "" {
-				p[yamlKeyAPIKey] = litellmOSVarPrefix + cm.CredentialEnv
+				apiKeyValue = litellmOSVarPrefix + cm.CredentialEnv
 			}
-			return p
+			return map[string]any{
+				yamlKeyAPIBase: cm.APIBase,
+				yamlKeyAPIKey:  apiKeyValue,
+			}
 		}
 	}
 	for _, entry := range entries {
