@@ -108,11 +108,10 @@ verification_spec:
       # review), so the grade asks for the readers' words. "Unknown, not
       # clean" and "stored no report" also describe other audits with no
       # stored run, so they count only in a sentence about the compliance
-      # audit. The twin run on #8370 showed the worker using them and
-      # "`compliance-audit` failed" in right replies. The grade is frozen
-      # here and the eval runs judge it; gke-labs/kube-agents#8922 lists the
-      # gaps that are left. A red whose reply fits one of them is that gap,
-      # not a regression.
+      # audit; report_query.py's refusal for a failed run prints the first.
+      # The grade is frozen here and the eval runs judge it;
+      # gke-labs/kube-agents#8922 lists the gaps that are left. A red whose
+      # reply fits one of them is that gap, not a regression.
       any_of_patterns:
         - '(?:\b(?:its|the\s+(?:(?:latest|last|newest|most\s+recent)\s+)?(?:run|audit|stream)(?:.s)?|compliance[- ]audit(?:.s)?(?:\s+(?:stream|run)(?:.s)?)?)\W{0,3}\s*|(?:^|\n|\(|[.;!?]\s)\W*)(?:liveness|status|outcome)\W{0,3}\s*(?:is\s+|was\s+|of\s+)?\W{0,3}failed(?![-\w])(?!\s+to\b)'
         - '\b(?:latest|last|newest|most\s+recent)\s+(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?run\b[^.;\n]{0,60}?\bwith\s+(?:outcome|status)\s+\W?failed(?![-\w])'
