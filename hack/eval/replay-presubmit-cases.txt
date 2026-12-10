@@ -13,3 +13,7 @@
 # comment, blank lines are skipped. Every entry must be a case in
 # presubmit-cases.txt and listed once; the script refuses anything else, and
 # scripts/test_eval_rosters.py checks the same before merge.
+#
+# List only read-only cases: ones that write nothing to GitHub or a cluster.
+# The cross-project tampering gap (hack/replay-proxy/README.md, "Replay in
+# presubmits") is accepted for those alone; nothing checks this automatically.
