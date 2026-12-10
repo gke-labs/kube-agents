@@ -17,6 +17,13 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+// placeTriesPerServer is how many consecutive attempts placeWatcher makes on
+// each server before moving to the next: holding the dialed server fixed
+// across consecutive consumer creations breaks period-3 lockstep with a
+// round-robin meta leader while still moving on if one server cannot host a
+// consumer.
+const placeTriesPerServer = 6
+
 // placedWatcher is a task watcher started on one server of a three-server
 // bus, with its consumer's pull pending on the server named holder.
 type placedWatcher struct {
@@ -30,15 +37,20 @@ type shutdownWatchResult struct {
 	err error
 }
 
-// placeWatcher starts a watcher for session on each server in turn until its
-// consumer, which has one replica placed by the bus, lands on the pod's own
-// server (own) or on another one (!own), and returns once the watcher's pull
-// is pending there: the server sends its shutdown notice to pending pulls
-// only.
+// placeWatcher starts a watcher for session on each server in turn, trying
+// each server placeTriesPerServer consecutive times, until its consumer,
+// which has one replica placed by the bus, lands on the pod's own server
+// (own) or on another one (!own), and returns once the watcher's pull is
+// pending there: the server sends its shutdown notice to pending pulls only.
 func placeWatcher(t *testing.T, servers []*server.Server, session string, own bool) placedWatcher {
 	t.Helper()
 	name := lib.SessionConsumerName(session, lib.SessionConsumerOrigin)
-	tries := append(append(append([]*server.Server{}, servers...), servers...), servers...)
+	var tries []*server.Server
+	for _, s := range servers {
+		for range placeTriesPerServer {
+			tries = append(tries, s)
+		}
+	}
 	for _, s := range tries {
 		nc, err := nats.Connect(s.ClientURL(), nats.MaxReconnects(-1))
 		if err != nil {
