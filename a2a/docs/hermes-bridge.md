@@ -879,7 +879,9 @@ a status message is the bridge's own text. There are two passes:
      and a key naming a Secret object (`existingSecret`, `imagePullSecret`) do not, so a Secret's
      name is never tracked. Neither is a value with a space in it (`14 bytes` in
      `kubectl describe secret`, a phrase after a label), nor what the auth-scheme, password-file
-     and YAML-block rules catch, so an image digest is not.
+     and YAML-block rules catch on one line, so an image digest is not. A credential after an auth
+     scheme word wrapped past its line is tracked joined when it is token-shaped, and so is each
+     prefixed token in it.
 
    A value under 8 bytes is not tracked. Each pool has a fixed reserve: Secret data 384 entries
    and 768 KiB, shape-caught values 128 entries and 256 KiB. Each tool result has an allowance in
@@ -902,7 +904,11 @@ a status message is the bridge's own text. There are two passes:
    base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
    joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
    token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
-   are read as more of the value, and so is the lone word after them.
+   are read as more of the value, and so is the lone word after them. A credential after an auth
+   scheme word (`Bearer`, `Basic` and the others the scheme-word rule names) is joined the same
+   way (`scrubWrappedAuthSchemeCredentials`): after an authorization key, whatever its shape, as the
+   key's own rule takes it; elsewhere judged joined as the scheme-word rule judges one, with plain
+   words after `Bearer` or `Basic` read as prose.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the

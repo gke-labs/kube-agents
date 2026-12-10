@@ -91,6 +91,7 @@ export REQUIRED_RELEASE_IMAGES=(
   "persona-fleet-audit"
   "persona-helpers"
   "persona-helpers-cluster"
+  "persona-project-planner"
   "tools-leeway"
   "a2a-authcallout"
   "a2a-verifier"

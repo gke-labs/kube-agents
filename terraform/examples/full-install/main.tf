@@ -211,8 +211,44 @@ locals {
         local.github_org != "" ? { org = local.github_org } : {},
         var.github_repo != "" ? { gitRepo = var.github_repo } : {}
       )
-    } : {}
+    } : {},
+    var.billing_export != null ? { billingExport = local.billing_export_setting } : {}
   )
+
+  # The billing export queries, from the one input: the CR's setting here, and
+  # the tables whose datasets get the read role in module.kube_agents_iam. The
+  # setting's optional keys are left out when unset, so the CRD's own rules
+  # (a view needs both viewSources and partitionColumn) read what was written.
+  billing_export_tables = var.billing_export == null ? [] : concat(
+    [var.billing_export.standard_table],
+    var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table],
+  )
+  billing_export_table_values = [
+    for table in local.billing_export_tables : merge(
+      { table = table.table },
+      length(table.view_sources) > 0 ? { viewSources = table.view_sources } : {},
+      table.partition_column != null ? { partitionColumn = table.partition_column } : {},
+    )
+  ]
+  billing_export_setting = var.billing_export == null ? null : merge(
+    {
+      jobProject             = var.billing_export.job_project
+      location               = var.billing_export.location
+      standardTable          = local.billing_export_table_values[0]
+      maxBytesBilledPerQuery = var.billing_export.max_bytes_billed_per_query
+      maxBytesBilledPerDay   = var.billing_export.max_bytes_billed_per_day
+    },
+    var.billing_export.detailed_table != null ? { detailedTable = local.billing_export_table_values[1] } : {},
+    var.billing_export.acknowledge_whole_account ? { acknowledgeWholeAccount = true } : {},
+  )
+  billing_export_iam = var.billing_export == null ? null : {
+    job_project = var.billing_export.job_project
+    # The tables the setting names, and not a view's sources: the identity is
+    # bound on the view's dataset alone, and BigQuery's authorised views read
+    # the sources.
+    tables                 = distinct([for table in local.billing_export_tables : table.table])
+    manage_iam_in_projects = var.billing_export.manage_iam_in_projects
+  }
 
   required_apis = toset(concat(local.base_apis, local.pubsub_apis, local.chat_apis, local.scope_apis, local.selector_apis))
 
@@ -433,13 +469,13 @@ locals {
 # A warning rather than a precondition: setting image_registry without
 # third_party_image_registry is a valid configuration if the operator only
 # intends to mirror first-party images. But third-party images (cert-manager,
-# LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook)
+# LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight)
 # will remain on upstream public registries. On restricted or air-gapped clusters,
 # operators must be informed so deployments do not fail on ImagePullBackOff.
 check "unmirrored_third_party_images" {
   assert {
     condition     = trimsuffix(var.image_registry, "/") == "" || local.third_party_registry != ""
-    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
+    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
   }
 }
 
@@ -644,7 +680,10 @@ module "kube_agents_iam" {
   # Beside the permission set, not in it: the one-permission calendar-mode
   # advice role, off unless asked for.
   calendar_mode_advice_enabled = var.enable_calendar_mode_advice
-  scope                        = var.scope
+  # Beside the permission set as well: the billing export queries' two custom
+  # roles, none unless the input is set.
+  billing_export = local.billing_export_iam
+  scope          = var.scope
   # The scoped service account pool, derived in the module from the same
   # scope object: armed by the switch alone, never by the scope.
   scoped_pool_enabled      = var.scoped_pool_enabled
