@@ -50,12 +50,22 @@ type nodeMetadataRedaction struct {
 
 type nodeMetadataRedactionKey struct{}
 
-// rewriteNodeMetadataRequest asks for a body the redaction can read: JSON, without a content
-// encoding other than gzip. A Table or PartialObjectMetadata the caller asked for is JSON and
-// kept; anything else becomes plain JSON, which a custom resource is served as anyway.
+// rewriteNodeMetadataRequest asks for a body the redaction can read: JSON, with no content
+// encoding. The caller keeps the view it asked for (a Table, PartialObjectMetadata or the
+// object itself), in its JSON form whatever form the caller named; a custom resource is served
+// as JSON anyway.
 func rewriteNodeMetadataRequest(h http.Header, info *request.RequestInfo) *nodeMetadataRedaction {
 	h.Del(headerAcceptEncoding)
-	if callerSecretView(strings.Join(h.Values(headerAccept), ",")) == viewObject {
+	switch callerSecretView(strings.Join(h.Values(headerAccept), ",")) {
+	case viewTable:
+		h.Set(headerAccept, acceptTable)
+	case viewPartial:
+		if info.Verb == verbList || info.Verb == verbDeleteCollection {
+			h.Set(headerAccept, acceptPartialLst)
+		} else {
+			h.Set(headerAccept, acceptPartial)
+		}
+	default:
 		h.Set(headerAccept, contentTypeJSON)
 	}
 	return &nodeMetadataRedaction{verb: info.Verb}

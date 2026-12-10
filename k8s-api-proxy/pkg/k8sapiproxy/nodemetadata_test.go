@@ -263,8 +263,10 @@ func TestRewriteNodeMetadataRequest(t *testing.T) {
 		"application/yaml":                    contentTypeJSON,
 		"application/vnd.kubernetes.protobuf": contentTypeJSON,
 		"":                                    contentTypeJSON,
-		acceptTable + ",application/json":     acceptTable + ",application/json",
+		acceptTable + ",application/json":     acceptTable,
 		acceptPartial:                         acceptPartial,
+		"application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;g=meta.k8s.io;v=v1": acceptPartial,
+		"application/vnd.kubernetes.protobuf;as=Table;g=meta.k8s.io;v=v1":                 acceptTable,
 	} {
 		h := http.Header{headerAcceptEncoding: {encodingGzip}}
 		if accept != "" {

@@ -3,7 +3,8 @@
 The Kubernetes API proxy for the agent sandbox and A2A session pods (`<agent>-kube-proxy` deployment). Each caller's
 `kubectl` talks to it over cluster-routed URLs (`/clusters/<cluster-id>/...` by default, without `--upstream-url`), and the proxy
 authenticates the caller (a `CallerAuthenticator`; the binary defaults to `pkg/tokenreview`), applies a per-request policy
-(`pkg/k8sapiproxy/policy.go`), redacts Secret values (`pkg/k8sapiproxy/secrets.go`), removes the
+(`pkg/k8sapiproxy/policy.go`), redacts Secret values (`pkg/k8sapiproxy/secrets.go`) and Config Connector node metadata values
+(`pkg/k8sapiproxy/nodemetadata.go`), removes the
 caller's credentials (including a bearer token in `Sec-WebSocket-Protocol`), impersonation,
 `Audit-ID` and `Connection`-named headers (`pkg/k8sapiproxy/headers.go`), forwards the request to
 the cluster's API server through `pkg/upstream` with credentials the sandbox never holds, and emits
@@ -203,7 +204,8 @@ paths. `read-only-dry-run`, the default and the mode kube-agents runs, also perm
 stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt in),
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
-since even a dry-run patch can reveal a value. Redaction covers what the Secrets API returns, not
+since even a dry-run patch can reveal a value. For the same reason, `update` and `patch` on
+Config Connector `containerclusters` and `containernodepools` are refused too. Redaction covers what the Secrets API returns, not
 what a workload prints: in `read-write`, a pod that echoes a Secret exposes it through its log.
 To redact, the handler asks the API server for a Secret's metadata only (or the `Table` kubectl
 requests), then rebuilds the Secret the caller asked for with each value replaced by base64 of
@@ -228,7 +230,7 @@ in-flight resource `GET` and `LIST` requests without post-flight storage across 
 (`sessionAffinity`); invalidation is per replica, so a shared `CacheStore` alone keeps stale entries.
 Health and metrics discovery paths (`/healthz`, `/livez`, `/readyz`, `/metrics`), watches,
 subresources, and dry-run writes are never cached. Concurrent cache misses coalesce into one
-upstream request, `Secret` payloads are redacted before cache storage, non-dry-run mutations and
+upstream request, `Secret` payloads and Config Connector node metadata are redacted before cache storage, non-dry-run mutations and
 `401`/`403` responses invalidate the affected resource scope, and responses carry RFC 9211
 `Cache-Status` and `Age` headers while honoring RFC 9111 `Cache-Control` directives. Cache lookups,
 evictions, byte size, and entry count are exported on the metrics listener as

@@ -320,6 +320,9 @@ type Policy struct {
 	// a Secret of type kubernetes.io/service-account-token, which the token controller fills
 	// with a long-lived token for the ServiceAccount it names, and read it back. Evaluate does
 	// not read request bodies, so it cannot refuse that create.
+	//
+	// It also switches on the Config Connector node metadata redaction (nodemetadata.go), and
+	// the refusal of update and patch on those objects, for the same reasons.
 	RedactSecrets bool
 	// AllowUpgradeSubresources permits exec, attach, portforward and proxy in ModeReadWrite.
 	// Policy ignores this field in the read-only modes and when DenyStreaming is true.
