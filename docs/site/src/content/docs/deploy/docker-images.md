@@ -138,7 +138,7 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
-| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages. |
+| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages, and deploy/sandbox/Dockerfile (yq-builder stage). |
 | `python` | `docker.io/library/python` | `3.14-slim` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
 | `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages. |
 | `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
@@ -423,6 +423,21 @@ is frozen at whichever patch it was copied at, and the builder stages run with `
 A later bump of the `go` directive in `k8s-operator/go.mod` past that patch therefore fails the
 rebuild instead of downloading a toolchain: re-mirror, or pass a patch-pinned `GOLANG_VERSION` on
 the same `make` command, for a tag that the mirror holds.
+
+`make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
+The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
+the builder image and not the Go of an upstream release. That stage downloads the source archive
+of the pinned `yq` tag from `github.com`, which redirects to `codeload.github.com`, and checks it
+against a SHA-256 digest in the Dockerfile. It downloads the Go modules of `yq` from
+`proxy.golang.org` and checks each against the `go.sum` file of that source. It does not read the
+Go checksum database.
+
+The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
+Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
+`GOLANG_VERSION` at or above it. The other tools of the image are release downloads: `kubectl` from
+`dl.k8s.io`, `helm` from `get.helm.sh`, and `leeway` and `tofu` from `github.com` release assets, which redirect to
+`release-assets.githubusercontent.com`. The build also reads the Debian package archive and PyPI.
+The build needs BuildKit, which is the default builder of current Docker.
 
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge

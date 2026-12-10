@@ -24,9 +24,18 @@
 # `command -v python3` and refuses the environment without it), so a Python is
 # not optional here. Taking one that is already in the inventory costs nothing
 # and adds no new upstream to mirror.
+#
+# The golang pair is the builder of the yq-builder stage below, the same pin
+# the other Go builder stages of the repository take. Nothing of that stage
+# ships but the one binary it compiles.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim
-FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}
+ARG GOLANG_IMAGE=golang
+ARG GOLANG_VERSION=1.27-alpine
+# `base` is the start of the image: the python base and the apt layer. The
+# image itself continues from it at the last FROM of this file; the yq-source
+# stage branches off it for its curl and ships nothing.
+FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS base
 
 # No bytecode caches from any process the container's own environment reaches,
 # which is every `kubectl exec`, and those run as root (#3047). The image trees
@@ -97,6 +106,78 @@ RUN apt-get update && \
       wget && \
     rm -rf /var/lib/apt/lists/*
 
+# yq is compiled here from its source and not downloaded as a release binary. A
+# release binary carries the Go standard library of the day upstream built it,
+# and a scanner reports that library's CVEs for /usr/local/bin/yq until
+# upstream builds a new release: 4.54.3 was built with Go 1.27.3, and no yq
+# release had a later Go when this stage was written. Compiled here, the binary
+# has the Go of the builder image that the rest of the repository builds with.
+#
+# The source is the archive GitHub serves for the release tag, checked against
+# YQ_SOURCE_SHA256, so a tag that moves or an archive that changes fails the
+# build. A version bump moves that one hash (the sha256 of
+# https://github.com/mikefarah/yq/archive/refs/tags/v<version>.tar.gz); there is
+# none per architecture, because one source builds both. GitHub makes that
+# archive from the tag and publishes no checksum for it; scripts/tool_pin_report.py
+# computes the hash for a bump. The fetch runs on `base` because that stage has
+# curl and the builder image does not.
+#
+# tests/test_sandbox_yq_from_source.py holds the shape of the two stages and of
+# the COPY that ships the binary.
+FROM base AS yq-source
+ARG YQ_VERSION=4.54.3
+ARG YQ_SOURCE_SHA256=93143d49b2a3bd6cb723477f585366b29f70c636af4653191d61b49b0c47de7f
+RUN curl -sSLf --retry 8 --retry-all-errors -o /tmp/yq-source.tar.gz "https://github.com/mikefarah/yq/archive/refs/tags/v${YQ_VERSION}.tar.gz" && \
+    echo "${YQ_SOURCE_SHA256}  /tmp/yq-source.tar.gz" | sha256sum -c - && \
+    mkdir -p /src/yq && \
+    tar -xzf /tmp/yq-source.tar.gz --no-same-owner --strip-components=1 -C /src/yq && \
+    rm -f /tmp/yq-source.tar.gz
+
+# $BUILDPLATFORM keeps the Go toolchain native on the build host; it
+# cross-compiles to TARGETARCH, as the builder stages of deploy/docker/Dockerfile
+# do.
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS yq-builder
+# The official golang image sets this already; repeated so a substituted
+# GOLANG_IMAGE cannot reintroduce GOTOOLCHAIN=auto, under which the build
+# would download a toolchain the pin does not name (#1138).
+ENV GOTOOLCHAIN=local
+ARG TARGETOS
+ARG TARGETARCH
+# The lowest Go that may build yq: the first 1.27 patch with the correction
+# for CVE-2026-97040. GOLANG_VERSION names a minor, so Docker Hub gives its
+# newest patch, but a mirrored copy of the builder stays at the patch it was
+# copied at. The build fails on a binary from an older Go; the answer is a
+# fresh mirror copy or a GOLANG_VERSION that names a patch at or above this.
+# Raise it when a later Go patch corrects a CVE that a scanner reports for yq.
+ARG YQ_MIN_GO_VERSION=1.27.4
+COPY --from=yq-source /src/yq /src/yq
+WORKDIR /src/yq
+# CGO_ENABLED=0 and `-s -w` are the flags of upstream's release build
+# (.goreleaser.yaml at the tag). -trimpath is not upstream's: it keeps the
+# paths of this stage out of the binary, so the same source and Go give the
+# same bytes. The version `yq --version` prints is a constant of the source
+# (cmd/version.go), so no -X flag stamps it. The Go build information is
+# different in one place: the archive has no git history, so the binary names
+# its own module as `(devel)`, where the release binary has the tag. The
+# modules it links and their versions are those of the release binary.
+# -mod=readonly: Go refuses a module that yq's go.sum does not
+# list with its hash, and never rewrites go.mod or go.sum. The modules come
+# from the Go module proxy (proxy.golang.org), as they do for the other Go
+# builder stages; go.sum has the hash of each, so the build does not read the
+# checksum database. The RUN prints the Go version and the module list of the
+# binary (`go version -m`) into the build log.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} GOFLAGS=-mod=readonly \
+      go build -trimpath -ldflags="-s -w" -o /out/yq . && \
+    go version -m /out/yq && \
+    BUILT_GO="$(go version /out/yq | sed -n 's/^.*: go\([0-9][0-9.]*\)$/\1/p')" && \
+    if [ -z "${BUILT_GO}" ] || [ "$(printf '%s\n%s\n' "${YQ_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)" != "${YQ_MIN_GO_VERSION}" ]; then \
+        echo "yq was built with Go '${BUILT_GO}', below the floor ${YQ_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
+        exit 1; \
+    fi
+
+# The image continues here, on the apt layer above.
+FROM base
+
 # The credential-free utility CLIs: yq and helm (which the agent image carried
 # before #737 moved them here) plus leeway, below. This is their
 # only home — deploy/docker's step 2 says so and its guard enforces it — so a
@@ -127,21 +208,21 @@ RUN apt-get update && \
 ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
 ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
-# yq and helm are pinned and checked per architecture like kubectl above. yq
-# publishes the bare binary, so its hash is the SHA-256 column of the release's
-# `checksums` file; helm's is the archive's, from the `.sha256sum` file beside
-# it on get.helm.sh. A version bump moves both hashes with it.
+# helm is pinned and checked per architecture like kubectl above: its hash is
+# the archive's, from the `.sha256sum` file beside it on get.helm.sh, and a
+# version bump moves both hashes with it. yq has no download here: it is the
+# binary the yq-builder stage compiled, copied in below at the path, owner
+# (root) and mode (0755) the release binary had. Its pins are in the yq-source
+# stage.
 #
 # helm stays on the 3.x line. No skill renders or installs with it; the
 # governance SOPs read a chart's defaults with `helm show values`, which Helm 4
 # keeps, but a major bump changes more than this image's CVE count and is its
 # own change. 3.22 is the last Helm 3 minor.
-ARG YQ_VERSION=4.54.3
-ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
-ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
 ARG HELM_VERSION=3.22.2
 ARG HELM_SHA256_AMD64=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
 ARG HELM_SHA256_ARM64=1206981b10ab2ec836a94c9b9041712baf465d58bf89841d57366d4e04c80e7d
+COPY --from=yq-builder --chmod=0755 /out/yq /usr/local/bin/yq
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
@@ -160,13 +241,10 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
-      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; YQ_SHA256="${YQ_SHA256_AMD64}"; HELM_SHA256="${HELM_SHA256_AMD64}" ;; \
-      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; YQ_SHA256="${YQ_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
-      *) echo "no kubectl, yq and helm checksums pinned for ${ARCH}" >&2; exit 1 ;; \
+      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; HELM_SHA256="${HELM_SHA256_AMD64}" ;; \
+      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
+      *) echo "no kubectl and helm checksums pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
-    curl -sSLf --retry 8 --retry-all-errors -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${ARCH}" && \
-    echo "${YQ_SHA256}  /usr/local/bin/yq" | sha256sum -c - && \
-    chmod +x /usr/local/bin/yq && \
     install -d -m 0755 /usr/local/libexec && \
     curl -sSLf --retry 5 --retry-all-errors -o /usr/local/libexec/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
     echo "${KUBECTL_SHA256}  /usr/local/libexec/kubectl" | sha256sum -c - && \
