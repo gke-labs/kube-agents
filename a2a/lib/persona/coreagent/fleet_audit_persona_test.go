@@ -215,3 +215,31 @@ func TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
 		}
 	}
 }
+
+// The parent delegates before it reads (#8843, #7966): a parent that opened
+// the findings reference or read files first explored for minutes and never
+// delegated, with no failed read before it. So the instructions put the step
+// right before the delegate step, and the skill says its reference is for
+// after the results are in.
+func TestTheFleetAuditPersonaDelegatesBeforeItReads(t *testing.T) {
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(instructions)
+	first := strings.Index(text, "\n2. Delegate before you read. ")
+	batch := strings.Index(text, "\n3. Delegate one `cluster` task per cluster in scope")
+	if first < 0 || batch < 0 || first > batch {
+		t.Errorf("the instructions don't put \"Delegate before you read\" as the step right before the delegate step")
+	}
+	if !strings.Contains(text, "Open no skill reference and read no file until the batch's results are in") {
+		t.Errorf("the instructions' delegate-first step doesn't say what to leave until the results are in")
+	}
+	skill, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "skills", "fleet-audit", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(skill), "once every child's result is in: delegating needs nothing in it, so don't open it before you delegate.") {
+		t.Errorf("the skill doesn't say its findings reference is for after the children's results")
+	}
+}
