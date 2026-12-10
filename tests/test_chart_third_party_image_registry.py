@@ -55,7 +55,7 @@ _IMAGE_ENV_NAMES = (
 # the mirror holds them by tag alone, so under a prefix the digest has to go.
 _BUS_IMAGES = {
     "nats": "docker.io/library/nats:2.14.10-alpine@sha256:",
-    "nats-box": "docker.io/natsio/nats-box:0.14.5@sha256:",
+    "nats-box": "docker.io/natsio/nats-box:0.20.2@sha256:",
     "nats-server-config-reloader": "docker.io/natsio/nats-server-config-reloader:0.25.0@sha256:",
     "prometheus-nats-exporter": "docker.io/natsio/prometheus-nats-exporter:0.20.3@sha256:",
 }
@@ -143,7 +143,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         )
         env = self._operator_env(docs)
         self.assertEqual(env["A2A_NATS_IMAGE"], "registry.example.invalid/one/nats:2.11")
-        self.assertTrue(env["A2A_PROVISION_IMAGE"].startswith("registry.example.invalid/two/nats-box:0.14.5@sha256:"))
+        self.assertTrue(env["A2A_PROVISION_IMAGE"].startswith("registry.example.invalid/two/nats-box:0.20.2@sha256:"))
         self.assertTrue(env["A2A_NATS_RELOADER_IMAGE"].startswith("registry.example.invalid/three/nats-server-config-reloader:0.25.0@sha256:"))
         self.assertTrue(env["A2A_NATS_EXPORTER_IMAGE"].startswith("registry.example.invalid/four/prometheus-nats-exporter:0.20.3@sha256:"))
 
@@ -249,7 +249,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         # the copy `make mirror-images` pushes.
         env = self._operator_env(docs)
         self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.14.10-alpine")
-        self.assertEqual(env["A2A_PROVISION_IMAGE"], f"{third_mirror}/nats-box:0.14.5")
+        self.assertEqual(env["A2A_PROVISION_IMAGE"], f"{third_mirror}/nats-box:0.20.2")
         self.assertEqual(env["A2A_NATS_RELOADER_IMAGE"], f"{third_mirror}/nats-server-config-reloader:0.25.0")
         self.assertEqual(env["A2A_NATS_EXPORTER_IMAGE"], f"{third_mirror}/prometheus-nats-exporter:0.20.3")
 
@@ -288,7 +288,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
             "--set", f"global.thirdPartyImageRegistry={third_mirror}",
         ))
         self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.14.10-alpine")
-        self.assertEqual(env["A2A_PROVISION_IMAGE"], f"{third_mirror}/nats-box:0.14.5")
+        self.assertEqual(env["A2A_PROVISION_IMAGE"], f"{third_mirror}/nats-box:0.20.2")
         self.assertEqual(env["A2A_NATS_RELOADER_IMAGE"], f"{third_mirror}/nats-server-config-reloader:0.25.0")
         self.assertEqual(env["A2A_NATS_EXPORTER_IMAGE"], f"{third_mirror}/prometheus-nats-exporter:0.20.3")
 
@@ -302,7 +302,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
             "--set-string", "a2aBus.images.natsBox.tag=",
         ))
         self.assertTrue(env["A2A_NATS_IMAGE"].startswith(_BUS_IMAGES["nats"]), env["A2A_NATS_IMAGE"])
-        self.assertTrue(env["A2A_PROVISION_IMAGE"].startswith("registry.example.invalid/two/nats-box:0.14.5@sha256:"), env["A2A_PROVISION_IMAGE"])
+        self.assertTrue(env["A2A_PROVISION_IMAGE"].startswith("registry.example.invalid/two/nats-box:0.20.2@sha256:"), env["A2A_PROVISION_IMAGE"])
 
     def test_the_default_render_matches_the_inventory_pins(self):
         """With no registry set, each of the four equals its images.json pin,
