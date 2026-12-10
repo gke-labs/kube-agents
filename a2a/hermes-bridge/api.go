@@ -866,11 +866,19 @@ func (b *Bridge) sendAPI(ctx context.Context, req *http.Request, body []byte) (*
 // before its replay guard reads the key, so a refused attempt stores nothing
 // under it. A wait that would end past the window is not started, and the
 // last refusal is returned for the caller to read as the turn's answer. A
-// cancel or a shutdown that ends a wait returns the context's error wrapped
-// in errRefusedBeforeTurn. taskID and turn name the turn in the log.
+// cancel or a shutdown that ends a wait returns its context's error wrapped
+// in errRefusedBeforeTurn. The bridge's stopping ends a wait as well as ctx
+// does: shutdownTasks leaves a run whose worker holds an answer (answerHeld)
+// to it, and the card-id restatement is sent with the turn's first answer
+// held, so no cancelReq ends that request's ctx. taskID and turn name the
+// turn in the log.
 func (b *Bridge) sendTurn(ctx context.Context, req *http.Request, body []byte, taskID string, turn int) (*http.Response, time.Time, error) {
 	var first, giveUp time.Time
 	wait := apiRunCapFirstWait
+	stopping := b.stopping
+	if stopping == nil {
+		stopping = context.Background() // a bridge New did not build: never stopping
+	}
 	for refusals := 0; ; refusals++ {
 		resp, connectedAt, err := b.sendAPI(ctx, req, body)
 		if err != nil || !b.readRefusal(resp) {
@@ -907,16 +915,20 @@ func (b *Bridge) sendTurn(ctx context.Context, req *http.Request, body []byte, t
 		}
 		select {
 		case <-ctx.Done():
+		case <-stopping.Done():
 		case <-time.After(pause):
 		}
-		// Read after the wait whichever case ended it, since both can be
-		// ready at once.
+		// Read after the wait whichever case ended it, since more than one
+		// can be ready at once.
 		if err := ctx.Err(); errors.Is(err, context.DeadlineExceeded) {
 			// Only a timer that fired late lets the deadline end a wait
 			// inside the window: the refusal is still the answer.
 			return resp, connectedAt, nil
 		} else if err != nil {
 			return nil, time.Time{}, fmt.Errorf("%w: %w", errRefusedBeforeTurn, err)
+		}
+		if err := stopping.Err(); err != nil {
+			return nil, time.Time{}, fmt.Errorf("%w: bridge stopping: %w", errRefusedBeforeTurn, err)
 		}
 		wait = apiRunCapNextWait(wait)
 		req = req.Clone(ctx)

@@ -470,6 +470,12 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, "boom")
 		}, "reason: hermes-api-failed - HTTP 500; session: a2a-ctx-fail; body tail: boom"},
+		// A 429 whose envelope names no error code is not the run cap's
+		// refusal: it ends the task at once, with no retry.
+		{"429 with no error code", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"Too many concurrent runs (max 10)"}}`)
+		}, "reason: hermes-rate-limited - HTTP 429; session: a2a-ctx-fail; body tail: "},
 		{"key refused", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"error":{"message":"Invalid API key"}}`)
@@ -485,7 +491,8 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, url := startServer(t)
-			startAPIBridge(t, url, newAPIStub(t, tc.handle), nil)
+			stub := newAPIStub(t, tc.handle)
+			startAPIBridge(t, url, stub, nil)
 			c := gatewayClient(t, url)
 			taskID := "task-fail-" + strings.NewReplacer(" ", "-", "'", "").Replace(tc.name)
 			submitIn(t, c, taskID, "ctx-fail", "doomed")
@@ -495,6 +502,10 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 			}
 			if reason := terminalReason(t, task); !strings.HasPrefix(reason, tc.want) {
 				t.Fatalf("reason = %q, want prefix %q", reason, tc.want)
+			}
+			// Each answer ends the task as it stands: none is retried.
+			if n := len(stub.seen()); n != 1 {
+				t.Fatalf("requests = %d, want 1", n)
 			}
 		})
 	}
@@ -515,8 +526,12 @@ func refuseAtRunCap(w http.ResponseWriter, retryAfter string) {
 // refuseWhileDraining answers as the API server does while its gateway
 // drains its work before it stops: 503 with the drain's error envelope and
 // the Retry-After it sends, before any turn starts.
-func refuseWhileDraining(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", "1")
+func refuseWhileDraining(w http.ResponseWriter) { refuseWhileDrainingAfter(w, "1") }
+
+// refuseWhileDrainingAfter is refuseWhileDraining with retryAfter as the
+// Retry-After it asks for.
+func refuseWhileDrainingAfter(w http.ResponseWriter, retryAfter string) {
+	w.Header().Set("Retry-After", retryAfter)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_, _ = io.WriteString(w, `{"error":{"message":"Gateway is draining existing work; retry shortly.","type":"invalid_request_error","param":null,"code":"gateway_draining"}}`)
@@ -726,6 +741,76 @@ func TestAPI_CancelDuringARunCapWaitEndsIt(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("requests = %d, want 1: the cancel ended the wait before the next attempt", n)
+	}
+}
+
+// A shutdown ends a wait between two refusals on the card-id restatement too.
+// Its run holds the turn's first answer (answerHeld), so shutdownTasks leaves
+// the request to the worker and sends it no cancel; only the bridge's
+// stopping ends the wait. The task ends bridge-shutdown at once, with no
+// attempt after the shutdown and no turn stop, and Run returns (the
+// cleanup's check).
+func TestAPI_ShutdownDuringARunCapWaitEndsIt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		refuse func(w http.ResponseWriter)
+	}{
+		// Waits inside the window and the deadline, and longer than the
+		// terminal wait below, so only the shutdown can end them in time.
+		{"run cap", func(w http.ResponseWriter) { refuseAtRunCap(w, "30") }},
+		{"drain", func(w http.ResponseWriter) { refuseWhileDrainingAfter(w, "30") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const taskID, contextID = "task-runcap-shutdown", "ctx-runcap-shutdown"
+			restateKey := taskID + cardIDRestateKeySuffix
+			_, url := startServer(t)
+			refused := make(chan struct{}, 1)
+			stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+				if c.idempotency != restateKey {
+					// A card id where the prompt asks about no task, so the
+					// bridge asks the session for the reply again.
+					writeCompletion(w, c.sessionID, "Checked the cluster; see t_0123abcd for the details.")
+					return
+				}
+				tc.refuse(w)
+				select {
+				case refused <- struct{}{}:
+				default:
+				}
+			})
+			_, stop := startAPIBridgeHooked(t, url, stub, func(cfg *Config) {
+				cfg.APIRunCapRetry = time.Minute
+				cfg.TaskDeadline = 2 * time.Minute
+			}, nil, func(net.Addr) bool { return true })
+			c := gatewayClient(t, url)
+			submitIn(t, c, taskID, contextID, "how is the cluster doing")
+			select {
+			case <-refused:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the restatement never reached the server")
+			}
+			restatements := func() int {
+				n := 0
+				for _, call := range stub.seen() {
+					if call.idempotency == restateKey {
+						n++
+					}
+				}
+				return n
+			}
+			atStop := restatements()
+			stop()
+			task := waitTerminalFor(t, c, taskID, 5*time.Second)
+			if task.State != lib.StateFailed || terminalReason(t, task) != shutdownReason {
+				t.Fatalf("state = %s reason = %q, want failed %q", task.State, terminalReason(t, task), shutdownReason)
+			}
+			if n := restatements(); n != atStop {
+				t.Fatalf("restatement requests = %d, %d at the shutdown: the shutdown ended the wait before the next attempt", n, atStop)
+			}
+			if stops := stub.stopsSeen(); len(stops) != 0 {
+				t.Fatalf("stops = %v, want none: the server refused the restatement before it started", stops)
+			}
+		})
 	}
 }
 
