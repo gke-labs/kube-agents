@@ -1,7 +1,9 @@
 package answerscrub
 
 import (
+	"math/rand/v2"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -264,6 +266,7 @@ func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
 	gen := s.newGen()
 	s.addPlain("xoxb-SYNTHETIC-WRAP-", true, gen)
 	s.addPlain("--------", true, gen)
+	s.addPlain("SYNTHV0001", true, gen)
 	inputs := map[string]func(n int) string{
 		"one value over many lines": func(n int) string {
 			var b strings.Builder
@@ -278,6 +281,10 @@ func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
 		// then no rest.
 		"one long run of joiners": func(n int) string {
 			return strings.Repeat("--------", n) + " end\n"
+		},
+		// A NUL run as long as the text's matches, then many short ones.
+		"a long NUL run and many short matches": func(n int) string {
+			return strings.Repeat("\x00", 4*n) + strings.Repeat("SYNTHV0001 ", n)
 		},
 		"many heads, each rest broken": func(n int) string {
 			var b strings.Builder
@@ -299,7 +306,7 @@ func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
 	for name, build := range inputs {
 		t.Run(name, func(t *testing.T) {
 			short, long := build(shortLines), build(shortLines*sizeRatio)
-			if got := s.Redact(short); strings.Contains(got, "xoxb-") || strings.Contains(got, "--------") {
+			if got := s.Redact(short); strings.Contains(got, "xoxb-") || strings.Contains(got, "--------") || strings.Contains(got, "SYNTHV0001") {
 				t.Fatalf("the head was kept: %.80q", got)
 			}
 			var shortCost, longCost time.Duration
@@ -322,5 +329,88 @@ func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
 				t.Errorf("%d to %d lines cost %.1fx the CPU time (%s, then %s): linear is %dx, quadratic %dx, the bound %dx", shortLines, shortLines*sizeRatio, growth, shortCost, longCost, sizeRatio, sizeRatio*sizeRatio, maxGrowth)
 			}
 		})
+	}
+}
+
+// The output of Redact is the text's own bytes and one marker per match: a
+// long NUL run and thousands of short matches give an output as long as the
+// input when each value is as long as the marker.
+func TestSeenRedactOutputIsTheTextsSize(t *testing.T) {
+	var s Seen
+	s.addPlain("SYNTHV0001", true, s.newGen())
+	if len("SYNTHV0001") != len(Redacted) {
+		t.Fatal("the value must be the marker's length")
+	}
+	in := strings.Repeat("\x00", 64<<10) + strings.Repeat("SYNTHV0001 ", 4000)
+	got := s.Redact(in)
+	if len(got) != len(in) {
+		t.Fatalf("output is %d bytes for %d of input", len(got), len(in))
+	}
+	if strings.Contains(got, "SYNTHV0001") || strings.Count(got, Redacted) != 4000 {
+		t.Fatalf("want 4000 markers and no value; got %d markers", strings.Count(got, Redacted))
+	}
+}
+
+// replaceEachMatch is Redact's matching alone, without the rest rule.
+func replaceEachMatch(text string, vals []string) string {
+	var sb strings.Builder
+	last := 0
+	newValueTrie(vals).eachMatch(text, func(start, end int) {
+		sb.WriteString(text[last:start])
+		sb.WriteString(Redacted)
+		last = end
+	})
+	sb.WriteString(text[last:])
+	return sb.String()
+}
+
+// The matcher replaces what strings.NewReplacer replaces with the values
+// ordered longest first, which Redact used before the rest rule: random
+// texts and value sets, seeded, with values that overlap, are prefixes of
+// one another or repeat, NUL bytes, joiners, line breaks and multibyte
+// UTF-8; some sets hold only single bytes (the replacer's byte path).
+func TestValueTrieMatchesStringsReplacer(t *testing.T) {
+	pieces := []string{"a", "b", "ab", "-", "_", ".", "\x00", "\n", "\u00e9", "\u6f22", "\xe6"}
+	r := rand.New(rand.NewPCG(8, 9))
+	word := func(maxPieces int) string {
+		var b strings.Builder
+		for n := 1 + r.IntN(maxPieces); n > 0; n-- {
+			b.WriteString(pieces[r.IntN(len(pieces))])
+		}
+		return b.String()
+	}
+	runs := 20000
+	if raceEnabled {
+		runs /= 7
+	}
+	for i := 0; i < runs; i++ {
+		var vals []string
+		singleBytes := i%10 == 0
+		for n := 1 + r.IntN(8); n > 0; n-- {
+			v := word(5)
+			if singleBytes {
+				v = v[:1]
+			} else if len(vals) > 0 && r.IntN(3) == 0 {
+				// A prefix, or an extension, of a value already in the set.
+				prev := vals[r.IntN(len(vals))]
+				if r.IntN(2) == 0 {
+					v = prev[:1+r.IntN(len(prev))]
+				} else {
+					v = prev + v
+				}
+			}
+			vals = append(vals, v)
+		}
+		text := word(40)
+		sorted := append([]string(nil), vals...)
+		sort.SliceStable(sorted, func(i, j int) bool { return len(sorted[i]) > len(sorted[j]) })
+		pairs := make([]string, 0, 2*len(sorted))
+		for _, v := range sorted {
+			pairs = append(pairs, v, Redacted)
+		}
+		want := strings.NewReplacer(pairs...).Replace(text)
+		if got := replaceEachMatch(text, vals); got != want {
+			t.Fatalf("values %q, text %q:\n got %q\nwant %q", vals, text, got, want)
+		}
 	}
 }

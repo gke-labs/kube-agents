@@ -11,7 +11,6 @@ import (
 	"maps"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -400,10 +399,13 @@ func (s *Seen) Clear() int {
 }
 
 // Redact replaces every tracked value in text with the marker, the longest
-// first where two overlap. A tracked value that ends in a joiner and is
-// followed at once by a line break and a wrapped rest, by the rule the wrap
-// pass reads one with (wrappedRestEnd), is replaced with its rest as one
-// marker, as the wrap pass replaces the same text when nothing is tracked.
+// first where two overlap: read left to right, the longest tracked value
+// that starts at a position is replaced and the read resumes after it, as
+// strings.Replacer does with the values ordered longest first. A tracked
+// value that ends in a joiner and is followed at once by a line break and a
+// wrapped rest, by the rule the wrap pass reads one with (wrappedRestEnd),
+// is replaced with its rest as one marker, as the wrap pass replaces the
+// same text when nothing is tracked.
 func (s *Seen) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
@@ -412,40 +414,14 @@ func (s *Seen) Redact(text string) string {
 	if len(vals) == 0 {
 		return text
 	}
-	sort.SliceStable(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
-	// Each value is replaced by a tag naming it, so one pass of the replacer
-	// says where each match starts and ends in text. The tag opens with more
-	// NUL bytes than any run of them in text, then a byte that ends the run,
-	// so text never holds one; the replacer's output is text's own pieces
-	// and tags, in order.
-	open := strings.Repeat("\x00", longestByteRun(text, 0)+1) + "\x02"
-	pairs := make([]string, 0, 2*len(vals))
-	for i, v := range vals {
-		pairs = append(pairs, v, open+strconv.Itoa(i)+"\x03")
-	}
-	out := strings.NewReplacer(pairs...).Replace(text)
 	var sb strings.Builder
-	in, taken := 0, 0 // in: text's offset at out's start; taken: text before it is written or replaced
+	last, taken := 0, 0 // last: text before it is read; taken: text before it is written or replaced
 	var joiners joinerRun
-	for {
-		k := strings.Index(out, open)
-		piece := out
-		if k >= 0 {
-			piece = out[:k]
+	newValueTrie(vals).eachMatch(text, func(start, end int) {
+		if start > taken {
+			sb.WriteString(text[max(last, taken):start])
 		}
-		if end := in + len(piece); end > taken {
-			sb.WriteString(text[max(in, taken):end])
-		}
-		in += len(piece)
-		if k < 0 {
-			break
-		}
-		out = out[k+len(open):]
-		e := strings.IndexByte(out, '\x03')
-		i, _ := strconv.Atoi(out[:e])
-		out = out[e+1:]
-		start, end := in, in+len(vals[i])
-		in = end
+		last = end
 		if start >= taken {
 			sb.WriteString(Redacted)
 		}
@@ -458,8 +434,112 @@ func (s *Seen) Redact(text string) string {
 				taken = rest
 			}
 		}
+	})
+	if len(text) > taken {
+		sb.WriteString(text[max(last, taken):])
 	}
 	return sb.String()
+}
+
+// valueTrie is a radix trie over a set of values: each node holds the bytes
+// its values share past its parent's edge, and an edge per next byte. It
+// has at most two nodes per value and refers to the values' own bytes, so
+// it costs memory in the number of values, and finding the longest value
+// at a position reads at most that value's length.
+type valueTrie struct{ nodes []trieNode }
+
+type trieNode struct {
+	prefix string  // bytes after the parent's edge byte, common to the node's values
+	term   bool    // a value ends after prefix
+	edges  []byte  // the next byte of each child, ascending
+	kids   []int32 // the child at each edge
+}
+
+// newValueTrie builds the trie over vals; empty values are left out.
+func newValueTrie(vals []string) *valueTrie {
+	sorted := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if v != "" {
+			sorted = append(sorted, v)
+		}
+	}
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	t := &valueTrie{}
+	if len(sorted) > 0 {
+		t.build(sorted, 0)
+	}
+	return t
+}
+
+// build adds the node for vals (sorted, distinct, non-empty past depth
+// unless one ends there) whose first depth bytes are already read, and
+// returns its index.
+func (t *valueTrie) build(vals []string, depth int) int32 {
+	first, lastV := vals[0], vals[len(vals)-1]
+	cp := depth
+	for cp < len(first) && cp < len(lastV) && first[cp] == lastV[cp] {
+		cp++
+	}
+	id := int32(len(t.nodes))
+	t.nodes = append(t.nodes, trieNode{prefix: first[depth:cp]})
+	if len(first) == cp {
+		t.nodes[id].term = true
+		vals = vals[1:]
+	}
+	for len(vals) > 0 {
+		c := vals[0][cp]
+		n := 1
+		for n < len(vals) && vals[n][cp] == c {
+			n++
+		}
+		kid := t.build(vals[:n], cp+1)
+		t.nodes[id].edges = append(t.nodes[id].edges, c)
+		t.nodes[id].kids = append(t.nodes[id].kids, kid)
+		vals = vals[n:]
+	}
+	return id
+}
+
+// longestAt is the end of the longest value that text[p:] starts with, or
+// -1.
+func (t *valueTrie) longestAt(text string, p int) int {
+	if len(t.nodes) == 0 {
+		return -1
+	}
+	best, n := -1, &t.nodes[0]
+	for {
+		if !strings.HasPrefix(text[p:], n.prefix) {
+			return best
+		}
+		p += len(n.prefix)
+		if n.term {
+			best = p
+		}
+		if p == len(text) {
+			return best
+		}
+		k, ok := slices.BinarySearch(n.edges, text[p])
+		if !ok {
+			return best
+		}
+		n = &t.nodes[n.kids[k]]
+		p++
+	}
+}
+
+// eachMatch calls fn with the start and end of each match in text, left to
+// right: at each position the longest value there, the read resuming after
+// it; no two matches overlap.
+func (t *valueTrie) eachMatch(text string, fn func(start, end int)) {
+	for p := 0; p < len(text); {
+		if end := t.longestAt(text, p); end > p {
+			fn(p, end)
+			p = end
+			continue
+		}
+		p++
+	}
 }
 
 // joinerRun finds where the run of joiners (wrappedTokenJoiners) starting at
@@ -477,20 +557,6 @@ func (r *joinerRun) end(text string, at int) int {
 	}
 	r.from, r.to = at, to
 	return to
-}
-
-// longestByteRun is the length of the longest run of b in s.
-func longestByteRun(s string, b byte) int {
-	longest, run := 0, 0
-	for i := 0; i < len(s); i++ {
-		if s[i] != b {
-			run = 0
-			continue
-		}
-		run++
-		longest = max(longest, run)
-	}
-	return longest
 }
 
 // Scrub is what of an answer goes on TASKS: the task's seen
