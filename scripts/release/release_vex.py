@@ -544,7 +544,8 @@ def render_notes(version, repo, document, asset_names):
     lines += [
         NOTES_KNOWN_ISSUES_HEADING,
         "",
-        "None at release time. Maintainers add an issue found after the release to this section.",
+        "None at release time. Maintainers add a functional or operational regression found after the release "
+        "to this section; CVEs are not listed here.",
         "",
     ]
     return "\n".join(lines)
