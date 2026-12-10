@@ -1201,3 +1201,50 @@ func TestPerModelProbeTimeoutDoesNotPoisonCache(t *testing.T) {
 		t.Errorf("second GET after timeout: got %q, want gemini-3.8-flash,gemini-2.5-pro (timeout must not poison cache)", got)
 	}
 }
+
+// On a Vertex AI gateway with no vertex_ai/* wildcard route, models already
+// verified by the gateway's /v1/vertex/models hook appear directly as verified,
+// while unverified candidates are excluded without probing /v1/chat/completions.
+func TestGatewayVerifiedVertexModelsNeedNoWildcardRoute(t *testing.T) {
+	var mu sync.Mutex
+	chatCalls := 0
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/model/info":
+			_, _ = w.Write([]byte(`{"data":[
+				{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"},"model_info":{"litellm_provider":"vertex_ai"}}
+			]}`))
+		case "/v1/vertex/models":
+			_, _ = w.Write([]byte(`{"source":"vertex_ai_api","models":[
+				{"id":"gemini-3.8-flash","provider":"vertex_ai","model_target":"vertex_ai/gemini-3.8-flash","supports_reasoning":true,"verified":true},
+				{"id":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro","supports_reasoning":true,"verified":true},
+				{"id":"claude-opus-5","provider":"vertex_ai","model_target":"vertex_ai/claude-opus-5","supports_reasoning":false,"verified":false}
+			]}`))
+		case "/v1/chat/completions":
+			mu.Lock()
+			chatCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	res := getModels(t, modelsServer(gw.URL, nil))
+	if got := strings.Join(modelIDs(res.Models), ","); got != "gemini-3.8-flash,gemini-2.5-pro" {
+		t.Errorf("gateway-verified models: got %q, want gemini-3.8-flash,gemini-2.5-pro", got)
+	}
+	for _, m := range res.Models {
+		if m.ID == "gemini-2.5-pro" && !m.Verified {
+			t.Errorf("gemini-2.5-pro: Verified=false, want true")
+		}
+	}
+	mu.Lock()
+	calls := chatCalls
+	mu.Unlock()
+	if calls != 0 {
+		t.Errorf("gateway-verified models triggered %d /v1/chat/completions probes, want 0", calls)
+	}
+}

@@ -122,9 +122,9 @@ class TestDiscoveryAndCaching(unittest.TestCase):
         def fake_urlopen(req, timeout=None):
             url = req.full_url
             calls.append(url)
-            if url.startswith("https://aiplatform.googleapis.com/"):
+            if req.get_method() == "GET" and url.startswith("https://aiplatform.googleapis.com/"):
                 raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
-            if "/publishers/google/models" in url:
+            if "/publishers/google/models" in url and req.get_method() == "GET":
                 body = {
                     "publisherModels": [
                         {"name": "publishers/google/models/gemini-2.5-pro"},
@@ -132,12 +132,18 @@ class TestDiscoveryAndCaching(unittest.TestCase):
                         {"name": "publishers/google/models/gemini-3.8-flash"},
                     ]
                 }
-            else:
+            elif "/publishers/anthropic/models" in url and req.get_method() == "GET":
                 body = {
                     "publisherModels": [
                         {"name": "publishers/anthropic/models/claude-opus-5"},
                     ]
                 }
+            elif ":generateContent" in url:
+                body = {"candidates": [{"content": {"parts": [{"text": "pong"}]}}]}
+            elif ":rawPredict" in url:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b""))
+            else:
+                body = {}
             resp = mock.MagicMock()
             resp.read.return_value = json.dumps(body).encode("utf-8")
             resp.__enter__.return_value = resp
@@ -155,10 +161,12 @@ class TestDiscoveryAndCaching(unittest.TestCase):
         self.assertNotIn("project", first)
         self.assertNotIn("hidden-project-id", json.dumps(first))
         ids = [m["id"] for m in first["models"]]
-        self.assertEqual(ids, ["gemini-3.8-flash", "gemini-2.5-pro", "claude-opus-5"])
+        # claude-opus-5 returned 403 on live probe and is excluded; verified Gemini models remain.
+        self.assertEqual(ids, ["gemini-3.8-flash", "gemini-2.5-pro"])
+        self.assertTrue(all(m["verified"] for m in first["models"]))
         self.assertEqual(first, second)
-        # Second call served from cache: 2 publishers x (1 global 404 + 1 regional 200) = 4 total calls.
-        self.assertEqual(len(calls), 4)
+        # Second call served from cache: 4 catalog calls + 3 live probe calls = 7 total.
+        self.assertEqual(len(calls), 7)
 
     def test_falls_back_to_litellm_model_cost_when_adc_unavailable(self) -> None:
         mod, litellm_mod = _load_module()
@@ -185,7 +193,7 @@ class TestDiscoveryAndCaching(unittest.TestCase):
         def fake_urlopen(req, timeout=None):
             url = req.full_url
             calls.append(url)
-            if "/publishers/google/models" in url:
+            if "/publishers/google/models" in url and req.get_method() == "GET":
                 if "pageToken=p2" in url:
                     body = {
                         "publisherModels": [
@@ -200,12 +208,14 @@ class TestDiscoveryAndCaching(unittest.TestCase):
                         ],
                         "nextPageToken": "p2",
                     }
-            else:
+            elif "/publishers/anthropic/models" in url and req.get_method() == "GET":
                 body = {
                     "publisherModels": [
                         {"name": "publishers/anthropic/models/claude-opus-5"},
                     ]
                 }
+            else:
+                body = {"ok": True}
             resp = mock.MagicMock()
             resp.read.return_value = json.dumps(body).encode("utf-8")
             resp.__enter__.return_value = resp
@@ -292,17 +302,15 @@ class TestChartWiring(unittest.TestCase):
         dep = next(d for d in docs if d["kind"] == "Deployment")
         return cm, dep
 
-    def test_vertex_with_web_console_renders_wildcard_and_discovery_hook(self) -> None:
+    def test_vertex_with_web_console_renders_discovery_hook_without_wildcard(self) -> None:
         cm, dep = self._render([
             "--set-string", "litellm.modelProvider=vertex_ai",
             "--set", "webConsole.enabled=true",
         ])
         config = yaml.safe_load(cm["data"]["config.yaml"])
         names = [e["model_name"] for e in config["model_list"]]
-        self.assertIn("vertex_ai/*", names)
-        wildcard = next(e for e in config["model_list"] if e["model_name"] == "vertex_ai/*")
-        self.assertEqual(wildcard["litellm_params"]["model"], "vertex_ai/*")
-        self.assertNotIn("thinking", wildcard["litellm_params"])
+        # No vertex_ai/* wildcard route: access probing happens inside the discovery hook.
+        self.assertNotIn("vertex_ai/*", names)
         self.assertIn("litellm_vertex_discovery.proxy_handler_instance", config["litellm_settings"]["callbacks"])
         self.assertIn("litellm_vertex_discovery.py", cm["data"])
         mounts = {m["mountPath"]: m.get("subPath") for m in dep["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]}

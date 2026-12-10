@@ -185,8 +185,8 @@ DECISIONS = (
         "and a host inside the cluster needs a NO_PROXY entry",
     ),
     Decision(
-        "charts/kube-agents/files/litellm_vertex_discovery.py", "_fetch_publisher_page", URLOPEN, TAKES, KEEP,
-        "the Vertex AI Model Garden API host", PUBLIC_HOST,
+        "charts/kube-agents/files/litellm_vertex_discovery.py", "_urlopen_json", URLOPEN, TAKES, KEEP,
+        "the Vertex AI API host", PUBLIC_HOST,
     ),
     # The patches of the gateway image, and its chat plugin.
     Decision(PATCHES + "cron_job_template.py", "<module>._SESSION_KV_OPENER", BUILD_OPENER, REFUSES, REFUSE, SESSION_KV, LOOPBACK_BEARER),

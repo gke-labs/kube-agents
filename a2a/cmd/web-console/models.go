@@ -395,6 +395,7 @@ func (s *server) discoverVertexModels(ctx context.Context) ([]ModelOption, bool)
 			ModelTarget       string `json:"model_target"`
 			SupportsReasoning *bool  `json:"supports_reasoning"`
 			Description       string `json:"description"`
+			Verified          bool   `json:"verified"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Models) == 0 {
@@ -451,6 +452,7 @@ func (s *server) discoverVertexModels(ctx context.Context) ([]ModelOption, bool)
 			SupportsReasoning: supports,
 			ReasoningLevel:    reasoning,
 			Description:       desc,
+			Verified:          item.Verified,
 		})
 		if len(discovered) >= maxDiscoveredVertexModels {
 			break
@@ -837,7 +839,8 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 		if served.inUse.ID != "" {
 			modelInUse = served.inUse.ID
 		}
-		if served.vertexWildcard {
+		isVertexGateway := served.vertexWildcard || served.inUse.Provider == vertexProvider || s.cfg.ModelProvider == vertexProvider
+		if isVertexGateway {
 			if discovered, ok := s.discoverVertexModels(ctx); ok && len(discovered) > 0 {
 				existing := make(map[string]bool, len(candidates))
 				for _, c := range candidates {
@@ -848,8 +851,17 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 					if existing[d.ModelTarget] {
 						continue
 					}
+					// If the gateway hook already verified live Vertex AI access,
+					// include the model directly without requiring a vertex_ai/*
+					// wildcard route. Otherwise, only include when the gateway
+					// advertises vertex_ai/* so catalogModelsWithStatus can probe it.
+					if !d.Verified && !served.vertexWildcard {
+						continue
+					}
 					existing[d.ModelTarget] = true
-					discoveredTargets[d.ModelTarget] = true
+					if !d.Verified {
+						discoveredTargets[d.ModelTarget] = true
+					}
 					candidates = append(candidates, d)
 				}
 			}
