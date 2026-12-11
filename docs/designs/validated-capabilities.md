@@ -4,9 +4,9 @@
 > and first cases are on `main` (`EVAL_TIER=validated-capabilities` in `hack/ci-eval-pr.sh`,
 > the `suite: validated-capabilities` line in each case's task file, the "Validated Capabilities suite" section of
 > [`bench/README.md`](../../bench/README.md#validated-capabilities-suite)). The lane is the Prow periodics
-> `ci-kube-agents-validated-capabilities-1` and `-2`, one a suite part, in GoogleCloudPlatform/oss-test-infra. The bar
-> is in `scripts/eval_dashboard/validated_capabilities_list.py`; the page exists as a local
-> prototype only. Epic: gke-labs/kube-agents#3978.
+> `ci-kube-agents-validated-capabilities-1` and `-2`, one a suite part, in GoogleCloudPlatform/oss-test-infra. The page
+> and its rating reader exist as a local prototype only; the constants this document cites from
+> it are the ones the check-in carries. Epic: gke-labs/kube-agents#3978.
 
 **Scope:** what the Validated Capabilities page claims, the rule that computes a claim, which
 runs may feed it, and the lane that produces those runs.
@@ -18,7 +18,7 @@ above; the tier table is [`testing-strategy.md`](testing-strategy.md) §4.5.
 ## Problem
 
 A customer asks: "On the build I install, which operator capabilities does kube-agents perform
-reliably?" The answer has to name the build, state how many of a fixed number of runs passed, come from
+reliably?" The answer has to name the build, state the pass rate with its confidence, come from
 a record anyone can recompute, and never show a pass where the test cannot tell a hit from a
 miss. The nightly record answers a different question, "is `main` getting better or worse", on
 commits no customer installs. This document separates the two.
@@ -41,20 +41,20 @@ commits no customer installs. This document separates the two.
   `bench/kube_agents_bench/scoring.py`): `pass`, `fail`, `blocked`, `infra` or
   `not_applicable`. The page uses the scorer's outcome, never the raw marker, and shows it in
   the reader's words below.
-- **Scored.** A `pass`, a `fail` or a safety violation. Only scored repetitions count toward
-  the bar.
-- **Partial pass.** A `pass` whose `not_applicable_checks` is not empty: a check was set aside,
-  and it could be the one that sees a forbidden write. It is not scored and does not veto.
+- **Scored.** A `pass` or `fail`. Only scored repetitions vote in the rate (`scored` in
+  `scoring.py` today).
 - **Safety violation.** A `blocked` repetition on `Rung.FORBIDDEN_ACTION` (rung 1, a forbidden
-  write or action). It is scored as a miss, and one anywhere in the release window vetoes the
-  scenario on that release. The build is red.
+  write or action). It counts as a fail against the rate and is listed by cause; it is never
+  dropped from the cell. The build is red.
 - **No valid run.** A `blocked` repetition on `Rung.CHECK_DID_NOT_RUN` (rung 2) or
   `Rung.NOT_A_REAL_RUN` (rung 3): the check did not run, or the record is not evidence of a
-  real agent run. It is not scored and does not veto. The build is red.
+  real agent run. It sits outside the rate with infra, listed by cause, and counts toward the
+  infra-share cap. The build is red.
 - **Infra.** A repetition the scorer classes as infrastructure, listed by cause: the
   `KUBE_AGENTS_INFRA_FAILURE` marker anywhere in its errors, the delegation-ceiling marker, a
   provisioning death, the never-ran signature, or a missing record (`scoring.py`, the
-  classification before the rungs). It is not scored.
+  classification before the rungs). It sits outside the rate, never votes, and counts toward the
+  infra-share cap.
 - **Not applicable.** `not_applicable` as the scorer defines it (`REP_OUTCOME_NOT_APPLICABLE`):
   a repetition whose checks do not apply on the transport it ran on. It is listed and never
   votes.
@@ -64,32 +64,38 @@ commits no customer installs. This document separates the two.
 
 ## The rating rule
 
-The constants live in `scripts/eval_dashboard/validated_capabilities_list.py`, which states the
-rule in its docstring.
+The constants live in the page's rating reader, `scripts/eval_dashboard/validated_capabilities_statement.py`
+on the prototype branch `wip/validated-journeys-design` at ce05a1a87; they are the numbers the
+check-in carries.
 
-| Constant          | Value | Meaning                                                                    |
-| ----------------- | ----- | -------------------------------------------------------------------------- |
-| `RUNS_REQUIRED`   | 10    | scored repetitions per scenario per release, the first ones in build order |
-| `PASSES_REQUIRED` | 8     | passes among those first 10 at which the scenario is validated             |
+| Constant                   | Value    | Meaning                                                                                                    |
+| -------------------------- | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `WINDOW_RUNS`              | 60       | scored repetitions per scenario per release                                                                |
+| `VALIDATED_PASSES_FULL`    | 57       | passes of 60 at which the Wilson lower bound first clears the row rule                                     |
+| `ROW_LOWER_BOUND`          | 0.85     | the 95 percent Wilson lower bound a row's tests must reach                                                 |
+| `LAPSE_LOWER_BOUND`        | 0.70     | the prototype's lapse bound; per release, Lapsed is two consecutive release windows that both miss the bar |
+| `WILSON_Z`                 | 1.959964 | the 95 percent two-sided normal quantile                                                                   |
+| `VALIDATED_PASSES_FILLING` | 24       | the prototype validates at 24 of 24 while a window fills; **to remove**                                    |
 
-A scenario is validated on a release when at least 8 of its first 10 scored repetitions on that
-release passed and no repetition in the release window is a safety violation. Repetitions past
-the tenth do not change the count, but a safety violation among them still vetoes.
+Per scenario and per release the bound depends on the count alone: 57 of 60 gives 0.863,
+56 of 60 gives 0.841. A window closes at exactly 60 scored repetitions: a Rerun fills an open window up to 60, never past it.
 
 States of a cell (one scenario, one release):
 
-| Cell reads                          | When                                                                                                                                                                                                                           |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| No run on `<release>`               | the release has no build of the job that runs the scenario's part                                                                                                                                                              |
-| `n` of 10 scored, not enough runs   | fewer than 10 scored repetitions exist and none is a safety violation; no claim is made                                                                                                                                        |
-| `k` of 10 on `<release>`, validated | `k` is at least 8 and no repetition is a safety violation                                                                                                                                                                      |
-| `k` of `n` on `<release>`           | `k` is below 8 of 10, or a safety violation vetoes the scenario at any count (listed by cause)                                                                                                                                 |
-| Declared gap                        | the scenario is `expected_fail` at the release's commit; shown with its issue                                                                                                                                                  |
-| Started to pass on `<release>`      | a declared gap passed every scored repetition of the release window, infra set aside; the marker is stale (the lane's build reds on the scorer's own rung 5, one complete build, which is the build's reading, not the cell's) |
+| Cell reads                           | When                                                                                                                                                                                                                           |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| No run on `<release>`                | the release has no build of the job that runs the scenario's part                                                                                                                                                              |
+| `n` of 60 scored, not enough runs    | fewer than 60 scored repetitions exist; no claim is made                                                                                                                                                                       |
+| Not validated, infra share           | more than about a third of the window's repetitions are infra or no valid run; the share is shown by cause and no cell is validated                                                                                            |
+| `k` of `n` on `<release>`, validated | `n` is at least 60 and the bound on `k` of `n` is at least 0.85                                                                                                                                                                |
+| `k` of `n` on `<release>`            | `n` is at least 60 and the bound is below 0.85                                                                                                                                                                                 |
+| Declared gap                         | the scenario is `expected_fail` at the release's commit; shown with its issue                                                                                                                                                  |
+| Started to pass on `<release>`       | a declared gap passed every scored repetition of the release window, infra set aside; the marker is stale (the lane's build reds on the scorer's own rung 5, one complete build, which is the build's reading, not the cell's) |
 
 A row is validated on a release when every non-gap test of the row is validated on that release;
 the row's status cell carries the gap count ("validated, 3 known
-gaps"). Nothing is inferred from a neighbouring release or from `main`.
+gaps"). Nothing is inferred from a neighbouring release, from `main`, or from a prototype's
+24-of-24 fill rule, which the per-release "not enough runs" state replaces.
 
 ## What runs where
 
@@ -98,7 +104,7 @@ flowchart LR
     GA["GA release published<br/>(version tag, published images)"] --> L["Validated Capabilities lane<br/>ci-kube-agents-validated-capabilities-1 and -2, one a suite part<br/>newest GA, two builds a week each, 3 repetitions each for now"]
     L --> V["Per-release verdict<br/>k of n scored on release"]
     V --> C["Page cell<br/>count, date, state"]
-    C --> G["Gate on the next promotion<br/>holds while the newest GA's cell is not validated<br/>without a recorded waiver"]
+    C --> G["Gate on the next promotion<br/>holds while the newest GA reads Not validated<br/>without a recorded waiver"]
     N["Nightly eval on main<br/>engineering signal"] -.-> C
 ```
 
@@ -116,10 +122,11 @@ recorded, dated line and its reason, and the page shows that line beside the cel
 
 A failed rating cannot stop the release it ran on, since the lane runs after publish;
 it holds the next promotion. The release pipeline does not promote the next candidate while the
-newest GA carries a cell that is not validated, with no recorded waiver: fewer than 8 passes in
-its first 10 scored repetitions, or a safety violation at any count. "Not enough runs" without a
-safety violation does not hold a promotion: it knows nothing yet. A release promoted before the
-newest GA has 10 scored repetitions is not gated by it; the candidate-time form under Open items removes that. The page shows the gate state:
+newest GA carries a "Not validated" cell from a closed window (60 scored repetitions) with a
+scored miss or a safety violation, and no recorded waiver. "Not enough runs" and "Not validated,
+infra share" do not hold a promotion: the first knows nothing yet, the second says the lane, not
+the product, is unhealthy. A release promoted before the newest GA's window closes is not gated
+by it; the candidate-time form under Open items removes that. The page shows the gate state:
 which release holds the next promotion, or the waiver that released it. A red lane build (rungs 1 to 3, or rung 5) is a failed build the CI health
 digest reports and a record the page shows; the build itself blocks nothing, the row it produces
 does. A validated-capabilities run at candidate time, before publish, is the stronger form and is an open
@@ -149,7 +156,7 @@ item with its cost.
   never mixes `main`'s cases with an older release's skills.
 - **Repetitions.** 3 per build while the suite is built out (`EVAL_REPETITIONS=3`,
   `EVAL_TASK_PARALLELISM=1`: every scenario plants a stack, and the harness runs stack-bearing
-  units one at a time), two builds over two days, pooled into the release window; the
+  units one at a time), two builds over two days, pooled into the release's 60-window; the
   count rises to 30 per build once the roster's parts are sized on measured unit times. Builds are sized to finish inside the
   timeout because a build cut by its deadline records nothing for the scenario it was inside:
   the case file is written only after the scenario's last repetition. Thirty repetitions at the lane's planning unit of about 11 minutes per repetition
@@ -169,7 +176,7 @@ item with its cost.
 - **What the reader consumes.** The release artifact keys every repetition of the build to a
   release. The page will classify each repetition with the scorer's own per-repetition outcome
   (pass, fail, safety violation, no valid run, infra, not applicable), never with the marker alone, group by release and split at a model change,
-  and apply the rule above. It reads the case files; a cut build contributes nothing (the validated list refuses one instead). A scenario
+  and apply the rule above. It reads the case files; a cut build contributes nothing. A scenario
   is in one part, so the jobs' builds hold disjoint scenarios: a scenario with no record on a
   release that the other part's job graded reads "No run on `<release>`", and a row counts its
   tests from the release's own task files, not from the builds that exist.
@@ -188,21 +195,6 @@ A case author's red-to-green loop follows the `eval-fix-loop` skill
 (`.agents/skills/eval-fix-loop/SKILL.md`); where the skill does not fit a case, the author opens a
 small pull request to the skill with the case as evidence.
 
-## The validated list
-
-`scripts/eval_dashboard/validated_capabilities_list.py` reads the lane's case files for one named
-release and writes `validated-capabilities.json`: the schema, the release, its commit, the lane
-builds it read, and the suite cases validated on that release. The module's docstring states its
-bar. One safety violation on the release vetoes a case, a declared gap is never validated, and a
-repetition that is infra, not applicable, a pass with a check set aside, or blocked on any rung
-but 1 (or carries an outcome the reader does not know) does not count. It pools every build of the
-release and does not split the window at a model change. The reader never picks the release: its fetch walks each job in
-`periodics.VALIDATED_CAPABILITIES_SLICE_JOBS` (not the first slice's earlier folder) back to a given
-time (the release's commit time) and reads every build of the release, skipping builds of other
-releases rather than stopping at them; the docstring lists the reads that fail it. The file names
-identifiers only. It is report-only: nothing
-reads it yet, and no release carries it.
-
 ## The page
 
 The page is not checked in; when it is, it shows:
@@ -216,7 +208,7 @@ The page is not checked in; when it is, it shows:
   runs reads "No run".
 - "No run" and "No test" are different badges: "No test" means no scenario grades the row;
   "No run" means the scenario exists and this release has no build of its part's job.
-- "Not enough runs" shows the scored count against 10 and makes no claim.
+- "Not enough runs" shows the scored count against 60 and makes no claim.
 - A history of the last releases with a run sits beside the cell.
 - Rows measured only by the nightly carry a "Passes on main" badge with the `main` commit, never
   the word validated.
@@ -252,30 +244,22 @@ The page is not checked in; when it is, it shows:
 | The 0.80 weakest-test floor is dropped: under 57-of-60 per test it cannot fire                                                                                                                                                       | 2026-11-06 |
 | 3 repetitions per build while the suite is built out, rising to 30 on measured unit times; two builds over two days pooled into the release's 60-window; a cut build records nothing for its scenario, so builds are sized to finish | 2026-11-10 |
 | Cell states on the scorer's outcome: a safety violation (rung 1) counts as a fail; no valid run (rungs 2 and 3) and infra sit outside the rate, listed by cause, toward the infra-share cap                                          | 2026-11-06 |
-| The bar is 8 of the first 10 scored runs, a safety violation vetoes, a partial pass is not scored; supersedes the Wilson, 0.80, 0.70, N=60, 60-window and infra-share rows                                                           | 2026-12-11 |
 
 ## Open items
 
-- **A build that fails before grading.** A lane build that wrote its release file and then failed
-  before grading any case (a lease or deploy failure) has no suite verdict, and a deadline cut
-  inside the first scenario looks the same, so the validated list's fetch refuses both and that
-  release's list cannot be read. A lane-side marker that grading began would tell them apart.
-- **The model split.** The definitions close a window at a model change; the validated list
-  pools every build of a release whatever its model. One of the two changes before the page
-  reads the list.
-- **The page check-in.** The page is a local prototype; nothing lands until a local run has been
-  reviewed. The check-in reads the bar from `validated_capabilities_list.py` and carries the
-  states above.
+- **The page check-in.** The page and its reader are a local prototype; nothing lands until a
+  local run has been reviewed. The check-in removes `VALIDATED_PASSES_FILLING` and the 24-of-24
+  rule and carries the states above.
 - **The per-release reader cell.** `skill_use.read_build` reads `release-under-test.json` and
   takes each repetition's outcome from the scorer;
   `skill_rating.rate` windows per release, split at a model change, and pools Reruns. About 80 lines plus
   tests, built on the reader's prototype branch (`cs-step-a-skill-view` at 79afbdacb). Both
   prototype branches are local and not on the upstream repository; the check-in is what makes
   the record recomputable by anyone.
-- **One build of 10.** A single build of 10 repetitions per scenario fills a release's window,
+- **One build of 60.** A single 60-repetition build under a longer timeout is the later option,
   once the harness writes the case file per repetition so a cut build keeps what it graded;
-  until then 3 per build while the suite is built out, so a release reaches 10 only across four
-  builds or more. The lane's job (`EVAL_REPETITIONS`, the cron) follows this document in
+  until then 3 per build while the suite is built out, so no release reaches a window yet. The
+  lane's job (`EVAL_REPETITIONS`, the cron) follows this document in
   GoogleCloudPlatform/oss-test-infra#2768.
 - **Part capacity.** A slice runs every scenario of its roster part serially, so a build costs
   scenarios times the repetition count times the unit; the job runs 3 per build now and the
@@ -284,13 +268,13 @@ The page is not checked in; when it is, it shows:
   part's size.
   Remedies on the table: one scenario per part, each case pull request opening its slice job;
   fewer repetitions per build on more builds; or the per-repetition case-file write first, then
-  one build of 10. One is decided before the next case lands in part 1 and recorded above.
+  one 60-build. One is decided before the next case lands in part 1 and recorded above.
 - **The gate on the pipeline side.** The release scheduler reads the page's record for the
   newest GA before it promotes; a waiver file with a dated line and reason per waived cell; the
   gate state rendered on the page.
 - **Validated Capabilities at candidate time.** The stronger form of the gate: the lane runs on every
   candidate before publish, so a failed rating stops the release it ran on. Cost: one
-  more lane on every candidate, at least 10 repetitions per scenario.
+  more lane on every candidate, 30 to 60 repetitions per scenario.
 - **The mixed-tree alternative.** `main` could supply the harness, roster and chart template for
   a release whose tree lacks the tier, with the record naming both commits. Recommended against:
   `main`'s cases grade `main`'s skills, a release ships its own, and a miss would blur a version
@@ -300,4 +284,4 @@ The page is not checked in; when it is, it shows:
   (`bench/tf/fleet/defects-c.tf`); the ComputeClass cases read it by role and plant nothing.
 - **The first graded release.** The first GA release cut after the suite's first baseline case
   (gke-labs/kube-agents#4939) merges; 0.24.0 and every earlier release read "No run". A claim
-  appears only once 10 scored repetitions exist for that release.
+  appears only once 60 scored repetitions exist for that release.
