@@ -836,13 +836,14 @@ work as background.
 
 At a cap of 2 or more, user cards may hold every slot except the one guaranteed to background
 triage, so a door's fan-out cannot silence alerts. Background cards may hold `cap - 1` slots at a
-cap of 2 or 3, and `cap // 2` slots at a cap of 4 or more, so half the worker pool stays open for
-interactive user requests during alert storms. In addition, background triage targeting any single
-`cluster-*` profile is capped at 2 concurrent workers so one noisy cluster cannot starve alerts
-from other clusters. At the default of 6, background may hold at most 3 slots (at most 2 per
-cluster) and user cards may hold up to 5. The slots between go to whoever is first, and user cards
-sort first. The price is that a burst of alerts drains more slowly than it would with every slot
-open to it, and a burst of user work likewise.
+cap of 2 or 3, and `cap // 2` slots at a cap of 4 or more, keeping half the worker pool open for
+interactive user requests during alert storms.
+
+Background triage targeting any single `cluster-*` profile is also capped at 2 concurrent workers so
+one noisy cluster cannot starve other clusters. At the default of 6, background may hold at most 3
+slots (at most 2 per cluster) and user cards may hold up to 5. The slots between go to whoever is
+first, with user cards sorting first. The trade-off is that a burst of alerts or user work drains
+more slowly than it would with every slot open to it.
 
 At a cap of 2 each class gets exactly one. At a cap of 1 nothing is held: a user card still goes
 ahead of waiting triage, but it waits for the running card to finish. A top-level user card that
