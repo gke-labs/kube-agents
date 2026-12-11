@@ -2,6 +2,7 @@ package answerscrub
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -94,6 +95,18 @@ var (
 	base64PaddingTokenPattern     = regexp.MustCompile(`^[A-Za-z0-9+/_-]+={1,2}(?:[\s,;)\]}>]|\\?["'](?:\s|$)|$)`)
 	yamlSecretBlockHeaderPattern  = regexp.MustCompile(`^([ \t]*)(?:data|stringData)[ \t]*:[ \t]*(?:#.*)?$`)
 	yamlBlockEntryPattern         = regexp.MustCompile(`^([ \t]+[-A-Za-z0-9_./]+[ \t]*:[ \t]*)([^\r\n#]+?)([ \t]*(?:#.*)?)$`)
+)
+
+// inlineKVSecretAtStartPattern is inlineKVSecretPattern at the start of the
+// text only, with the same groups.
+var inlineKVSecretAtStartPattern = regexp.MustCompile(`^(?:` + inlineKVSecretPattern.String() + `)`)
+
+// pairValueEndBytes end the first word of an unquoted value that
+// pairValueSpan reads; quotedPairValueEndBytes end it behind an opening
+// quote.
+const (
+	pairValueEndBytes       = " \t\r\n\f\"',)}]>;"
+	quotedPairValueEndBytes = " \t\r\n\f\"'"
 )
 
 var (
@@ -1673,8 +1686,93 @@ func keyValueOwnsProseLabel(label string) bool {
 	return m != nil && inlineSecretKey(strings.TrimRight(m[1], "_"))
 }
 
+// pairKeyAt reads the text at lo in n as the key of a pair: a key, a = or :
+// and the pair's value. For a prose value n[lo:hi] it holds that the value
+// ends at or before the pair's value, or has only the backslash of the pair
+// value's escaped opening quote. It returns the key and where the pair's
+// value starts.
+func pairKeyAt(n string, lo, hi int) (key string, valueAt int, ok bool) {
+	loc := inlineKVSecretAtStartPattern.FindStringSubmatchIndex(n[lo:])
+	if loc == nil {
+		return "", 0, false
+	}
+	valueAt = lo + loc[1]
+	if valueAt < hi && !(valueAt+1 == hi && escapedQuoteLen(n[valueAt:]) > 0) {
+		return "", 0, false
+	}
+	return strings.TrimRight(n[lo+loc[4]:lo+loc[5]], "_"), valueAt, true
+}
+
+// escapedQuoteLen is the length of the escaped quote that s starts with, a
+// backslash and " or ', or 0.
+func escapedQuoteLen(s string) int {
+	if strings.HasPrefix(s, `\"`) || strings.HasPrefix(s, `\'`) {
+		return len(`\"`)
+	}
+	return 0
+}
+
+// pairValueSpan is the span of the first word of the value that starts at
+// at in s: behind the value's opening quote, plain or escaped, the run up
+// to a blank, a line end or a quote; with no quote, the run up to a byte of
+// pairValueEndBytes. The backslash of an escaped quote behind the run is no
+// part of it.
+func pairValueSpan(s string, at int) (lo, hi int) {
+	ends := pairValueEndBytes
+	if q := escapedQuoteLen(s[at:]); q > 0 {
+		at, ends = at+q, quotedPairValueEndBytes
+	} else if at < len(s) && (s[at] == '"' || s[at] == '\'') {
+		at, ends = at+1, quotedPairValueEndBytes
+	}
+	end := strings.IndexAny(s[at:], ends)
+	if end < 0 {
+		end = len(s) - at
+	}
+	if end > 0 && s[at+end-1] == '\\' && escapedQuoteLen(s[at+end-1:]) > 0 {
+		end--
+	}
+	return at, at + end
+}
+
+// leadingEscapesLen is the length of the backslash escapes of a line break,
+// a carriage return or a tab that s starts with, each with the backslashes
+// in front of its own (the escapes that escapesWrittenOut writes out), or 0.
+func leadingEscapesLen(s string) int {
+	at := 0
+	for {
+		i := at
+		for i < len(s) && s[i] == '\\' {
+			i++
+		}
+		if _, ok := escapeAt(s, i); i == at || !ok {
+			return at
+		}
+		at = i + 1
+	}
+}
+
+// scrubProseSecrets also reads the pair at its value. A prose value can be
+// the key of a pair ("the token is API_TOKEN='x'", "the password is:" and
+// "password: x" on the next line):
+//
+//   - Each pair of the key/value rule whose key a span of this rule reaches
+//     is redacted here, as that rule redacts it in the text
+//     (kvSpansBehind).
+//   - Where a redacted prose value is a key that is no secret key
+//     (pairKeyAt), also straight after the backslash escape of a
+//     line break or a tab, the first word of the pair's value is redacted
+//     when it is token-shaped (valueTokenShaped), unless it starts a pair
+//     with a secret key, which stays whole for the key/value rule.
 func scrubProseSecrets(s string, sink secretSink) string {
 	return scrubNormalized(s, sink, func(n string, code [][2]int, rec func(lo, hi int, named bool)) {
+		// The spans that this rule redacts in n, in the order of the text:
+		// the prose values, and the first words of the pairs' values.
+		var taken, values, words [][2]int
+		take := func(lo, hi int, named bool) {
+			taken = append(taken, [2]int{lo, hi})
+			values = append(values, [2]int{lo, hi})
+			rec(lo, hi, named)
+		}
 		for _, m := range proseSecretPattern.FindAllStringSubmatchIndex(n, -1) {
 			lo, hi := m[4], m[5]
 			if strings.HasPrefix(n[lo:], Redacted) {
@@ -1690,7 +1788,7 @@ func scrubProseSecrets(s string, sink secretSink) string {
 				// reads as the value (#9090).
 				if end, ok := codeSpanEnd(code, lo); !ok || strings.EqualFold(n[lo:end], Redacted) {
 					if g := lo + markerGluedEnd(n[lo:]); g > lo+len(Redacted) && proseValueRedacted(n[lo+len(Redacted):g]) {
-						rec(lo, g, clearSecretNounPattern.MatchString(n[m[2]:m[3]]))
+						take(lo, g, clearSecretNounPattern.MatchString(n[m[2]:m[3]]))
 					}
 					continue
 				}
@@ -1701,11 +1799,127 @@ func scrubProseSecrets(s string, sink secretSink) string {
 			if keyValueOwnsProseLabel(n[m[2]:m[3]]) {
 				continue
 			}
-			if n[lo:hi] != Redacted && proseValueRedacted(n[lo:hi]) {
-				rec(lo, hi, clearSecretNounPattern.MatchString(n[m[2]:m[3]]))
+			if n[lo:hi] == Redacted || !proseValueRedacted(n[lo:hi]) {
+				continue
+			}
+			named := clearSecretNounPattern.MatchString(n[m[2]:m[3]])
+			take(lo, hi, named)
+			key, valueAt, ok := pairKeyAt(n, lo+leadingEscapesLen(n[lo:hi]), hi)
+			if !ok || inlineSecretKey(key) {
+				continue
+			}
+			vlo, vhi := pairValueSpan(n, valueAt)
+			if inner, _, ok := pairKeyAt(n, vlo, vlo); ok && inlineSecretKey(inner) {
+				continue
+			}
+			if valueTokenShaped(n[vlo:vhi]) {
+				taken = append(taken, [2]int{vlo, vhi})
+				words = append(words, [2]int{vlo, vhi})
+				rec(vlo, vhi, named)
 			}
 		}
+		if len(taken) > 0 {
+			kvSpansBehind(n, code, taken, values, words, rec)
+		}
 	})
+}
+
+// kvSpan is a span that the key/value rule redacts, and whether its key
+// names a credential outright.
+type kvSpan struct {
+	lo, hi int
+	named  bool
+}
+
+// kvSpansBehind reports, through rec, the spans of the key/value rule for
+// the pairs that the spans of the prose rule reach. taken is each span of
+// the prose rule: its values, and the first words of pairs' values (words).
+// It reads n two times:
+//
+//   - As it is: the spans of each pair whose key a span of taken reaches.
+//     The key of a pair is the text from where the pair starts to its first
+//     span.
+//   - With the prose values written over (proseValuesMasked): the spans of
+//     each pair that an added span reaches, a first word or a span of the
+//     first read, and of each pair that such a span reaches in turn. A pair
+//     in the value of the first one ("b: x" in "a: b: x") is read here under
+//     its own key.
+func kvSpansBehind(n string, code [][2]int, taken, values, words [][2]int, rec func(lo, hi int, named bool)) {
+	reported := map[kvSpan]bool{}
+	report := func(span kvSpan) {
+		if !reported[span] {
+			reported[span] = true
+			rec(span.lo, span.hi, span.named)
+		}
+	}
+	added := slices.Clone(words)
+	starts, spansOf := kvPairsOf(n, code)
+	sort.Slice(taken, func(i, j int) bool { return taken[i][0] < taken[j][0] })
+	next := 0 // the first span of taken that can reach a key
+	for _, start := range starts {
+		spans := spansOf[start]
+		for next < len(taken) && taken[next][1] <= start {
+			next++
+		}
+		if next == len(taken) || taken[next][0] >= spans[0].lo {
+			continue
+		}
+		for _, span := range spans {
+			added = append(added, [2]int{span.lo, span.hi})
+			report(span)
+		}
+	}
+	if len(added) == 0 {
+		return
+	}
+	added = mergeSpans(added)
+	starts, spansOf = kvPairsOf(proseValuesMasked(n, values), code)
+	next, reach := 0, 0 // the first span of added that can reach a pair; where the reported spans end
+	for _, start := range starts {
+		spans := spansOf[start]
+		end := start
+		for _, span := range spans {
+			end = max(end, span.hi)
+		}
+		for next < len(added) && added[next][1] <= start {
+			next++
+		}
+		if reach <= start && (next == len(added) || added[next][0] >= end) {
+			continue
+		}
+		for _, span := range spans {
+			reach = max(reach, span.hi)
+			report(span)
+		}
+	}
+}
+
+// kvPairsOf is the pairs that the key/value rule redacts in n: where each
+// pair starts, in the order of the text, and its spans.
+func kvPairsOf(n string, code [][2]int) (starts []int, spansOf map[int][]kvSpan) {
+	spansOf = map[int][]kvSpan{}
+	kvPairSecretSpans(n, code, func(pairStart, lo, hi int, named bool) {
+		if _, known := spansOf[pairStart]; !known {
+			starts = append(starts, pairStart)
+		}
+		spansOf[pairStart] = append(spansOf[pairStart], kvSpan{lo, hi, named})
+	})
+	sort.Ints(starts)
+	return starts, spansOf
+}
+
+// proseValuesMasked is n with each byte of each span of values written
+// over with the marker's closing bracket, so that the text keeps its
+// length. A span that is written over holds no key.
+func proseValuesMasked(n string, values [][2]int) string {
+	masked := []byte(n)
+	closing := Redacted[len(Redacted)-1]
+	for _, value := range values {
+		for i := value[0]; i < value[1]; i++ {
+			masked[i] = closing
+		}
+	}
+	return string(masked)
 }
 
 // scrubInlineKVSecrets redacts the value after a credential key and a = or
@@ -1745,12 +1959,29 @@ func scrubInlineKVSecrets(s string, sink secretSink) string {
 			sink.emit(s[lo:hi])
 		}
 	}
-	kvSecretSpans(n, code, nil, rec)
-	if written, ok := escapesWrittenOut(n); ok {
-		afterEscape := func(at int) bool { return at > 0 && written[at-1] != n[at-1] }
-		kvSecretSpans(written, code, afterEscape, rec)
-	}
+	kvPairSecretSpans(n, code, func(_, lo, hi int, named bool) { rec(lo, hi, named) })
 	return redactSpans(s, mergeSpans(spans))
+}
+
+// kvPairSecretSpans runs the two reads of scrubInlineKVSecrets on n, the
+// second one for the keys after an escape only, and reports each span that
+// kvSecretSpans finds with the place where its pair starts: its key, an
+// opening quote included.
+func kvPairSecretSpans(n string, code [][2]int, report func(pairStart, lo, hi int, named bool)) {
+	// kvSecretSpans asks only for each pair before it reports the pair's
+	// spans, so pairStart is the start of the pair that a span belongs to.
+	pairStart := 0
+	rec := func(lo, hi int, named bool) { report(pairStart, lo, hi, named) }
+	kvSecretSpans(n, code, func(at int) bool {
+		pairStart = at
+		return true
+	}, rec)
+	if written, ok := escapesWrittenOut(n); ok {
+		kvSecretSpans(written, code, func(at int) bool {
+			pairStart = at
+			return at > 0 && written[at-1] != n[at-1]
+		}, rec)
+	}
 }
 
 // escapesWrittenOut is s with each backslash escape of a line break, a
@@ -2961,7 +3192,7 @@ func isWordByte(c byte) bool {
 
 // scrubNormalized runs find over s with its markdown normalised away
 // (normalizeMarkdown) and redacts each span find reports in s itself, so
-// the markdown around a redacted value stays.
+// the markdown around a redacted value stays. Spans that overlap are joined.
 func scrubNormalized(s string, sink secretSink, find func(n string, code [][2]int, rec func(lo, hi int, named bool))) string {
 	n, idx, code := normalizeMarkdownSpans(s)
 	var spans [][2]int
@@ -2977,7 +3208,7 @@ func scrubNormalized(s string, sink secretSink, find func(n string, code [][2]in
 			sink.emit(s[lo:hi])
 		}
 	})
-	return redactSpans(s, spans)
+	return redactSpans(s, mergeSpans(spans))
 }
 
 // redactSpans replaces each span of s with the marker, a span that
