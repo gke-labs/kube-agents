@@ -10,6 +10,7 @@ import (
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
 )
 
 // tokenServer starts a server that accepts exactly one bearer token, on the
@@ -122,5 +123,141 @@ func TestWithKSATokenRefusesAnEmptyInboxOwner(t *testing.T) {
 	}
 	if _, err := Connect(ctx, clientURL(s), WithKSAToken(path, "has.a.dot")); err == nil {
 		t.Fatal("Connect accepted an inbox owner that is not a single subject token")
+	}
+}
+
+func newWorkerKey(t *testing.T) (nkeys.KeyPair, string) {
+	t.Helper()
+	kp, err := nkeys.CreateUser()
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	public, err := kp.PublicKey()
+	if err != nil {
+		t.Fatalf("PublicKey: %v", err)
+	}
+	return kp, public
+}
+
+// The option carries the key pair's public key, and its signature callback
+// signs the nonce it is given with that key: the signature verifies with the
+// public key alone, which is all the bus holds.
+func TestWorkerKeyNATSOptionPresentsThePublicKeyAndSignsTheNonce(t *testing.T) {
+	kp, public := newWorkerKey(t)
+	opt, err := WorkerKeyNATSOption(kp)
+	if err != nil {
+		t.Fatalf("WorkerKeyNATSOption: %v", err)
+	}
+	var o nats.Options
+	if err := opt(&o); err != nil {
+		t.Fatalf("applying the option: %v", err)
+	}
+	if o.Nkey != public {
+		t.Errorf("the option's key = %q, want the key pair's public key %q", o.Nkey, public)
+	}
+	if o.SignatureCB == nil {
+		t.Fatal("the option sets no signature callback")
+	}
+	nonce := []byte("nonce-from-the-server")
+	sig, err := o.SignatureCB(nonce)
+	if err != nil {
+		t.Fatalf("signing the nonce: %v", err)
+	}
+	verifier, err := nkeys.FromPublicKey(o.Nkey)
+	if err != nil {
+		t.Fatalf("FromPublicKey: %v", err)
+	}
+	if err := verifier.Verify(nonce, sig); err != nil {
+		t.Errorf("the signature does not verify with the public key: %v", err)
+	}
+	if err := verifier.Verify([]byte("another-nonce"), sig); err == nil {
+		t.Error("the signature verifies for a nonce it was not made for")
+	}
+}
+
+// A server that admits one nkey user and no other admits a client with the
+// option for that key, and refuses a client with the option for another key.
+func TestWorkerKeyNATSOptionConnectsToAServerThatAdmitsOnlyThatKey(t *testing.T) {
+	kp, public := newWorkerKey(t)
+	s := runJetStreamServer(t, -1, t.TempDir(), func(o *natsserver.Options) {
+		o.Nkeys = []*natsserver.NkeyUser{{Nkey: public}}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	opt, err := WorkerKeyNATSOption(kp)
+	if err != nil {
+		t.Fatalf("WorkerKeyNATSOption: %v", err)
+	}
+	c, err := Connect(ctx, clientURL(s), WithNATSOptions(opt))
+	if err != nil {
+		t.Fatalf("Connect with the server's key: %v", err)
+	}
+	c.Close()
+
+	other, _ := newWorkerKey(t)
+	otherOpt, err := WorkerKeyNATSOption(other)
+	if err != nil {
+		t.Fatalf("WorkerKeyNATSOption: %v", err)
+	}
+	if c, err := Connect(ctx, clientURL(s), WithNATSOptions(otherOpt)); err == nil {
+		c.Close()
+		t.Fatal("Connect succeeded with a key the server does not admit")
+	}
+}
+
+// The option builders that the dispatcher, the gateway, the verifier and a
+// session worker share present no key: the options they return set no nkey
+// and no signature callback. Only WorkerKeyNATSOption does, and only a profile
+// worker gives it (worker-adapter's Config.BusKey). A client with a key can't
+// connect to a server that sends no nonce, so the key stays out of them.
+func TestTheSharedOptionBuildersPresentNoKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	writeToken(t, path, "tok-a")
+	ksa, err := KSATokenNATSOptions(path, "chat-otter-1a2b")
+	if err != nil {
+		t.Fatalf("KSATokenNATSOptions: %v", err)
+	}
+	task, err := TaskCredentialNATSOptions(path, "a-task-credential", "worker-pod-1", "task-1")
+	if err != nil {
+		t.Fatalf("TaskCredentialNATSOptions: %v", err)
+	}
+	for name, opts := range map[string][]nats.Option{
+		"KSATokenNATSOptions":       ksa,
+		"TaskCredentialNATSOptions": task,
+	} {
+		var o nats.Options
+		for _, opt := range opts {
+			if err := opt(&o); err != nil {
+				t.Fatalf("%s: applying an option: %v", name, err)
+			}
+		}
+		if o.Nkey != "" || o.SignatureCB != nil {
+			t.Errorf("%s presents a key (nkey %q, a signature callback: %v), want none", name, o.Nkey, o.SignatureCB != nil)
+		}
+	}
+}
+
+// What the builder can't make an option of is named when it is built: no key
+// pair, and a key pair that is not a user's, which the bus admits none of.
+func TestWorkerKeyNATSOptionRefusesWhatIsNotAUserKeyPair(t *testing.T) {
+	if _, err := WorkerKeyNATSOption(nil); err == nil {
+		t.Error("the builder accepted no key pair")
+	}
+	account, err := nkeys.CreateAccount()
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := WorkerKeyNATSOption(account); err == nil {
+		t.Error("the builder accepted an account key pair")
+	}
+	// A user key pair with no seed: it has the public key and can't sign.
+	_, public := newWorkerKey(t)
+	publicOnly, err := nkeys.FromPublicKey(public)
+	if err != nil {
+		t.Fatalf("FromPublicKey: %v", err)
+	}
+	if _, err := WorkerKeyNATSOption(publicOnly); err == nil {
+		t.Error("the builder accepted a key pair that can't sign")
 	}
 }

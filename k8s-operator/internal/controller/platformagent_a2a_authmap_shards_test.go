@@ -132,9 +132,11 @@ func TestTheIdentityMapShardsStayUnderTheConfigMapLimitAtFleetScale(t *testing.T
 	}
 
 	// What the callout is allowed to read and told to read: the shards, all
-	// of them, and nothing else.
+	// of them, and no other ConfigMap. Its one other rule is the pod list of
+	// the worker key check.
 	role := buildA2ACalloutRole(agent, len(cms))
-	if len(role.Rules) != 1 || !slices.Equal(role.Rules[0].ResourceNames, a2aAuthMapShardNames(agent, len(cms))) {
+	if len(role.Rules) != 2 || !slices.Equal(role.Rules[0].ResourceNames, a2aAuthMapShardNames(agent, len(cms))) ||
+		slices.Contains(role.Rules[1].Resources, "configmaps") {
 		t.Errorf("the callout Role names %v, want every shard %v", role.Rules, a2aAuthMapShardNames(agent, len(cms)))
 	}
 	env := map[string]string{}

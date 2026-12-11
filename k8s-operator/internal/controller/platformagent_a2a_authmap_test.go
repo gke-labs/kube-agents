@@ -250,6 +250,13 @@ func TestRenderedAuthMapMatchesTheCalloutFixture(t *testing.T) {
 // Regenerate with: go test ./internal/controller/ -run TestRenderedNATSConf -update
 const natsConfFixturePath = "../../../a2a/authcallout/testdata/rendered-nats.conf"
 
+// natsConfFixtureNonceUser is the public key of the fixture's one nkey user.
+// It is a real public user key and not a placeholder, as the issuer and the
+// xkey are: the callout suite substitutes no value for it, and a server
+// refuses to start on a user key that does not decode. Nothing holds its seed,
+// which was dropped when the key was made, as the operator drops an install's.
+const natsConfFixtureNonceUser = "UD735ODR6A7OSHX7V4JEVWQIMOHQGJQ3UHQHU5XUHKMKJYMDSVUFKXX6"
+
 func TestRenderedNATSConfMatchesTheCalloutFixture(t *testing.T) {
 	// A single-server render: the callout suite starts one server from this
 	// file, and a cluster block would have it wait for peers that do not
@@ -262,7 +269,10 @@ func TestRenderedNATSConfMatchesTheCalloutFixture(t *testing.T) {
 		agent.Spec.Harness.Tuning = &agentv1alpha1.TuningSpec{}
 	}
 	agent.Spec.Harness.Tuning.BusReplicas = ptr.To(1)
-	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
+	keys := a2aTestCalloutKeys(t)
+	// A generated key differs on every run, so the fixture takes a fixed one.
+	keys.NonceUserPublic = natsConfFixtureNonceUser
+	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), keys, nil).Data["nats.conf"])
 
 	// The two values the pod supplies and a test process cannot: the server
 	// name, from the pod's env, and a pid file on the pod's data volume.

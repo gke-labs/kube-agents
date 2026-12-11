@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
 )
 
 // WithUserPassword authenticates as one of the deployment's static per-role
@@ -175,6 +176,34 @@ func TaskCredentialNATSOptions(path, credential, pod, task string) ([]nats.Optio
 		nats.UserInfo("", credential),
 		nats.CustomInboxPrefix("_INBOX." + TaskConsumerStem(pod, task)),
 	}, nil
+}
+
+// WorkerKeyNATSOption presents a profile worker's key at each connect and
+// reconnect: kp's public key in CONNECT's nkey field and, in sig, the server's
+// nonce signed with kp. The bus admits one key for each profile pod, so the
+// worker makes one key pair at its start and gives this option to each of its
+// connections, beside the pod's bus token.
+//
+// It is an option of its own, not part of KSATokenNATSOptions or
+// TaskCredentialNATSOptions, which other components share: a client with it
+// can't connect to a server that sends no nonce (nats.ErrNkeysNotSupported).
+// kp must be a user key pair with its seed, as nkeys.CreateUser makes one.
+func WorkerKeyNATSOption(kp nkeys.KeyPair) (nats.Option, error) {
+	if kp == nil {
+		return nil, fmt.Errorf("worker key: no key pair")
+	}
+	public, err := kp.PublicKey()
+	if err != nil {
+		return nil, fmt.Errorf("worker key: %w", err)
+	}
+	if !nkeys.IsValidPublicUserKey(public) {
+		return nil, fmt.Errorf("worker key: the key pair is not a user's")
+	}
+	// A key pair made from a public key alone can't sign the nonce.
+	if _, err := kp.Sign(nil); err != nil {
+		return nil, fmt.Errorf("worker key: the key pair can't sign: %w", err)
+	}
+	return nats.Nkey(public, kp.Sign), nil
 }
 
 // readToken reads and trims a token file. The kubelet writes the token with no

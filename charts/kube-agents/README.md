@@ -1599,6 +1599,27 @@ for both. On Kubernetes 1.29, or with `admissionPolicy.enabled=false`, the chart
 renders no policy, and each principal with a role for the kind can write a
 binding.
 
+Another, `kube-agents-a2a-worker-key-lease`, is generated from
+`k8s-operator/config/admission/a2a-worker-key-lease-policy.yaml`. The A2A auth
+callout has its own ServiceAccount, `<agent>-a2a-callout` in the install's
+namespace. In a profile namespace the policy lets only the callout's
+ServiceAccount of the install that owns the profile namespace create, update or
+delete a `Lease`. The policy also lets the cluster's own controllers remove a
+record with its pod or its namespace. The callout keeps one Lease for each
+profile worker pod, with the one key that the bus admits for that pod, and the
+policy holds each write of those records to the callout. It holds each Lease of
+a namespace with the two labels of a profile namespace
+(`app.kubernetes.io/component: profiles` and
+`app.kubernetes.io/part-of: kube-agents`) and no Lease of another namespace.
+Don't delete a profile pod with `--cascade=orphan`: the garbage collector's
+update is refused like each other update, and the pod waits.
+
+In a cluster with a second release, which sets `admissionPolicy.enabled=false`,
+the policy of the release that installs it applies to the profile namespaces of
+both. The policy is an object of that release, so an uninstall of that release
+removes it. The chart renders the policy on Kubernetes 1.30 and later with
+`admissionPolicy.enabled=true`.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's

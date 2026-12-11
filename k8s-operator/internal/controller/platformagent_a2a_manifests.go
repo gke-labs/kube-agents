@@ -2921,6 +2921,8 @@ func (r *PlatformAgentReconciler) ensureA2ACredsSecret(ctx context.Context, agen
 // the callout keypair would update the config Secret without rolling the
 // StatefulSet, leaving the server trusting an issuer nothing signs with any
 // more — every answer the callout gives refused, on a bus that looks healthy.
+// It carries the nonce user's public key on the same terms: a public key, so
+// the digest covers it.
 // a2aCrossAccountConsumerCreateStreams are the streams a principal in APP
 // or CONSOLE may create consumers on, which is all the TRUSTED account
 // exports the consumer-create API for (#4173): the streams its users'
@@ -3031,6 +3033,21 @@ accounts {
           publish { allow = [ "$SYS._INBOX.>" ] }
         }
       }
+    ]
+  }
+  # ` + a2aAccountNonce + `: one nkey user, so that the server sends a nonce to each client.
+  #
+  # A server puts a nonce in its INFO only when its config has an nkey user.
+  # A profile worker signs that nonce with the one key of its pod, and the
+  # auth callout checks the signature and admits one key for each profile pod.
+  #
+  # No client connects as this user, because the operator stored its public
+  # key and dropped its seed. The account has no export, no import and no
+  # JetStream, and the user is not in auth_users below, so a connection that
+  # names this key is decided by the callout, as every other is.
+  ` + a2aAccountNonce + ` {
+    users [
+      { nkey: ` + keys.NonceUserPublic + ` }
     ]
   }
   # TRUSTED: control-plane writers (gateway, provision, verifier, operator,
@@ -8810,6 +8827,19 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// the static users and refuses everything else — and refuses it as an
 	// Authorization Violation, which reads exactly like a credential
 	// problem. Ahead of the config for the hold below.
+	//
+	// Its pod read and key records in the profile namespace come first, for
+	// its worker key check: a callout without them refuses each profile
+	// worker, so no step below that fails may keep them away from a callout
+	// that is already applied. Nothing is written while the profile namespace
+	// is absent or lacks the chart's markers. A failure is the profile
+	// namespace's and stops nothing here; it joins the rest further down.
+	var calloutWorkerKeyErr error
+	if profileNamespaceThere, err := r.profileNamespaceExists(ctx, agent); err != nil {
+		calloutWorkerKeyErr = err
+	} else {
+		calloutWorkerKeyErr = r.reconcileA2ACalloutWorkerKeyRBAC(ctx, agent, profileNamespaceThere)
+	}
 	calloutGeneration, err := r.reconcileA2ACallout(ctx, agent, taskSigningKey.Public, len(authMaps))
 	if err != nil {
 		return state, err
@@ -9034,6 +9064,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// to the worker's own pod; the same rule as the quota's.
 	if err := r.reconcileCredentialBrokerProfilePodRead(ctx, agent, profileFenced); err != nil {
 		*profileErr = goerrors.Join(*profileErr, err)
+	}
+	// The callout's worker-key Role and binding there were applied ahead of
+	// the callout (above); their failure is the profile namespace's too.
+	if calloutWorkerKeyErr != nil {
+		*profileErr = goerrors.Join(*profileErr, calloutWorkerKeyErr)
 	}
 
 	// The dispatcher (platformagent_a2a_dispatcher.go), when this operator

@@ -607,6 +607,27 @@ that analysis; the callout service inherits its hardening requirements. The call
 validates the client's KSA token against the cluster's OIDC issuer (audience-bound,
 short-lived, kubelet-rotated) and returns the account and the permission set.
 
+A profile worker's connection also presents a key. The server config holds one nkey user
+in an account of its own, `NONCE`, so that the server sends a nonce to each client. The
+operator stores that user's public key and no seed, the user is in no `auth_users` list,
+and no client connects as it. The worker makes a user key pair in memory at its start and
+signs the nonce at each connect of each of its connections. The callout checks the
+signature and admits one key for each profile pod. It records the key of the worker
+container's first connect in a Lease of the profile namespace (`a2a-worker-key-<pod UID>`,
+owned by the pod), and it refuses a later connection of the pod with another key, with no
+key, or from an address that is not the pod's. A new worker container gets a new key in
+the record. A replica of the callout sets or changes a key only for a worker container
+that started after each pod of the callout carried the label
+`kubeagents.x-k8s.io/a2a-callout-worker-key` and ran the replica's own image, which the
+replica reads from a list of the callout's pods. That list holds each pod object of the
+callout, also one in the phase `Failed` or `Succeeded`, so such a pod of an earlier version
+holds each new key back until it is deleted. A worker whose first connect is refused, or
+meets a server that sends no nonce yet, tries again for thirty seconds and then ends. A
+worker that the bus goes on refusing for more than five minutes ends its process. For a
+pool worker the kubelet then starts a new container, which makes a new key. A Job worker is
+not started again. The bound is five minutes because the server gives the same error when
+the callout gives no answer, and a roll of the callout must not end the workers.
+
 Revocation is the issuer's problem for the credential, and the issuer has solved it: a
 projected token is bound to its pod, so the API server stops authenticating it once the
 pod object is gone - measured at about ten seconds behind the delete, which is the
@@ -712,6 +733,11 @@ Layout:
   inner user JWT's signature is checked). So anything able to publish into this account's
   `$SYS._INBOX.>` and win the race can refuse an authorization - it could not forge a
   grant without the issuer seed, but it could deny one. Nothing else belongs in here.
+- **`NONCE`** - one nkey user and nothing else, so that the server sends a nonce to each
+  client. The config holds the user's public key; the operator stored no seed for it, and
+  the user is in no `auth_users` list. The account has no export, no import and no
+  JetStream. A profile worker signs the nonce with the key of its pod (above,
+  "Authentication is auth callout").
 - **One application account per scope.** The account is the tenant boundary and the blast
   radius container. Stage 1 exercises exactly one; the multi-scope split (and any
   cross-account exports) is designed but deliberately unexercised until a second scope

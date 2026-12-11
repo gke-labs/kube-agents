@@ -105,6 +105,22 @@ const (
 	// and a hundred absorbs one reconnecting fleet's burst.
 	tokenReviewQPS   = 50
 	tokenReviewBurst = 100
+
+	// envPodName is this replica's pod and envPeerSelector the label selector
+	// of the callout's own pods: what the worker key check lists
+	// (authcallout/calloutpeers.go). The operator renders both.
+	envPodName      = "POD_NAME"
+	envPeerSelector = "A2A_CALLOUT_PEER_SELECTOR"
+
+	// workerKeyQPS and workerKeyBurst are the rate limit of the worker key
+	// check's own client: a pod read and a record read for each connection of
+	// a profile pod, a list and a write more when a key is set, and one list
+	// of the callout's pods each period. A client of its own, so a pool that
+	// reconnects together does not queue behind the token reviews, or they
+	// behind it. The allowance is the token reviews': each such connection
+	// is one review too.
+	workerKeyQPS   = 50
+	workerKeyBurst = 100
 )
 
 func main() {
@@ -205,14 +221,46 @@ func run(log *slog.Logger) error {
 		log.Error("the task credential lifetime is unusable; task credentials will be refused", "error", taskLifetimeErr)
 	}
 
+	// The worker key check's two settings. Refused rather than defaulted, as
+	// the shard count is: an image newer than the operator rendering it stops
+	// here, and the rollout does not go on.
+	podName := os.Getenv(envPodName)
+	if podName == "" {
+		return fmt.Errorf("%s is required; the operator renders it from the pod's own name", envPodName)
+	}
+	peerSelector := os.Getenv(envPeerSelector)
+	if peerSelector == "" {
+		return fmt.Errorf("%s is required; the operator renders it from the callout Deployment's selector", envPeerSelector)
+	}
+
 	restCfg, err := rest.InClusterConfig()
 	if err != nil {
 		return fmt.Errorf("in-cluster config: %w", err)
+	}
+	workerKeyClientset, err := kubernetes.NewForConfig(withWorkerKeyLimits(rest.CopyConfig(restCfg)))
+	if err != nil {
+		return fmt.Errorf("building the worker key check's Kubernetes client: %w", err)
 	}
 	clientset, err := kubernetes.NewForConfig(withTokenReviewLimits(restCfg))
 	if err != nil {
 		return fmt.Errorf("building the Kubernetes client: %w", err)
 	}
+	workerKeyClient, err := authcallout.NewKubeWorkerKeyClient(workerKeyClientset)
+	if err != nil {
+		return err
+	}
+	peerLister, err := authcallout.NewKubeCalloutPeerLister(workerKeyClientset, namespace, peerSelector)
+	if err != nil {
+		return err
+	}
+	peers, err := authcallout.NewCalloutPeerWatch(peerLister, podName, authcallout.DefaultCalloutPeerListPeriod, nil)
+	if err != nil {
+		return err
+	}
+	// One line each time the reason changes for which no worker key is set:
+	// it names the pod that is not of this version.
+	peers.Log = log
+	go peers.Run(ctx)
 
 	store, err := authcallout.NewShardedStore(log, authMapShards)
 	if err != nil {
@@ -245,6 +293,8 @@ func run(log *slog.Logger) error {
 
 		TaskCredentialMaxLifetime:        taskMaxLifetime,
 		TaskCredentialMaxLifetimeInvalid: taskLifetimeErr,
+
+		WorkerKeys: &authcallout.WorkerKeys{Client: workerKeyClient, Peers: peers},
 	}, log)
 	if err != nil {
 		return err
@@ -343,6 +393,14 @@ func run(log *slog.Logger) error {
 func withTokenReviewLimits(cfg *rest.Config) *rest.Config {
 	cfg.QPS = tokenReviewQPS
 	cfg.Burst = tokenReviewBurst
+	return cfg
+}
+
+// withWorkerKeyLimits sets the rate limit of the worker key check's client;
+// see workerKeyQPS.
+func withWorkerKeyLimits(cfg *rest.Config) *rest.Config {
+	cfg.QPS = workerKeyQPS
+	cfg.Burst = workerKeyBurst
 	return cfg
 }
 

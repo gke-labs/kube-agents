@@ -26,6 +26,10 @@ func setEnvBeforeAddressees(t *testing.T) {
 	t.Setenv(envAudience, "kube-agents-bus")
 	t.Setenv(envIssuerSeed, string(seed))
 	t.Setenv(envReservedPrincipals, "callout,gateway,bridge,seed,web,console,sys")
+	// The worker key check's two, read after the addressee list: set so a
+	// test that gets past the list reaches the in-cluster config.
+	t.Setenv(envPodName, "agent-a2a-callout-7d9c-abcde")
+	t.Setenv(envPeerSelector, "app=agent-a2a-callout")
 	// Blanked so the in-cluster config fails even when the test itself runs
 	// in a pod; otherwise run would go on to serve and watch.
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")

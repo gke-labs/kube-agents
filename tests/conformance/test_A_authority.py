@@ -5350,6 +5350,66 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             "the task connection no longer derives one task's grants; a task then has no connection for its events",
         )
 
+    def test_A3_each_connection_of_a_profile_pod_passes_the_pods_key_check(self) -> None:
+        """An AgentProfile pod's connection is admitted only after the check of the pod's one key.
+
+        The bus admits one key for each profile pod. The worker makes a key
+        pair at its start and signs the server's nonce with it at each
+        connect; the callout records the first key of a pod and compares each
+        later connection of the pod with it (`admitWorkerKey`,
+        a2a/authcallout/workerkey.go).
+
+        The check comes before the two kinds of connection divide, so the pod
+        connection and a task connection both pass it, and its error is a
+        refusal. The command gives the service the check with no switch, so
+        each callout that serves runs it. This reads the source text. The
+        refusals themselves are the Go tests of `a2a/authcallout`
+        (`TestWorkerKey_*`).
+        """
+        authorize = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_callout_service"), "authorize"))
+        check = authorize.find("s.admitWorkerKey(ctx, req, att)")
+        divide = authorize.find('if taskToken == "" {')
+        self.assertNotEqual(-1, check, "authorize no longer calls the worker key check for a profile pod")
+        self.assertNotEqual(-1, divide, "authorize no longer has a pod-connection branch for a profile entry")
+        self.assertEqual(
+            1,
+            authorize.count("s.admitWorkerKey("),
+            "authorize calls the worker key check in more than one place; this row reads one",
+        )
+        self.assertLess(
+            check,
+            divide,
+            "the worker key check comes after the pod connection and the task connection divide, "
+            "so one of the two kinds of connection no longer passes it",
+        )
+        guard = re.search(r"if s\.workerKeys != nil \{(.*?)\n\t\t\t\}\n", authorize, re.DOTALL)
+        assert guard is not None, "authorize no longer has the worker key check under the service's setting"
+        self.assertEqual(
+            [
+                "iferr:=s.admitWorkerKey(ctx,req,att);err!=nil{",
+                'returndecision{},fmt.Errorf("%snarrowsonitsprofile\'spod%q,buttheconnection\'skeywasrefused:%w",'
+                "att.ServiceAccount,att.PodName,err)",
+                "}",
+            ],
+            [re.sub(r"\s+", "", line) for line in guard.group(1).splitlines() if line.strip()],
+            "the worker key check of authorize does more or less than refuse the connection on the check's error",
+        )
+        # The service takes the setting that the command gives it: authorize
+        # reads s.workerKeys, so NewService must set it from the config.
+        new_service = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_callout_service"), "NewService"))
+        self.assertRegex(
+            new_service,
+            r"\n\t\tsvc\.workerKeys = cfg\.WorkerKeys\n",
+            "NewService no longer gives the service the worker key setting of its config, "
+            "so authorize runs no worker key check",
+        )
+        self.assertRegex(
+            h.text("a2a_callout_main"),
+            r"\n\t\tWorkerKeys: &authcallout\.WorkerKeys\{Client: workerKeyClient, Peers: peers\},\n\t\}, log\)",
+            "the callout's command no longer gives the service its worker key check in the one "
+            "service config; a callout that starts without the setting runs no check",
+        )
+
     def test_A3_the_events_subject_has_no_rendered_writer(self) -> None:
         """A chat session's `…events` has no writer in the rendered map at all.
 

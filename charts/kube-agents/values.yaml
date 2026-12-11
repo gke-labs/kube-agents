@@ -32,6 +32,9 @@
 # are held to the names and labels it renders, bindings to its own roles.
 # And templates/teambinding-admission-policy.yaml: only a principal that
 # teamBindingPrincipals names may create or change a TeamBinding.
+# And templates/a2a-worker-key-lease-admission-policy.yaml: only the A2A auth
+# callout writes a Lease in a profile namespace, where it keeps the one bus key
+# of each profile worker pod.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:

@@ -1213,6 +1213,7 @@ kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 kubectl apply -f config/admission/agentschedule-creator-policy.yaml
 kubectl apply -f config/admission/operator-rbac-policy.yaml
+kubectl apply -f config/admission/a2a-worker-key-lease-policy.yaml
 # Names no principal as shipped, so it refuses each create and each change of a TeamBinding.
 # First put the user names that may write one into the `principals` variable, as a CEL list in
 # the quoted YAML value: expression: "['ana@example.com']". A later apply of the unchanged file
@@ -1229,7 +1230,9 @@ such step. On a manual Method 2 upgrade (or a shared cluster with multiple insta
 pods. Re-apply `config/admission/operator-rbac-policy.yaml` too, which holds the operator's own RBAC
 writes to the objects it renders. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
 pods the A2A gateway creates free to run as any ServiceAccount in the
-namespace. The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
+namespace. Apply `config/admission/a2a-worker-key-lease-policy.yaml` too, which lets only the A2A
+auth callout write a Lease in a profile namespace.
+The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
 an operator feature that needs the second policy stays off. Likewise `A2A_DISPATCHER_JOB_POLICY`:
 without it the operator runs no dispatcher Job mode, and unattended profile tasks have no worker
 and are refused at admission (`no-worker`), as are confirmed changes (`change-needs-job`); set it on the operator only once the third policy is applied. With it set, with the dispatcher running (the default; `A2A_PROFILE_DISPATCHER=false` switches it off), the `PlatformAgent`'s `DispatcherJobMode` condition says whether Job mode is on, and why not. Read each file's header for what the
