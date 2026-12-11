@@ -164,9 +164,9 @@ SCOPED_POOL_ALLOWED_ROLES: tuple[str, ...] = ()
 #: Where each identity comes from, as the chat line names it.
 AGENT_POD_SOURCE = "agent pod"
 BROKER_SOURCE = "credential broker"
-CR_ANNOTATION_SOURCE = "agent pod, per the PlatformAgent"
-SCOPED_POOL_SOURCE = "credential broker, scoped pool"
-CHAT_SOURCE = "credential broker, Google Chat"
+CR_ANNOTATION_SOURCE = "declared by the PlatformAgent"
+SCOPED_POOL_SOURCE = "scoped pool account"
+CHAT_SOURCE = "Google Chat account"
 #: How a policy member names a service account. A deleted account's binding
 #: reads `deleted:serviceAccount:...` and so never matches: nothing holds it.
 SERVICE_ACCOUNT_MEMBER_PREFIX = "serviceAccount:"
@@ -206,7 +206,7 @@ NO_ANNOTATION_NOTE = (
 )
 ANNOTATION_MISMATCH_NOTE = (
     f"ℹ️ **{WATCH_NAME}:** the agent's ServiceAccount `{{account}}` names {{live}} for Workload Identity, "
-    "but the PlatformAgent's `spec.security.serviceAccountAnnotations` names `{cr}`; `{cr}` is still checked."
+    "but the PlatformAgent's `spec.security.serviceAccountAnnotations` names `{cr}`; that account is still checked."
 )
 ANNOTATION_AGREES_NOTE = (
     f"ℹ️ **{WATCH_NAME}:** the agent's ServiceAccount `{{account}}` names `{{cr}}` for Workload Identity again, "
