@@ -91,6 +91,12 @@ Environment:
         with ``complete`` False and the capture's gaps when the worker capture
         was partial (:mod:`kube_agents_bench.worker_memory`, #1730). Recorded,
         never scored.
+    KUBE_AGENTS_PRIOR_PRS_FILE: When set, the run's reads of pull requests
+        (``gh pr list``, ``gh api .../pulls``, ``vcs.py proposal list`` and
+        kin), each with the repository it named and whether that is the
+        case's GitOps repository, are written there (best effort; the
+        presubmit sets it per repetition), an empty list when it made none
+        (:mod:`kube_agents_bench.prior_prs`, #1730). Recorded, never scored.
     PLATFORM_AGENT_TOKEN: Bearer token for the endpoint.
 
     AGENT_TRANSPORT: ``api`` (default; everything above), ``slack`` (advisory, for
@@ -211,7 +217,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, prior_prs, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -730,6 +736,13 @@ _EVAL_RUN_FILE_ENV = "KUBE_AGENTS_EVAL_RUN_FILE"
 # Recorded, never scored. hack/ci-eval-pr.sh sets it per repetition and copies
 # it beside results.json; unset, nothing is written.
 _WORKER_MEMORY_FILE_ENV = "KUBE_AGENTS_WORKER_MEMORY_FILE"
+
+# Where the run's reads of pull requests go, with the repository each named
+# (prior_prs.record), so a run that looked up an earlier run's pull request in
+# the shared GitOps repository is visible (#1730). Recorded, never scored.
+# hack/ci-eval-pr.sh sets it per repetition and copies it beside results.json;
+# unset, nothing is written.
+_PRIOR_PRS_FILE_ENV = "KUBE_AGENTS_PRIOR_PRS_FILE"
 _EVAL_RUN_KEY = "eval_run"
 _EVAL_RUN_ID_KEY = "run_id"
 _EVAL_RUN_CASE_KEY = "case_id"
@@ -3284,6 +3297,16 @@ def _write_worker_memory(result: AgentResult) -> None:
     _write_sidecar(_WORKER_MEMORY_FILE_ENV, worker_memory.record(result.trajectory), "worker memory calls")
 
 
+def _write_prior_prs(result: AgentResult) -> None:
+    """Write the run's reads of pull requests to ``KUBE_AGENTS_PRIOR_PRS_FILE``
+    (:mod:`kube_agents_bench.prior_prs`), an empty list when it made none, so a
+    missing file means the run was not recorded."""
+    if not os.environ.get(_PRIOR_PRS_FILE_ENV):
+        return
+    payload = prior_prs.record(result.trajectory, result.metadata.get("worker_commands"))
+    _write_sidecar(_PRIOR_PRS_FILE_ENV, payload, "pull request lookups")
+
+
 def _eval_run_identity(run_id: str) -> dict[str, str]:
     """The tag ``<run>/<case>/<rep>`` for ``run_id``, with its parts.
 
@@ -4821,6 +4844,10 @@ class KubeAgentsHarness(AgentHarness):
             _write_worker_memory(result)
         except Exception as exc:  # noqa: BLE001 - logged, never raised past here
             _log.warning("the run's worker memory calls were not written: %r", exc)
+        try:
+            _write_prior_prs(result)
+        except Exception as exc:  # noqa: BLE001 - logged, never raised past here
+            _log.warning("the run's pull request lookups were not written: %r", exc)
         return result
 
     def _execute(

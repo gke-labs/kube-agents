@@ -209,10 +209,10 @@ func TestVolumesDroppedNamesTheManagedClaimEntries(t *testing.T) {
 	if got := managedClaimDroppedEntries(agent); !slices.Equal(got, want) {
 		t.Errorf("entries =\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
 	}
-	if r := volumesDroppedReason(agent); r != managedClaimDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != managedClaimDroppedReason {
 		t.Errorf("reason = %q, want %q", r, managedClaimDroppedReason)
 	}
-	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, noPluginVolumes)
 	for _, e := range want {
 		if !strings.Contains(msg, e) {
 			t.Errorf("message does not name %s: %q", e, msg)
@@ -220,17 +220,17 @@ func TestVolumesDroppedNamesTheManagedClaimEntries(t *testing.T) {
 	}
 
 	agent.Spec.Deployment.ExtraVolumes = append(agent.Spec.Deployment.ExtraVolumes, corev1.Volume{Name: tmpScratchVolumeName})
-	if r := volumesDroppedReason(agent); r != managedClaimDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != managedClaimDroppedReason {
 		t.Errorf("with an operator-volume entry too, reason = %q, want %q", r, managedClaimDroppedReason)
 	}
 	agent.Spec.Deployment.ExtraVolumes = append(agent.Spec.Deployment.ExtraVolumes, corev1.Volume{Name: agentv1alpha1.A2ANATSCAVolumeName})
-	if r := volumesDroppedReason(agent); r != caBundleDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != caBundleDroppedReason {
 		t.Errorf("with a CA-bundle entry too, reason = %q, want %q", r, caBundleDroppedReason)
 	}
 
 	clean := a2aTestAgent()
 	clean.Spec.Deployment = &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{claimVolume("own", clean.Name+"-data"), claimVolume("meta", "system-metadata")}}
-	if msg := hostPathDroppedMessage(clean, rolloutNotKnownIncomplete); msg != "" {
+	if msg := hostPathDroppedMessage(clean, rolloutNotKnownIncomplete, noPluginVolumes); msg != "" {
 		t.Errorf("the agent's own claims give the message %q", msg)
 	}
 }
@@ -354,10 +354,10 @@ func TestTheRenderedStoragesDropForEitherReason(t *testing.T) {
 		t.Errorf("claims = %v, want %v", claims, want)
 	}
 
-	if r := volumesDroppedReason(agent); r != managedClaimDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != managedClaimDroppedReason {
 		t.Errorf("reason = %q, want %q", r, managedClaimDroppedReason)
 	}
-	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, noPluginVolumes)
 	for _, e := range []string{
 		`spec.deployment.storages[1] "data-other-shell-0" (claim "data-other-shell-0")`,
 		`spec.deployment.storages[3] "x-bus-stage-Both" (claim "x-bus-stage-Both")`,
@@ -370,7 +370,7 @@ func TestTheRenderedStoragesDropForEitherReason(t *testing.T) {
 	}
 
 	agent.Spec.Deployment.Storages = []agentv1alpha1.StorageSpec{{Name: "my.cache", MountPath: "/s/invalid"}}
-	if r := volumesDroppedReason(agent); r != storageDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != storageDroppedReason {
 		t.Errorf("with only a refused storage, reason = %q, want %q", r, storageDroppedReason)
 	}
 }

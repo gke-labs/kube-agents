@@ -471,7 +471,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Eight KV buckets ride the same JetStream deployment:
+Nine KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -590,6 +590,12 @@ Eight KV buckets ride the same JetStream deployment:
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
   seed hold CREATE and INFO on it for the info-then-add guard. The
   [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
+- `SCHEDULE_PROPOSALS` - a schedule change awaiting the confirm of the person who asked for
+  it, held on the bus so a gateway failover keeps a pending confirm. The gateway is its only
+  reader and writer by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_PROPOSALS` and
+  no consumer verb: an entry is read by its key. A 1-hour max age (`--ttl=1h`) clears an entry
+  after that, a 64KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE and
+  INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 

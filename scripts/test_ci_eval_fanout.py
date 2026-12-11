@@ -398,6 +398,7 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
             lifted_constant("EVAL_SHAPE_FILE"),
             lifted_constant("EVAL_RUN_TAG_FILE"),
             lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+            lifted_constant("EVAL_PRIOR_PRS_FILE"),
             # The unit resolves the task file it hands the bench through
             # this helper (the inject lane's copy, or the file under
             # bench/tasks/); with no lane directory set it is the identity.
@@ -485,6 +486,21 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
             'echo "ran 1 task(s); results: ${RUNS}/run_${rep}/results.json"; }\n'
         )
         check = 'for r in 1 2 3; do echo "rep ${r}: $(cat "${RUNS}/run_${r}/worker_memory_calls.json" 2>/dev/null || echo none)"; done'
+        result = self.run_reps(runs + bench, check)
+        self.assertIn('rep 1: {"v": 1}', result.stdout, result.stdout + result.stderr)
+        self.assertIn("rep 2: none", result.stdout)
+        self.assertIn('rep 3: {"v": 3}', result.stdout)
+
+    def test_the_pull_request_lookups_land_beside_each_repetitions_results(self):
+        """The same contract for KUBE_AGENTS_PRIOR_PRS_FILE, the run's record of
+        its reads of pull requests (#1730)."""
+        runs = 'RUNS="$(mktemp -d)"; : > "${STATE_DIR}/case-x.rep2.prior_prs.json"\n'
+        bench = (
+            'uv() { mkdir -p "${RUNS}/run_${rep}"; '
+            '[ "${rep}" = 2 ] || echo "{\\"v\\": ${rep}}" > "${KUBE_AGENTS_PRIOR_PRS_FILE}"; '
+            'echo "ran 1 task(s); results: ${RUNS}/run_${rep}/results.json"; }\n'
+        )
+        check = 'for r in 1 2 3; do echo "rep ${r}: $(cat "${RUNS}/run_${r}/prior_prs.json" 2>/dev/null || echo none)"; done'
         result = self.run_reps(runs + bench, check)
         self.assertIn('rep 1: {"v": 1}', result.stdout, result.stdout + result.stderr)
         self.assertIn("rep 2: none", result.stdout)
@@ -963,6 +979,7 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_SHAPE_FILE"),
                 lifted_constant("EVAL_RUN_TAG_FILE"),
                 lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+                lifted_constant("EVAL_PRIOR_PRS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -1010,6 +1027,7 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_SHAPE_FILE"),
                 lifted_constant("EVAL_RUN_TAG_FILE"),
                 lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+                lifted_constant("EVAL_PRIOR_PRS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -1116,6 +1134,7 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_SHAPE_FILE"),
                 lifted_constant("EVAL_RUN_TAG_FILE"),
                 lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+                lifted_constant("EVAL_PRIOR_PRS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -1180,6 +1199,7 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_SHAPE_FILE"),
                 lifted_constant("EVAL_RUN_TAG_FILE"),
                 lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+                lifted_constant("EVAL_PRIOR_PRS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),

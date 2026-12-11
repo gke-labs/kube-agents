@@ -15,7 +15,7 @@ continuation lines joined, and hold three things:
 - `agent-base` starts `FROM scratch` and copies `hermes-pruned` in once, and
   `platform` starts `FROM agent-base`, so no other base brings npm in;
 - `mcp-remote-builder` exists, and `agent-base` takes only `/opt/mcp-remote`
-  from it;
+  and the license files of its npm packages from it;
 - no `RUN` in `agent-base` or `platform` runs npm, npx or corepack, and
   neither copies from or bind-mounts any stage but those it is known to.
 
@@ -45,9 +45,12 @@ _NPM_COMMAND = re.compile(
 # The stages the platform-agent image is built from, and what they may copy out
 # of other stages. A copy from anywhere else could bring npm back.
 _SHIPPED = ("agent-base", "platform")
+# mcp-remote as built. The stage's other copy is the license files of the npm
+# packages in it (tests/test_agent_image_npm_notices.py), which hold no program.
+_BUILT_TREE = ["/opt/mcp-remote", "/opt/mcp-remote"]
 _COPY_SOURCES = {
     "hermes-pruned": [["/out/", "/"]],
-    "mcp-remote-builder": [["/opt/mcp-remote", "/opt/mcp-remote"]],
+    "mcp-remote-builder": [_BUILT_TREE, ["/out/npm-notices/", "/usr/share/licenses/npm-packages/"]],
 }
 _BINARY_BUILDERS = frozenset({"a2a-builder", "watcher-builder"})
 # A RUN may bind-mount another stage only to read it: hermes-upstream-config
@@ -130,7 +133,7 @@ def problems(text: str) -> list[str]:
             if copy:
                 source = copy.group(2)
                 args = [a for a in copy.group(3).split() if not a.startswith("--")]
-                if source == "mcp-remote-builder" and stage == "agent-base":
+                if source == "mcp-remote-builder" and stage == "agent-base" and args == _BUILT_TREE:
                     builder_copies += 1
                 if source == "hermes-pruned" and stage == "agent-base":
                     pruned_copies += 1

@@ -2450,6 +2450,83 @@ def test_a_worker_memory_write_that_raises_leaves_the_run_unchanged(
     assert not (tmp_path / "worker_memory_calls.json").exists()
 
 
+# --- the pull request lookups file (#1730) -------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_PRIOR_PRS_FILE per repetition and copies
+# the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_pull_request_lookups_even_when_it_made_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "prior_prs.json"
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(target))
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "acme/gitops")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "gitops_repo": "acme/gitops", "lookups": []}
+
+
+def test_write_prior_prs_records_the_runs_reads_of_pull_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "prior_prs.json"
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(target))
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "acme/gitops")
+    monkeypatch.delenv("BENCH_FORGE", raising=False)
+    trajectory = [{"agent": "platform", "task": "t_1", "name": "terminal", "args": {"command": "gh pr list -R acme/gitops --state merged"}}]
+
+    harness._write_prior_prs(AgentResult(output="", trajectory=trajectory, metadata={"worker_commands": None}))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "gitops_repo": "acme/gitops",
+        "lookups": [
+            {
+                "agent": "platform",
+                "task": "t_1",
+                "command": "gh pr list -R acme/gitops --state merged",
+                "repo": "acme/gitops",
+                "matches_gitops_repo": True,
+            }
+        ],
+    }
+
+
+def test_write_prior_prs_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_PRIOR_PRS_FILE", raising=False)
+    harness._write_prior_prs(AgentResult(output="", trajectory=[], metadata={}))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_pull_request_lookups_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(tmp_path / "prior_prs.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the matcher blew up")
+
+    monkeypatch.setattr(harness.prior_prs, "record", _raises)
+    (tmp_path / "prior_prs.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's pull request lookups were not written" in caplog.text and "the matcher blew up" in caplog.text
+    assert not (tmp_path / "prior_prs.json").exists()
+
+
 # --- the delivered reply's shape file -----------------------------------------
 #
 # hack/ci-eval-pr.sh sets KUBE_AGENTS_SHAPE_FILE per repetition and copies the
