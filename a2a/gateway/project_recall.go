@@ -49,7 +49,7 @@ const (
 	projectRecallNoPlanner    = "no-planner-configured"
 	projectRecallNoProfile    = "no-profile"
 	projectRecallNotPlanner   = "not-the-planner"
-	projectRecallNoCredential = "no-task-credential"
+	projectRecallNoCredential = "no-task-credential" // #nosec G101 -- a refusal reason's name, not a credential
 )
 
 // The source check's refusals beyond the ones a source's own grammar names
@@ -96,8 +96,8 @@ type projectAsker struct {
 	// gateway's own scope verdict (the declaration, then the resolved scope
 	// for a target only a folder, organization or selector reaches), the
 	// task's grant scope holding it, and no profile pinned to it refusing
-	// the task's tier, as a dispatch there at that tier would be refused. scopeOK is false when the declaration or
-	// the resolved scope can't be read, which refuses every incident.
+	// the task's tier, as a dispatch there at that tier would be refused. scopeOK is false when the declaration
+	// can't be read, which refuses every incident.
 	inScope func(clusterTarget) bool
 	scopeOK bool
 }
@@ -158,8 +158,9 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 // projectRecallAsker reads what a task at taskScope could already see: the
 // managed list (an unreadable one refuses every repository) and the clusters
 // the gateway's scope check accepts for a target, held to the task's grant
-// scope, as the scope-clusters page decides them (a declaration or a
-// resolved scope that can't be read refuses every incident).
+// scope, as the scope-clusters page decides them (a declaration that can't
+// be read refuses every incident; a resolved scope that can't be read counts
+// as none).
 func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope, tier capability.Tier) projectAsker {
 	var a projectAsker
 	if entries, err := g.managedRepos(); err == nil {
@@ -174,9 +175,13 @@ func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope,
 	if err != nil {
 		return a
 	}
-	doc, err := g.loadResolvedScope()
-	if err != nil {
-		return a
+	// An unreadable resolved scope (none published yet, or a failed read)
+	// is no document, as checkScope and the scope-clusters page take it: a
+	// target the declaration names still passes, and one only a folder,
+	// organization or selector reaches is still refused.
+	doc, lerr := g.loadResolvedScope()
+	if lerr != nil {
+		g.log.Warn("resolved scope unreadable; project recall checks incidents against the declaration alone", "err", lerr)
 	}
 	verdict := g.scopeVerdict(decl, newResolvedIndex(doc, decl), g.resolvedScope != nil, time.Now())
 	a.scopeOK = true

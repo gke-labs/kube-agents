@@ -337,6 +337,25 @@ func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(t *testing.T) 
 	if got := projectRecordRefusal(pinned, r.g.projectRecallAsker("planner", install, capability.TierUnattended)); got != "" {
 		t.Errorf("a pin admitting unattended: refusal = %q, want none", got)
 	}
+	// A resolved scope that can't be read (none published yet, or a failed
+	// read) is no document: a project the declaration names still passes,
+	// and a cluster only a folder reaches is still refused.
+	r.g.resolvedScope = &fakeResolvedSource{err: errNoResolvedScope}
+	if got := projectRecordRefusal(inc("acme-prod/europe-west1/web/default@inc-1"), r.g.projectRecallAsker("planner", install, capability.TierRead)); got != "" {
+		t.Errorf("an unreadable resolved scope, a declared project: refusal = %q, want none", got)
+	}
+	folders := filepath.Join(t.TempDir(), "folders.json")
+	if err := os.WriteFile(folders, []byte(`{"present":true,"folders":["123"],"projects":["acme-prod"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.g.cfg.ScopeFile = folders
+	if got := projectRecordRefusal(inc("acme-prod/europe-west1/web/default@inc-1"), r.g.projectRecallAsker("planner", install, capability.TierRead)); got != "" {
+		t.Errorf("an unreadable resolved scope, a listed project beside a folder: refusal = %q, want none", got)
+	}
+	if got := projectRecordRefusal(inc("acme-folder/europe-west1/web/default@inc-1"), r.g.projectRecallAsker("planner", install, capability.TierRead)); got != projectSourceClusterNotInScope {
+		t.Errorf("an unreadable resolved scope, a project only the folder reaches: refusal = %q, want %q", got, projectSourceClusterNotInScope)
+	}
+	r.g.resolvedScope = nil
 	r.g.cfg.ScopeFile = filepath.Join(t.TempDir(), "missing.json")
 	if got := projectRecordRefusal(inc("acme-prod/us-east1/prod/default@inc-1"), r.g.projectRecallAsker("planner", install, capability.TierRead)); got != projectSourceScopeUnavailable {
 		t.Errorf("no declaration: refusal = %q, want %q", got, projectSourceScopeUnavailable)
