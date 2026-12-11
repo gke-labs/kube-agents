@@ -57,12 +57,12 @@ RUN if [ -n "$PREBUILT_BINARY" ] && [ -f "${TARGETPLATFORM}/${PREBUILT_BINARY}" 
 # artifact of its own.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags "-s -w" -o stage ./cmd/stage
 # The build fails on a dependency whose license is not allowed; then the license
-# and NOTICE of each Go module in the manager, Go's own, and this repository's LICENSE (k8s-operator/LICENSE, a copy of the root one that
+# and NOTICE of each Go module in the manager and the stage copier, Go's own, and this repository's LICENSE (k8s-operator/LICENSE, a copy of the root one that
 # tests/test_license_notices.py holds identical), as hack/licenses/notices.sh
 # writes them for the images built from the repository root.
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go-licenses check ./cmd \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go-licenses check ./cmd ./cmd/stage \
       --allowed_licenses="$GO_LICENSES_ALLOWED" --ignore github.com/gke-labs/kube-agents/ \
- && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go-licenses save ./cmd \
+ && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go-licenses save ./cmd ./cmd/stage \
       --ignore github.com/gke-labs/kube-agents/ --save_path /out/licenses/third_party \
  && mkdir -p /out/licenses/third_party/go \
  && cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" /out/licenses/third_party/go/ \
@@ -71,7 +71,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go-license
       "Licenses for the software in this image built from https://github.com/gke-labs/kube-agents." \
       "" \
       "LICENSE: kube-agents, Apache License 2.0." \
-      "third_party/: the license of each Go module compiled into manager" \
+      "third_party/: the license of each Go module compiled into manager and stage" \
       "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
       "standard library and runtime, linked into it." \
       "" \

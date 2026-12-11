@@ -36,12 +36,12 @@ func Build(t *testing.T, root string, entries []Entry) {
 	t.Helper()
 	for _, e := range entries {
 		p := filepath.Join(root, e.Path)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil { // #nosec G301 -- a test fixture under t.TempDir
 			t.Fatal(err)
 		}
 		switch {
 		case e.Dir:
-			if err := os.MkdirAll(p, 0o755); err != nil {
+			if err := os.MkdirAll(p, 0o755); err != nil { // #nosec G301 -- a test fixture under t.TempDir
 				t.Fatal(err)
 			}
 		case e.Link != "":
@@ -49,7 +49,7 @@ func Build(t *testing.T, root string, entries []Entry) {
 				t.Fatal(err)
 			}
 		default:
-			if err := os.WriteFile(p, []byte(e.Body), 0o644); err != nil {
+			if err := os.WriteFile(p, []byte(e.Body), 0o644); err != nil { // #nosec G306 -- a test fixture under t.TempDir
 				t.Fatal(err)
 			}
 		}
@@ -119,7 +119,7 @@ func Snapshot(t *testing.T, dir string) []string {
 		case fi.IsDir():
 			lines = append(lines, fmt.Sprintf("%s dir %v %s", rel, fi.Mode().Perm(), fi.ModTime().UTC().Format(time.RFC3339Nano)))
 		default:
-			body, err := os.ReadFile(p) // #nosec G304 -- a test fixture
+			body, err := os.ReadFile(p) // #nosec G304 G122 -- a test fixture under t.TempDir
 			if err != nil {
 				return err
 			}

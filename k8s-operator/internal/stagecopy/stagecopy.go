@@ -79,7 +79,7 @@ func isSystemDir(name string) bool {
 // except the system directories and, as the script's /* glob did, hidden
 // entries.
 func Plugin(root, dst string) error {
-	if err := os.MkdirAll(dst, 0o755); err != nil {
+	if err := os.MkdirAll(dst, 0o755); err != nil { // #nosec G301 -- the staged plugin tree is read by the agent's own user, as the shell script's mkdir left it
 		return err
 	}
 	files := filepath.Join(root, PluginFilesDir)
@@ -122,7 +122,7 @@ func Install(dst string) error {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { // #nosec G301 -- the read-only bin volume the staging container runs the copier from
 		return err
 	}
 	// A restarted init container finds its earlier copy, read-only.
@@ -219,7 +219,7 @@ func (c *copier) entry(src, dst string) error {
 			return err
 		}
 		// Writable for the copy, whatever the source's mode.
-		if err := os.Chmod(dst, 0o700); err != nil {
+		if err := os.Chmod(dst, 0o700); err != nil { // #nosec G302 -- a directory, owner-only while it is filled; its source's mode is set after
 			return err
 		}
 		if err := c.entries(src, dst, func(string) bool { return true }); err != nil {
