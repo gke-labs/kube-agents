@@ -1463,6 +1463,138 @@ class CapSpawnBudgetTest(unittest.TestCase):
         self.assertEqual([r.levelname for r in logs.records], ["WARNING"])
         self.assertIn("headroom of 197 MiB bounds this tick to 0 new worker(s)", logs.output[0])
 
+    def test_drain_burst_borrows_one_slot_under_higher_cgroup_limit(self):
+        """Issue #9257: when usage exhausts memory_budget_mib (4096) but the
+        container's hard cgroup limit (8192) still has >=512 MiB below 75%
+        (6144), cap_spawn_budget allows 1 drain worker instead of deadlocking."""
+        result = types.SimpleNamespace()
+        setattr(result, admission.RESULT_ATTR, {
+            admission.RECORD_BUDGET_MIB: 4096,
+            admission.RECORD_USAGE_MIB: 4104,
+            admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+            admission.RECORD_LIMITED: True,
+        })
+        with self.assertLogs(admission.logger, level="WARNING") as logs:
+            cap = admission.cap_spawn_budget(result, 6)
+        self.assertEqual(cap, 1)
+        self.assertTrue(getattr(result, admission.RESULT_ATTR)[admission.RECORD_DRAIN_BURST])
+        self.assertTrue(getattr(result, admission.RESULT_ATTR)[admission.RECORD_LIMITED])
+        self.assertIn("borrowing 1 drain slot under 8,192 MiB cgroup limit", logs.output[0])
+
+    def test_drain_burst_stops_at_ceiling_ratio_or_equal_limit(self):
+        # At 5700 MiB against 8192 MiB limit (75% = 6144 -> 444 MiB < 512 MiB), no burst.
+        near_ceiling = types.SimpleNamespace()
+        setattr(near_ceiling, admission.RESULT_ATTR, {
+            admission.RECORD_BUDGET_MIB: 4096,
+            admission.RECORD_USAGE_MIB: 5700,
+            admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+        })
+        self.assertEqual(admission.cap_spawn_budget(near_ceiling, 6), 0)
+
+        # Guaranteed QoS (cgroup limit == budget): no burst.
+        equal_limit = types.SimpleNamespace()
+        setattr(equal_limit, admission.RESULT_ATTR, {
+            admission.RECORD_BUDGET_MIB: 4096,
+            admission.RECORD_USAGE_MIB: 4104,
+            admission.RECORD_CGROUP_LIMIT_MIB: 4096,
+        })
+        self.assertEqual(admission.cap_spawn_budget(equal_limit, 6), 0)
+
+    def test_pressure_level_downgrades_critical_to_elevated_when_drain_burst_allowed(self):
+        result = types.SimpleNamespace()
+        settings = types.SimpleNamespace(memory_budget_mib=4096, fail_closed=True)
+        fake_sample = lambda budget: {
+            admission.TOTAL_KEY: budget * admission.KIB_PER_MIB,
+            admission.AVAILABLE_KEY: 0,
+            admission.USAGE_KEY: 4104 * admission.KIB_PER_MIB,
+            admission.CGROUP_LIMIT_KEY: 8192,
+            admission.SOURCE_KEY: admission.SOURCE_CGROUP_V2,
+        }
+        engine = types.SimpleNamespace(
+            classify=lambda avail, total: admission.LEVEL_CRITICAL,
+            upstream_pressure_level=lambda: admission.LEVEL_OK,
+        )
+        level = admission.pressure_level_for_tick(result, settings=settings, sample_fn=fake_sample, engine=engine)
+        self.assertEqual(level, admission.LEVEL_ELEVATED)
+        rec = getattr(result, admission.RESULT_ATTR)
+        self.assertTrue(rec[admission.RECORD_DRAIN_BURST])
+        self.assertTrue(rec[admission.RECORD_LIMITED])
+
+    def test_container_memory_sample_reads_cgroup_v2_limit_and_ignores_max(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            usage = Path(tmp) / "memory.current"
+            stat = Path(tmp) / "memory.stat"
+            limit = Path(tmp) / "memory.max"
+            usage.write_text(str(2000 * 1024 * 1024))
+            stat.write_text("inactive_file 0\n")
+            limit.write_text(str(8192 * 1024 * 1024))
+            sample = admission.container_memory_sample(
+                4096,
+                cgroup_v1_path="/nonexistent/v1",
+                cgroup_v2_path=str(usage),
+                cgroup_v2_stat_path=str(stat),
+                cgroup_v2_limit_path=str(limit),
+            )
+            self.assertEqual(sample[admission.CGROUP_LIMIT_KEY], 8192)
+            limit.write_text("max\n")
+            sample_max = admission.container_memory_sample(
+                4096,
+                cgroup_v1_path="/nonexistent/v1",
+                cgroup_v2_path=str(usage),
+                cgroup_v2_stat_path=str(stat),
+                cgroup_v2_limit_path=str(limit),
+            )
+            self.assertIsNone(sample_max[admission.CGROUP_LIMIT_KEY])
+
+    def test_drain_burst_logs_with_elevated_spawn_budget_one_and_respects_zero(self):
+        result_one = types.SimpleNamespace()
+        setattr(result_one, admission.RESULT_ATTR, {
+            admission.RECORD_BUDGET_MIB: 4096,
+            admission.RECORD_USAGE_MIB: 4104,
+            admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+        })
+        with self.assertLogs(admission.logger, level="WARNING") as logs:
+            self.assertEqual(admission.cap_spawn_budget(result_one, 1), 1)
+        rec = getattr(result_one, admission.RESULT_ATTR)
+        self.assertEqual(rec[admission.RECORD_SPAWN_CAP], 1)
+        self.assertTrue(rec[admission.RECORD_DRAIN_BURST])
+        self.assertIn("borrowing 1 drain slot", logs.output[0])
+
+        result_zero = types.SimpleNamespace()
+        setattr(result_zero, admission.RESULT_ATTR, {
+            admission.RECORD_BUDGET_MIB: 4096,
+            admission.RECORD_USAGE_MIB: 4104,
+            admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+        })
+        self.assertEqual(admission.cap_spawn_budget(result_zero, 0), 0)
+        self.assertFalse(getattr(result_zero, admission.RESULT_ATTR).get(admission.RECORD_DRAIN_BURST, False))
+
+    def test_container_memory_sample_reads_cgroup_v1_limit_and_ignores_sentinel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            usage = Path(tmp) / "memory.usage_in_bytes"
+            stat = Path(tmp) / "memory.stat"
+            limit = Path(tmp) / "memory.limit_in_bytes"
+            usage.write_text(str(2000 * 1024 * 1024))
+            stat.write_text("total_inactive_file 0\n")
+            limit.write_text(str(8192 * 1024 * 1024))
+            sample = admission.container_memory_sample(
+                4096,
+                cgroup_v1_path=str(usage),
+                cgroup_v1_stat_path=str(stat),
+                cgroup_v1_limit_path=str(limit),
+                cgroup_v2_path="/nonexistent/v2",
+            )
+            self.assertEqual(sample[admission.CGROUP_LIMIT_KEY], 8192)
+            limit.write_text("9223372036854771712\n")
+            sample_unbounded = admission.container_memory_sample(
+                4096,
+                cgroup_v1_path=str(usage),
+                cgroup_v1_stat_path=str(stat),
+                cgroup_v1_limit_path=str(limit),
+                cgroup_v2_path="/nonexistent/v2",
+            )
+            self.assertIsNone(sample_unbounded[admission.CGROUP_LIMIT_KEY])
+
 
 if __name__ == "__main__":
     unittest.main()
