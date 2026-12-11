@@ -615,5 +615,40 @@ class KccHealthReadsTest(unittest.TestCase):
         self.assertEqual(ccm.kubectl_redact_output(argv, out, False), (out, None))
 
 
+class KubectlReviewFixesTest(unittest.TestCase):
+    def test_yaml_cut_inside_a_lists_items_is_withheld(self):
+        whole = yaml.safe_dump({"apiVersion": "v1", "items": [CLUSTER, POD], "kind": "List"})
+        cut = whole[:whole.index("- apiVersion: v1")]
+        argv = kubectl("get", "containerclusters,pods", "-o", "yaml")
+        self.assertEqual(ccm.kubectl_redact_output(argv, cut, False), (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+        self.assertEqual(ccm.kubectl_redact_output(argv, whole, False)[1], "redacted")
+
+    def test_an_all_namespaces_listing_judges_only_the_two_kinds_sections(self):
+        pods = "NAMESPACE   NAME      READY   STATUS    RESTARTS   AGE\ninfra       pod/web   1/1     Running   0          5m\n"
+        clusters = ("NAMESPACE   NAME                                                  AGE   READY   STATUS     STATUS AGE\n"
+                    "infra       containercluster.container.cnrm.cloud.google.com/c   5d    True    UpToDate   5d\n")
+        argv = kubectl("get", "all,containerclusters", "--all-namespaces", "--show-kind")
+        out = pods + "\n" + clusters
+        self.assertEqual(ccm.kubectl_redact_output(argv, out, False), (out, "kept"))
+        bad = pods + "\n" + clusters.replace("STATUS AGE", "STARTUP", 1)
+        self.assertEqual(ccm.kubectl_redact_output(argv, bad, False)[1], "withheld")
+
+    def test_show_kind_goes_before_an_end_of_flags(self):
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "--", "containerclusters"))[0],
+                         kubectl("get", "--show-kind", "--", "containerclusters"))
+
+    def test_a_bare_equals_value_is_read_as_a_string(self):
+        obj = json.loads(json.dumps(CLUSTER))
+        obj["metadata"]["annotations"]["note"] = "="
+        out, outcome = ccm.kubectl_redact_output(kubectl("get", "containercluster", "c", "-o", "yaml"),
+                                                 yaml.safe_dump(obj).replace("note: '='", "note: ="), False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+
+    def test_sort_keys_without_a_leading_dot_pass(self):
+        for key in ("metadata.name", "{metadata.name}", ".metadata.creationTimestamp"):
+            self.assertIsNone(ccm.kubectl_refusal(kubectl("get", "containerclusters", "--sort-by", key)), key)
+
+
 if __name__ == "__main__":
     unittest.main()

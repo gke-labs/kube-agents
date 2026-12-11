@@ -2330,12 +2330,12 @@ MUTATIONS: list[Mutation] = [
         'read output the broker cut short, whose last value may be read as a partial string',
     ),
     Mutation(
-        'A3-kcc-kubectl-kindless-raw-passed',
+        'A3-kcc-kubectl-kindless-document-passed',
         'agents/platform/scripts/config_connector_metadata.py',
-        ('                raise Unreadable("a raw answer that names no kind")\n',
-         '                pass\n'),
+        ('            raise Unreadable("a document that names no kind")\n',
+         '            pass\n'),
         'test_A3_output_the_rule_cant_vouch_for_is_withheld',
-        'pass a raw answer that names no kind, whose items nothing marks as the two kinds',
+        'pass a document that names no kind, such as YAML cut inside a list\'s items, whose items nothing marks as the two kinds',
     ),
     Mutation(
         'A3-kcc-typed-list-items-by-their-own-kind',
@@ -2356,7 +2356,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-kcc-kubectl-show-kind-missing',
         'agents/platform/scripts/config_connector_metadata.py',
-        ('    return kept + [KUBECTL_SHOW_KIND_FLAG], flags.no_headers\n',
+        ('    return kept[:end] + [KUBECTL_SHOW_KIND_FLAG] + kept[end:], flags.no_headers\n',
          '    return kept, flags.no_headers\n'),
         'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
         "run a table read of the two kinds without --show-kind, so their rows can't be told from another kind's",
@@ -2384,6 +2384,22 @@ MUTATIONS: list[Mutation] = [
          '                if False:\n'),
         'test_A3_the_exec_route_applies_the_rule_for_every_caller',
         'return the kubectl output as it ran, node metadata values and all',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-stopped-output-read',
+        'agents/platform/scripts/credential_proxy.py',
+        ('                    result.stdout_truncated or result.timed_out or result.stdout_cut_at is not None or result.exit_code < 0,\n',
+         '                    result.stdout_truncated or result.timed_out,\n'),
+        'test_A3_the_exec_route_applies_the_rule_for_every_caller',
+        'read output the drain or a signal cut short as whole',
+    ),
+    Mutation(
+        'A3-kcc-table-namespace-column-read-as-kind',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('        word = 1 if COLUMN_GAP.split(lines[0].strip())[0].strip() == "NAMESPACE" else 0\n',
+         '        word = 0\n'),
+        'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
+        "read an all-namespaces table's namespace as the row's kind, so a mixed listing of other kinds is withheld",
     ),
     Mutation(
         'A3-metadata-values-kept',

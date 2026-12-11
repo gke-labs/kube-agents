@@ -21943,7 +21943,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 # A Config Connector cluster or node pool read's node metadata
                 # values go here, for every caller (config_connector_metadata).
                 node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(
-                    exec_argv, result.stdout, result.stdout_truncated or result.timed_out, node_drop_headers,
+                    exec_argv, result.stdout,
+                    # Cut by the cap, a timeout, the drain stopping it, or a
+                    # signal: any of them can end YAML at an item boundary.
+                    result.stdout_truncated or result.timed_out or result.stdout_cut_at is not None or result.exit_code < 0,
+                    node_drop_headers,
                 )
                 if node_outcome is not None and node_stdout is not result.stdout:
                     result = replace(result, stdout=node_stdout, stdout_cut_at=None)

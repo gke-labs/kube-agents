@@ -350,6 +350,9 @@ def _yaml_loader() -> Any:
         )
 
     Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    # A bare `=` resolves to YAML 1.1's value tag, which SafeLoader can't
+    # construct; it is the string kubectl printed.
+    Loader.add_constructor("tag:yaml.org,2002:value", yaml.SafeLoader.construct_yaml_str)
     return Loader
 
 
@@ -404,7 +407,10 @@ def check_table(output: str, label_columns: frozenset[str] = frozenset()) -> Non
         lines = [line for line in section.split("\n") if line.strip()]
         if not lines or (len(lines) == 1 and NO_RESOURCES.match(lines[0].strip())):
             continue
-        rows = [line.split(None, 1)[0] for line in lines[1:]]
+        # Under all namespaces the first column is the namespace, and the
+        # kind/name word is the second.
+        word = 1 if COLUMN_GAP.split(lines[0].strip())[0].strip() == "NAMESPACE" else 0
+        rows = [(line.split() + ["", ""])[word] for line in lines[1:]]
         if rows and all("/" in row and row.casefold().split(".", 1)[0].split("/", 1)[0] not in ROW_WORDS for row in rows):
             continue
         columns = [column.strip() for column in COLUMN_GAP.split(lines[0].strip())]
@@ -562,7 +568,7 @@ KUBECTL_TABLE_FORMATS = frozenset({"", "wide"})
 KUBECTL_SORT_KEYS = frozenset(
     spelling
     for field in ("metadata.name", "metadata.namespace", "metadata.creationTimestamp")
-    for spelling in ("." + field, "{." + field + "}")
+    for spelling in (field, "." + field, "{." + field + "}", "{" + field + "}")
 )
 # pflag's shorthands, for the three verbs: those that take a value, and the
 # boolean ones. A shorthand in neither set makes the argv unreadable.
@@ -830,7 +836,22 @@ def kubectl_argv(argv: list[str]) -> tuple[list[str], bool]:
 
     canonical = command_policy.kubectl_canonical_flag_names(argv)
     kept = [token for token, name in zip(argv, canonical) if name.partition("=")[0] != KUBECTL_NO_HEADERS_FLAG]
-    return kept + [KUBECTL_SHOW_KIND_FLAG], flags.no_headers
+    end = kept.index("--") if "--" in kept else len(kept)
+    return kept[:end] + [KUBECTL_SHOW_KIND_FLAG] + kept[end:], flags.no_headers
+
+
+def _check_named(output: str, output_format: str) -> None:
+    if NO_RESOURCES.match(output.strip()):
+        return
+    if output_format == "json":
+        docs = [json.loads(output, object_pairs_hook=_no_duplicates)]
+    else:
+        import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+
+        docs = [doc for doc in yaml.load_all(output, Loader=_yaml_loader()) if doc is not None]  # noqa: S506 - a SafeLoader subclass
+    for doc in docs:
+        if not (isinstance(doc, dict) and isinstance(doc.get("kind"), str) and isinstance(doc.get("apiVersion"), str)):
+            raise Unreadable("a document that names no kind")
 
 
 def _without_headers(output: str) -> str:
@@ -861,13 +882,11 @@ def kubectl_redact_output(
             raise Unreadable("the output was cut short")
         flags = KubectlFlags(argv)
         output_format = "json" if flags.raw else flags.output_format
-        if flags.raw:
-            # The API's own answer: an object or list that names its kind,
-            # else nothing tells which items are the two kinds.
-            doc = json.loads(stdout)
-            if not (isinstance(doc, dict) and isinstance(doc.get("kind"), str) and isinstance(doc.get("apiVersion"), str)):
-                raise Unreadable("a raw answer that names no kind")
         if output_format in PARSED_FORMATS:
+            # kubectl and the API name the kind and apiVersion of every
+            # document they print; one that names neither (YAML cut inside a
+            # list's items, which sort before its kind) can't be judged.
+            _check_named(stdout, output_format)
             redacted = _redact_parsed(stdout, output_format)
             return redacted, "kept" if redacted is stdout else "redacted"
         if verb == KUBECTL_GET and output_format in KUBECTL_TABLE_FORMATS:
