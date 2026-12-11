@@ -214,3 +214,56 @@ func TestFoldUsageBodyParsesFleetShapeMetrics(t *testing.T) {
 		t.Fatalf("reading.FleetShape = %+v, want {18000 640 3500 42000 8200}", *reading.FleetShape)
 	}
 }
+
+func TestFoldUsageBodySuppressesFleetShapeWhenUncountedOrStarting(t *testing.T) {
+	t.Parallel()
+	uncounted := strings.Join([]string{
+		`process_start_time_seconds 1700000000`,
+		`k8s_event_watcher_events_injected_total{cluster="c1"} 0`,
+		`k8s_event_watcher_fleet_nodes 0`,
+		`k8s_event_watcher_fleet_shape_clusters{outcome="counted"} 0`,
+	}, "\n") + "\n"
+	reading, err := foldUsageBody(strings.NewReader(uncounted), []string{usageCounterEventsIngested}, nil)
+	if err != nil {
+		t.Fatalf("foldUsageBody(uncounted): %v", err)
+	}
+	if reading.FleetShape != nil {
+		t.Fatalf("uncounted FleetShape = %+v, want nil", *reading.FleetShape)
+	}
+
+	starting := strings.Join([]string{
+		`process_start_time_seconds 1700000000`,
+		`k8s_event_watcher_events_injected_total{cluster="c1"} 0`,
+		`k8s_event_watcher_watch_set_ready 0`,
+		`k8s_event_watcher_fleet_nodes 500`,
+		`k8s_event_watcher_fleet_shape_clusters{outcome="counted"} 1`,
+	}, "\n") + "\n"
+	reading, err = foldUsageBody(strings.NewReader(starting), []string{usageCounterEventsIngested}, nil)
+	if err != nil {
+		t.Fatalf("foldUsageBody(starting): %v", err)
+	}
+	if reading.FleetShape != nil {
+		t.Fatalf("watchSetStarting FleetShape = %+v, want nil", *reading.FleetShape)
+	}
+}
+
+func TestUsageFleetShapeForPoll(t *testing.T) {
+	t.Parallel()
+	agent := sizingAgent(sizingProfileAuto, sizingProfileSmall, nil, nil)
+	scraped := []usageScrapedPod{
+		{FleetShape: &usageFleetShape{Nodes: 100, NodePools: 10, Controllers: 50, Pods: 500, MaxClusterPods: 300}},
+		{FleetShape: &usageFleetShape{Nodes: 250, NodePools: 25, Controllers: 80, Pods: 900, MaxClusterPods: 600}},
+	}
+	got, known := usageFleetShapeForPoll(agent, scraped, false)
+	if !known || got == nil {
+		t.Fatalf("usageFleetShapeForPoll = (%v, %v), want known non-nil", got, known)
+	}
+	if got.Nodes != 250 || got.NodePools != 25 || got.Controllers != 80 || got.Pods != 900 || got.MaxClusterPods != 600 {
+		t.Fatalf("usageFleetShapeForPoll = %+v, want max across replicas", *got)
+	}
+	cleared, knownDown := usageFleetShapeForPoll(agent, scraped, true)
+	if !knownDown || cleared != nil {
+		t.Fatalf("watcherDown usageFleetShapeForPoll = (%v, %v), want (nil, true)", cleared, knownDown)
+	}
+}
+
