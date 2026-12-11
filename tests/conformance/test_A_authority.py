@@ -6680,24 +6680,6 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             "the exec tier drops the a2a-chat binding while keeping the A2A gateway as a caller",
         )
 
-    def test_A3_the_exec_tier_keeps_only_two_secret_volumes(self) -> None:
-        # The exec tier runs N copies of the broker with no credential: it
-        # drops every Secret-backed volume by source, keeping by name only the
-        # outbound proxy's CA bundle (public certificates) and the profile
-        # identity map (ServiceAccount names). A third name there would hand a
-        # Secret to every exec pod.
-        match = re.search(
-            r"if volumeHoldsSecret\(v\)((?:\s*&&\s*v\.Name != \w+)+)\s*\{",
-            h.text("exec_tier_volumes_go"),
-        )
-        self.assertIsNotNone(match, "the exec tier's Secret volume filter moved")
-        assert match is not None
-        self.assertEqual(
-            sorted(re.findall(r"v\.Name != (\w+)", match.group(1))),
-            ["outboundCAVolumeName", "profileIdentitiesVolumeName"],
-            "the exec tier keeps a Secret volume beyond the outbound CA and the profile identity map",
-        )
-
     def test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule(self) -> None:
         # A worker whose kubectl goes through kube-proxy meets the log read
         # rule in kube-proxy's task credential gate. The gate is Go and this
@@ -7050,6 +7032,41 @@ def parity_drift(derived: set[str], recorded: set[str]) -> list[str]:
             lines.append(PARITY_COUNT_CHANGED.format(stem=stem, old=counted(before)[1] or 1, new=count or 1))
     lines.extend(PARITY_STALE_SITE.format(site=site) for site in sorted(stale.values()))
     return lines
+
+
+class A3TheExecTierMountsNoSecretBeyondTwo(unittest.TestCase):
+    """A3: the exec tier keeps only two Secret-backed volumes, by name.
+
+    The exec tier is N copies of the broker with no credential of its own. Its
+    volume filter drops every Secret-backed volume by source, except the
+    outbound proxy's CA bundle and the profile identity map. This class pins
+    the filter's text; the Go tests named below hold what it renders.
+    """
+
+    def test_A3_the_exec_tier_keeps_only_two_secret_volumes(self) -> None:
+        # A text pin, not a render check: it reads the filter's condition and
+        # the names it keeps, so a change that keeps the same text but drops
+        # nothing (`dropped[v.Name] = false`, or a second loop that adds a
+        # volume back) passes it. TestTheExecTierMountsNoForgeCredentials and
+        # TestTheExecTierDropsEverySecretBackedVolume in
+        # credential_proxy_exec_tier_test.go hold the rendered volumes.
+        #
+        # The exec tier runs N copies of the broker with no credential: it
+        # drops every Secret-backed volume by source, keeping by name only the
+        # outbound proxy's CA bundle (public certificates) and the profile
+        # identity map (ServiceAccount names). A third name there would hand a
+        # Secret to every exec pod.
+        match = re.search(
+            r"if volumeHoldsSecret\(v\)((?:\s*&&\s*v\.Name != \w+)+)\s*\{",
+            h.text("exec_tier_volumes_go"),
+        )
+        self.assertIsNotNone(match, "the exec tier's Secret volume filter moved")
+        assert match is not None
+        self.assertEqual(
+            sorted(re.findall(r"v\.Name != (\w+)", match.group(1))),
+            ["outboundCAVolumeName", "profileIdentitiesVolumeName"],
+            "the exec tier keeps a Secret volume beyond the outbound CA and the profile identity map",
+        )
 
 
 class A3TheBrokersProfileKubectlRulesNameTheirKubeProxyCounterparts(unittest.TestCase):

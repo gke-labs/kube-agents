@@ -2175,8 +2175,11 @@ func (c credentialProxyProfileConfig) callers() []string {
 }
 
 // A Deployment an older operator rendered carries the map in its environment.
-// A pass whose profile read fails keeps that variable, so kube-proxy keeps the
-// gate it runs with across the upgrade instead of losing its map.
+// kubeProxyLiveGateEnv reads that variable off it, and nothing unrelated, so
+// the gate it returns is the one the older Deployment runs with. This drives
+// the helper alone. The pass that calls it when the profile read fails,
+// kubeProxyGateEnvFor, is held by TestAFailedProfileReadKeepsKubeProxysGate
+// and TestAnUnreadablePassCarriesAHandEditedGateUnchanged.
 func TestAFailedReadCarriesAnOlderDeploymentsIdentityMap(t *testing.T) {
 	older := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 		Containers: []corev1.Container{{Name: kubeProxyContainerName, Env: []corev1.EnvVar{
