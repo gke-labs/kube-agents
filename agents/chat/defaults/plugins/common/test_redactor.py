@@ -999,18 +999,37 @@ class TestGluedKey(unittest.TestCase):
             AuditRedactor._redact_glued_kv_pairs(text)
         self.assertEqual(["[REDACTED_SECRET]token=" + self.VALUE + "\n"], seen)
 
+    # The shared fixture's one case that glues a key to a token on purpose
+    # (#9136); every other case must come out as it did without the pass.
+    GLUED_FIXTURE_CASES = {"key-glued-to-a-jwts-last-part"}
+
     def test_the_shared_fixture_is_masked_as_before(self):
-        # Every case of the shared credential-shapes fixture: none glues a key
-        # to a ya29. token, so none may change.
-        for case in json.loads(self.FIXTURE.read_text(encoding="utf-8"))["cases"]:
+        cases = json.loads(self.FIXTURE.read_text(encoding="utf-8"))["cases"]
+        for case in cases:
+            if case["id"] in self.GLUED_FIXTURE_CASES:
+                continue
             with self.subTest(case=case["id"]):
                 self.assertFalse(AuditRedactor._has_glued_key(case["text"]))
                 self.assertEqual(self._without_the_pass(case["text"]), AuditRedactor.redact(case["text"]))
+        self.assertEqual(self.GLUED_FIXTURE_CASES, {c["id"] for c in cases if AuditRedactor._has_glued_key(c["text"])})
+
+    def test_the_fixtures_glued_jwt_case_keeps_its_key_and_masks_its_value(self):
+        case = next(c for c in json.loads(self.FIXTURE.read_text(encoding="utf-8"))["cases"] if c["id"] == "key-glued-to-a-jwts-last-part")
+        self.assertEqual("auth dump: [REDACTED_SECRET]password=[REDACTED_SECRET]\n", AuditRedactor.redact(case["text"]))
+        self.assertIn("hunter2SYNTH", self._without_the_pass(case["text"]), "the case must leak without the pass")
 
     def test_the_glued_key_scan_is_linear_on_a_long_run(self):
         # A regex with the sign after the token takes about a minute on these;
         # the scan reads each run once. The bound leaves room for a loaded runner.
-        for text in ("ya29." * 40000, ("ya29." + "a" * 24) * 8000, "ya29." * 40000 + "=v"):
+        for text in (
+            "ya29." * 40000,
+            ("ya29." + "a" * 24) * 8000,
+            "ya29." * 40000 + "=v",
+            # JWT starts, which join the scan (#9136): a run of `eyJ` with no
+            # `.`, and dotted near-misses, each with a sign at the end.
+            "eyJ-" * 40000 + "=v",
+            "eyJAAAA." * 40000 + "=v",
+        ):
             with self.subTest(size=len(text), tail=text[-2:]):
                 start = time.perf_counter()
                 AuditRedactor._has_glued_key(text)
@@ -1043,6 +1062,10 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
         "sk-ant-api03-" + "A" * 60 + "client_secret: " + VALUE,
         '{"ghp_' + "A" * 36 + 'token": "' + VALUE + '"}',
         "x ghp_" + "A" * 36 + "token = " + VALUE,
+        # A JWT's last part takes a glued key's letters the same way (#9136).
+        "eyJ" + "A" * 20 + "." + "B" * 20 + "." + "C" * 20 + "password=" + VALUE,
+        "eyJ" + "A" * 20 + "." + "B" * 20 + "." + "C" * 20 + "_api_key: " + VALUE,
+        "x eyJ" + "A" * 20 + "." + "B" * 20 + "." + "C" * 20 + "client_secret = " + VALUE,
     )
 
     def test_the_value_after_a_glued_key_is_masked(self):

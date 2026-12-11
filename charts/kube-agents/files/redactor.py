@@ -42,7 +42,7 @@ import re
 import secrets
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger("hermes.plugin.common.redactor")
 
@@ -309,10 +309,11 @@ class AuditRedactor:
     SLACK_TOKEN_PATTERN = re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}")
     # The token patterns whose open-ended body takes a glued key's letters
     # (#8714, #8828): `_redact_glued_kv_pairs` masks each such token up to the
-    # key first. Not covered: a key glued to a JWT's last segment, whose mask
-    # takes the key, and one glued to a bearer or basic value with no listed
-    # token in it (`Bearer <value>token: v`), whose mask takes the key with the
-    # value; in both the value after the sign stays. Nor is an AWS access key
+    # key first, and so is a JWT (`_glued_token_matches`, #9136), whose last
+    # part takes a glued key's letters the same way. Not covered: a key glued
+    # to a bearer or basic value with no listed token in it
+    # (`Bearer <value>token: v`), whose mask takes the key with the value, so
+    # the value after the sign stays. Nor is an AWS access key
     # id with a key glued on (`AKIA<16>token=v`): its pattern's `\b` refuses
     # the match, so the id stays and only the value is masked.
     GLUED_TOKEN_PATTERNS = (
@@ -1181,9 +1182,29 @@ class AuditRedactor:
         """
         return any(
             cls.GLUED_KEY_SIGN_PATTERN.match(text, cls.GLUED_KEY_TAIL_PATTERN.match(text, found.end()).end())
-            for pattern in cls.GLUED_TOKEN_PATTERNS
-            for found in pattern.finditer(text)
+            for found in cls._glued_token_matches(text)
         )
+
+    @classmethod
+    def _glued_token_matches(cls, text: str) -> Iterator["re.Match[str]"]:
+        """Each match of a token a glued key may end: every pattern of
+        ``GLUED_TOKEN_PATTERNS``, then each JWT (#9136).
+
+        A JWT's last part takes a glued key's letters as the open-ended token
+        bodies do, so its mask took the key and the value after the sign stayed.
+        JWTs are found by `_search_jwt`, not JWT_PATTERN.finditer, so the search
+        stays linear in a long run of `eyJ` with no `.`; one pattern's matches
+        don't overlap, as `finditer`'s don't.
+        """
+        for pattern in cls.GLUED_TOKEN_PATTERNS:
+            yield from pattern.finditer(text)
+        position = 0
+        while True:
+            found = cls._search_jwt(text, position)
+            if found is None:
+                return
+            yield found
+            position = found.end()
 
     @classmethod
     def _mask_glued_token_heads(cls, line: str) -> str:
@@ -1198,23 +1219,22 @@ class AuditRedactor:
         followed by `github_pat_<body>`) is masked to its own key too.
         """
         spans = []
-        for pattern in cls.GLUED_TOKEN_PATTERNS:
-            for found in pattern.finditer(line):
-                key_end = cls.GLUED_KEY_TAIL_PATTERN.match(line, found.end()).end()
-                if not cls.GLUED_KEY_SIGN_PATTERN.match(line, key_end):
-                    continue
-                name = cls.GLUED_KEY_NAME_PATTERN.search(line, found.start(), key_end)
-                if name is not None:
-                    # Masked up to the key's name. Text between the token's end
-                    # and the name (`ghp_<body>-<more>_token=v`) goes with the
-                    # mask: left, inside a bearer value it stayed, since
-                    # BEARER_INTO_GLUED_HEAD_PATTERN takes the value only up to
-                    # the mask. A gap of only `_` and `-` (`ghp_<body>_token=v`)
-                    # stays, as before.
-                    kept_from = name.start()
-                    if kept_from > found.end() and not line[found.end():kept_from].strip("_-"):
-                        kept_from = found.end()
-                    spans.append((found.start(), kept_from))
+        for found in cls._glued_token_matches(line):
+            key_end = cls.GLUED_KEY_TAIL_PATTERN.match(line, found.end()).end()
+            if not cls.GLUED_KEY_SIGN_PATTERN.match(line, key_end):
+                continue
+            name = cls.GLUED_KEY_NAME_PATTERN.search(line, found.start(), key_end)
+            if name is not None:
+                # Masked up to the key's name. Text between the token's end
+                # and the name (`ghp_<body>-<more>_token=v`) goes with the
+                # mask: left, inside a bearer value it stayed, since
+                # BEARER_INTO_GLUED_HEAD_PATTERN takes the value only up to
+                # the mask. A gap of only `_` and `-` (`ghp_<body>_token=v`)
+                # stays, as before.
+                kept_from = name.start()
+                if kept_from > found.end() and not line[found.end():kept_from].strip("_-"):
+                    kept_from = found.end()
+                spans.append((found.start(), kept_from))
         spans.sort()
         out: List[str] = []
         last = 0
