@@ -871,13 +871,18 @@ class QuickActionLineTest(unittest.TestCase):
     """A line that starts with `/` in a note or a description is a quick action
     GitLab runs; every text this forge posts has such lines moved one space in."""
 
-    from providers.gitlab import forge as module
+    @staticmethod
+    def plain(text):
+        """What an issue description of `text` is posted as."""
+        api = Api({"iid": 3, "state": "opened"})
+        forge().issue_create(api, "acme/infra", {"title": "t", "body": text})
+        return api.calls[0][3]["description"]
 
     TEXT = "Pin the chart.\n/label ~x\nsee a/b and /etc at the end"
     POSTED = "Pin the chart.\n /label ~x\nsee a/b and /etc at the end"
 
     def test_lines_that_start_with_a_slash_are_moved_in(self):
-        plain = self.module.plain_text
+        plain = self.plain
         for text, want in (
             ("/merge", " /merge"),
             ("a\n/approve", "a\n /approve"),
@@ -891,7 +896,7 @@ class QuickActionLineTest(unittest.TestCase):
                 self.assertEqual(want, plain(text))
 
     def test_other_slashes_are_left_alone(self):
-        plain = self.module.plain_text
+        plain = self.plain
         for text in ("", "a/b", "see /etc/hosts", " /already in", "\t/tabbed", "a\n x /y"):
             with self.subTest(text=text):
                 self.assertEqual(text, plain(text))
