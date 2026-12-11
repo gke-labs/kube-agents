@@ -3125,6 +3125,29 @@ REDACTED_REPORT_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROL
 # MCP tool's result, so the relay redacts the reply for both roles the route
 # admits.
 REDACTED_MCP_RELAY_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_CHAT}
+# What `exec_response` answers, for a role of REDACTED_OUTPUT_ROLES, in the
+# place of the command's output on a stream that holds a NUL character and in
+# which a credential shape shows once the NUL characters are taken out: this
+# note, with the stream's name. The shapes are read on a copy of the stream
+# without its NUL characters; a stream in whose copy none shows keeps its NUL
+# characters and is redacted as it is. A NUL character has three forms in a
+# stream (EXEC_OUTPUT_NUL_FORMS): the character, the JSON escape `\u0000` and
+# the YAML escape `\0`. No other escape is read. EXEC_OUTPUT_CUT_NUL_FORM is
+# such an escape that a cut left short at the end of a stream.
+EXEC_OUTPUT_NUL = "\x00"
+EXEC_OUTPUT_NUL_FORMS = re.compile(re.escape(EXEC_OUTPUT_NUL) + r"|\\u0000|\\0")
+EXEC_OUTPUT_CUT_NUL_FORM = re.compile(r"\\(?:u0{0,3})?\Z")
+# A line break with its indent directly before the escape `\0`: in a YAML
+# double-quoted scalar it stands in the place of a space, and in the copy it
+# counts as that space.
+EXEC_OUTPUT_FOLD = re.compile(r"\r?\n[ \t]+(?=\\0)")
+EXEC_OUTPUT_FOLD_SPACE = " "
+EXEC_OUTPUT_WITHHELD = (
+    "[the broker withheld this command's {stream}: it holds NUL characters, and a credential shape"
+    " shows in it once they are taken out]\n"
+)
+EXEC_STREAM_STDOUT = "stdout"
+EXEC_STREAM_STDERR = "stderr"
 
 # Which executables a role may hand to /v1/exec. A role absent here keeps
 # whatever the route carries (`EXEC_ROUTE_EXECUTABLES`); the profile role keeps
@@ -12191,7 +12214,9 @@ def redact_tool_output(text: str, cut_at: int | None = None) -> tuple[str, int]:
     replaced and its prefix does not pass, and a private key whose END line
     the cut took goes from its BEGIN line to the cut
     (`credential_shapes.redact_cut_private_key`). Text after `cut_at` (the
-    broker's own note) gets the whole-shape pass alone.
+    broker's own note) gets the whole-shape pass alone. The exec reply reads
+    a stream with NUL characters once more and may answer a note in its place
+    (`_withheld_exec_stream`).
     """
     if cut_at is None:
         return credential_shapes.redact_tool_output_counted(text)
@@ -12202,14 +12227,51 @@ def redact_tool_output(text: str, cut_at: int | None = None) -> tuple[str, int]:
     return head + rest, key_count + head_count + tail_count + rest_count
 
 
+def _without_nul_forms(text: str) -> str:
+    """`text` with each form of a NUL character taken out, and a line break before the escape `\\0` as a space."""
+    return EXEC_OUTPUT_NUL_FORMS.sub("", EXEC_OUTPUT_FOLD.sub(EXEC_OUTPUT_FOLD_SPACE, text))
+
+
+def _withheld_exec_stream(text: str, cut_at: int | None, stream: str) -> tuple[str, int] | None:
+    """The note for an output stream with NUL characters in which a shape shows without them, or None.
+
+    `redact_tool_output` reads a stream as it is. A stream that holds a NUL
+    character, in one of its forms (EXEC_OUTPUT_NUL_FORMS), is read once more
+    here, on a copy with each form taken out (`_without_nul_forms`) and the
+    cut carried to its place in the copy; an escape the cut left short at its
+    end goes too
+    (EXEC_OUTPUT_CUT_NUL_FORM), so the copy ends where the command's text
+    does. When a shape shows in the copy, the answer is EXEC_OUTPUT_WITHHELD
+    in the place of the command's output on the stream, then the text after
+    the cut (the broker's own note, redacted as it is), and the count of the
+    copy's shapes. None is every other stream: one with no NUL character, and
+    one in whose copy no shape shows, which keeps what `redact_tool_output`
+    made of it.
+    """
+    if not EXEC_OUTPUT_NUL_FORMS.search(text):
+        return None
+    head, after_cut = (text, "") if cut_at is None else (text[:cut_at], text[cut_at:])
+    bare_head, bare_cut_at = _without_nul_forms(head), None
+    if cut_at is not None:
+        bare_head = EXEC_OUTPUT_CUT_NUL_FORM.sub("", bare_head)
+        bare_cut_at = len(bare_head)
+    _, shapes = redact_tool_output(bare_head + _without_nul_forms(after_cut), bare_cut_at)
+    if not shapes:
+        return None
+    return EXEC_OUTPUT_WITHHELD.format(stream=stream) + redact_tool_output(after_cut)[0], shapes
+
+
 def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, Any], int]:
     """The `/v1/exec` reply for a completed command, and how many shapes were redacted from it.
 
     For a role in REDACTED_OUTPUT_ROLES, stdout and stderr go through
-    `redact_tool_output`; every other role gets the command's text as it was
+    `redact_tool_output`, and a stream with NUL characters in which a shape
+    shows without them is EXEC_OUTPUT_WITHHELD and the broker's own text after
+    a cut (`_withheld_exec_stream`, its shapes in the count); every other role
+    gets the command's text as it was
     captured. Nothing else in the reply changes: the exit code, the flags, and
     `bytesWritten`, which counts the command's own stdout bytes the cap kept,
-    not the length of the redacted text.
+    not the length of the redacted text or of the note.
     """
     stdout, stderr, redacted = result.stdout, result.stderr, 0
     if role in REDACTED_OUTPUT_ROLES:
@@ -12218,6 +12280,12 @@ def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, 
             stdout_cut_at = len(stdout)
         stdout, stdout_count = redact_tool_output(stdout, stdout_cut_at)
         stderr, stderr_count = redact_tool_output(stderr, result.stderr_cut_at)
+        withheld_stdout = _withheld_exec_stream(result.stdout, stdout_cut_at, EXEC_STREAM_STDOUT)
+        withheld_stderr = _withheld_exec_stream(result.stderr, result.stderr_cut_at, EXEC_STREAM_STDERR)
+        if withheld_stdout is not None:
+            stdout, stdout_count = withheld_stdout
+        if withheld_stderr is not None:
+            stderr, stderr_count = withheld_stderr
         redacted = stdout_count + stderr_count
     response: dict[str, Any] = {
         "status": "completed",

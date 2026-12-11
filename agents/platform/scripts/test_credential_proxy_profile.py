@@ -1203,6 +1203,52 @@ class ProfileExecOutputRedactionTest(unittest.TestCase):
         self.assertEqual("value: [REDACTED]", body["stdout"])
         self.assertEqual((True, len(cut)), (body["stdoutTruncated"], body["bytesWritten"]))
 
+    # A read that prints a stored value's bytes as they are.
+    RAW_VALUE_ARGV = ["kubectl", "get", "configmap", "app", "-o", "jsonpath={.data.app}"]
+
+    @staticmethod
+    def as_captured(text, encoding):
+        """`text` in `encoding`, as the executor hands a command's bytes on (`_bounded_text`)."""
+        raw = text.encode(encoding)
+        return credential_proxy._bounded_text(raw, len(raw))[0]
+
+    def test_a_profile_workers_stream_with_nul_characters_and_a_shape_under_them_is_the_note(self):
+        stdout = self.as_captured(f"data:\n  token: {_PROFILE_OUTPUT_TOKEN}\n  region: us-central1\n", "utf-16-le")
+        self.answer(stdout=stdout, stderr="warning: 1 object skipped\n", stdout_bytes=len(stdout))
+        status, body = self.post({"argv": self.RAW_VALUE_ARGV})
+        self.assertEqual(200, status, body)
+        self.assertEqual(credential_proxy.EXEC_OUTPUT_WITHHELD.format(stream="stdout"), body["stdout"])
+        self.assertEqual(("warning: 1 object skipped\n", 0, "completed"), (body["stderr"], body["exitCode"], body["status"]))
+        self.assertEqual(len(stdout), body["bytesWritten"])
+        self.assertTrue(any("command output redacted" in record and "shapes=1" in record for record in self.records))
+        # Nothing of the stream is in the answer or in a log line, with the
+        # NUL characters or without them.
+        for text in [*body.values(), *self.records]:
+            self.assertNotIn(credential_proxy.EXEC_OUTPUT_NUL, str(text))
+            self.assertNotIn(_PROFILE_OUTPUT_TOKEN[:8], str(text))
+
+    def test_a_profile_workers_printed_value_with_escaped_nul_characters_and_a_shape_is_the_note(self):
+        # A JSON object whose value has each NUL character as the escape `\u0000`.
+        value = self.as_captured(f"token: {_PROFILE_OUTPUT_TOKEN}\n", "utf-16-le")
+        stdout = json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "data": {"app": value}}, indent=4) + "\n"
+        self.assertNotIn(credential_proxy.EXEC_OUTPUT_NUL, stdout)
+        self.answer(stdout=stdout, stdout_bytes=len(stdout))
+        status, body = self.post({"argv": ["kubectl", "get", "configmap", "app", "-o", "json"]})
+        self.assertEqual(200, status, body)
+        self.assertEqual(credential_proxy.EXEC_OUTPUT_WITHHELD.format(stream="stdout"), body["stdout"])
+        self.assertEqual(("", 0, len(stdout)), (body["stderr"], body["exitCode"], body["bytesWritten"]))
+        self.assertTrue(any("command output redacted" in record and "shapes=1" in record for record in self.records))
+        for text in [*body.values(), *self.records]:
+            self.assertNotIn(_PROFILE_OUTPUT_TOKEN[:8], credential_proxy.EXEC_OUTPUT_NUL_FORMS.sub("", str(text)))
+
+    def test_a_profile_workers_stream_with_nul_characters_and_no_shape_is_as_it_came(self):
+        stdout = self.as_captured("pod web-0 started\nready 1/1\n", "utf-16-le")
+        self.answer(stdout=stdout, stdout_bytes=len(stdout))
+        status, body = self.post({"argv": self.RAW_VALUE_ARGV})
+        self.assertEqual(200, status, body)
+        self.assertEqual((stdout, ""), (body["stdout"], body["stderr"]))
+        self.assertFalse(any("command output redacted" in record for record in self.records), self.records)
+
 
 class ChangedDefaultTest(unittest.TestCase):
     """A stored default that changed anyway does not move a profile's call.
