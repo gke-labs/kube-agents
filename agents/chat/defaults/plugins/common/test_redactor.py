@@ -1098,7 +1098,7 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
                 self.assertEqual(out, AuditRedactor.redact(out), "a second pass changed the output")
 
     def test_a_value_of_only_markers_is_left_as_it_is(self):
-        for text in ("token: [REDACTED_SECRET]", 'api_key="[REDACTED_SECRET]"', "secret: [REDACTED_SECRET] [REDACTED_EMAIL]"):
+        for text in ("token: [REDACTED_SECRET]", 'api_key="[REDACTED_SECRET]"', 'secret="[REDACTED_SECRET] [REDACTED_EMAIL]"'):
             with self.subTest(text=text):
                 self.assertEqual(text, AuditRedactor.redact(text))
 
