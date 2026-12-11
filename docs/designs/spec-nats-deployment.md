@@ -590,6 +590,13 @@ Nine KV buckets ride the same JetStream deployment:
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
   seed hold CREATE and INFO on it for the info-then-add guard. The
   [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
+- `NOTIFY_THREADS` - the home-channel threads the gateway opened with a keyed `chat.notify`
+  post (an alert's), keyed `<platform>.<hash of chat and thread>`. A thread delivery may
+  name only a thread on it. The gateway is its only reader and writer by grant, with
+  STREAM.INFO and DIRECT.GET on `KV_NOTIFY_THREADS` and no consumer verb. A 7-day max age
+  (`--ttl=168h`), a 1KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE
+  and INFO on it for the info-then-add guard. The
+  [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
 - `SCHEDULE_PROPOSALS` - a schedule change awaiting the confirm of the person who asked for
   it, held on the bus so a gateway failover keeps a pending confirm. The gateway is its only
   reader and writer by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_PROPOSALS` and
@@ -831,7 +838,10 @@ Layout:
 - **The web read surface (amended 8/31; rewritten the same day after review).** One
   `web` user for the read-only web UI, one of the two bus credentials published to a
   browser by design (the other is `console`, below). Subscribe on `a2a.>` (less `a2a.cap.>`,
-  so it cannot join the verifier's queue group) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
+  so it cannot join the verifier's queue group; **amended 12/11:** with the memory curator
+  on, less `a2a.memory.project` too, since a project query crossing into APP reaches every
+  APP subscriber on that subject; `console` and `console-mcp` share the list, though CONSOLE
+  never receives the query) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
   `CONSUMER.CREATE`, `CONSUMER.INFO`, `CONSUMER.MSG.NEXT` **enumerated per stream** over
   the four message streams - plus its own inbox. It rides a websocket listener on 9222
   ~~rendered plain (`no_tls: true`)~~ **amended 10/21 (#3651):** on TLS (see "Transport

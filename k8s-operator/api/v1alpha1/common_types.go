@@ -2909,6 +2909,28 @@ type NetworkPolicySpec struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	AdditionalEgress []EgressRule `json:"additionalEgress,omitempty"`
+
+	// AgentAPIClients names the pods in the agent's namespace, beside the
+	// web console, that may reach the agent API on the pod network (the
+	// agent-api-auth listener behind the agent's Service, port 8643). The
+	// operator admits the web console's pods (app.kubernetes.io/name:
+	// web-console) and the pods each entry's podLabels match, and no other
+	// pod. A client still has to present the agent API key; an entry only
+	// lets its connections through. Loopback, kubectl port-forward and
+	// kubectl exec never cross the policy. Where the cluster does not enforce
+	// NetworkPolicy, this admits and refuses nothing.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	AgentAPIClients []AgentAPIClient `json:"agentAPIClients,omitempty"`
+}
+
+// AgentAPIClient is one in-namespace client of the agent API, by the labels
+// its pods carry. Every label must match.
+type AgentAPIClient struct {
+	// PodLabels are the labels the client's pods carry.
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=8
+	PodLabels map[string]string `json:"podLabels"`
 }
 
 // MetadataDaemonSpec pins the post-NAT metadata-daemon egress target in the LiteLLM policy (litellm-policy), the one generated policy that still opens the metadata path; the gateway policy opens none.

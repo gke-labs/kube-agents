@@ -12037,6 +12037,36 @@ spec:
                         type: object
                       maxItems: 32
                       type: array
+                    agentAPIClients:
+                      description: |-
+                        AgentAPIClients names the pods in the agent's namespace, beside the
+                        web console, that may reach the agent API on the pod network (the
+                        agent-api-auth listener behind the agent's Service, port 8643). The
+                        operator admits the web console's pods (app.kubernetes.io/name:
+                        web-console) and the pods each entry's podLabels match, and no other
+                        pod. A client still has to present the agent API key; an entry only
+                        lets its connections through. Loopback, kubectl port-forward and
+                        kubectl exec never cross the policy. Where the cluster does not enforce
+                        NetworkPolicy, this admits and refuses nothing.
+                      items:
+                        description: |-
+                          AgentAPIClient is one in-namespace client of the agent API, by the labels
+                          its pods carry. Every label must match.
+                        properties:
+                          podLabels:
+                            additionalProperties:
+                              type: string
+                            description:
+                              PodLabels are the labels the client's pods
+                              carry.
+                            maxProperties: 8
+                            minProperties: 1
+                            type: object
+                        required:
+                          - podLabels
+                        type: object
+                      maxItems: 8
+                      type: array
                     dnsClusterIPs:
                       description: |-
                         DNSClusterIPs pins the cluster DNS Service ClusterIPs. Setting it disables

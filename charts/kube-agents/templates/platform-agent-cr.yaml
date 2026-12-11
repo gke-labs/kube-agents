@@ -528,11 +528,18 @@ spec:
     sizingProfile: {{ . | quote }}
     {{- end }}
     {{- $availability := .Values.platformAgent.deployment.availability | default dict }}
-    {{- with include "kube-agents.compactFields" (dict
+    {{- $availabilityFields := include "kube-agents.compactFields" (dict
           "replicas" $availability.replicas
           "runtimeClassName" $availability.runtimeClassName) }}
+    {{- $availabilityScheduling := include "kube-agents.podScheduling" $availability }}
+    {{- if or $availabilityFields $availabilityScheduling }}
     availability:
+      {{- with $availabilityFields }}
       {{- . | nindent 6 }}
+      {{- end }}
+      {{- with $availabilityScheduling }}
+      {{- . | nindent 6 }}
+      {{- end }}
     {{- end }}
     {{- /*
       The operator applies spec.deployment.env AFTER its own container env, so
@@ -1104,6 +1111,9 @@ spec:
     {{- end }}
   {{- end }}
   {{- with .Values.platformAgent.networkPolicy }}
+  {{- if .agentAPIClients }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.networkPolicy.agentAPIClients" "path" (list "networkPolicy") "field" "agentAPIClients") }}
+  {{- end }}
   networkPolicy:
     {{- toYaml . | nindent 4 }}
   {{- end }}

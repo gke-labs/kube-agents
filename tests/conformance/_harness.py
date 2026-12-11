@@ -239,6 +239,22 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/task_confinement.py",
         ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
     ),
+    # A3 reads kube-proxy's Config Connector node metadata redaction for its
+    # wiring; the suite runs no Go, so the redaction's behaviour is in
+    # k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go.
+    "k8s_api_proxy_nodemetadata_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("func isKCCNodeMetadataResource(", "func redactKCCObject(", "func redactAnnotations(",
+         "func redactNodeMetadataObject("),
+    ),
+    "k8s_api_proxy_handler_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
+        ("baseRoundTrip := func(", "return cache.roundTrip(req, baseRoundTrip)"),
+    ),
+    "k8s_api_proxy_policy_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
+        ("func (p Policy) Evaluate(",),
+    ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),

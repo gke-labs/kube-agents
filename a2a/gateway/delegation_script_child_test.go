@@ -530,6 +530,45 @@ func assertNoScriptKeys(t *testing.T, env *lib.Envelope) {
 	}
 }
 
+// A card that takes no target lists scripts, but a script child runs only on
+// a cluster: the list offers it none (and leaves it off when it takes scripts
+// alone), and a script child asked for anyway is refused with the same check,
+// so the list and the mint agree.
+func TestAScriptChildToAProfileThatTakesNoTargetIsNeitherListedNorMinted(t *testing.T) {
+	t.Parallel()
+	tr := startTriggerRig(t, func(c *Config) { c.DelegationWidthMax = 4 })
+	tr.g.profiles.put("tidy", &lib.AgentCard{Name: "tidy", Tiers: []string{"read", "unattended"}, Scripts: []string{scriptChildStallScan}})
+	tr.g.profiles.put("tidy-only", &lib.AgentCard{Name: "tidy-only", Tiers: []string{"read", "unattended"}, ScriptsOnly: true,
+		Scripts: []string{scriptChildStallScan}})
+	origin, _ := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+	got := targetsOn(t, &origin)
+	byName := map[string]lib.DelegateTarget{}
+	for _, d := range got.Targets {
+		byName[d.Name] = d
+	}
+	if d, ok := byName["tidy"]; !ok || len(d.Scripts) != 0 || d.ScriptsOnly {
+		t.Errorf("tidy is listed as %+v (listed %v), want it listed for prompts with no scripts", d, ok)
+	}
+	if d, ok := byName["tidy-only"]; ok {
+		t.Errorf("tidy-only is listed as %+v, want it left off: it takes scripts alone and can run none here", d)
+	}
+	for _, addressee := range []string{"tidy", "tidy-only"} {
+		t.Run(addressee, func(t *testing.T) {
+			tr := startTriggerRig(t, func(c *Config) { c.DelegationWidthMax = 4 })
+			tr.g.profiles.put("tidy", &lib.AgentCard{Name: "tidy", Tiers: []string{"read", "unattended"}, Scripts: []string{scriptChildStallScan}})
+			tr.g.profiles.put("tidy-only", &lib.AgentCard{Name: "tidy-only", Tiers: []string{"read", "unattended"}, ScriptsOnly: true,
+				Scripts: []string{scriptChildStallScan}})
+			origin, parent := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+			children, end, refusals := delegateOutcome(t, tr, parent, "fleet-audit", origin.TaskID,
+				delegateBatchArtifact(t, lib.DelegateTask{Addressee: addressee, Script: scriptChildStallScan}), 0)
+			want := fmt.Sprintf(noticeScriptNeedsCluster, addressee)
+			if len(children) != 0 || !strings.Contains(end, want) || !strings.Contains(refusals, want) {
+				t.Fatalf("children %v, end %q, told %q; want none, refused naming %q", children, end, refusals, want)
+			}
+		})
+	}
+}
+
 // The gateway's log names a script child's script: on its "delegation minted"
 // line, single or in a batch, and on the "delegation refused" line of a
 // script child an entry check refused. A refusal of the whole request before

@@ -131,6 +131,9 @@ const (
 	// a2aScheduleThreadsBucket is lib.ScheduleThreadsBucket: each
 	// schedule's home-channel thread for a UTC day, the gateway's alone.
 	a2aScheduleThreadsBucket = "SCHEDULE_THREADS"
+	// a2aNotifyThreadsBucket is lib.NotifyThreadsBucket: the home-channel
+	// threads the gateway opened with a keyed notify post, its alone.
+	a2aNotifyThreadsBucket = "NOTIFY_THREADS"
 	// a2aScheduleProposalsBucket is lib.ScheduleProposalsBucket: a schedule
 	// change awaiting the confirm of the person who asked, the gateway's
 	// alone.
@@ -1788,6 +1791,29 @@ func a2aInjectNotifyImportLines() string {
 	return b.String()
 }
 
+// a2aMemoryProjectExportLines is APP's export of the project memory query to
+// TRUSTED as a service, and a2aMemoryProjectImportLines is TRUSTED's import
+// of it, both under A2A_CURATOR alone (no curator, nobody answers), ""
+// otherwise. A service, not a stream: the requester's reply subject is
+// minted per request by the server in APP (a2aServiceReplySubjects), so
+// nothing in APP holds a grant on a TRUSTED subject. It is APP's only service
+// export, which is what keeps every _R_ reply in APP the project query's.
+// Inert until a TRUSTED user may publish the subject (the gateway's grant
+// ships separately).
+func a2aMemoryProjectExportLines() string {
+	if !a2aCuratorEnabled() {
+		return ""
+	}
+	return fmt.Sprintf("      { service: %q, accounts: [ TRUSTED ] }\n", a2aMemoryProjectSubject)
+}
+
+func a2aMemoryProjectImportLines() string {
+	if !a2aCuratorEnabled() {
+		return ""
+	}
+	return fmt.Sprintf("      { service: { account: APP, subject: %q } }\n", a2aMemoryProjectSubject)
+}
+
 // a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
 // serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
@@ -2376,7 +2402,7 @@ var a2aProvisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
-	"KV_SCHEDULE_THREADS", "KV_SCHEDULE_PROPOSALS",
+	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2660,6 +2686,11 @@ func a2aAgentJetStreamGrants() []string {
 //     the thread's update and a failed claim's delete are publishes on
 //     $KV.SCHEDULE_THREADS.>.
 //
+//   - KV_NOTIFY_THREADS, the home-channel threads the gateway opened with a
+//     keyed notify post (a2a/gateway/notify_threads.go): the same two verbs,
+//     STREAM.INFO to bind it and DIRECT.GET for a thread's entry. The
+//     record's put is a publish on $KV.NOTIFY_THREADS.>.
+//
 //   - KV_SCHEDULE_PROPOSALS, a schedule change awaiting the confirm of the
 //     person who asked: the same two verbs, STREAM.INFO to bind it and
 //     DIRECT.GET for one entry. Its writes are publishes on
@@ -2750,6 +2781,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
 	kvScheduledReports := a2aKVStreamPrefix + a2aScheduledReportsBucket
 	kvScheduleThreads := a2aKVStreamPrefix + a2aScheduleThreadsBucket
+	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
 	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
@@ -2775,6 +2807,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
 		"$JS.API.STREAM.INFO." + kvScheduleThreads,
 		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
+		"$JS.API.STREAM.INFO." + kvNotifyThreads,
+		"$JS.API.DIRECT.GET." + kvNotifyThreads + ".>",
 		"$JS.API.STREAM.INFO." + kvScheduleProposals,
 		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
 	}
@@ -3093,7 +3127,7 @@ accounts {
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
-` + a2aInjectNotifyImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+` + a2aInjectNotifyImportLines() + a2aMemoryProjectImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
       { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
     ]
     users [
@@ -3133,7 +3167,7 @@ accounts {
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
-` + a2aInjectNotifyExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+` + a2aInjectNotifyExportLines() + a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
       { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
     ]
     imports [
@@ -4608,6 +4642,13 @@ $NATS kv info SCHEDULED_REPORTS >/dev/null 2>&1 || $NATS kv add SCHEDULED_REPORT
 # value is capped at 4KiB.
 $NATS kv info SCHEDULE_THREADS >/dev/null 2>&1 || $NATS kv add SCHEDULE_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=4096 --ttl=48h
 
+# NOTIFY_THREADS: the home-channel threads the gateway opened with a keyed
+# chat.notify post (an alert's), keyed <platform>.<hash of chat and thread>
+# (a2a/gateway/notify_threads.go). Written and read only by the gateway: a
+# thread delivery must name a thread on it. History 1; a 7-day max age
+# outlives an alert's triage and its replies. An entry is a few hundred
+# bytes: 8MiB holds tens of thousands, and a value is capped at 1KiB.
+$NATS kv info NOTIFY_THREADS >/dev/null 2>&1 || $NATS kv add NOTIFY_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=1024 --ttl=168h
 # SCHEDULE_PROPOSALS: a schedule change awaiting the confirm of the person
 # who asked for it, written and read only by the gateway, so a failover keeps
 # a pending confirm. History 1; the 1h max age clears an entry after that. An
@@ -6795,7 +6836,7 @@ func a2aBridgeEnvFromUnread(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent == nil || agent.Spec.Deployment == nil {
 		return false
 	}
-	for _, c := range agent.Spec.Deployment.Sidecars {
+	for _, c := range keptCRSidecars(agent) {
 		if len(c.EnvFrom) == 0 {
 			continue
 		}

@@ -463,6 +463,24 @@ without `API_SERVER_KEY`, so the executor needs it. The rendered bridge sets it 
 trace. With no key the bridge is refused at start, whether `BRIDGE_EXECUTOR` is `api` or
 unset.
 
+A 429 at the API server's concurrent-run cap, `gateway.api_server.max_concurrent_runs`, and a 503
+while the Hermes gateway drains its work refuse a request before the agent runs anything and ask the
+client to send it again. Neither names a failure reason (`X-Hermes-Failure-Reason`), and each
+names its own error code: `rate_limit_exceeded` and `gateway_draining`. The bridge sends such a
+request again for up to five minutes (`DefaultAPIRunCapRetry` in `api.go`): the first wait is a
+second, each wait doubles up to ten seconds, and no wait is shorter than the `Retry-After` the
+server sends. The waits also end inside the first half of the time the task's deadline leaves at
+the first refusal, so a turn the server admits late keeps the other half. Every attempt carries the
+request's `Idempotency-Key`; at the Hermes release `tags.env` pins, the server answers both
+refusals before it reads the key, so a refused attempt leaves nothing stored under it. While it
+waits, the task is `working` and holds its worker, and the heartbeat counts the wait as running
+time. A cancel or a shutdown ends the wait. A wait that would end past either limit is not
+started, and the last refusal ends the task: a 429 as `hermes-rate-limited`, a 503 as
+`hermes-api-refused`. The card synthesis turn ("Activity" below) retries the same way, so it waits
+at most two minutes of its own four-minute limit (`cardSynthesisTimeout` in `kanban.go`), and
+falls back to the cards' joined reports when the wait runs out. A 429 or a 503 that names a
+failure reason or another error code is not retried.
+
 A kanban card the persona creates completes after the turn has answered, and the API server
 has no channel to push that completion back. So before a task's first turn the bridge records the
 conversation its session answers (the platform, the gateway's conversation key from the task's
@@ -542,12 +560,16 @@ report, and a later message on the conversation is a new task and is.
 
 When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
 `_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option button's
-`<label> — apply Option B` whose label is one of the report's options), the bridge also records it, as the hook does
+`<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
+report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
+presenter rewrites, such as one holding a link, does not match and is not recorded), the bridge also records it, as the hook does
 on the Hermes gateway: `POST /v1/incidents/apply` with the thread the key names (only a Slack, Google Chat or
 Teams thread; a session-keyed row is no alert's incident) and the address a card filed in this session carries,
 `card_chat_id` the session and `card_thread_id` the key, so the recurrence hold can find the fix card
 (`agents/platform/docs/session_management.md`, the workload fold). Best effort, with the lookup's timeout: a
-refused or failed record is logged and the turn goes on.
+refused or failed record is logged and the turn goes on. A Google Chat quote-reply is not recorded: its prompt is the
+ask the gateway composes around the quoted message (`InboundMessage.Quoted`), the member's words followed by the quote,
+so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 
@@ -609,7 +631,8 @@ or task id (`t_` and eight hex characters) when the turn's prompt, the user's wo
 card, board or kanban is asked for again, once, with a fixed user message in the same session under
 the turn's Idempotency-Key plus `/restate-card-id`, and the restated reply is the turn's answer; a
 restated reply that still names an id is delivered as it is, with a `card-id-restated` warning in
-the log. The chat UX rule keeps ids out of user text outside a board read, the Planning Agent's SOUL
+the log, and so is the first reply when a shutdown ends the restatement before the server runs it,
+in the wait after a refusal or in the connect retry. The chat UX rule keeps ids out of user text outside a board read, the Planning Agent's SOUL
 says so, and in a thread whose earlier replies carry an id the model copied them all the same
 (`card_id_leak.go`). The CLI executor has no such step. Output that never passes the bridge is not guarded: a kanban card's result
 posted by the notifier, a reply from Hermes's own gateway platform (Teams), and cron deliveries on every leg, `report_to_chat` included. The scheduled `deliver: "chat"` report of a
@@ -825,7 +848,10 @@ route gives every turn running in that session upstream's hard interrupt and pro
 pair `/v1/runs/{run_id}/stop` uses, interrupts a turn whose agent did not exist yet as soon as it
 does, and answers once they have ended or after 10 s; the bridge waits up to 15 s and holds the
 session's turn meanwhile. A stopped turn's `kanban_create` is refused. A server without the
-route answers 404, logged, and the turn runs on. A shutdown and the deadline send no stop.
+route answers 404, logged, and the turn runs on. A shutdown sends no stop, and neither does a
+cancel that ends the wait between two refused attempts ("Executors" above), since the server
+started no turn. The deadline sends one only to the card synthesis turn ("Activity" below), as
+that turn's own four-minute limit does.
 Turns on one session run one at a time; a task still waiting for the previous turn
 when its deadline passes ends `reason: session-busy - waited <d> for the session's previous
 turn; no request was sent`, and one cancelled while waiting ends `canceled-before-start`. The
@@ -833,11 +859,11 @@ failures name themselves in the status message:
 
 | Reason                          | When                                                                                                                                                                                                 | Eval harness class |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `hermes-rate-limited`           | the server answered 429 (its concurrent-run cap), or `X-Hermes-Failure-Reason` names the provider's rate limit or billing                                                                            | infrastructure     |
-| `hermes-api-unreachable`        | no response: still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                                    | infrastructure     |
-| `hermes-api-refused`            | any other 4xx answer: the server refused the request before running a turn                                                                                                                           | infrastructure     |
+| `hermes-rate-limited`           | the run cap's 429 once its retry runs out, any other 429, or `X-Hermes-Failure-Reason` naming the provider's rate limit or billing                                                                   | infrastructure     |
+| `hermes-api-unreachable`        | no response: a connection still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                       | infrastructure     |
+| `hermes-api-refused`            | the drain's 503 once its retry runs out, or a 4xx answer other than a 429: the server refused the request before running a turn                                                                      | infrastructure     |
 | `session-busy`                  | the deadline passed while the task waited for the session's previous turn; no request was sent                                                                                                       | infrastructure     |
-| `hermes-api-failed`             | a 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                          | persona            |
+| `hermes-api-failed`             | any other 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                  | persona            |
 | `hermes-api-unreadable`         | a 2xx answer that is not a chat completion with at least one choice                                                                                                                                  | persona            |
 | `hermes-api-read-failed`        | the response body broke off mid-read                                                                                                                                                                 | persona            |
 | `hermes-api-oversize`           | a 2xx body over the 8 MiB read cap (`apiResponseCap` in `api.go`); refused rather than truncated, with the limit named                                                                               | persona            |
@@ -866,7 +892,10 @@ a status message is the bridge's own text. There are two passes:
 1. **Seen values.** The bridge keeps a per-task set of secret values from the task's tool results,
    and exact-matches them out of the answer in both plain and base64 form. This catches a secret
    with no shape of its own, such as a value decoded from a Secret and repeated in the answer or
-   in a card's report. The set has two pools:
+   in a card's report. Where a tracked value's run continues to a joiner directly before a line
+   break, the run's tail and the wrapped rest after it, by the shape rules' wrapped-value rule,
+   are replaced with it. This applies to any tracked value, token-shaped or not. The set has two
+   pools:
    - **Secret data.** Every `data` value (the base64 as given, and the decoded value when it is
      text) and every `stringData` value of an object whose kind is `Secret`. It reads JSON at any
      depth, including JSON text inside a result's strings (a terminal result is JSON whose output
@@ -923,7 +952,8 @@ a status message is the bridge's own text. There are two passes:
    after a joiner (`-`, `_` or `.`) at the end of the line (spaces or tabs may follow it), across
    any number of lines
    (`scrubWrappedTokens`). Each further line must be one run alone on its line, and the last may
-   end at its line's end or a closing bracket. The limit: a value folded at a fixed width, such as
+   end at its line's end or a closing bracket. The seen-values pass reads a rest after a tracked
+   value by the same rule. The limit: a value folded at a fixed width, such as
    base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
    joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
    token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
