@@ -235,6 +235,12 @@ func TestATextOnlyBackendGetsTheCardAsTextAndATypedReplyCounts(t *testing.T) {
 	c.press(confirmAsker, "p-0", "confirm proposal") // no code: an ordinary message
 	c.press(confirmAsker, "p-1", "confirm proposal "+strings.ToLower(code))
 	waitFor(t, "the commit", func() bool { return c.commitCount() == 1 })
+	// The typed reply is answered: the card is edited to the outcome, and the
+	// outcome is posted as the answer to the reply.
+	waitFor(t, "the outcome posted and the card edited", func() bool {
+		return slicesContains(c.adapter.postTexts(), "✅ Created schedule nightly-audit.") &&
+			slicesContains(c.adapter.editTexts(), "✅ Created schedule nightly-audit.")
+	})
 }
 
 func TestALapsedOrCancelledProposalCommitsNothing(t *testing.T) {

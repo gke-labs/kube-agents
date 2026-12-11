@@ -473,7 +473,7 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 	if !g.proposalNow().Before(p.Expires) {
 		p.State = proposalVoided
 		_, _ = g.putProposal(ctx, kv, key, *p, rev)
-		g.editLine(conversation, p.MessageID, proposalLapsedLine, "")
+		g.settleProposal(conversation, p, proposalLapsedLine)
 		return
 	}
 	next := *p
@@ -495,14 +495,14 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 		return
 	}
 	if !confirm {
-		g.editLine(conversation, p.MessageID, proposalCancelledLine, "")
+		g.settleProposal(conversation, p, proposalCancelledLine)
 		g.log.Info("proposal cancelled", "proposal", id, "conversation", conversation)
 		return
 	}
 	sum := sha256.Sum256(p.Canonical)
 	if hex.EncodeToString(sum[:]) != p.Hash {
 		g.log.Error("proposal refused: stored change does not match its hash", "proposal", id, "conversation", conversation)
-		g.editLine(conversation, p.MessageID, proposalFailedLine, "")
+		g.settleProposal(conversation, p, proposalFailedLine)
 		return
 	}
 	// The hook's own work never parks this press as a turn to retry.
@@ -514,8 +514,19 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 			line = "✅ Done."
 		}
 	}
-	g.editLine(conversation, p.MessageID, line, "")
+	g.settleProposal(conversation, p, line)
 	g.log.Info("proposal confirmed", "proposal", id, "conversation", conversation, "applied", out.Done, "hash", p.Hash)
+}
+
+// settleProposal edits the card to its outcome line. A text card's answer
+// was a typed reply, so the line is also posted as the answer to it: the
+// edit lands on a message posted in an earlier turn, which a door caller
+// (the A2A door, the MCP send_message tool) reads only on that turn.
+func (g *Gateway) settleProposal(conversation string, p *Proposal, line string) {
+	g.editLine(conversation, p.MessageID, line, "")
+	if p.TextCard {
+		g.post(conversation, line)
+	}
 }
 
 // putProposal writes p at key over revision rev, reporting whether it won;
