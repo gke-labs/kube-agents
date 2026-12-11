@@ -14135,6 +14135,76 @@ class TestEvidenceCommandsArePasteable(unittest.TestCase):
         self.assertFalse(na & {c["check"] for c in result["commands"]})
 
 
+class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
+    """§2.14 sets itself aside where a group binding covers ServiceAccounts,
+    and the manifest has to say so: a cluster where the check did not run
+    and a clean cluster must not read the same."""
+
+    SLUG = "unbound-sa-automount"
+    # The four bindings Kubernetes ships to every-principal groups.
+    BASELINE = (
+        ("system:basic-user", "system:authenticated"),
+        ("system:discovery", "system:authenticated"),
+        ("system:public-info-viewer", "system:authenticated"),
+        ("system:service-account-issuer-discovery", "system:serviceaccounts"),
+    )
+
+    @staticmethod
+    def unbound_pod(ns):
+        pod = TestComplianceCollectCluster.benign_pod()
+        pod["metadata"]["namespace"] = ns
+        pod["spec"]["serviceAccountName"] = "api-sa"
+        return pod
+
+    def run_cluster(self, namespaces, extra_bindings=()):
+        rbac = []
+        for role, group in self.BASELINE:
+            binding = role_binding("ClusterRole", role, [subject("Group", group)])
+            binding["metadata"]["name"] = role
+            rbac.append(binding)
+        rbac.extend(extra_bindings)
+        sas = []
+        for ns in namespaces:
+            sas += [default_sa(ns, automount=False), TestUnboundSaAutomount.sa("api-sa", ns=ns)]
+        result = TestComplianceCollectCluster().run_with(
+            workload_items=[self.unbound_pod(ns) for ns in namespaces], rbac_items=rbac, sa_items=sas,
+        )
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        return result
+
+    def unevaluated(self, result):
+        return {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+
+    def flagged_namespaces(self, result):
+        return {c["namespace"] for c in result["candidates"] if c["check"] == self.SLUG}
+
+    def test_a_broad_binding_records_the_check_unevaluated_and_names_the_binding(self):
+        broad = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
+        broad["metadata"]["name"] = "browse-all"
+        result = self.run_cluster(["shop"], [broad])
+        self.assertIn(self.SLUG, self.unevaluated(result))
+        self.assertIn("browse-all", self.unevaluated(result)[self.SLUG])
+        self.assertNotIn(self.SLUG, {e["check"] for e in result.get("checks_not_applicable") or []})
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.flagged_namespaces(result), set())
+
+    def test_a_namespace_group_grant_is_named_and_the_rest_of_the_cluster_still_runs(self):
+        grant = role_binding("ClusterRole", "view", [subject("Group", "system:serviceaccounts:storefront")], ns="storefront")
+        grant["metadata"]["name"] = "catalog-readers"
+        result = self.run_cluster(["storefront", "billing"], [grant])
+        self.assertEqual(self.flagged_namespaces(result), {"billing"})
+        self.assertNotIn(self.SLUG, self.unevaluated(result))
+        self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+        limitations = result.get("limitations") or ""
+        self.assertIn("storefront", limitations)
+        self.assertIn("catalog-readers", limitations)
+
+    def test_only_the_baseline_bindings_record_nothing_and_the_check_fires(self):
+        result = self.run_cluster(["shop"])
+        self.assertNotIn(self.SLUG, self.unevaluated(result))
+        self.assertFalse(result.get("limitations"))
+        self.assertEqual(self.flagged_namespaces(result), {"shop"})
+
 
 class TestWorkloadDeclarations(unittest.TestCase):
     """The index that decides whether a finding can travel in a pull request.
