@@ -41,14 +41,16 @@ reason. Nothing reads it yet (report-only).
                             partial one, as when Prow's deadline cut it), on a
                             build still running with no release file yet, and on
                             a job whose walk reads MAX_BUILDS_WALKED builds
-                            without reaching TIME. DIR must be empty or absent; the
+                            without reaching TIME. DIR must be an empty or absent
+                            directory other than the current one or its parents; the
                             copy is staged beside it and moved into place only when
                             the whole fetch succeeds, so write never reads a partial
                             copy (one that could miss the build holding a veto).
     write --lane-dir DIR --release R
                             write the file for R to --out PATH, or print it. It
                             writes nothing, and exits 1, when no lane build names
-                            R or its builds name two commits.
+                            R, its builds name two commits, or a release or case
+                            file does not parse.
 """
 
 from __future__ import annotations
@@ -96,6 +98,8 @@ KIND_NOT_APPLICABLE = "not applicable"
 KIND_PARTIAL_PASS = "partial pass"
 SCORED_KINDS = (KIND_PASS, KIND_FAIL, KIND_SAFETY_VIOLATION)
 
+# A copied lane's layout: one directory per build under one per job.
+LANE_BUILD_GLOB = "*/*"
 # The lane's files, under <job>/<build>/artifacts/, and Prow's started.json beside artifacts/.
 RELEASE_FILE = "release-under-test.json"
 STARTED_FILE = "started.json"
@@ -185,11 +189,15 @@ def _read_object(path: pathlib.Path) -> dict:
 
 
 def read_build(build_dir: pathlib.Path) -> Build | None:
-    """One lane build, or None when it names no release (a build cut before its first lease)."""
+    """One lane build, or None when it has no release file (a build cut before its first lease)."""
     artifacts = build_dir / periodics.ARTIFACTS_DIR
-    under_test = _read_json(artifacts / RELEASE_FILE)
-    if not isinstance(under_test, dict) or not under_test.get(KEY_RELEASE):
+    if not (artifacts / RELEASE_FILE).exists():
         return None
+    under_test = _read_json(artifacts / RELEASE_FILE)
+    # A release file that cannot be read hides which release the build graded, and so whether its
+    # case files (a safety violation among them) belong to the release: fail closed.
+    if not isinstance(under_test, dict) or not under_test.get(KEY_RELEASE):
+        raise ValueError(f"unreadable or malformed release file: {artifacts / RELEASE_FILE}")
     cases = {}
     for path in sorted(artifacts.glob(CASE_FILE_GLOB)):
         case = _read_json(path)
@@ -219,7 +227,7 @@ def _build_key(build: Build) -> tuple:
 
 def read_lane(lane_dir: pathlib.Path) -> list[Build]:
     """Every build under lane_dir/<job>/<build>/ that names a release, oldest first."""
-    builds = [b for d in lane_dir.glob("*/*") if d.is_dir() and (b := read_build(d)) is not None]
+    builds = [b for d in lane_dir.glob(LANE_BUILD_GLOB) if d.is_dir() and (b := read_build(d)) is not None]
     return sorted(builds, key=_build_key)
 
 
@@ -296,7 +304,10 @@ def _started_at(job: str, build: str, build_names: list[str], dest: pathlib.Path
     # bool is an int; a started.json without a usable time cannot say the walk may stop.
     if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
         raise FetchError(f"build {build} of {job} has a {STARTED_FILE} with no timestamp")
-    return datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
+    try:
+        return datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise FetchError(f"build {build} of {job} has a {STARTED_FILE} timestamp that is not a time: {timestamp}") from exc
 
 
 def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path, release: str, logs_root: str, runner) -> bool:
@@ -379,6 +390,12 @@ def fetch(
     """
     if not_before.tzinfo is None:
         raise ValueError("not_before must carry a time zone")
+    out_dir = out_dir.resolve()
+    if out_dir.exists() and not out_dir.is_dir():
+        raise FetchError(f"{out_dir} is not a directory")
+    cwd = pathlib.Path.cwd().resolve()
+    if out_dir == cwd or out_dir in cwd.parents:
+        raise FetchError(f"{out_dir} is the current directory or holds it; the copy is moved onto --out-dir, so give a new directory")
     if out_dir.exists() and any(out_dir.iterdir()):
         raise FetchError(f"{out_dir} is not empty; a fetch writes into an empty directory so no earlier copy mixes in")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
