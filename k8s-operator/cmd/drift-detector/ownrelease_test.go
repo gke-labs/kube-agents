@@ -87,9 +87,11 @@ func crdRecord(name string) AuditRecord {
 	return record
 }
 
-// with returns record after change has edited it.
-func with(record AuditRecord, change func(*AuditRecord)) AuditRecord {
-	change(&record)
+// with returns record after changes have edited it, in order.
+func with(record AuditRecord, changes ...func(*AuditRecord)) AuditRecord {
+	for _, change := range changes {
+		change(&record)
+	}
 	return record
 }
 
@@ -112,6 +114,7 @@ func TestOwnReleaseRule(t *testing.T) {
 	deleted := func(r *AuditRecord) { r.Verb = deleteVerb }
 	collectionDeleted := func(r *AuditRecord) { r.Verb = "deletecollection"; r.Resource.Name = "" }
 	elsewhere := func(r *AuditRecord) { r.Cluster = otherCluster }
+	late := func(r *AuditRecord) { r.Backlog = true }
 	operatorRole := "kube-agents-kubeagents-system-operator-role"
 
 	tests := []struct {
@@ -155,9 +158,29 @@ func TestOwnReleaseRule(t *testing.T) {
 		{"a cluster role whose name only starts like the release name", unreadable(), clusterRecord(rbacGroup, "clusterroles", "kube-agentsx-role"), ownReleaseNone},
 		{"a cluster-scoped object of another group named after the release", unreadable(), clusterRecord("storage.k8s.io", "storageclasses", "kube-agents-fast"), ownReleaseNone},
 
+		// The install's two Namespace objects, by name: a late record gets no
+		// lookup, so the annotations cannot decide it.
+		{"a late write to the release namespace object", unreadable(), with(clusterRecord("", "namespaces", testReleaseNamespace), late), ownReleaseObject},
+		{"a late write to the profiles namespace object", unreadable(), with(clusterRecord("", "namespaces", testReleaseNamespace+profilesNamespaceSuffix), late), ownReleaseObject},
+		{"the release namespace object the join cannot read", unreadable(), clusterRecord("", "namespaces", testReleaseNamespace), ownReleaseObject},
+		{"the profiles namespace object with no annotations", plainObject(), clusterRecord("", "namespaces", testReleaseNamespace+profilesNamespaceSuffix), ownReleaseObject},
+		{"a late kubectl write to the profiles namespace object", unreadable(), with(clusterRecord("", "namespaces", testReleaseNamespace+profilesNamespaceSuffix), late, kubectl), ownReleaseNone},
+		{"a late delete of the profiles namespace object", unreadable(), with(clusterRecord("", "namespaces", testReleaseNamespace+profilesNamespaceSuffix), late, deleted), ownReleaseNone},
+		{"a late write to the finalize subresource of the release namespace object", unreadable(),
+			with(clusterRecord("", "namespaces", testReleaseNamespace), late, func(r *AuditRecord) { r.Resource.Subresource = "finalize" }), ownReleaseNone},
+		{"a late write to the release namespace object on another cluster", unreadable(), with(clusterRecord("", "namespaces", testReleaseNamespace), late, elsewhere), ownReleaseNone},
+		{"a late write to a namespace object that only starts like the release namespace", unreadable(), with(clusterRecord("", "namespaces", testReleaseNamespace+"-staging"), late), ownReleaseNone},
+		{"a late write to a namespace object that only starts like the profiles namespace", unreadable(),
+			with(clusterRecord("", "namespaces", testReleaseNamespace+profilesNamespaceSuffix+"-old"), late), ownReleaseNone},
+		{"a late write to a namespace object named after the release, not its namespace", unreadable(), with(clusterRecord("", "namespaces", testReleaseName), late), ownReleaseNone},
+		{"a late write to an object of another group's namespaces resource named like the release namespace", unreadable(),
+			with(clusterRecord("example.com", "namespaces", testReleaseNamespace), late), ownReleaseNone},
+		{"a late write to another resource named like the release namespace", unreadable(), with(clusterRecord("", "persistentvolumes", testReleaseNamespace), late), ownReleaseNone},
+
 		// Any other cluster-scoped object: only one that names the release.
 		{"a namespace that carries the release annotations", releaseObject(testReleaseNamespace, testReleaseName), clusterRecord("", "namespaces", "kubeagents-system-profiles"), ownReleaseObject},
 		{"a namespace named after the release with no annotations", plainObject(), clusterRecord("", "namespaces", "kube-agents-scratch"), ownReleaseNone},
+		{"a late write to a namespace that carries the release annotations", releaseObject(testReleaseNamespace, testReleaseName), with(clusterRecord("", "namespaces", "kube-agents-scratch"), late), ownReleaseNone},
 
 		// The product's CRDs, which the installer applies with kubectl.
 		{"a kubectl write to a kube-agents CRD", unreadable(), crdRecord("platformagents.kubeagents.x-k8s.io"), ownReleaseCRD},
@@ -170,8 +193,11 @@ func TestOwnReleaseRule(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, j := handleOwnRelease(t, tt.getter, tt.record)
-			if got.OwnRelease != tt.want || got.Digest != (tt.want != ownReleaseNone) {
-				t.Errorf("own_release=%q digest=%t, want %q and the digest route only with a kind", got.OwnRelease, got.Digest, tt.want)
+			// A late record other than a kubectl write takes the backlog
+			// digest whatever its kind.
+			lateDigest := tt.record.Backlog && tt.record.UserAgent != kubectlUserAgent
+			if got.OwnRelease != tt.want || got.Digest != (tt.want != ownReleaseNone || lateDigest) {
+				t.Errorf("own_release=%q digest=%t, want %q and the digest route only with a kind or a late record", got.OwnRelease, got.Digest, tt.want)
 			}
 			want := 0
 			if tt.want != ownReleaseNone {
