@@ -269,3 +269,19 @@ func TestGluedKeyAfterAJoinerKeepsTheTokenWhole(t *testing.T) {
 		}
 	}
 }
+
+// A filename-style key (".key", ".pem", ".crt") is a strong key that starts
+// with ".": it is the shortest key ending at the separator, so the token
+// stays whole rather than the cut landing on the token's last letter.
+func TestGluedFilenameKeyKeepsTheTokenWhole(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"AKIAIOSFODNN7EXAMPLE.crt=v1SYNTHvalue", "[redacted].crt=[redacted]"},
+		{"ghp_Qx7Lm2Np9Rt4Vw6Yz8Bc1Dx0123456789012345.key=v1SYNTHvalue", "[redacted].key=[redacted]"},
+		{"AKIAQX7LM2NP9RT4VW6YZ80123456789.pem: v1SYNTHvalue", "[redacted].pem: [redacted]"},
+		{"ghp_Qx7Lm2Np9Rt4Vw6Yz8Bc1Dx012345tls.key=v1SYNTHvalue", "[redacted].key=[redacted]"},
+	} {
+		if got := Scrub(tc.in, nil); got != tc.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+		}
+	}
+}

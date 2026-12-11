@@ -1250,8 +1250,8 @@ func hasGluedKeyStem(s string) bool {
 // one (letters, digits, "_", "." and "-", trailing "_" trimmed) from inside
 // the token on to a separator and a value (gluedKeySeparatorAt), and may
 // run past hi where the token's alphabet stops short of a key byte. It is
-// the shortest strong key (secretKeyClassOf) ending there that starts with a
-// letter; a start inside the token counts only when the bytes before it are
+// the shortest strong key (secretKeyClassOf) ending there, which may start
+// with a "." or "_" (".key", ".pem"); a start inside the token counts only when the bytes before it are
 // still a whole token by their own shape. A key starting at or past hi
 // leaves the token whole. At most gluedKeyMaxLen starts are read, behind a
 // hasGluedKeyStem gate, so a match costs time in proportion to its length.
@@ -1280,11 +1280,6 @@ func gluedKeyStart(s string, lo, hi int) int {
 			if c := s[k]; !(markerGlueWordByte(c) || c == '.' || c == '-') {
 				return -1
 			}
-		}
-		// A key starts with a letter, where the key-value rule reads one:
-		// "_key" inside "access_key" is no key of its own.
-		if !isASCIILetter(s[k]) {
-			continue
 		}
 		// Only a strong key (secretKeyClassOf): the key-value rule then masks
 		// its value whatever it is, so the cut never shows token bytes beside
@@ -3250,6 +3245,3 @@ func findUnescapedEscapedQuote(s string, q byte) int {
 	}
 	return -1
 }
-
-// isASCIILetter says whether c is an ASCII letter.
-func isASCIILetter(c byte) bool { return c|0x20 >= 'a' && c|0x20 <= 'z' }
