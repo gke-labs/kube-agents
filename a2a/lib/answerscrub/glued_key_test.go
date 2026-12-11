@@ -246,3 +246,26 @@ func TestGluedKeyOnlyAStrongKeySplitsTheToken(t *testing.T) {
 		}
 	}
 }
+
+// A key glued on after a joiner the token's alphabet stops at ("_", "-")
+// leaves the token whole: the key is the shortest strong key, not one that
+// takes the token's last byte ("E_token"), so no token byte shows and the
+// whole token reaches the sink.
+func TestGluedKeyAfterAJoinerKeepsTheTokenWhole(t *testing.T) {
+	for _, tc := range []struct{ token, rest, want string }{
+		{"AKIAIOSFODNN7EXAMPLE", "_token=hunter2SYNTH", "_token=" + Redacted},
+		{"xoxb-123456789012-abcdefghij", "_password=hunter2SYNTH", "_password=" + Redacted},
+		{"npm_abcdefghijklmnopqrstuvwxyzclient", "_secret=hunter2SYNTH", "_secret=" + Redacted},
+		{"AKIAIOSFODNN7EXAMPLE", "_secret_key=hunter2SYNTH", "_secret_key=" + Redacted},
+	} {
+		in := tc.token + tc.rest
+		if got, want := Scrub(in, nil), Redacted+tc.want; got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		var got []string
+		scrubPrefixedTokens(in, func(v string) { got = append(got, v) })
+		if len(got) != 1 || got[0] != tc.token {
+			t.Errorf("scrubPrefixedTokens(%q) handed the sink %q, want [%q]", in, got, tc.token)
+		}
+	}
+}

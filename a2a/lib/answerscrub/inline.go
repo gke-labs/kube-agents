@@ -15,9 +15,20 @@ const (
 	// kvSeparators are the bytes inlineKVSecretPattern takes between a key
 	// and its value.
 	kvSeparators = "=:"
+	// gluedKeyMaxLen bounds how long a key glued onto a token may be: the
+	// credential keys text writes are well under it, and it bounds the key
+	// tests run per token.
+	gluedKeyMaxLen = 40
+	// gluedKeyValueStops are the bytes that cannot start the value after a
+	// glued key's separator (gluedKeySeparatorAt).
+	gluedKeyValueStops = " \t\r\n=:"
 )
 
 var (
+	// gluedKeyStems are the stems every strong key (strongSecretKey) holds, in
+	// lower case: hasGluedKeyStem gates gluedKeyStart's key tests on them.
+	gluedKeyStems = []string{"token", "secret", "pass", "authorization", "cookie", "key", "credential", "cred", "id_rsa", "id_ed25519", "id_ecdsa", "dockercfg", "dockerconfigjson", "certificate", "pem", "crt", "p12", "pfx", "dsn", "private"}
+
 	inlineTokenValuePattern = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|ya29\.[A-Za-z0-9._-]{16,}|1//[0-9A-Za-z_-]{20,}|AIza[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|r8_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})`)
 	// A private-key armour header ends in "PRIVATE KEY-----" (PEM, OpenSSH,
 	// PKCS#8, EC, RSA, DSA) or "PRIVATE KEY BLOCK-----" (PGP).
@@ -1223,18 +1234,6 @@ func scrubPrefixedTokens(s string, sink secretSink) string {
 	return sb.String()
 }
 
-// gluedKeyStart returns where a credential key glued onto the end of the
-// token s[lo:hi] starts, or -1. It is one only when a separator and a
-// value follow the token (gluedKeySeparatorAt), the bytes from the start to
-// hi are a key inlineSecretKey accepts (read as the key-value rule reads
-// one: letters, digits, "_", "." and "-", trailing "_" trimmed), and the
-// token before the start is still a whole token by its own shape. The
-// rightmost such start is taken. At most markerGlueKeyWindow starts are
-// read, so a match costs time in proportion to its length.
-// gluedKeyStems are the stems every strong key (strongSecretKey) holds, in
-// lower case: hasGluedKeyStem gates gluedKeyStart's key tests on them.
-var gluedKeyStems = []string{"token", "secret", "pass", "authorization", "cookie", "key", "credential", "cred", "id_rsa", "id_ed25519", "id_ecdsa", "dockercfg", "dockerconfigjson", "certificate", "pem", "crt", "p12", "pfx", "dsn", "private"}
-
 // hasGluedKeyStem says whether s holds one of gluedKeyStems, ignoring case.
 func hasGluedKeyStem(s string) bool {
 	l := strings.ToLower(s)
@@ -1246,11 +1245,16 @@ func hasGluedKeyStem(s string) bool {
 	return false
 }
 
-// gluedKeyMaxLen bounds how long a key glued onto a token may be: the
-// credential keys text writes are well under it, and it bounds the key tests
-// run per token.
-const gluedKeyMaxLen = 40
-
+// gluedKeyStart returns where a credential key glued onto the end of the
+// token s[lo:hi] starts, or -1. The key is read as the key-value rule reads
+// one (letters, digits, "_", "." and "-", trailing "_" trimmed) from inside
+// the token on to a separator and a value (gluedKeySeparatorAt), and may
+// run past hi where the token's alphabet stops short of a key byte. It is
+// the shortest strong key (secretKeyClassOf) ending there that starts with a
+// letter; a start inside the token counts only when the bytes before it are
+// still a whole token by their own shape. A key starting at or past hi
+// leaves the token whole. At most gluedKeyMaxLen starts are read, behind a
+// hasGluedKeyStem gate, so a match costs time in proportion to its length.
 func gluedKeyStart(s string, lo, hi int) int {
 	// The key may run past the token's end when the token's alphabet stops
 	// short of a key byte ("_" after an npm_ or AKIA body): read it on to the
@@ -1267,7 +1271,11 @@ func gluedKeyStart(s string, lo, hi int) int {
 	if !hasGluedKeyStem(s[max(lo, e-gluedKeyMaxLen):e]) {
 		return -1
 	}
-	for k := hi; k > lo && k >= e-gluedKeyMaxLen; k-- {
+	// The shortest strong key ending at e is the key: bytes before it are
+	// not part of it ("E_token" is "token" with a token's last byte in
+	// front). One starting at or past hi leaves the token whole, and the
+	// key-value rule reads the key after it.
+	for k := e - 1; k > lo && k >= e-gluedKeyMaxLen; k-- {
 		if k < hi {
 			if c := s[k]; !(markerGlueWordByte(c) || c == '.' || c == '-') {
 				return -1
@@ -1275,7 +1283,7 @@ func gluedKeyStart(s string, lo, hi int) int {
 		}
 		// A key starts with a letter, where the key-value rule reads one:
 		// "_key" inside "access_key" is no key of its own.
-		if k >= len(s) || !isASCIILetter(s[k]) {
+		if !isASCIILetter(s[k]) {
 			continue
 		}
 		// Only a strong key (secretKeyClassOf): the key-value rule then masks
@@ -1284,6 +1292,9 @@ func gluedKeyStart(s string, lo, hi int) int {
 		key := strings.TrimRight(s[k:e], "_")
 		if key == "" || !inlineSecretKey(key) || secretKeyClassOf(key) != strongSecretKeyClass {
 			continue
+		}
+		if k >= hi {
+			return -1
 		}
 		if tok := s[lo:k]; inlineTokenValuePattern.FindString(tok) == tok {
 			return k
@@ -1316,7 +1327,7 @@ func gluedKeySeparatorAt(s string, i int) bool {
 			i++
 		}
 	}
-	return i < len(s) && strings.IndexByte(" \t\r\n=:", s[i]) < 0
+	return i < len(s) && strings.IndexByte(gluedKeyValueStops, s[i]) < 0
 }
 
 // redactSubmatch replaces group of each match of re in s with the marker,
