@@ -118,6 +118,15 @@ const (
 	// records today, so turning an emitter on for a profile needs no change here.
 	fluentBitAuditTailPath = fluentBitDataMount + "/logs/" + auditFileName + "," +
 		fluentBitDataMount + "/profiles/*/logs/" + auditFileName
+	// shutdownDiagLogName is the file the gateway appends a process listing to on
+	// each shutdown signal, under logs/: gateway/shutdown_forensics.py in Hermes,
+	// SHUTDOWN_DIAG_LOG in deploy/shared/docker-entrypoint.sh. It is a forensics
+	// file for the volume, not a log, and the sidecar's logs input leaves it out
+	// (fluentBitLogsExcludePath; gke-labs/kube-agents#9235).
+	shutdownDiagLogName = "gateway-shutdown-diag.log"
+	// fluentBitLogsExcludePath is the Exclude_Path of the sidecar's logs input: the
+	// files under its Path that it does not tail.
+	fluentBitLogsExcludePath = fluentBitDataMount + "/logs/" + shutdownDiagLogName
 	// fluentBitStateMount is where the fluent-bit sidecar keeps its two tail
 	// cursor databases (fluentBitLogsDBFile, fluentBitAuditDBFile): a per-agent
 	// directory on the namespace's system-metadata claim, mounted read-write at
@@ -7027,6 +7036,7 @@ func buildFluentBitConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigM
     Name              tail
     Tag               agent.logs
     Path              ` + fluentBitDataMount + `/logs/*.log
+    Exclude_Path      ` + fluentBitLogsExcludePath + `
     DB                ` + fluentBitStateMount + `/` + fluentBitLogsDBFile + `
     DB.locking        true
     DB.journal_mode   ` + sqliteJournalModeDelete + `
