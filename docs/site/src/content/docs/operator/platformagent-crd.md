@@ -1883,7 +1883,7 @@ An existing entry counts as present when it names the same repository on `github
 
 `project_repos` names repositories of project records. The credential broker serves them read-only to the profile [`spec.projectPlanner`](#specprojectplanner) names, which may clone and snapshot them, and to the memory curator's snapshot, and only while a planner is named. It refuses every write, and answers any other caller as it would for a repository the install never registered.
 
-The token minter gives each a read-only policy, as for a `context` repository; a repository also in `managed_repos` still gets the read-only policy alone, since the broker never treats it as managed. Profile workers' copy of the ConfigMap leaves the key out, and any entry of the other two lists that names a project repository. The memory curator never indexes a repository it lists into shared memory, whatever role a request names.
+The token minter gives each a read-only policy, as for a `context` repository; a repository also in `managed_repos` still gets the read-only policy alone, since the broker never treats it as managed. Profile workers' copy of the ConfigMap leaves the key out, and any entry of the other two lists that names a project repository. The memory curator never indexes a repository it lists into shared memory, whatever role a request names: it indexes them into the separate `kube-agents-project` bank from its own snapshot.
 
 An entry may add `"ref": "<branch>"` to read a branch other than the remote's default. A `ref` is kept when it is made of letters, digits, `.`, `_`, `/`, `-` and, after the first character, `@`, and passes git's branch-name rules (no `..`, `@{`, `//` or `.lock` component, no leading `-`).
 

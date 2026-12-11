@@ -5619,16 +5619,24 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         pending = curator[curator.index('\tcase "pending":'):]
         pending = pending[: pending.index("\n\tcase ")]
         self.assertIn("BuildBlueprintDigest(", pending)
-        # And a broker snapshot the broker labels project is never unpacked,
-        # whatever role the caller asked to index it under.
-        self.assertIn("if strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {", curator)
-        # And a repository the install lists in project_repos is refused
-        # before any snapshot, whatever role the caller asserts, managed
-        # included: the configured role is checked ahead of the asserted one.
+        # And a broker snapshot the broker labels project is never unpacked
+        # on the shared path, whatever role the caller asked to index it
+        # under; the project path takes only a snapshot so labelled.
+        self.assertIn("if isProject && !expectProject {", curator)
+        # Any unlabelled answer, a refusal included: the broker labels every
+        # answer it gives a project repository once its role is known.
+        self.assertIn("if expectProject && !isProject {", curator)
+        # And a repository the install lists in project_repos never reaches
+        # the shared path, whatever role the caller asserts, managed
+        # included: the project list is asked ahead of the asserted role, and
+        # an unreadable list indexes nothing at all.
         index = curator[curator.index("func (c *Curator) IndexRepo("):]
         index = index[: index.index("\n}\n")]
-        refusal = index.index("if repoIsConfiguredProject(repoID) {")
-        self.assertLess(refusal, index.index("resolveConfiguredRepoRole(repoID)"))
+        listed = index.index("projectEntry, projectErr := configuredProjectEntry(repoID)")
+        self.assertLess(listed, index.index("if projectErr != nil {"))
+        self.assertLess(index.index("if projectErr != nil {"), index.index("if projectEntry != \"\" {"))
+        self.assertLess(index.index("return c.indexProjectRepo(ctx, repoID, projectEntry, req)"),
+                        index.index("resolveConfiguredRepoRole(repoID)"))
         # The operator mounts that list alone, so the managed and context
         # role checks stay as they were on an install with no project
         # repository; the project list stays in the mount.
@@ -5638,6 +5646,92 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         dream = curator[curator.index("func (c *Curator) RunDreamForRepo("):]
         dream = dream[: dream.index("\n}\n")]
         self.assertLess(dream.index("if repoIsConfiguredProject(cleanRepo) {"), dream.index("syncAndCaptureDreamSnapshot("))
+
+    def test_A3_project_memory_lives_in_its_own_bank(self) -> None:
+        # Slice 2's project store (Go, read as source). Hindsight has no
+        # per-caller auth, so the bank split guards against mistakes; the
+        # boundary is the broker's gate and the subject grants. What this row
+        # pins is that no code path crosses the split.
+        curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
+        hindsight = (h.REPO_ROOT / "a2a/memory/hindsight.go").read_text()
+        query = (h.REPO_ROOT / "a2a/memory/project_query.go").read_text()
+
+        def body(src: str, head: str) -> str:
+            part = src[src.index(head):]
+            return part[: part.index("\n}\n")]
+
+        # Indexing a project repository: from the broker's project-labelled
+        # snapshot alone, never a caller's records, role or batch, unpacked
+        # outside the verified tree shared readers load, each record through
+        # the source check before the project bank's sync.
+        project = body(curator, "func (c *Curator) indexProjectRepo(")
+        self.assertIn('if strings.TrimSpace(req.Role) != "" {', project)
+        self.assertIn("if len(req.Records) > 0 || req.FromLocal || req.BatchTotal != 0 || req.BatchIndex != 0 || "
+                      'strings.TrimSpace(req.BatchID) != "" {', project)
+        self.assertIn("stagingParent := c.projectStagingDir()", project)
+        self.assertIn('tmp, err := os.MkdirTemp(stagingParent, "curator-project-")', project)
+        self.assertIn("defer func() { _ = os.RemoveAll(stagingParent) }()", project)
+        # Staged beside RepoDir, never in it (readers walk all of RepoDir),
+        # and an answer with no archive, labelled or not, never syncs the bank.
+        self.assertIn("return filepath.Join(filepath.Dir(clean), filepath.Base(clean)+projectStagingSuffix)",
+                      body(curator, "func (c *Curator) projectStagingDir("))
+        self.assertIn('if len(tarBytes) == 0 {\n\t\t\treturn "", errNotProjectSnapshot', project)
+        self.assertIn('vDir := filepath.Join(tmp, "repo")', project)
+        self.assertNotIn("verifiedRepoDirFor(", project)
+        self.assertIn("c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, ", project)
+        self.assertLess(project.index('if why := SourcesRefusal(r.Meta.Sources); why != "" {'),
+                        project.index("SyncProjectRecordsToHindsight("))
+        # Each knowledge record must also pass ValidateRecord: the shared
+        # loader keeps an invalid project record for the shared sync's
+        # delete, so the project path loads on its own and syncs only the
+        # records that passed.
+        self.assertNotIn("loadSingleDirRecordsForIndex(", project)
+        self.assertIn("if len(ValidateRecord(r)) != 0 {", project)
+        self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {", project)
+        self.assertLess(project.index("if len(ValidateRecord(r)) != 0 {"), project.index("SyncProjectRecordsToHindsight("))
+        # External docs join what was loaded before the check, so one that
+        # took the frontmatter fallback is refused as invalid too, and a
+        # refused file's id is logged only when it is a well-formed record id.
+        self.assertLess(project.index("loaded = append(loaded, ext...)"), project.index("if len(ValidateRecord(r)) != 0 {"))
+        self.assertIn('"id", loggableRecordID(r), "refusal", "the record is not valid"', project)
+        self.assertIn('\tif reRecordID.MatchString(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn ""',
+                      body(curator, "func loggableRecordID("))
+        self.assertNotIn("indexedRepoRecords", project)
+        self.assertNotIn("contextRepoRecords", project)
+        # Only that path asks the broker for a project snapshot: every other
+        # fetch passes false, and every request passes false or the fetch's
+        # own expectProject through.
+        fetches = re.findall(r"\bc\.fetchBrokerSnapshotLocked\(ctx, [^,]+, (\w+), ", curator)
+        self.assertEqual(len(fetches), curator.count("c.fetchBrokerSnapshotLocked("))
+        self.assertEqual(sorted(fetches), ["false", "true"])
+        self.assertEqual(1, curator.count("c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, "))
+        requests = re.findall(r"\bc\.postBrokerSnapshotRequest\((.*?)\n\t*\}, (\w+)\)", curator, re.S)
+        self.assertTrue(requests)
+        self.assertEqual(len(requests), curator.count("c.postBrokerSnapshotRequest("))
+        for _, flag in requests:
+            self.assertIn(flag, ("false", "expectProject"))
+        # The project bank's writer takes project records only, and the
+        # shared sync never names the project bank.
+        retain = body(hindsight, "func (h *HindsightClient) RetainProjectRecord(")
+        self.assertIn("if !rec.IsProject() {", retain)
+        sync = body(curator, "func SyncProjectRecordsToHindsight(")
+        self.assertIn("hs.RetainProjectRecord(", sync)
+        self.assertIn("hs.ListDocumentsTagged(ctx, ProjectBankID, []string{ProjectTagPrefix + repo})", sync)
+        self.assertIn("hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID)", sync)
+        self.assertNotIn("ProjectBankID", body(curator, "func SyncRecordListToHindsight("))
+        # The project query: strict decode, the project bank alone, active
+        # records of a listed repository only, and the project-only fields
+        # never carried by a shared recall.
+        decode = body(query, "func decodeProjectQuery(")
+        self.assertIn("dec.DisallowUnknownFields()", decode)
+        self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
+        handle = body(query, "func (c *Curator) HandleProjectQuery(")
+        self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", handle)
+        self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', handle)
+        self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
+        self.assertNotIn("DefaultBankID", query)
+        recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
+        self.assertIn('resp.Results[i].Repo, resp.Results[i].Source = "", nil', recall)
 
     def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
         # The broker answers a refused profile as if a project repository were
