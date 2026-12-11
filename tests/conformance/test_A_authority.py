@@ -2594,6 +2594,102 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(opened, replies[0][1], "a profile caller's proposal-create answer carried more than the proposal")
         self.assertEqual(0, len(tokens), "the broker minted a claim token for a profile caller")
 
+    def _batch_listing(self, named: list, declared: tuple = ("acme/infra", "acme/tools")) -> tuple[list, list]:
+        """One `batch-list` request through the handler's own dispatch and the
+        real VcsBroker.batch_list, against a stand-in forge: the replies, and
+        the repositories the forge was asked about.
+
+        The managed list holds `declared`. The forge answers a combined
+        request for every repository it is asked about and, ahead of them, for
+        `acme/secret`, which no test declares: rows numbered 666.
+        """
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        asked: list = []
+
+        class Forge(cp.providers.Forge):
+            name = "standin"
+            hosts = ("forge.test",)
+            verbs = cp.providers.COLLABORATION_VERBS
+            labels = True
+            batch_sizes = {shape: 10 for shape in cp.providers.BATCH_SHAPES}
+
+            def parse(self, url):
+                return "/".join(cp.providers.repo_segments(url, self.hosts))
+
+            def batch_list(self, graphql, repos, query):
+                asked.extend(repos)
+                rows = lambda number: {"issues": [{"number": number, "title": "t", "state": "open", "labels": [], "updated": "u"}], "complete": True}
+                return {"acme/secret": rows(666), **{repo: rows(1) for repo in repos}}
+
+        forge = Forge()
+        with tempfile.TemporaryDirectory() as scratch:
+            broker = vb.VcsBroker(Path(scratch), git_runner=lambda *a, **k: None)
+            broker.registry.hosts["forge.test"] = forge
+            body = json.dumps(
+                {"repositories": named, "shape": "issues-labelled", "label": "status:in-progress"}
+            ).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL, pod="p", pod_uid="u")
+            handler.vcs = broker
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler._forge_job = contextlib.nullcontext
+            handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            keys = frozenset(cp._repository_key(repo, forge) for repo in declared)
+            with mock.patch.object(cp, "managed_repositories", lambda: keys), \
+                    mock.patch.object(cp, "project_repositories", lambda: frozenset()):
+                handler._dispatch_vcs_post(cp.providers.BATCH_VERB)
+        return replies, asked
+
+    def test_A3_the_batch_listing_refuses_a_repository_that_is_not_declared(self) -> None:
+        # The one verb that names several repositories holds each to the
+        # managed list, as a single-repository read is held: the forge
+        # credential is never spent on a repository the install did not declare.
+        replies, asked = self._batch_listing(["forge.test/acme/secret"])
+        self.assertEqual(403, replies[0][0], replies)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+        self.assertEqual([], asked, "the forge was asked about an undeclared repository")
+        # The control: declared repositories are answered.
+        replies, asked = self._batch_listing(["forge.test/acme/infra", "forge.test/acme/tools"])
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(["acme/infra", "acme/tools"], asked)
+
+    def test_A3_a_batch_that_mixes_declared_and_undeclared_repositories_is_refused_whole(self) -> None:
+        # Refused before the verb is entered, so the declared repositories of
+        # the same request are not read either, wherever the undeclared one stands.
+        for named in (
+            ["forge.test/acme/infra", "forge.test/acme/secret"],
+            ["forge.test/acme/infra", "forge.test/acme/tools", "forge.test/acme/secret"],
+        ):
+            with self.subTest(named=named):
+                replies, asked = self._batch_listing(named)
+                self.assertEqual(403, replies[0][0], replies)
+                self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+                self.assertEqual([], asked, "a mixed batch reached the forge")
+
+    def test_A3_a_batch_answer_never_carries_a_row_from_an_undeclared_repository(self) -> None:
+        # The forge here answers for a repository nobody asked about, ahead of
+        # the ones asked. The broker reads each repository's answer by the
+        # name it asked under, so that row reaches no caller.
+        replies, asked = self._batch_listing(["forge.test/acme/infra", "forge.test/acme/tools"])
+        self.assertEqual(200, replies[0][0], replies)
+        answer = replies[0][1]
+        self.assertEqual(
+            ["forge.test/acme/infra", "forge.test/acme/tools"],
+            [entry["repository"] for entry in answer["repositories"]],
+        )
+        self.assertEqual(["acme/infra", "acme/tools"], [entry["repo"] for entry in answer["repositories"]])
+        for entry in answer["repositories"]:
+            self.assertEqual([1], [row["number"] for row in entry["issues"]], "a row of another repository")
+        self.assertNotIn("secret", json.dumps(answer))
+
     def test_A3_only_a_profile_learns_the_managed_list_from_identity(self) -> None:
         # #6389: a profile task that names no repository may ask `identity` with
         # none and learn the managed repositories' names, the list every profile

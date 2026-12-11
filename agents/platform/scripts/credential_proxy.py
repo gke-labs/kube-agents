@@ -19394,7 +19394,7 @@ class ProxyMetrics:
             (VCS_FORGE_QUOTA_REMAINING_METRIC, 1, "What is left of a request quota"),
         ):
             lines += [
-                f"# HELP {metric} {what} a provider last reported, by provider and by which of its quotas (resource): of that quota's scopes, the one with the least remaining. Absent until a forge answer reports one.",
+                f"# HELP {metric} {what} a provider last reported, by provider and by which of its quotas (resource): of that quota's scopes, the one with the least remaining. Absent until a forge answer reports one, and again once the window the forge reported for that quota has ended, which can be seconds after the last call, until the next answer.",
                 f"# TYPE {metric} gauge",
             ]
             for (provider, resource), reading in sorted(quotas.items()):
@@ -20797,6 +20797,43 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             },
         )
         return TOOL_STATUS_BLOCKED
+
+    def _batch_repositories_answer(self, verb: str, role: Any, payload: Any) -> str | None:
+        """None when every repository a batch listing names passes; else the
+        tool status of the refusal or fault this has already answered.
+
+        Each name is resolved and held to the project list and the managed
+        list, the two checks a single-repository read passes, in the order the
+        request names them. The first that fails answers for the whole
+        request, with the answer a single-repository read of it gets, so a
+        batch that mixes managed and unmanaged repositories reaches no forge.
+        """
+        try:
+            named = vcs_broker.batch_repositories(payload)
+        except providers.WorkspaceError as exc:
+            self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+            return TOOL_STATUS_ERROR
+        reached: set[str] = set()
+        for name in named:
+            try:
+                forge, repository = self.vcs.registry.resolve(name)
+            except providers.WorkspaceError as exc:
+                self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+                refused = exc.status == HTTPStatus.FORBIDDEN or isinstance(exc, providers.ForgeUnsupported)
+                return TOOL_STATUS_BLOCKED if refused else TOOL_STATUS_ERROR
+            project = self._project_repository_answer(verb, role, repository, forge)
+            if project is not None and project != PROJECT_ADMITTED:
+                return project
+            if project is None and not self._repository_is_permitted(repository, forge):
+                if self.repository_refusal_status == HTTPStatus.SERVICE_UNAVAILABLE:
+                    return TOOL_STATUS_ERROR
+                return TOOL_STATUS_BLOCKED
+            if not isinstance(forge, providers.StubForge):
+                reached.add(forge.name)
+        if len(reached) == 1:
+            # The counter names a forge only when the request reached one.
+            self.vcs_provider = reached.pop()
+        return None
 
     def _repository_is_permitted(
         self, repository: str, forge: providers.Forge | None = None
@@ -24565,6 +24602,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         )
                         return TOOL_STATUS_BLOCKED
                     payload = {"repository": entry.repository, CLAIM_URL_FIELD: entry.url, "number": entry.number}
+                batch = verb == providers.BATCH_VERB
+                if batch:
+                    # The one verb that names several repositories: each is
+                    # held to the check below, and one that fails refuses the
+                    # whole request before the verb is entered.
+                    batch_refusal = self._batch_repositories_answer(verb, role, payload)
+                    if batch_refusal is not None:
+                        return batch_refusal
                 role_selected = verb in vcs_broker.ROLE_SELECTED_VERBS and role != CALLER_ROLE_CURATOR
                 named, outside = payload.get("repository"), None
                 if role_selected:
@@ -24580,7 +24625,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                             },
                         )
                         return TOOL_STATUS_BLOCKED
-                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None
+                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch
                 if resolves:
                     try:
                         forge, repository = self.vcs.registry.resolve(named)
