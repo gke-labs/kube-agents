@@ -839,9 +839,8 @@ Layout:
   `web` user for the read-only web UI, one of the two bus credentials published to a
   browser by design (the other is `console`, below). Subscribe on `a2a.>` (less `a2a.cap.>`,
   so it cannot join the verifier's queue group; **amended 12/11:** with the memory curator
-  on, less `a2a.memory.project` too, since a project query crossing into APP reaches every
-  APP subscriber on that subject; `console` and `console-mcp` share the list, though CONSOLE
-  never receives the query) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
+  on, less `a2a.memory.>` too: the shared memory query, its replies and the project query;
+  `console` and `console-mcp` share the list) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
   `CONSUMER.CREATE`, `CONSUMER.INFO`, `CONSUMER.MSG.NEXT` **enumerated per stream** over
   the four message streams - plus its own inbox. It rides a websocket listener on 9222
   ~~rendered plain (`no_tls: true`)~~ **amended 10/21 (#3651):** on TLS (see "Transport
