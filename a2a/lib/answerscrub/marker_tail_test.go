@@ -330,40 +330,43 @@ func TestScrubKeepsTheNextFieldAfterAMarkerInATable(t *testing.T) {
 // space, the marker is keyed in its cell or by the cell before it, or has
 // text glued onto it, the
 // header holds a token-shaped word or a marker, the next column's header
-// has a word other than one naming a resource or its state, the word is
+// has a word other than one naming a resource or its state or a column
+// that names neither stands between, the word is
 // not the whole cell or reads as a token (no joiner, a long part, a
 // UUID), and in prose.
 func TestScrubStillReadsAfterAMarkerOutsideATable(t *testing.T) {
 	const pod = "web-7f9c8d6b5-x2k4q"
 	const r = "[redacted]"
 	rows := map[string]string{
-		"NAME    DATA         POD\napp-a   [REDACTED]   " + pod:                               "NAME    DATA         POD\napp-a   [REDACTED]   " + r,
-		"NAME    ROLE         POD\napp-a   [REDACTED]   " + pod:                               "NAME    ROLE         POD\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        VALUE\napp-a   [REDACTED]   " + pod:                             "NAME    TOKEN        VALUE\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        SECRET NAME\napp-a   [REDACTED]   " + pod:                       "NAME    TOKEN        SECRET NAME\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        PASS\napp-a   [REDACTED]   " + pod:                              "NAME    TOKEN        PASS\napp-a   [REDACTED]   " + r,
-		"app-a   [REDACTED]   " + pod:                                                         "app-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\n\napp-a   [REDACTED]   " + pod:                             "NAME    TOKEN        POD\n\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\nsome note\napp-a   [REDACTED]   " + pod:                    "NAME    TOKEN        POD\nsome note\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "   5d":                     "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r + "   5d",
-		"NAME  TOKEN POD\napp-a  [REDACTED] " + pod:                                           "NAME  TOKEN POD\napp-a  [REDACTED] " + r,
-		"NAME    TOKEN               POD\napp-a   Bearer [REDACTED]   " + pod:                 "NAME    TOKEN               POD\napp-a   Bearer [REDACTED]   " + r,
-		"NAME    TOKEN        POD\napp-a   [REDACTED]a1b2c3d4e5f6   " + pod:                   "NAME    TOKEN        POD\napp-a   " + r + "   " + r,
-		"NAME    TOKEN        POD9a8b7c6d5\napp-a   [REDACTED]   " + pod:                      "NAME    TOKEN        " + r + "\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        [REDACTED]\napp-a   [REDACTED]   " + pod:                        "NAME    TOKEN        [REDACTED]\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        ROLE\napp-a   [REDACTED]   " + pod:                              "NAME    TOKEN        ROLE\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\napp-a   [REDACTED]   '" + pod + "'":                        "NAME    TOKEN        POD\napp-a   [REDACTED]   '" + r + "'",
-		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + " x":                        "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r + " x",
-		"SCHEME   TOKEN        POD\nBearer   [REDACTED]   " + pod:                             "SCHEME   TOKEN        POD\nBearer   [REDACTED]   " + r,
-		"NAME    KEY      TOKEN        POD\napp-a   token:   [REDACTED]   " + pod:             "NAME    KEY      TOKEN        POD\napp-a   token:   [REDACTED]   " + r,
-		"*TOKEN*      POD\n[REDACTED]   " + pod:                                               "*TOKEN*      POD\n[REDACTED]   " + r,
-		"NAME    TOKEN        DESCRIPTION\napp-a   [REDACTED]   " + pod:                       "NAME    TOKEN        DESCRIPTION\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\napp-a   [REDACTED]   Web-7f9c8d6b5-X2k4q":                  "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\napp-a   [REDACTED]   a1b2c3d4e5f6":                         "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\napp-a   [REDACTED]   9f2c4e1a7b3d5f60a8c2e4b6d1f3a5c7":     "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\napp-a   [REDACTED]   web-9f2c4e1a7b3d5f60a8c2":             "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
-		"NAME    TOKEN        POD\napp-a   [REDACTED]   9f2c4e1a-7b3d-4f60-a8c2-e4b6d1f3a5c7": "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
-		"The password is [REDACTED] " + pod + " restarted.":                                   "The password is [REDACTED] " + r + " restarted.",
+		"NAME    DATA         POD\napp-a   [REDACTED]   " + pod:                                                                   "NAME    DATA         POD\napp-a   [REDACTED]   " + r,
+		"NAME    ROLE         POD\napp-a   [REDACTED]   " + pod:                                                                   "NAME    ROLE         POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        VALUE\napp-a   [REDACTED]   " + pod:                                                                 "NAME    TOKEN        VALUE\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        SECRET NAME\napp-a   [REDACTED]   " + pod:                                                           "NAME    TOKEN        SECRET NAME\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        PASS\napp-a   [REDACTED]   " + pod:                                                                  "NAME    TOKEN        PASS\napp-a   [REDACTED]   " + r,
+		"app-a   [REDACTED]   " + pod:                                                                                             "app-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\n\napp-a   [REDACTED]   " + pod:                                                                 "NAME    TOKEN        POD\n\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\nsome note\napp-a   [REDACTED]   " + pod:                                                        "NAME    TOKEN        POD\nsome note\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "   5d":                                                         "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r + "   5d",
+		"NAME  TOKEN POD\napp-a  [REDACTED] " + pod:                                                                               "NAME  TOKEN POD\napp-a  [REDACTED] " + r,
+		"NAME    TOKEN               POD\napp-a   Bearer [REDACTED]   " + pod:                                                     "NAME    TOKEN               POD\napp-a   Bearer [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]a1b2c3d4e5f6   " + pod:                                                       "NAME    TOKEN        POD\napp-a   " + r + "   " + r,
+		"NAME    TOKEN        POD9a8b7c6d5\napp-a   [REDACTED]   " + pod:                                                          "NAME    TOKEN        " + r + "\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        [REDACTED]\napp-a   [REDACTED]   " + pod:                                                            "NAME    TOKEN        [REDACTED]\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        ROLE\napp-a   [REDACTED]   " + pod:                                                                  "NAME    TOKEN        ROLE\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   '" + pod + "'":                                                            "NAME    TOKEN        POD\napp-a   [REDACTED]   '" + r + "'",
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + " x":                                                            "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r + " x",
+		"SCHEME   TOKEN        POD\nBearer   [REDACTED]   " + pod:                                                                 "SCHEME   TOKEN        POD\nBearer   [REDACTED]   " + r,
+		"NAME    KEY      TOKEN        POD\napp-a   token:   [REDACTED]   " + pod:                                                 "NAME    KEY      TOKEN        POD\napp-a   token:   [REDACTED]   " + r,
+		"*TOKEN*      POD\n[REDACTED]   " + pod:                                                                                   "*TOKEN*      POD\n[REDACTED]   " + r,
+		"NAME    TOKEN        DESCRIPTION\napp-a   [REDACTED]   " + pod:                                                           "NAME    TOKEN        DESCRIPTION\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   Web-7f9c8d6b5-X2k4q":                                                      "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   a1b2c3d4e5f6":                                                             "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   9f2c4e1a7b3d5f60a8c2e4b6d1f3a5c7":                                         "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   web-9f2c4e1a7b3d5f60a8c2":                                                 "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   9f2c4e1a-7b3d-4f60-a8c2-e4b6d1f3a5c7":                                     "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"TOKEN                    TOKEN        DATA            POD\n[REDACTED]abc123def456   [redacted]   Ab3dEf9hJk2Lm   " + pod: "TOKEN                    TOKEN        DATA            POD\n[redacted]   [redacted]   [redacted]   " + r,
+		"TOKEN        DATA            POD\n[REDACTED]   Ab3dEf9hJk2Lm   " + pod:                                                   "TOKEN        DATA            POD\n[REDACTED]   [redacted]   " + r,
+		"The password is [REDACTED] " + pod + " restarted.":                                                                       "The password is [REDACTED] " + r + " restarted.",
 	}
 	checkMarkerRows(t, rows)
 }

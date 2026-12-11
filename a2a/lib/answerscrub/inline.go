@@ -906,6 +906,11 @@ type markerTable struct {
 	// (markerTableNeutralHeader).
 	credential []bool
 	neutral    []bool
+	// other[c] counts the header cells before c that are neither: a
+	// field under one of them, masked or not, ends what a marker before
+	// it keeps, so a marker written there on a later scrub changes
+	// nothing.
+	other []int
 	// line and cells are the last line folded in and its cells.
 	line  int
 	cells [][2]int
@@ -913,8 +918,9 @@ type markerTable struct {
 
 // keptFields returns, for the marker at start, a test that says whether a
 // word is the whole of a later cell of the marker's row that sits under a
-// neutral column header (markerTableNeutralHeader) and reads as a
-// resource's name (markerTableResourceNamePattern), or nil.
+// neutral column header (markerTableNeutralHeader), with only credential
+// or neutral columns between, and reads as a resource's name
+// (markerTableResourceName), or nil.
 // It is not nil only when the marker is a whole cell of a row under a
 // header, its own column's header names a credential (tableSecretKeyClass),
 // and the cell before it does not key it (markerTableKeyed; a word kept
@@ -929,14 +935,14 @@ func (t *markerTable) keptFields(start int, afterKept bool) func(lo, hi int) boo
 	if t.header == nil || (!afterKept && markerTableKeyed(s, start)) {
 		return nil
 	}
-	cells, neutral := t.cells, t.neutral
+	cells, neutral, other := t.cells, t.neutral, t.other
 	k := sort.Search(len(cells), func(c int) bool { return cells[c][0] >= start })
 	if k == len(cells) || cells[k] != [2]int{start, start + len(Redacted)} || !t.credential[k] {
 		return nil
 	}
 	return func(lo, hi int) bool {
 		c := sort.Search(len(cells), func(c int) bool { return cells[c][1] > lo })
-		return c > k && c < len(cells) && cells[c] == [2]int{lo, hi} && neutral[c] && markerTableResourceName(s[lo:hi])
+		return c > k && c < len(cells) && cells[c] == [2]int{lo, hi} && neutral[c] && other[c] == other[k+1] && markerTableResourceName(s[lo:hi])
 	}
 }
 
@@ -964,9 +970,14 @@ func (t *markerTable) fold() {
 			t.header = t.cells
 			t.credential = make([]bool, t.count)
 			t.neutral = make([]bool, t.count)
+			t.other = make([]int, t.count+1)
 			for c, cell := range t.header {
 				_, t.credential[c] = tableSecretKeyClass(s[cell[0]:cell[1]])
 				t.neutral[c] = markerTableNeutralHeader(s, cell)
+				t.other[c+1] = t.other[c]
+				if !t.credential[c] && !t.neutral[c] {
+					t.other[c+1]++
+				}
 			}
 		}
 	}
