@@ -10769,6 +10769,195 @@ spec:
                 integration:
                   description: Integration configures platform-specific external connections.
                   properties:
+                    billingExport:
+                      description: |-
+                        BillingExport lets the credential broker run its catalogue of read-only
+                        cost queries against the install's Cloud Billing export.
+                      properties:
+                        acknowledgeWholeAccount:
+                          description: |-
+                            AcknowledgeWholeAccount accepts that a table named without viewSources
+                            is the raw export and exposes the spend of every project on the billing
+                            account to everyone who can ask the agent a question.
+                          type: boolean
+                        detailedTable:
+                          description: |-
+                            DetailedTable is the detailed export with resource-level rows, or a
+                            view over it. Absent, the catalogue's queries that need it are refused.
+                          properties:
+                            partitionColumn:
+                              description: |-
+                                PartitionColumn is the column under which a view exposes the export's
+                                partition time.
+                              maxLength: 128
+                              pattern: ^[A-Za-z_][A-Za-z0-9_]{0,127}$
+                              type: string
+                            table:
+                              description: |-
+                                Table is project.dataset.table: a project id (not a project number, and
+                                it may carry a domain prefix), a dataset id and a table id, with no
+                                wildcard.
+                              maxLength: 352
+                              pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                              type: string
+                            viewSources:
+                              description: |-
+                                ViewSources are the tables a view reads, each as project.dataset.table.
+                                The broker accepts a dry run that reads exactly the view and these.
+                              items:
+                                maxLength: 352
+                                pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: set
+                          required:
+                            - table
+                          type: object
+                          x-kubernetes-validations:
+                            - message:
+                                a billingExport view names both viewSources, the
+                                tables it reads, and partitionColumn, the name under which
+                                it exposes the export's partition time; a table that is
+                                the export itself names neither
+                              rule:
+                                (has(self.viewSources) && size(self.viewSources) >
+                                0) == has(self.partitionColumn)
+                            - message:
+                                billingExport viewSources lists the tables a view
+                                reads, not the view itself
+                              rule:
+                                "!has(self.viewSources) || !self.viewSources.exists(v,
+                                v == self.table)"
+                        jobProject:
+                          description: |-
+                            JobProject is the project the query jobs run in and are billed to: one
+                            project id, which may carry a domain prefix (example.com:finops).
+                          maxLength: 94
+                          pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$
+                          type: string
+                        location:
+                          description: |-
+                            Location is the BigQuery location of the tables, such as EU or
+                            us-central1. A job runs in one location; the broker sends this one.
+                          maxLength: 32
+                          pattern: ^[A-Za-z][A-Za-z0-9-]{1,31}$
+                          type: string
+                        maxBytesBilledPerDay:
+                          description: |-
+                            MaxBytesBilledPerDay is the most the broker's queries may be billed for
+                            in one UTC day, as a byte quantity such as 200Gi. It has no default.
+                          maxLength: 20
+                          pattern: ^[1-9][0-9]{0,17}(Ki|Mi|Gi|Ti)?$
+                          type: string
+                        maxBytesBilledPerQuery:
+                          description: |-
+                            MaxBytesBilledPerQuery is the most one query may be billed for, as a
+                            byte quantity such as 10Gi. It has no default.
+                          maxLength: 20
+                          pattern: ^[1-9][0-9]{0,17}(Ki|Mi|Gi|Ti)?$
+                          type: string
+                        standardTable:
+                          description:
+                            StandardTable is the standard usage cost export,
+                            or a view over it.
+                          properties:
+                            partitionColumn:
+                              description: |-
+                                PartitionColumn is the column under which a view exposes the export's
+                                partition time.
+                              maxLength: 128
+                              pattern: ^[A-Za-z_][A-Za-z0-9_]{0,127}$
+                              type: string
+                            table:
+                              description: |-
+                                Table is project.dataset.table: a project id (not a project number, and
+                                it may carry a domain prefix), a dataset id and a table id, with no
+                                wildcard.
+                              maxLength: 352
+                              pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                              type: string
+                            viewSources:
+                              description: |-
+                                ViewSources are the tables a view reads, each as project.dataset.table.
+                                The broker accepts a dry run that reads exactly the view and these.
+                              items:
+                                maxLength: 352
+                                pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: set
+                          required:
+                            - table
+                          type: object
+                          x-kubernetes-validations:
+                            - message:
+                                a billingExport view names both viewSources, the
+                                tables it reads, and partitionColumn, the name under which
+                                it exposes the export's partition time; a table that is
+                                the export itself names neither
+                              rule:
+                                (has(self.viewSources) && size(self.viewSources) >
+                                0) == has(self.partitionColumn)
+                            - message:
+                                billingExport viewSources lists the tables a view
+                                reads, not the view itself
+                              rule:
+                                "!has(self.viewSources) || !self.viewSources.exists(v,
+                                v == self.table)"
+                      required:
+                        - jobProject
+                        - location
+                        - maxBytesBilledPerDay
+                        - maxBytesBilledPerQuery
+                        - standardTable
+                      type: object
+                      x-kubernetes-validations:
+                        - message:
+                            "a billingExport table named without viewSources is
+                            the raw export, which holds every project on the billing account:
+                            name views over the export, or set acknowledgeWholeAccount:
+                            true"
+                          rule:
+                            (has(self.standardTable.viewSources) && size(self.standardTable.viewSources)
+                            > 0 && (!has(self.detailedTable) || (has(self.detailedTable.viewSources)
+                            && size(self.detailedTable.viewSources) > 0))) || (has(self.acknowledgeWholeAccount)
+                            && self.acknowledgeWholeAccount)
+                        - message:
+                            billingExport.maxBytesBilledPerQuery may be at most
+                            100Ti
+                          rule:
+                            quantity(self.maxBytesBilledPerQuery).compareTo(quantity('100Ti'))
+                            <= 0
+                        - message:
+                            "billingExport.maxBytesBilledPerQuery is below BigQuery's
+                            minimum bill for standardTable: 10Mi for each table the query
+                            reads, and a view reads each of its viewSources"
+                          rule:
+                            "quantity(self.maxBytesBilledPerQuery).asApproximateFloat()
+                            >= 10485760.0 * double(has(self.standardTable.viewSources)
+                            && size(self.standardTable.viewSources) > 0 ? size(self.standardTable.viewSources)
+                            : 1)"
+                        - message:
+                            "billingExport.maxBytesBilledPerQuery is below BigQuery's
+                            minimum bill for detailedTable: 10Mi for each table the query
+                            reads, and a view reads each of its viewSources"
+                          rule:
+                            "!has(self.detailedTable) || quantity(self.maxBytesBilledPerQuery).asApproximateFloat()
+                            >= 10485760.0 * double(has(self.detailedTable.viewSources)
+                            && size(self.detailedTable.viewSources) > 0 ? size(self.detailedTable.viewSources)
+                            : 1)"
+                        - message: billingExport.maxBytesBilledPerDay may be at most 1000000Ti
+                          rule:
+                            quantity(self.maxBytesBilledPerDay).compareTo(quantity('1000000Ti'))
+                            <= 0
+                        - message:
+                            billingExport.maxBytesBilledPerDay must be at least
+                            maxBytesBilledPerQuery
+                          rule:
+                            quantity(self.maxBytesBilledPerDay).compareTo(quantity(self.maxBytesBilledPerQuery))
+                            >= 0
                     forges:
                       description: |-
                         Forges declares the forges this agent works with: which provider each
@@ -11284,8 +11473,8 @@ spec:
                         Repositories declares the repositories this agent works with, each on
                         one of Forges, and what the agent does with it. The operator seeds them
                         into the gitops-state ConfigMap: the GitOps repository and the managed
-                        ones into managed_repos, in that order, and the context ones into
-                        context_repos. Seeding only adds; an entry removed here stays in the
+                        ones into managed_repos, in that order, the context ones into
+                        context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
                         ConfigMap until an administrator removes it there too.
                       items:
                         description: |-
@@ -11298,7 +11487,7 @@ spec:
                               target. The credential broker enforces it: it refuses a proposal onto
                               any other branch, and a clone that names no branch checks it out. Empty
                               means the repository's own default branch. It may be set on a "gitops"
-                              or a "managed" repository, not on a "context" one, which is never
+                              or a "managed" repository, not on a "context" or "project" one, which is never
                               written and whose branch pin is the ref in the gitops-state ConfigMap.
                               The deprecated GitHub alias has no place for it: pinning the GitOps
                               repository's base takes Forges and Repositories.
@@ -11370,11 +11559,13 @@ spec:
                             description: |-
                               Role is what the agent does with the repository: "gitops" for the
                               repository its GitOps work lands in, "managed" for a further repository
-                              it writes to, "context" for one it only reads.
+                              it writes to, "context" for one it only reads, "project" for one holding
+                              a project's planner records, which only the planner profile reads.
                             enum:
                               - gitops
                               - managed
                               - context
+                              - project
                             type: string
                         required:
                           - forge
@@ -11383,12 +11574,12 @@ spec:
                         type: object
                         x-kubernetes-validations:
                           - message:
-                              "baseBranch may not be set on a context repository:
-                              it is never written, and its branch pin is the ref in the
-                              gitops-state ConfigMap"
+                              "baseBranch may not be set on a context or project
+                              repository: it is never written, and its branch pin is the
+                              ref in the gitops-state ConfigMap"
                             rule:
                               "!has(self.baseBranch) || size(self.baseBranch) == 0
-                              || self.role != 'context'"
+                              || (self.role != 'context' && self.role != 'project')"
                       maxItems: 64
                       type: array
                       x-kubernetes-list-type: atomic
@@ -11652,15 +11843,36 @@ spec:
                           description: |-
                             Inbound is the receiver for the messages Microsoft delivers to the
                             bot. Without it the bot can post to Teams, but a message typed in
-                            Teams does not reach the agent: Bot Framework delivers each message
-                            by an HTTPS request to the address registered for the bot, and no
-                            component of the install listens for it. With it the operator runs a
-                            small pod that verifies Microsoft's signed token on each request,
-                            pins the tenant, and hands the message to the credential broker's
-                            Teams queue; the admin exposes its Service with their own Ingress and
-                            TLS certificate and registers that address with the bot. It needs
-                            tenantId. The receiver holds no credential of the install's own.
+                            Teams does not reach the agent: no component of the install takes
+                            what Microsoft delivers for the bot. With it the operator runs a
+                            small pod that checks each message, pins the tenant, and hands the
+                            message to the credential broker's Teams queue. Under the default
+                            delivery, "https", Bot Framework delivers each message by an HTTPS
+                            request to the address registered for the bot: the pod verifies
+                            Microsoft's signed token on each request, and the admin exposes its
+                            Service with their own Ingress and TLS certificate and registers that
+                            address with the bot. Under "socket" the pod opens connections to
+                            Microsoft and reads the messages from them, and no address is
+                            published. It needs tenantId. The receiver holds no credential of the
+                            install's own.
                           properties:
+                            delivery:
+                              default: https
+                              description: |-
+                                Delivery is how Microsoft hands the bot's activities to the receiver.
+                                With "https", the default, Microsoft posts each activity to the
+                                address the admin publishes for the receiver's Service. With "socket"
+                                the receiver opens connections outward to Microsoft and reads the
+                                activities from them: no address is published, and the operator
+                                renders no Service and no ingress rule for the public port. Socket
+                                mode is a preview at Microsoft. The bot's own delivery method is a
+                                setting at Microsoft and must be switched there to match; the install
+                                cannot change it. While the two differ, no Teams message reaches the
+                                agent.
+                              enum:
+                                - https
+                                - socket
+                              type: string
                             enabled:
                               default: false
                               description: |-
@@ -11870,6 +12082,19 @@ spec:
                       required:
                         - endpoint
                       type: object
+                  type: object
+                projectPlanner:
+                  description: |-
+                    ProjectPlanner names the AgentProfile that reads the install's project
+                    repositories (role project).
+                  properties:
+                    profile:
+                      description:
+                        Profile is the AgentProfile's name. Empty means no
+                        planner.
+                      maxLength: 63
+                      pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
                   type: object
                 proxy:
                   description:
@@ -12960,7 +13185,7 @@ spec:
                               carries it), their user id on Slack or Discord.
                             maxLength: 128
                             minLength: 1
-                            pattern: ^[^,=\s]+$
+                            pattern: ^[^,=\s\v\x85\p{Z}]+$
                             type: string
                         required:
                           - backend

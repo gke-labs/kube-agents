@@ -1899,8 +1899,10 @@ class PreflightDecisionTest(unittest.TestCase):
         """For a PlatformAgent outside its namespace the operator counts the chart's pods from
         the chart's Deployments and StatefulSets there (a2aChartWorkloadsCount, #5006). Over
         every shape the oracle above checks, that count, run in Go on the rendered workloads,
-        must equal the figure the chart stamps. Go is required in CI, where the Python shards
-        set it up; the Go test must report PASS, so a skip there fails this test too."""
+        must equal the figure the chart stamps. The same renders also check that every claim
+        the chart creates is one a PlatformAgent volume source may not name. Go is required in
+        CI, where the Python shards set it up; the Go tests must report PASS, so a skip there
+        fails this test too."""
         if not _GO:
             if os.environ.get("CI"):
                 self.fail("go is not on PATH in CI; this test needs it to run the operator's count")
@@ -1923,13 +1925,16 @@ class PreflightDecisionTest(unittest.TestCase):
                 (case / "expected").write_text(str(stamped))
             go = subprocess.run(
                 [_GO, "test", "./internal/controller/", "-count=1", "-v",
-                 "-run", "^TestChartWorkloadsCountMatchesTheRenderedChart$"],
+                 "-run", "^(TestChartWorkloadsCountMatchesTheRenderedChart|TestTheChartsClaimsAreManagedClaims)$"],
                 cwd=_ROOT / "k8s-operator", capture_output=True, text=True,
                 env={**os.environ, "KUBE_AGENTS_CHART_RENDERS": renders},
             )
         self.assertEqual(go.returncode, 0, f"the operator's count differs from the chart's:\n{go.stdout[-4000:]}\n{go.stderr[-2000:]}")
         self.assertIn("--- PASS: TestChartWorkloadsCountMatchesTheRenderedChart", go.stdout)
         self.assertEqual(go.stdout.count("--- PASS: TestChartWorkloadsCountMatchesTheRenderedChart/case-"), len(_ORACLE_CASES))
+        # The same renders, for the claims the chart creates: each is one a
+        # PlatformAgent volume source may not name (agentv1alpha1.ManagedClaimName).
+        self.assertIn("--- PASS: TestTheChartsClaimsAreManagedClaims", go.stdout)
 
     def test_an_operator_only_release_refuses_a_count_past_the_cap(self) -> None:
         """The ConfigMap carries the annotation's 64-pod cap check (#4883): an operator-only

@@ -241,6 +241,16 @@ const (
 	// only kubelet's port-forward can reach.
 	dashboardPort        = 9119
 	tmpScratchVolumeName = "tmp-scratch"
+	// The gateway pod's remaining fixed volume names, here so that
+	// gatewayPublicVolumeNames and gatewaySingleContainerVolumeNames
+	// (platformagent_gateway_volume_names.go) reserve the names the render
+	// uses. The mounts naming them still spell them out.
+	platformAgentDataVolumeName      = "platform-agent-data-vol"
+	platformAgentConfigVolumeName    = "platform-agent-config-vol"
+	fluentBitConfigVolumeName        = "fluent-bit-config"
+	systemMetadataVolumeName         = "system-metadata"
+	settingsVolumeName               = "settings-volume"
+	eventWatcherKubeconfigVolumeName = "event-watcher-kubeconfig"
 	// eventWatcherMetricsPort is where the k8s-event-watcher in the agent-api-auth
 	// sidecar serves Prometheus metrics. One constant for the container port, the
 	// EVENT_WATCHER_METRICS_PORT value the entrypoint turns into --metrics-addr,
@@ -2103,8 +2113,8 @@ func buildGitopsStateConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.Confi
 	data := map[string]string{}
 
 	// Seed the declared repositories from the CR spec: the GitOps repository and
-	// the managed ones into managed_repos, GitOps first, and the context ones
-	// into context_repos. Each entry's `type` is its forge's provider, which is
+	// the managed ones into managed_repos, GitOps first, the context ones
+	// into context_repos, and the project ones into project_repos. Each entry's `type` is its forge's provider, which is
 	// how the discriminator reaches the agent — written down rather than
 	// inferred from the URL's text. Only entries Problems accepts are seeded:
 	// with the webhook off, nothing else stops a refused one reaching the
@@ -2148,6 +2158,7 @@ func buildGitopsStateConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.Confi
 			for key, entries := range map[string][]agentv1alpha1.ManagedRepoEntry{
 				gitopsStateManagedReposKey: managed,
 				gitopsStateContextReposKey: seedEntries(resolved.Accepted(agentv1alpha1.RepositoryRoleContext)),
+				gitopsStateProjectReposKey: seedEntries(resolved.Accepted(agentv1alpha1.RepositoryRoleProject)),
 			} {
 				if len(entries) == 0 {
 					continue
@@ -2744,7 +2755,7 @@ func hasCustomRWOStorage(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent.Spec.Deployment == nil {
 		return false
 	}
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range renderedStorages(agent) {
 		if isRWOStorage(storage) {
 			return true
 		}
@@ -2786,11 +2797,8 @@ func buildCustomPVCInstance(name, namespace string, accessModes []corev1.Persist
 
 // buildRWOVolumeClaimTemplates generates VolumeClaimTemplates for RWO custom storage specs in a StatefulSet
 func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.PersistentVolumeClaim {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil
-	}
 	var vcts []corev1.PersistentVolumeClaim
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range renderedStorages(agent) {
 		if isRWOStorage(storage) {
 			accessModes := storage.AccessModes
 			if len(accessModes) == 0 {
@@ -2806,7 +2814,7 @@ func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.P
 			}
 			vcts = append(vcts, corev1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: storage.Name + "-vol",
+					Name: StorageVolumeName(storage.Name),
 				},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					AccessModes:      accessModes,
@@ -2825,15 +2833,16 @@ func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.P
 
 // buildCustomPVCs generates PVC manifests for custom storage definitions specified in DeploymentSpec.Storages
 func buildCustomPVCs(agent *agentv1alpha1.PlatformAgent) ([]*corev1.PersistentVolumeClaim, error) {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil, nil
-	}
 	useSts := useStatefulSet(agent)
 	var pvcList []*corev1.PersistentVolumeClaim
-	for _, storage := range agent.Spec.Deployment.Storages {
-		if storage.Name == "" {
-			return nil, fmt.Errorf("storage name cannot be empty")
-		}
+	// A storage the render leaves out gets no claim either: its volume is not
+	// rendered. That covers a storage naming a claim the operator or the chart
+	// manages for another component (platformagent_managed_claims.go), and one
+	// StorageDropped names, where a name that is no valid volume name may be no
+	// valid claim name (a '.' is, an upper-case letter is not). An empty name is
+	// one of those ("-vol" starts with '-'), so it is dropped and reported
+	// under VolumesDropped rather than failing the reconcile here.
+	for _, storage := range renderedStorages(agent) {
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}
@@ -2861,7 +2870,7 @@ func buildCustomStorageVolumeMounts(storages []agentv1alpha1.StorageSpec) []core
 	for _, storage := range storages {
 		if storage.MountPath != "" {
 			mounts = append(mounts, corev1.VolumeMount{
-				Name:      storage.Name + "-vol",
+				Name:      StorageVolumeName(storage.Name),
 				MountPath: storage.MountPath,
 				SubPath:   storage.SubPath,
 				ReadOnly:  storage.ReadOnly,
@@ -2873,18 +2882,15 @@ func buildCustomStorageVolumeMounts(storages []agentv1alpha1.StorageSpec) []core
 
 // buildCustomStorageVolumes generates Pod Volumes for custom storage specs
 func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil
-	}
 	useSts := useStatefulSet(agent)
 	var vols []corev1.Volume
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range renderedStorages(agent) {
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}
 		claimName := storage.Name
 		vols = append(vols, corev1.Volume{
-			Name: storage.Name + "-vol",
+			Name: StorageVolumeName(storage.Name),
 			VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 					ClaimName: claimName,
@@ -3136,12 +3142,34 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// spec.deployment, which is the same answer the scan would give. See
 	// hostPathVolumes for why the webhook's refusal is not enough on its own,
 	// and why the mounts have to go with the volume.
+	//
+	// A volume under an attached plugin's volume name goes the same way, with
+	// every mount naming it: the plugin keeps its volume, and a mount left
+	// behind would land on the plugin's (#9034, platformagent_plugin_volume_names.go).
+	// So does a volume source naming a claim the operator or the chart manages
+	// for another component, with every mount naming its volume
+	// (platformagent_managed_claims.go).
 	droppedVolumes := hostPathVolumeNames(agent)
+	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVolumes(agentPlugins))
+	if managed := managedClaimVolumeNames(agent); len(pluginCollisions) > 0 || len(managed) > 0 {
+		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed))
+		for name := range droppedVolumes {
+			merged[name] = true
+		}
+		for name := range managed {
+			merged[name] = true
+		}
+		for name := range pluginCollisions {
+			merged[name] = true
+		}
+		droppedVolumes = merged
+	}
+	dropUserVolume := func(v corev1.Volume) bool { return pluginCollisions[v.Name] || managedClaimVolume(agent, v) }
 	if agent.Spec.Deployment != nil {
 		initContainers = stripContainerMountsNamed(agent.Spec.Deployment.InitContainers, droppedVolumes)
 		sidecars = stripContainerMountsNamed(agent.Spec.Deployment.Sidecars, droppedVolumes)
-		sidecarVolumes = stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes)
-		extraVolumes = stripHostPathVolumes(agent.Spec.Deployment.ExtraVolumes)
+		sidecarVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes), dropUserVolume)
+		extraVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.ExtraVolumes), dropUserVolume)
 		podAnnotations = agent.Spec.Deployment.PodAnnotations
 	}
 	// The watchers' broker token belongs to agent-api-auth alone, in either
@@ -3181,12 +3209,27 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	sidecars = a2aStripBusTokenMounts(sidecars)
 	sidecarVolumes = a2aStripBusTokenVolume(sidecarVolumes)
 	extraVolumes = a2aStripBusTokenVolume(extraVolumes)
+	// The bus CA bundle's name, which the pod always carries (#3698); see
+	// a2aStripCABundleVolume for why mounts naming it stay.
+	sidecarVolumes = a2aStripCABundleVolume(sidecarVolumes)
+	extraVolumes = a2aStripCABundleVolume(extraVolumes)
 
 	droppedSources := a2aBusCredentialVolumeNames(agent)
 	initContainers = stripContainerMountsNamed(initContainers, droppedSources)
 	sidecars = stripContainerMountsNamed(sidecars, droppedSources)
 	sidecarVolumes = a2aStripBusCredentialSources(sidecarVolumes, agent.Name)
 	extraVolumes = a2aStripBusCredentialSources(extraVolumes, agent.Name)
+
+	// The rest of the pod's operator volume names, and the mounts of its
+	// credential volumes the CR's containers may not hold (#8853): a CR volume
+	// under one of those names is two volumes of one name, which the API
+	// server refuses, and the declared bridge alone keeps the two volumes the
+	// rendered bridge inherits from the agent container. See
+	// platformagent_gateway_volume_names.go.
+	sidecarVolumes = stripGatewayReservedVolumes(agent, sidecarVolumes)
+	extraVolumes = stripGatewayReservedVolumes(agent, extraVolumes)
+	initContainers = gatewayStripCredentialMounts(initContainers, false)
+	sidecars = gatewayStripCredentialMounts(sidecars, true)
 
 	// Last, after every strip: the executor environment the pod cannot
 	// resolve for itself. Ordering is not incidental -- the strips above
@@ -4464,6 +4507,9 @@ func buildCredentialProxyPolicyConfigMap(agent *agentv1alpha1.PlatformAgent) *co
 	if forges := vcsForgesJSON(agent); forges != "" {
 		data[vcsForgesKey] = forges
 	}
+	if billing := billingExportJSON(agent); billing != "" {
+		data[billingExportKey] = billing
+	}
 	if servers := externalMCPServersJSON(agent); servers != "" {
 		data[externalMCPServersKey] = servers
 	}
@@ -5128,6 +5174,9 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// the name: a CR env entry must not point the broker at a configuration
 	// the operator did not render.
 	envVars = append(envVars, buildVCSForgesEnv(agent)...)
+	// Reserved for the same reason: a CR env entry must not point the broker
+	// at a billing setting the operator did not render.
+	envVars = append(envVars, buildBillingExportEnv(agent)...)
 	envVars = append(envVars, buildExternalMCPServersEnv(agent)...)
 	// What the broker's own Pod changes about its configuration. The agent-API
 	// front door is gone — it stayed in the agent Pod, so none of its three
@@ -5532,6 +5581,9 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// the operator sets nothing, point it at a file that is not there and
 		// keep it from starting.
 		vcsForgesEnv,
+		// The same for the billing setting: set by the operator alone, so a CR
+		// entry cannot turn billing queries on against tables of its choosing.
+		billingExportEnv,
 		// The listen address is reserved for the placements as well as for the
 		// authentication: it is appended after this merge in every container
 		// the sidecar split into, and an operator who set it to 127.0.0.1
@@ -5632,6 +5684,7 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 	for _, name := range auditReportStoreEnvNames {
 		reserved[name] = struct{}{}
 	}
+	reserved[credentialProxyPlannerProfileEnv] = struct{}{}
 	reserved[credentialProxyStandbyEnv] = struct{}{}
 	reserved[credentialProxyControlFileEnv] = struct{}{}
 	reserved[credentialProxyPeerHealthURLEnv] = struct{}{}
@@ -5923,7 +5976,7 @@ func isHermesOtelForced(agent *agentv1alpha1.PlatformAgent) bool {
 // event-watcher. It belongs to the event-watcher container, so when the broker
 // moves to its own Pod this stays here as well as going there.
 func buildEventWatcherKubeconfigVolume() corev1.Volume {
-	return corev1.Volume{Name: "event-watcher-kubeconfig", VolumeSource: corev1.VolumeSource{
+	return corev1.Volume{Name: eventWatcherKubeconfigVolumeName, VolumeSource: corev1.VolumeSource{
 		EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: ptr.To(resource.MustParse("1Mi"))},
 	}}
 }
@@ -6097,9 +6150,10 @@ func agentAPIProbe(periodSeconds, failureThreshold, timeoutSeconds int32) *corev
 }
 
 // buildBaseContainers generates the base containers for PlatformAgent.
-// droppedVolumes is the set of hostPath volume names the render is leaving out
-// of the Pod, from the caller, which needs it for the CR's own containers
-// anyway; see hostPathVolumeNames.
+// droppedVolumes is the set of hostPath, managed-claim and plugin-colliding
+// volume names the render is leaving out of the Pod, from the caller, which
+// needs it for the CR's own containers anyway; see hostPathVolumeNames,
+// managedClaimVolumeNames and pluginVolumeCollisions.
 func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVars []corev1.EnvVar, agentPlugins []*agentv1alpha1.AgentPlugin, isImageVolumeSupported bool, droppedVolumes map[string]bool) []corev1.Container {
 	homeDir := defaultAgentHome
 	if agent.Spec.Harness != nil && agent.Spec.Harness.Hermes != nil && agent.Spec.Harness.Hermes.AgentHome != "" {
@@ -6117,7 +6171,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		// mount at /tmp that the render is about to drop does not also take
 		// the tmp-scratch emptyDir with it.
 		extraVolumeMounts = stripVolumeMountsNamed(agent.Spec.Deployment.ExtraVolumeMounts, droppedVolumes)
-		storages = agent.Spec.Deployment.Storages
+		// Without the storages the render leaves out (renderedStorages), whose
+		// volume is not rendered either.
+		storages = renderedStorages(agent)
 	}
 	// The fifth user-authored mount surface, and the one the A5 reservation
 	// missed. buildPodTemplateSpec strips the bus token out of sidecars,
@@ -6133,13 +6189,18 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// watcherTokenSourceNames. In either mode.
 	extraVolumeMounts = stripVolumeMountsNamed(extraVolumeMounts, watcherTokenSourceNames(agent))
 	extraVolumeMounts = a2aStripBusTokenVolumeMounts(extraVolumeMounts)
+	extraVolumeMounts = a2aStripCABundleMountPath(extraVolumeMounts)
 	extraVolumeMounts = stripVolumeMountsNamed(extraVolumeMounts, a2aBusCredentialVolumeNames(agent))
+	extraVolumeMounts = gatewayStripCredentialVolumeMounts(extraVolumeMounts)
 
 	resources := resolveResources(agent.Spec.Deployment)
 
 	var userVolumeMounts []corev1.VolumeMount
 	if len(storages) > 0 {
-		userVolumeMounts = append(userVolumeMounts, buildCustomStorageVolumeMounts(storages)...)
+		// A storage mounted at the bus CA bundle's path collides with the
+		// operator's mount of it in this container (#3698); the claim and its
+		// volume stay, only the mount goes.
+		userVolumeMounts = append(userVolumeMounts, a2aStripCABundleMountPath(buildCustomStorageVolumeMounts(storages))...)
 	}
 	if len(extraVolumeMounts) > 0 {
 		userVolumeMounts = append(userVolumeMounts, extraVolumeMounts...)
@@ -6576,7 +6637,7 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 	vols := []corev1.Volume{
 		{
-			Name: "platform-agent-data-vol",
+			Name: platformAgentDataVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 					ClaimName: agent.Name + "-data",
@@ -6584,7 +6645,7 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 			},
 		},
 		{
-			Name: "platform-agent-config-vol",
+			Name: platformAgentConfigVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{
@@ -6638,7 +6699,7 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 			},
 		},
 		{
-			Name: "fluent-bit-config",
+			Name: fluentBitConfigVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{
@@ -6649,7 +6710,7 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 			},
 		},
 		{
-			Name: "system-metadata",
+			Name: systemMetadataVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 					ClaimName: "system-metadata",
@@ -6657,7 +6718,7 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 			},
 		},
 		{
-			Name: "settings-volume",
+			Name: settingsVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{

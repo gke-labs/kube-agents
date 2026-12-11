@@ -731,6 +731,8 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 	// after the merge with spec.deployment.env, which reserves both names, as
 	// the federation pair below is.
 	envVars = append(envVars, auditReportStoreBrokerEnv(agent)...)
+	// The project planner's name (spec.projectPlanner.profile), reserved too.
+	envVars = append(envVars, projectPlannerEnv(agent, credentialProxyPlannerProfileEnv)...)
 	if credentialProxyActiveStandby(agent) {
 		envVars = append(envVars, credentialProxyControlEnv(agent)...)
 	}
@@ -866,7 +868,7 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	mounts = append(mounts, tiersMount)
 	mounts = append(mounts, outboundCABrokerMounts(agent)...)
 	mounts = append(mounts, buildVCSForgesVolumeMounts(agent)...)
-	return append(mounts, buildExternalMCPServersVolumeMounts(agent)...)
+	return append(mounts, buildBillingExportVolumeMounts(agent)...)
 }
 
 // buildCredentialProxyFederationEnv points the proxy's Google clients at a token

@@ -731,6 +731,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// writer, and the callout lets each pod read only its own
 		// credential.session.turnreply.<pod>.>.
 		a2aSessionTurnCredentialReplyWildcard,
+		// The answer to the broker's schedule tool ask (cron epic #4685,
+		// piece 4): the gateway is the one writer, and the broker identity
+		// the one reader (sessionRevocationsIdentity).
+		a2aScheduleReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -824,6 +828,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			// callout binds each pod to its own credential.session.turn.<pod>,
 			// so the token names the caller.
 			a2aSessionTurnCredentialAskWildcard,
+			// The broker's schedule tool asks (cron epic #4685, piece 4),
+			// one subject per calling pod. The broker identity is the one
+			// writer (sessionRevocationsIdentity).
+			a2aScheduleAskWildcard,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was
@@ -946,9 +954,9 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.DISPATCH_STOPS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
-			// The two TASKS durables it makes (#4173), as natscli 0.1.5's
-			// consumer add asks for them: INFO, then CREATE with the filter
-			// token for one filter and without it for two. CREATE is
+			// The two TASKS durables it makes (#4173), as natscli's consumer
+			// add asks for them, 0.1.5 and 0.5.1 alike: INFO, then CREATE with
+			// the filter token for one filter and without it for two. CREATE is
 			// create-or-update, which is how the Job brings a durable an older
 			// reader made to its settings. No delete, and no listing.
 			"$JS.API.CONSUMER.INFO." + a2aTasksStream + "." + a2aGatewayRelayDurable,

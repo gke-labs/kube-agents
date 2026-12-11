@@ -325,8 +325,11 @@ times. It rides with the audits stage, whose eval case covers both.
    onboarding cases drive `oobe`.
 3. **Later:** drop the disabled ids; T+0 delivery to the home channel.
 
-Eval case `oobe-first-run-audits` (domain `fleet-audits`; nightly, in `hack/eval/nightly-cases.txt`,
-off the infra lock). The stack (`bench/tf/prebuilt/oobe-first-run-audits`) first waits for the
+Eval case `oobe-first-run-audits` (domain `fleet-audits`; on the blocking roster, in
+`hack/eval/presubmit-cases.txt`, off the infra lock). In the presubmit it is deferred: the runner
+launches it once the install's own first-run stage is done, outside the fan-out's lanes
+(`deferred_case_rep_seconds` in `hack/ci-eval-pr.sh`); in the base nightly, beside the onboarding
+cases that share its state lock, it runs in the first phase. The stack (`bench/tf/prebuilt/oobe-first-run-audits`) first waits for the
 install's own first-run stage to finish, so it never cuts across a fresh install's real scan. On an
 eval lease that first run is the install's own and recent (the stage's record less than a day old),
 and the case grades it: the stack arms nothing, and every repetition reads the one chain the install
