@@ -67,8 +67,12 @@ type Metadata struct {
 	State  nats.StreamState  `json:"state"`
 	// TakenAt is when the snapshot pod took the snapshot, by its clock: the
 	// moment State describes, which the restore measures the oldest
-	// message's age from. Pinned with the rest of the file by the
-	// operator's digest. Absent in a snapshot taken before the field.
+	// message's age from. It is stamped when the snapshot request returns,
+	// and the server answers that request before any data moves, so it is
+	// late by one round trip whatever the stream's size
+	// (TestASnapshotAnswersBeforeItsDataMoves). Pinned with the rest of the
+	// file by the operator's digest. Absent in a snapshot taken before the
+	// field.
 	TakenAt time.Time `json:"takenAt,omitzero"`
 }
 
@@ -150,8 +154,9 @@ var ErrOutsidePolicy = errors.New("config is outside the operator's policy")
 
 // ErrOverRenderedLimits is a snapshot that does not fit the limits the
 // operator renders for its stream: more bytes than the rendered max_bytes, or
-// an oldest message older than the rendered max_age. The restore refuses it
-// rather than let the server trim the stream to fit, and the run turns back.
+// an oldest message older than the rendered max_age by more than MaxAgeSlack.
+// The restore refuses it rather than let the server trim the stream to fit,
+// and the run turns back.
 var ErrOverRenderedLimits = errors.New("snapshot does not fit the operator's rendered limits")
 
 // withRenderedLimits is cfg with the limits the operator renders, which the
@@ -196,18 +201,41 @@ func widenedMaxAge(snapshot, rendered time.Duration, keepWider bool) time.Durati
 	return max(snapshot, rendered)
 }
 
+// MaxAgeSlack is how far past a stream's max_age its oldest message may be
+// before a migration's fit checks call it over the age: this one, at the
+// restore, and the operator's before the write freeze. nats-server expires a
+// message after its max_age, not at it: its age timer fires no sooner than
+// 250ms apart and reads a clock that ticks every 100ms, so a stream with
+// steady writes holds an oldest message up to about 350ms past its max_age
+// (measured on the shipped server and each upgrade hop), and a fallback path
+// waits 2s. The checks also compare the server's timestamp with another
+// pod's clock. 10s is well above all of that and well below the shortest
+// max_age the operator renders (an hour), so a stream an earlier install
+// kept longer is still refused.
+const MaxAgeSlack = 10 * time.Second
+
+// OlderThanMaxAge says whether a stream whose oldest message is from first
+// is over maxAge at now, allowing MaxAgeSlack. A maxAge of zero or less is
+// no age.
+func OlderThanMaxAge(first, now time.Time, maxAge time.Duration) bool {
+	// Slack off the measured age rather than onto maxAge: now.Sub saturates,
+	// and maxAge+MaxAgeSlack would wrap for an age within 10s of the largest.
+	return maxAge > 0 && !first.IsZero() && now.Sub(first)-MaxAgeSlack > maxAge
+}
+
 // fitsRenderedLimits refuses a snapshot whose state, as its pinned metadata
 // records it, does not fit the rendered limits at now: the moment the
 // snapshot was taken. Measured then, a stream the live bus already trims to
 // the rendered max_age fits, though its oldest message ages past it during
 // the freeze (the restored stream's own max_age trims that); one an earlier
-// install kept longer does not. A limit of zero or less is no limit.
+// install kept longer does not. The age allows MaxAgeSlack, the server's
+// lateness in trimming. A limit of zero or less is no limit.
 func fitsRenderedLimits(name string, state nats.StreamState, policy StreamPolicy, now time.Time) error {
 	if policy.MaxBytes > 0 && state.Bytes > uint64(policy.MaxBytes) {
 		return fmt.Errorf("stream %s: %w: the snapshot holds %d bytes, over the rendered max_bytes of %d", name, ErrOverRenderedLimits, state.Bytes, policy.MaxBytes)
 	}
-	if policy.MaxAge > 0 && state.Msgs > 0 && !state.FirstTime.IsZero() && now.Sub(state.FirstTime) > policy.MaxAge {
-		return fmt.Errorf("stream %s: %w: its oldest message, from %s, is older than the rendered max_age of %s", name, ErrOverRenderedLimits, state.FirstTime.UTC().Format(time.RFC3339), policy.MaxAge)
+	if state.Msgs > 0 && OlderThanMaxAge(state.FirstTime, now, policy.MaxAge) {
+		return fmt.Errorf("stream %s: %w: its oldest message, from %s, is older than the rendered max_age of %s by more than %s", name, ErrOverRenderedLimits, state.FirstTime.UTC().Format(time.RFC3339), policy.MaxAge, MaxAgeSlack)
 	}
 	return nil
 }

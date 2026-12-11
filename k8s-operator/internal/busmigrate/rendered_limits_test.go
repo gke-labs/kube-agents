@@ -116,8 +116,9 @@ func TestASnapshotOlderThanTheRenderedAgeIsRefused(t *testing.T) {
 	}
 	policy := policyOf(meta.Config)
 	policy.MaxAge = time.Second
-	time.Sleep(1100 * time.Millisecond)
-	meta.TakenAt = time.Now().UTC() // taken once the oldest message was past max_age
+	// Taken once the oldest message was past max_age by more than the
+	// server's lateness allows (MaxAgeSlack).
+	meta.TakenAt = meta.State.FirstTime.Add(policy.MaxAge + MaxAgeSlack + time.Second)
 	err, sent, _ := restoreTasksUnder(t, meta, data, policy)
 	if !errors.Is(err, ErrOverRenderedLimits) {
 		t.Fatalf("err = %v, want ErrOverRenderedLimits", err)
@@ -154,8 +155,9 @@ func TestAStreamThatAgedDuringTheFreezeIsRestored(t *testing.T) {
 	}
 }
 
-// The fit check's edges: at the cap and inside the age it passes, an empty
-// stream has no oldest message, and a limit of zero is none.
+// The fit check's edges: at the cap and inside the age it passes, as does an
+// oldest message up to MaxAgeSlack past the age (the server trims late), an
+// empty stream has no oldest message, and a limit of zero is none.
 func TestFitsRenderedLimitsEdges(t *testing.T) {
 	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
 	p := StreamPolicy{MaxBytes: 100, MaxAge: time.Hour}
@@ -168,7 +170,10 @@ func TestFitsRenderedLimitsEdges(t *testing.T) {
 		{"at the cap", nats.StreamState{Bytes: 100, Msgs: 1, FirstTime: now.Add(-time.Minute)}, p, true},
 		{"one over the cap", nats.StreamState{Bytes: 101, Msgs: 1, FirstTime: now.Add(-time.Minute)}, p, false},
 		{"exactly max_age old", nats.StreamState{Bytes: 1, Msgs: 1, FirstTime: now.Add(-time.Hour)}, p, true},
-		{"older than max_age", nats.StreamState{Bytes: 1, Msgs: 1, FirstTime: now.Add(-time.Hour - time.Second)}, p, false},
+		{"as late as the server trims, 350ms past max_age", nats.StreamState{Bytes: 1, Msgs: 1, FirstTime: now.Add(-time.Hour - 350*time.Millisecond)}, p, true},
+		{"exactly the slack past max_age", nats.StreamState{Bytes: 1, Msgs: 1, FirstTime: now.Add(-time.Hour - MaxAgeSlack)}, p, true},
+		{"past max_age by more than the slack", nats.StreamState{Bytes: 1, Msgs: 1, FirstTime: now.Add(-time.Hour - MaxAgeSlack - time.Nanosecond)}, p, false},
+		{"a day past max_age, as an earlier install kept it", nats.StreamState{Bytes: 1, Msgs: 1, FirstTime: now.Add(-25 * time.Hour)}, p, false},
 		{"empty stream, old first time", nats.StreamState{Msgs: 0, FirstTime: now.Add(-48 * time.Hour)}, p, true},
 		{"no limits", nats.StreamState{Bytes: 1 << 40, Msgs: 1, FirstTime: now.Add(-1000 * time.Hour)}, StreamPolicy{}, true},
 	} {
