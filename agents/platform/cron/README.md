@@ -416,7 +416,7 @@ Why the queue and not a weekly chat line per finding: a line is read once; the q
 until a person answers, keeps the answer, and stops. That is the contract the review needs for a
 finding a user may have missed, and the one that lets a user say "ignore this" once.
 
-## `sa-role-watch` says when the agent's account holds more than `read-only`
+## `sa-role-watch` says when an install's Google account holds more than it should
 
 The install grants the agent's Google service account the `read-only`
 permission set, and the installer warns about an admin role in a `custom` set,
@@ -434,15 +434,35 @@ container's own credentials resolve to; the CR's
 one the broker impersonates instead, and both are checked. With federation
 armed, an absent annotation is said once, since the agent container then has no
 Google credential of its own; with neither, there is no account to check and the
-job reports a check failure, once. A role bound to the ServiceAccount's own
-Workload Identity principal is not checked (#3450). Then `gcloud projects get-iam-policy` runs for the management project and
+job reports a check failure, once. The account the CR itself declares in
+`spec.security.serviceAccountAnnotations` stays checked whatever the live
+ServiceAccount says, since a namespace admin can edit that annotation, and a live
+annotation that is absent or names another account is said once.
+
+The install's other Google identities are checked beside those two:
+
+- each account in `spec.security.scopedServiceAccountPool`, only in the project it
+  is mapped to, and allowed no role at all, since Terraform provisions it with no
+  grant of its own;
+- the Google Chat account the broker impersonates
+  (`spec.integration.googleChat.serviceAccountEmail`), in the Chat project;
+- every ServiceAccount in the agent's namespace and its profiles namespace whose
+  `iam.gke.io/gcp-service-account` annotation names a Google service account, such
+  as the LiteLLM gateway's, checked like the agent's own. A helper may also hold
+  the roles Terraform grants it (`HELPER_BASELINES`: `roles/aiplatform.user` for
+  LiteLLM).
+
+An account named in two places is checked by the stricter rule. A role bound to a
+ServiceAccount's own Workload Identity principal is not checked (#3450). Then
+`gcloud projects get-iam-policy` runs for the management project and
 each project in the resolved `spec.scope` (`fleet_scope_targets`), four at a
 time, and every role bound to one of those accounts that is not in the script's
-`READ_ONLY_ROLES` is a finding, with one exception: on an install that sets
+`READ_ONLY_ROLES` (or the account's own allowance above) is a finding, with one exception: on an install that sets
 `spec.integration.billingExport`, the custom role `kubeAgentsBillingExportJobs` is
 expected on that setting's `jobProject`, matched by its name, whether the project or an
 organisation owns the role. `tests/test_agent_iam_ceiling.py` holds that
-list equal to `read_only_roles` in the full-install composition.
+list equal to `read_only_roles` in the full-install composition, and each helper
+baseline and the scoped pool's empty one to what Terraform grants.
 
 It keeps a ledger at `profiles/platform/cron/sa_role_watch.json`, the way
 `stall-watch` does, so chat hears a role on the tick it first appears and again

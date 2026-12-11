@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sa_role_watch.py - say in chat when the agent's Google service account holds a role beyond the read-only set.
+"""sa_role_watch.py - say in chat when one of the install's Google service accounts holds a role it should not.
 
 The install grants the agent's Google service account the ``read-only``
 permission set: viewer roles and nothing that can create or change a cluster.
@@ -24,13 +24,25 @@ no model. Each tick:
    ServiceAccount. With federation armed, an absent annotation is said once:
    the agent container then has no Google credential of its own. With neither
    the annotation nor federation there is no account to check, and the tick
-   reports a check failure, once;
+   reports a check failure, once. The account the PlatformAgent itself
+   declares in ``spec.security.serviceAccountAnnotations`` stays checked
+   whatever the live ServiceAccount says, since a namespace admin can edit
+   the annotation; a live annotation that is absent or names another account
+   is said once, and again when it agrees. The rest of the install's Google
+   identities are checked too (``read_other_identities``): each scoped pool
+   account in the project it is mapped to, allowed no role at all; the Google
+   Chat account in the Chat project; and every ServiceAccount in the agent's
+   namespace and its profiles namespace whose Workload Identity annotation
+   names a Google service account, with the roles ``HELPER_BASELINES`` names
+   for a helper allowed beside the read-only set;
 2. lists the projects: the management project and the resolved
    ``spec.scope`` set the cluster-agent reconcile snapshots
    (``fleet_scope_targets``), or the management project alone when no scope is
    declared;
 3. per project, reads ``gcloud projects get-iam-policy`` and keeps every role
-   bound to one of those accounts that is not in ``READ_ONLY_ROLES``;
+   bound to one of those accounts that the account may not hold:
+   ``READ_ONLY_ROLES`` for most, plus a helper's baseline, and nothing for a
+   scoped pool account;
 4. diffs that against the ledger the previous tick left. Chat hears a role on
    the tick it first appears and again when it goes, and a role still held is
    said again once a day, on the first tick from ``REMIND_HOUR_UTC``, as
@@ -126,11 +138,32 @@ NAMESPACE_ENV = "KUBE_DEFAULT_NAMESPACE"
 DEFAULT_NAMESPACE = "kubeagents-system"
 PLATFORM_AGENT_RESOURCE = "platformagents.kubeagents.x-k8s.io"
 SERVICE_ACCOUNT_RESOURCE = "serviceaccount"
+SERVICE_ACCOUNTS_RESOURCE = "serviceaccounts"
 WORKLOAD_IDENTITY_ANNOTATION = "iam.gke.io/gcp-service-account"
+#: The namespace profile work runs in, beside the agent's: profileNamespaceSuffix
+#: in k8s-operator/internal/controller/agentprofile_namespace.go.
+PROFILES_NAMESPACE_SUFFIX = "-profiles"
+#: The LiteLLM gateway's ServiceAccount, as the chart's default
+#: (litellm.vertex.serviceAccountName) and Terraform's local.litellm_ksa name it.
+LITELLM_SERVICE_ACCOUNT = "kubeagents-litellm"
+#: Roles a helper's Google service account holds by design, beyond the
+#: read-only set, keyed by the ServiceAccount that names it. Written out as
+#: READ_ONLY_ROLES is; tests/test_agent_iam_ceiling.py ties each to the grant in
+#: terraform/examples/full-install/main.tf.
+HELPER_BASELINES = {
+    LITELLM_SERVICE_ACCOUNT: ("roles/aiplatform.user",),
+}
+#: A scoped pool account holds no grant of its own (its description in
+#: terraform/modules/kube-agents-iam/scoped_pool.tf): any role on it is drift,
+#: a read-only one included.
+SCOPED_POOL_ALLOWED_ROLES: tuple[str, ...] = ()
 
 #: Where each identity comes from, as the chat line names it.
 AGENT_POD_SOURCE = "agent pod"
 BROKER_SOURCE = "credential broker"
+CR_ANNOTATION_SOURCE = "agent pod, per the PlatformAgent"
+SCOPED_POOL_SOURCE = "credential broker, scoped pool"
+CHAT_SOURCE = "credential broker, Google Chat"
 #: How a policy member names a service account. A deleted account's binding
 #: reads `deleted:serviceAccount:...` and so never matches: nothing holds it.
 SERVICE_ACCOUNT_MEMBER_PREFIX = "serviceAccount:"
@@ -161,6 +194,14 @@ NO_ANNOTATION_NOTE = (
     f"ℹ️ **{WATCH_NAME}:** the agent's ServiceAccount `{{account}}` carries no "
     f"`{WORKLOAD_IDENTITY_ANNOTATION}` annotation, so the agent container has no Google credential "
     "of its own; only the credential broker's account is checked."
+)
+ANNOTATION_MISMATCH_NOTE = (
+    f"ℹ️ **{WATCH_NAME}:** the agent's ServiceAccount `{{account}}` names {{live}} for Workload Identity, "
+    "but the PlatformAgent's `spec.security.serviceAccountAnnotations` names `{cr}`; `{cr}` is still checked."
+)
+ANNOTATION_AGREES_NOTE = (
+    f"ℹ️ **{WATCH_NAME}:** the agent's ServiceAccount `{{account}}` names `{{cr}}` for Workload Identity again, "
+    "as the PlatformAgent does."
 )
 ANNOTATION_RESTORED_NOTE = (
     f"ℹ️ **{WATCH_NAME}:** the agent's ServiceAccount `{{account}}` names `{{email}}` for Workload "
@@ -258,6 +299,10 @@ def read_identities(ns: str) -> tuple[dict[str, list[str]], str, str | None]:
         ["kubectl", "get", SERVICE_ACCOUNT_RESOURCE, account, "-n", ns, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS
     )
     annotated = (((sa or {}).get("metadata") or {}).get("annotations") or {}).get(WORKLOAD_IDENTITY_ANNOTATION, "").strip() or None
+    # The PlatformAgent's own record of the agent's account: a namespace admin
+    # can edit the live ServiceAccount's annotation, and removing it must not
+    # drop the agent's account from the watch.
+    declared = str((security.get("serviceAccountAnnotations") or {}).get(WORKLOAD_IDENTITY_ANNOTATION) or "").strip() or None
 
     # Federation is armed only with both fields set (credential_proxy_manifests.go
     # refuses a half-filled block); otherwise the broker uses the metadata
@@ -266,12 +311,15 @@ def read_identities(ns: str) -> tuple[dict[str, list[str]], str, str | None]:
     federated = (wif.get("serviceAccountEmail") or "").strip() if (wif.get("audience") or "").strip() else ""
 
     for value, where in ((annotated, f"the ServiceAccount's {WORKLOAD_IDENTITY_ANNOTATION} annotation"),
+                         (declared, f"spec.security.serviceAccountAnnotations[{WORKLOAD_IDENTITY_ANNOTATION}]"),
                          (federated, "spec.security.workloadIdentityFederation.serviceAccountEmail")):
         if value and not ACCOUNT_EMAIL_PATTERN.match(value):
             raise RuntimeError(f"{where} is not a service account email; nothing was checked")
     identities: dict[str, list[str]] = {}
     if annotated:
         identities.setdefault(annotated.lower(), []).append(AGENT_POD_SOURCE)
+    if declared and declared.lower() != (annotated or "").lower():
+        identities.setdefault(declared.lower(), []).append(CR_ANNOTATION_SOURCE)
     broker = federated or annotated
     if broker:
         identities.setdefault(broker.lower(), []).append(BROKER_SOURCE)
@@ -280,6 +328,95 @@ def read_identities(ns: str) -> tuple[dict[str, list[str]], str, str | None]:
             f"neither the ServiceAccount {ns}/{account} nor the PlatformAgent names a Google service account"
         )
     return identities, f"{ns}/{account}", annotated
+
+
+def declared_annotation(ns: str) -> str | None:
+    """The agent's account as the PlatformAgent declares it, or None."""
+    listed = read_json(
+        ["kubectl", "get", PLATFORM_AGENT_RESOURCE, "-n", ns, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS
+    )
+    items = (listed or {}).get("items") or []
+    security = ((items[0].get("spec") or {}).get("security") or {}) if items else {}
+    value = str((security.get("serviceAccountAnnotations") or {}).get(WORKLOAD_IDENTITY_ANNOTATION) or "").strip()
+    return value.lower() if value and ACCOUNT_EMAIL_PATTERN.match(value) else None
+
+
+class Watched:
+    """One account the watch checks: where it comes from, the roles it may
+    hold without being reported, and the projects it is checked in (None: every
+    project the agent's own accounts are checked in)."""
+
+    def __init__(self, sources: list[str], allowed, projects=None):
+        self.sources = list(sources)
+        self.allowed = frozenset(allowed)
+        self.projects = None if projects is None else set(projects)
+
+    def merge(self, other: "Watched") -> None:
+        # An account named twice is checked by the stricter rule, in every
+        # project either names.
+        self.sources += [s for s in other.sources if s not in self.sources]
+        self.allowed &= other.allowed
+        if self.projects is None or other.projects is None:
+            self.projects = None
+        else:
+            self.projects |= other.projects
+
+
+def read_other_identities(ns: str, agent_account: str, management: str) -> dict[str, Watched]:
+    """The accounts beyond the agent's own two that the install names.
+
+    From the PlatformAgent, which a namespace admin cannot edit away: each
+    scoped pool account (``spec.security.scopedServiceAccountPool``), checked
+    in the project it is mapped to and allowed no role at all, since it holds
+    no grant of its own; and the Google Chat account the broker impersonates
+    (``spec.integration.googleChat.serviceAccountEmail``), checked in the Chat
+    project. Listed whether or not the pool or Chat is switched on: the agent
+    can mint either account's token once it is.
+
+    From what the install renders: every ServiceAccount in the agent's
+    namespace and its profiles namespace whose Workload Identity annotation
+    names a Google service account, checked like the agent's own, with any
+    role ``HELPER_BASELINES`` names for it allowed too. These only add to the
+    set: an annotation removed takes away only the account it alone named. A
+    value that is not a service account email holds no role and is skipped."""
+    listed = read_json(
+        ["kubectl", "get", PLATFORM_AGENT_RESOURCE, "-n", ns, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS
+    )
+    items = (listed or {}).get("items") or []
+    spec = (items[0].get("spec") or {}) if items else {}
+    found: dict[str, Watched] = {}
+
+    def add(email: str, watched: Watched) -> None:
+        email = (email or "").strip()
+        if not email or not ACCOUNT_EMAIL_PATTERN.match(email):
+            return
+        key = email.lower()
+        if key in found:
+            found[key].merge(watched)
+        else:
+            found[key] = watched
+
+    pool = ((spec.get("security") or {}).get("scopedServiceAccountPool") or {}).get("serviceAccounts") or []
+    for entry in pool:
+        project = str((entry or {}).get("projectId") or "").strip()
+        if project:
+            add(str(entry.get("serviceAccountEmail") or ""), Watched([SCOPED_POOL_SOURCE], SCOPED_POOL_ALLOWED_ROLES, {project}))
+    chat = (spec.get("integration") or {}).get("googleChat") or {}
+    if chat.get("serviceAccountEmail"):
+        add(str(chat["serviceAccountEmail"]), Watched([CHAT_SOURCE], READ_ONLY_ROLES, {str(chat.get("projectId") or "").strip() or management}))
+
+    for where in (ns, ns + PROFILES_NAMESPACE_SUFFIX):
+        accounts = read_json(
+            ["kubectl", "get", SERVICE_ACCOUNTS_RESOURCE, "-n", where, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS
+        )
+        for sa in (accounts or {}).get("items") or []:
+            meta = sa.get("metadata") or {}
+            name = str(meta.get("name") or "")
+            if f"{where}/{name}" == agent_account:
+                continue
+            email = str((meta.get("annotations") or {}).get(WORKLOAD_IDENTITY_ANNOTATION) or "")
+            add(email, Watched([f"ServiceAccount {where}/{name}"], (*READ_ONLY_ROLES, *HELPER_BASELINES.get(name, ()))))
+    return found
 
 
 def read_billing_job_project(ns: str) -> str | None:
@@ -348,20 +485,28 @@ def projects_to_check(management: str) -> tuple[list[str], str | None, bool]:
 
 
 def roles_beyond_read_only(
-    policy: dict, emails: set[str], *, project: str = "", billing_job_project: str | None = None
+    policy: dict,
+    emails: set[str],
+    *,
+    project: str = "",
+    billing_job_project: str | None = None,
+    allowed_by_email: dict[str, frozenset] | None = None,
 ) -> dict[str, set[str]]:
     """Per account, each role bound to it that the read-only set lacks. A
     conditional binding is marked as one, since the grant then holds only
     where the condition does; its title is free text whoever sets the policy
     writes, so it stays out of a line chat posts. A role bound to ``allUsers``
     or ``allAuthenticatedUsers`` is held by every account, so it is named for
-    each checked account and marked public."""
-    allowed = set(READ_ONLY_ROLES)
+    each checked account and marked public. An account in
+    ``allowed_by_email`` may hold the roles named there instead of the
+    read-only set."""
+    default = frozenset(READ_ONLY_ROLES)
+    allowed = {e: (allowed_by_email or {}).get(e, default) for e in emails}
     members = {(SERVICE_ACCOUNT_MEMBER_PREFIX + e).lower(): e for e in emails}
     found: dict[str, set[str]] = {}
     for binding in (policy or {}).get("bindings") or []:
         role = binding.get("role") or ""
-        if not role or role in allowed:
+        if not role or all(role in allowed[e] for e in emails):
             continue
         # A conditional or public binding of the job role is still reported.
         if (
@@ -374,19 +519,27 @@ def roles_beyond_read_only(
         for member in binding.get("members") or []:
             if str(member).lower() in PUBLIC_MEMBERS:
                 for email in emails:
-                    found.setdefault(email, set()).add(label + PUBLIC_SUFFIX)
+                    if role not in allowed[email]:
+                        found.setdefault(email, set()).add(label + PUBLIC_SUFFIX)
                 continue
             email = members.get(str(member).lower())
-            if email:
+            if email and role not in allowed[email]:
                 found.setdefault(email, set()).add(label)
     return found
 
 
-def read_project(project: str, emails: set[str], billing_job_project: str | None = None) -> dict[str, set[str]]:
+def read_project(
+    project: str,
+    emails: set[str],
+    billing_job_project: str | None = None,
+    allowed_by_email: dict[str, frozenset] | None = None,
+) -> dict[str, set[str]]:
     policy = read_json(
         ["gcloud", "projects", "get-iam-policy", project, "--format=json"], timeout=POLICY_TIMEOUT_SECONDS
     )
-    return roles_beyond_read_only(policy, emails, project=project, billing_job_project=billing_job_project)
+    return roles_beyond_read_only(
+        policy, emails, project=project, billing_job_project=billing_job_project, allowed_by_email=allowed_by_email
+    )
 
 
 # --------------------------------------------------------------------------
@@ -402,6 +555,7 @@ def empty_state() -> dict:
         "project_errors": {},
         "check_error": None,
         "annotation": None,
+        "annotation_mismatch": None,
         "updated_at": None,
     }
 
@@ -466,15 +620,37 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
         if not management:
             raise RuntimeError(f"no GCP project: set {PROJECT_ENVS[0]} or configure gcloud in the sandbox")
         identities, account, annotated = read_identities(namespace())
+        declared = declared_annotation(namespace())
+        others = read_other_identities(namespace(), account, management)
         billing_job_project = read_billing_job_project(namespace())
         projects, scope_note, scope_complete = projects_to_check(management)
     except Exception as exc:  # noqa: BLE001 - a failed check is reported once, not raised every tick
         return check_failed(exc)
 
-    emails = set(identities)
+    watch = {email: Watched(sources, READ_ONLY_ROLES) for email, sources in identities.items()}
+    for email, watched in others.items():
+        if email in watch:
+            watch[email].merge(watched)
+        else:
+            watch[email] = watched
+    emails = set(watch)
+    allowed_by_email = {email: w.allowed for email, w in watch.items()}
+    # The agent's own accounts, and the helpers', are checked in the
+    # management project and the scope; an account mapped to projects of its
+    # own (a scoped pool account, the Chat account) only in those.
+    base_projects = set(projects)
+    projects = list(dict.fromkeys([*projects, *sorted(p for w in watch.values() if w.projects for p in w.projects)]))
+
+    def emails_for(project: str) -> set[str]:
+        return {
+            email for email, w in watch.items()
+            if (project in w.projects if w.projects is not None else project in base_projects)
+        }
+
     with ThreadPoolExecutor(max_workers=POLICY_WORKERS) as pool:
         futures = {
-            project: pool.submit(read_project, project, emails, billing_job_project) for project in projects
+            project: pool.submit(read_project, project, emails_for(project), billing_job_project, allowed_by_email)
+            for project in projects
         }
     # With the sandbox gone no project can be read, and one cause is one line,
     # not one per project (stall_watch.py's READ_FAILURES makes the same call).
@@ -490,10 +666,25 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
     # tick. The ledger keeps "" for absent and None before the first read, so a
     # first tick says it only when absent: present is the expected state.
     previous_annotation = state.get("annotation")
-    if annotated is None and previous_annotation != ANNOTATION_ABSENT:
-        lines.append(NO_ANNOTATION_NOTE.format(account=account))
-    elif annotated and previous_annotation == ANNOTATION_ABSENT:
-        lines.append(ANNOTATION_RESTORED_NOTE.format(account=account, email=annotated))
+    # With the PlatformAgent naming the account, a live annotation that is
+    # absent or names another is a disagreement, said once as one and once as
+    # it ends, and the declared account stays checked either way.
+    if declared:
+        live = (annotated or "").lower()
+        mismatch = None if live == declared else (live or ANNOTATION_ABSENT)
+        before = state.get("annotation_mismatch")
+        if mismatch is not None and mismatch != before:
+            shown = f"`{annotated}`" if annotated else "no account"
+            lines.append(ANNOTATION_MISMATCH_NOTE.format(account=account, live=shown, cr=declared))
+        elif mismatch is None and before is not None:
+            lines.append(ANNOTATION_AGREES_NOTE.format(account=account, cr=declared))
+        state["annotation_mismatch"] = mismatch
+    else:
+        state["annotation_mismatch"] = None
+        if annotated is None and previous_annotation != ANNOTATION_ABSENT:
+            lines.append(NO_ANNOTATION_NOTE.format(account=account))
+        elif annotated and previous_annotation == ANNOTATION_ABSENT:
+            lines.append(ANNOTATION_RESTORED_NOTE.format(account=account, email=annotated))
     state["annotation"] = annotated or ANNOTATION_ABSENT
 
     errors: dict[str, str] = {}
@@ -507,12 +698,12 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
             found = future.result()
         except Exception as exc:  # noqa: BLE001 - one project's failure holds only its own rows
             errors[project] = failure_text(exc)
-            for email in emails:
+            for email in emails_for(project):
                 key = ledger_key(email, project)
                 if key in held:
                     roles[key] = held[key]
             continue
-        for email in emails:
+        for email in emails_for(project):
             key = ledger_key(email, project)
             now_held = sorted(found.get(email, ()))
             before = set(held.get(key) or ())
@@ -520,7 +711,7 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
             # A role that left the ledger because the billing setting now
             # expects it is still held: it goes without a "no longer holds".
             gone = {role for role in gone if not billing_jobs_role_expected(role, project, billing_job_project)}
-            via = " and ".join(identities[email])
+            via = " and ".join(watch[email].sources)
             if added:
                 lines.append(
                     f"{DRIFT_PREFIX} `{email}` ({via}) holds {code_list(added)} in project `{project}`. {DRIFT_ADVICE}"
@@ -545,7 +736,7 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
     # its drift as new when it returns.
     for key, last in sorted(held.items()):
         email, _, project = key.partition(LEDGER_KEY_SEPARATOR)
-        if key in roles or (email in emails and project in futures):
+        if key in roles or (project in futures and email in emails_for(project)):
             continue
         if email in emails and not scope_complete:
             roles[key] = last

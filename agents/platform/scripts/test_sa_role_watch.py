@@ -31,11 +31,19 @@ def completed(argv, stdout="", returncode=0, stderr=""):
     return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
 
 
-def platform_agent(*, service_account=KSA, wif=None):
+def platform_agent(*, service_account=KSA, wif=None, declared=None, pool=None, chat=None):
     security = {"serviceAccountName": service_account} if service_account else {}
     if wif is not None:
         security["workloadIdentityFederation"] = wif
-    return {"metadata": {"name": "platformagent"}, "spec": {"security": security}}
+    if declared is not None:
+        security["serviceAccountAnnotations"] = {"iam.gke.io/gcp-service-account": declared}
+    if pool is not None:
+        security["scopedServiceAccountPool"] = {"enabled": True, "serviceAccounts": [
+            {"projectId": project, "serviceAccountEmail": email} for project, email in pool]}
+    spec = {"security": security}
+    if chat is not None:
+        spec["integration"] = {"googleChat": chat}
+    return {"metadata": {"name": "platformagent"}, "spec": spec}
 
 
 def binding(role, *emails, condition=None):
@@ -52,9 +60,12 @@ def read_only_policy(email=AGENT_GSA):
 class FakeSandbox:
     """Answers the watch's argvs; anything else is a test bug."""
 
-    def __init__(self, *, agents=None, annotation=AGENT_GSA, policies=None):
+    def __init__(self, *, agents=None, annotation=AGENT_GSA, policies=None, service_accounts=None):
         self.agents = [platform_agent()] if agents is None else agents
         self.annotation = annotation
+        # Namespace -> {ServiceAccount name: annotation}; the agent's own is
+        # listed beside them as the live cluster lists it.
+        self.service_accounts = service_accounts or {}
         self.policies = policies if policies is not None else {MANAGEMENT: read_only_policy()}
         self.calls = []
 
@@ -65,6 +76,16 @@ class FakeSandbox:
         if argv[:3] == ["kubectl", "get", sa_role_watch.SERVICE_ACCOUNT_RESOURCE]:
             annotations = {sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION: self.annotation} if self.annotation else {}
             return completed(argv, json.dumps({"metadata": {"name": argv[3], "annotations": annotations}}))
+        if argv[:3] == ["kubectl", "get", sa_role_watch.SERVICE_ACCOUNTS_RESOURCE]:
+            where = argv[argv.index("-n") + 1]
+            named = dict(self.service_accounts.get(where, {}))
+            if where == NAMESPACE:
+                named.setdefault(KSA, self.annotation)
+            items = [
+                {"metadata": {"name": name, "annotations": {sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION: value} if value else {}}}
+                for name, value in named.items()
+            ]
+            return completed(argv, json.dumps({"items": items}))
         if argv[:3] == ["gcloud", "projects", "get-iam-policy"]:
             policy = self.policies.get(argv[3])
             if isinstance(policy, Exception):
@@ -494,6 +515,105 @@ class Identities(WatchTest):
             return sa_role_watch.read_identities(NAMESPACE)
 
 
+LITELLM_GSA = "kubeagents-litellm@mgmt-proj.iam.gserviceaccount.com"
+POOL_GSA = "scoped-team@mgmt-proj.iam.gserviceaccount.com"
+CHAT_GSA = "chat-app@chat-proj.iam.gserviceaccount.com"
+OTHER_GSA = "other-gsa@mgmt-proj.iam.gserviceaccount.com"
+
+
+class EveryAgentIdentity(WatchTest):
+    """Beyond the agent's own two accounts: the one the PlatformAgent declares
+    (a floor the live ServiceAccount cannot remove), each scoped pool account in
+    its own project, the Chat account, and every Workload Identity annotation in
+    the agent's two namespaces."""
+
+    def drift(self, lines):
+        return [line for line in lines if line.startswith(sa_role_watch.DRIFT_PREFIX)]
+
+    def test_a_removed_live_annotation_keeps_the_declared_account_checked(self):
+        policy = read_only_policy()
+        policy["bindings"].append(binding("roles/owner", AGENT_GSA))
+        lines = self.tick(FakeSandbox(agents=[platform_agent(declared=AGENT_GSA)], annotation=None,
+                                      policies={MANAGEMENT: policy}))
+        self.assertIn(sa_role_watch.ANNOTATION_MISMATCH_NOTE.format(
+            account=f"{NAMESPACE}/{KSA}", live="no account", cr=AGENT_GSA.lower()), lines)
+        self.assertEqual(1, len(self.drift(lines)), lines)
+        self.assertIn(f"`{AGENT_GSA.lower()}` ({sa_role_watch.CR_ANNOTATION_SOURCE})", self.drift(lines)[0])
+        # Said once, and the drift stays recorded rather than "no longer checked".
+        lines = self.tick(FakeSandbox(agents=[platform_agent(declared=AGENT_GSA)], annotation=None,
+                                      policies={MANAGEMENT: policy}))
+        self.assertEqual([], lines)
+        lines = self.tick(FakeSandbox(agents=[platform_agent(declared=AGENT_GSA)], policies={MANAGEMENT: policy}))
+        self.assertIn(sa_role_watch.ANNOTATION_AGREES_NOTE.format(account=f"{NAMESPACE}/{KSA}", cr=AGENT_GSA.lower()), lines)
+        self.assertEqual([], self.drift(lines), lines)
+
+    def test_a_repointed_live_annotation_checks_both_accounts(self):
+        policy = read_only_policy()
+        policy["bindings"].append(binding("roles/editor", AGENT_GSA, OTHER_GSA))
+        lines = self.tick(FakeSandbox(agents=[platform_agent(declared=AGENT_GSA)], annotation=OTHER_GSA,
+                                      policies={MANAGEMENT: policy}))
+        drifted = " ".join(self.drift(lines))
+        self.assertIn(f"`{AGENT_GSA.lower()}`", drifted)
+        self.assertIn(f"`{OTHER_GSA.lower()}`", drifted)
+        self.assertTrue(any(f"names `{OTHER_GSA}`" in line for line in lines), lines)
+
+    def test_a_helper_is_allowed_its_baseline_and_reported_beyond_it(self):
+        policy = read_only_policy()
+        policy["bindings"] += [binding("roles/aiplatform.user", LITELLM_GSA), binding("roles/container.admin", LITELLM_GSA)]
+        sandbox = FakeSandbox(policies={MANAGEMENT: policy},
+                              service_accounts={NAMESPACE: {sa_role_watch.LITELLM_SERVICE_ACCOUNT: LITELLM_GSA}})
+        drift = self.drift(self.tick(sandbox))
+        self.assertEqual(1, len(drift), drift)
+        self.assertIn(f"`{LITELLM_GSA}` (ServiceAccount {NAMESPACE}/{sa_role_watch.LITELLM_SERVICE_ACCOUNT})", drift[0])
+        self.assertIn("`roles/container.admin`", drift[0])
+        self.assertNotIn("aiplatform", drift[0])
+
+    def test_an_annotated_account_in_the_profiles_namespace_is_checked(self):
+        profiles = NAMESPACE + sa_role_watch.PROFILES_NAMESPACE_SUFFIX
+        policy = read_only_policy()
+        policy["bindings"].append(binding("roles/aiplatform.user", OTHER_GSA))
+        sandbox = FakeSandbox(policies={MANAGEMENT: policy},
+                              service_accounts={profiles: {"p-read": OTHER_GSA, "p-write": None}})
+        drift = self.drift(self.tick(sandbox))
+        self.assertEqual(1, len(drift), drift)
+        self.assertIn(f"(ServiceAccount {profiles}/p-read)", drift[0])
+        self.assertIn(["kubectl", "get", "serviceaccounts", "-n", profiles, "-o", "json"], sandbox.calls)
+
+    def test_unannotated_accounts_add_nothing(self):
+        sandbox = FakeSandbox(service_accounts={NAMESPACE + sa_role_watch.PROFILES_NAMESPACE_SUFFIX: {"p-read": None}})
+        self.assertEqual([], self.tick(sandbox))
+
+    def test_a_pool_account_is_checked_in_its_own_project_and_allowed_no_role(self):
+        mgmt = read_only_policy()
+        mgmt["bindings"].append(binding("roles/container.viewer", POOL_GSA))
+        team = {"bindings": [binding("roles/container.viewer", POOL_GSA)]}
+        sandbox = FakeSandbox(agents=[platform_agent(pool=[(SCOPED, POOL_GSA)])],
+                              policies={MANAGEMENT: mgmt, SCOPED: team})
+        drift = self.drift(self.tick(sandbox))
+        self.assertIn(SCOPED, self.checked(sandbox))
+        self.assertEqual(1, len(drift), drift)
+        self.assertIn(f"`{POOL_GSA}` ({sa_role_watch.SCOPED_POOL_SOURCE}) holds `roles/container.viewer` in project `{SCOPED}`", drift[0])
+
+    def test_the_chat_account_is_checked_in_the_chat_project(self):
+        chat = {"bindings": [binding("roles/pubsub.admin", CHAT_GSA)]}
+        sandbox = FakeSandbox(agents=[platform_agent(chat={"projectId": "chat-proj", "serviceAccountEmail": CHAT_GSA})],
+                              policies={MANAGEMENT: read_only_policy(), "chat-proj": chat})
+        drift = self.drift(self.tick(sandbox))
+        self.assertEqual(1, len(drift), drift)
+        self.assertIn(f"`{CHAT_GSA}` ({sa_role_watch.CHAT_SOURCE}) holds `roles/pubsub.admin` in project `chat-proj`", drift[0])
+
+    def test_an_account_named_twice_takes_the_stricter_rule(self):
+        # The agent's own account annotated on the LiteLLM ServiceAccount too:
+        # the helper's baseline does not widen what the agent may hold.
+        policy = read_only_policy()
+        policy["bindings"].append(binding("roles/aiplatform.user", AGENT_GSA))
+        sandbox = FakeSandbox(policies={MANAGEMENT: policy},
+                              service_accounts={NAMESPACE: {sa_role_watch.LITELLM_SERVICE_ACCOUNT: AGENT_GSA}})
+        drift = self.drift(self.tick(sandbox))
+        self.assertEqual(1, len(drift), drift)
+        self.assertIn("`roles/aiplatform.user`", drift[0])
+
+
 class TheBrokerAllowsWhatTheWatchRuns(unittest.TestCase):
     """Every argv the watch sends, put through the broker's own policy: a
     refused verb would turn every tick into a "check failed" line."""
@@ -502,6 +622,9 @@ class TheBrokerAllowsWhatTheWatchRuns(unittest.TestCase):
         argvs = [
             ["kubectl", "get", sa_role_watch.PLATFORM_AGENT_RESOURCE, "-n", NAMESPACE, "-o", "json"],
             ["kubectl", "get", sa_role_watch.SERVICE_ACCOUNT_RESOURCE, KSA, "-n", NAMESPACE, "-o", "json"],
+            ["kubectl", "get", sa_role_watch.SERVICE_ACCOUNTS_RESOURCE, "-n", NAMESPACE, "-o", "json"],
+            ["kubectl", "get", sa_role_watch.SERVICE_ACCOUNTS_RESOURCE, "-n",
+             NAMESPACE + sa_role_watch.PROFILES_NAMESPACE_SUFFIX, "-o", "json"],
             ["gcloud", "projects", "get-iam-policy", MANAGEMENT, "--format=json"],
             list(sa_role_watch.CONFIG_PROJECT_ARGV),
         ]
