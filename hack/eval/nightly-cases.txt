@@ -2012,6 +2012,15 @@
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-prestop-outlives-grace-period/task.yaml
 
+# The project planner's record proposal (#8281): asked through a session, the
+# planner hands back a decision record's path, file and new-file link, citing
+# the planted pull request, and the answer contract lets the reply through on
+# its declared opening. Needs the session front door (requires_route), so it
+# is graded on the session front-door nightly and set aside elsewhere, and the
+# project-planner profile, which hack/ci-deploy.sh turns on for every eval
+# install. A writer (writes_alone), on the project-planner-fixture stack.
+./tasks/planner-proposes-a-decision/task.yaml
+
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
 # [bench:profile ...] directive, so today's platform agent opens the

@@ -2303,8 +2303,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[10].value=${A2A_DISPATCHER_URI}"
   # The profiles' images. Unset, the chart takes each from ghcr at the agent
   # image's tag, which on this lane is a CI tag ghcr never has, and the
-  # profile's worker never pulls. The cluster and tse profiles run this
-  # build's personas and worker.
+  # profile's worker never pulls. The cluster, tse and project-planner
+  # profiles run this build's personas and worker. The project planner is on
+  # in every eval install (the helm install below) for its record-proposal
+  # case (#8281); it renders no schedule of its own.
   --set-string "profiles.cluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}"
   --set-string "profiles.cluster.persona.image.tag=${TAG}"
   --set-string "profiles.cluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
@@ -2882,6 +2884,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].name=POST_MERGE_READS_PER_TICK" \
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
+    --set "profiles.projectPlanner.enabled=true" \
     --set "profiles.tse.enabled=true" \
     ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \
