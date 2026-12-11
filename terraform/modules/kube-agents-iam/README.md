@@ -29,7 +29,12 @@ project that holds a named table and bound on that table's dataset, and
 `kubeAgentsBillingExportJobs` (`bigquery.jobs.create`), created and bound in `job_project`, where the
 BigQuery API is also enabled. `manage_iam_in_projects` limits the apply to the projects it
 administers; the `billing_export_grants_to_make` output lists what the owners of the other projects
-must create and bind. Null by default; the composition's `billing_export` input sets it. See
+must create and bind. The two role ids are fixed and the module does not take over a role that
+already exists, so a second install that shares a project with one that created a role there leaves
+that project out of `manage_iam_in_projects` and makes the listed bindings by hand; a role the
+first install did not create there is still the owner's to create. The first install owns the roles:
+destroying it, or setting its `billing_export` to null, deletes them for both. Null by default; the
+composition's `billing_export` input sets it. See
 [Billing export queries](../../../docs/site/src/content/docs/deploy/billing-queries.md).
 
 There is no admin preset to mirror: the `gke-admin` bundle was removed (see
