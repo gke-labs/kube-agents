@@ -39,7 +39,7 @@ _before the define, above:_ `{{- define "kube-agents.thirdPartyImageRegistry" -}
 
 ```text
 The same for images this project does not build (LiteLLM, fluent-bit, the
-GitHub token minter, Hindsight, the cleanup hook). Empty leaves them on their
+GitHub token minter, Hindsight). Empty leaves them on their
 upstream registries; it does NOT fall back to imageRegistry. That matches
 third_party_registry_prefix in scripts/installer/common.sh and
 local.third_party_registry in terraform/examples/full-install/main.tf, so an
@@ -141,6 +141,69 @@ hindsight-postgresql (docker.io/pgvector/pgvector) render correctly under a
 mirror.
 
 Takes a dict: {repository, tag, name (optional), root (the root context)}.
+```
+
+## kube-agents.releaseImageSibling
+
+_before the define, above:_ `{{- define "kube-agents.releaseImageSibling" -}}`
+
+```text
+An image built and released beside another: the reference with the trailing
+name swapped for `name`, its digest dropped (a digest cannot name another
+repository's manifest) and its tag kept, or :latest when it has none. The
+chart's copy of deriveImageFromOperator in
+k8s-operator/internal/controller/manifest_helpers.go; keep the two in step.
+Only the last path segment is read for the tag, so a registry host with a
+port keeps its colon.
+
+Takes a dict: {image, name}.
+```
+
+## kube-agents.cleanupHookImage
+
+_before the define, above:_ `{{- define "kube-agents.cleanupHookImage" -}}`
+
+```text
+The pre-delete cleanup hook's image (templates/platform-agent-cr-cleanup.yaml).
+
+With platformAgent.cleanupHook.image empty, the default, it is the a2a-worker
+image the operator resolves for session pods, so the hook pulls an image the
+install already runs. The rule is a2aReleaseImage in
+k8s-operator/internal/controller/platformagent_a2a_manifests.go, with
+defaultPlatformAgentImage (manifest_helpers.go) and the pod-spec discovery in
+cmd/main.go, read from the environment this chart gives the operator; keep
+them in step.
+
+The environment: the chart sets OPERATOR_IMAGE (operator.image under
+global.imageRegistry, at operator.image.tag, else Chart.appVersion) and
+PLATFORM_AGENT_IMAGE (the same from platformAgent.deployment.image).
+An operator.extraEnv entry of either name comes after the chart's in the
+container and replaces it, an empty value included; the last entry of a name
+wins. With both empty the operator reads its own image from its pod spec,
+which is the chart's operator image.
+
+1. A2A_WORKER_IMAGE in operator.extraEnv, when it is not empty, as written.
+2. OPERATOR_IMAGE with the trailing name swapped for a2a-worker
+   (kube-agents.releaseImageSibling), when it is not empty and names a tag.
+3. The same swap on PLATFORM_AGENT_IMAGE, when it is not empty.
+4. The same swap on the OPERATOR_IMAGE that names no tag, which gives :latest.
+
+An operator.extraEnv entry that takes its value from valueFrom, under any of
+the three names, has no value a render can read. It reads as an empty value,
+which can differ from what the operator gets: an install that sets one of the
+three names that way sets cleanupHook.image as well.
+
+repository and tag set together name an image this project does not build. It
+renders as the hook's image did before the default was first-party: under
+global.thirdPartyImageRegistry, at that tag, ahead of every rung above. A
+`helm upgrade --reuse-values` from a release whose default was
+docker.io/alpine/k8s carries that repository and its tag, and renders them
+unchanged through this branch. One key set without the other fails the render:
+a tag alone was a tag of the earlier default image and names no a2a-worker, a
+repository alone has no tag to pull, and either would only show at uninstall,
+as a hook that cannot pull.
+
+Takes the root context.
 ```
 
 ## kube-agents.a2aBusImageDefaults
@@ -1161,6 +1224,23 @@ exists to prevent. Every image pin, config checksum or resource change is a
 rollout, so this is ordinary use. pod-template-hash is the label the
 Deployment controller stamps per revision; the field is on by default from
 Kubernetes 1.27, inside the chart's 1.29 floor.
+```
+
+## kube-agents.podScheduling
+
+_before the define, above:_ `{{- define "kube-agents.podScheduling" -}}`
+
+```text
+Pod-level nodeSelector, tolerations and affinity for a component values block,
+or nothing at all when all three are empty or unset.
+
+Returns the non-empty keys as a YAML map, so callers write
+`{{- with (include "kube-agents.podScheduling" <block>) }}{{ . | nindent N }}{{- end }}`
+on a PodSpec (or under spec.deployment.availability on the PlatformAgent CR)
+and default empty values add no key and no blank line.
+
+Takes a component values map (for example .Values.operator or
+.Values.platformAgent.deployment.availability).
 ```
 
 ## kube-agents.replayShadowSelectorLabels

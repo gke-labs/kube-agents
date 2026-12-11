@@ -624,7 +624,9 @@ func TestTheProvisionScriptExitsTwoOnlyAtTheConsumerGate(t *testing.T) {
 // has latched, or whose readers are all on their templates so the filter
 // renders ahead of the latch, the reconcile names the Job with the relay's
 // third filter, so that Job is this render's and the five-token one is the
-// older render's (#8956).
+// older render's (#8956). Where a bound profile raises the capability
+// bucket's age bound above its floor, the Job named with that bound is this
+// render's and the one named with the floor is the older render's.
 func TestAReshapeStartsOnABusRefusedOnlyForWidth(t *testing.T) {
 	narrow := a2aTasksMaxConsumers(a2aTestAgent()) - 20
 	allStreams := func(missing string) func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
@@ -647,16 +649,20 @@ func TestAReshapeStartsOnABusRefusedOnlyForWidth(t *testing.T) {
 		latched bool // the profile supervisor form has latched
 		readers bool // every supervisor reader is on its template
 		jobForm bool // the Job carries the relay's third filter
+		long    bool // a bound profile raises the cap bucket's age bound
+		atFloor bool // the Job carries the bound's floor, not the render's
 		starts  bool
 	}{
-		{"refused at the width gate", batchv1.JobReasonPodFailurePolicy, "", "", false, false, false, true},
-		{"backoff spent", batchv1.JobReasonBackoffLimitExceeded, "", "", false, false, false, false},
-		{"an older render's Job", batchv1.JobReasonPodFailurePolicy, "test-agent-a2a-provision-00000000", "", false, false, false, false},
-		{"a stream missing", batchv1.JobReasonPodFailurePolicy, "", "DIRECTORY", false, false, false, false},
-		{"refused at the width gate, form latched", batchv1.JobReasonPodFailurePolicy, "", "", true, false, true, true},
-		{"the five-token Job, form latched", batchv1.JobReasonPodFailurePolicy, "", "", true, false, false, false},
-		{"refused at the width gate, filter ahead of the latch", batchv1.JobReasonPodFailurePolicy, "", "", false, true, true, true},
-		{"the five-token Job, filter ahead of the latch", batchv1.JobReasonPodFailurePolicy, "", "", false, true, false, false},
+		{"refused at the width gate", batchv1.JobReasonPodFailurePolicy, "", "", false, false, false, false, false, true},
+		{"backoff spent", batchv1.JobReasonBackoffLimitExceeded, "", "", false, false, false, false, false, false},
+		{"an older render's Job", batchv1.JobReasonPodFailurePolicy, "test-agent-a2a-provision-00000000", "", false, false, false, false, false, false},
+		{"a stream missing", batchv1.JobReasonPodFailurePolicy, "", "DIRECTORY", false, false, false, false, false, false},
+		{"refused at the width gate, form latched", batchv1.JobReasonPodFailurePolicy, "", "", true, false, true, false, false, true},
+		{"the five-token Job, form latched", batchv1.JobReasonPodFailurePolicy, "", "", true, false, false, false, false, false},
+		{"refused at the width gate, filter ahead of the latch", batchv1.JobReasonPodFailurePolicy, "", "", false, true, true, false, false, true},
+		{"the five-token Job, filter ahead of the latch", batchv1.JobReasonPodFailurePolicy, "", "", false, true, false, false, false, false},
+		{"refused at the width gate, a longer cap bucket bound", batchv1.JobReasonPodFailurePolicy, "", "", true, false, true, true, false, true},
+		{"the floor's Job, a longer cap bucket bound", batchv1.JobReasonPodFailurePolicy, "", "", true, false, true, true, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := reshapeTrigger(t, narrow)
@@ -679,7 +685,25 @@ func TestAReshapeStartsOnABusRefusedOnlyForWidth(t *testing.T) {
 			if c.latched {
 				meta.SetStatusCondition(&m.agent.Status.Conditions, metav1.Condition{Type: a2aProfileSupervisorFormCondition, Status: metav1.ConditionTrue, Reason: "Latched"})
 			}
-			job := a2aProvisionJobForm(m.agent, c.jobForm)
+			capAge := a2aCapBucketMinAge
+			if c.long {
+				m.agent.Status.ProfileSubmitMaxAgeSeconds = ptr.To(int64(30 * 24 * time.Hour / time.Second))
+				p := testAgentProfile(m.agent.Namespace, "long", func(p *agentv1alpha1.AgentProfile) {
+					p.Spec.QueueTimeoutSeconds = int32(20 * 24 * time.Hour / time.Second)
+				})
+				p.ResourceVersion = ""
+				if err := m.cl.Create(context.Background(), &p); err != nil {
+					t.Fatal(err)
+				}
+				age, driver, err := m.r.a2aCapBucketAgeFor(context.Background(), m.agent)
+				if err != nil || age <= a2aCapBucketMinAge || driver != "long" {
+					t.Fatalf("a2aCapBucketAgeFor = %s, %q, %v; want the profile raising it above %s", age, driver, err, a2aCapBucketMinAge)
+				}
+				if !c.atFloor {
+					capAge = age
+				}
+			}
+			job := a2aProvisionJobForm(m.agent, c.jobForm, capAge)
 			if c.jobName != "" {
 				job.Name = c.jobName
 			}

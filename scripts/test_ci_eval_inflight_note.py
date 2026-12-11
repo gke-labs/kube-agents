@@ -14,9 +14,11 @@ checked against the shell that ships (lifted out of the script) with
   - it reaches one pod only: the leased project's host-cluster context
     (AGENT_CLUSTER_CONTEXT, which names PROJECT_ID), the lease's namespace, the
     operator's `<agent>-shell` StatefulSet's one replica, container `shell`;
-  - it removes one path only: the stream's note under /opt/data/scratch, the
-    audit id a bare label, handed to the pod's shell as data rather than
-    spliced into a command line; the `.lock` beside the note stays;
+  - it removes two paths only: the stream's note under /opt/data/scratch and,
+    after it, the stream's chat report (#9236), the audit id a bare label,
+    both handed to the pod's shell as data rather than spliced into a command
+    line; the `.lock` beside the note stays; a note it could not remove exits
+    non-zero and warns, a chat report it could not remove is named only;
   - a note that is there is given the grace period to be released by its own
     run first, since a unit that ended on its ceiling may have left a live
     worker, and is removed only if it outlives that;
@@ -55,6 +57,7 @@ CONTEXT = f"gke_{PROJECT}_us-central1_platform-agent-host"
 NAMESPACE = "kubeagents-system"
 POD = "platform-agent-shell-0"
 NOTE = "/opt/data/scratch/inflight_compliance-audit.json"
+CHAT_REPORT = "/opt/data/scratch/chat_report_compliance-audit.json"
 
 CONSTANT_LINES = [
     r"^readonly EVAL_SANDBOX_CONTAINER=.*$",
@@ -205,9 +208,9 @@ class ReleaseStepTest(unittest.TestCase):
             argv[:12],
             ["--context", CONTEXT, "-n", NAMESPACE, "exec", POD, "-c", "shell", "--request-timeout=30s", "--", "sh", "-c"],
         )
-        # The path, the grace and the poll step are the shell's positionals,
-        # never part of the -c script.
-        self.assertEqual(argv[13:], ["sh", NOTE, str(grace_seconds()), str(poll_step_seconds())])
+        # The note, the grace, the poll step and the chat report are the
+        # shell's positionals, never part of the -c script.
+        self.assertEqual(argv[13:], ["sh", NOTE, str(grace_seconds()), str(poll_step_seconds()), CHAT_REPORT])
         self.assertIn('"$1"', argv[12])
         self.assertNotIn("compliance-audit", argv[12])
         self.assertNotIn(".lock", " ".join(argv))
@@ -227,11 +230,112 @@ class ReleaseStepTest(unittest.TestCase):
     def test_a_timed_out_exec_warns_and_the_unit_goes_on(self):
         result = self.run_step(timeout_fires=True)
         self.assertIn(
-            f"WARNING: In-flight note (compliance-rbac-overgrant rep 2): kubectl exec into {NAMESPACE}/{POD} exited 124 (timed out after {grace_seconds() + round_trip_seconds()}s; the loop left in the pod may still remove the note)",
+            f"WARNING: In-flight note (compliance-rbac-overgrant rep 2): kubectl exec into {NAMESPACE}/{POD} exited 124 (timed out after {grace_seconds() + round_trip_seconds()}s; the loop left in the pod may still remove the note, and the chat report most likely stays for the next unit's release)",
             result.stderr,
         )
         self.assertFalse(self.argv_file.exists())
         self.assertIn("RC=0", result.stdout)
+
+    def test_the_pods_shell_snippet_removes_the_streams_chat_report_after_the_note(self):
+        """#9236: the stream's chat report goes; every other scratch file stays,
+        the chat route's manifest included, and a snippet that found nothing, or
+        could not remove the report, still exits 0 (a non-zero exec warns about
+        the note)."""
+        snippet = pod_snippet()
+        note = self.dir / "inflight_compliance-audit.json"
+        report = self.dir / "chat_report_compliance-audit.json"
+        kept = [
+            self.dir / "chat_manifest_compliance-audit.json",
+            self.dir / "chat_report_other-audit.json",
+            self.dir / "findings_compliance-audit.json",
+            self.dir / "inflight_compliance-audit.json.lock",
+            self.dir / "reply.md",
+        ]
+        for path in [report, *kept]:
+            path.write_text("{}")
+
+        def run(target):
+            return subprocess.run(
+                ["sh", "-c", snippet, "sh", str(note), "0", str(poll_step_seconds()), str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        result = run(report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"removed {report}, an earlier run record", result.stdout)
+        self.assertFalse(report.exists())
+        self.assertTrue(all(path.exists() for path in kept))
+        result = run(report)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, f"none at {note}"), result.stderr)
+        # A report that cannot be removed (a non-empty directory here) is named; the exit stays 0.
+        stuck = self.dir / "stuck"
+        (stuck / "inner").mkdir(parents=True)
+        result = run(stuck)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"could not remove {stuck}", result.stdout)
+
+    def test_a_note_that_cannot_be_removed_still_exits_non_zero(self):
+        """The exit status is the note's, so the caller's warning fires for it,
+        whatever the chat report's removal did."""
+        snippet = pod_snippet()
+        note = self.dir / "inflight_compliance-audit.json"
+        (note / "inner").mkdir(parents=True)  # rm -f cannot remove a non-empty directory
+        report = self.dir / "chat_report_compliance-audit.json"
+        report.write_text("{}")
+        result = subprocess.run(
+            ["sh", "-c", snippet, "sh", str(note), "0", str(poll_step_seconds()), str(report)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(f"removed {note}", result.stdout)
+        self.assertIn(f"removed {report}, an earlier run record", result.stdout)
+
+    def test_a_dead_repetitions_verdict_is_inherited_until_the_report_goes(self):
+        """The leak, against audit_report.py itself: a `finish` that died after
+        saving its verdict leaves a record the next repetition's run adopts within
+        the TTL, handing it that verdict as an earlier `finish` of its own run.
+        Removing the report, as the release does, ends it."""
+        import importlib.util
+        from datetime import datetime, timedelta, timezone
+
+        previous = os.environ.get("FLEET_AUDIT_SCRATCH_DIR")
+        os.environ["FLEET_AUDIT_SCRATCH_DIR"] = str(self.dir)
+        try:
+            spec = importlib.util.spec_from_file_location("audit_report_9236", AUDIT_REPORT)
+            audit = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(audit)
+        finally:
+            if previous is None:
+                os.environ.pop("FLEET_AUDIT_SCRATCH_DIR", None)
+            else:
+                os.environ["FLEET_AUDIT_SCRATCH_DIR"] = previous
+        self.assertEqual(audit.SCRATCH_DIR, str(self.dir))
+        stream, repo = "compliance-audit", "acme/gitops"
+        first = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        second = first + timedelta(minutes=30)
+
+        audit.open_chat_report(stream, repo, first)
+        audit.save_chat_verdict(stream, repo, False, [], first, news=True)  # then the worker died
+
+        audit.open_chat_report(stream, repo, second)
+        self.assertTrue(audit.silent_floor(audit.earlier_finish(stream, repo, second)))
+
+        pathlib.Path(audit.chat_report_path_for(stream)).unlink()
+        audit.open_chat_report(stream, repo, second)
+        self.assertIsNone(audit.earlier_finish(stream, repo, second))
+
+    def test_the_chat_report_name_is_the_one_audit_report_writes(self):
+        source = AUDIT_REPORT.read_text(encoding="utf-8")
+        self.assertIn('return f"{SCRATCH_DIR}/chat_report_{audit_id}.json"', source)
+        self.assertIn('SCRATCH_DIR = os.environ.get("FLEET_AUDIT_SCRATCH_DIR") or "/opt/data/scratch"', source)
+        function = lifted("release_inflight_note")
+        self.assertIn('chat_report="${EVAL_SANDBOX_SCRATCH_DIR}/chat_report_${audit_id}.json"', function)
+        # The chat route's manifest is a live chat-request case's, under no stream lock.
+        self.assertNotIn('chat_manifest="', function)
 
     def test_the_pods_shell_snippet_removes_a_note_only_after_its_grace(self):
         # The snippet as shipped, run by a local sh against real files: with
@@ -320,7 +424,7 @@ class ReleaseStepTest(unittest.TestCase):
         for audit_id in ["compliance-audit", "fleet-consistency-drift", "security-patch-orchestrator", "ai-security-audit"]:
             with self.subTest(audit_id=audit_id):
                 self.run_step(audit_id=audit_id)
-                self.assertEqual(self.argv()[-3], f"/opt/data/scratch/inflight_{audit_id}.json")
+                self.assertEqual(self.argv()[14], f"/opt/data/scratch/inflight_{audit_id}.json")
 
     def test_no_kubectl_on_path_skips_out_loud(self):
         result = self.run_step(kubectl=False)

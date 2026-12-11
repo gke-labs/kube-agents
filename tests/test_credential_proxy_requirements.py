@@ -81,7 +81,14 @@ NAMESPACE_PACKAGES = frozenset({"google.cloud"})
 # Hermes is; the broker takes the fallback. Not a requirement of this image.
 GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
 
-PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)", re.MULTILINE)
+# A pinned requirement: the name, then the version. pip-compile, which Dependabot
+# recompiles the lock with, writes the extras a package was resolved with between
+# the two (`google-api-core[grpc]==2.44.0`); uv writes the bare name. Both pin
+# the same package, so the extras are matched and left out of the name.
+PIN_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?==(\S+)",
+    re.MULTILINE,
+)
 HASH_RE = re.compile(r"--hash=sha256:[0-9a-f]{64}")
 RUN_RE = re.compile(r"^RUN (?:.*\\\n)*.*$", re.MULTILINE)
 COPY_RE = re.compile(r"^COPY (?:.*\\\n)*.*$", re.MULTILINE)
@@ -359,6 +366,30 @@ class LockTest(unittest.TestCase):
             with self.subTest(requirement=entry.split()[0]):
                 self.assertRegex(entry, PIN_RE)
                 self.assertRegex(entry, HASH_RE)
+
+
+class PinTest(unittest.TestCase):
+    """A pin reads the same with and without the extras pip-compile writes."""
+
+    def test_a_pin_with_extras_is_read_by_its_bare_name(self) -> None:
+        self.assertEqual(
+            PIN_RE.findall("google-api-core[grpc]==2.44.0 \\\npkg[a,b_c]==1.0\n"),
+            [("google-api-core", "2.44.0"), ("pkg", "1.0")],
+        )
+
+    def test_a_pin_without_extras_reads_as_before(self) -> None:
+        self.assertEqual(PIN_RE.findall("pkg==1.0 \\\n"), [("pkg", "1.0")])
+
+    def test_a_line_that_is_not_a_pin_is_not_read(self) -> None:
+        for line in (
+            "pkg[]==1.0",
+            "pkg[grpc==1.0",
+            "pkg[a,]==1.0",
+            "pkg[grpc]>=1.0",
+            "pkg[grpc] ==1.0",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(PIN_RE.findall(line + "\n"), [])
 
 
 class LockEntriesTest(unittest.TestCase):

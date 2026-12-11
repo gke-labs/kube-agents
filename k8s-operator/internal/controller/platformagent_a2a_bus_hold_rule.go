@@ -64,6 +64,8 @@ type a2aBusServers struct {
 	newest a2aBusServerVersion
 	// anyRead is whether any server answered.
 	anyRead bool
+	// oldest is the oldest version any server that answered reports.
+	oldest a2aBusServerVersion
 }
 
 // allRun reports whether every server answered and runs v.
@@ -73,6 +75,20 @@ func (s a2aBusServers) allRun(v a2aBusServerVersion) bool {
 	}
 	for _, rv := range s.running {
 		if rv.Version != v {
+			return false
+		}
+	}
+	return true
+}
+
+// answeredRun reports whether any server was listed and every one that
+// answered runs v; a server that didn't answer isn't counted against it.
+func (s a2aBusServers) answeredRun(v a2aBusServerVersion) bool {
+	if len(s.running) == 0 {
+		return false
+	}
+	for _, rv := range s.running {
+		if rv.Err == nil && !rv.Down && rv.Version != v {
 			return false
 		}
 	}
@@ -97,6 +113,9 @@ func (r *PlatformAgentReconciler) readA2ABusServers(ctx context.Context, agent *
 		}
 		if !out.anyRead || out.newest.Less(rv.Version) {
 			out.newest = rv.Version
+		}
+		if !out.anyRead || rv.Version.Less(out.oldest) {
+			out.oldest = rv.Version
 		}
 		out.anyRead = true
 	}
@@ -263,4 +282,23 @@ func a2aBusFloor(rec *a2aBusVersionRecord, srv a2aBusServers) (a2aBusServerVersi
 		floor, ok = srv.newest, true
 	}
 	return floor, ok
+}
+
+// a2aBusServersSettled reports whether the last read of the bus servers
+// found every server that answered at the record.
+func (r *PlatformAgentReconciler) a2aBusServersSettled(agent *agentv1alpha1.PlatformAgent) bool {
+	v, ok := r.busServersSettled.Load(agent.UID)
+	return ok && v.(bool)
+}
+
+// a2aBusServersBehind names each server that answered with a version below
+// v, as "pod runs version" phrases.
+func a2aBusServersBehind(srv a2aBusServers, v a2aBusServerVersion) []string {
+	var behind []string
+	for _, rv := range srv.running {
+		if rv.Err == nil && !rv.Down && rv.Version.Less(v) {
+			behind = append(behind, fmt.Sprintf("%s runs %s", rv.Pod, rv.Version))
+		}
+	}
+	return behind
 }

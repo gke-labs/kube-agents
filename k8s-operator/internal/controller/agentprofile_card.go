@@ -134,6 +134,10 @@ type a2aAgentCard struct {
 	// Scripts is lib.AgentCard.Scripts: the names of spec.scripts, in its
 	// order, and nothing else of an entry (no path, no timeout).
 	Scripts []string `json:"scripts,omitempty"`
+	// Concurrency is lib.AgentCard.Concurrency, from spec.concurrency: the
+	// most of the profile's tasks of one kind (top-level or delegated) that
+	// run at once.
+	Concurrency int32 `json:"concurrency,omitempty"`
 }
 
 // a2aCardClusterRef is lib.ClusterRef.
@@ -157,7 +161,7 @@ func agentCardSubject(profile string) string {
 // desiredAgentCard is the card the profile's spec renders.
 func desiredAgentCard(p *agentv1alpha1.AgentProfile) a2aAgentCard {
 	card := a2aAgentCard{Name: p.Name, Description: p.Spec.Description, Tiers: liveTiersOf(p), YieldToPinned: p.Spec.YieldToPinned,
-		Delegates: p.Spec.Delegates, ScriptsOnly: p.Spec.ScriptsOnly}
+		Delegates: p.Spec.Delegates, ScriptsOnly: p.Spec.ScriptsOnly, Concurrency: p.Spec.Concurrency}
 	if ref := p.Spec.ClusterRef; ref != nil {
 		card.ClusterRef = &a2aCardClusterRef{ProjectID: ref.ProjectID, Location: ref.Location, Cluster: ref.Cluster}
 	}

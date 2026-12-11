@@ -24,9 +24,10 @@ BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION PY
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 # The sandbox image is built from a different Dockerfile and shares only the
-# python base with those, so it takes its own list. Passing the union to both
-# would make every build warn about build args the Dockerfile never declares.
-SANDBOX_IMAGE_VARS := PYTHON_IMAGE
+# python base and the Go builder (its yq-builder stage) with those, so it takes
+# its own list. Passing the union to both would make every build warn about
+# build args the Dockerfile never declares.
+SANDBOX_IMAGE_VARS := PYTHON_IMAGE GOLANG_IMAGE GOLANG_VERSION
 SANDBOX_IMAGE_ARGS := $(foreach v,$(SANDBOX_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 KUBE_PROXY_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION DISTROLESS_IMAGE
@@ -118,7 +119,7 @@ dev-rebuild-agent: ## Fast local iteration: rebuild and redeploy an agent image 
 mirror-images: ## Mirror the images in images.json into MIRROR_PREFIX (e.g. make mirror-images MIRROR_PREFIX=registry.example.com/kube-agents).
 	@./scripts/mirror_images.sh $(ARGS)
 
-chart-release-size: ## Fail when the Helm release record of the chart with its two largest default-off renders on, computed offline as Helm stores it, is over the threshold scripts/chart_release_size.py states (the Secret Helm keeps it in is capped at 1 MiB, #8800; CI runs this).
+chart-release-size: ## Fail when the Helm release record of the chart with its two largest default-off renders on, computed offline as Helm stores it (needs helm and go), is over the threshold scripts/chart_release_size.py states (the Secret Helm keeps it in is capped at 1 MiB, #8800; CI runs this).
 	@python3 -I scripts/chart_release_size.py --check
 
 images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, that cert_manager_version matches the cert-manager pins, and that each Dockerfile takes its base images from images.json and checks each curl -o or wget -O download with sha256sum, but for the lines and files that the script names (CI runs this).
@@ -433,6 +434,16 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 # a single quote. It also must not contain a comma: $(call) splits arguments on
 # commas before the body ever sees them, so `python3 -c "import os, sys"` would
 # arrive silently truncated at the comma. Both callers avoid each.
+#
+# The whole macro reaches the shell as one `sh -c` argument, and Linux refuses
+# any single argument over 128 KiB (MAX_ARG_STRLEN) with "Argument list too
+# long" before the shell starts. Every file name in the sweep costs its length
+# once for each time the file list is written out here, so the output loop
+# asks shard.list whether a file is in the shard instead of matching it
+# against a third copy of the list: at 984 files the third copy put the macro
+# over the limit and `make test-python` stopped starting at all.
+# tests/test_python_test_sweep.py fails before the remaining two copies get
+# there.
 
 # How many recorded gcloud calls a file's block shows: REPORTED_CALLS of
 # tests/testing/no_live_gcloud.py, on purpose the same number.
@@ -488,7 +499,7 @@ xargs -P $(PYTHON_TEST_JOBS) -I{} sh -c ' \
 echo; \
 failed=""; \
 for file in $(PYTHON_TEST_FILES) $(filter $(PYTHON_TEST_SHARD_BAD),$(PYTHON_TEST_SHARD_ORDER)); do \
-	case " $(PYTHON_TEST_SHARD_ORDER) " in *" $$file "*) ;; *) continue ;; esac; \
+	grep -qxF -- "$$file" "$$work/shard.list" || continue; \
 	echo "==> $$file"; \
 	stem="$$work/$$(printf "%s" "$$file" | tr "/" "_")"; \
 	if [ -f "$$stem.log" ]; then \
@@ -532,7 +543,7 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # python-tests.yml runs: a run with another number is not read, and
 # tests/test_python_test_durations_refresh.py holds it to the workflow's
 # matrix. python-test-durations-refresh.yml runs both targets each week, and
-# when a person starts it, and opens an issue that holds the file on `refresh=true`.
+# when a person starts it, and opens an issue that names the file's artifact on `refresh=true`.
 # PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job:
 # python-tests.yml does not set it, so it is `nproc` on the job's runner, which
 # has four cores. The value here is for a person's machine;
@@ -577,7 +588,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy k8s-api-proxy kube-proxy
+GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
@@ -610,6 +621,8 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 	@echo "==> go test (kube-proxy)";  cd kube-proxy && go test ./...
 	@echo "==> go vet (ghes-proxy)";  cd hack/ghes-proxy && go vet ./...
 	@echo "==> go test (ghes-proxy)"; cd hack/ghes-proxy && go test ./...
+	@echo "==> go vet (chart-release-size)";  cd hack/chart-release-size && go vet ./...
+	@echo "==> go test (chart-release-size)"; cd hack/chart-release-size && go test ./...
 	@echo "==> python (k8s-operator)"; $(MAKE) --no-print-directory -C k8s-operator test-python
 	@echo "==> python (everything else)"; $(MAKE) --no-print-directory test-python
 	@echo "==> conformance"; $(MAKE) --no-print-directory conformance
@@ -1124,6 +1137,22 @@ TERRAFORM_TEST_MIN_VERSION := 1.15.0
 # see scripts/installer/min_versions.sh). Both commands below name it.
 TERRAFORM_TEST_DIR := tftests
 
+# How many times each directory's `terraform init` retries, and the base delay
+# before the first retry (doubled after each failed attempt: 5s, 10s, 20s).
+# No directory commits a .terraform.lock.hcl, so `terraform init` queries
+# registry.terraform.io even when `.terraform/providers` or the plugin cache
+# was populated by an earlier step, and one connection reset there failed the
+# step on main (#9018). The schedule matches k8s-operator/Makefile's
+# ENVTEST_DOWNLOAD_ATTEMPTS and ENVTEST_RETRY_DELAY_SECONDS and validate.yml's
+# Validate Terraform Modules loop (#5142). `terraform test` runs offline
+# against mock_provider blocks, so a failure there is a verdict and runs once.
+# Leading zeroes are stripped by POSIX parameter expansion rather than bash's
+# `10#` because this Makefile runs recipes under /bin/sh (dash on Debian and
+# Ubuntu), where `10#` is a syntax error and `08` in `$((delay * 2))` is an
+# illegal octal literal.
+TERRAFORM_TEST_INIT_ATTEMPTS ?= 4
+TERRAFORM_TEST_RETRY_DELAY_SECONDS ?= 5
+
 # Every module and composition that carries a $(TERRAFORM_TEST_DIR)/
 # directory -- the set the validate job initialises -- against mocked
 # providers, so a plan-time rule -- a precondition, a postcondition on a read,
@@ -1136,7 +1165,16 @@ TERRAFORM_TEST_DIR := tftests
 # a red run that hides the next suite's result costs a CI round trip to
 # discover.
 terraform-test: ## Run each terraform/{modules,examples}/*/tftests suite under `terraform test` with mocked providers; no cloud call (CI runs this; needs terraform >= 1.15, see TERRAFORM_TEST_MIN_VERSION).
-	@command -v terraform >/dev/null 2>&1 || { echo "terraform-test: terraform is required (>= $(TERRAFORM_TEST_MIN_VERSION), for mock_provider, override_during and functions in override values); none on PATH" >&2; exit 1; }; \
+	@attempts="$(TERRAFORM_TEST_INIT_ATTEMPTS)"; \
+	first_delay="$(TERRAFORM_TEST_RETRY_DELAY_SECONDS)"; \
+	bad=0; \
+	case "$$attempts" in ''|*[!0-9]*) bad=1;; *) if [ "$$attempts" -ge 1 ]; then attempts="$${attempts#"$${attempts%%[!0]*}"}"; else bad=1; fi;; esac; \
+	case "$$first_delay" in ''|*[!0-9]*) bad=1;; *) first_delay="$${first_delay#"$${first_delay%%[!0]*}"}"; first_delay="$${first_delay:-0}";; esac; \
+	if [ "$$bad" -ne 0 ]; then \
+	  echo "Error: TERRAFORM_TEST_INIT_ATTEMPTS must be a whole number of at least 1 and TERRAFORM_TEST_RETRY_DELAY_SECONDS one of at least 0, digits only; got '$$attempts' and '$$first_delay'." >&2; \
+	  exit 1; \
+	fi; \
+	command -v terraform >/dev/null 2>&1 || { echo "terraform-test: terraform is required (>= $(TERRAFORM_TEST_MIN_VERSION), for mock_provider, override_during and functions in override values); none on PATH" >&2; exit 1; }; \
 	version="$$(terraform version 2>/dev/null | sed -n '1s/^Terraform v//p')"; \
 	if [ -z "$$version" ]; then \
 	  echo "terraform-test: could not read a Terraform version from \`terraform version\` (first line is not 'Terraform vX.Y.Z'); is PATH's terraform a shim or another binary?" >&2; exit 1; \
@@ -1152,7 +1190,19 @@ terraform-test: ## Run each terraform/{modules,examples}/*/tftests suite under `
 	      printf '  %s\n' $$stale >&2; failed="$$failed $$dir"; continue; \
 	    fi; \
 	    echo "Testing $$dir..."; \
-	    (cd "$$dir" && terraform init -backend=false -input=false -test-directory=$(TERRAFORM_TEST_DIR) >/dev/null && terraform test -test-directory=$(TERRAFORM_TEST_DIR)) || failed="$$failed $$dir"; \
+	    (cd "$$dir" || exit 1; \
+	      attempt=1; delay="$$first_delay"; \
+	      until terraform init -backend=false -input=false -test-directory=$(TERRAFORM_TEST_DIR) >/dev/null; do \
+	        if [ "$$attempt" -ge "$$attempts" ]; then \
+	          echo "terraform-test: terraform init in $$dir failed after $$attempts attempts." >&2; \
+	          exit 1; \
+	        fi; \
+	        echo "terraform-test: terraform init in $$dir: attempt $$attempt of $$attempts failed; retrying in $${delay}s" >&2; \
+	        sleep "$$delay" || exit 1; \
+	        attempt=$$((attempt + 1)); \
+	        delay=$$((delay * 2)); \
+	      done; \
+	      terraform test -test-directory=$(TERRAFORM_TEST_DIR)) || failed="$$failed $$dir"; \
 	  fi; \
 	done; \
 	if [ -n "$$failed" ]; then echo "Failing Terraform test directories:$$failed"; exit 1; fi

@@ -18,6 +18,7 @@ var provisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "KV_people", "DISPATCH_STOPS",
+	"KV_SCHEDULED_REPORTS", "KV_SCHEDULE_THREADS", "KV_SCHEDULE_PROPOSALS",
 }
 
 func policyOf(cfg nats.StreamConfig) StreamPolicy {
@@ -34,7 +35,7 @@ func TestTheFreshInstallReferenceCoversEveryProvisionedStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(f.Provenance, "natscli v0.1.5") || !strings.Contains(f.Provenance, "v2.10.29") {
+	if !strings.Contains(f.Provenance, "natscli 0.5.1") || !strings.Contains(f.Provenance, "v2.14.10") {
 		t.Errorf("provenance %q does not name the CLI and server versions", f.Provenance)
 	}
 	for _, n := range provisionedStreams {
@@ -143,26 +144,24 @@ func TestServerVersionMetadataIsNotDrift(t *testing.T) {
 }
 
 // From 2.11 the server leaves an empty placement out of a stream config it
-// returns, where the fresh-install reference, read back from 2.10, holds
-// {"cluster": ""}. An empty placement is the default either way, not drift.
+// returns, and the fresh-install reference, read back from 2.14, holds none.
+// A bucket natscli v0.1.5 created on 2.10 reads back {"cluster": ""}. An
+// empty placement is the default either way, not drift. Each stream is
+// compared in the spelling the reference does not hold.
 func TestAnEmptyPlacementIsNotDrift(t *testing.T) {
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)
 	}
-	checked := 0
 	for name, cfg := range f.Streams {
 		if cfg.Placement == nil {
-			continue
+			cfg.Placement = &nats.Placement{}
+		} else {
+			cfg.Placement = nil
 		}
-		checked++
-		cfg.Placement = nil
 		if d := f.OutsidePolicyDrift(cfg); len(d) != 0 {
-			t.Errorf("%s with no placement reported as drift: %v", name, d)
+			t.Errorf("%s with the other spelling of an empty placement reported as drift: %v", name, d)
 		}
-	}
-	if checked == 0 {
-		t.Fatal("no reference stream carries a placement; the test checks nothing")
 	}
 	cfg := f.Streams["TASKS"]
 	cfg.Placement = &nats.Placement{Cluster: "elsewhere"}

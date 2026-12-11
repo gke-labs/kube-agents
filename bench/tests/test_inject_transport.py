@@ -3552,7 +3552,7 @@ def test_a_session_turn_waits_for_the_cards_its_platform_child_filed(
     final = result.metadata["final_message"]
     # The room's posts lead as the door joined them, then the card's section.
     card = f"Result of delegated task {CARD_A}:\n{CARD_REPORT}"
-    assert final == f"{PLATFORM_CHILD_ACK}{STILL_RUNNING}\n\n{card}"
+    assert final == f"{PLATFORM_CHILD_ACK}\n{STILL_RUNNING}\n\n{card}"
     assert re.findall(r"^Result of delegated task (\S+):$", final, flags=re.M) == [CARD_A]
     assert final.count(PLATFORM_CHILD_ACK) == 1 and final.count(CARD_REPORT) == 1
     assert result.output == final
@@ -3681,7 +3681,7 @@ def test_a_session_turn_whose_child_s_card_runs_to_the_ceiling_says_so(
     result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
 
     final = result.metadata["final_message"]
-    assert final == f"{PLATFORM_CHILD_ACK}{STILL_RUNNING}"
+    assert final == f"{PLATFORM_CHILD_ACK}\n{STILL_RUNNING}"
     assert result.metadata["delegated_cards"] == {CARD_A: "running"}
     assert any(CARD_A in line for line in result.errors), result.errors
 
@@ -6030,3 +6030,45 @@ def test_a_probe_reads_the_route_and_the_session_pod_and_tells_absent_from_null(
     assert null.session_pod_reported and null.session_pod is None
     older = inject.Probe.from_body({"probe": {}})
     assert older.route == "" and not older.session_pod_reported
+
+
+def _post_fold(posts: list[tuple[str, bool]]) -> inject.Fold:
+    """A fold of one task's posts, each (text, continues)."""
+    fold = inject.Fold("task-1")
+    fold.apply({"seq": 1, "kind": inject.ENTRY_TASK, "taskId": "task-1"})
+    for i, (text, continues) in enumerate(posts, start=2):
+        entry: dict[str, Any] = {"seq": i, "kind": inject.ENTRY_POST, "text": text, "messageId": f"inj-{i}"}
+        if continues:
+            entry[inject.ENTRY_CONTINUES_FIELD] = True
+        fold.apply(entry)
+    return fold
+
+
+def test_separate_messages_keep_their_line_break_in_the_shown_text() -> None:
+    # #9076: a delegated child's answer ending on a line, then the session's
+    # reply, are two messages, and the join keeps them on separate lines.
+    fold = _post_fold([("seeded-d: cgroup-v2-runtime: none", False), ("Only seeded-b is blocked.", False)])
+    assert fold.shown == "seeded-d: cgroup-v2-runtime: none\nOnly seeded-b is blocked."
+    assert re.search(r"(?m)^seeded-d: cgroup-v2-runtime: none$", fold.shown)
+
+
+def test_a_messages_chunks_rejoin_byte_for_byte() -> None:
+    # The gateway cuts a long message at a line break (the next chunk opens on
+    # it) or, with no break near the cap, mid-line; the door marks every chunk
+    # after the first as continuing, and the join adds nothing between them.
+    whole = "line one\nline two is long" + "x" * 50 + "\nline three"
+    chunks = [whole[:8], whole[8:40], whole[40:]]
+    fold = _post_fold([(chunks[0], False), (chunks[1], True), (chunks[2], True)])
+    assert fold.shown == whole
+
+
+def test_a_post_that_already_breaks_gets_no_extra_line() -> None:
+    fold = _post_fold([("first\n", False), ("second", False), ("\nthird", False)])
+    assert fold.shown == "first\nsecond\nthird"
+
+
+def test_lifting_still_reads_the_shown_posts_as_the_text() -> None:
+    # harness._lift_posts lifts posts only when the text is their join; the
+    # breaks ride inside the posts, so it still is.
+    fold = _post_fold([("⏳ waiting on the child", False), ("the answer", False)])
+    assert harness._lift_posts(fold.shown, fold.shown_posts, {0}) == "the answer"
