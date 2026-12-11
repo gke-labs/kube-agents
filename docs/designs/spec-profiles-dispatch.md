@@ -345,6 +345,10 @@ paths:
   carries a `ProfileReservesShort` warning saying which and the smallest ceiling that does.
   At a ceiling of 2 there is a child reserve and no interactive one. At a ceiling of 1 there
   is neither: every task runs alone, so a parent can never start a child.
+  Amended 12/11 (#9356): the interactive reserve is `max(1, ceiling / 3)` rounded to the
+  nearest, not up. Rounded up, both reserves took a slot at ceilings 7, 10, 13 and so on, so
+  raising the ceiling from 6 to 7 cut the shared slots from 2 to 1. Rounded, the shared slots
+  never fall as the ceiling rises, and only ceilings 1 and 2 leave a reserve short.
   Amended 12/09 (#8864): past the child reserve, a child of a person's chain (any depth below a
   human turn) takes the interactive reserve, then the shared slots, as that person's top-level
   task does. A child below an unattended trigger's run takes only the shared slots. The

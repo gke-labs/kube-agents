@@ -1394,11 +1394,12 @@ type ProfileTuning struct {
 	// Ceiling is the most profile tasks running at once across every profile
 	// on the install, of every kind. The dispatcher keeps two disjoint
 	// reserves in it, ChildReserve for child tasks (so waiting parents can't
-	// hold every slot) and max(1, ceil(Ceiling/3)) for interactive tiers (so
-	// unattended work can't starve people), trimmed child first to leave at
-	// least one slot for top-level unattended work. With the default
-	// reserves, ceilings of 1, 2 and 4 can't honour both in full, and the
-	// PlatformAgent warns. The profile namespace's pod quota is derived
+	// hold every slot) and max(1, Ceiling/3 rounded to the nearest) for
+	// interactive tiers (so unattended work can't starve people), trimmed
+	// child first to leave at least one slot for top-level unattended work.
+	// With the default reserves, raising the ceiling never lowers the slots
+	// left for that work, and ceilings of 1 and 2 can't honour both reserves
+	// in full, so the PlatformAgent warns. The profile namespace's pod quota is derived
 	// from it. Absent means maxInProgress's resolved value, so an install's
 	// footprint doesn't jump while both exist (spec-profiles-dispatch.md).
 	// +kubebuilder:validation:Minimum=1
