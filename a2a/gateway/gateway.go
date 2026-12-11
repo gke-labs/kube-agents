@@ -492,6 +492,9 @@ type Gateway struct {
 	// (schedule_writer.go); nil until SetScheduleSource, and then the tool
 	// answers not available.
 	scheduleStore scheduleStore
+	// schedulePub is the session-signing seed's public half, derived once
+	// per version of the seed file (sessionPubCache).
+	schedulePub sessionPubCache
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight

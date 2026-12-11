@@ -1,10 +1,13 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,10 +15,13 @@ import (
 
 	"github.com/nats-io/nats.go"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -26,6 +32,7 @@ type fakeScheduleStore struct {
 	mu        sync.Mutex
 	items     map[string]*unstructured.Unstructured
 	writes    []string
+	nreads    int
 	failGet   bool
 	updateErr error
 }
@@ -51,6 +58,7 @@ func (s *fakeScheduleStore) List(context.Context) ([]unstructured.Unstructured, 
 func (s *fakeScheduleStore) Get(_ context.Context, name string) (*unstructured.Unstructured, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.nreads++
 	if s.failGet {
 		return nil, errors.New("unreadable")
 	}
@@ -61,23 +69,54 @@ func (s *fakeScheduleStore) Get(_ context.Context, name string) (*unstructured.U
 	return u.DeepCopy(), nil
 }
 
+// errConflict is the API server's answer to a stale resourceVersion or a
+// UID that no longer names the object.
+var errConflict = apierrors.NewConflict(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, "", errors.New("the object has been modified"))
+
+// Update holds u's resourceVersion against the stored one, as the API
+// server does, and bumps it on success.
 func (s *fakeScheduleStore) Update(_ context.Context, u *unstructured.Unstructured) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.updateErr != nil {
 		return s.updateErr
 	}
-	s.items[u.GetName()] = u.DeepCopy()
+	cur, ok := s.items[u.GetName()]
+	if !ok || u.GetResourceVersion() == "" || u.GetResourceVersion() != cur.GetResourceVersion() {
+		return errConflict
+	}
+	next := u.DeepCopy()
+	next.SetResourceVersion(bumpVersion(cur.GetResourceVersion()))
+	s.items[u.GetName()] = next
 	s.writes = append(s.writes, "update "+u.GetName())
 	return nil
 }
 
-func (s *fakeScheduleStore) Delete(_ context.Context, name string, _ types.UID, _ string) error {
+// Delete holds the preconditions: a uid or resourceVersion that isn't the
+// stored one is a conflict, and an empty one is refused here so a caller
+// that drops its preconditions fails a test.
+func (s *fakeScheduleStore) Delete(_ context.Context, name string, uid types.UID, resourceVersion string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	cur, ok := s.items[name]
+	if !ok || uid == "" || resourceVersion == "" || uid != cur.GetUID() || resourceVersion != cur.GetResourceVersion() {
+		return errConflict
+	}
 	delete(s.items, name)
 	s.writes = append(s.writes, "delete "+name)
 	return nil
+}
+
+func (s *fakeScheduleStore) reads() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nreads
+}
+
+func bumpVersion(v string) string {
+	n := 0
+	_, _ = fmt.Sscan(v, &n)
+	return fmt.Sprint(n + 1)
 }
 
 func (s *fakeScheduleStore) written() []string {
@@ -150,14 +189,14 @@ func TestScheduleAsk_ActsOnTheRequestersOwnScheduleAlone(t *testing.T) {
 		strings.Contains(string(ans.Result), "theirs") || strings.Contains(string(ans.Result), "builtin") || strings.Contains(string(ans.Result), "nobodys") {
 		t.Fatalf("list = %+v (%s), want only mine", ans, ans.Result)
 	}
-	for _, action := range []string{"get", "history", "pause", "resume", "run"} {
+	for _, action := range []string{"get", "history", "pause", "resume"} {
 		if ans := r.call(t, r.pod, action, "mine"); ans.Code != lib.ScheduleCodeOK {
 			t.Errorf("%s mine = %+v, want ok", action, ans)
 		}
 	}
 	got, _ := r.store.Get(context.Background(), "mine")
-	if tok := got.GetAnnotations()[agentScheduleRunNowAnnotation]; tok == "" {
-		t.Error("run set no run-now token")
+	if tok := got.GetAnnotations()[agentScheduleRunNowAnnotation]; tok != "" {
+		t.Error("a served action set a run-now token")
 	}
 	if suspend, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); suspend {
 		t.Error("resume left the schedule suspended")
@@ -166,7 +205,7 @@ func TestScheduleAsk_ActsOnTheRequestersOwnScheduleAlone(t *testing.T) {
 		t.Error("a write changed the creator annotation")
 	}
 	for _, name := range []string{"theirs", "builtin", "nobodys", "missing"} {
-		for _, action := range []string{"get", "history", "pause", "resume", "run", "delete"} {
+		for _, action := range []string{"get", "history", "pause", "resume", "delete"} {
 			if ans := r.call(t, r.pod, action, name); ans.Code != lib.ScheduleCodeNotFound || ans.Text != scheduleNotYoursText {
 				t.Errorf("%s %s = %+v, want the one not-yours answer", action, name, ans)
 			}
@@ -390,15 +429,345 @@ func TestScheduleAsk_AnsweredOnAScheduleReplySubjectAlone(t *testing.T) {
 	}
 }
 
-// The creator admission policy refuses the writer a run-now on a schedule
-// that names a creator; the answer says run isn't enabled yet.
-func TestScheduleAsk_ARunAdmissionRefusesSaysRunIsNotEnabled(t *testing.T) {
+// Run is refused in code until the run-now exemption (#9233), before any
+// read or write, whether or not a creator policy is in place to refuse it.
+func TestScheduleAsk_RunIsRefusedAndWritesNothing(t *testing.T) {
 	t.Parallel()
 	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
-	r := startScheduleRig(t, "discord:g1/t-sched-run-denied", "chat-otter-0208", schedule("mine", &mine, false))
-	r.store.updateErr = apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, "mine", errors.New("denied by the creator policy"))
-	ans := r.call(t, r.pod, "run", "mine")
-	if ans.Code != lib.ScheduleCodeNotAvailable || ans.Text != scheduleRunNotEnabledText {
-		t.Fatalf("= %+v, want run not enabled", ans)
+	r := startScheduleRig(t, "discord:g1/t-sched-run-refused", "chat-otter-0208", schedule("mine", &mine, false))
+	for _, name := range []string{"mine", "theirs", ""} {
+		ans := r.call(t, r.pod, "run", name)
+		if ans.Code != lib.ScheduleCodeNotAvailable || ans.Text != scheduleRunNotEnabledText {
+			t.Fatalf("run %q = %+v, want run not enabled", name, ans)
+		}
+	}
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("run wrote %v", w)
+	}
+	if n := r.store.reads(); n != 0 {
+		t.Fatalf("run read the store %d times", n)
+	}
+}
+
+// taskCredRig is a gateway trusting a task-signing key, with a person's live
+// task on pod (the registry holds it with its requester), and a claims-only
+// task credential for it as the dispatcher mints one.
+type taskCredRig struct {
+	*scheduleRig
+	signer taskcred.Claims
+	kp     interface {
+		PublicKey() (string, error)
+	}
+	mint func(t *testing.T, c taskcred.Claims) string
+}
+
+func startTaskCredScheduleRig(t *testing.T, key, pod string, items ...*unstructured.Unstructured) *taskCredRig {
+	t.Helper()
+	kp, err := taskcred.NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := kp.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := startCredRig(t, func(cfg *Config) { cfg.TaskSigningPublicKeys = []string{pub} })
+	rec := c.liveSessionRecord(t, key, pod)
+	taskID, _ := c.submitTurn(t, rec, humanSessionTurn())
+	store := newFakeScheduleStore(items...)
+	c.g.scheduleStore = store
+	claims := taskcred.Claims{
+		Task: taskID, Profile: "chat", Tier: "read", Pod: pod, PodUID: credPodUID,
+		Audience: taskcred.AudienceCredentialProxy, Expires: time.Now().Add(10 * time.Minute),
+		Requester: &taskcred.Requester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}, Interactive: true,
+	}
+	mint := func(t *testing.T, c taskcred.Claims) string {
+		t.Helper()
+		tok, err := taskcred.Mint(kp, c)
+		if err != nil {
+			t.Fatalf("Mint: %v", err)
+		}
+		return tok
+	}
+	r := &scheduleRig{credRig: c, key: key, pod: pod, task: taskID, claims: claims, store: store}
+	r.token = mint(t, claims)
+	return &taskCredRig{scheduleRig: r, signer: claims, kp: kp, mint: mint}
+}
+
+// A dispatcher's claims-only task credential is served only while its task
+// is live in the gateway's own records, for its own requester and pod.
+func TestScheduleAsk_ATaskCredentialIsServedOnlyForItsLiveTask(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startTaskCredScheduleRig(t, "discord:g1/t-sched-task-live", "chat-otter-0301", schedule("mine", &mine, false))
+	if ans := r.call(t, r.pod, "pause", "mine"); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("a live task's credential = %+v, want ok", ans)
+	}
+
+	for _, c := range []struct {
+		name   string
+		change func(*SessionRecord, string)
+	}{
+		{"terminal", func(rec *SessionRecord, task string) {
+			for i := range rec.Tasks {
+				if rec.Tasks[i].ID == task {
+					rec.Tasks[i].TerminalObserved = true
+				}
+			}
+		}},
+		{"canceled", func(rec *SessionRecord, task string) {
+			for i := range rec.Tasks {
+				if rec.Tasks[i].ID == task {
+					rec.Tasks[i].Canceled = true
+				}
+			}
+		}},
+		{"another requester", func(rec *SessionRecord, task string) {
+			for i := range rec.Tasks {
+				if rec.Tasks[i].ID == task {
+					rec.Tasks[i].Requester = &otherRequester
+				}
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			r := startTaskCredScheduleRig(t, "discord:g1/t-sched-task-"+strings.ReplaceAll(c.name, " ", "-"), "chat-otter-0302", schedule("mine", &mine, false))
+			rec, err := r.g.reg.Get(context.Background(), r.key)
+			if err != nil || rec == nil {
+				t.Fatalf("record %+v %v", rec, err)
+			}
+			c.change(rec, r.task)
+			if err := r.g.reg.Put(context.Background(), rec); err != nil {
+				t.Fatal(err)
+			}
+			if ans := r.call(t, r.pod, "pause", "mine"); ans.Code != lib.ScheduleCodeRefused {
+				t.Fatalf("= %+v, want refused", ans)
+			}
+			if w := r.store.written(); len(w) != 0 {
+				t.Fatalf("a refused ask wrote %v", w)
+			}
+		})
+	}
+
+	t.Run("unknown task", func(t *testing.T) {
+		t.Parallel()
+		r := startTaskCredScheduleRig(t, "discord:g1/t-sched-task-unknown", "chat-otter-0303", schedule("mine", &mine, false))
+		c := r.signer
+		c.Task = "task-nobody-knows"
+		r.token = r.mint(t, c)
+		if ans := r.call(t, r.pod, "pause", "mine"); ans.Code != lib.ScheduleCodeRefused {
+			t.Fatalf("= %+v, want refused", ans)
+		}
+	})
+	t.Run("another pod", func(t *testing.T) {
+		t.Parallel()
+		r := startTaskCredScheduleRig(t, "discord:g1/t-sched-task-pod", "chat-otter-0304", schedule("mine", &mine, false))
+		if ans := r.call(t, "chat-otter-9998", "pause", "mine"); ans.Code != lib.ScheduleCodeRefused {
+			t.Fatalf("= %+v, want refused", ans)
+		}
+	})
+	t.Run("signed by a key the gateway doesn't trust", func(t *testing.T) {
+		t.Parallel()
+		r := startTaskCredScheduleRig(t, "discord:g1/t-sched-task-key", "chat-otter-0305", schedule("mine", &mine, false))
+		other, err := taskcred.NewSigningKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, err := taskcred.Mint(other, r.signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.token = tok
+		if ans := r.call(t, r.pod, "pause", "mine"); ans.Code != lib.ScheduleCodeRefused {
+			t.Fatalf("= %+v, want refused", ans)
+		}
+	})
+	t.Run("the session key presented as a task key", func(t *testing.T) {
+		t.Parallel()
+		r := startTaskCredScheduleRig(t, "discord:g1/t-sched-task-sesskey", "chat-otter-0306", schedule("mine", &mine, false))
+		seed, err := os.ReadFile(r.seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		skp, err := taskcred.ParseSigningKey(bytes.TrimSpace(seed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tok, err := taskcred.Mint(skp, r.signer); err == nil {
+			r.token = tok
+			if ans := r.call(t, r.pod, "pause", "mine"); ans.Code == lib.ScheduleCodeOK {
+				t.Fatalf("a task-shaped credential signed with the session key was served: %+v", ans)
+			}
+		}
+	})
+}
+
+// With the run claims' switch off the gateway serves nothing, whatever the
+// credential.
+func TestScheduleAsk_TheRunClaimsSwitchOffServesNothing(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-switch", "chat-otter-0209", schedule("mine", &mine, false))
+	r.g.cfg.MintRunClaims = false
+	if ans := r.call(t, r.pod, "pause", "mine"); ans.Code != lib.ScheduleCodeNotAvailable {
+		t.Fatalf("switch off = %+v, want not available", ans)
+	}
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("switch off wrote %v", w)
+	}
+}
+
+// A session credential is served only for the record's active turn and its
+// own session pod.
+func TestScheduleAsk_ASessionCredentialNeedsItsActiveTurnAndItsPod(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	for name, change := range map[string]func(*SessionRecord){
+		"another active turn": func(rec *SessionRecord) { rec.ActiveTask.TaskID = "task-another-turn" },
+		"another session pod": func(rec *SessionRecord) { rec.PodName = "chat-otter-0888" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := startScheduleRig(t, "discord:g1/t-sched-active-"+strings.ReplaceAll(name, " ", "-"), "chat-otter-0210", schedule("mine", &mine, false))
+			rec, err := r.g.reg.Get(context.Background(), r.key)
+			if err != nil || rec == nil || rec.ActiveTask == nil {
+				t.Fatalf("record %+v %v", rec, err)
+			}
+			change(rec)
+			if err := r.g.reg.Put(context.Background(), rec); err != nil {
+				t.Fatal(err)
+			}
+			if ans := r.call(t, r.pod, "pause", "mine"); ans.Code != lib.ScheduleCodeRefused {
+				t.Fatalf("= %+v, want refused", ans)
+			}
+		})
+	}
+}
+
+// Either built-in mark alone keeps a schedule out of a person's reach.
+func TestScheduleIsBuiltin_EitherMarkAlone(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	labelOnly := schedule("label-only", &mine, false)
+	labelOnly.SetLabels(map[string]string{agentScheduleOriginLabel: lib.TriggerOriginBuiltin})
+	ownerOnly := schedule("owner-only", &mine, false)
+	ctrl := true
+	ownerOnly.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: agentScheduleOwnerAPIGroup + "/v1alpha1", Kind: agentScheduleOwnerKind, Name: "pa", UID: "pa", Controller: &ctrl}})
+	for _, u := range []*unstructured.Unstructured{labelOnly, ownerOnly} {
+		if !scheduleIsBuiltin(u) {
+			t.Errorf("%s isn't read as built-in", u.GetName())
+		}
+		if scheduleOwnedBy(u, mine) {
+			t.Errorf("%s is read as the person's own", u.GetName())
+		}
+	}
+	if scheduleIsBuiltin(schedule("user", &mine, false)) {
+		t.Error("a plain user schedule is read as built-in")
+	}
+}
+
+// Pause and delete carry the schedule as read: a change in between (a newer
+// resourceVersion, or a schedule deleted and created again under the name)
+// makes the write fail rather than land on the newer object.
+func TestScheduleAsk_AWriteOnAScheduleThatChangedFails(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-stale", "chat-otter-0211", schedule("mine", &mine, false))
+	ctx := context.Background()
+
+	// The store answers Get with the schedule as read, then a writer bumps it.
+	store := &raceStore{fakeScheduleStore: r.store}
+	r.g.scheduleStore = store
+	for _, action := range []string{"pause", "delete"} {
+		store.bumpAfterGet = true
+		if ans := r.call(t, r.pod, action, "mine"); ans.Code == lib.ScheduleCodeOK {
+			t.Errorf("%s on a schedule that changed after it was read = %+v, want refused", action, ans)
+		}
+	}
+	// Recreated under the same name: another uid.
+	store.bumpAfterGet = false
+	store.recreateAfterGet = true
+	if ans := r.call(t, r.pod, "delete", "mine"); ans.Code == lib.ScheduleCodeOK {
+		t.Errorf("delete of a schedule recreated after it was read = %+v, want refused", ans)
+	}
+	if u, _ := r.store.Get(ctx, "mine"); u == nil {
+		t.Fatal("the newer schedule was deleted")
+	}
+}
+
+// raceStore changes the stored schedule right after a Get returns it.
+type raceStore struct {
+	*fakeScheduleStore
+	bumpAfterGet, recreateAfterGet bool
+}
+
+func (s *raceStore) Get(ctx context.Context, name string) (*unstructured.Unstructured, error) {
+	u, err := s.fakeScheduleStore.Get(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.items[name]
+	switch {
+	case s.bumpAfterGet:
+		cur.SetResourceVersion(bumpVersion(cur.GetResourceVersion()))
+	case s.recreateAfterGet:
+		cur.SetUID(types.UID(string(cur.GetUID()) + "-again"))
+	}
+	return u, nil
+}
+
+// The store the gateway writes through deletes with both preconditions, so
+// the API server refuses a delete of a schedule that changed after it was read.
+func TestDynamicScheduleStore_DeleteCarriesUIDAndResourceVersion(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	u := schedule("mine", &mine, false)
+	scheme := runtime.NewScheme()
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme,
+		map[schema.GroupVersionResource]string{agentScheduleGVR: "AgentScheduleList"}, u)
+	store := newDynamicScheduleStore(client, "ns")
+	if err := store.Delete(context.Background(), "mine", "uid-mine", "1"); err != nil {
+		t.Fatal(err)
+	}
+	var del k8stesting.DeleteActionImpl
+	found := false
+	for _, a := range client.Actions() {
+		if d, ok := a.(k8stesting.DeleteActionImpl); ok {
+			del, found = d, true
+		}
+	}
+	if !found {
+		t.Fatal("no delete was sent")
+	}
+	p := del.GetDeleteOptions().Preconditions
+	if p == nil || p.UID == nil || *p.UID != "uid-mine" || p.ResourceVersion == nil || *p.ResourceVersion != "1" {
+		t.Fatalf("delete preconditions = %+v, want the uid and resourceVersion as read", p)
+	}
+}
+
+// The session-signing public key is derived once per version of the seed
+// file, and again after the file is swapped.
+func TestSessionPubCache_DerivesOncePerSeedVersion(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "seed")
+	first := writeSessionSeed(t, path)
+	var c sessionPubCache
+	for i := 0; i < 3; i++ {
+		got, err := c.get(path)
+		if err != nil || got != first {
+			t.Fatalf("get = %q, %v; want %q", got, err, first)
+		}
+	}
+	// A rotated seed (a new file, a later modification time) gives the new key.
+	cachedMod := c.modTime
+	second := writeSessionSeed(t, path)
+	if err := os.Chtimes(path, cachedMod.Add(time.Second), cachedMod.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.get(path); err != nil || got != second {
+		t.Fatalf("after a rotation get = %q, %v; want the new key %q", got, err, second)
 	}
 }

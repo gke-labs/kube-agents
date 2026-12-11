@@ -3,8 +3,6 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,10 +10,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -329,7 +327,7 @@ func (g *Gateway) verifyScheduleCredential(token string, now time.Time) (taskcre
 	}
 	var errs []error
 	if g.cfg.SessionSigningSeedFile != "" {
-		pub, err := sessionSigningPublic(g.cfg.SessionSigningSeedFile)
+		pub, err := g.schedulePub.get(g.cfg.SessionSigningSeedFile)
 		if err == nil {
 			var keys taskcred.SessionKeys
 			if keys, err = taskcred.ParseSessionKeys(pub); err == nil {
@@ -352,6 +350,36 @@ func (g *Gateway) verifyScheduleCredential(token string, now time.Time) (taskcre
 		return taskcred.Claims{}, false, errors.New("this gateway holds no key that verifies a schedule tool credential")
 	}
 	return taskcred.Claims{}, false, errors.Join(errs...)
+}
+
+// sessionPubCache holds the session-signing seed's public half, so an ask
+// doesn't read and parse the private seed each time. It's derived again only
+// when the seed file changes (its modification time or size), since the
+// kubelet swaps the file when the Secret rotates.
+type sessionPubCache struct {
+	mu      sync.Mutex
+	path    string
+	modTime time.Time
+	size    int64
+	pub     string
+}
+
+func (c *sessionPubCache) get(path string) (string, error) {
+	fi, err := os.Stat(filepath.Clean(path))
+	if err != nil {
+		return "", fmt.Errorf("%s: stat the session-signing seed: %w", EnvSessionSigningSeedFile, err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pub != "" && c.path == path && c.modTime.Equal(fi.ModTime()) && c.size == fi.Size() {
+		return c.pub, nil
+	}
+	pub, err := sessionSigningPublic(path)
+	if err != nil {
+		return "", err
+	}
+	c.path, c.modTime, c.size, c.pub = path, fi.ModTime(), fi.Size(), pub
+	return pub, nil
 }
 
 // sessionSigningPublic is the public half of the session-signing seed at
@@ -440,6 +468,13 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 	switch action {
 	case scheduleActionCreate, scheduleActionUpdate:
 		return scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, scheduleConfirmNotAvailableText)
+	case scheduleActionRun:
+		// The creator admission policy holds a run-now on a schedule that
+		// names a creator to the operator and an admin, and has no exemption
+		// for this writer until #9233. Refused here, before any read or write,
+		// so the answer never depends on whether a policy happens to be in
+		// place to refuse it.
+		return scheduleRefused(lib.ScheduleCodeNotAvailable, scheduleRunNotEnabledText)
 	case scheduleActionList:
 		items, err := g.scheduleStore.List(ctx)
 		if err != nil {
@@ -453,7 +488,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		}
 		sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
 		return scheduleOK(fmt.Sprintf("%d schedule(s) of yours", len(out)), out)
-	case scheduleActionGet, scheduleActionHistory, scheduleActionPause, scheduleActionResume, scheduleActionDelete, scheduleActionRun:
+	case scheduleActionGet, scheduleActionHistory, scheduleActionPause, scheduleActionResume, scheduleActionDelete:
 	default:
 		return scheduleRefused(lib.ScheduleCodeInvalid, fmt.Sprintf("unknown action %q", action))
 	}
@@ -485,35 +520,7 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be changed; it may have changed, so look again")
 		}
 		return scheduleOK(map[bool]string{true: "paused", false: "resumed"}[suspend], summarize(u, false, false))
-	default: // run
-		token, err := randomRunNowToken()
-		if err != nil {
-			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the run could not be started")
-		}
-		a := u.GetAnnotations()
-		if a == nil {
-			a = map[string]string{}
-		}
-		a[agentScheduleRunNowAnnotation] = token
-		u.SetAnnotations(a)
-		if err := g.scheduleStore.Update(ctx, u); err != nil {
-			if apierrors.IsForbidden(err) {
-				// The creator admission policy holds a run-now on a
-				// schedule that names a creator to the operator and an
-				// admin; it has no exemption for this writer yet.
-				return scheduleRefused(lib.ScheduleCodeNotAvailable, scheduleRunNotEnabledText)
-			}
-			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the run could not be started; the schedule may have changed, so look again")
-		}
-		return scheduleOK("a run was asked for", map[string]string{"name": u.GetName(), "runNow": token})
+	default:
+		return scheduleRefused(lib.ScheduleCodeInvalid, fmt.Sprintf("unknown action %q", action))
 	}
-}
-
-// randomRunNowToken is a run-now annotation's value: 64 random bits, hex.
-func randomRunNowToken() (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
 }
