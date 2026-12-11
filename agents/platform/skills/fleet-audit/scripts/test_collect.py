@@ -21570,6 +21570,59 @@ class HeavyListCallerRequestsTest(unittest.TestCase):
         (hit,) = collect.check_heavy_list_caller(context)
         self.assertEqual((hit["namespace"], hit["object"]), ("kubeagents-system", "Deployment/platform-agent"))
 
+    def step_two(self, entries, pods, workloads):
+        """The step-two read over `entries`, with a pod lookup answering `pods`
+        and the audit's `workloads`; returns the check's hits."""
+
+        def run(argv, **kwargs):
+            if argv[1:3] == ["logging", "read"]:
+                return Run(argv, 0, json.dumps(entries), "", 0.01)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return Run(argv, 0, json.dumps({"items": pods}), "", 0.01)
+            return Run(argv, 1, "", "unexpected", 0.01)
+
+        context, commands = {}, {collect.HEAVY_LIST_CALLER_SLUG: None}
+        with mock.patch.object(collect, "_logging_reads_module", return_value=None), mock.patch.object(
+            collect, "paged_dump", _PAGED_DUMP.temp_original
+        ):
+            collect._collect_heavy_list_callers(self.cluster(), Path("/k"), context, commands, run=run, workloads=workloads)
+        return collect.check_heavy_list_caller(context)
+
+    def test_a_helm_managed_lister_names_its_release_as_its_reconciler(self):
+        # A manual fix on a workload a Helm release renders is undone by the
+        # next sync unless the finding says the release owns it.
+        managed = deployment("heavy-lister", ns="lister-test")
+        managed["metadata"]["annotations"] = {
+            "meta.helm.sh/release-name": "inventory",
+            "meta.helm.sh/release-namespace": "lister-test",
+        }
+        (hit,) = self.step_two(
+            httplog_entries((HTTPLOG_LISTER_CONFIGMAPS, self.AT)),
+            [lister_pod()],
+            collect.normalize_workloads(dump_of(managed)),
+        )
+        self.assertEqual(hit["object"], "Deployment/heavy-lister")
+        self.assertEqual(hit["reconciler"], "the Helm release `inventory` in lister-test")
+        self.assertEqual(hit["release"]["name"], "inventory")
+
+    def test_a_caller_of_many_types_on_a_cut_off_read_keeps_the_lower_bound_note_within_the_report_clip(self):
+        # Twelve types at the threshold from one outside caller, on a read that
+        # reached its line limit: the report clips each excerpt, and the note
+        # that the counts are a lower bound must survive the clip.
+        types_listed = [f"widgets{i}.example{i}.dev" for i in range(12)]
+        lines = [
+            HTTPLOG_OUTSIDE.replace("/apis/apps/v1/deployments", f"/apis/example{i}.dev/v1/widgets{i}")
+            for i in range(12)
+        ]
+        entries = httplog_entries(*[(line, self.AT) for line in lines])
+        filler = HTTPLOG_OUTSIDE.replace("verb=\"LIST\"", "verb=\"GET\"").replace("deployments?", "deployments/one?")
+        entries += httplog_entries((filler, collect.HEAVY_LIST_LOG_LIMIT - len(entries)))
+        (hit,) = self.step_two(entries, [], self.LISTER_WORKLOADS)
+        self.assertEqual(hit["object"], "caller at 34.10.20.30")
+        self.assertLessEqual(len(hit["excerpt"]), audit_report.MAX_EXCERPT_CHARS)
+        self.assertIn("lower bound", audit_report.clip_text(hit["excerpt"], audit_report.MAX_EXCERPT_CHARS))
+        self.assertTrue(any(t in hit["excerpt"] for t in types_listed))
+
     def test_a_failed_log_read_leaves_the_check_undetermined(self):
         def run(argv, **kwargs):
             return Run(argv, 1, "", "PERMISSION_DENIED", 0.01)
