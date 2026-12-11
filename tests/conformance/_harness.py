@@ -304,6 +304,17 @@ SOURCES: dict[str, Source] = {
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
     ),
+    # C3 reads the AgentProfile CRD's rule holding the chart's helper
+    # profiles to scriptsOnly when they list unattended, in the generated CRD
+    # and the chart's copy.
+    "agentprofile_crd": Source(
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
+    ),
+    "chart_agentprofile_crd": Source(
+        "charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
+    ),
     # C1 reads the guard on the hindsight-postgresql NetworkPolicy, the only
     # thing between a passwordless Postgres and the namespace. The template
     # carries multi-line Helm comments, which helm_documents() cannot read, so
@@ -787,6 +798,18 @@ SOURCES: dict[str, Source] = {
             "a2aBusUserEnv",
             "a2aAgentBusUser",
             "a2aBridgeUser",
+        ),
+    ),
+    # The broker's one bus identity is built in its own file too: the session
+    # revocation process and the schedule relay (cron epic #4685, piece 4)
+    # share it, since the callout allows one identity per ServiceAccount.
+    "a2a_session_revocations": Source(
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        (
+            "func sessionRevocationsIdentity(",
+            "a2aSessionRevocationsUser",
+            "a2aScheduleAskWildcard",
+            "a2aScheduleReplyWildcard",
         ),
     ),
     # The AgentProfile dispatcher's identity is built in its own file, from the

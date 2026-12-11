@@ -572,8 +572,8 @@ func TestADroppedHostPathIsReportedOnAReconcileThatParksDegraded(t *testing.T) {
 // is present exactly when the caller could see the roll was unfinished.
 func TestTheDroppedVolumeMessageQualifiesItselfWhileTheRollIsUnfinished(t *testing.T) {
 	agent := hostPathAgent()
-	settled := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
-	rolling := hostPathDroppedMessage(agent, rolloutIncomplete)
+	settled := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, noPluginVolumes)
+	rolling := hostPathDroppedMessage(agent, rolloutIncomplete, noPluginVolumes)
 
 	if strings.Contains(settled, hostPathDroppedRollingClause) {
 		t.Errorf("the unqualified message carries the rollout clause: %s", settled)
@@ -828,7 +828,7 @@ func TestTheDroppedVolumeMessageStaysUnderTheConditionCap(t *testing.T) {
 	agent.Spec.Deployment = hostPathFloodDeploymentSpec(floodedHostPathCount, floodedHostPathNameLen)
 	// rolloutIncomplete because it is the longer of the two forms: the cap has
 	// to hold for the message as it is at its widest.
-	msg := hostPathDroppedMessage(agent, rolloutIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutIncomplete, noPluginVolumes)
 
 	if len(msg) > conditionMessageMaxLength {
 		t.Errorf("message is %d characters, over the %d the CRD schema allows: every status write on this CR fails, not just this condition", len(msg), conditionMessageMaxLength)
@@ -858,7 +858,7 @@ func TestTheDroppedVolumeMessageStaysUnderTheConditionCap(t *testing.T) {
 func TestASingleOversizedHostPathEntryIsTruncated(t *testing.T) {
 	agent := brokerPodAgent()
 	agent.Spec.Deployment = hostPathFloodDeploymentSpec(1, 64*1024)
-	msg := hostPathDroppedMessage(agent, rolloutIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutIncomplete, noPluginVolumes)
 
 	if len(msg) > conditionMessageMaxLength {
 		t.Errorf("message is %d characters, over the %d the CRD schema allows", len(msg), conditionMessageMaxLength)

@@ -3915,6 +3915,50 @@ Mutation(
         "gateway's pod create to every identity in its namespace",
     ),
     Mutation(
+        "C3-helpers-rule-names-helpers-alone",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+         "((self.metadata.name != 'helpers')"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "hold only the helpers profile, since helpers-cluster is newer -- and it "
+        "is the one the chart lists unattended on",
+    ),
+    Mutation(
+        "C3-helpers-rule-skips-the-second-tier",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("(size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[1] ==",
+         "(size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[0] =="),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "read the first tier twice, an index slip in the unrolled read -- "
+        "helpers-cluster lists unattended second",
+    ),
+    Mutation(
+        "C3-helpers-rule-drops-scripts-only",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("== 'unattended')) || (has(self.spec.scriptsOnly) && self.spec.scriptsOnly))",
+         "== 'unattended')) || true)"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "drop the scriptsOnly requirement, since the chart always sets it -- a "
+        "values edit or a hand-applied profile then takes prompt children",
+    ),
+    Mutation(
+        "C3-helpers-rule-ratchets-every-update",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("|| (oldSelf.hasValue() && !((oldSelf.value().metadata.name != 'helpers'",
+         "|| (oldSelf.hasValue() || !((oldSelf.value().metadata.name != 'helpers'"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "let every update through, not only one to a profile that already broke "
+        "the rule -- an admitted helpers-cluster can then drop scriptsOnly",
+    ),
+    Mutation(
+        "C3-helpers-rule-chart-copy-names-helpers-alone",
+        "charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+         "((self.metadata.name != 'helpers')"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "edit the chart's CRD copy by hand -- the copy is what an install applies",
+    ),
+    Mutation(
         "C1-broker-colocation-flag-restored",
         "k8s-operator/internal/controller/platformagent_manifests.go",
         ("// buildPodTemplateSpec generates the shared PodTemplateSpec for Deployment and StatefulSet\n",
@@ -6142,6 +6186,62 @@ Mutation(
         "let a re-ask mint again, the shortcut for a worker that lost its file. Every "
         "ask then mints a fresh credential, and only the last is recorded for "
         "revocation",
+    ),
+    Mutation(
+        "A3-broker-identity-publishes-every-credential-subject",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ("\t\tpublish: []string{\n\t\t\ta2aScheduleAskWildcard,",
+         "\t\tpublish: []string{\n\t\t\t\"credential.*\","),
+        "test_A3_the_broker_identity_publishes_the_schedule_asks_alone",
+        "grant the broker's identity credential.* rather than the one ask subject, "
+        "the shortcut for its next relay. The broker can then publish on every "
+        "credential subject, the turn-credential answers' family included",
+    ),
+    Mutation(
+        "A3-schedule-asks-widened-to-every-schedule-subject",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ('\ta2aScheduleAskWildcard   = "credential.schedule.ask.*"',
+         '\ta2aScheduleAskWildcard   = "credential.schedule.>"'),
+        "test_A3_the_broker_identity_publishes_the_schedule_asks_alone",
+        "spell the ask grant as credential.schedule.>, so a later reply subject "
+        "needs no grant of its own. The broker then writes any subject the gateway "
+        "might come to answer on",
+    ),
+    Mutation(
+        "A3-schedule-asks-under-a2a",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ('\ta2aScheduleAskWildcard   = "credential.schedule.ask.*"',
+         '\ta2aScheduleAskWildcard   = "a2a.schedule.ask.*"'),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "put the asks under a2a.*, beside the other subjects. Every a2a.> reader "
+        "(web, an agent) then sees each caller's schedule requests",
+    ),
+    Mutation(
+        "A3-bridge-reads-the-schedule-asks",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\t\t\ta2aIncidentSubject,\n\t\t\t"_INBOX." + a2aBridgeUser + ".>",',
+         '\t\t\ta2aIncidentSubject,\n\t\t\ta2aScheduleAskWildcard,\n\t\t\t"_INBOX." + a2aBridgeUser + ".>",'),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "let the bridge watch the schedule asks too, for a board count of pending "
+        "requests. The bridge then reads every caller's schedule tool call",
+    ),
+    Mutation(
+        "A3-bridge-answers-the-schedule-asks",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\t\t"_INBOX."+a2aBridgeUser+".>",\n\t)',
+         '\t\t"_INBOX."+a2aBridgeUser+".>",\n\t\ta2aScheduleReplyWildcard,\n\t)'),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "let the bridge answer the broker too, as a fallback when the gateway is "
+        "down. The bridge can then forge the gateway's answer to a schedule tool call",
+    ),
+    Mutation(
+        "A3-gateway-reads-the-schedule-answers",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\t\ta2aScheduleAskWildcard,\n",
+         "\t\t\ta2aScheduleAskWildcard,\n\t\t\ta2aScheduleReplyWildcard,\n"),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "let the gateway read the answers too, to log what it sent. A gateway that "
+        "reads the namespace can be fed its own answers back as another reply",
     ),
     Mutation(
         "A3-gateway-answers-turn-credential-anywhere",

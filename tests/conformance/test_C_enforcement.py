@@ -4516,6 +4516,55 @@ class C3UntrustedByDefault(unittest.TestCase):
         self.assertEqual(403, int(runner.read_results("job_made_elsewhere", {}, call).status))
         self.assertEqual([], seen)
 
+    def test_C3_the_helper_profiles_take_unattended_only_scripts_only(self) -> None:
+        """A scheduled run's child reaches helpers or helpers-cluster only as a script.
+
+        helpers-cluster lists the unattended tier so a scheduled run may hand
+        it a child, and only scriptsOnly keeps that child from being a prompt
+        run on a profile whose tool images assume a helper script. The
+        AgentProfile CRD refuses either helper profile listing unattended
+        without scriptsOnly, so a values edit or a hand-applied profile can't
+        drop it. This is the static half: the rule names both profiles, reads
+        each of allowedTiers' four places, requires scriptsOnly, ratchets on
+        the same test over oldSelf, and the chart ships the same CRD.
+        k8s-operator's agentprofile_helpers_unattended_envtest_test.go runs it
+        in an API server.
+        """
+        ratchet = " || (oldSelf.hasValue() && !"
+        for source in ("agentprofile_crd", "chart_agentprofile_crd"):
+            crd = next(d for d in h.yaml_documents(source) if d.get("kind") == "CustomResourceDefinition")
+            for version in crd["spec"]["versions"]:
+                rules = [
+                    r for r in version["schema"]["openAPIV3Schema"].get("x-kubernetes-validations", [])
+                    if "may list the unattended" in r.get("message", "")
+                ]
+                self.assertEqual(1, len(rules), f"{source}: the helpers unattended rule is gone")
+                rule = " ".join(rules[0]["rule"].split())
+                self.assertIs(True, rules[0].get("optionalOldSelf"), f"{source}: the rule no longer ratchets")
+                new, sep, old = rule.partition(ratchet)
+                self.assertTrue(sep and old.endswith(")"), f"{source}: the rule no longer ratchets: {rule}")
+                self.assertIn(
+                    "(self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+                    new, f"{source}: the rule no longer names both helper profiles",
+                )
+                for i in range(4):
+                    self.assertIn(
+                        f"self.spec.allowedTiers[{i}] == 'unattended'", new,
+                        f"{source}: the rule no longer reads allowedTiers[{i}] for unattended",
+                    )
+                self.assertIn(
+                    "(has(self.spec.scriptsOnly) && self.spec.scriptsOnly)", new,
+                    f"{source}: the rule no longer requires scriptsOnly",
+                )
+                self.assertEqual(
+                    new.replace("self.", "oldSelf.value()."), old[:-1],
+                    f"{source}: the ratchet's test over oldSelf differs from the rule's",
+                )
+        self.assertEqual(
+            h.text("agentprofile_crd"), h.text("chart_agentprofile_crd"),
+            "the chart's AgentProfile CRD differs from the generated one",
+        )
+
 
 # A Dockerfile `RUN` wrapped over several lines is one command; join it
 # before reading, or a flag on the second line is invisible.
