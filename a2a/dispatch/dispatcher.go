@@ -1524,19 +1524,16 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 	return natsToken, proxyToken, nil
 }
 
-// repoReadTier is the one tier a repository-read credential is minted at
-// (#8290): the built-in read tier, never an unattended-mode one.
-const repoReadTier = "read"
-
 // repoReadTask reports whether h gets a repository-read credential-proxy
 // token (#8290, taskcred.Claims.RepoReadOnly): its profile set
-// spec.repositoryReads, and the task runs at the built-in read tier (not in
-// unattended mode), naming no cluster and no trigger. A child qualifies as a
-// top-level task does: the profile's opt-in is what grants it, and the
-// credential is the task's own. It is checked before claimsOnlyTurn, which
-// an opted-in profile's interactive turn would otherwise take.
+// spec.repositoryReads, and the task runs at the built-in read tier
+// (capability.TierRead, never in unattended mode), naming no cluster and no
+// trigger. A child qualifies as a top-level task does: the profile's opt-in
+// is what grants it, and the credential is the task's own. It is checked
+// before claimsOnlyTurn, which an opted-in profile's interactive turn would
+// otherwise take.
 func repoReadTask(h *holding) bool {
-	return h.repositoryReads && h.tier == repoReadTier && !h.unattended &&
+	return h.repositoryReads && h.tier == string(capability.TierRead) && !h.unattended &&
 		h.cluster == nil && h.trigger == nil
 }
 

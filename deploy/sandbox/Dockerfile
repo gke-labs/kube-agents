@@ -223,6 +223,18 @@ ARG HELM_VERSION=3.22.2
 ARG HELM_SHA256_AMD64=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
 ARG HELM_SHA256_ARM64=1206981b10ab2ec836a94c9b9041712baf465d58bf89841d57366d4e04c80e7d
 COPY --from=yq-builder --chmod=0755 /out/yq /usr/local/bin/yq
+COPY --from=yq-source --chmod=0644 /src/yq/LICENSE /usr/share/licenses/yq/LICENSE
+# The license files of the three, under /usr/share/licenses/<tool>. helm's
+# LICENSE is in its archive. yq's is the LICENSE of the source archive the
+# binary is compiled from (the yq-source stage). kubectl's are the LICENSES tree
+# of kubernetes.tar.gz, the small archive of the same release on dl.k8s.io:
+# Kubernetes' own license and the license of each module it vendors, which is
+# more modules than kubectl links. The archive is checked against a digest
+# here (the `.sha256` file beside it), which does not differ by architecture.
+# KUBERNETES_TAR_SHA256 moves with every kubectl version. helm, yq, leeway and
+# tofu publish no license files for the Go modules they link, so the image has
+# each tool's own license only.
+ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
@@ -245,6 +257,11 @@ RUN ARCH=$(dpkg --print-architecture) && \
       arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
       *) echo "no kubectl and helm checksums pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
+    install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/helm && \
+    curl -sSLf --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
+    echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
+    tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES && \
+    rm -f /tmp/kubernetes.tar.gz /usr/share/licenses/kubectl/OWNERS && \
     install -d -m 0755 /usr/local/libexec && \
     curl -sSLf --retry 5 --retry-all-errors -o /usr/local/libexec/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
     echo "${KUBECTL_SHA256}  /usr/local/libexec/kubectl" | sha256sum -c - && \
@@ -270,7 +287,11 @@ RUN ARCH=$(dpkg --print-architecture) && \
     echo "${HELM_SHA256}  /tmp/helm.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/helm.tar.gz --no-same-owner -C /tmp && \
     mv /tmp/linux-${ARCH}/helm /usr/local/bin/helm && \
+    mv /tmp/linux-${ARCH}/LICENSE /usr/share/licenses/helm/LICENSE && \
     rm -rf /tmp/helm.tar.gz /tmp/linux-${ARCH} && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/yq /usr/share/licenses/kubectl /usr/share/licenses/helm && \
+    test -s /usr/share/licenses/yq/LICENSE && test -s /usr/share/licenses/helm/LICENSE && \
+    test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor && \
     yq --version && \
     helm version --short
 
@@ -291,7 +312,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # rather than dialing the Kubernetes API server directly through `client-go`.
 # Pinned and checked against the release's SHA256SUMS, per architecture; a
 # version bump moves the hashes and the `leeway version` check in
-# deploy/sandbox/smoke-test.sh with it.
+# deploy/sandbox/smoke-test.sh with it. The archive's LICENSE goes to
+# /usr/share/licenses/leeway.
 ARG LEEWAY_VERSION=0.1.9
 ARG LEEWAY_SHA256_AMD64=ad897d43404d88273d41a8bcf81a63a05b654a596550961f11f356a1e5c2318f
 ARG LEEWAY_SHA256_ARM64=7b4148fb91ee3b091cbd9b697fc1104f822cb2b4f25b43a86e7c9528098d8d28
@@ -305,6 +327,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
       "https://github.com/go-steer/leeway/releases/download/v${LEEWAY_VERSION}/leeway_v${LEEWAY_VERSION}_linux_${ARCH}.tar.gz" && \
     echo "${LEEWAY_SHA256}  /tmp/leeway.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/leeway.tar.gz --no-same-owner -C /usr/local/bin leeway && \
+    install -d -m 0755 /usr/share/licenses/leeway && \
+    tar -xzf /tmp/leeway.tar.gz --no-same-owner -C /usr/share/licenses/leeway LICENSE && \
+    chmod 0644 /usr/share/licenses/leeway/LICENSE && test -s /usr/share/licenses/leeway/LICENSE && \
     rm -f /tmp/leeway.tar.gz && \
     leeway version
 
@@ -319,7 +344,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
 # licence. Pinned and checked against the release's SHA256SUMS, per
 # architecture. hack/install-opentofu.sh, CI's installer, pins the same three
-# values; tests/test_install_opentofu.py fails until both move together.
+# values; tests/test_install_opentofu.py fails until both move together. The
+# archive's LICENSE goes to /usr/share/licenses/tofu.
 ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
 ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa
@@ -333,6 +359,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
       "https://github.com/opentofu/opentofu/releases/download/v${OPENTOFU_VERSION}/tofu_${OPENTOFU_VERSION}_linux_${ARCH}.tar.gz" && \
     echo "${TOFU_SHA256}  /tmp/tofu.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/tofu.tar.gz --no-same-owner -C /usr/local/bin tofu && \
+    install -d -m 0755 /usr/share/licenses/tofu && \
+    tar -xzf /tmp/tofu.tar.gz --no-same-owner -C /usr/share/licenses/tofu LICENSE && \
+    chmod 0644 /usr/share/licenses/tofu/LICENSE && test -s /usr/share/licenses/tofu/LICENSE && \
     rm -f /tmp/tofu.tar.gz && \
     tofu version
 
@@ -366,13 +395,20 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # `python3 -m venv` still builds a venv with a pip of its own. `hash -r`
 # before the guard: the shell remembers where it found `pip` a line earlier,
 # and `command -v` answers from that memory.
+#
+# Last, the license files of the six distributions go to
+# /usr/share/licenses/python-packages (hack/licenses/python_notices.py), and
+# the build fails on a distribution that carries none. It runs after pip is
+# gone, so the directory lists what ships. The script comes from a mount on
+# /mnt, a directory the base image has, so no layer holds it.
 ARG PYYAML_VERSION=6.0.4
 ARG REQUESTS_VERSION=2.34.2
 ARG URLLIB3_VERSION=2.8.0
 ARG CERTIFI_VERSION=2026.11.20
 ARG CHARSET_NORMALIZER_VERSION=3.5.3
 ARG IDNA_VERSION=3.20
-RUN pip install --no-cache-dir --no-deps \
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    pip install --no-cache-dir --no-deps \
       "pyyaml==${PYYAML_VERSION}" \
       "requests==${REQUESTS_VERSION}" \
       "urllib3==${URLLIB3_VERSION}" \
@@ -386,7 +422,8 @@ RUN pip install --no-cache-dir --no-deps \
         echo "pip is still in the sandbox image" >&2; \
         exit 1; \
     fi && \
-    python3 -c 'import yaml, requests'
+    python3 -c 'import yaml, requests' && \
+    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages
 
 # Precompile the standard library to bytecode at build time (#4027).
 # python:3.14-slim ships no precompiled .pyc files in the standard library, and

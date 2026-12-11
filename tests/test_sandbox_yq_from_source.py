@@ -87,6 +87,8 @@ _BUILDER_READS = re.compile(r"\b(?:curl|wget|git clone|go get|go install|go mod 
 
 _BINARY = "/usr/local/bin/yq"
 _BINARY_COPY = f"COPY --from=yq-builder --chmod=0755 /out/yq {_BINARY}"
+# The license text of the checked source archive, which the image ships beside the tools' other licenses.
+_LICENSE_COPY = "COPY --from=yq-source --chmod=0644 /src/yq/LICENSE /usr/share/licenses/yq/LICENSE"
 _VERSION_CHECK = re.compile(r"(?:^|&& )yq --version(?: &&|$)")
 # A yq that is not the one of the builder stage: a release binary of GitHub, a
 # `go install` of the module, a package.
@@ -193,8 +195,8 @@ def problems(text: str) -> list[str]:
         found.append(f"the last stage does not start with {_IMAGE_FROM!r}")
     shipped = [i for i in stages.get(_BASE_STAGE, []) + image if not i.startswith("FROM")]
     taken = [i for i in shipped if _FROM_UNSHIPPED.search(i)]
-    if taken != [_BINARY_COPY]:
-        found.append(f"the image takes other than {_BINARY_COPY!r} from the yq stages: {taken}")
+    if taken != [_BINARY_COPY, _LICENSE_COPY]:
+        found.append(f"the image takes other than {_BINARY_COPY!r} and {_LICENSE_COPY!r} from the yq stages: {taken}")
     for instruction in shipped:
         if instruction != _BINARY_COPY and _BINARY in instruction:
             found.append(f"another instruction writes or changes {_BINARY}: {instruction[:80]}")

@@ -2404,6 +2404,17 @@ class ProjectScopedRoleTest(_Harness):
                 self.run_script(world)
                 assert "orphaned-cluster-rule" in set(self.drift_files())
 
+    def test_an_orphaned_cluster_rule_opened_beyond_test_net_3_is_drift(self):
+        # A source added beside TEST-NET-3 keeps `any_eq` true; the role pins
+        # the one source exactly.
+        for name in ("gke-gone-seeded-0badf00d-vms", "k8s-fw-gone-seeded"):
+            with self.subTest(rule=name):
+                world = _healthy_world()
+                rule = next(r for r in world["compute"]["firewall-rules"] if r["name"] == name)
+                rule["sourceRanges"] = ["203.0.113.0/24", "0.0.0.0/0"]
+                self.run_script(world)
+                assert "orphaned-cluster-rule" in set(self.drift_files())
+
     def test_a_vm_without_its_external_ip_is_drift(self):
         world = _healthy_world()
         world["compute"]["instances"][1]["networkInterfaces"] = [{"accessConfigs": []}]
