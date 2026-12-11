@@ -53,6 +53,42 @@ admissionPolicy:
   # finalizer. templates/teambinding-admission-policy.yaml has the details.
   teamBindingPrincipals: []
 
+# The TeamBindings of the install: the chart renders one TeamBinding for each
+# entry, in the release namespace (templates/teambindings.yaml). An entry has
+# a name, the people of the team (members) and the team's namespaces on its
+# clusters (clusters), in the form of the kind's spec:
+#
+#   teamBindings:
+#     - name: payments
+#       members:
+#         - backend: slack
+#           user: U0ABC123
+#       clusters:
+#         - name: prod
+#           cluster:
+#             projectId: your-project
+#             location: us-central1
+#             clusterName: prod-cluster
+#           namespaces:
+#             - payments
+#
+# The chart refuses to render with an entry here while
+# admissionPolicy.teamBindingPrincipals names no principal. Where the
+# admission policy of the kind is in force, the API server checks each create
+# and each change of a binding against the list that the policy in the
+# cluster has at that time. So name the principals in one upgrade and add the
+# entries in the next one, and name the principal that applies this chart.
+# With Helm 3.22, one `helm upgrade` that brings the first name and an entry
+# together fails at the binding, and the policy keeps its empty list.
+# A binding from this list is an object of the Helm release: an entry that
+# leaves the list, and an uninstall, delete it. Its labels do not change with
+# the chart version, so another version of the chart renders the same binding
+# for the same entry.
+# A `helm upgrade` applies no CRD: on an install from before the kind, apply
+# the chart's crds/ first, or an upgrade with an entry fails on the unknown
+# kind.
+teamBindings: []
+
 # Preflight ResourceQuota validation at chart render time (#749).
 # When enabled and running against a live cluster (`helm install` or `helm upgrade`),
 # the chart queries namespace ResourceQuotas via `lookup`. If any un-scoped quota lacks

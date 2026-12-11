@@ -1628,6 +1628,37 @@ for both. On Kubernetes 1.29, or with `admissionPolicy.enabled=false`, the chart
 renders no policy, and each principal with a role for the kind can write a
 binding.
 
+`teamBindings` is a list of bindings that the chart renders, one `TeamBinding`
+per entry in the release namespace
+([TeamBinding CRD](https://gke-labs.github.io/kube-agents/operator/teambinding-crd/)).
+An entry has a `name`, `members` and `clusters`, in the form of the kind's
+spec, and the values schema holds it to the limits of the kind's CRD in this
+chart. With an entry and no name in `admissionPolicy.teamBindingPrincipals` the
+chart refuses to render. The check reads this release's list alone, also where
+the policy does not render.
+
+Where the policy is in force, the API server checks each create and each
+change of a binding against the list that the policy in the cluster has at
+that time, and it refuses a principal that the list does not name; the upgrade
+then fails at that binding. So name the principals in one upgrade and add the
+entries in the next one, and name the principal that applies the chart. In a
+cluster with a second release, the list that counts is the one of the release
+that installs the policy.
+
+With Helm 3.22 on an install whose policy has the empty list, one `helm
+upgrade` that brings the first name and an entry together creates the binding
+ahead of the change of the policy: the upgrade fails at the binding (`UPGRADE
+FAILED: failed to create resource`), the policy keeps the empty list, and the
+same upgrade fails again. The two upgrades above pass. The Terraform provider
+that `install.sh` uses and Helm 4 were not tested.
+
+A rendered binding is an object of the Helm release: an entry that leaves the
+list, and an uninstall, delete it. Its labels do not change with the chart
+version, so another version of the chart renders the same binding for the
+same entry. A `helm upgrade` applies no CRDs: on an install from before the
+kind, apply `crds/` first, or an upgrade with an entry fails on the unknown
+kind.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
