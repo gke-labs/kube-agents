@@ -14188,6 +14188,24 @@ class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
         self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
         self.assertEqual(self.flagged_namespaces(result), set())
 
+    def test_the_drafted_report_names_the_set_aside_check_and_the_binding(self):
+        # What a run publishes: `draft` builds the document from the manifest
+        # and `finish` reports the cluster's gap from its `limitations`.
+        broad = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
+        broad["metadata"]["name"] = "browse-all"
+        result = self.run_cluster(["shop"], [broad])
+        manifest = {"version": 1, "audit": "compliance-audit", "clusters": [result]}
+        draft = audit_report.draft_findings(manifest, "compliance-audit")
+        for finding in draft["findings"]:
+            finding["recommendation"] = {"action": "a", "rationale": "r", "risk": "k"}
+        validated = audit_report.validate_findings(copy.deepcopy(draft), "compliance-audit")
+        audit_report.cross_check_manifest(validated, manifest)
+        gaps = audit_report.coverage_gaps(validated)
+        self.assertTrue(
+            any(self.SLUG in gap and "browse-all" in gap for gap in gaps),
+            gaps,
+        )
+
     def test_a_namespace_group_grant_is_named_and_the_rest_of_the_cluster_still_runs(self):
         grant = role_binding("ClusterRole", "view", [subject("Group", "system:serviceaccounts:storefront")], ns="storefront")
         grant["metadata"]["name"] = "catalog-readers"
