@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import sqlite3
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -124,9 +125,16 @@ class KanbanCreateDedupTest(unittest.TestCase):
             bad_conn.close()
 
     def test_redacted_stored_title_matches_raw_incoming_title(self) -> None:
+        import types
+
         self._insert("t_redacted", "sess-1", "platform", "Check [REDACTED] cluster", "running")
-        with unittest.mock.patch.object(
-            dedup, "_normalize_stored_title", return_value="Check [REDACTED] cluster"
+        fake_agent = types.ModuleType("agent")
+        fake_redaction = types.ModuleType("agent.credential_redaction")
+        fake_redaction.redact_store_text = lambda text: str(text).replace("secret-prod", "[REDACTED]")
+        fake_agent.credential_redaction = fake_redaction
+        with unittest.mock.patch.dict(
+            sys.modules,
+            {"agent": fake_agent, "agent.credential_redaction": fake_redaction},
         ):
             raw = dedup.duplicate_active_card_response(
                 self.conn, "sess-1", "platform", "Check secret-prod cluster"
