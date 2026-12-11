@@ -2073,6 +2073,49 @@ class C1IsolationIsStructural(unittest.TestCase):
         # row of the handler holds that the redaction gives it.
         self.assertLess(check, handler.index("reply_body, redacted = "))
 
+    def test_C1_the_api_relay_sends_a_profile_or_session_caller_its_own_content_type(self) -> None:
+        """The Cloud API relay sends these callers its own `Content-Type`.
+
+        The handler is driven with an upstream that stands in. For each role
+        of REDACTED_OUTPUT_ROLES an answer with a body that the relay passes
+        on has `Content-Type: application/json`, whatever the parameters and
+        the letter case of the upstream's header, and an answer with no body
+        has no `Content-Type`. The shell role gets the upstream's value as it
+        came.
+        """
+        proxy = h.credential_proxy
+        page = b'{"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}'
+        parameter = "a-parameter-of-the-stand-in-upstream"
+        with_parameters = f"application/json; charset=UTF-8; note={parameter}"
+        answer_for = self._api_relay_answer_for
+
+        self.assertEqual({proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION}, set(proxy.REDACTED_OUTPUT_ROLES))
+        for role in sorted(proxy.REDACTED_OUTPUT_ROLES):
+            for content_type in ("application/json", with_parameters, "Application/JSON", " application/json ;"):
+                with self.subTest(role=role, content_type=content_type):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=200, content_type=content_type, body=page))
+                    self.assertEqual((None, 200, page), (sent["refused"], sent["status"], body))
+                    self.assertEqual(
+                        {"Content-Type": "application/json", "Content-Length": str(len(page))}, sent["headers"]
+                    )
+            # An answer with no body has no type, whatever the upstream's header.
+            for content_type in (with_parameters, f"text/html; note={parameter}", ""):
+                with self.subTest(role=role, content_type=content_type, body="none"):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type=content_type, body=b""))
+                    self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
+                    self.assertEqual({"Content-Length": "0"}, sent["headers"])
+        # Each other role gets the header as it came: the shell is the role that the route admits.
+        for body_of_the_answer in (page, b""):
+            with self.subTest(role=proxy.CALLER_ROLE_SHELL, body=body_of_the_answer):
+                sent, body = answer_for(
+                    proxy.CALLER_ROLE_SHELL,
+                    proxy.ApiRelayResponse(status=200, content_type=with_parameters, body=body_of_the_answer),
+                )
+                self.assertEqual((None, 200, body_of_the_answer), (sent["refused"], sent["status"], body))
+                self.assertEqual(
+                    {"Content-Type": with_parameters, "Content-Length": str(len(body_of_the_answer))}, sent["headers"]
+                )
+
     def _api_relay_answer_for(self, role: str, upstream_answer: object) -> tuple[dict, bytes]:
         """What `_handle_api_relay` sends a caller of `role` for one Monitoring read, with an upstream that stands in.
 
@@ -2117,9 +2160,15 @@ class C1IsolationIsStructural(unittest.TestCase):
             path=lambda: paths["scope"], holds=scope.Holds(path=lambda: paths["hold"])
         )
         sent: dict = {"refused": None, "status": None, "headers": {}}
+
+        def send_header(name: str, value: str) -> None:
+            # A second header of one name is a second line of the answer.
+            self.assertNotIn(name, sent["headers"])
+            sent["headers"][name] = value
+
         handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
         handler.send_response = lambda status: sent.update(status=int(status))
-        handler.send_header = lambda name, value: sent["headers"].update({name: value})
+        handler.send_header = send_header
         handler._end_headers = lambda: None
         handler.wfile = io.BytesIO()
         handler._handle_api_relay()

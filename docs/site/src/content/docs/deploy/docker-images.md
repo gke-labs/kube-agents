@@ -138,7 +138,7 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
-| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages. |
+| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages, and deploy/sandbox/Dockerfile (yq-builder stage). |
 | `python` | `docker.io/library/python` | `3.14-slim` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
 | `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages. |
 | `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
@@ -263,6 +263,12 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 
 The agent image does not build on that image's layers. The build copies its files into an empty stage and leaves out GSAP (`/opt/hermes/node_modules/gsap`), an animation library that Hermes' dashboard workspace installs under a licence that is not an open-source one. Hermes' built dashboard does not contain it, and no layer of `platform-agent` holds it; `credential-proxy` holds no Hermes file at all. The Hermes image itself still does, so a mirror of it carries the package.
 
+The copy leaves out pillow-heif as well, the package Hermes uses to decode HEIC and HEIF images. Its wheel bundles three compiled libraries: `libx265` under the GNU GPL, and `libheif` and `libde265` under the GNU LGPL. Hermes requires the package, so the later Python install is told not to bring it back ([`deploy/docker/python-excluded-packages.txt`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/python-excluded-packages.txt)), and the build fails if the package or one of those libraries is anywhere in the image. A mirror of the Hermes image carries this package too.
+
+On this image Hermes does not convert a HEIC or HEIF image, the default format of an iPhone photo. The `vision_analyze` tool returns Hermes' message that no HEIF decoder is available. An image in that format that Hermes attaches to a model request is skipped with a warning in the log, and the model gets the text only. Other image formats, AVIF among them, are read as before.
+
+No chat path of a stock install reaches either one: every stock profile disables the `vision` toolset, and the chat gateway sends the agent the text of a Slack, Google Chat or Teams message and not its files. One path stays open on a stock install: Hermes attaches an image file in the pod that the text of a task card names, and for a HEIC or HEIF file the worker's model gets the text only. A profile that enables `vision`, or a container that runs Hermes' own chat adapters, reaches both.
+
 The copy also leaves out python-telegram-bot, the LGPL-licensed library behind Hermes' Telegram adapter, from the Python environment. The package cache beside it is left out whole. The build removes the library from the list of packages Hermes installs on demand, so configuring Telegram on this image does not fetch it: the Telegram platform reports a missing dependency and stays off. A mirror of the Hermes image carries this package too.
 
 Before the copy, the build upgrades every Debian package in the Hermes files to one pinned day of the Debian archive (`DEBIAN_SNAPSHOT` in the Dockerfile), read from `snapshot.debian.org`. Move that date forward in the Dockerfile to take newer Debian security fixes. A build that cannot reach that host passes a mirror of it with `--build-arg DEBIAN_SNAPSHOT_URL=<root>`, where the root holds the `debian` and `debian-security` archives by day. The same step removes what Hermes installs and these images do not run: `ffmpeg`, the C and C++ compilers with their headers, the Docker CLI, and the headless Chromium with the fonts and X11 libraries it loads. It also removes Debian's `python3-venv`, and with it the `pip` and `setuptools` wheels under `/usr/share/python-wheels`.
@@ -287,7 +293,7 @@ Bumping Hermes means editing `tags.env` and rebuilding both agent images: the pi
 
 A copy of files does not carry the Hermes image's own configuration, so the Dockerfile declares its `ENV`, `WORKDIR` and `VOLUME` again, and the build compares the `ENV` and `WORKDIR` with the pinned image. A bump that changes either fails the build at that comparison and prints the difference. Nothing compares the `VOLUME` or any other setting.
 
-A bump can also reach a version that `python-security-overrides.txt` raises a package to. The build then fails and names the line; drop that line from the file.
+A bump can also reach a version that `python-security-overrides.txt` raises a package to. The build then fails and names the line; drop that line from the file. The same holds for `python-excluded-packages.txt`: when Hermes stops requiring a package of that file, the build fails and says to drop the line. A bump that puts a file of pillow-heif or of its three libraries at a new place in the Hermes image fails the build at the check that finds the file.
 
 The tool-call audit trail does not depend on Hermes' log line format: the `tool_call_audit` plugin and the `chat_message_audit` hook write their records to a file of their own that the `fluent-bit` sidecar tails as JSON ([Concepts → Observability](/kube-agents/concepts/observability/#tool-call-audit)). What a bump can still change is the plugin and hook interfaces the two emitters are loaded through. Once a bumped `platform-agent` is running, has made a tool call and has answered a chat turn, query `jsonPayload.audit_event:*` in Logs Explorer. A `tool_call_start` record with a `jsonPayload.file_path` ending in `audit.jsonl` means the plugin still loads and writes, and a `chat_message_start` record means the hook does. None means the plugin or the hook no longer registers, which the agent container's startup output and `agent.log` name.
 
@@ -423,6 +429,21 @@ is frozen at whichever patch it was copied at, and the builder stages run with `
 A later bump of the `go` directive in `k8s-operator/go.mod` past that patch therefore fails the
 rebuild instead of downloading a toolchain: re-mirror, or pass a patch-pinned `GOLANG_VERSION` on
 the same `make` command, for a tag that the mirror holds.
+
+`make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
+The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
+the builder image and not the Go of an upstream release. That stage downloads the source archive
+of the pinned `yq` tag from `github.com`, which redirects to `codeload.github.com`, and checks it
+against a SHA-256 digest in the Dockerfile. It downloads the Go modules of `yq` from
+`proxy.golang.org` and checks each against the `go.sum` file of that source. It does not read the
+Go checksum database.
+
+The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
+Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
+`GOLANG_VERSION` at or above it. The other tools of the image are release downloads: `kubectl` from
+`dl.k8s.io`, `helm` from `get.helm.sh`, and `leeway` and `tofu` from `github.com` release assets, which redirect to
+`release-assets.githubusercontent.com`. The build also reads the Debian package archive and PyPI.
+The build needs BuildKit, which is the default builder of current Docker.
 
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge

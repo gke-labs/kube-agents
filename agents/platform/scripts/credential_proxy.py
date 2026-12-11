@@ -1148,7 +1148,8 @@ API_RELAY_UPSTREAM_UNEXPECTED_CODE = "UPSTREAM_UNEXPECTED"
 API_RELAY_REPLY_CODED_LOG = "api reply coded request_id=%s host=%s rule=%s status=%d"
 API_RELAY_REPLY_CODED_MESSAGE = "the upstream answered with a content coding, which the relay does not ask for"
 # The one media type of an answer with a body that the Cloud API relay passes
-# on to a caller of REDACTED_OUTPUT_ROLES (`is_json_content_type`).
+# on to a caller of REDACTED_OUTPUT_ROLES (`is_json_content_type`), and the
+# `Content-Type` that the relay sends to such a caller with that body.
 API_RELAY_REPLY_JSON_TYPE = "application/json"
 # What ends the media type in a `Content-Type` header and starts its parameters.
 CONTENT_TYPE_PARAMETER_SEPARATOR = ";"
@@ -4647,9 +4648,8 @@ def project_read_refusal(role: Any, profile: Any, planner: str, verb: Any) -> st
 
     - Only reads are served: a project repository is never written.
     - Nobody reads one while ``planner`` (PLANNER_PROFILE_ENV) is empty.
-    - The curator's `snapshot` is admitted, for the project store; until that
-      store exists the curator refuses to index a project repository
-      (a2a/memory/curator.go repoIsConfiguredProject).
+    - The curator's `snapshot` is admitted, for the project store
+      (a2a/memory/curator.go indexProjectRepo).
     - A profile caller reads one with `clone`, only with a task credential
       whose profile is ``planner`` exactly, after the same strip on both
       sides. It presents the read-only credential. The profile role reaches
@@ -21951,8 +21951,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         caller of REDACTED_OUTPUT_ROLES an answer with a body in a content
         coding or of a type other than JSON is answered 502; a 2xx body is
         cut down by the route's projection, when it has one; for such a
-        caller the body that is sent goes through `redact_reply_body`, and a
-        body that the function cannot process is answered 502). Two
+        caller the body that is sent goes through `redact_reply_body`, a
+        body that the function cannot process is answered 502, and the
+        `Content-Type` is the relay's own, with none on an answer with no
+        body). Two
         audit lines per request, on the exec route's pattern: one before the
         decision and exactly one verdict -- rejected, blocked, forwarded, or
         one of the upstream failures. A read with a body that names one
@@ -22284,7 +22286,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             extra=audit(AUDIT_STATUS_COMPLETED, duration_ms=duration_ms, upstream_status=upstream.status),
         )
         self.send_response(upstream.status)
-        if upstream.content_type:
+        if principal is not None and principal.role in REDACTED_OUTPUT_ROLES:
+            # For a caller of REDACTED_OUTPUT_ROLES the relay sends its own
+            # `Content-Type`. Each body that it passes on to them came with
+            # the JSON type in the upstream's header (the
+            # `is_json_content_type` check above), so the type that it sends
+            # is that one; an answer with no body has no type, as a reply of
+            # the MCP relay.
+            if reply_body:
+                self.send_header("Content-Type", API_RELAY_REPLY_JSON_TYPE)
+        elif upstream.content_type:
             self.send_header("Content-Type", sanitize_header(upstream.content_type))
         self.send_header("Content-Length", str(len(reply_body)))
         self._end_headers()
