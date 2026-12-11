@@ -1206,7 +1206,8 @@ func TestDelegateEntriesCarryTheScript(t *testing.T) {
 }
 
 // A script child's request, single or batch, decodes strictly into the same
-// value: the script is a key the reader knows.
+// value: the script is a key the reader knows. A key no shape names, at the
+// top or in a batch entry, is refused, not dropped.
 func TestAScriptChildRequestDecodesStrictly(t *testing.T) {
 	for _, r := range []DelegateRequest{
 		{Addressee: "helpers", Script: "stall-scan", Parameters: map[string]string{"cluster": "c1"}},
@@ -1219,6 +1220,14 @@ func TestAScriptChildRequestDecodesStrictly(t *testing.T) {
 		got, err := ParseDelegateRequest(data)
 		if err != nil || !reflect.DeepEqual(got, r) {
 			t.Errorf("%s decoded %+v, %v; want %+v", data, got, err, r)
+		}
+	}
+	for _, data := range []string{
+		`{"addressee":"helpers","script":"stall-scan","priority":"high"}`,
+		`{"tasks":[{"addressee":"helpers","script":"stall-scan","priority":"high"}]}`,
+	} {
+		if got, err := ParseDelegateRequest([]byte(data)); err == nil {
+			t.Errorf("%s decoded %+v; want it refused for its unknown key", data, got)
 		}
 	}
 }
