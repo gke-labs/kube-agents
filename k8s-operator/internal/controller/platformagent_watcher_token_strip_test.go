@@ -123,7 +123,7 @@ func TestTheWatcherTokenStripIsReportedOnVolumesDropped(t *testing.T) {
 	if forbidden := validateExtraVolumeMounts(agent); forbidden != "" {
 		t.Errorf("validateExtraVolumeMounts parked a watcher-token CR before render: %q", forbidden)
 	}
-	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, noPluginVolumes)
 	for _, want := range []string{
 		`spec.deployment.extraVolumes[0] "watcher-credential-proxy-token"`,
 		`spec.deployment.sidecarVolumes[1] "cache"`,
@@ -137,17 +137,17 @@ func TestTheWatcherTokenStripIsReportedOnVolumesDropped(t *testing.T) {
 		}
 	}
 	now := metav1.Now()
-	setHostPathDroppedCondition(agent, msg, now)
+	setHostPathDroppedCondition(agent, msg, now, noPluginVolumes)
 	cond := meta.FindStatusCondition(agent.Status.Conditions, hostPathDroppedConditionType)
 	if cond == nil || cond.Reason != watcherTokenDroppedReason {
 		t.Fatalf("VolumesDropped condition = %+v, want Reason=%s", cond, watcherTokenDroppedReason)
 	}
-	if !hostPathDroppedConditionCurrent(agent, msg) {
+	if !hostPathDroppedConditionCurrent(agent, msg, noPluginVolumes) {
 		t.Errorf("hostPathDroppedConditionCurrent = false right after setHostPathDroppedCondition")
 	}
 	cond.Reason = hostPathDroppedReason
 	meta.SetStatusCondition(&agent.Status.Conditions, *cond)
-	if hostPathDroppedConditionCurrent(agent, msg) {
+	if hostPathDroppedConditionCurrent(agent, msg, noPluginVolumes) {
 		t.Errorf("hostPathDroppedConditionCurrent = true with stale Reason=%s on watcher-only drop", hostPathDroppedReason)
 	}
 
@@ -155,11 +155,11 @@ func TestTheWatcherTokenStripIsReportedOnVolumesDropped(t *testing.T) {
 	hostPathOnly.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
 		ExtraVolumes: []corev1.Volume{{Name: "root", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}}}},
 	}
-	hostPathMsg := hostPathDroppedMessage(hostPathOnly, rolloutNotKnownIncomplete)
+	hostPathMsg := hostPathDroppedMessage(hostPathOnly, rolloutNotKnownIncomplete, noPluginVolumes)
 	if strings.Contains(hostPathMsg, "watcher") || hostPathMsg == "" {
 		t.Errorf("a hostPath-only CR's message changed: %q", hostPathMsg)
 	}
-	setHostPathDroppedCondition(hostPathOnly, hostPathMsg, now)
+	setHostPathDroppedCondition(hostPathOnly, hostPathMsg, now, noPluginVolumes)
 	if cond := meta.FindStatusCondition(hostPathOnly.Status.Conditions, hostPathDroppedConditionType); cond == nil || cond.Reason != hostPathDroppedReason {
 		t.Errorf("hostPath-only VolumesDropped condition = %+v, want Reason=%s", cond, hostPathDroppedReason)
 	}
@@ -169,13 +169,13 @@ func TestTheWatcherTokenStripIsReportedOnVolumesDropped(t *testing.T) {
 		ExtraVolumes:      []corev1.Volume{{Name: "root", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}}}},
 		ExtraVolumeMounts: []corev1.VolumeMount{{Name: watcherTokenVolume, MountPath: "/e"}},
 	}
-	bothMsg := hostPathDroppedMessage(both, rolloutNotKnownIncomplete)
-	setHostPathDroppedCondition(both, bothMsg, now)
+	bothMsg := hostPathDroppedMessage(both, rolloutNotKnownIncomplete, noPluginVolumes)
+	setHostPathDroppedCondition(both, bothMsg, now, noPluginVolumes)
 	if cond := meta.FindStatusCondition(both.Status.Conditions, hostPathDroppedConditionType); cond == nil || cond.Reason != hostPathDroppedReason {
 		t.Errorf("combined hostPath+watcher VolumesDropped condition = %+v, want Reason=%s", cond, hostPathDroppedReason)
 	}
 
-	if got := hostPathDroppedMessage(federatedTestAgent(), rolloutNotKnownIncomplete); got != "" {
+	if got := hostPathDroppedMessage(federatedTestAgent(), rolloutNotKnownIncomplete, noPluginVolumes); got != "" {
 		t.Errorf("a CR dropping nothing has message %q, want none", got)
 	}
 }

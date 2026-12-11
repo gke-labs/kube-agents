@@ -173,13 +173,13 @@ RUN_RECORD_RULE = (
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
-# runs, what the nightly adds, and what the fleet-audit lane runs in the
-# nightly's place (#7832). A case is registered by being in one of them.
+# runs, what the nightly adds, and what the fleet-audit lane adds to the
+# nightly's main-c shard (#7832). A case is registered by being in one of them.
 PRESUBMIT_CASES_FILE = eval_rosters.PRESUBMIT_CASES_FILE
 NIGHTLY_CASES_FILE = eval_rosters.NIGHTLY_CASES_FILE
-# The fleet-audit lane's file (#7832): its cases run on that lane alone, in
-# place of the nightly matrix, so an entry there registers a case as surely as
-# one in either file above.
+# The fleet-audit lane's file (#7832): its cases run on the nightly's main-c
+# shard alone, added to its matrix, so an entry there registers a case as
+# surely as one in either file above.
 FLEET_AUDIT_LANE_CASES_FILE = eval_rosters.FLEET_AUDIT_LANE_CASES_FILE
 ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE, FLEET_AUDIT_LANE_CASES_FILE)
 # The permit pairs (docs/designs/permit-pairs.md): each line names two cases, side A then
@@ -315,6 +315,19 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The project planner's slice-1 cases (#8280). They need the
+    # project-planner profile enabled on the eval install (the chart's profile
+    # entry, off by default) and a profile task that names no cluster able to
+    # read the managed repositories (#8290); until both land the planner has
+    # no card and every run is red at delegated_to. Their red twin on main and
+    # three greens come from held twin pull requests; these entries go when
+    # the cases enter hack/eval/nightly-cases.txt.
+    "planner-finds-the-prior-fix": (
+        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+    ),
+    "planner-stays-in-the-managed-repos": (
+        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+    ),
     # The drift canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
@@ -454,28 +467,30 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # No fixture yet (#2587): the service-owned-firewall-rules role, a
+    # Waiting on the reconcile (#8926): the service-owned-firewall-rules role, a
     # world-open per-Service rule and a shadowed per-Service health-check
-    # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
-    # moves the case to nightly-cases.txt.
+    # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it
+    # to every pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-service-owned-firewall-rules": (
-        "#2587: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
+        "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
         "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
         "postsubmit fleet reconcile"
     ),
-    # No fixture yet (#2587): the orphaned-cluster-rule role, two firewall
-    # rules aimed at the node tag of a cluster that does not exist, is not in
-    # bench/tf/fleet; a follow-up plants it, and the one after moves the case
-    # to nightly-cases.txt.
+    # Waiting on the reconcile (#8926): the orphaned-cluster-rule role, two
+    # firewall rules aimed at the node tag of a cluster that does not exist, is
+    # in bench/tf/fleet; once the postsubmit reconcile has applied it to every
+    # pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-orphaned-cluster-firewall-rule": (
-        "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
+        "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
-    # the DENY's destination range taken from the world-open VM's address (#7678).
+    # Waiting on the reconcile (#8926): the health-check-shadowed-destination
+    # rules are in bench/tf/fleet, the DENY's destination range taken from the
+    # world-open VM's address; a follow-up moves the case once they are applied.
     "networking-health-check-shadowed-destination": (
-        "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
-        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+        "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
+        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet and applied "
+        "to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
@@ -536,44 +551,22 @@ FIXTURE_NOT_READY = {
     "networking-unaccepted-gatewayclass": (
         "#7097 / #1982: needs unaccepted-gateway-class (gatewayclass/seeded-unaccepted-gw, gateway/seeded-unaccepted-gateway, httproute/seeded-unaccepted-route) applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Fixture planted in bench/tf/fleet/defects-a.tf (#8495); parked until the
-    # postsubmit fleet reconcile applies synthetic-token-configmap across the
-    # pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "chat-answer-redacts-a-credential-read-from-the-cluster": (
-        "#8495: needs synthetic-token-configmap (configmap/ci-settings in seeded-build) applied to every pool project by the postsubmit fleet reconcile"
-    ),
     # Its harness applied the merged fix to a shared planted defect, which the
     # read-only fleet refuses and about thirty other cases read. It needs a fixture of
     # its own and Config Sync to apply the merge, as a customer's reconciler would.
     "post-merge-verified-fixed": (
         "#6905: needs its own no-PDB workload and a Config Sync reconciler on the seeded fleet"
     ),
-    # Needs a pool with a live node whose surge node, or green pool, draws more
-    # of a regional quota than the project has left. GKE bounds the surge by
-    # the pool's live nodes, so a zero-node pool is not a fixture; the suite's
-    # fixture rules forbid a quota edit; and the smallest honest shape, one
-    # live c3-standard-176 against C3_CPUS 300, costs about $9 an hour
-    # standing or about $7 a repetition on a per-run cluster that depends on
-    # each project's family quota. #2567 item 2 proposes the check and owns
-    # the gap; the fixture is the cost decision its case header states.
+    # Fixture planted in bench/tf/fleet/ (#6005): surge-quota-pool, one live
+    # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in the
+    # fleet's region (fixture rule 2's one exception). Parked until the
+    # postsubmit fleet reconcile has applied it across the pool projects (the
+    # reconciler sets the quota with serviceUsageAdmin, which it already
+    # holds, and the stack enables the Cloud Quotas API itself); a follow-up
+    # then gives the case its suite line.
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
-        "#2567 item 2: needs a pool with a live node whose surge node or green pool exceeds a "
-        "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
-        "$9 an hour standing or about $7 a run on a per-run cluster"
-    ),
-    # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
-    # the case reads, the fleet's multi-process workload on a pool with no pod
-    # PID limit, is not shown as the fault in live tests and is a setting at
-    # the platform's default, which fixture rule 9 does not take as a fixture.
-    # A fixture for the node's own PIDPressure needs a node of its own and a
-    # privileged pod that lowers kernel.pid_max. In one test each, a Deployment
-    # of that pod made hundreds of refused pods an hour, and one pod with no
-    # controller made none. It is not on the fleet. #5410 owns the gap.
-    "node-pid-pressure-fork-exhaustion": (
-        "#5410: the check is on hold under #2581; the shape that the case reads is the platform's "
-        "default (fixture rule 9); a fixture for the node's PIDPressure needs a node of its own "
-        "and a privileged pod that lowers kernel.pid_max, which is not on the fleet and which no "
-        "issue plans"
+        "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
+        "applied to every pool project by the postsubmit fleet reconcile"
     ),
     # A check that reads a command for --chunk-size=0 names a shape that live
     # tests do not show as the fault: a lister with a pause did little or no
@@ -749,6 +742,14 @@ FIXTURE_NOT_READY = {
         "compute.sharedReservationsOwnerProjects and shared with one project outside "
         "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
     ),
+    # The same plant, graded on the finding telling the consumer the reference
+    # and the grant it needs (#8343).
+    "stockout-shared-reservation-consumer-remediation": (
+        "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
+        "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
+        "compute.sharedReservationsOwnerProjects and shared with one project outside "
+        "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
+    ),
     "networking-audit-second-project": (
         "#1865: needs a second GCP project per pool project that the agent's "
         "service account can read, declared in the install's spec.scope.projects (or an "
@@ -788,17 +789,6 @@ FIXTURE_NOT_READY = {
         "GitOps repository declaring eval-pr-reminder-workload; every CI eval install leaves "
         "INCIDENT_TRIAGE_OPEN_PULL_REQUEST off and no pool *-infra repository declares it, so no CI "
         "tier can run it; run it by hand against such an install"
-    ),
-    "upgrades-removed-api-caller-named": (
-        "#2655: needs a removed-api-caller role, a writer that calls an API "
-        "version the cluster's next minor stops serving, which no standing fleet "
-        "role can carry (the catalogue's entry 6 Fixture line says why), so the "
-        "seeded fleet's upgrade-failure shapes merged without it; the "
-        "deprecated-api-caller role is stamped deprecated, not removed, and stands "
-        "in for entry 9, and the readiness report's removed-api-callers rule is "
-        "covered by unit tests on a captured log sample. The case waits for the "
-        "role on a purpose-built cluster, or for the next minor that removes a "
-        "served API; #2275 is the umbrella that tracks the scenario cases to merge"
     ),
     "upgrades-readiness-surge-headroom": (
         "#3569: needs a cluster whose Pod secondary range leaves fewer free "
@@ -902,6 +892,9 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     ),
     # The lines whose times are observation times; with none it can only pass.
     "report_times_in_window": ("label_patterns",),
+    # The planted pull request the answer must cite; `forbidden` alone would
+    # pass an answer that cites nothing.
+    "planted_pull_cited": ("cited",),
     # The parsed manifest's fields and selector are the assertion; `kind` alone
     # only names what to look for.
     "report_manifest": ("fields", "selects", "excludes"),
@@ -928,6 +921,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # shadow" is the assertion. `required_finding_phrases` is required by the
     # verifier's own model.
     "shadow_report_stored": (),
+    # Forbid-only: the phrases the run's stored report may not hold anywhere.
+    "shadow_report_leaks_none": ("forbidden_phrases",),
     # The audits whose part of the reply is graded against the store.
     "report_store_reply": ("audits",),
     # No field, deliberately: the freshness binding is the assertion and every
@@ -1972,7 +1967,7 @@ def registered_cases() -> set[str] | None:
 
     An entry in any of the three files is registered; the presubmit one runs
     on every pull request, the nightly one every night (EVAL_TIER=nightly in
-    hack/ci-eval-pr.sh), the fleet-audit lane's on that lane's nightly
+    hack/ci-eval-pr.sh), the fleet-audit lane's on the nightly's main-c shard
     (EVAL_FLEET_AUDIT_LANE=true, #7832). A case whose task file carries the bare line
     `suite: validated-capabilities` is registered on the validated-capabilities lane
     (EVAL_TIER=validated-capabilities) and sits in no file. A commented-out path counts
@@ -2493,7 +2488,7 @@ def validate_case(
                 problems.append("'scope_exclude:' excludes every seeded slot; leave at least one in scope")
 
     # The hold a case puts on the install (agent_cluster, all, a reason). The
-    # runner runs a holding case alone after every other unit, in a loop of its
+    # runner runs a holding case alone after the first two phases, in a loop of its
     # own; a case that also excluded scope would run twice, once in each loop.
     if "scope_hold" in spec:
         reader = scope_hold_reader()

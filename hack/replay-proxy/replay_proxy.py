@@ -143,6 +143,18 @@ DEFAULT_REDACTOR_PATH = "/app/scrubbers/redactor.py"
 DEFAULT_TRANSCRIPT_RULES_PATH = "/app/scrubbers/worker_transcript.py"
 UNSET = ""
 ROLE_KEY = "role"
+# The fields of an earlier assistant message the answer-slot path may serve
+# past while they carry anything: its role and its tool calls, which the slot
+# key keeps by name (and arguments outside normalizer.READ_ONLY_TOOLS). Any
+# other field (content, reasoning_content, thinking_blocks, ...) is wording the
+# slot key blanks, so it must be blank (silent_answer). Fields the normalizer
+# treats as opaque ids (normalizer.OPAQUE_KEY_RE: a thought signature) are not
+# wording either. In a content part, `type` names the part and is not wording.
+SLOT_KEPT_FIELDS = frozenset({ROLE_KEY, normalizer.TOOL_CALLS_KEY})
+PART_TYPE_KEY = "type"
+# How the request store's scrubber writes an empty null, list or object field
+# as a string; the messages/ fallback (recorded_history_silent) reads them as blank.
+SCRUBBED_EMPTY_STRINGS = frozenset({"null", "[]", "{}"})
 # A segment is closed after this long open, so a collector copying closed
 # segments is never more than this far behind the proxy.
 DEFAULT_LOG_SEGMENT_SECONDS = 60.0
@@ -594,6 +606,52 @@ def refusal(via: str, guard: str) -> Dict[str, Any]:
     return {F.REFUSED_VIA: via, F.REFUSED_GUARD: guard}
 
 
+def blank(value: Any) -> bool:
+    """Whether `value` carries no wording: None, a whitespace-only string, or containers of blanks.
+
+    A dict's `type` (a content part's kind) and opaque fields (a signature)
+    are skipped; any other value, a number included, counts as wording.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, list):
+        return all(blank(item) for item in value)
+    if isinstance(value, dict):
+        return all(blank(v) for k, v in value.items()
+                   if k != PART_TYPE_KEY and not normalizer.OPAQUE_KEY_RE.search(str(k)))
+    return False
+
+
+def silent_answer(message: Any) -> bool:
+    """Whether an assistant message holds nothing the slot key blanks: no text, no thinking or reasoning.
+
+    Its tool calls (ids, thought signatures in them included) are what the
+    slot key keeps; every other field must be blank (SLOT_KEPT_FIELDS).
+    """
+    return isinstance(message, dict) and all(
+        blank(value) for key, value in message.items()
+        if key not in SLOT_KEPT_FIELDS and not normalizer.OPAQUE_KEY_RE.search(str(key)))
+
+
+def answers_silent(messages: List[Any]) -> bool:
+    """Whether every assistant message among raw `messages` is silent (silent_answer)."""
+    return all(silent_answer(m) for m in messages
+               if isinstance(m, dict) and m.get(ROLE_KEY) == normalizer.ASSISTANT_ROLE)
+
+
+def scrubbed_blanks_restored(value: Any) -> Any:
+    """`value` from a scrubbed message, with SCRUBBED_EMPTY_STRINGS read back as None."""
+    if isinstance(value, str):
+        return None if value in SCRUBBED_EMPTY_STRINGS else value
+    if isinstance(value, list):
+        return [scrubbed_blanks_restored(item) for item in value]
+    if isinstance(value, dict):
+        return {k: scrubbed_blanks_restored(v) for k, v in value.items()}
+    return value
+
+
 # A request normalized as of when it arrived, and its exact fingerprint.
 Keyed = Tuple[normalizer.NormalizedRequest, str]
 # A servable replay hit: the restored answer, its saved entry, the fingerprint
@@ -740,12 +798,18 @@ class ShadowProxy:
         via = F.VIA_EXACT
         saved = self.cache.answers(fingerprint)
         if not saved:
-            # The same conversation recorded after the same actions worded
-            # differently: every answer here must be one a recording stored.
+            # The same conversation recorded after a kanban_show called with
+            # other arguments: every answer here must be one a recording stored.
             slot_key, slots = normalizer.answer_slots(normalized, self.key_context)
             recorded = self.cache.load_slot(slot_key) if slots else None
             if recorded is None:
                 return None, None
+            # Slots bridge only kanban_show's arguments: an earlier answer's
+            # words or thinking, which the key also blanks, may differ from the
+            # recording's, and the saved answer followed the recording's. This
+            # request's side here; the recording's per answer (_servable).
+            if not answers_silent(messages):
+                return None, refusal(F.VIA_ANSWER_SLOTS, F.GUARD_ANSWER_HAS_TEXT)
             fingerprint, via, saved = recorded, F.VIA_ANSWER_SLOTS, self.cache.answers(recorded)
             if any(entry is not None for _, entry in saved) and not self.answers_recorded(
                     body, messages, digests, prefix_seen, received):
@@ -810,6 +874,13 @@ class ShadowProxy:
         if name != replay_cache.LEGACY_ANSWER and entry.get(replay_cache.ENTRY_FINGERPRINT) != fingerprint:
             return None, F.GUARD_UNREADABLE_ENTRY
         if via == F.VIA_ANSWER_SLOTS:
+            # The recording's side of the slot rule lookup checks for this
+            # request: its earlier answers, at the same positions, silent too.
+            silent = self.recorded_history_silent(entry, normalized)
+            if silent is None:
+                return None, F.GUARD_RECORDED_HISTORY_UNKNOWN
+            if not silent:
+                return None, F.GUARD_ANSWER_HAS_TEXT
             named = set(normalizer.PLACEHOLDER_RE.findall(json.dumps(entry[replay_cache.ENTRY_ANSWER], ensure_ascii=False)))
             # A timestamp's positions only ever count non-assistant messages.
             named = {t for t in named if normalizer.token_class(t) != normalizer.TIME_LITERAL_CLASS}
@@ -824,6 +895,38 @@ class ShadowProxy:
         if any(normalized.mapping.answer_names_dropped_file(t) for t in replay_cache.answer_texts(answer)):
             return None, F.GUARD_NAMES_DROPPED_FILE
         return answer, None
+
+    def recorded_history_silent(
+        self, entry: Dict[str, Any], normalized: normalizer.NormalizedRequest,
+    ) -> Optional[bool]:
+        """Whether the request `entry` answered held only silent answers where this request holds answers.
+
+        Record mode notes it in the entry from the raw request
+        (replay_cache.ENTRY_EARLIER_ANSWERS_SILENT). An entry recorded before
+        that has it read from the scrubbed messages record mode saved by the
+        entry's diag_message_hashes (save_message): None when any of them is
+        not in the cache or cannot be read, which refuses the slot as unknown.
+        """
+        noted = entry.get(replay_cache.ENTRY_EARLIER_ANSWERS_SILENT)
+        if isinstance(noted, bool):
+            return noted
+        hashes = entry.get(replay_cache.ENTRY_DIAG_MESSAGE_HASHES)
+        roles = normalized.roles()
+        if not isinstance(hashes, list) or len(hashes) != len(roles):
+            return None
+        for message_hash, role in zip(hashes, roles):
+            if role != normalizer.ASSISTANT_ROLE:
+                continue
+            text = self.cache.load_message(message_hash) if isinstance(message_hash, str) else None
+            try:
+                message = json.loads(text) if text is not None else None
+            except ValueError:
+                message = None
+            if not isinstance(message, dict):
+                return None
+            if not silent_answer(scrubbed_blanks_restored(message)):
+                return False
+        return True
 
     @staticmethod
     def settings_chain(body: Dict[str, Any]) -> str:
@@ -1077,13 +1180,17 @@ class ShadowProxy:
             replay_cache.ENTRY_RECORDED_BY: entry[F.JOB],
             replay_cache.ENTRY_RECORDED_AT: received,
             replay_cache.ENTRY_NORMALIZER_VERSION: self.key_context.normalizer_version,
+            # Whether a slot may serve this answer past this request's earlier
+            # answers (recorded_history_silent); never part of any key.
+            replay_cache.ENTRY_EARLIER_ANSWERS_SILENT: answers_silent(raw_messages),
         })
         self.cache.add_variant(*variant)
         slot_key, slots = normalizer.answer_slots(normalized, self.key_context)
         if slots:
             self.cache.save_slot(slot_key, entry[F.FINGERPRINT])
         # Each distinct message once, normalized and scrubbed, for a later miss's
-        # snippet. Most are already saved (every request repeats its history), so
+        # snippet, and for a slot's check that an entry recorded before
+        # ENTRY_EARLIER_ANSWERS_SILENT had silent earlier answers. Most are already saved (every request repeats its history), so
         # only the new ones are scrubbed, against the whole request's secret reads.
         missing = [(h, w) for h, w in zip(entry[F.DIAG_MESSAGE_HASHES], diag_walked) if not self.cache.has_message(h)]
         secret_reads = self._secret_reads(raw_messages, diag_walked) if missing else None

@@ -1,18 +1,25 @@
 # kube-proxy
 
 The binary the `kube-proxy` image runs. It is the [`k8s-api-proxy`](../k8s-api-proxy/README.md)
-server, with the same flags and environment variables, plus one thing that module cannot hold
-because it is specific to kube-agents: the task credential gate, and with it the workers the proxy
-admits and the limits it holds each of them to.
+server, with the same flags and environment variables, plus what that module cannot hold
+because it is specific to kube-agents: the `kube-agents/<version>` outbound `User-Agent` suffix
+and the task credential gate, with the workers the proxy admits and the limits it holds each of
+them to.
 
 `k8s-api-proxy/` stays generic and separately released. This module imports its server
 (`pkg/proxyserver`) and the task credential verifier (`a2a/taskcred`) through `replace` directives,
 and is built only into the image ([`deploy/kube-proxy/Dockerfile`](../deploy/kube-proxy/Dockerfile)).
 
 With the gate off this is the same server with the same flags, and it differs from the generic
-binary in three ways. It is built in this module, so a dependency both modules require resolves to
-the higher of the two versions. The `a2a` credential libraries are linked in. And the credential
-header is stripped from every caller's request before it is forwarded.
+binary in these respects: it is built in this module, so a dependency both modules require resolves
+to the higher of the two versions; the `a2a` credential libraries are linked in; the credential
+header is stripped from every caller's request before it is forwarded; and `Options.UserAgentSuffix`
+is set to `kube-agents/<version>` (with `dev` when the build carries no valid version token), so
+forwarded Kubernetes API requests preserve the caller's leading `User-Agent` (such as `kubectl/v1.x`)
+and append `kube-agents/<version>`, and the proxy's own Container API discovery, WIF/IAM token
+exchange, and host-cluster API calls (TokenReview and pod lookups) carry the same product token.
+Outbound `User-Agent` attribution is metrics-only and must not be used for authorization (callers
+can send their own matching segment, which deduplication preserves).
 
 ## The task credential gate
 
@@ -150,10 +157,11 @@ The gate reads four environment variables, the ones the broker reads, in the sam
 | `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                                                   |
 
 The operator renders the map as a file instead, so on `<agent>-kube-proxy` in an install with
-`AgentProfile` identities it renders the audience, the signing keys, the lifetime,
-`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` and `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, with the
-values it gives the broker
+`AgentProfile` identities it renders the audience, the signing keys, the lifetime and
+`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`, with the values it gives the broker
 ([`docs/designs/kube-proxy.md`](../docs/designs/kube-proxy.md#11-deployment-topology-in-kube-agents)).
+It renders `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256` as well only on a proxy in rollout
+fallback, one whose replicas can't report the map they loaded.
 
 The worker limits are four more, which only this binary reads. Each is a non-negative integer;
 unset or blank is the default shown, and `0` removes that limit:
@@ -205,9 +213,10 @@ above. It lets the map change without restarting the proxy. When it is set:
 - A file that can't be read or parsed keeps the map last loaded, and so does a blank one: a map with
   no workers is written `{}`. With `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256` set, so does a file
   whose hex SHA-256 is not that value, unless it only narrows the map loaded: every worker it names
-  is already one, with the same profile and tier. The operator renders the value from the map it
-  wrote, so an unbind takes effect on the reload, and a file edited in place of the operator's can
-  take workers away but never add one or change one. The failure is logged and counted
+  is already one, with the same profile and tier. The operator renders the value, from the map it
+  wrote, only on a proxy in rollout fallback. There a file edited in place of the operator's can
+  take workers away but never add one or change one, and an unbind still takes effect on the
+  reload. Elsewhere the variable is unset and the proxy loads any valid map the file holds. The failure is logged and counted
   in `kubeagents_kube_proxy_profile_gate_reload_failures_total`, once per distinct failure. A file
   that is missing or bad at startup leaves the gate on with no workers. The proxy never exits over
   the file.

@@ -53,7 +53,8 @@ After this change, through the A2A gateway:
   without that gateway, so one case grades both.
 - **The session route.** A conversation on `/session` is answered by the session persona.
   The gateway's bare `/feedback` answer is the same on every route; `/feedback <text>` there
-  is an ordinary turn.
+  is an ordinary turn, which the session persona composes and confirms the same way and files
+  by delegating to `platform` (#8879).
 - **A switch on the `PlatformAgent`.** Decided 2026-10-19: no field marks an install as unable
   to post. The worker tries, and the skill's failure path is the fallback.
 - **Filing to GitHub directly.** The form needs no credential and works when the install's

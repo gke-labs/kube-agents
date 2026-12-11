@@ -177,6 +177,7 @@ func agentProfileSpecPaths() []string {
 		p.Spec.YieldToPinned = true
 		p.Spec.Delegates = true
 		p.Spec.Harness.Type = agentv1alpha1.AgentProfileHarnessClaudeCode
+		p.Spec.TargetShape = agentv1alpha1.AgentProfileTargetShapeNamespace
 	})
 	raw, _ := json.Marshal(p.Spec)
 	var top map[string]json.RawMessage
@@ -630,9 +631,9 @@ func checkFixture(t *testing.T, path, rendered string) {
 // holds its hand-built envelope to the protocol.
 func TestTheAgentCardFixtureIsWhatTheOperatorRenders(t *testing.T) {
 	at := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
-	// With declared parameters, yieldToPinned, delegates, scriptsOnly and
-	// scripts, so the a2a contract test can hold the routing fields' names
-	// to lib.AgentCard's.
+	// With declared parameters, yieldToPinned, delegates, scriptsOnly,
+	// scripts and concurrency, so the a2a contract test can hold the routing
+	// fields' names to lib.AgentCard's.
 	card := desiredAgentCard(ptr.To(testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}
 		p.Spec.YieldToPinned = true
@@ -1692,6 +1693,9 @@ func TestTheCardCarriesWhatTheGatewayRoutesOn(t *testing.T) {
 	}
 	if len(card.Parameters) != 1 || card.Parameters[0] != (a2aCardParameter{Name: "namespace"}) {
 		t.Errorf("parameters = %+v", card.Parameters)
+	}
+	if card.Concurrency != 2 {
+		t.Errorf("concurrency = %d, want spec.concurrency (2)", card.Concurrency)
 	}
 	// A profile with neither: read alone, no pin, no parameters.
 	bare := desiredAgentCard(ptr.To(testAgentProfile("ns", "bare")))

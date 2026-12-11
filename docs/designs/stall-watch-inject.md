@@ -84,6 +84,23 @@ answers. A new episode records `card` as empty rather than leaving the key out, 
 card-filing watch read the key unguarded; a rollback then ends such an episode instead of crashing
 every tick.
 
+Amended 12/09 (#8868): a triage card finishes once its report is in, in minutes, so an episode no
+longer ends when its card does. It holds its namespace until the namespace's rows clear, for at
+most a day (`EPISODE_MAX_AGE_SECONDS`). An object that joins while the card is open is still a
+comment on it. One that joins after the card finished is a `controller-stall-update` inject on the
+alert's own session: one line in the alert's chat thread, with no quota and no agent turn. It is
+never a comment on the finished card, so no text of it reaches a triage agent; with no thread to
+say it in, the object is an unnotified ledger row and nothing else. Past the day, the next object raises a fresh alert naming everything still
+stalled, as a stall that clears and comes back does. Before alerting, the daemon folds a stall into
+its workload's open event incident (`incidentWorkloadDedupSeconds`, the event fold's window): an
+object whose Pods' controller, or which itself, has an admitted event row inside the window is said
+as a line in that incident's thread, and the alert names only the objects no incident covers. With
+none left, the record is ledgered as a duplicate of the incident, unnotified, and answered `folded`.
+The watch then opens the episode with no card and waits for none, and says nothing when it clears.
+A later new object in it waits as pending until it goes to the daemon (alone: the folded objects
+aren't sent again), so one held at the cap or refused is tried again. A folded episode has the same
+day's cap, past which the whole namespace goes again. The #5622 helpers port carries this episode handling and the update call.
+
 ### 3.3 The ledger is saved before the inject
 
 The card path had an idempotency key, so a tick whose ledger was not saved filed nothing new the next
@@ -387,8 +404,8 @@ cases do; the apply step is covered by the unit test above.
   `delivery_error`; the event watcher's daily recap excludes stall rows as it excludes drift rows,
   and `get_alert_history` lists the row as `undelivered`, but only when asked. The old path's "stall noticed" line went through cron
   delivery, which `chat-delivery-watch` monitors; the alert does not.
-- **The event watcher and the stall watch can report the same defect.** A Deployment whose Pods fail
-  with a reason on the watcher's list is triaged by the watcher on the Pod and, ten minutes later,
-  by the stall watch on the Deployment. That happens today and this design does not change it.
+- **The event watcher and the stall watch can report the same defect.** Since #8868 a stall folds
+  into the workload's open event incident inside the event fold's window (§3.2's amendment), so
+  within it the defect is one alert. Past the window the stall is alerted on its own, as before.
 - **Episodes opened before the upgrade whose subscription write failed stay unsubscribed.** The
   retry goes with `subscribe_card`; such a card is still worked, its report just does not reach chat.

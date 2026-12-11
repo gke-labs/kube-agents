@@ -16,7 +16,8 @@ name: Conformance
 # stops starting. That has already happened once here: the upstream-skill sync
 # tests sat outside every glob in `make test-python` and had never run.
 #
-# The suite is stdlib unittest plus PyYAML (and helm for one rendered-chart test) and finishes in seconds, so
+# The suite is stdlib unittest plus PyYAML and cryptography (and helm for one
+# rendered-chart test) and finishes in seconds, so
 # running it on every pull request costs less than maintaining the list of when
 # not to.
 #
@@ -56,7 +57,10 @@ jobs:
         with:
           python-version-file: ".agent-python-version"
 
-      # PyYAML, and helm for the one test that renders the chart (C5's operator
+      # PyYAML and cryptography from the hashed lock
+      # tests/conformance/requirements.txt (the harness imports the task
+      # credential verifier, which needs cryptography, so each module needs
+      # it); and helm for the one test that renders the chart (C5's operator
       # grant reads `helm template`, because a text read of the template drops
       # the lines that render the Role once per namespace). The suite reads
       # rendered manifests and chart templates as object sets rather than
@@ -67,7 +71,9 @@ jobs:
         with:
           version: v4.2.3
       - name: Install dependencies
-        run: python -m pip install --disable-pip-version-check pyyaml
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
+            -r tests/conformance/requirements.txt
 
       # Bucket 1 only. Bucket 2 needs a cluster; its intended home is the rc
       # pipeline, which does not run it yet.

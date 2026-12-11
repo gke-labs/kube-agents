@@ -221,6 +221,50 @@ NAP_ENTRY = {
     },
 }
 
+# The `errorMsg` arm for a node pool whose named reservation does not exist:
+# the first of the two entries, 5 minutes apart, that a throwaway cluster (GKE
+# 1.35.8-gke.1796000) logged on 2026-11-18, with the project replaced. A
+# second cluster of that day logged the same shape for a reservation that
+# exists only in another zone.
+RESERVATION_NOT_FOUND_GROUP = "gke-reservation-a-res-missing-01bf9e69-grp"
+RESERVATION_NOT_FOUND_GROUP_URL = (
+    f"https://www.googleapis.com/compute/v1/projects/acme/zones/us-central1-a/instanceGroups/{RESERVATION_NOT_FOUND_GROUP}"
+)
+# The same group as the node pool of that cluster lists it, read on the same
+# day: the pool names the instance group manager, the autoscaler names the
+# instance group.
+RESERVATION_NOT_FOUND_POOL_GROUP_URL = (
+    f"https://www.googleapis.com/compute/v1/projects/acme/zones/us-central1-a/instanceGroupManagers/{RESERVATION_NOT_FOUND_GROUP}"
+)
+RESERVATION_NOT_FOUND_ENTRY = {
+    "timestamp": "2026-11-18T16:37:13.235984554Z",
+    "jsonPayload": {
+        "resultInfo": {
+            "measureTime": "1795019831",
+            "results": [
+                {
+                    "eventId": "d4c0497e-139a-4816-9c18-2205c77ef99b",
+                    "errorMsg": {
+                        "messageId": "scale.up.error.reservation.not.found",
+                        "parameters": [RESERVATION_NOT_FOUND_GROUP_URL],
+                    },
+                }
+            ],
+        }
+    },
+}
+
+
+def reservation_not_found_entry(group, zone="us-central1-a"):
+    """A copy of the recorded entry that names another instance group. Such a
+    group name is not from a recording."""
+    entry = json.loads(json.dumps(RESERVATION_NOT_FOUND_ENTRY))
+    entry["jsonPayload"]["resultInfo"]["results"][0]["errorMsg"]["parameters"] = [
+        f"https://www.googleapis.com/compute/v1/projects/acme/zones/{zone}/instanceGroups/{group}"
+    ]
+    return entry
+
+
 # A healthy tick. The SOP's log filter does not return it; it carries neither
 # arm, so an entry like it that arrives anyway must count for nothing.
 HEALTHY_ENTRY = {"timestamp": "2026-08-14T02:00:00Z", "jsonPayload": {"status": "ok"}}
@@ -1867,6 +1911,9 @@ class SharedReservationReferenceTest(unittest.TestCase):
     def reference(self, name: str = SHARED_RES) -> str:
         return fs.SHARED_RESERVATION_REFERENCE.format(owner=self.OWNER, name=name)
 
+    def consumer_side(self, name, agents):
+        return fs.SHARED_RESERVATION_CONSUMER_SIDE.format(owner=self.OWNER, name=name, agents=agents)
+
     def excerpt(self, reservation: dict, owner: str | None = OWNER) -> str:
         return fs.check_reservation(reservation, frozenset({self.OWNER}), owner=owner)["excerpt"]
 
@@ -1877,7 +1924,10 @@ class SharedReservationReferenceTest(unittest.TestCase):
 
     def test_an_organization_share_names_it_too(self):
         excerpt = self.excerpt(v1_reservation(ORG_RES))
-        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1:], [self.reference(ORG_RES), fs.SHARED_WITH_ORGANIZATION])
+        self.assertEqual(
+            excerpt.split(fs.EXCERPT_SEPARATOR)[1:],
+            [self.reference(ORG_RES), self.consumer_side(ORG_RES, fs.SHARED_RESERVATION_SERVICE_AGENT_ANY), fs.SHARED_WITH_ORGANIZATION],
+        )
 
     def test_no_reference_where_only_the_owner_consumes_it(self):
         """A local reservation, or a share that names no consumer besides the
@@ -1913,6 +1963,10 @@ class SharedReservationReferenceTest(unittest.TestCase):
         self.assertEqual(
             hit["excerpt"],
             f"inUseCount=0/4 (0% used, 4 idle); a project besides the owner may consume it as projects/{self.OWNER}/reservations/{SHARED_RES}; "
+            f"a consumer project names it as --reservation-affinity=specific --reservation=projects/{self.OWNER}/reservations/{SHARED_RES} "
+            f"on a node pool, or name: {SHARED_RES} with project: {self.OWNER} in a ComputeClass, and finds it only once the owner "
+            "project grants a custom role holding compute.reservations.list to the consumer's GKE service agent: "
+            f"service-{CAPTURED_CONSUMER_NUMBER}@container-engine-robot.iam.gserviceaccount.com; "
             "shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner; "
             f"in the declared scope (0): none; outside the declared scope (1): {CAPTURED_CONSUMER_NUMBER}",
         )
@@ -2378,7 +2432,11 @@ class SharedReservationScopeTest(unittest.TestCase):
         self.assertEqual(
             excerpts["Reservation/us-east4-b:prod-org-res"],
             "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
-            f"projects/capacity-host/reservations/capacity-host-prod-org-res; {fs.SHARED_WITH_ORGANIZATION}",
+            "projects/capacity-host/reservations/capacity-host-prod-org-res; "
+            + fs.SHARED_RESERVATION_CONSUMER_SIDE.format(
+                owner="capacity-host", name="capacity-host-prod-org-res", agents=fs.SHARED_RESERVATION_SERVICE_AGENT_ANY
+            )
+            + f"; {fs.SHARED_WITH_ORGANIZATION}",
         )
 
     def test_the_shared_excerpt_carries_the_owner_qualified_reference(self):
@@ -2389,7 +2447,7 @@ class SharedReservationScopeTest(unittest.TestCase):
         self.assertTrue(
             shared.startswith(
                 "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
-                "projects/capacity-host/reservations/capacity-host-prod-shared-res; shareType=SPECIFIC_PROJECTS"
+                "projects/capacity-host/reservations/capacity-host-prod-shared-res; a consumer project names it as "
             ),
             shared,
         )
@@ -2532,21 +2590,23 @@ class ReservationAffinityTest(unittest.TestCase):
 
 
 class QuotaTest(unittest.TestCase):
+    # `N2_CPUS`, not `N4_CPUS`: `regions describe` lists the first and has no
+    # metric for N4 at all (us-central1 and us-east4, measured 2026-12-07).
     def test_flags_over_90_percent(self):
-        hit = fs.check_quota({"metric": "N4_CPUS", "limit": 100, "usage": 92}, "us-central1")
+        hit = fs.check_quota({"metric": "N2_CPUS", "limit": 100, "usage": 92}, "us-central1")
         self.assertIsNotNone(hit)
 
     def test_does_not_flag_under_90_percent(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 100, "usage": 70}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 100, "usage": 70}, "us-central1"))
 
     def test_zero_limit_is_not_a_crash(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 0, "usage": 0}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 0, "usage": 0}, "us-central1"))
 
     def test_only_node_capacity_metrics_count(self):
         """§3.7 is "GPU/TPU/CPU limits". A region describe returns every
         Compute quota there is -- 164 on `us-east4` -- and without a filter a
         project at 92% of `BACKEND_BUCKETS` publishes a `critical` stockout."""
-        for metric in ("CPUS", "CPUS_ALL_REGIONS", "N4_CPUS", "PREEMPTIBLE_CPUS",
+        for metric in ("CPUS", "CPUS_ALL_REGIONS", "N2_CPUS", "C3_CPUS", "PREEMPTIBLE_CPUS",
                        "NVIDIA_L4_GPUS", "TPU_V5_LITEPOD_SLICES"):
             with self.subTest(metric=metric, capacity=True):
                 self.assertIsNotNone(fs.check_quota({"metric": metric, "limit": 100, "usage": 95}, "us-central1"))
@@ -2563,7 +2623,49 @@ class QuotaTest(unittest.TestCase):
                 self.assertIsNone(fs.check_quota({"metric": metric, "limit": 100, "usage": 100}, "us-central1"))
 
     def test_absent_usage_is_not_a_crash(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 100}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 100}, "us-central1"))
+
+
+def listed_cluster(location, *machine_types, **extra):
+    """A running cluster as `enumerate_clusters` keeps it, with the node pools
+    its discovery listing carried."""
+    return {
+        "name": "c1",
+        "location": location,
+        fs.LISTED_NODE_POOLS_KEY: [{"name": f"p{i}", "config": {"machineType": t}} for i, t in enumerate(machine_types)],
+        **extra,
+    }
+
+
+class PoolFamiliesByRegionTest(unittest.TestCase):
+    def test_families_with_a_per_family_bucket_are_kept_per_region(self):
+        clusters = [
+            listed_cluster("us-central1-a", "n4-standard-8", "c4-highcpu-4"),
+            listed_cluster("us-central1", "n4d-standard-2"),
+            listed_cluster("us-east4", "c3d-standard-8", "n2-standard-4"),
+        ]
+        self.assertEqual(
+            fs.pool_families_by_region(clusters),
+            {"us-central1": {"n4", "c4", "n4d"}, "us-east4": {"c3d"}},
+        )
+
+    def test_families_with_no_per_family_bucket_are_left_out(self):
+        """`CPUS` (n1, e2), an older family's own metric (n2), Autopilot's
+        `ek`, the GPU-bound families and the TPU hosts have no bucket under
+        `cpus_per_vm_family`, so there is no unmeasured limit to note."""
+        for machine_type in ("e2-standard-4", "n1-standard-2", "custom-4-8192", "g1-small", "n2-standard-4",
+                             "ek-standard-8", "g2-standard-8", "a3-highgpu-8g", "a4-highgpu-8g",
+                             "ct5lp-hightpu-4t"):
+            with self.subTest(machine_type=machine_type):
+                self.assertEqual(fs.pool_families_by_region([listed_cluster("us-central1", machine_type)]), {})
+
+    def test_a_listing_without_pools_adds_nothing(self):
+        for cluster in ({"name": "c1", "location": "us-central1"},
+                        {"name": "c1", "location": "us-central1", fs.LISTED_NODE_POOLS_KEY: None},
+                        {"name": "c1", "location": "us-central1", fs.LISTED_NODE_POOLS_KEY: [{"name": "p"}, "x"]},
+                        listed_cluster("", "n4-standard-8")):
+            with self.subTest(cluster=cluster):
+                self.assertEqual(fs.pool_families_by_region([cluster]), {})
 
 
 class AutoscalerVisibilityTest(unittest.TestCase):
@@ -2669,6 +2771,87 @@ class AutoscalerVisibilityTest(unittest.TestCase):
                 [hit] = fs.check_autoscaler_out_of_resources(fs.autoscaler_message_ids([entry]))
                 self.assertEqual(hit["object"], f"ScaleUpError/{message_id}")
                 self.assertNotIn("needs_triage", hit)
+
+    def test_a_reservation_that_was_not_found_is_read(self):
+        """The two entries of the capture: one id, one instance group."""
+        second = json.loads(json.dumps(RESERVATION_NOT_FOUND_ENTRY))
+        second["timestamp"] = "2026-11-18T16:42:26.385377717Z"
+        found = fs.autoscaler_message_ids([RESERVATION_NOT_FOUND_ENTRY, second, HEALTHY_ENTRY])
+        self.assertEqual(set(found), {fs.AUTOSCALER_RESERVATION_NOT_FOUND})
+        self.assertEqual(found[fs.AUTOSCALER_RESERVATION_NOT_FOUND]["count"], 2)
+        [hit] = fs.check_autoscaler_out_of_resources(found)
+        self.assertEqual(hit["object"], "ScaleUpError/scale.up.error.reservation.not.found")
+        self.assertIn("2 occurrences", hit["excerpt"])
+        self.assertIn("2026-11-18T16:37:13 .. 2026-11-18T16:42:26", hit["excerpt"])
+        self.assertTrue(hit["excerpt"].endswith(f"; first affected: {RESERVATION_NOT_FOUND_GROUP}"))
+
+    def test_a_reservation_that_was_not_found_names_each_instance_group(self):
+        """The id can cover two node pools, and §3.10(d) can file one of them.
+        The finding that stays must name the other pool's group, in each
+        order of the log."""
+        recorded, other = RESERVATION_NOT_FOUND_ENTRY, reservation_not_found_entry("gke-c1-dev-pool-grp")
+        for entries, tail in (
+            ([recorded, other], f"; first affected: {RESERVATION_NOT_FOUND_GROUP}; also affected: gke-c1-dev-pool-grp"),
+            ([other, recorded, other], f"; first affected: gke-c1-dev-pool-grp; also affected: {RESERVATION_NOT_FOUND_GROUP}"),
+        ):
+            with self.subTest(first=tail):
+                [hit] = fs.check_autoscaler_out_of_resources(fs.autoscaler_message_ids(entries))
+                self.assertTrue(hit["excerpt"].endswith(tail), hit["excerpt"])
+
+    def test_a_reservation_that_was_not_found_in_many_groups_names_some_and_counts_the_rest(self):
+        entries = [reservation_not_found_entry(f"grp-{n}") for n in (7, 3, 1, 6, 2, 0, 5, 4)]
+        [hit] = fs.check_autoscaler_out_of_resources(fs.autoscaler_message_ids(entries))
+        self.assertTrue(hit["excerpt"].endswith("; first affected: grp-7; also affected: grp-0, grp-1, grp-2, grp-3, grp-4 and 2 more"), hit["excerpt"])
+
+    def test_a_reservation_that_was_not_found_has_its_own_impact_and_marker(self):
+        """The check's own sentence is about supply, quota and pod IPs. Each
+        fix creates billed capacity or replaces the node pool, as for
+        §3.10(d), so the sweep opens no pull request, class-backed or not."""
+        for groups in (frozenset(), frozenset({RESERVATION_NOT_FOUND_GROUP})):
+            with self.subTest(groups=groups):
+                [hit] = fs.check_autoscaler_out_of_resources(fs.autoscaler_message_ids([RESERVATION_NOT_FOUND_ENTRY]), groups)
+                self.assertEqual(hit["impact"], fs.RESERVATION_NOT_FOUND_IMPACT)
+                self.assertEqual(hit["needs_triage"], fs.RESERVED_POOL_TRIAGE)
+
+    def test_the_impact_of_a_reservation_that_was_not_found_is_true_after_the_fix_too(self):
+        """An entry can be 24 hours old, and the owner can have made the
+        reservation since. The sentence says what the log shows and gives the
+        condition. It does not say that the pool cannot add a node now."""
+        self.assertEqual(
+            fs.RESERVATION_NOT_FOUND_IMPACT,
+            "The autoscaler tried to add a node to a node pool that can consume only a named reservation, and that "
+            "reservation was not found. While the reservation is not in one of the pool's zones, or this project cannot "
+            "consume it, the pool cannot add a node.",
+        )
+
+    def test_the_procedure_names_each_id_that_the_collector_counts(self):
+        """The procedure's `Flag when` line and its remediation branches, held
+        in step with the collector's set: an id that the collector files and
+        the procedure does not name has no remediation to state."""
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split("(`autoscaler-out-of-resources`)")[1].split("\n#### ")[0]
+        flag_line = next(line for line in section.splitlines() if line.startswith("- **Flag when:**"))
+        # Only the list of ids: the line names some ids again after it.
+        flag_list, list_end, _ = flag_line.partition("within the past 24 hours")
+        self.assertTrue(list_end)
+        branches = [line for line in section.splitlines() if line.startswith("  - `scale.up.error.")]
+        for message_id in sorted(fs.AUTOSCALER_STOCKOUT_MESSAGE_IDS):
+            with self.subTest(message_id=message_id):
+                self.assertIn(f"`{message_id}`", flag_list)
+                self.assertEqual(len([line for line in branches if line.startswith(f"  - `{message_id}`:")]), 1)
+        self.assertEqual(len(branches), len(fs.AUTOSCALER_STOCKOUT_MESSAGE_IDS))
+
+    def test_the_other_ids_keep_the_check_s_own_impact_and_excerpt(self):
+        """Each id other than `reservation.not.found`, in two instance groups:
+        no impact of its own, and the first group only."""
+        for message_id in sorted(fs.AUTOSCALER_STOCKOUT_MESSAGE_IDS - {fs.AUTOSCALER_RESERVATION_NOT_FOUND}):
+            with self.subTest(message_id=message_id):
+                entries = [json.loads(json.dumps(ERROR_MSG_ENTRY)) for _ in range(2)]
+                for entry, group in zip(entries, (self.GROUP, "another-grp")):
+                    entry["jsonPayload"]["resultInfo"]["results"][0]["errorMsg"].update(messageId=message_id, parameters=[group])
+                [hit] = fs.check_autoscaler_out_of_resources(fs.autoscaler_message_ids(entries))
+                self.assertNotIn("impact", hit)
+                self.assertTrue(hit["excerpt"].endswith(f"; first affected: {self.GROUP}"), hit["excerpt"])
 
 
 class SpotScarcityTest(unittest.TestCase):
@@ -4818,13 +5001,72 @@ class CollectProjectTest(unittest.TestCase):
             if argv[:3] == ["gcloud", "compute", "reservations"]:
                 return run_of(0, json.dumps([{"name": "r1", "specificReservation": {"count": 10, "inUseCount": 1}}]))
             if argv[:3] == ["gcloud", "compute", "regions"]:
-                return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 100, "usage": 95}]}))
+                return run_of(0, json.dumps({"quotas": [{"metric": "N2_CPUS", "limit": 100, "usage": 95}]}))
             return run_of(0, "")
 
         entry = fs.collect_project("acme", {"us-central1"}, run=run)
         slugs = {c["check"] for c in entry["candidates"]}
         self.assertIn("reservation-mismatch-risk", slugs)
         self.assertIn("quota-exhaustion-risk", slugs)
+
+    def quota_run(self, quotas_by_region):
+        def run(argv, **kwargs):
+            if argv[:3] == ["gcloud", "compute", "reservations"]:
+                return run_of(0, "[]")
+            if argv[:4] == ["gcloud", "compute", "regions", "describe"]:
+                quotas = quotas_by_region.get(argv[4])
+                return run_of(0, json.dumps({"quotas": quotas})) if quotas is not None else run_of(1, "", "PERMISSION_DENIED")
+            return run_of(0, "")
+        return run
+
+    def test_a_family_the_read_does_not_list_is_noted_as_unmeasured(self):
+        """`regions describe` has no `N4_CPUS` or `C4_CPUS`; with no line
+        saying so, a fleet of n4 pools read as one with headroom. A note, not a
+        limitation: the read will never list them, and a limitation would make
+        every such run partial."""
+        run = self.quota_run({"us-central1": [{"metric": "CPUS", "limit": 24, "usage": 4},
+                                              {"metric": "N2_CPUS", "limit": 24, "usage": 0}]})
+        entry = fs.collect_project("acme", {"us-central1"}, run=run,
+                                   pool_families={"us-central1": {"n4", "c4", "n2"}})
+        self.assertNotIn("limitations", entry)
+        self.assertEqual(
+            entry["notes"],
+            "quota-exhaustion-risk did not measure the per-family CPU quota of C4, N4 in us-central1: "
+            "`gcloud compute regions describe` lists no C4_CPUS, N4_CPUS metric there, and the Service Usage "
+            "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage",
+        )
+        # Not a failed read either: the metrics the region does list were checked.
+        self.assertNotIn("checks_unevaluated", entry)
+        self.assertEqual([c["check"] for c in entry["commands"]], ["reservation-mismatch-risk", "quota-exhaustion-risk"])
+
+    def test_families_the_read_lists_add_no_note(self):
+        run = self.quota_run({"us-central1": [{"metric": "N2_CPUS", "limit": 24, "usage": 0},
+                                              {"metric": "C3_CPUS", "limit": 24, "usage": 0}]})
+        for families in ({"us-central1": {"n2", "c3"}}, {"us-east4": {"n4"}}, {}, None):
+            with self.subTest(families=families):
+                entry = fs.collect_project("acme", {"us-central1"}, run=run, pool_families=families)
+                self.assertNotIn("limitations", entry)
+                self.assertNotIn("notes", entry)
+
+    def test_a_region_whose_read_failed_is_not_also_called_unmeasured_by_family(self):
+        run = self.quota_run({"us-central1": [{"metric": "N2_CPUS", "limit": 24, "usage": 0}]})
+        entry = fs.collect_project("acme", {"us-central1", "us-east4"}, run=run,
+                                   pool_families={"us-central1": {"n2"}, "us-east4": {"n4"}})
+        self.assertIn("could not read these regions: us-east4", entry["limitations"])
+        self.assertNotIn("per-family", entry["limitations"])
+        self.assertNotIn("notes", entry)
+
+    def test_the_sweep_hands_each_project_its_pools_families(self):
+        def cluster_list(project):
+            return run_of(0, json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING",
+                                          "nodePools": [{"name": "p", "config": {"machineType": "n4-standard-8"}}]}]))
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(fs, "KUBECONFIG_DIR", Path(tmp)):
+                manifest = fs.collect_fleet("acme", run=fleet_run({}, projects="acme\n", cluster_list=cluster_list))
+        project = next(c for c in manifest["clusters"] if c["name"] == "project/acme")
+        self.assertIn("per-family CPU quota of N4 in us-central1", project["notes"])
+        self.assertNotIn("limitations", project)
 
     def test_no_data_is_unevaluated_not_absent(self):
         """Both reads failing used to drop the project entry, which reads as
@@ -4989,13 +5231,56 @@ class ReservedPoolTest(unittest.TestCase):
         zones = {project: fs.reservation_zones([r for r in reservations if f"/projects/{project}/" in r["zone"]]) for project in read}
         fs.file_reserved_pools(entry, zones, frozenset(swept))
         self.assertNotIn(fs.RESERVED_POOLS_KEY, entry)
+        self.assertNotIn(fs.RESERVATION_SIGN_GROUPS_KEY, entry)
         return entry
+
+    SIGN_SLUG = "autoscaler-out-of-resources"
+    SIGN_OBJECT = "ScaleUpError/scale.up.error.reservation.not.found"
+
+    @staticmethod
+    def pool_with_group(name, reservation, **config):
+        """A reserved pool with the instance group that the recorded autoscaler
+        entry names, as the pool lists it."""
+        return {**reserved_node_pool(name, reservation, **config), "instanceGroupUrls": [RESERVATION_NOT_FOUND_POOL_GROUP_URL]}
+
+    @staticmethod
+    def pool_with_groups(name, reservation, *groups, zones=("us-central1-c",)):
+        """A reserved pool with one instance group in each of its zones, as a
+        pool lists them. A group that is not the recorded one has a name that
+        is not from a recording."""
+        urls = [f"https://www.googleapis.com/compute/v1/projects/acme/zones/{zone}/instanceGroupManagers/{group}" for zone, group in zip(zones, groups)]
+        return {**reserved_node_pool(name, reservation, zones=zones), "instanceGroupUrls": urls}
+
+    # A regional pool has one instance group for each zone.
+    REGIONAL_ZONES = ("us-central1-b", "us-central1-a", "us-central1-c")
+    REGIONAL_GROUPS = ("gke-c1-res-missing-b-grp", RESERVATION_NOT_FOUND_GROUP, "gke-c1-res-missing-c-grp")
+
+    def sign(self, groups=(RESERVATION_NOT_FOUND_GROUP,)):
+        """What `collect_cluster` leaves on an entry whose autoscaler log has
+        the reservation-not-found sign for `groups`: the §3.11 candidate and
+        the groups."""
+        return {
+            "candidates": [fs._emit(self.SIGN_SLUG, {"object": self.SIGN_OBJECT, "excerpt": "x"})],
+            fs.RESERVATION_SIGN_GROUPS_KEY: list(groups),
+        }
+
+    def checks_filed(self, entry):
+        return [(c["check"], c["object"]) for c in entry["candidates"]]
 
     def test_the_pool_shape_gke_returns(self):
         self.assertEqual(
             fs.reserved_pool(reserved_node_pool("res-pool", "r1", zones=("us-central1-c", "us-central1-a")), "acme"),
-            {"pool": "res-pool", "zones": ["us-central1-a", "us-central1-c"], "reservations": [("acme", "r1")]},
+            {"pool": "res-pool", "zones": ["us-central1-a", "us-central1-c"], "reservations": [("acme", "r1")], "groups": []},
         )
+
+    def test_the_pool_s_instance_groups_are_named_without_their_url(self):
+        self.assertEqual(fs.reserved_pool(self.pool_with_group("res-pool", "r1"), "acme")["groups"], [RESERVATION_NOT_FOUND_GROUP])
+
+    def test_a_group_url_that_is_no_string_names_no_group(self):
+        """GKE returns strings. A value of another type must not cost the
+        cluster: the pool is still a reserved pool."""
+        pool = {**reserved_node_pool("res-pool", "r1"), "instanceGroupUrls": [None, RESERVATION_NOT_FOUND_POOL_GROUP_URL, 7]}
+        self.assertEqual(fs.reserved_pool(pool, "acme")["groups"], [RESERVATION_NOT_FOUND_GROUP])
 
     def test_a_zero_node_pool_with_no_autoscaling_is_reserved_too(self):
         """The shape the seeded fixture plants: GKE omits `autoscaling` and
@@ -5157,6 +5442,121 @@ class ReservedPoolTest(unittest.TestCase):
         self.assertEqual(entry["commands"], [])
         self.assertTrue(entry["limitations"].startswith("an earlier limitation; reservation-mismatch-risk could not be judged: "))
 
+    def test_the_sign_for_a_pool_that_this_arm_filed_is_not_a_second_finding(self):
+        """One fault, one finding: the pool's finding already says that the
+        autoscaler reports the sign."""
+        entry = self.filed(self.pool_with_group("res-missing", "no-such-reservation"), **self.sign())
+        self.assertEqual(self.checks_filed(entry), [(self.SLUG, "NodePool/res-missing")])
+
+    def test_the_sign_for_one_group_of_the_filed_pools_is_not_a_second_finding(self):
+        """The filed pools can have more groups than the sign names: a regional
+        pool has one group for each zone, and a cluster can have a second
+        filed pool."""
+        regional = self.pool_with_groups("res-missing", "no-such-reservation", *self.REGIONAL_GROUPS, zones=self.REGIONAL_ZONES)
+        second = self.pool_with_groups("res-missing-2", "no-such-reservation", "gke-c1-res-missing-2-grp")
+        for why, pools in (
+            ("a regional pool", [regional]),
+            ("two filed pools", [self.pool_with_group("res-missing", "no-such-reservation"), second]),
+        ):
+            with self.subTest(why=why):
+                entry = self.filed(*pools, **self.sign())
+                self.assertEqual(self.checks_filed(entry), [(self.SLUG, f"NodePool/{pool['name']}") for pool in pools])
+
+    def test_the_sign_stays_when_the_reservations_of_the_owner_project_were_not_read(self):
+        """This arm did not compare the pool, so the sign is the only finding
+        of the fault."""
+        entry = self.filed(self.pool_with_group("res-missing", "no-such-reservation"), read=(), **self.sign())
+        self.assertEqual(self.checks_filed(entry), [(self.SIGN_SLUG, self.SIGN_OBJECT)])
+        self.assertEqual([e["check"] for e in entry["checks_unevaluated"]], [self.SLUG])
+
+    def test_the_fleet_keeps_the_sign_when_the_reservations_read_fails(self):
+        _, cluster = self.fleet(
+            self.pool_with_group("res-missing", "no-such-reservation"), reservations_rc=1, log_entries=[RESERVATION_NOT_FOUND_ENTRY]
+        )
+        self.assertEqual([c for c in self.checks_filed(cluster) if c[0] in (self.SLUG, self.SIGN_SLUG)], [(self.SIGN_SLUG, self.SIGN_OBJECT)])
+        self.assertIn(self.SLUG, {e["check"] for e in cluster["checks_unevaluated"]})
+
+    def test_the_sign_stays_when_this_arm_filed_nothing_for_its_group(self):
+        present = [listed_reservation("r1", "us-central1-c")]
+        for why, pools, reservations, groups in (
+            ("no pool consumes only a named reservation", [], [], [RESERVATION_NOT_FOUND_GROUP]),
+            ("the reservation is in the pool's zone now", [self.pool_with_group("res-pool", "r1")], present, [RESERVATION_NOT_FOUND_GROUP]),
+            ("the owner project is outside the run", [self.pool_with_group("shared", "projects/host/reservations/r1")], [], [RESERVATION_NOT_FOUND_GROUP]),
+            ("the pool that was filed has another group", [reserved_node_pool("res-missing", "no-such-reservation")], [], [RESERVATION_NOT_FOUND_GROUP]),
+            ("a second group is of no filed pool", [self.pool_with_group("res-missing", "no-such-reservation")], [], [RESERVATION_NOT_FOUND_GROUP, "other-grp"]),
+            ("the sign named no group", [self.pool_with_group("res-missing", "no-such-reservation")], [], []),
+        ):
+            with self.subTest(why=why):
+                entry = self.filed(*pools, reservations=reservations, **self.sign(groups))
+                self.assertIn((self.SIGN_SLUG, self.SIGN_OBJECT), self.checks_filed(entry))
+
+    def test_another_id_of_the_autoscaler_check_is_never_removed(self):
+        entry = self.filed(
+            self.pool_with_group("res-missing", "no-such-reservation"),
+            candidates=[fs._emit(self.SIGN_SLUG, {"object": "ScaleUpError/scale.up.error.out.of.resources", "excerpt": "x"})],
+            **{fs.RESERVATION_SIGN_GROUPS_KEY: [RESERVATION_NOT_FOUND_GROUP]},
+        )
+        self.assertEqual(self.checks_filed(entry), [(self.SIGN_SLUG, "ScaleUpError/scale.up.error.out.of.resources"), (self.SLUG, "NodePool/res-missing")])
+
+    def test_collect_cluster_hands_the_groups_of_the_sign_to_the_fleet(self):
+        pool = self.pool_with_group("res-missing", "no-such-reservation")
+        entry = CollectClusterTest.run_with(self, pools=[pool], log_entries=[RESERVATION_NOT_FOUND_ENTRY])
+        self.assertEqual(entry[fs.RESERVATION_SIGN_GROUPS_KEY], [RESERVATION_NOT_FOUND_GROUP])
+        self.assertEqual(entry[fs.RESERVED_POOLS_KEY][0]["groups"], [RESERVATION_NOT_FOUND_GROUP])
+        self.assertIn((self.SIGN_SLUG, self.SIGN_OBJECT), self.checks_filed(entry))
+        clean = CollectClusterTest.run_with(self, pools=[pool], log_entries=[ERROR_MSG_ENTRY])
+        self.assertNotIn(fs.RESERVATION_SIGN_GROUPS_KEY, clean)
+
+    def test_the_fleet_files_one_finding_for_one_missing_reservation(self):
+        manifest, cluster = self.fleet(self.pool_with_group("res-missing", "no-such-reservation"), log_entries=[RESERVATION_NOT_FOUND_ENTRY])
+        self.assertEqual([c for c in self.checks_filed(cluster) if c[0] in (self.SLUG, self.SIGN_SLUG)], [(self.SLUG, "NodePool/res-missing")])
+        # The log read ran and stays recorded.
+        self.assertIn(self.SIGN_SLUG, {c["check"] for c in cluster["commands"]})
+        self.assertNotIn(fs.RESERVATION_SIGN_GROUPS_KEY, json.dumps(manifest))
+
+    def test_the_fleet_keeps_the_sign_for_a_pool_that_this_arm_does_not_flag(self):
+        """§3.10 does not flag a non-production pool; the failed scale-up is
+        still in the log."""
+        _, cluster = self.fleet(self.pool_with_group("dev-pool", "no-such-reservation"), log_entries=[RESERVATION_NOT_FOUND_ENTRY])
+        self.assertEqual([c for c in self.checks_filed(cluster) if c[0] in (self.SLUG, self.SIGN_SLUG)], [(self.SIGN_SLUG, self.SIGN_OBJECT)])
+
+    def test_the_fleet_files_one_finding_for_a_regional_pool_whichever_group_the_sign_names(self):
+        """The pool lists three groups and the autoscaler names one, two or
+        three of them."""
+        regional = self.pool_with_groups("res-missing", "no-such-reservation", *self.REGIONAL_GROUPS, zones=self.REGIONAL_ZONES)
+        # For the recorded group, the copy is equal to the recorded entry.
+        entry_of = {group: reservation_not_found_entry(group, zone) for zone, group in zip(self.REGIONAL_ZONES, self.REGIONAL_GROUPS)}
+        self.assertEqual(entry_of[RESERVATION_NOT_FOUND_GROUP], RESERVATION_NOT_FOUND_ENTRY)
+        for named in (*([group] for group in self.REGIONAL_GROUPS), list(self.REGIONAL_GROUPS)):
+            with self.subTest(named=named):
+                _, cluster = self.fleet(regional, log_entries=[entry_of[group] for group in named])
+                self.assertEqual([c for c in self.checks_filed(cluster) if c[0] in (self.SLUG, self.SIGN_SLUG)], [(self.SLUG, "NodePool/res-missing")])
+
+    def test_the_fleet_keeps_the_sign_for_the_pool_that_this_arm_did_not_file(self):
+        """A production pool and a `dev` pool, each with the sign: this arm
+        files the first, and the sign stays for the second, in each order of
+        the log. Its excerpt names the group of the `dev` pool."""
+        production = self.pool_with_group("res-missing", "no-such-reservation")
+        dev = self.pool_with_groups("dev-pool", "no-such-reservation", "gke-c1-dev-pool-grp")
+        of_production, of_dev = RESERVATION_NOT_FOUND_ENTRY, reservation_not_found_entry("gke-c1-dev-pool-grp", zone="us-central1-c")
+        for why, entries in (("the production pool is first in the log", [of_production, of_dev]), ("the dev pool is first in the log", [of_dev, of_production])):
+            with self.subTest(why=why):
+                _, cluster = self.fleet(production, dev, log_entries=entries)
+                self.assertEqual(
+                    [c for c in self.checks_filed(cluster) if c[0] in (self.SLUG, self.SIGN_SLUG)],
+                    [(self.SIGN_SLUG, self.SIGN_OBJECT), (self.SLUG, "NodePool/res-missing")],
+                )
+                [sign] = [c for c in cluster["candidates"] if c["check"] == self.SIGN_SLUG]
+                self.assertIn("gke-c1-dev-pool-grp", sign["excerpt"])
+
+    def test_the_sign_of_two_pools_that_this_arm_does_not_flag_names_both_groups(self):
+        first = self.pool_with_group("dev-pool", "no-such-reservation")
+        second = self.pool_with_groups("qa-pool", "no-such-reservation", "gke-c1-qa-pool-grp")
+        entries = [RESERVATION_NOT_FOUND_ENTRY, reservation_not_found_entry("gke-c1-qa-pool-grp", zone="us-central1-c")]
+        _, cluster = self.fleet(first, second, log_entries=entries)
+        [sign] = [c for c in cluster["candidates"] if c["check"] in (self.SLUG, self.SIGN_SLUG)]
+        self.assertTrue(sign["excerpt"].endswith(f"; first affected: {RESERVATION_NOT_FOUND_GROUP}; also affected: gke-c1-qa-pool-grp"), sign["excerpt"])
+
     def test_an_entry_with_no_reserved_pool_is_left_as_it_is(self):
         entry = {"name": "acme/us-central1/c1", "project": "acme", "outcome": "gate-failed", "error": "x"}
         fs.file_reserved_pools(entry, {}, frozenset({"acme"}))
@@ -5178,13 +5578,15 @@ class ReservedPoolTest(unittest.TestCase):
         # Stamped, since the slug's record is gone.
         self.assertIn("kubectl get computeclasses", candidate["command"])
 
-    def fleet(self, pool, *, reservations_rc=0, reservations=()):
-        """One project, one cluster whose listing carries `pool`."""
-        listing = json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING", "nodePools": [pool]}])
+    def fleet(self, *pools, reservations_rc=0, reservations=(), log_entries=None):
+        """One project, one cluster whose listing carries `pools`."""
+        listing = json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING", "nodePools": list(pools)}])
 
         def run(argv, **kwargs):
             if argv[:3] == ["gcloud", "container", "clusters"] and "list" in argv:
                 return run_of(0, listing)
+            if argv[:3] == ["gcloud", "logging", "read"]:
+                return run_of(0, json.dumps(log_entries) if log_entries else "")
             if "get-credentials" in argv:
                 return run_of(0)
             if argv[:2] == ["kubectl", "get"]:
@@ -7457,16 +7859,16 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             "prod-primary",
             "us-central1",
             [
-                {"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}},
-                {"name": "pool-b", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}},
+                {"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n2-standard-8"}},
+                {"name": "pool-b", "currentNodeCount": 10, "config": {"machineType": "n2-standard-8"}},
             ],
         )
-        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
-        # Each pool needs 80 vCPU (fits under 100), but combined 160 > 100 on N4_CPUS.
-        dr_quotas = [{"metric": "N4_CPUS", "limit": 120.0, "usage": 20.0}]
+        dr_types = [{"name": "n2-standard-8", "zone": "us-east4-a"}]
+        # Each pool needs 80 vCPU (fits under 100), but combined 160 > 100 on N2_CPUS.
+        dr_quotas = [{"metric": "N2_CPUS", "limit": 120.0, "usage": 20.0}]
         findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
         self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0]["object"], "Quota/us-east4:N4_CPUS")
+        self.assertEqual(findings[0]["object"], "Quota/us-east4:N2_CPUS")
         self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
         self.assertIn("pool-a, pool-b", findings[0]["excerpt"])
         self.assertIn("combined needed 160", findings[0]["excerpt"])
@@ -7475,12 +7877,12 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         primary = self._cluster(
             "prod-primary",
             "us-central1",
-            [{"name": "web-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-4"}}],
+            [{"name": "web-pool", "currentNodeCount": 4, "config": {"machineType": "c3-standard-4"}}],
         )
-        dr_types = [{"name": "n4-standard-4", "zone": "us-east4-a"}]
+        dr_types = [{"name": "c3-standard-4", "zone": "us-east4-a"}]
         dr_quotas = [
             {"metric": "CPUS", "limit": 200.0, "usage": 20.0},
-            {"metric": "N4_CPUS", "limit": 64.0, "usage": 16.0},
+            {"metric": "C3_CPUS", "limit": 64.0, "usage": 16.0},
         ]
         # Same region produces no finding even with empty machine_types/quotas.
         self.assertEqual(fs.check_dr_region_capacity_gap(primary, "us-central1", [], []), [])
@@ -7491,21 +7893,21 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         primary = self._cluster(
             "prod-primary",
             "us-central1",
-            [{"name": "app-pool", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+            [{"name": "app-pool", "currentNodeCount": 10, "config": {"machineType": "n2-standard-8"}}],
         )
         dr = self._cluster(
             "prod-dr",
             "us-east4",
-            [{"name": "app-pool", "currentNodeCount": 6, "config": {"machineType": "n4-standard-8"}}],
+            [{"name": "app-pool", "currentNodeCount": 6, "config": {"machineType": "n2-standard-8"}}],
         )
-        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
-        # Additional demand is (10 - 6) * 8 = 32 vCPU; N4_CPUS headroom is 40 vCPU -> fits!
-        dr_quotas = [{"metric": "N4_CPUS", "limit": 88.0, "usage": 48.0}]
+        dr_types = [{"name": "n2-standard-8", "zone": "us-east4-a"}]
+        # Additional demand is (10 - 6) * 8 = 32 vCPU; N2_CPUS headroom is 40 vCPU -> fits!
+        dr_quotas = [{"metric": "N2_CPUS", "limit": 88.0, "usage": 48.0}]
         self.assertEqual(fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas, dr_cluster=dr), [])
-        # Without the 6 standby nodes, 80 vCPU > 40 headroom breaches N4_CPUS.
+        # Without the 6 standby nodes, 80 vCPU > 40 headroom breaches N2_CPUS.
         without_dr = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
         self.assertEqual(len(without_dr), 1)
-        self.assertEqual(without_dr[0]["quota_shortfalls"][0]["metric"], "N4_CPUS")
+        self.assertEqual(without_dr[0]["quota_shortfalls"][0]["metric"], "N2_CPUS")
 
     def test_non_production_exempt_and_zero_node_pools_are_skipped(self):
         primary = self._cluster(
@@ -7615,6 +8017,96 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         self.assertEqual(by_pool["compute-n2d-pool"]["recommended_alternatives"], ["n4", "c3"])
         self.assertEqual(by_pool["gpu-l4-pool"]["cause"], fs.DR_CAUSE_QUOTA)
         self.assertNotIn("general-e2-pool", by_pool)
+        # Every pool's CPU quota is a metric the region read lists.
+        self.assertEqual(report[fs.NOTES_KEY], [])
+
+    def test_n4_and_c4_pools_note_unmeasured_family_quota_instead_of_matching(self):
+        # `regions describe` lists no N4_CPUS or C4_CPUS, so the region cannot
+        # read as matching on those pools' quota: no finding, but a note.
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {"name": "web-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-4"}},
+                {"name": "api-c4", "currentNodeCount": 2, "config": {"machineType": "c4-standard-8"}},
+                {"name": "app-n2", "currentNodeCount": 2, "config": {"machineType": "n2-standard-8"}},
+                {"name": "general-e2", "currentNodeCount": 2, "config": {"machineType": "e2-standard-4"}},
+                {"name": "legacy-n1", "currentNodeCount": 2, "config": {"machineType": "n1-standard-4"}},
+                {
+                    "name": "gpu-g2",
+                    "currentNodeCount": 1,
+                    "config": {"machineType": "g2-standard-4", "accelerators": [{"acceleratorType": "nvidia-l4", "acceleratorCount": "1"}]},
+                },
+                {"name": "spot-n4", "currentNodeCount": 2, "config": {"machineType": "n4-standard-4", "spot": True}},
+            ],
+        )
+        dr_types = [
+            {"name": t, "zone": "us-east4-a"}
+            for t in ("n4-standard-4", "c4-standard-8", "n2-standard-8", "e2-standard-4", "n1-standard-4", "g2-standard-4")
+        ]
+        dr_quotas = [
+            {"metric": "CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "N2_CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "NVIDIA_L4_GPUS", "limit": 8.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_CPUS", "limit": 64.0, "usage": 0.0},
+        ]
+        notes: list[str] = []
+        self.assertEqual(fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas, notes_out=notes), [])
+        self.assertEqual(
+            notes,
+            [
+                "DR regional parity did not measure the per-family CPU quota of NodePool/api-c4 (c4-standard-8) in us-east4: "
+                "`gcloud compute regions describe` lists no C4_CPUS metric there, and the Service Usage read that holds "
+                "those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage",
+                "DR regional parity did not measure the per-family CPU quota of NodePool/web-n4 (n4-standard-4) in us-east4: "
+                "`gcloud compute regions describe` lists no N4_CPUS metric there, and the Service Usage read that holds "
+                "those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage",
+            ],
+        )
+
+    def test_unmeasured_family_note_is_skipped_when_capacity_already_fails_or_standby_covers_it(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "web-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-4"}}],
+        )
+        quotas = [{"metric": "CPUS", "limit": 500.0, "usage": 0.0}]
+        not_offered: list[str] = []
+        findings = fs.check_dr_region_capacity_gap(
+            primary, "us-east4", [{"name": "n2-standard-4", "zone": "us-east4-a"}], quotas, notes_out=not_offered
+        )
+        self.assertEqual([f["cause"] for f in findings], [fs.DR_CAUSE_CAPACITY])
+        self.assertEqual(not_offered, [])
+        covered: list[str] = []
+        standby = self._cluster("prod-dr", "us-east4", [{"name": "web-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-4"}}])
+        self.assertEqual(
+            fs.check_dr_region_capacity_gap(
+                primary, "us-east4", [{"name": "n4-standard-4", "zone": "us-east4-a"}], quotas, dr_cluster=standby, notes_out=covered
+            ),
+            [],
+        )
+        self.assertEqual(covered, [])
+
+    def test_collect_dr_region_parity_reports_unmeasured_family_in_notes_not_limitations(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "web-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-4"}}],
+        )
+
+        def fake_run(argv: list[str], **_kwargs):
+            if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                return run_of(0, json.dumps([{"name": "n4-standard-4", "zone": "us-east4-a", "guestCpus": 4}]))
+            if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                return run_of(0, json.dumps({"quotas": [{"metric": "CPUS", "limit": 500.0, "usage": 0.0}]}))
+            return run_of(1, "", f"unexpected: {argv}")
+
+        report = fs.collect_dr_region_parity(clusters=[primary], dr_region="us-east4", run=fake_run)
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["limitations"], [])
+        self.assertEqual(report["unevaluated"], [])
+        self.assertEqual(len(report[fs.NOTES_KEY]), 1)
+        self.assertIn("NodePool/web-n4 (n4-standard-4) in us-east4", report[fs.NOTES_KEY][0])
 
     def test_fixture_cli_exits_nonzero_on_missing_file(self):
         buf = io.StringIO()
@@ -7832,18 +8324,18 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             "prod-primary",
             "us-central1",
             [
-                {"name": "big-pool", "currentNodeCount": 15, "config": {"machineType": "n4-standard-8"}},
-                {"name": "small-pool", "currentNodeCount": 5, "config": {"machineType": "n4-standard-8"}},
+                {"name": "big-pool", "currentNodeCount": 15, "config": {"machineType": "n2-standard-8"}},
+                {"name": "small-pool", "currentNodeCount": 5, "config": {"machineType": "n2-standard-8"}},
             ],
         )
-        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
+        dr_types = [{"name": "n2-standard-8", "zone": "us-east4-a"}]
         # big-pool needs 120 (>100), small-pool needs 40 (<=100), combined 160 (>100).
-        dr_quotas = [{"metric": "N4_CPUS", "limit": 100.0, "usage": 0.0}]
+        dr_quotas = [{"metric": "N2_CPUS", "limit": 100.0, "usage": 0.0}]
         findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
         objects = [f["object"] for f in findings]
         self.assertIn("NodePool/big-pool", objects)
-        self.assertIn("Quota/us-east4:N4_CPUS", objects)
-        agg = next(f for f in findings if f["object"] == "Quota/us-east4:N4_CPUS")
+        self.assertIn("Quota/us-east4:N2_CPUS", objects)
+        agg = next(f for f in findings if f["object"] == "Quota/us-east4:N2_CPUS")
         self.assertIn("combined needed 160", agg["excerpt"])
         # Pure quota findings with no offered alternatives use quota staging advice.
         self.assertEqual(agg["staging_test"], fs.DR_QUOTA_STAGING_ADVICE)
@@ -8004,7 +8496,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         standard = self._cluster(
             "prod-std",
             "us-central1",
-            [{"name": "pool-a", "currentNodeCount": 2, "config": {"machineType": "n4-standard-8"}}],
+            [{"name": "pool-a", "currentNodeCount": 2, "config": {"machineType": "n2-standard-8"}}],
             project="proj-in",
         )
         issued: list[list[str]] = []
@@ -8040,8 +8532,8 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             "prod-primary",
             "us-central1",
             [
-                {"name": "pool-b", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}},
-                {"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}},
+                {"name": "pool-b", "currentNodeCount": 10, "config": {"machineType": "n2-standard-8"}},
+                {"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n2-standard-8"}},
             ],
         )
         primary_b = self._cluster(
@@ -8049,8 +8541,8 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             "us-central1",
             list(reversed(primary_a["nodePools"])),
         )
-        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
-        dr_quotas = [{"metric": "N4_CPUS", "limit": 120.0, "usage": 20.0}]
+        dr_types = [{"name": "n2-standard-8", "zone": "us-east4-a"}]
+        dr_quotas = [{"metric": "N2_CPUS", "limit": 120.0, "usage": 20.0}]
         f1 = fs.check_dr_region_capacity_gap(primary_a, "us-east4", dr_types, dr_quotas)
         f2 = fs.check_dr_region_capacity_gap(primary_b, "us-east4", dr_types, dr_quotas)
         self.assertEqual(f1, f2)
@@ -8060,7 +8552,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             **self._cluster(
                 "prod-dr",
                 "us-east4",
-                [{"name": "pool-a", "initialNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+                [{"name": "pool-a", "initialNodeCount": 10, "config": {"machineType": "n2-standard-8"}}],
                 labels={"dr-role": "dr", "dr-pair": "core"},
             ),
             "outcome": fs.UNREACHABLE_OUTCOME,
@@ -8070,7 +8562,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         primary_paired = self._cluster(
             "prod-primary",
             "us-central1",
-            [{"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+            [{"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n2-standard-8"}}],
             labels={"dr-role": "primary", "dr-pair": "core"},
         )
 
@@ -8078,7 +8570,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
                 return run_of(0, json.dumps(dr_types))
             if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
-                return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 40.0, "usage": 0.0}]}))
+                return run_of(0, json.dumps({"quotas": [{"metric": "N2_CPUS", "limit": 40.0, "usage": 0.0}]}))
             return run_of(1, "", f"unexpected: {argv}")
 
         report = fs.collect_dr_region_parity(clusters=[primary_paired, unreadable_dr], run=fake_run)
@@ -8147,30 +8639,30 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         primary = self._cluster(
             "prod-primary",
             "us-central1",
-            [{"name": "prod-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+            [{"name": "prod-n2", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}}],
         )
         dr_mixed = self._cluster(
             "prod-dr",
             "us-east4",
             [
-                {"name": "staging-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {"name": "staging-n2", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}},
                 {
-                    "name": "shared-n4",
+                    "name": "shared-n2",
                     "currentNodeCount": 4,
-                    "config": {"machineType": "n4-standard-8", "resourceLabels": {"environment": "dev"}},
+                    "config": {"machineType": "n2-standard-8", "resourceLabels": {"environment": "dev"}},
                 },
                 {
-                    "name": "exempt-n4",
+                    "name": "exempt-n2",
                     "currentNodeCount": 4,
-                    "config": {"machineType": "n4-standard-8", "labels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
+                    "config": {"machineType": "n2-standard-8", "labels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
                 },
-                {"name": "prod-standby-n4", "currentNodeCount": 1, "config": {"machineType": "n4-standard-8"}},
+                {"name": "prod-standby-n2", "currentNodeCount": 1, "config": {"machineType": "n2-standard-8"}},
             ],
         )
-        self.assertEqual(fs._dr_existing_shape_nodes(dr_mixed), {("n4-standard-8", (), False): 1})
+        self.assertEqual(fs._dr_existing_shape_nodes(dr_mixed), {("n2-standard-8", (), False): 1})
 
-        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a", "guestCpus": 8}]
-        dr_quotas = [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]
+        dr_types = [{"name": "n2-standard-8", "zone": "us-east4-a", "guestCpus": 8}]
+        dr_quotas = [{"metric": "N2_CPUS", "limit": 16.0, "usage": 0.0}]
         findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas, dr_cluster=dr_mixed)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
@@ -8182,11 +8674,11 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             "prod-dr-excluded",
             "us-east4",
             [
-                {"name": "dev-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {"name": "dev-n2", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}},
                 {
-                    "name": "optout-n4",
+                    "name": "optout-n2",
                     "currentNodeCount": 4,
-                    "config": {"machineType": "n4-standard-8", "resourceLabels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
+                    "config": {"machineType": "n2-standard-8", "resourceLabels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
                 },
             ],
         )
@@ -8195,7 +8687,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             primary,
             "us-east4",
             dr_types,
-            [{"metric": "N4_CPUS", "limit": 24.0, "usage": 0.0}],
+            [{"metric": "N2_CPUS", "limit": 24.0, "usage": 0.0}],
             dr_cluster=dr_only_excluded,
         )
         self.assertEqual(len(findings_excluded), 1)
@@ -8204,31 +8696,31 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         self.assertEqual(findings_excluded[0]["vcpus_needed"], 32)
 
     def test_dedicated_families_skip_cpus_and_spot_pools_check_preemptible_quotas(self):
-        # Dedicated families (n2, n4, c3) must NOT trigger a false CPUS shortfall
+        # Dedicated families (n2, n2d, c3) must NOT trigger a false CPUS shortfall
         # even when regional CPUS headroom is 0, and must NOT sum into CPUS alongside e2.
         primary_ondemand = self._cluster(
             "prod-primary",
             "us-central1",
             [
                 {"name": "n2-pool", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}},
-                {"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {"name": "n2d-pool", "currentNodeCount": 4, "config": {"machineType": "n2d-standard-8"}},
                 {"name": "c3-pool", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8"}},
                 {"name": "e2-pool", "currentNodeCount": 2, "config": {"machineType": "e2-standard-4"}},
             ],
         )
         dr_types = [
             {"name": "n2-standard-8", "zone": "us-east4-a", "guestCpus": 8},
-            {"name": "n4-standard-8", "zone": "us-east4-a", "guestCpus": 8},
+            {"name": "n2d-standard-8", "zone": "us-east4-a", "guestCpus": 8},
             {"name": "c3-standard-8", "zone": "us-east4-a", "guestCpus": 8},
             {"name": "e2-standard-4", "zone": "us-east4-a", "guestCpus": 4},
             {"name": "g2-standard-4", "zone": "us-east4-a", "guestCpus": 4},
         ]
-        # CPUS headroom is 8 (enough for e2-pool alone, far below n2/n4/c3 demand);
+        # CPUS headroom is 8 (enough for e2-pool alone, far below n2/n2d/c3 demand);
         # each dedicated family has ample <FAMILY>_CPUS headroom.
         dr_quotas_tight_cpus = [
             {"metric": "CPUS", "limit": 24.0, "usage": 16.0},
             {"metric": "N2_CPUS", "limit": 64.0, "usage": 0.0},
-            {"metric": "N4_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "N2D_CPUS", "limit": 64.0, "usage": 0.0},
             {"metric": "C3_CPUS", "limit": 64.0, "usage": 0.0},
         ]
         self.assertEqual(
@@ -8241,14 +8733,14 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             "us-central1",
             [
                 {"name": "n2-pool", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}},
-                {"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {"name": "n2d-pool", "currentNodeCount": 4, "config": {"machineType": "n2d-standard-8"}},
                 {"name": "c3-pool", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8"}},
             ],
         )
         dr_quotas_zero_cpus = [
             {"metric": "CPUS", "limit": 24.0, "usage": 24.0},
             {"metric": "N2_CPUS", "limit": 64.0, "usage": 0.0},
-            {"metric": "N4_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "N2D_CPUS", "limit": 64.0, "usage": 0.0},
             {"metric": "C3_CPUS", "limit": 64.0, "usage": 0.0},
         ]
         self.assertEqual(
@@ -8262,7 +8754,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             "prod-spot",
             "us-central1",
             [
-                {"name": "spot-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8", "spot": True}},
+                {"name": "spot-n2d", "currentNodeCount": 4, "config": {"machineType": "n2d-standard-8", "spot": True}},
                 {"name": "preempt-c3", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8", "preemptible": True}},
                 {"name": "spot-e2", "currentNodeCount": 4, "config": {"machineType": "e2-standard-4", "spot": True}},
                 {
@@ -8278,11 +8770,11 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         )
         dr_quotas_spot = [
             {"metric": "CPUS", "limit": 500.0, "usage": 0.0},
-            {"metric": "N4_CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "N2D_CPUS", "limit": 500.0, "usage": 0.0},
             {"metric": "C3_CPUS", "limit": 500.0, "usage": 0.0},
             {"metric": "NVIDIA_L4_GPUS", "limit": 32.0, "usage": 0.0},
             # Positive but insufficient preemptible limits:
-            {"metric": "PREEMPTIBLE_N4_CPUS", "limit": 16.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_N2D_CPUS", "limit": 16.0, "usage": 0.0},
             # PREEMPTIBLE_C3_CPUS is 0 -> GCE falls back to positive PREEMPTIBLE_CPUS.
             {"metric": "PREEMPTIBLE_C3_CPUS", "limit": 0.0, "usage": 0.0},
             {"metric": "PREEMPTIBLE_CPUS", "limit": 12.0, "usage": 0.0},
@@ -8290,7 +8782,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         ]
         spot_findings = fs.check_dr_region_capacity_gap(primary_spot, "us-east4", dr_types, dr_quotas_spot)
         by_obj = {f["object"]: f for f in spot_findings}
-        self.assertEqual(by_obj["NodePool/spot-n4"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_N4_CPUS")
+        self.assertEqual(by_obj["NodePool/spot-n2d"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_N2D_CPUS")
         self.assertEqual(by_obj["NodePool/preempt-c3"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_CPUS")
         self.assertEqual(by_obj["NodePool/spot-e2"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_CPUS")
         self.assertEqual(
@@ -8305,22 +8797,22 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         primary_spot_fallback = self._cluster(
             "prod-spot-fb",
             "us-central1",
-            [{"name": "spot-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8", "spot": True}}],
+            [{"name": "spot-n2d", "currentNodeCount": 4, "config": {"machineType": "n2d-standard-8", "spot": True}}],
         )
         dr_quotas_zero_preempt = [
-            {"metric": "PREEMPTIBLE_N4_CPUS", "limit": 0.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_N2D_CPUS", "limit": 0.0, "usage": 0.0},
             {"metric": "PREEMPTIBLE_CPUS", "limit": 0.0, "usage": 0.0},
-            {"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0},
+            {"metric": "N2D_CPUS", "limit": 16.0, "usage": 0.0},
         ]
         fb_findings = fs.check_dr_region_capacity_gap(primary_spot_fallback, "us-east4", dr_types, dr_quotas_zero_preempt)
         self.assertEqual(len(fb_findings), 1)
-        self.assertEqual(fb_findings[0]["quota_shortfalls"][0]["metric"], "N4_CPUS")
+        self.assertEqual(fb_findings[0]["quota_shortfalls"][0]["metric"], "N2D_CPUS")
 
     def test_empty_machine_types_list_records_unevaluated_not_capacity_gap(self):
         primary = self._cluster(
             "prod-primary",
             "us-central1",
-            [{"name": "prod-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+            [{"name": "prod-n2", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}}],
         )
         for stderr_text in ("Listed 0 items.\n", "", "WARNING: region not found"):
             with self.subTest(stderr=stderr_text):
@@ -8355,7 +8847,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
                     raw_path = argv[argv.index("--raw") + 1]
                     if "/nodes" in raw_path:
                         nodes = [
-                            {"kind": "Node", "metadata": {"name": f"n-{i}", "labels": {fs.NODEPOOL_LABEL: "n4-pool"}}}
+                            {"kind": "Node", "metadata": {"name": f"n-{i}", "labels": {fs.NODEPOOL_LABEL: "n2-pool"}}}
                             for i in range(4)
                         ]
                         return run_of(0, json.dumps({"metadata": {}, "items": nodes}))
@@ -8367,9 +8859,9 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
                 if argv[:4] == ["gcloud", "compute", "reservations", "list"]:
                     return run_of(0, "[]")
                 if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
-                    return run_of(0, json.dumps([{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]))
+                    return run_of(0, json.dumps([{"name": "n2-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]))
                 if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
-                    return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]}))
+                    return run_of(0, json.dumps({"quotas": [{"metric": "N2_CPUS", "limit": 16.0, "usage": 0.0}]}))
                 return run_of(1, "", f"unexpected: {cmd}")
 
             return fake_run
@@ -8385,10 +8877,10 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             "resourceLabels": {"dr-cluster": "prod-dr"},
             "nodePools": [
                 {
-                    "name": "n4-pool",
+                    "name": "n2-pool",
                     "locations": ["us-central1-a", "us-central1-b"],
                     "initialNodeCount": 4,
-                    "config": {"machineType": "n4-standard-8"},
+                    "config": {"machineType": "n2-standard-8"},
                 }
             ],
         }
@@ -8485,15 +8977,15 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         primary = self._cluster(
             "prod-primary",
             "us-central1",
-            [{"name": "ondemand-n4", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+            [{"name": "ondemand-n2", "currentNodeCount": 10, "config": {"machineType": "n2-standard-8"}}],
         )
         dr_cluster = self._cluster(
             "prod-dr",
             "europe-west9",
-            [{"name": "spot-standby-n4", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8", "spot": True}}],
+            [{"name": "spot-standby-n2", "currentNodeCount": 10, "config": {"machineType": "n2-standard-8", "spot": True}}],
         )
-        dr_mt = [{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]
-        dr_quotas = [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]
+        dr_mt = [{"name": "n2-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]
+        dr_quotas = [{"metric": "N2_CPUS", "limit": 16.0, "usage": 0.0}]
         findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_mt, dr_quotas, dr_cluster=dr_cluster)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
@@ -8528,23 +9020,23 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
     def test_dr_quota_index_handles_null_usage_and_rejects_bool_and_non_finite(self):
         idx = fs._dr_quota_index(
             [
-                {"metric": "N4_CPUS", "limit": 16.0, "usage": None},
+                {"metric": "N2_CPUS", "limit": 16.0, "usage": None},
                 {"metric": "BAD_BOOL", "limit": True, "usage": 0},
                 {"metric": "BAD_INF", "limit": float("inf"), "usage": 0.0},
             ]
         )
-        self.assertEqual(idx, {"N4_CPUS": (16.0, 0.0, 16.0)})
+        self.assertEqual(idx, {"N2_CPUS": (16.0, 0.0, 16.0)})
         primary = self._cluster(
             "prod-primary",
             "us-central1",
-            [{"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+            [{"name": "n2-pool", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}}],
         )
-        dr_mt = [{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]
+        dr_mt = [{"name": "n2-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]
         findings = fs.check_dr_region_capacity_gap(
             primary,
             "europe-west9",
             dr_mt,
-            [{"metric": "N4_CPUS", "limit": 16.0, "usage": None}],
+            [{"metric": "N2_CPUS", "limit": 16.0, "usage": None}],
         )
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
@@ -9681,6 +10173,68 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
         self.assertIn(audit_report.CHECK_PHRASES[fs.TPU_NAP_LIMIT_UNSET].format(object="<object>"), section)
         self.assertIn("--autoprovisioning-config-file", section)
         self.assertNotIn("--autoprovisioning-resource-limits", section)
+
+
+class SharedReservationConsumerSideTest(unittest.TestCase):
+    """#8343: the (c) excerpt tells a consumer project how to use a reservation
+    another project owns: the reference it writes and the grant it needs."""
+
+    OWNER = "owner-project"
+
+    def side(self, share):
+        return fs.shared_reservation_consumer_side(self.OWNER, SHARED_RES, share)
+
+    def test_each_numbered_consumer_gets_its_own_service_agent(self):
+        side = self.side(fs.ReservationShare(fs.SHARE_TYPE_SPECIFIC_PROJECTS, ("100000000002", "100000000003")))
+        self.assertIn(f"--reservation=projects/{self.OWNER}/reservations/{SHARED_RES} on a node pool", side)
+        self.assertIn(f"name: {SHARED_RES} with project: {self.OWNER} in a ComputeClass", side)
+        self.assertIn("compute.reservations.list", side)
+        self.assertTrue(
+            side.endswith(
+                "service-100000000002@container-engine-robot.iam.gserviceaccount.com, "
+                "service-100000000003@container-engine-robot.iam.gserviceaccount.com"
+            ),
+            side,
+        )
+
+    def test_a_consumer_named_by_id_leaves_its_number_to_the_reader(self):
+        side = self.side(fs.ReservationShare(fs.SHARE_TYPE_SPECIFIC_PROJECTS, ("consumer-proj",)))
+        self.assertTrue(side.endswith("service-<project number of consumer-proj>@container-engine-robot.iam.gserviceaccount.com"), side)
+
+    def test_an_organization_share_names_no_consumer(self):
+        side = self.side(fs.ReservationShare(fs.SHARE_TYPE_ORGANIZATION, ()))
+        self.assertTrue(side.endswith(fs.SHARED_RESERVATION_SERVICE_AGENT_ANY), side)
+
+    def test_past_the_cap_the_rest_are_counted(self):
+        consumers = tuple(f"1000000000{i:02d}" for i in range(fs.SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX + 3))
+        side = self.side(fs.ReservationShare(fs.SHARE_TYPE_SPECIFIC_PROJECTS, consumers))
+        self.assertEqual(side.count("container-engine-robot"), fs.SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX)
+        self.assertTrue(side.endswith("and 3 more"), side)
+
+    def test_only_a_reservation_consumed_elsewhere_carries_it(self):
+        for share in (None, {"shareType": "LOCAL"}, project_map()):
+            with self.subTest(share=share):
+                hit = fs.check_reservation(v1_reservation(SHARED_RES, shareSettings=share), owner=self.OWNER)
+                self.assertNotIn("container-engine-robot", hit["excerpt"])
+        hit = fs.check_reservation(v1_reservation(SHARED_RES, shareSettings=project_map(OUT_OF_SCOPE_CONSUMER)), owner=None)
+        self.assertNotIn("container-engine-robot", hit["excerpt"])
+
+    def test_a_long_share_keeps_the_excerpt_under_the_clip(self):
+        """Twelve numbered consumers and ten declared projects whose number was
+        not read: the longest split §3.10 asks for still fits audit_report's clip."""
+        import audit_report
+        consumers = {f"1000000000{i:02d}": {"projectId": f"1000000000{i:02d}"} for i in range(12)}
+        declared = frozenset(f"declared-project-{i:02d}" for i in range(10))
+        numbers = fs.ScopeNumbers({}, False, tuple((p, "the read failed") for p in sorted(declared)))
+        res = v1_reservation(SHARED_RES, shareSettings={"shareType": "SPECIFIC_PROJECTS", "projectMap": consumers})
+        hit = fs.check_reservation(res, declared, lambda wanted: numbers, owner=self.OWNER)
+        self.assertLessEqual(len(hit["excerpt"]), audit_report.MAX_EXCERPT_CHARS, hit["excerpt"])
+
+    def test_the_procedure_points_at_the_excerpt(self):
+        """§3.10 says the consumer side is in the excerpt, to be stated as given."""
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split("(`reservation-mismatch-risk`)")[1].split("\n#### ")[0]
+        self.assertIn("a consumer project names it as", section)
 
 
 if __name__ == "__main__":

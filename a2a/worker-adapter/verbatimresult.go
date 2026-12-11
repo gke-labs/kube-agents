@@ -1,0 +1,354 @@
+package workeradapter
+
+// Verbatim collector records (#5620). A fleet-audit child runs one collector
+// command and returns the one line it prints, a sealed record its parent
+// merges. Its model relays that line in its own reply, and a model can't
+// retype kilobytes of opaque text verbatim: live runs saw the line dropped,
+// and changed inside so it no longer decoded. The parent's worker already
+// saves each child's end as it arrives (delegationfiles.go); this is the
+// child's half. When a delegated child's harness runs a command on the
+// allowlist, the worker takes the record line from that call's own stdout and
+// returns it at the head of the child's result, with the model's text after
+// it, any record-shaped line in that text replaced. So the model's relay
+// can't drop or change the line on its way to the parent.
+//
+// The allowlist is a file in the worker image, beside the collector scripts
+// (DefaultVerbatimResultsFile): root-owned under lib.ScriptRoot, held to the
+// script mode's file check, so neither the task's prompt nor the agent can
+// add a command to it. Each entry names a script, the flag that makes it print
+// a record, and the record line's prefix. A command qualifies only when it is
+// `python3 <script> <args...>`, the flag among the args, every arg a plain
+// token with no quote, expansion, redirect or separator, and nothing after it
+// but, optionally, one quoted-delimiter heredoc that feeds its stdin. Any
+// other command, a prompt naming another script included, gets the
+// model-relayed result as before.
+//
+// This guards against relay corruption, not a hostile agent: the agent runs
+// in the same pod with a writable home, and could make an allowlisted command
+// print what it likes, as it could always write any line in its own reply.
+// The collector's seal is a digest, not a signature, either way.
+//
+// Nothing here widens what reaches the parent. The record is text the child's
+// own tool printed and the model already read. The result still goes through
+// the child's scrub (publishResult), and the parent's delivery still cuts it at
+// lib.ChildResultTextCap and scrubs it before it saves the file or shows it
+// (childwait.go, delegationfiles.go). The collectors still check each record's
+// seal, slice and cluster.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"unicode"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+const (
+	// EnvVerbatimResultsFile overrides where a profile worker reads its
+	// verbatim-record allowlist; DefaultVerbatimResultsFile is the image's.
+	EnvVerbatimResultsFile     = "A2A_VERBATIM_RESULTS_FILE"
+	DefaultVerbatimResultsFile = lib.ScriptRoot + "fleet-audit/verbatim-results.json"
+
+	// verbatimResultsMaxBytes bounds the allowlist file.
+	verbatimResultsMaxBytes = 16 << 10
+	// verbatimMaxEntries bounds its entries.
+	verbatimMaxEntries = 32
+
+	// verbatimBashTool is core-agent's shell tool, the one a collector runs
+	// through.
+	verbatimBashTool = "bash"
+	// verbatimTruncatedMark opens the line core-agent appends to a tool
+	// output it cut (core-agent pkg/tools.Truncate). A cut stdout's record
+	// is not the collector's whole line.
+	verbatimTruncatedMark = "\n... [truncated by core-agent:"
+
+	// verbatimNote follows the record the worker returns.
+	verbatimNote = "The line above is the collector's record as its command printed it, returned by the worker. The model's own reply follows."
+	// verbatimNone is the result's head when an allowlisted command ran but
+	// its last run gave no record to return.
+	verbatimNone = "No record: the collector command's last run printed no single whole record line, so the worker returned none. The model's own reply follows."
+	// verbatimDropped replaces a record-shaped line in the model's reply.
+	verbatimDropped = "[a record line in the model's reply, dropped: only the worker returns a record]"
+)
+
+var (
+	// verbatimFlag and verbatimPrefix are an entry's shapes.
+	verbatimFlag   = regexp.MustCompile(`^--[a-z][a-z0-9-]*$`)
+	verbatimPrefix = regexp.MustCompile(`^[A-Z][A-Z0-9_]{3,63} $`)
+	// verbatimToken is an argument that the shell takes as itself: no quote,
+	// expansion, glob, redirect, separator or escape.
+	verbatimToken = regexp.MustCompile(`^[A-Za-z0-9_./=:,@%+-]+$`)
+	// verbatimHeredoc is a quoted-delimiter heredoc's opener as the last
+	// argument: its body is taken literally.
+	verbatimHeredoc = regexp.MustCompile(`^<<'([A-Z][A-Z0-9_]{0,31})'$`)
+)
+
+// VerbatimCommand is one allowlist entry.
+type VerbatimCommand struct {
+	Script string `json:"script"`
+	Flag   string `json:"flag"`
+	Prefix string `json:"prefix"`
+}
+
+// VerbatimResults is the loaded allowlist. Nil allows nothing.
+type VerbatimResults struct {
+	commands []VerbatimCommand
+}
+
+// LoadVerbatimResults reads the allowlist at path, which must pass the script
+// mode's file check (scriptFileCheck.resolve): a path under lib.ScriptRoot,
+// root-owned and writable by no one else all the way down. check's zero value
+// is the image's. A missing file is no allowlist, not an error: a worker image
+// without one returns every result as the model wrote it, as before.
+func LoadVerbatimResults(path string, check scriptFileCheck) (*VerbatimResults, error) {
+	if !lib.ScriptPath.MatchString(path) {
+		return nil, fmt.Errorf("verbatim-record allowlist: %q is not a path under %s", path, lib.ScriptRoot)
+	}
+	if _, err := os.Lstat(strings.TrimSuffix(check.withDefaults().root, "/") + "/" + strings.TrimPrefix(path, lib.ScriptRoot)); os.IsNotExist(err) {
+		return nil, nil
+	}
+	real, err := check.resolve(path)
+	if err != nil {
+		return nil, fmt.Errorf("verbatim-record allowlist: %w", err)
+	}
+	raw, err := os.ReadFile(real) // #nosec G304 -- under lib.ScriptRoot, resolved by the script mode's file check above
+	if err != nil {
+		return nil, fmt.Errorf("verbatim-record allowlist: %w", err)
+	}
+	if len(raw) > verbatimResultsMaxBytes {
+		return nil, fmt.Errorf("verbatim-record allowlist %s: %d bytes, over %d", path, len(raw), verbatimResultsMaxBytes)
+	}
+	var doc struct {
+		Commands []VerbatimCommand `json:"commands"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("verbatim-record allowlist %s: %w", path, err)
+	}
+	if len(doc.Commands) > verbatimMaxEntries {
+		return nil, fmt.Errorf("verbatim-record allowlist %s: %d entries, over %d", path, len(doc.Commands), verbatimMaxEntries)
+	}
+	for _, c := range doc.Commands {
+		if !lib.ScriptPath.MatchString(c.Script) || !verbatimFlag.MatchString(c.Flag) || !verbatimPrefix.MatchString(c.Prefix) {
+			return nil, fmt.Errorf("verbatim-record allowlist %s: entry %+v is not a script under %s, a --flag and an upper-case record prefix ending in a space", path, c, lib.ScriptRoot)
+		}
+	}
+	return &VerbatimResults{commands: doc.Commands}, nil
+}
+
+// match is the entry command qualifies under, or nil.
+func (v *VerbatimResults) match(command string) *VerbatimCommand {
+	if v == nil {
+		return nil
+	}
+	head, rest, _ := strings.Cut(command, "\n")
+	args := strings.Fields(head)
+	if len(args) < 3 || args[0] != "python3" {
+		return nil
+	}
+	if m := verbatimHeredoc.FindStringSubmatch(args[len(args)-1]); m != nil {
+		if !heredocOnly(rest, m[1]) {
+			return nil
+		}
+		args = args[:len(args)-1]
+	} else if strings.TrimSpace(rest) != "" {
+		return nil
+	}
+	for _, a := range args[1:] {
+		if !verbatimToken.MatchString(a) {
+			return nil
+		}
+	}
+	for i := range v.commands {
+		c := &v.commands[i]
+		if args[1] != c.Script {
+			continue
+		}
+		for _, a := range args[2:] {
+			if a == c.Flag {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+// heredocOnly is whether rest is a heredoc body closed by a line that is
+// delim alone, with nothing after that line but whitespace.
+func heredocOnly(rest, delim string) bool {
+	lines := strings.Split(rest, "\n")
+	for i, l := range lines {
+		if l == delim {
+			return strings.TrimSpace(strings.Join(lines[i+1:], "\n")) == ""
+		}
+	}
+	return false
+}
+
+// prefixes are every entry's record prefix.
+func (v *VerbatimResults) prefixes() []string {
+	if v == nil {
+		return nil
+	}
+	out := make([]string, 0, len(v.commands))
+	for _, c := range v.commands {
+		out = append(out, c.Prefix)
+	}
+	return out
+}
+
+// verbatimCapture follows one task's tool calls: which calls ran an
+// allowlisted command, and the record the last of them printed. The zero
+// value with a nil allowlist captures nothing.
+type verbatimCapture struct {
+	allow   *VerbatimResults
+	pending map[string]*VerbatimCommand // by the harness's call id
+	ran     bool                        // an allowlisted command's result came in
+	record  string                      // the last such result's record line, or ""
+}
+
+func newVerbatimCapture(allow *VerbatimResults) *verbatimCapture {
+	return &verbatimCapture{allow: allow, pending: map[string]*VerbatimCommand{}}
+}
+
+// started notes an activity event that runs an allowlisted command.
+func (c *verbatimCapture) started(ev Event) {
+	if c == nil || c.allow == nil || ev.Tool != verbatimBashTool || ev.CallID == "" {
+		return
+	}
+	var in struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(ev.Input, &in) != nil {
+		return
+	}
+	if cmd := c.allow.match(in.Command); cmd != nil {
+		c.pending[ev.CallID] = cmd
+	}
+}
+
+// ended takes the record from an allowlisted call's result: its stdout's one
+// line that starts with the entry's prefix, when the call reported an exit
+// code (any: a collector prints a record naming its own read error and exits
+// 1) and didn't time out, its output wasn't cut, and exactly one such line
+// is there. Any other result of
+// an allowlisted call leaves no record, so the last run decides.
+func (c *verbatimCapture) ended(ev Event) {
+	if c == nil {
+		return
+	}
+	cmd, ok := c.pending[ev.CallID]
+	if !ok || ev.CallID == "" {
+		return
+	}
+	delete(c.pending, ev.CallID)
+	c.ran, c.record = true, ""
+	if ev.Failed {
+		return
+	}
+	var out struct {
+		ExitCode *int   `json:"exit_code"`
+		Stdout   string `json:"stdout"`
+		TimedOut bool   `json:"timed_out"`
+	}
+	// Any exit code: a collector prints a record that names its own read
+	// error and then exits non-zero, and that record is the parent's to read.
+	if json.Unmarshal(ev.ToolResult, &out) != nil || out.ExitCode == nil || out.TimedOut {
+		return
+	}
+	if strings.Contains(out.Stdout, verbatimTruncatedMark) {
+		return
+	}
+	// A record line counts only when a newline ends it: core-agent cuts a
+	// stdout at its byte cap without a marker, which leaves the last line
+	// open.
+	var found []string
+	lines := strings.Split(out.Stdout, "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(l, cmd.Prefix) {
+			if i == len(lines)-1 {
+				return
+			}
+			found = append(found, strings.TrimSuffix(l, "\r"))
+		}
+	}
+	if len(found) == 1 {
+		c.record = found[0]
+	}
+}
+
+// compose is the child's result: the model's text when no allowlisted command
+// ran; otherwise the record (or the note that there is none) at the head, then
+// the model's text with every record-shaped line replaced, so the parent's
+// collector finds the worker's line alone.
+func (c *verbatimCapture) compose(modelText string) string {
+	if c == nil || !c.ran {
+		return modelText
+	}
+	// Split and trimmed as the collectors read a result (Python's
+	// splitlines and strip, whose whitespace is Go's plus U+001C-U+001F),
+	// and past markdown quoting, so no line the model wrote reads as a
+	// record there.
+	lines := pySplitLines(modelText)
+	for i, l := range lines {
+		t := strings.TrimLeftFunc(l, func(r rune) bool { return pyStripSpace(r) || strings.ContainsRune(">`*-", r) })
+		for _, p := range c.allow.prefixes() {
+			if strings.HasPrefix(t, strings.TrimSuffix(p, " ")) {
+				lines[i] = verbatimDropped
+				break
+			}
+		}
+	}
+	reply := strings.Join(lines, "\n")
+	if c.record == "" {
+		return verbatimNone + "\n\n" + reply
+	}
+	return c.record + "\n\n" + verbatimNote + "\n\n" + reply
+}
+
+// LoadImageVerbatimResults is LoadVerbatimResults with the image's file check.
+func LoadImageVerbatimResults(path string) (*VerbatimResults, error) {
+	return LoadVerbatimResults(path, scriptFileCheck{})
+}
+
+// verbatimFor is the allowlist a task of this submission kind gets: a
+// delegated child's returns an allowlisted collector's record as printed, and
+// every other task returns its model's reply.
+func verbatimFor(kind string, v *VerbatimResults) *VerbatimResults {
+	if kind != lib.SubmitKindChild {
+		return nil
+	}
+	return v
+}
+
+// pySplitLines splits s where Python's str.splitlines does: \n, \r, \r\n,
+// \v, \f, \x1c-\x1e, \x85, U+2028 and U+2029.
+func pySplitLines(s string) []string {
+	var out []string
+	rs := []rune(s)
+	cur := []rune{}
+	for i := 0; i < len(rs); i++ {
+		switch r := rs[i]; r {
+		case '\r':
+			if i+1 < len(rs) && rs[i+1] == '\n' {
+				i++
+			}
+			out, cur = append(out, string(cur)), cur[:0:0]
+		case '\n', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029':
+			out, cur = append(out, string(cur)), cur[:0:0]
+		default:
+			cur = append(cur, r)
+		}
+	}
+	return append(out, string(cur))
+}
+
+// pyStripSpace is a rune Python's str.strip() removes: Go's unicode.IsSpace
+// plus the four separators U+001C-U+001F, which Python counts as whitespace.
+func pyStripSpace(r rune) bool {
+	return unicode.IsSpace(r) || (r >= '\x1c' && r <= '\x1f')
+}

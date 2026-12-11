@@ -100,7 +100,7 @@ func TestTheVerifierAsksProfileRunOnTheCurrentConnection(t *testing.T) {
 	// Nobody answers: no verdict, so the dispatcher holds the submission
 	// rather than rejecting it. It ends within the caller's ctx.
 	nctx, ncancel := context.WithTimeout(ctx, 2*time.Second)
-	_, err = v.CheckProfileRun(nctx, ref, "tse", "read", "namespace/ka", nil, capability.RunClaims{})
+	_, err = v.CheckProfileRun(nctx, ref, "tse", "read", "namespace/ka", nil, "", capability.RunClaims{})
 	ncancel()
 	if !errors.Is(err, dispatch.ErrVerifierUnreachable) {
 		t.Fatalf("with no verifier, got %v, want ErrVerifierUnreachable", err)
@@ -118,7 +118,8 @@ func TestTheVerifierAsksProfileRunOnTheCurrentConnection(t *testing.T) {
 		_ = json.Unmarshal(m.Data, &req)
 		asked.Store(&req)
 		// Echoes the request id, as the verifier does.
-		resp := capability.Response{Allowed: req.Ref.Key == "cap-ok", RequestID: req.RequestID, RunClaimsChecked: req.Ref.Key == "cap-ok"}
+		resp := capability.Response{Allowed: req.Ref.Key == "cap-ok", RequestID: req.RequestID, RunClaimsChecked: req.Ref.Key == "cap-ok",
+			ChildScriptChecked: req.Ref.Key == "cap-ok" && req.ChildScript != ""}
 		if !resp.Allowed {
 			resp.Reason = "not this one"
 		}
@@ -134,24 +135,33 @@ func TestTheVerifierAsksProfileRunOnTheCurrentConnection(t *testing.T) {
 	current.Load().Close()
 	current.Store(dial())
 	requester := capability.Requester{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
-	checked, err := v.CheckProfileRun(ctx, ref, "tse", "read", "namespace/ka", nil, capability.RunClaims{Requester: &requester, Interactive: true})
-	if err != nil || !checked {
-		t.Fatalf("permitted ref: checked %v, err %v; want the claims checked", checked, err)
+	checked, err := v.CheckProfileRun(ctx, ref, "tse", "read", "namespace/ka", nil, "", capability.RunClaims{Requester: &requester, Interactive: true})
+	if err != nil || !checked.RunClaimsChecked || checked.ChildScriptChecked {
+		t.Fatalf("permitted ref: answer %+v, err %v; want the claims checked and no child script", checked, err)
 	}
 	if req := asked.Load(); req == nil || req.Verb != capability.VerbProfileRun || req.Profile != "tse" ||
 		req.Tier != "read" || req.Resource != "namespace/ka" || req.Ref != ref ||
 		req.Requester == nil || *req.Requester != requester || !req.Interactive || req.ScheduledRun != nil {
 		t.Errorf("the verifier was asked %+v, want profile.run for tse at read on namespace/ka with the run claims", req)
 	}
-	checked, err = v.CheckProfileRun(ctx, capability.Ref{Key: "cap-bad", Revision: 1}, "tse", "read", "namespace/ka", nil, capability.RunClaims{})
-	if checked {
-		t.Errorf("a refusal said the claims were checked")
+	// A child script (#8282) is asked about, and the answer's flag that the
+	// verifier compared it is handed back, never assumed.
+	checked, err = v.CheckProfileRun(ctx, ref, "tse", "read", "projects/p/locations/l/clusters/c", nil, "stall-watch", capability.RunClaims{})
+	if err != nil || !checked.ChildScriptChecked {
+		t.Fatalf("child script: answer %+v, err %v; want it compared", checked, err)
+	}
+	if req := asked.Load(); req == nil || req.ChildScript != "stall-watch" {
+		t.Errorf("the verifier was asked %+v, want the child script", req)
+	}
+	checked, err = v.CheckProfileRun(ctx, capability.Ref{Key: "cap-bad", Revision: 1}, "tse", "read", "namespace/ka", nil, "", capability.RunClaims{})
+	if checked.RunClaimsChecked || checked.ChildScriptChecked {
+		t.Errorf("a refusal said the claims were checked: %+v", checked)
 	}
 	if !errors.As(err, &r) || capability.Reason(err) != "not this one" || errors.Is(err, dispatch.ErrVerifierUnreachable) {
 		t.Errorf("refused ref: got %v, want the verifier's refusal", err)
 	}
 	current.Store(nil)
-	if _, err := v.CheckProfileRun(ctx, ref, "tse", "read", "namespace/ka", nil, capability.RunClaims{}); !errors.Is(err, dispatch.ErrVerifierUnreachable) {
+	if _, err := v.CheckProfileRun(ctx, ref, "tse", "read", "namespace/ka", nil, "", capability.RunClaims{}); !errors.Is(err, dispatch.ErrVerifierUnreachable) {
 		t.Errorf("with no connection, got %v, want ErrVerifierUnreachable", err)
 	}
 }
@@ -312,8 +322,8 @@ func TestTheTaskSigningKeyIsLoadedFromItsSeedFile(t *testing.T) {
 		t.Fatalf("unset: key %v, lifetime %v, err %v; want no key, the default and no error", kp, lifetime, err)
 	}
 	if n := strings.Count(out.String(), `"level":"WARN"`); n != 1 || !strings.Contains(out.String(), "running without a task-signing key") ||
-		!strings.Contains(out.String(), "confirms will carry no task credentials") || !strings.Contains(out.String(), "profile-wide bus reach") {
-		t.Errorf("unset: want one warning that confirms carry no task credentials, logged %s", out)
+		!strings.Contains(out.String(), "confirms will carry no task credentials") || !strings.Contains(out.String(), "profile workers will run no task") {
+		t.Errorf("unset: want one warning that confirms carry no task credentials and that workers run no task, logged %s", out)
 	}
 
 	signing, err := nkeys.CreateCluster()

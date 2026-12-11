@@ -1005,5 +1005,55 @@ class GcloudStandInTest(unittest.TestCase):
             self.assertIn(f"gcloud {GCLOUD_FIXTURE_COMMAND} slow", block)
 
 
+#: Linux's limit on one argument to exec, MAX_ARG_STRLEN: 32 pages of 4 KiB.
+#: make hands each recipe line to `sh -c` as one argument, so a line longer
+#: than this never starts.
+EXEC_ARGUMENT_LIMIT = 32 * 4096
+#: How close to that limit a recipe line may come. The sweep writes the file
+#: list out more than once and grows with every test file, so the margin is a
+#: few hundred files' warning rather than none.
+RECIPE_LINE_BUDGET = 120_000
+
+
+def _logical_recipe_lines(target):
+    """The recipe lines `make -n <target>` would run, joined as `sh -c` gets them.
+
+    make passes a backslash-continued recipe line to the shell whole, so the
+    physical lines `-n` prints are joined back up at each trailing backslash.
+    """
+    done = _run_make(["-n", target])
+    if done.returncode != 0:
+        raise AssertionError(f"make -n {target} failed:\n{done.stderr}")
+    lines, current = [], ""
+    for physical in done.stdout.split("\n"):
+        current += physical + "\n"
+        if not physical.endswith("\\"):
+            lines.append(current)
+            current = ""
+    return lines
+
+
+class RecipeLengthTest(unittest.TestCase):
+    """No sweep recipe line comes near the kernel's limit on one argument.
+
+    The agent-image job went red on main with `make: /bin/sh: Argument list
+    too long` when the sweep reached 984 files: the macro wrote the list out
+    three times, and the line passed 128 KiB. Nothing in the suite measured it,
+    so the first sign was the push run after the merge that crossed it.
+    """
+
+    def test_every_sweep_recipe_line_stays_under_the_budget(self):
+        self.assertLess(RECIPE_LINE_BUDGET, EXEC_ARGUMENT_LIMIT)
+        for target in ("test-python", "coverage"):
+            longest = max(len(line.encode()) for line in _logical_recipe_lines(target))
+            with self.subTest(target=target):
+                self.assertLess(
+                    longest,
+                    RECIPE_LINE_BUDGET,
+                    f"a `make {target}` recipe line is {longest} bytes; Linux refuses one argument over "
+                    f"{EXEC_ARGUMENT_LIMIT}, so write the file list out fewer times in sweep_python_test_files",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

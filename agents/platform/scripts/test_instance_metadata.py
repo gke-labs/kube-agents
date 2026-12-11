@@ -77,6 +77,38 @@ class CheckArgvTest(unittest.TestCase):
                     check_argv(argv)
                 self.assertEqual(instance_metadata.RULE_METADATA_FORMAT, caught.exception.rule)
 
+    def test_the_networking_audits_template_tag_filter_passes_on_that_read_only(self):
+        import command_policy
+
+        tag = "gke-gone-abc-0badf00d-node"
+        for value in (tag, f"({tag},gke-old-def-12345678-node)"):
+            argv = ["gcloud", "compute", "instance-templates", "list", "--project=acme-prod",
+                    f"--filter=properties.tags.items={value}"]
+            with self.subTest(value=value):
+                self.assertTrue(command_policy.evaluate(argv).allowed)
+                check_argv(argv)
+                self.assertIn(F, instance_metadata.forced_json(argv))
+        for filter_text in (
+            "properties.metadata.items.value~^K",
+            "properties.metadata.items.key=kube-env",
+            f"properties.tags.items={tag} AND properties.metadata.items.value~^K",
+            f"properties.tags.items={tag} OR name:x",
+            f"properties.tags.items=({tag},)",
+            f"properties.tags.items:{tag}",
+            "properties.tags.items=Bad_Tag",
+        ):
+            with self.subTest(filter_text=filter_text):
+                with self.assertRaises(MetadataRefusal):
+                    check_argv(["gcloud", "compute", "instance-templates", "list", f"--filter={filter_text}"])
+        for argv in (
+            ["gcloud", "compute", "instances", "list", f"--filter=properties.tags.items={tag}"],
+            ["gcloud", "compute", "instance-templates", "list", f"--filter=properties.tags.items={tag}",
+             "--sort-by=name"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(MetadataRefusal):
+                    check_argv(argv)
+
     def test_other_commands_and_help_pass(self):
         for argv in (
             ["gcloud", "compute", "disks", "list", "--filter=name~x", "--sort-by=name"],
@@ -163,6 +195,61 @@ class ForcedJsonTest(unittest.TestCase):
                     self.assertTrue(fmt.startswith("json(") and fmt.endswith(")"), fmt)
                     self.assertLessEqual(set(fmt[len("json("):-1].split(",")), set(instance_metadata.FORCED_FIELDS))
 
+    def test_every_admitted_compute_read_that_carries_metadata_is_registered(self):
+        # `instance-templates list` and `instance-groups managed list-instances`
+        # are admitted, so both are on METADATA_READS and their non-metadata
+        # fields are in the projection.
+        import command_policy
+
+        self.assertTrue(command_policy.evaluate(["gcloud", "compute", "instance-templates", "list"]).allowed)
+        self.assertIn(("compute", "instance-templates", "list"), instance_metadata.METADATA_READS)
+        self.assertTrue(
+            command_policy.evaluate(
+                ["gcloud", "compute", "instance-groups", "managed", "list-instances", "g", "--zone=z"]
+            ).allowed
+        )
+        self.assertIn(("compute", "instance-groups", "managed", "list-instances"), instance_metadata.METADATA_READS)
+        for field in (
+            "name",
+            "creationTimestamp",
+            "reservationAffinity",
+            "resourceStatus",
+            "instance",
+            "instanceStatus",
+            "currentAction",
+            "instanceHealth",
+            "version",
+            "lastAttempt",
+            "properties.machineType",
+            "properties.tags",
+            "properties.metadata.items[].key",
+        ):
+            with self.subTest(field=field):
+                self.assertIn(field, instance_metadata.FORCED_FIELDS)
+        for excluded in ("preservedStateFromConfig", "preservedStateFromPolicy", "allInstancesConfig"):
+            with self.subTest(excluded=excluded):
+                self.assertNotIn(excluded, instance_metadata.FORCED_FIELDS)
+
+    def test_mig_list_instances_redacts_preserved_state_metadata_and_refuses_filter(self):
+        argv = ["gcloud", "compute", "instance-groups", "managed", "list-instances", "g", "--zone=z"]
+        with self.assertRaises(MetadataRefusal):
+            instance_metadata.check_argv(argv + ["--filter=instanceStatus=RUNNING"])
+        out = json.dumps([{
+            "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-1",
+            "instanceStatus": "RUNNING",
+            "currentAction": "RECREATING",
+            "preservedStateFromConfig": {"metadata": {"startup-script": "secret-config-val"}},
+            "preservedStateFromPolicy": {"metadata": {"user-data": "secret-policy-val"}},
+        }])
+        got, count = instance_metadata.redact_output(argv, out, False)
+        self.assertEqual(2, count)
+        self.assertNotIn("secret-config-val", got)
+        self.assertNotIn("secret-policy-val", got)
+        parsed = json.loads(got)[0]
+        self.assertEqual("RECREATING", parsed["currentAction"])
+        self.assertEqual(instance_metadata.REDACTED, parsed["preservedStateFromConfig"]["metadata"]["startup-script"])
+        self.assertEqual(instance_metadata.REDACTED, parsed["preservedStateFromPolicy"]["metadata"]["user-data"])
+
     def test_the_other_compute_reads_that_carry_metadata_stay_refused_by_the_read_only_policy(self):
         # These return metadata too, and METADATA_READS doesn't cover them,
         # because the read-only policy refuses them. Admitting one means
@@ -172,7 +259,6 @@ class ForcedJsonTest(unittest.TestCase):
         for argv in (
             ["gcloud", "compute", "instances", "export", "n", "--zone=z"],
             ["gcloud", "compute", "instance-templates", "describe", "t"],
-            ["gcloud", "compute", "instance-templates", "list"],
             ["gcloud", "compute", "machine-images", "describe", "m"],
             ["gcloud", "compute", "machine-images", "list"],
             ["gcloud", "compute", "instance-groups", "managed", "instance-configs", "list", "g", "--zone=z"],
@@ -218,10 +304,12 @@ class ForcedJsonTest(unittest.TestCase):
         self.assertEqual(f"--format=json({','.join(instance_metadata.FORCED_FIELDS)})", F)
         for field in instance_metadata.FORCED_FIELDS:
             with self.subTest(field=field):
-                if field.split(".")[0] in instance_metadata.METADATA_FIELDS:
+                # A template's metadata sits under `properties`, so any
+                # segment that names a metadata field counts.
+                if set(field.split(".")) & set(instance_metadata.METADATA_FIELDS):
                     self.assertTrue(field.endswith(".items[].key"), field)
                 else:
-                    self.assertRegex(field, r"^[A-Za-z]+$")
+                    self.assertRegex(field, r"^[A-Za-z]+(?:\.[A-Za-z]+)?$")
 
     def test_other_commands_are_unchanged(self):
         for argv in (["gcloud", "compute", "disks", "list", "--format=yaml"], ["kubectl", "get", "pods", "-o", "yaml"],
@@ -258,6 +346,24 @@ class RedactOutputTest(unittest.TestCase):
                 self.assertEqual(1, count)
                 self.assertIn("startup-script", out)
                 self.assertIn(F, instance_metadata.forced_json(["gcloud", *argv[2:]]))
+
+    def test_an_instance_templates_metadata_values_are_redacted(self):
+        template = {"name": "gke-prod-pool-1-abcd1234", "creationTimestamp": "2026-01-01T00:00:00Z",
+                    "properties": {"machineType": "e2-medium", "tags": {"items": ["gke-prod-0badf00d-node"]},
+                                   "metadata": {"kind": "compute#metadata", "fingerprint": "fp", "items": [
+                                       {"key": "kube-env", "value": VALUE}, {"key": "startup-script", "value": VALUE},
+                                       {"key": "ssh-keys", "value": VALUE}]}}}
+        argv = ["gcloud", "compute", "instance-templates", "list", "--project=acme-prod", "--format=json"]
+        ran = instance_metadata.forced_json(argv)
+        self.assertEqual([F], [arg for arg in ran if arg.startswith("--format")])
+        out, count = redact_output(ran, json.dumps([template]), cut=False)
+        self.assertNotIn(VALUE, out)
+        self.assertEqual(3, count)
+        parsed = json.loads(out)[0]
+        self.assertEqual(["kube-env", "startup-script", "ssh-keys"],
+                         [item["key"] for item in parsed["properties"]["metadata"]["items"]])
+        self.assertEqual(["gke-prod-0badf00d-node"], parsed["properties"]["tags"]["items"])
+        self.assertEqual("e2-medium", parsed["properties"]["machineType"])
 
     def test_cut_or_non_json_output_is_withheld(self):
         argv = ["gcloud", "--format=json", "compute", "instances", "describe", "n"]
@@ -306,7 +412,7 @@ class ComputeAuditClauseTest(unittest.TestCase):
                        "v1.compute.instanceGroupManagers.createInstances",
                        "v1.compute.regionInstanceGroupManagers.resize", "v1.compute.instanceGroupManagers.resize",
                        "v1.compute.instances.setLabelsX",
-                       "v1.compute.instances.aMethodAddedLater", "compute.instances.preempted", ""):
+                       "v1.compute.instances.aMethodAddedLater", "compute.instances.update", ""):
             with self.subTest(method=method):
                 self.assertNotRegex(method, pattern)
 

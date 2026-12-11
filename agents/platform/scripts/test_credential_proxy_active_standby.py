@@ -693,10 +693,20 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
 
         calls = [0]
         allow_absent = threading.Event()
+        four_probes = threading.Event()
+        first_probe_at: list[float] = []
+        grace_probe_completed = [False]
 
         def flaky_then_absent() -> bool | None:
             calls[0] += 1
             if not allow_absent.is_set():
+                now = time.monotonic()
+                if not first_probe_at:
+                    first_probe_at.append(now)
+                elif grace_probe_completed[0]:
+                    four_probes.set()
+                elif calls[0] >= 4 and now - first_probe_at[0] >= 0.04:
+                    grace_probe_completed[0] = True
                 if calls[0] % 2 == 1:
                     raise http.client.IncompleteRead(b"partial")
                 return None
@@ -714,7 +724,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         lifecycle.set_warm(on_activate=lambda: activated.append("survived"))
 
         # Stay in standby well past the grace window while probes fail/error.
-        time.sleep(0.12)
+        self.assertTrue(four_probes.wait(timeout=2.0))
         self.assertEqual(BROKER_STATE_STANDBY, lifecycle.state)
         self.assertEqual([], activated)
         self.assertGreaterEqual(calls[0], 4)

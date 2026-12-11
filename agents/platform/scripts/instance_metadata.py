@@ -8,15 +8,18 @@ return those values, for every caller, unless the broker takes them out:
     `metadata.items`);
   - `compute project-info describe` (the project's `commonInstanceMetadata`);
   - `compute instance-groups managed describe` and `list` (a group's
-    `allInstancesConfig.properties.metadata`).
+    `allInstancesConfig.properties.metadata`);
+  - `compute instance-templates list` (a template's `properties.metadata`).
 
-An instance's and a project's metadata keys stay, so a read can still tell
+An instance's, a project's and a template's metadata keys stay, so a read can still tell
 which keys are set (the GCE audit reads names only). A group's
 `allInstancesConfig` is outside the broker's projection, so its metadata
 doesn't come back at all; if gcloud returns it anyway, its values go too. For these reads the broker:
 
   - refuses a `--filter` other than the GCE audit's own pinned filters,
-    matched whole, and any `--sort-by` or `--flatten` (check_argv). gcloud
+    matched whole, or, on `instance-templates list` only, a test of the
+    template's network tags (TEMPLATE_TAG_FILTER), and any `--sort-by` or
+    `--flatten` (check_argv). gcloud
     filters and sorts on the real values, so either answers a value row by
     row without printing it.
   - drops the caller's `--format` and runs the read with its own JSON
@@ -56,10 +59,23 @@ RULE_METADATA_FORMAT = "gcp.instance-metadata-format"
 INSTANCE_DESCRIBE = ("compute", "instances", "describe")
 INSTANCE_LIST = ("compute", "instances", "list")
 PROJECT_INFO_DESCRIBE = ("compute", "project-info", "describe")
-# A managed instance group's allInstancesConfig.properties.metadata.
+# A managed instance group's allInstancesConfig.properties.metadata, and
+# per-instance preservedStateFromConfig/preservedStateFromPolicy metadata.
 MIG_DESCRIBE = ("compute", "instance-groups", "managed", "describe")
 MIG_LIST = ("compute", "instance-groups", "managed", "list")
-METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)
+MIG_LIST_INSTANCES = ("compute", "instance-groups", "managed", "list-instances")
+# An instance template's properties.metadata: the networking audit's §2.9
+# names this read for a dead cluster's node tag.
+TEMPLATE_LIST = ("compute", "instance-templates", "list")
+METADATA_READS = (
+    INSTANCE_DESCRIBE,
+    INSTANCE_LIST,
+    PROJECT_INFO_DESCRIBE,
+    MIG_DESCRIBE,
+    MIG_LIST,
+    MIG_LIST_INSTANCES,
+    TEMPLATE_LIST,
+)
 
 FORMAT_FLAG = "--format"
 FLATTEN_FLAG = "--flatten"
@@ -77,13 +93,18 @@ FORCED_FIELDS = (
     "name", "id", "kind", "zone", "status", "statusMessage", "machineType", "labels",
     "networkInterfaces", "creationTimestamp", "lastStartTimestamp", "lastStopTimestamp",
     "selfLink", "description", "tags", "disks", "serviceAccounts", "scheduling", "cpuPlatform",
-    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname", "metadata.items[].key",
+    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname",
+    "reservationAffinity", "resourceStatus", "metadata.items[].key",
     # Project.
     "quotas", "defaultServiceAccount", "defaultNetworkTier", "xpnProjectStatus",
     "commonInstanceMetadata.items[].key",
     # Managed instance group (not allInstancesConfig, which holds metadata).
     "region", "baseInstanceName", "instanceTemplate", "instanceGroup", "targetSize",
     "currentActions", "versions", "autoscaler", "updatePolicy", "namedPorts",
+    # Managed instance (not preservedStateFromConfig/Policy, which hold metadata).
+    "instance", "instanceStatus", "currentAction", "instanceHealth", "version", "lastAttempt",
+    # Instance template (not properties.metadata values).
+    "properties.machineType", "properties.tags", "properties.metadata.items[].key",
 )
 FORCED_PROJECTION = f"{FORMAT_JSON}({','.join(FORCED_FIELDS)})"
 FORCED_FORMAT = f"{FORMAT_FLAG}={FORCED_PROJECTION}"
@@ -98,6 +119,15 @@ PINNED_FILTERS = frozenset({
     "status=RUNNING AND labels.goog-k8s-cluster-name:* AND "
     "metadata.items.key['serial-port-logging-enable']['value']='true'",
 })
+# The one filter `instance-templates list` takes besides those: a test of the
+# template's network tags, one tag or gcloud's `=(a,b)` any-of list, matched
+# whole (networking_audit templates_clause). A tag is a network tag name
+# (RFC 1035 label), never a metadata value, and the projection returns the
+# tags anyway, so the filter answers nothing the output doesn't show.
+_NETWORK_TAG = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
+TEMPLATE_TAG_FILTER = re.compile(
+    rf"properties\.tags\.items=(?:{_NETWORK_TAG}|\({_NETWORK_TAG}(?:,{_NETWORK_TAG})*\))"
+)
 # The shipped skills' own instance formats, kept as whole strings, never
 # parsed: JSON projections of fields other than metadata, and metadata keys.
 # The GCE audit's (compute_fleet_audit INSTANCES_FORMAT, GKE_NODES_FORMAT,
@@ -191,13 +221,16 @@ def output_format(argv: list[str]) -> str | None:
 
 def check_argv(argv: list[str]) -> None:
     """Raise MetadataRefusal for a metadata read with a --filter other than a
-    pinned one, or any --sort-by or --flatten."""
+    pinned one (or a TEMPLATE_TAG_FILTER on `instance-templates list`), or any
+    --sort-by or --flatten."""
     read = _metadata_read(argv)
     if read is None:
         return
-    _, flags = read
+    words, flags = read
     if SORT_BY_FLAG in flags or FLATTEN_FLAG in flags:
         raise MetadataRefusal(UNREADABLE_FILTER)
+    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(flags.get(FILTER_FLAG, "")):
+        return
     if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:
         raise MetadataRefusal(UNREADABLE_FILTER)
 
@@ -353,7 +386,11 @@ def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
 # are untouched. Each method's request, from the Compute Engine REST reference
 # (v1): instances.start, .stop, .reset and .delete say "The request body must
 # be empty"; instances.setLabels takes only labels and labelFingerprint, and
-# instances.setTags only items and fingerprint. Matched on the
+# instances.setTags only items and fingerprint; instances.hostError,
+# .preempted, .automaticRestart, .guestTerminate and
+# .terminateOnHostMaintenance are GCE system events with no caller request;
+# and instances.reportHostAsFaulty takes only disruptionSchedule and
+# faultReasons (no metadata). Matched on the
 # method's last two segments ([.] rather than an escape, which the filter
 # string would also read). An empty list leaves out every compute entry.
 RULE_METADATA_LOG_READ = "gcp.instance-metadata-log-read"
@@ -364,6 +401,12 @@ KEPT_COMPUTE_METHODS = (
     "instances.delete",
     "instances.setLabels",
     "instances.setTags",
+    "instances.hostError",
+    "instances.preempted",
+    "instances.automaticRestart",
+    "instances.guestTerminate",
+    "instances.terminateOnHostMaintenance",
+    "instances.reportHostAsFaulty",
 )
 COMPUTE_SERVICE_TERM = 'protoPayload.serviceName="compute.googleapis.com"'
 

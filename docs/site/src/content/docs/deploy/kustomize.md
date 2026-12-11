@@ -11,7 +11,7 @@ The operator lays down every concrete Kubernetes object for the Platform Agent �
 
 The operator renders one `NetworkPolicy` over the agent Pod, `<agent-name>-gateway-netpol`, covering:
 
-- **Ingress** — the Hermes API (`8642`), the credential proxy (`8643`) and, when `harness.hermes.dashboardEnabled` is set, the dashboard (`9119`), from Pods in the agent's own namespace; and the event watcher's metrics port (`9095`) and the chat plugin's (`9097`) from the `gke-gmp-system` namespace, where GKE Managed Prometheus's collectors run, and from the operator's own pods, which read the watcher's counter and cluster gauge and the chat plugin's counter into `status.usage`.
+- **Ingress** — the agent API door (`8643`) from the web console's Pods (`app.kubernetes.io/name: web-console`) and the Pods `spec.networkPolicy.agentAPIClients` names, in the agent's own namespace; when `harness.hermes.dashboardEnabled` is set, the dashboard (`9119`) from Pods in that namespace; and the event watcher's metrics port (`9095`) and the chat plugin's (`9097`) from the `gke-gmp-system` namespace, where GKE Managed Prometheus's collectors run, and from the operator's own pods, which read the watcher's counter and cluster gauge and the chat plugin's counter into `status.usage`.
 - **DNS egress** — CoreDNS and NodeLocal DNSCache, the cluster's DNS ClusterIP, and the metadata address `169.254.169.254/32` on port `53` alone, because it is the resolver on a [Cloud DNS for GKE](https://cloud.google.com/kubernetes-engine/docs/how-to/cloud-dns) cluster. The policy opens no metadata credential port: the gateway Pod holds no Google identity.
 - **In-cluster egress** — LiteLLM, vLLM, the GitHub token minter, Hindsight and the managed OTel collector.
 - **Control-plane egress** — the Kubernetes API server, at the endpoints the operator discovers.
@@ -46,14 +46,14 @@ The operator applies a `ClusterIP` Service named after the CR (`platform-agent` 
 
 The exposed ports:
 
-- `8642` — the Platform Agent API. Chat integrations hit this. It targets `8643` on the pod, the credential proxy's authenticated listener: Hermes itself binds `8642` on loopback only and validates a different key, so a caller never reaches it directly. [Credential isolation](/kube-agents/reference/credential-isolation/#request-paths) is canonical for that topology. The operator's health probes do not use this port — they `exec` `curl` against `127.0.0.1:8642` inside the container.
+- `8642` — the Platform Agent API. The web console calls it; the gateway policy admits no other Pod unless `spec.networkPolicy.agentAPIClients` names it. It targets `8643` on the pod, the credential proxy's authenticated listener: Hermes itself binds `8642` on loopback only and validates a different key, so a caller never reaches it directly. [Credential isolation](/kube-agents/reference/credential-isolation/#request-paths) is canonical for that topology. The operator's health probes do not use this port — they `exec` `curl` against `127.0.0.1:8642` inside the container.
 - `9119` — Hermes dashboard. Behind `harness.hermes.dashboardEnabled` in the CR. Nothing answers on the pod network; the listener is loopback-only — see [`PlatformAgent` CRD](/kube-agents/operator/platformagent-crd/#specharness) for how to reach it.
 
 ## Kustomize for operator integrations
 
 `k8s-operator/config/` holds larger Kustomize bases the operator manager uses. Notable subtrees:
 
-- `config/crd/` — the `PlatformAgent`, `AgentPlugin`, `AgentProfile` and `Tier` CRDs.
+- `config/crd/` — the CRDs of the `kubeagents.x-k8s.io` API group.
 - `config/rbac/` — the manager's ClusterRole and its binding, and the namespaced Role (the write verbs on every kind the operator renders) with its binding in the install namespace.
 - `config/profiles/` — the profile namespace (`kubeagents-system-profiles`) with the operator's namespaced Role (a generated copy of the Role document in `config/rbac/role.yaml`) and its RoleBinding; `make deploy` applies it after `config/default`, and `make undeploy` deletes the namespace.
 - `config/webhook/` — admission webhook config (validating + mutating). The Service targets port `10250` on the manager pod for the GKE firewall reason in [Admission webhooks](/kube-agents/operator/#admission-webhooks).

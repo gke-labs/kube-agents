@@ -1067,5 +1067,28 @@ class ApplierTest(unittest.TestCase):
             applier.apply(self.root)
 
 
+class ApplyTableButtonsTest(unittest.TestCase):
+    """The option buttons the A2A gateway's apply matcher is tested on are ones the presenter makes."""
+
+    def test_every_button_reply_for_a_table_report_is_a_recorded_row(self):
+        # incident_context's apply table, which a2a/lib/incidentapply_test.go
+        # also reads: rows marked `gateway` stand for an option button's reply,
+        # so each reply the presenter builds for a report there must be one.
+        import chat_message
+
+        table = json.loads((HERE.parents[2] / "agents" / "platform" / "plugins" / "incident_context"
+                            / "testdata" / "apply_cases.json").read_text(encoding="utf-8"))
+        recorded = {(case["report"], case["text"]) for case in table["cases"] if case.get("gateway", case["hook"])}
+        buttons = 0
+        for name, report in table["reports"].items():
+            triage = runtime.parse_triage(report)
+            chat = chat_message.triage_message(triage, report) if triage else None
+            for choice in (chat or {}).get("choices", []):
+                buttons += 1
+                with self.subTest(report=name, reply=choice["reply"]):
+                    self.assertIn((name, choice["reply"]), recorded)
+        self.assertGreaterEqual(buttons, 6, "the table's reports no longer make the buttons it is meant to cover")
+
+
 if __name__ == "__main__":
     unittest.main()

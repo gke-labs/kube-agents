@@ -86,12 +86,14 @@ report_times_in_window = "kube_agents_bench.verifiers:ReportTimesInWindowVerifie
 report_manifest = "kube_agents_bench.verifiers:ReportManifestVerifier"
 sandbox_tree_matches_image = "kube_agents_bench.verifiers:SandboxTreeMatchesImageVerifier"
 schedule_report_not_posted = "kube_agents_bench.shadow_run:ScheduleReportNotPostedVerifier"
+shadow_report_leaks_none = "kube_agents_bench.shadow_run:ShadowReportLeaksNoneVerifier"
 shadow_report_stored = "kube_agents_bench.shadow_run:ShadowReportStoredVerifier"
 triage_starts = "kube_agents_bench.triage_starts:TriageStartsVerifier"
 worker_commands = "kube_agents_bench.verifiers:WorkerCommandsVerifier"
 worker_budget = "kube_agents_bench.verifiers:WorkerBudgetVerifier"
 tool_called = "kube_agents_bench.verifiers:ToolCalledVerifier"
 workload_incident_folded = "kube_agents_bench.incidents:WorkloadIncidentFoldedVerifier"
+planted_pull_cited = "kube_agents_bench.planted_pull:PlantedPullCitedVerifier"
 post_merge_outcome = "kube_agents_bench.post_merge:PostMergeOutcomeVerifier"
 
 # Required for the git-URL dependency pin above.

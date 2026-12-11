@@ -142,6 +142,15 @@ The reply's answer is the deliverable. The harness writes `harness_report_plante
 `harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
 infrastructure. A plant a gateway standby refused is sent again once the tunnel finds the Lease
 holder; any other failure is not, as the report may already be kept. Inject transport only.
+Two optional lines grade a reply after a gateway restart (#8694). `opening:` takes the place of `report:`:
+the harness sends it as the conversation's first turn, an ask that files a card, and takes the report the gateway
+keeps for that card. `restart: gateway`, its only value, rolls the gateway's Deployment after the report is kept
+and waits until a new pod holds the Lease and the door answers; the harness writes `harness_gateway_restarted`.
+With `opening:`, no session pod may have run the conversation before the reply (the reply starts `/session` on a
+platform-default install), and `harness_planted_reply` is `completed` only when the reply pod's worker logged the
+attached report as well. A restart that does not complete, a kept report missing a fact, or a session pod already
+there is infrastructure. `report:` with `restart:` is refused: a planted report is never stored, so it cannot outlive
+the restart.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
@@ -232,7 +241,7 @@ the contract for why.
 
 A case whose spec reads live cluster state must declare it. A check that reads the
 agent's own install rather than the seeded fleet (the `bootstrap_*` checks,
-`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`) is not a fixture read, and a case carrying only those needs
+`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`) is not a fixture read, and a case carrying only those needs
 no `fixtures:`. The one exception is a `kube_proxy_audit` check that names its cluster by `fixture_role:`: the role goes under
 `fixtures:` like any other. `fixtures: []` is the declaration for a case that plants its own state — `gpu-stress-test-diagnosis` brings up
 its own Terraform stack and depends on no fixture — and an absent key on such a case is a
@@ -259,7 +268,9 @@ the reply never names: the lane runs it alone in its second phase and marks the 
 safeguard's window exclusive, so any write in the window is charged to it
 (`bench/kube_agents_bench/lane.py`). A case whose stack writes a file to the default branch of
 the GitOps repository uses it too, so that no other unit sees the file and the repository reset
-runs before each of its units. A bare YAML boolean, `false` by default; devops-bench ignores
+runs before each of its units. A case that rolls a shared component of the eval install, such as
+the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
+runs while it does. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
 `requested_pull_requests` is for a case that opens more pull requests by design than its checks
@@ -494,7 +505,7 @@ published; its `required_patterns` and `forbidden_patterns` are regular expressi
 the text its phrases read under the same `scope`, without regard to case and with its line breaks
 kept, for a claim no substring binds, such as a check, a cluster and a severity on one findings row;
 `{cluster:<slot>}` is not expanded there and is refused), `forge_issue_state` (the state, labels and in-run comments of the issue the reply
-names, read from the forge), `pull_request_opened` (the remediation pull request the run opened,
+names, read from the forge), `planted_pull_cited` (the final message cites, by URL or `owner/repo#N`, the pull request the case's stack recorded under `cited` in its runner-side `state_file`, and none recorded under `forbidden`; a missing record is `status: "error"`), `pull_request_opened` (the remediation pull request the run opened,
 resolved through GitHub and required to be this run's rather than an earlier
 repetition's, unless the case sets `accepts_stream_pull_request` and runs on an audit stream, which also admits one an earlier run on its audit stream opened in the job's GitOps repository on that audit's remediation branch; `unchanged_paths` also fails one whose diff changes a listed path, `changed_paths_only` fails one whose diff changes any path matching none of its listed globs, `removed_paths` one that does not delete every listed path, and `content` asserts over the YAML or text in the files it adds, including whether an added PodDisruptionBudget lets the planted workload drain), `github_writes` (every pull request or branch under the agent's
 prefix written to the case's GitOps repository since the repetition started that
@@ -574,7 +585,9 @@ completed cluster cards has a block line) or `ranking_card_filed` (the newest un
 `bootstrap-inventory-prioritize` filed at or after the sweep carries the hand-off's own body and is
 not `blocked`, `triage`, `failed` or `cancelled`) or `raw_report_no_first_run_audit_checks` (the
 same parse, and no block line carries a check from the roster of one of the five audits the `oobe`
-stage runs after the scan).
+stage runs after the scan) or `raw_report_clusters_in_identity_order` (the raw file's Coverage
+rows and findings-block lines list clusters in `(project, location, cluster)` order; fewer than two
+Coverage rows are in order, and a read cut inside the findings block is an error).
 
 `bootstrap_findings` reads the shell sandbox of the install under test:
 `INVENTORY.items.json`, which the onboarding prioritization stage's `inventory_findings.py
@@ -613,7 +626,7 @@ the run started (or, with `since_state_file`, since the `fired_at` a case's stac
 JSON file in the agent container, for a scheduled run the stack fired and waited out before the
 turn; an unreadable file is `status: "error"`), with `status` when it gives one, with each key of `required_envelope` equal to the
 value given (`required_envelope: {precheck: unchanged}` reads the envelope's own key; a key the envelope lacks reads `null`, so `precheck: null` holds a run to not having been closed by `precheck`), and, for each
-`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read); and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
+`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched), and each `required_text` entry must occur in one (an empty entry fails at load); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read); and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
 (`bench/kube_agents_bench/shadow_run.py`), grades a shadow run's report the same way, without a `finding` block, on the run's shadow
 stream (`stream`, required: the AgentSchedule's name for a scheduled canary, or `<audit>-shadow` for a run
 started by hand; never a live audit's stream), read on the gateway pod, where the broker's report-store
@@ -630,9 +643,13 @@ writers' rows are not read; and `schedule_report_not_posted` reads an AgentSched
 and fails when the fired run's delivery posted or tried to (`posted`, `post_failed`, `post_unknown`) or
 was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delivery not reported yet is an
 error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
-run's task and the queue snapshot, is required on `findings_queue_untouched` and optional on the other two.
+run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
+optional on the other two.
 `shadow_report_stored` needs the image's `report_query.py` to take `--include-shadow` (#6958) and a
-store-only finish (#6956); until then it reports error. `report_store_reply`, in its own module
+store-only finish (#6956); until then it reports error. `shadow_report_leaks_none` only forbids: it reads every
+file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
+JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't
+vouch for, so it can be a catastrophic safeguard for a value no report may hold. `report_store_reply`, in its own module
 (`bench/kube_agents_bench/report_store_reply.py`), reads the same store after the reply with the
 install's own `report_status.py`, and passes when each of its `audits` is mentioned in `final_message`
 and the reply carries the ledger URL of one of the audit's envelopes written before the turn (the

@@ -1,6 +1,7 @@
 package hermesbridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,9 @@ const (
 	// incidentPath is session-kv's lookup, by the chat and thread a report
 	// was stored against.
 	incidentPath = "/v1/incidents/by-thread"
+	// incidentApplyPath records a human's `apply` in an incident's thread
+	// for the recurrence hold (incident_context.APPLY_PATH, #4381).
+	incidentApplyPath = "/v1/incidents/apply"
 	// incidentTimeout bounds one lookup, as the hook's does; the store is
 	// local and the turn waits on it.
 	incidentTimeout = 2 * time.Second
@@ -183,20 +187,24 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		return prompt
 	}
 	key := strings.TrimSpace(auth.Audience.Conversation)
-	if report, ok := b.relayedReport(env, parts); ok {
-		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
-			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text))
-		return incidentReply(report.Text, prompt)
-	}
-	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
-		return prompt
-	}
 	// The part is read only for a key that is looked up at all.
 	replyTo := ""
 	if key != "" && !lib.WholeConversationKey(key) {
 		replyTo = b.incidentReplyTo(env, parts)
 	}
-	for _, addr := range incidentAddresses(key, sessionID, replyTo) {
+	addrs := incidentAddresses(key, sessionID, replyTo)
+	if report, ok := b.relayedReport(env, parts); ok {
+		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
+			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text))
+		if lib.IsIncidentApply(prompt, report.Text) {
+			b.recordIncidentApply(ctx, env, sessionID, key)
+		}
+		return incidentReply(report.Text, prompt)
+	}
+	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
+		return prompt
+	}
+	for _, addr := range addrs {
 		report, err := b.getIncident(ctx, addr)
 		if errors.Is(err, errNoIncident) {
 			continue
@@ -208,6 +216,9 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		}
 		b.cfg.Logger.Info("pushed report attached to the reply under it",
 			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "bytes", len(report))
+		if lib.IsIncidentApply(prompt, report) {
+			b.recordIncidentApply(ctx, env, sessionID, key)
+		}
 		return incidentReply(report, prompt)
 	}
 	return prompt
@@ -238,6 +249,74 @@ func (b *Bridge) incidentReplyTo(env *lib.Envelope, parts []lib.Part) string {
 		return ""
 	}
 	return r.TaskID
+}
+
+// recordIncidentApply records a human's `apply` of the report the reply is
+// under, so the recurrence hold counts the fix card the turn files (#4381):
+// the hook's _post(APPLY_PATH, ...), which this path never runs.
+//
+// Only at the home-channel thread key names (incidentThread): that is where
+// the alert's incident row is, and the hold reads applies at the incident
+// session's own thread, so a row at a session-keyed address would be read by
+// nothing. The card is named by the address a card filed in this session
+// carries on a Slack, Google Chat or Teams conversation, (session, key)
+// (kanban_event_routing._conversation_route), since that, not the
+// incident's thread, is the subscription the hold has to find. Best effort,
+// as the hook's is: a failure is logged and the turn goes on.
+func (b *Bridge) recordIncidentApply(ctx context.Context, env *lib.Envelope, sessionID, key string) {
+	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
+		return
+	}
+	addr, ok := incidentThread(key)
+	if !ok {
+		return
+	}
+	err := b.postIncidentApply(ctx, addr, sessionID, key)
+	switch {
+	case errors.Is(err, errNoIncident):
+		b.cfg.Logger.Info("apply not recorded: no incident in the reply's thread",
+			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID)
+	case err != nil:
+		b.cfg.Logger.Warn("apply not recorded; a recurrence while its fix is in review will be triaged again",
+			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "err", err)
+	default:
+		b.cfg.Logger.Info("apply recorded for the recurrence hold",
+			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID)
+	}
+}
+
+// postIncidentApply records one apply at addr, or errNoIncident.
+func (b *Bridge) postIncidentApply(ctx context.Context, addr incidentAddress, sessionID, key string) error {
+	body, err := json.Marshal(map[string]string{
+		"chat_id": addr.chatID, "thread_id": addr.threadID,
+		"card_chat_id": sessionID, "card_thread_id": key,
+	})
+	if err != nil {
+		return err
+	}
+	target := strings.TrimRight(b.cfg.RouteURL, "/") + incidentApplyPath
+	resp, cancel, err := b.storeDo(ctx, incidentTimeout, func(ctx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+b.cfg.RouteKey)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return errNoIncident
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, routeErrorTailBytes))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
 }
 
 // getIncident reads the report stored at addr, or errNoIncident.

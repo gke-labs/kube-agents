@@ -556,7 +556,7 @@ not pool jobs but the validated-capabilities lane's weekly slices, one a suite p
 their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
-`ci-kube-agents-eval-nightly-slack`, is not watched: it is advisory, and its cases never red it. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
+`ci-kube-agents-eval-nightly-slack`, is not watched here: its own Prow job is advisory (its cases never red it), and `staging-promotion-pipeline.yml` (`step-3c-check-slack-canary`) gates staging promotion on its last 3 distinct UTC nights being green. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
 per job with its label, its stale window, the report it writes, and the words
 its messages are built from, so adding the next periodic is one entry. The 15-minute tick's `Fetch the watched periodics'
 latest builds` step reads each job's `latest-build.txt` from
@@ -735,6 +735,17 @@ block stays a fail. A case with passes beside a marked block is partial, not pas
 are the forge-outage condition: DEGRADED under its own name, its own
 message and advice, which names the GitHub App's rate limit.
 
+A repetition graded `infra` under a reason that leads with
+`KUBE_AGENTS_NOT_INDEPENDENT` is a dependent repetition: the harness
+marked it not independent of an earlier repetition, because cards an earlier
+run's purge owed were still on the board when it started or, on the inject
+transport's board-session wait, a card it waited on was filed before it started, so what it graded may be the earlier run's
+work. It is not a storm repetition either, so the storm rule and the pass-rate
+denominators leave it out, and a case whose ungraded repetitions are all of
+this kind is classed `not-independent` on the run page (its Do is a retest).
+No condition counts these repetitions: a leftover card is the eval's own
+hygiene, not weather across pull requests.
+
 Three other shapes get a comment, each one line with the same marker and
 dedupe. A run the suite marked **not evaluated** — an admitted case, or every
 case, lost every repetition to infrastructure, so `hack/ci-eval-pr.sh` exited
@@ -760,9 +771,11 @@ When every lost case lost its checks to a forge read that failed during
 grading, the box names that stage instead ("a forge read failed during
 grading, so the checks that read it could not be evaluated"), and when every
 lost case hit the delegation ceiling it says delegated work was still running
-when the harness stopped waiting: the agent ran in both. A mix of the two says
+when the harness stopped waiting: the agent ran in both. When every lost case
+was not independent of an earlier repetition it says an earlier repetition's
+cards reached them, so they were set aside. A mix of these says
 the agent ran but the harness could not grade the result; any other mix keeps
-the wording above. Beside any of these three stages the storm line below, and its link to the
+the wording above. Beside any of these stages the storm line below, and its link to the
 brief, are left out, so they cannot read as their cause. When every recorded case was lost the box says so. While `health.json`'s
 condition is `storm` it adds "a quota storm is declared on the gate right
 now" and links the brief, with no case names in the link. A gate case that
@@ -1603,7 +1616,7 @@ temporary directory of its own, runs `hack/fleet-kubeconfigs.sh` and then
 publishes `gs://kube-agents-dashboards/evals/fixture-state.json`. It is its
 own job rather than a step on the top-of-hour tick because it needs `kubectl`
 and `gke-gcloud-auth-plugin`, runs every mapped project for a few minutes (a
-healthy project takes about 20 s), and must never hold the 15-minute verdict:
+healthy project takes four to five minutes, ten at a time), and must never hold the 15-minute verdict:
 the tick reads whatever scan is published. The project list is
 `gitops_repo_for_project()` in `hack/ci-deploy.sh`, the one list of pool
 projects this repository holds; the leasable roster is Boskos's, and every
@@ -1612,7 +1625,8 @@ provisioned or not visible scans as "not checked".
 
 **The document.** `fixture-state.json` is `{schema_version, scanned_at,
 duration_s, projects{}, summary, previous}`. `projects` has one entry per
-pool project, `{roles{}, summary, duration_s, reader, error?}`, and `roles`
+pool project, `{roles{}, summary, duration_s, steps_s{}, reader, error?}`
+(`steps_s` is the seconds each step that ran took: `mint`, `kubeconfigs`, `state`), and `roles`
 one entry per catalog role: `{"state": "healthy" | "drifted" | "absent" | "not_ready" | "not_checked",
 "detail": [...]}` — for a drifted role, the assertion and what the scan
 observed, as `hack/fleet-fixture-state.py` writes it (`deployment/checkout-gateway
@@ -1648,9 +1662,11 @@ describes and the `gcloud compute instances list`, `gcloud compute
 firewall-rules list`, `gcloud compute networks list`, `gcloud compute snapshots list`,
 `gcloud compute forwarding-rules list`, `gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
 reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
+`health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`,
 `declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
 `roles/compute.viewer` for them, which includes
-`compute.instances.getSerialPortOutput`), and the `gcloud compute reservations list` read of the
+`compute.instances.getSerialPortOutput`), the BigQuery `tables.get` reads of `billing-export-table`
+(a token gcloud mints as the same account; it holds `roles/bigquery.metadataViewer` on the fixture's two datasets and no read of their rows), and the `gcloud compute reservations list` read of the
 cluster roles `missing-reservation-pool` and `missing-reservation-autoscaled` (`compute.reservations.list`, in the same role), and `FLEET_READONLY_SA` makes the runner
 rewrite each kubeconfig so `kubectl`'s token is minted as it too. The bot,
 `eval-dashboard-publisher@kube-agents-prow`, therefore needs exactly one grant
@@ -1762,7 +1778,7 @@ or a project leased for the whole run; the run's report says which.
 
 **What never fails the bot.** A missing `kubectl` or `gcloud`, a project the
 publisher cannot read, a missing grant, a runner or a state check that hangs
-past its ceiling (300 s per project, 1920 s for the scan): each is "not
+past its ceiling (420 s per project, 2520 s for the scan): each is "not
 checked" with its reason, the scan exits 0 and publishes, and the tick reads
 it as such. Only a repository bug — no mapping in `hack/ci-deploy.sh`, no
 catalog — reds the scan job. `fixture_state.py --projects <id> --no-impersonate`
@@ -1884,8 +1900,9 @@ check on such a cluster, while a presubmit run still passes the lease;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
 lacks the one permission only a nightly-only case exercises; and
 `iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
-`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile's requirements
-backfill uses),
+`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile uses; and
+`apis/cloudquotas.googleapis.com`, which only the surge-quota fixture's apply
+uses),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the

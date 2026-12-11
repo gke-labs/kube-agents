@@ -9,11 +9,19 @@ queue it built up. These tests run the real function, lifted from the real file
 with the byte-cap helper and constants it reads, under bash with `kubectl` and
 `timeout` stubs on PATH, so the bounds it applies and the exit status it leaves
 behind are the ones the script has.
+
+The log artifact is the end of the log. `keep_credential_proxy_event_lines`
+keeps the lines of one broker event whole in an artifact of their own, from
+the read each repetition makes as it finishes and from the trap's, so a line
+written early in a long run outlives the two cuts.
 """
 
+import fcntl
+import json
 import os
 import pathlib
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -31,11 +39,23 @@ DEPLOYMENT = "deployment/platform-agent-credential-proxy"
 CONTAINER = "envoy-credential-proxy"
 # The series the scrape exists to keep (agents/platform/scripts/credential_proxy.py).
 HISTOGRAM = "kubeagents_credential_proxy_admission_wait_seconds"
+BROKER = REPO_ROOT / "agents" / "platform" / "scripts" / "credential_proxy.py"
+KEEP = "keep_credential_proxy_event_lines"
+EVENT_LINES_ARTIFACT = "credential-proxy-event-lines.jsonl"
+EVENT_FIELD = "event_type"
+KEPT_EVENT = "profile_vcs_write"
+# How long the lock test holds the artifact before it lets go: many times what
+# a keep takes, so a keep that did not wait has finished well inside it. And a
+# far backstop for the keep to finish once the lock is free.
+LOCK_HELD_SECONDS = 3
+BACKSTOP_SECONDS = 120
 
 # A kubectl that answers `get` for the Deployment (or refuses it with NotFound
 # when STUB_NO_DEPLOYMENT is set, or fails outright when STUB_FAIL is), answers
-# `logs` with its arguments on one line and then STUB_LINES lines of
-# STUB_LINE_BYTES each, and answers `exec` by printing its arguments and a
+# `logs` with its arguments on one line, then STUB_EVENT_LINE when that is set
+# (a line the broker wrote before the rest) and then STUB_LINES lines of
+# STUB_LINE_BYTES each, cut to its last `--tail` lines as kubectl cuts it, and
+# answers `exec` by printing its arguments and a
 # metrics body, as the container's python would. STUB_FAIL_VERB fails that
 # one verb alone, so the `logs` and `exec` failure paths are reached with the
 # `get` probe intact.
@@ -65,14 +85,22 @@ for arg in "$@"; do
     logs|exec) verb="$arg"; break ;;
   esac
 done
-echo "ARGS: $*"
 if [ "$verb" = "exec" ]; then
+  echo "ARGS: $*"
   echo "# HELP kubeagents_credential_proxy_admission_wait_seconds how long admission waited"
   echo "kubeagents_credential_proxy_admission_wait_seconds_count{bound=\\"slot\\"} 40"
   exit 0
 fi
-line=$(head -c "${STUB_LINE_BYTES:-100}" /dev/zero | tr '\\0' 'a')
-for _ in $(seq 1 "${STUB_LINES:-3}"); do echo "$line"; done
+tail_lines=""
+for arg in "$@"; do
+  case "$arg" in --tail=*) tail_lines="${arg#--tail=}" ;; esac
+done
+{
+  echo "ARGS: $*"
+  [ -z "${STUB_EVENT_LINE:-}" ] || printf '%s\\n' "${STUB_EVENT_LINE}"
+  line=$(head -c "${STUB_LINE_BYTES:-100}" /dev/zero | tr '\\0' 'a')
+  for _ in $(seq 1 "${STUB_LINES:-3}"); do echo "$line"; done
+} | /usr/bin/tail -n "${tail_lines:-+1}"
 """
 
 # A timeout(1) that records its arguments to STUB_TIMEOUT_ARGS and then runs
@@ -102,7 +130,7 @@ def lifted() -> str:
     if len(constants) < 8:  # pragma: no cover - a rename should say so loudly
         raise AssertionError(f"expected the CREDENTIAL_PROXY_ constants in {ENV_SCRIPT}, found {constants}")
     functions = []
-    for name in (HELPER, FUNCTION):
+    for name in (HELPER, KEEP, FUNCTION):
         match = re.search(rf"^{name}\(\) \{{\n.*?^\}}$", src, re.DOTALL | re.MULTILINE)
         if match is None:  # pragma: no cover
             raise AssertionError(f"{name}() not found in {ENV_SCRIPT}")
@@ -120,9 +148,26 @@ def constant(name: str) -> int:
     return int(value)
 
 
-def run_collect(*then: str, **stub_env: str) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
-    """Run the lifted function once, then each line of `then` in the same bash."""
+def event_line(task: str = "t_0123456789ab", event: str = KEPT_EVENT) -> str:
+    """A broker line that carries an event, as JsonLineFormatter and
+    _log_profile_write write the profile task's write (credential_proxy.py)."""
+    record = {"verb": "proposal-create", "task": task, "jti": "c0ffee", "repository": "evals-a", "number": 7}
+    message = "profile vcs write " + " ".join(f"{key}={value}" for key, value in record.items())
+    payload = {"severity": "INFO", "timestamp": "2026-12-04T20:37:10.000Z", "logger": "credential-proxy", "message": message}
+    return json.dumps({**payload, EVENT_FIELD: event, **record}, separators=(",", ":"))
+
+
+def run_collect(
+    *then: str, before: tuple[str, ...] = (), reads: dict[str, str] | None = None, **stub_env: str
+) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
+    """Run each line of `before`, the lifted function once, then each line of
+    `then`, in the same bash. `reads` are files written first, under ${READS}:
+    what a read of the broker's log earlier in the run returned."""
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="proxyev-"))
+    reads_dir = tmp / "reads"
+    reads_dir.mkdir()
+    for name, text in (reads or {}).items():
+        (reads_dir / name).write_text(text, encoding="utf-8")
     stubs = tmp / "bin"
     stubs.mkdir()
     kubectl = stubs / "kubectl"
@@ -142,6 +187,7 @@ def run_collect(*then: str, **stub_env: str) -> tuple[subprocess.CompletedProces
         [
             "set -euo pipefail",
             lifted(),
+            *before,
             f"{FUNCTION}",
             'echo "STATUS AFTER: $?"',
             *then,
@@ -151,6 +197,7 @@ def run_collect(*then: str, **stub_env: str) -> tuple[subprocess.CompletedProces
         os.environ,
         PATH=f"{stubs}:{os.environ['PATH']}",
         ARTIFACTS=str(artifacts),
+        READS=str(reads_dir),
         TARGET_NAMESPACE="test-ns",
         STUB_TIMEOUT_ARGS=str(tmp / "timeout-args"),
         **stub_env,
@@ -275,6 +322,174 @@ class CredentialProxyEvidenceTest(unittest.TestCase):
         # The dumper's own tail of the same file is gone: it would overwrite
         # the every-run capture with a later pod's on a red run.
         self.assertNotIn(f"> \"${{artifact_dir}}/{LOG_ARTIFACT}\"", dumper.group(0))
+
+
+class CredentialProxyEventLinesTest(unittest.TestCase):
+    """The lines of the kept event that a read of the log still held."""
+
+    # What a repetition's read returned while the event was still in the log.
+    EARLY = event_line("t_early_case")
+    REP_READ = {"rep": "listening\n" + EARLY + "\n"}
+    KEEP_REP_READ = (f'{KEEP} "${{READS}}/rep"',)
+
+    def kept(self, artifacts: pathlib.Path) -> list[str]:
+        return (artifacts / EVENT_LINES_ARTIFACT).read_text(encoding="utf-8").splitlines()
+
+    def test_an_early_event_line_outlives_the_line_tail(self):
+        """More lines after the event than kubectl's tail keeps: the log
+        artifact no longer has the line, and the event artifact does."""
+        lines = constant("CREDENTIAL_PROXY_LOG_TAIL_LINES") + 1
+        proc, artifacts = run_collect(
+            before=self.KEEP_REP_READ, reads=self.REP_READ, STUB_EVENT_LINE=self.EARLY, STUB_LINES=str(lines), STUB_LINE_BYTES="10"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = (artifacts / LOG_ARTIFACT).read_text(encoding="utf-8")
+        self.assertEqual(len(log.splitlines()), lines - 1)
+        self.assertNotIn(KEPT_EVENT, log)
+        self.assertEqual(self.kept(artifacts), [self.EARLY])
+
+    def test_an_early_event_line_outlives_the_byte_cap(self):
+        """Fewer lines than the tail keeps, and more bytes after the event
+        than the cap: the same."""
+        cap = constant("CREDENTIAL_PROXY_LOG_MAX_BYTES")
+        proc, artifacts = run_collect(
+            before=self.KEEP_REP_READ, reads=self.REP_READ, STUB_EVENT_LINE=self.EARLY, STUB_LINES="200", STUB_LINE_BYTES=str(cap // 100)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((artifacts / LOG_ARTIFACT).stat().st_size, cap)
+        self.assertNotIn(KEPT_EVENT, (artifacts / LOG_ARTIFACT).read_text(encoding="utf-8"))
+        self.assertEqual(self.kept(artifacts), [self.EARLY])
+
+    def test_the_trap_read_adds_the_event_lines_its_tail_still_holds(self):
+        """A write after the last repetition's read is in no earlier read; the
+        trap's tail has it."""
+        late = event_line("t_late_case")
+        proc, artifacts = run_collect(before=self.KEEP_REP_READ, reads=self.REP_READ, STUB_EVENT_LINE=late)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.kept(artifacts), [self.EARLY, late])
+        self.assertIn(late, (artifacts / LOG_ARTIFACT).read_text(encoding="utf-8"))
+
+    def test_a_line_more_than_one_read_saw_is_kept_once(self):
+        proc, artifacts = run_collect(before=self.KEEP_REP_READ * 2, reads=self.REP_READ, STUB_EVENT_LINE=self.EARLY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.kept(artifacts), [self.EARLY])
+        self.assertEqual(proc.stdout.count("credential-proxy event lines: added=1 left_out_of_this_read=0"), 1, proc.stdout)
+
+    def test_a_keep_waits_for_the_lock_on_the_artifact(self):
+        """The read and the append are one step under a lock on the artifact:
+        while another holder has it, a keep adds nothing, and it adds its line
+        once the holder lets go."""
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="proxyev-lock-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        artifacts = tmp / "artifacts"
+        artifacts.mkdir()
+        read = tmp / "rep"
+        read.write_text(self.EARLY + "\n", encoding="utf-8")
+        artifact = artifacts / EVENT_LINES_ARTIFACT
+        script = "\n".join(["set -euo pipefail", lifted(), f'{KEEP} "{read}"'])
+        with open(artifact, "a+", encoding="utf-8") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            keep = subprocess.Popen(["bash", "-c", script], env=dict(os.environ, ARTIFACTS=str(artifacts)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired, msg="the keep finished while another holder had the lock"):
+                    keep.wait(timeout=LOCK_HELD_SECONDS)
+                self.assertEqual(artifact.read_text(encoding="utf-8"), "")
+                fcntl.flock(holder, fcntl.LOCK_UN)
+                out, err = keep.communicate(timeout=BACKSTOP_SECONDS)
+            finally:
+                if keep.poll() is None:
+                    keep.kill()
+                    keep.communicate()
+        self.assertEqual(keep.returncode, 0, err)
+        self.assertIn("added=1", out)
+        self.assertEqual(self.kept(artifacts), [self.EARLY])
+
+    def test_a_cut_last_line_of_the_artifact_is_closed_before_the_next_line(self):
+        """A writer that stopped mid-line leaves no line end; the next line
+        must not be joined to the fragment."""
+        cut = self.EARLY[:30]
+        leave_cut = (f'mkdir -p "${{ARTIFACTS}}"', f"printf '%s' '{cut}' > \"${{ARTIFACTS}}/{EVENT_LINES_ARTIFACT}\"")
+        proc, artifacts = run_collect(before=(*leave_cut, *self.KEEP_REP_READ), reads=self.REP_READ)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.kept(artifacts), [cut, self.EARLY])
+
+    def test_reads_that_overlap_at_the_same_time_lose_no_line_and_repeat_none(self):
+        """Units run in parallel against one broker, so two reads can hold the
+        same lines and reach the artifact together."""
+        every = [event_line(f"t_case_{number:03d}") for number in range(300)]
+        reads = {f"read{start}": "".join(line + "\n" for line in every[start : start + 200]) for start in (0, 50, 100)}
+        before = tuple(f'{KEEP} "${{READS}}/read{start}" &' for start in (0, 50, 100) for _ in range(4)) + ("wait",)
+        proc, artifacts = run_collect(before=before, reads=reads)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        kept = self.kept(artifacts)
+        self.assertEqual(len(kept), len(set(kept)))
+        self.assertEqual(sorted(kept), sorted(every))
+
+    def test_only_whole_lines_of_the_kept_event_are_kept(self):
+        """Another event, the event's name in another line's text, a value
+        that is not an object, and a line a read cut in two are all left out."""
+        whole = event_line("t_whole")
+        other = [
+            event_line("t_other_event", event="tool_execution"),
+            json.dumps({"severity": "INFO", "message": f"saw {KEPT_EVENT} in a caller's text"}),
+            json.dumps([KEPT_EVENT]),
+            json.dumps({EVENT_FIELD: [KEPT_EVENT]}),
+            f"not json {KEPT_EVENT}",
+            whole[: len(whole) // 2],
+        ]
+        proc, artifacts = run_collect(before=(f'{KEEP} "${{READS}}/mixed"',), reads={"mixed": "\n".join([*other, whole]) + "\n"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.kept(artifacts), [whole])
+
+    def test_a_run_without_the_event_keeps_no_event_artifact(self):
+        proc, artifacts = run_collect(before=(f'{KEEP} "${{READS}}/quiet"', f'{KEEP} "${{READS}}/missing"'), reads={"quiet": "listening\n"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((artifacts / EVENT_LINES_ARTIFACT).exists())
+        self.assertNotIn("credential-proxy event lines", proc.stdout)
+
+    def test_the_artifact_stops_at_its_cap_and_says_what_it_left_out(self):
+        cap = constant("CREDENTIAL_PROXY_EVENT_LINES_MAX")
+        every = [event_line(f"t_case_{number:05d}") for number in range(cap + 3)]
+        reads = {"first": "".join(line + "\n" for line in every[:-1]), "second": every[-1] + "\n"}
+        proc, artifacts = run_collect(before=(f'{KEEP} "${{READS}}/first"', f'{KEEP} "${{READS}}/second"'), reads=reads)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.kept(artifacts), every[:cap])
+        self.assertIn(f"credential-proxy event lines: added={cap} left_out_of_this_read=2", proc.stdout)
+        self.assertIn("credential-proxy event lines: added=0 left_out_of_this_read=1", proc.stdout)
+
+    def test_a_keep_that_fails_leaves_the_status_alone_and_the_log_intact(self):
+        """The artifact's name taken by a directory: the keep says so on
+        stderr and the trap goes on to the log and the scrape."""
+        block = f'mkdir -p "${{ARTIFACTS}}/{EVENT_LINES_ARTIFACT}"'
+        proc, artifacts = run_collect(before=(block, f'{KEEP} "${{READS}}/rep"', 'echo "STATUS OF THE KEEP: $?"'), reads=self.REP_READ, STUB_EVENT_LINE=self.EARLY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("STATUS OF THE KEEP: 0", proc.stdout)
+        self.assertIn("STATUS AFTER: 0", proc.stdout)
+        self.assertIn("note: no credential-proxy event lines kept from this read", proc.stderr)
+        self.assertIn(self.EARLY, (artifacts / LOG_ARTIFACT).read_text(encoding="utf-8"))
+        self.assertIn(HISTOGRAM, (artifacts / METRICS_ARTIFACT).read_text(encoding="utf-8"))
+
+    def test_the_event_and_its_field_are_the_ones_the_broker_writes(self):
+        """ci-env.sh holds a copy of two names of credential_proxy.py; a
+        rename there must fail here, not empty the artifact."""
+        env_src = ENV_SCRIPT.read_text(encoding="utf-8")
+        broker_src = BROKER.read_text(encoding="utf-8")
+        for shell_name, broker_name, value in (
+            ("CREDENTIAL_PROXY_EVENT_FIELD", "PROFILE_WRITE_EVENT_FIELD", EVENT_FIELD),
+            ("CREDENTIAL_PROXY_KEPT_EVENT", "PROFILE_VCS_WRITE_EVENT", KEPT_EVENT),
+        ):
+            with self.subTest(name=shell_name):
+                self.assertIn(f'\nreadonly {shell_name}="{value}"\n', env_src)
+                self.assertIn(f'\n{broker_name} = "{value}"\n', broker_src)
+        self.assertIn(f'\nreadonly CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT="{EVENT_LINES_ARTIFACT}"\n', env_src)
+
+    def test_the_repetition_read_and_the_trap_read_both_feed_it(self):
+        env_src = ENV_SCRIPT.read_text(encoding="utf-8")
+        for name, call in (("extract_rep_forge_rate_limits", f'{KEEP} "${{logs}}"'), (FUNCTION, f'{KEEP} "${{log}}"')):
+            with self.subTest(function=name):
+                body = re.search(rf"^{name}\(\) \{{\n.*?^\}}$", env_src, re.DOTALL | re.MULTILINE)
+                self.assertIsNotNone(body)
+                self.assertIn(call, body.group(0))
 
 
 if __name__ == "__main__":
