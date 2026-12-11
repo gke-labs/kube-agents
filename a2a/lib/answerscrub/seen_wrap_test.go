@@ -77,7 +77,8 @@ func TestSeenRedactStopsTheRestWhereTheWrapPassStops(t *testing.T) {
 		{"a run after a bracket", "token: AIzaSyD-SYNTHETIC0123456789abcdefghij_\npassword]: hunter2-synthetic", "token: [redacted]\npassword]: hunter2-synthetic"},
 		{"a blank line", "xoxb-SYNTHETIC-WRAP-\n00-NOT-\n\nwell-\nknown", "[redacted]\n\nwell-\nknown"},
 		{"a rest ending in no joiner", "xoxb-SYNTHETIC-WRAP-\n00NOTATOKEN\nwell-\nknown", "[redacted]\nwell-\nknown"},
-		{"blanks after the head", "xoxb-SYNTHETIC-WRAP- \n00NOTATOKEN\nok", "[redacted] \n00NOTATOKEN\nok"},
+		// Blanks after the head are still its line's end (#9003): the rest goes too.
+		{"blanks after the head", "xoxb-SYNTHETIC-WRAP- \n00NOTATOKEN\nok", "[redacted]\nok"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := collectedFrom(t, tc.in)
@@ -274,7 +275,7 @@ func TestSeenRedactKeepsItsMatchRules(t *testing.T) {
 		{"SYNTHVALUE01SYNTHVALUE01", "[redacted][redacted]"},
 		{"x SYNTHVALUE01\nREST0 y", "x [redacted]\nREST0 y"},
 		{"x FAKEVAL-NOTA-\nREST0\ny", "x [redacted]\ny"},
-		{"x FAKEVAL-NOTA- \nREST0\ny", "x [redacted] \nREST0\ny"},
+		{"x FAKEVAL-NOTA- \nREST0\ny", "x [redacted]\ny"}, // blanks before the break are the line's end (#9003)
 		{"x FAKEVAL-NOTA-\nNOT4A-INNER9\ny", "x [redacted]\ny"},
 		{"x FAKEVAL-NOTA-\nAB-\nNOT4A-INNER9 tail\ny", "x [redacted]\n[redacted] tail\ny"},
 		{"\x00\x00 SYNTHVALUE01 \x00\x02 FAKEVAL-NOTA-\nR0\x00", "\x00\x00 [redacted] \x00\x02 [redacted]\nR0\x00"},
@@ -490,7 +491,7 @@ func TestSeenRedactTakesTheTokensTailAndRestAfterATrackedValue(t *testing.T) {
 		{"a mixed tail, CRLF", "xoxb-SYNTH1-FAKE22", "v: xoxb-SYNTH1-FAKE22a1-b2_\r\nREST1\r\nok", "v: [redacted]\r\nok"},
 		{"a tail with no joiner", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz\nREST1", "x ghp_[redacted]zz\nREST1"},
 		{"a tail ending in a joiner, no rest", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz-\nRestart it.", "x ghp_[redacted]zz-\nRestart it."},
-		{"a tail ending in a joiner, a space before the break", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz- \nREST1", "x ghp_[redacted]zz- \nREST1"},
+		{"a tail ending in a joiner, a space before the break", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz- \nREST1", "x ghp_[redacted]"}, // blanks before the break are the line's end (#9003)
 		{"a tail ending in a joiner, the end of the text", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz-", "x ghp_[redacted]zz-"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

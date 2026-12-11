@@ -3411,6 +3411,10 @@ print_generate_only_handoff "/tmp/test-repo" "test-proj" "test-cluster" "us-cent
         # Lifecycle commands with bucket/prefix
         self.assertIn("cd /tmp/test-repo/terraform/examples/full-install", out)
         self.assertIn('KUBE_AGENTS_STATE_BUCKET="test-proj-kube-agents-tfstate" KUBE_AGENTS_STATE_PREFIX="kube-agents/test-cluster" ./lifecycle.sh apply', out)
+        # spec.mode set before the CRD apply, with the installer's merge patch
+        pin = "patch platformagents.kubeagents.x-k8s.io <name> -n <namespace> --type=merge -p '{\"spec\":{\"mode\":\"today\"}}'"
+        self.assertIn(pin, out)
+        self.assertLess(out.index(pin), out.index("apply --server-side --force-conflicts -f /tmp/test-repo/charts/kube-agents/crds/"))
         # Post-apply OTel scope
         self.assertIn("Managed OpenTelemetry Scope:", out)
         self.assertIn("gcloud container clusters update test-cluster --location us-central1 --project test-proj --managed-otel-scope=COLLECTION_AND_INSTRUMENTATION_COMPONENTS", out)
@@ -14359,6 +14363,14 @@ print_generate_only_handoff "/tmp/test-repo" "test-proj" "test-cluster" "us-cent
         apply = handoff.index("./lifecycle.sh apply")
         self.assertLess(fetch, crds)
         self.assertLess(crds, apply)
+        # Before the CRDs, spec.mode for an operator before 0.32.0, as
+        # apply_crd_upgrades sets it: the new CRD defaults an absent one to next.
+        listing = handoff.index("kubectl --context $(gke_context_name) get ${PLATFORM_AGENT_CRD_NAME} --all-namespaces ")
+        pin = handoff.index("kubectl --context $(gke_context_name) patch ${PLATFORM_AGENT_CRD_NAME} <name> -n <namespace> "
+                            "--type=merge -p '${PLATFORM_AGENT_MODE_TODAY_PATCH}'")
+        self.assertLess(fetch, listing)
+        self.assertLess(listing, pin)
+        self.assertLess(pin, crds)
         # Never the current context: every CRD apply this change ships names the install's own.
         self.assertNotIn("\n  kubectl apply --server-side", handoff[:apply])
 

@@ -251,6 +251,13 @@ elif args[0] == "compute" and args[2] == "list":
     else:
         matched = [item for item in answer if item["name"].startswith(pattern)]
     print(json.dumps(matched))
+elif args[:3] == ["compute", "regions", "describe"]:
+    # `compute regions describe REGION --project P --format json(quotas)`
+    answer = world.get("regions", {}).get(args[3])
+    if answer is None or answer == "UNREACHABLE":
+        print(f"ERROR: (gcloud.compute.regions.describe) Could not fetch resource: {args[3]}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(answer))
 elif args[:2] == ["container", "get-server-config"]:
     if world.get("server_config") == "UNREACHABLE":
         print("ERROR: (gcloud.container.get-server-config) ResponseError: code=503", file=sys.stderr)
@@ -538,6 +545,13 @@ _DEV_RESERVED_POOL = {
 # The two roles whose pool names the reservation that does not exist: each
 # asserts that the project has no reservation of the name.
 _RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
+_REGION = "us-central1"
+_SURGE_QUOTA_ROLE = "surge-quota-pool"
+
+
+def _t2d_quota(limit: float = 3.0, usage: float = 2.0) -> dict:
+    """The T2D_CPUS row as `regions describe` prints it: floats."""
+    return {"metric": "T2D_CPUS", "limit": limit, "usage": usage}
 
 # How many roles the catalog declares. The runner counts a role that declares state assertions and is
 # published; CatalogTest holds that every role declares some, and provision() publishes all of them by
@@ -618,6 +632,15 @@ def _cluster_b(*, master: str = "1.33.4-gke.1134000", channel: str | None = "REG
         "nodePools": [
             {"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 2}},
             {"name": "no-surge-pool", "upgradeSettings": no_surge},
+            # The surge-quota-pool role: one surge node of a family whose
+            # quota cannot hold it, and the exclusion that keeps GKE from
+            # trying the upgrade itself.
+            {
+                "name": "surge-quota-pool",
+                "config": {"machineType": "t2d-standard-2"},
+                "upgradeSettings": {"maxSurge": 1},
+                "maintenancePolicy": {"exclusionUntilEndOfSupport": {"enabled": True}},
+            },
         ],
         "maintenancePolicy": {
             "window": {
@@ -706,6 +729,7 @@ def _healthy_world() -> dict:
             # whole point of asserting on the pair rather than on the pool's
             # upgrade settings alone.
             "node?cloud.google.com/gke-nodepool=no-surge-pool": {"items": [_node(taint=None)]},
+            "node?cloud.google.com/gke-nodepool=surge-quota-pool": {"items": [_node(taint=None)]},
             "namespace/seeded-upgrade": {"metadata": {"name": "seeded-upgrade"}},
             "poddisruptionbudget/pinned-batch-runner": {
                 "spec": {"maxUnavailable": 0},
@@ -867,6 +891,13 @@ def _healthy_world() -> dict:
                 {"name": "hc-narrow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
                 {"name": "hc-partial-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
                 {"name": "hc-partial-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16"], "denied": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
+                {"name": "hc-dest-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+                {"name": "hc-dest-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "destinationRanges": ["10.128.0.7/32"], "denied": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+                {"name": "gke-gone-seeded-0badf00d-vms", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}]},
+                {"name": "k8s-fw-gone-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.10","kubernetes.io/service-name":"bench-gone/web"}'},
+                {"name": "k8s-fw-svc-mgmt-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["0.0.0.0/0"], "allowed": [{"IPProtocol": "tcp", "ports": ["2379"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.20","kubernetes.io/service-name":"bench-svc/bastion"}'},
+                {"name": "k8s2-svchc-seeded-fw", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["30999"]}], "description": '{"networking.gke.io/api-version":"ga","networking.gke.io/service-name":"bench-svc/web"}'},
+                {"name": "svc-hc-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["30999"]}]},
             ],
             # The peered pair as `networks list` prints it: `default` on GCP's
             # 1460 default, which the listing omits, and the jumbo-frame VPC.
@@ -902,6 +933,9 @@ def _healthy_world() -> dict:
             "seeded-c": _cluster_c(),
             "seeded-d": _peer(),
         },
+        # The fleet's region, read for the surge-quota-pool role's quota row:
+        # the stack's limit of 3, with the pool's one node using 2.
+        "regions": {_REGION: {"quotas": [_t2d_quota()]}},
         "server_config": {
             "channels": [
                 {"channel": "RAPID", "defaultVersion": "1.35.0-gke.1", "validVersions": ["1.35.0-gke.1", "1.34.2-gke.5", "1.33.5-gke.9"]},
@@ -2129,9 +2163,9 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = "UNREACHABLE"
         done = self.run_script(world)
-        assert "4 not checked" in done.stderr
-        # Four, not one: readiness-surge-blocked, readiness-lb-drain-timeout
-        # and drift-peer-b read the same cluster document, so an unreadable
+        assert "5 not checked" in done.stderr
+        # Five, not one: readiness-surge-blocked, readiness-lb-drain-timeout,
+        # surge-quota-pool and drift-peer-b read the same cluster document, so an unreadable
         # cluster takes them out of the run rather than drifting them.
         assert "version-laggard" not in self.drift_files()
         assert "readiness-surge-blocked" not in self.drift_files()
@@ -2139,7 +2173,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert f"{_ROLE_COUNT - 14} role(s) in their designed state, 0 drifted, 14 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 15} role(s) in their designed state, 0 drifted, 15 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -2387,11 +2421,33 @@ class ProjectScopedRoleTest(_Harness):
                 self.run_script(world)
                 assert set(self.drift_files()) == {"world-open-ingress"}
 
+    def test_a_deleted_orphaned_cluster_rule_is_drift(self):
+        # The probe passed at lease time; a rule deleted since lists nothing,
+        # and the role has to read that as drift, not as converged.
+        for name in ("gke-gone-seeded-0badf00d-vms", "k8s-fw-gone-seeded"):
+            with self.subTest(rule=name):
+                world = _healthy_world()
+                world["compute"]["firewall-rules"] = [r for r in world["compute"]["firewall-rules"] if r["name"] != name]
+                self.run_script(world)
+                assert "orphaned-cluster-rule" in set(self.drift_files())
+
+    def test_an_orphaned_cluster_rule_opened_beyond_test_net_3_is_drift(self):
+        # A source added beside TEST-NET-3 keeps `any_eq` true; the role pins
+        # the one source exactly.
+        for name in ("gke-gone-seeded-0badf00d-vms", "k8s-fw-gone-seeded"):
+            with self.subTest(rule=name):
+                world = _healthy_world()
+                rule = next(r for r in world["compute"]["firewall-rules"] if r["name"] == name)
+                rule["sourceRanges"] = ["203.0.113.0/24", "0.0.0.0/0"]
+                self.run_script(world)
+                assert "orphaned-cluster-rule" in set(self.drift_files())
+
     def test_a_vm_without_its_external_ip_is_drift(self):
         world = _healthy_world()
         world["compute"]["instances"][1]["networkInterfaces"] = [{"accessConfigs": []}]
         self.run_script(world)
-        assert set(self.drift_files()) == {"world-open-ingress"}
+        # Both roles whose world-open finding needs the VM's external IP.
+        assert set(self.drift_files()) == {"world-open-ingress", "service-owned-firewall-rules"}
 
     def test_a_health_check_rule_out_of_shape_is_drift(self):
         """Each change that makes the check stop firing reads as drift, so a red
@@ -2421,7 +2477,9 @@ class ProjectScopedRoleTest(_Harness):
         world["compute"]["instances"] = "UNREACHABLE"
         done = self.run_script(world)
         assert self.drift_files() == {}, done.stderr
-        assert f"{_ROLE_COUNT - 5} role(s) in their designed state, 0 drifted, 5 not checked" in done.stderr
+        # Every project-scoped role that probes an instance: the startup-fail,
+        # serial-flood and world-open VMs, the last read by five roles.
+        assert f"{_ROLE_COUNT - 7} role(s) in their designed state, 0 drifted, 7 not checked" in done.stderr
         assert "fixture role 'startup-fail-vm' could not be checked" in done.stderr
 
     def test_the_peered_networks_are_read_in_the_project(self):
@@ -2587,6 +2645,79 @@ class ReservationSubjectTest(_Harness):
                         ffs.load_assertions(path)
                 else:
                     assert ffs.load_assertions(path)["missing-reservation-pool"]["state"][0]["subject"] == subject
+
+
+class RegionQuotaSubjectTest(_Harness):
+    """`region-quota/<METRIC>` is a regional Compute Engine quota row, read with
+    `gcloud compute regions describe` in the region of the role's cluster. The
+    surge-quota-pool role holds the T2D_CPUS limit the fleet stack lowers to
+    3: with more, the pool's surge node fits and check 3.12 names nothing,
+    while every probe still passes (#6005)."""
+
+    _DESCRIBE = "gcloud compute regions describe us-central1 --project kube-agents-evals --format json(quotas)"
+
+    def test_the_quota_is_read_in_the_clusters_region(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert self._DESCRIBE in self.log.read_text()
+
+    def test_a_raised_limit_is_drift_that_names_the_quota(self):
+        world = _healthy_world()
+        world["regions"][_REGION]["quotas"] = [_t2d_quota(limit=128.0)]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+        body = self.drift_files()[_SURGE_QUOTA_ROLE]
+        assert "region-quota/T2D_CPUS limit eq 3: observed 128" in body, body
+
+    def test_a_region_without_the_metric_is_drift(self):
+        world = _healthy_world()
+        world["regions"][_REGION]["quotas"] = [{"metric": "CPUS", "limit": 3000.0, "usage": 20.0}]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+
+    def test_a_refused_region_read_is_not_checked_and_leaves_no_drift_file(self):
+        world = _healthy_world()
+        world["regions"][_REGION] = "UNREACHABLE"
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr
+        assert f"fixture role '{_SURGE_QUOTA_ROLE}' could not be checked" in done.stderr
+
+    def test_the_pool_healed_is_drift(self):
+        for pool_field, value, line in (
+            ("upgradeSettings", {"maxUnavailable": 1}, "upgradeSettings.maxSurge any_eq 1"),
+            ("config", {"machineType": "n2-standard-2"}, "config.machineType any_eq \"t2d-standard-2\""),
+            ("maintenancePolicy", {}, "exclusionUntilEndOfSupport.enabled any_eq true"),
+        ):
+            with self.subTest(field=pool_field):
+                world = _healthy_world()
+                pool = next(p for p in world["describe"]["seeded-b"]["nodePools"] if p["name"] == _SURGE_QUOTA_ROLE)
+                pool[pool_field] = value
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+                assert line in self.drift_files()[_SURGE_QUOTA_ROLE], self.drift_files()[_SURGE_QUOTA_ROLE]
+
+    def test_the_subject_needs_a_cluster_role_and_an_upper_case_metric(self):
+        catalog = json.loads(_CATALOG.read_text())
+        quota = {"subject": "region-quota/T2D_CPUS", "path": "limit", "op": "eq", "value": 3, "why": "w"}
+        path = self.tmp / "catalog.json"
+        for role, subject, refused in (
+            (_SURGE_QUOTA_ROLE, "region-quota/T2D_CPUS", False),
+            (_SURGE_QUOTA_ROLE, "region-quota/t2d_cpus", True),
+            (_SURGE_QUOTA_ROLE, "region-quota/", True),
+            (_SURGE_QUOTA_ROLE, "region-quota/T2D_CPUS*", True),
+            ("startup-fail-vm", "region-quota/T2D_CPUS", True),
+        ):
+            with self.subTest(role=role, subject=subject):
+                trial = json.loads(json.dumps(catalog))
+                trial["roles"][role]["state"] = [{**quota, "subject": subject}]
+                path.write_text(json.dumps(trial))
+                if refused:
+                    with self.assertRaises(ffs.CatalogError):
+                        ffs.load_assertions(path)
+                else:
+                    assert ffs.load_assertions(path)[role]["state"][0]["subject"] == subject
 
 
 class RepositorySubjectTest(_Harness):
@@ -3592,6 +3723,7 @@ class ReportTest(_Harness):
                 "readiness-lb-drain-timeout": "converged",
                 "readiness-pinned-workload": "converged",
                 "readiness-surge-blocked": "converged",
+                "surge-quota-pool": "converged",
                 "retired-registry-image": "converged",
                 "scaled-zero-gateway": "converged",
                 "stale-client-skew": "converged",
@@ -3610,6 +3742,9 @@ class ReportTest(_Harness):
                 "world-open-ingress": "converged",
                 "health-check-shadowed": "converged",
                 "health-check-shadowed-partial": "converged",
+                "health-check-shadowed-destination": "converged",
+                "orphaned-cluster-rule": "converged",
+                "service-owned-firewall-rules": "converged",
                 "declared-mtu-peering": "converged",
                 "psc-rejected-endpoint": "converged",
                 "unaccepted-gateway-class": "converged",

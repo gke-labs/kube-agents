@@ -2771,9 +2771,11 @@ profiles:
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
   # required). Nothing sends it those tasks yet.
-  # Its tier is read and it is always scriptsOnly, neither a value: the
-  # gateway refuses a prompt task on it, and no chat session sees it as a
-  # delegate target. It can't run anything yet: it ships with an empty
+  # Its tiers are read and unattended and it is always scriptsOnly, none a
+  # value: the gateway refuses a prompt task on it, and no chat session sees
+  # it as a delegate target. Unattended is what lets a scheduled run hand it
+  # a child, and the AgentProfile CRD refuses unattended on it without
+  # scriptsOnly. It can't run anything yet: it ships with an empty
   # allowlist. At read the dispatcher runs only a script child, in Job mode,
   # on a cluster target (#8282), and nothing sends this profile one yet.
   # Tool images mounted on this profile alone (leeway, #5622) assume every
@@ -2808,6 +2810,49 @@ profiles:
       limits:
         cpu: 500m
         memory: 512Mi
+  # Project planner (`agents/project-planner/persona`): answers questions about
+  # the install's own history (is anyone already on this, what happened last
+  # time, who owns it) from the managed repositories' issues and pull requests
+  # and the reviewed records in the GitOps repository. Reads no cluster and
+  # never writes. The AgentProfile is named `project-planner`.
+  projectPlanner:
+    enabled: false
+    description: >-
+      Answers questions about the install's own history, read-only: is anyone
+      already working on this, what happened last time, who owns it, what did
+      we decide. Reads the managed repositories' issues and pull requests and
+      the reviewed decision and lesson records, cites every finding, and never
+      reads a cluster or writes.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-project-planner
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 90
+    # A person's question runs at read. The read tier also makes the profile a
+    # delegate target of every chat session.
+    allowedTiers:
+      - read
+    # Its read tasks, naming no cluster, get a credential for the
+    # version-control read verbs alone (spec.repositoryReads): who am I,
+    # clone, issue and pull request list and view, branch view. Never a
+    # write. False, the persona can read nothing and says so.
+    repositoryReads: true
+    lifecycle:
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 600
+    concurrency: 1
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 2Gi
   # Profiles of your own, one AgentProfile per entry. name is the profile's
   # name, its address on the bus. An entry sets what the cluster profile above
   # lets you set, plus parameters; only name, description and persona.image
@@ -2818,8 +2863,8 @@ profiles:
   # the design has the worker refuse a task when the profile's list and the
   # persona's differ, and nothing checks a custom profile's list for you.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, helpers, helpers-cluster, platform or session.
-  # Off unless platformAgent.enabled, like the built-ins.
+  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, platform
+  # or session. Off unless platformAgent.enabled, like the built-ins.
   #
   #   custom:
   #     - name: finops

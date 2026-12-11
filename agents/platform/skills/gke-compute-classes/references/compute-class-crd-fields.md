@@ -80,7 +80,9 @@ Applied to pools created by the autoscaler.
     `topologySpreadConstraints`/`DoNotSchedule` (*workload* layer).
 -   `reservations`: `affinity: Specific`, `AnyBestEffort` or `None`; `AnyThenFail` from GKE 1.36.0-gke.3204000.
 -   `flexStart`: `{ enabled: true }` for DWS queued provisioning.
--   `gpu` / `tpu`: Accelerator requests (count, type, topology).
+-   `gpu` / `tpu`: Accelerator requests (`count`, `type`, `driverVersion`,
+    `gpuSharing` with `sharingStrategy` and `maxSharedClientsPerGPU` on GKE
+    `1.35.2-gke.1485000+`; TPU `count`, `type`, `topology`).
 -   `nodepools`: (Standard Only) List of manual pool names to target.
 -   `nodeSystemConfig`:
     -   `linuxNodeConfig`: `sysctls` (e.g., `net.ipv4.tcp_tw_reuse: true`,
@@ -95,6 +97,37 @@ Applied to pools created by the autoscaler.
     PVs use a Kubernetes `StorageClass` (recommend the built-in `dynamic-rwo`
     with `use-allowed-disk-topology: "true"` on GKE 1.35.3-gke.1290000+; see
     [provisioning methods](./compute-class-provisioning-methods.md)).
+
+### `priorities[].gpu` & `gpu.gpuSharing` Schema
+
+`gpu.gpuSharing` requires GKE version `1.35.2-gke.1485000` or later.
+
+```yaml
+priorities:
+- machineType: g4-standard-48
+  gpu:
+    count: 1
+    type: nvidia-rtx-pro-6000
+    driverVersion: default
+    gpuSharing:
+      sharingStrategy: TIME_SHARING
+      maxSharedClientsPerGPU: 4
+```
+
+-   `gpu.type` and machine-family pairings:
+    -   `nvidia-rtx-pro-6000`: `g4-standard-48` and larger (e.g., `g4-standard-48`; GPU time-sharing and MPS require at least one whole GPU and cannot be enabled on fractional-GPU `g4-standard-6`, `g4-standard-12`, or `g4-standard-24` shapes).
+    -   `nvidia-l4`: `g2-standard-*` (e.g., `g2-standard-8`, `g2-standard-24`).
+    -   `nvidia-tesla-t4`: `n1-standard-*` (e.g., `n1-standard-8`).
+-   `gpu.count`: Unquoted integer accelerator count per node (e.g., `1`, `2`).
+-   `gpu.driverVersion`: `default` or `latest`.
+-   `gpu.gpuSharing.sharingStrategy` (GKE `1.35.2-gke.1485000+`): `TIME_SHARING` or `MPS`.
+-   `gpu.gpuSharing.maxSharedClientsPerGPU` (GKE `1.35.2-gke.1485000+`): Unquoted integer (`2`–`48`).
+    **CRD vs. GKE NodePool field names:** The `ComputeClass` CRD uses
+    `gpu.gpuSharing.sharingStrategy` and `gpu.gpuSharing.maxSharedClientsPerGPU`
+    (uppercase `GPU`), whereas GKE NodePool resources use
+    `gpuSharingConfig.gpuSharingStrategy` and `maxSharedClientsPerGpu`
+    (lowercase `Gpu`). Never place `gpuSharingConfig`, `gpuSharingStrategy`, or
+    `maxSharedClientsPerGpu` inside a `ComputeClass` manifest.
 
 ## Important Schema Constraints
 

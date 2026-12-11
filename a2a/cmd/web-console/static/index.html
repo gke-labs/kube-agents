@@ -7122,9 +7122,44 @@
           desc: "JobSet restarts, checkpoint resumption and interruption root causes.",
         },
         {
+          name: "gke-ai-troubleshooting-node-unresponsive-timeout",
+          cat: "ai",
+          desc: "Unresponsive GKE nodes in NodeStatusUnknown (heartbeat timeout) and serial console triage.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-mxla-hang",
+          cat: "ai",
+          desc: "Multi-slice TPU Megascale XLA (MXLA) hangs, FINGERPRINT_MISMATCH, and ML Diagnostics triage.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-partition-overlap",
+          cat: "ai",
+          desc: "TPU dynamic slice creation failures caused by partition overlap conflicts.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-performance-degradation",
+          cat: "ai",
+          desc: "TPU training performance degradation, HBM saturation, and ML Diagnostics workload monitoring.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-reservation-stockout",
+          cat: "ai",
+          desc: "GKE TPU reservation stockouts (ZONE_RESOURCE_POOL_EXHAUSTED) and orphaned pool detection.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
+          cat: "ai",
+          desc: "GKE dynamic TPU slice MIGs stuck updating (isStable: false) with capacity or quota errors.",
+        },
+        {
           name: "gke-ai-troubleshooting-tpu-vbar-oom",
           cat: "ai",
           desc: "TPU VBAR out-of-memory diagnosis.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-vm-repair-stuck",
+          cat: "ai",
+          desc: "TPU VMs stuck in Compute Engine REPAIRING state after host errors.",
         },
         {
           name: "cluster-agent-lifecycle",
