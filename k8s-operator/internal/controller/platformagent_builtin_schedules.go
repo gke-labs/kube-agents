@@ -169,8 +169,9 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, {
-		Name:   upgradeRetroCanaryName,
-		Canary: true,
+		Name:         upgradeRetroCanaryName,
+		Canary:       true,
+		StoredReport: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:              upgradeRetroCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
