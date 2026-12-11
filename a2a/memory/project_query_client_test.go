@@ -152,3 +152,31 @@ func TestConfiguredManagedRepos(t *testing.T) {
 		t.Fatalf("list: %v %v", got, err)
 	}
 }
+
+// The project list reads as the managed one does, beside it: missing is
+// empty, listed entries come back as written, and one that can't be read is
+// an error, never an empty list.
+func TestConfiguredProjectRepos(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(gitopsStateEnv, dir)
+	if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
+		t.Fatalf("missing list: %v %v", got, err)
+	}
+	path := filepath.Join(dir, defaultProjectReposFile)
+	if err := os.WriteFile(path, []byte(`["acme/plans","https://github.com/Acme/Roadmap"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ConfiguredProjectRepos()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("list: %v %v", got, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ConfiguredProjectRepos(); err == nil {
+		t.Fatalf("an unreadable list read as %v, want an error", got)
+	}
+}

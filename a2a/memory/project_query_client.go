@@ -58,6 +58,13 @@ func RequestProjectQuery(ctx context.Context, nc *nats.Conn, req ProjectQueryReq
 	return resp, nil
 }
 
+// ConfiguredProjectRepos reads /etc/gitops/project_repos (GITOPS_STATE_PATH
+// moves it beside managed_repos), the install's project repository list. A
+// missing list is empty, and one that exists but can't be read is an error.
+func ConfiguredProjectRepos() ([]string, error) {
+	return configuredProjectEntries()
+}
+
 // ConfiguredManagedRepos reads /etc/gitops/managed_repos (GITOPS_STATE_PATH
 // moves it), the install's managed repository list. A missing list is empty,
 // and one that exists but can't be read is an error.

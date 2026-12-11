@@ -1756,7 +1756,7 @@ The same holds for any host a client checks against that host's own CA. `kubectl
 
 - `profile` — the AgentProfile that plans a project: the only profile the credential broker lets clone a repository in `project_repos` (the profile role has no `snapshot`) ([What the operator writes](#specintegrationrepositories)). A DNS label of up to 63 characters. The operator renders it into the broker as `CREDENTIAL_PROXY_PLANNER_PROFILE`, which `spec.deployment.env` can't set.
 
-  With the memory curator also on, the A2A gateway gets it as `A2A_PROJECT_PLANNER_PROFILE`. The gateway also gets a read-only mount of the gitops-state `managed_repos` list at `/etc/gitops` and a publish grant on the project query (`a2a.memory.project`). The gateway and the A2A bus each roll once. The gateway then attaches the project records a task's question recalls to each task it sends that profile, keeping only records that name at least one source, every one of which the asker could already see.
+  With the memory curator also on, the A2A gateway gets it as `A2A_PROJECT_PLANNER_PROFILE`. The gateway also gets a read-only mount of the gitops-state `managed_repos` and `project_repos` lists at `/etc/gitops` and a publish grant on the project query (`a2a.memory.project`). The gateway and the A2A bus each roll once. The gateway then attaches the project records a task's question recalls to each task it sends that profile, keeping only records that name at least one source, every one of which the asker could already see.
 
 Optional. Absent or empty, the variable is not rendered, the broker serves `project_repos` to no profile, the memory curator included, and nothing rolls.
 

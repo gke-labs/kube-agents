@@ -485,11 +485,13 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
-	// projectQueryFn and managedReposFn stand in for the curator round trip
-	// and the managed list in tests (project_recall.go); nil uses the bus and
-	// /etc/gitops/managed_repos.
+	// projectQueryFn, managedReposFn and projectReposFn stand in for the
+	// curator round trip and the two repository lists in tests
+	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
+	// /etc/gitops/project_repos.
 	projectQueryFn func(context.Context, memory.ProjectQueryRequest) (memory.MemoryQueryResponse, error)
 	managedReposFn func() ([]string, error)
+	projectReposFn func() ([]string, error)
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64

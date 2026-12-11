@@ -50,6 +50,7 @@ func srcs(s ...memory.RecordSource) *[]memory.RecordSource { return &s }
 func TestProjectRecordRefusal(t *testing.T) {
 	asker := projectAsker{
 		managed: []string{"acme/app"}, managedOK: true,
+		project: []string{"acme/plans"}, projectOK: true,
 		inScope: func(t clusterTarget) bool {
 			return t == clusterTarget{Project: "acme-prod", Location: "us-east1", Cluster: "prod"}
 		},
@@ -57,6 +58,7 @@ func TestProjectRecordRefusal(t *testing.T) {
 	}
 	pr := memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/app#12"}
 	issue := memory.RecordSource{Type: memory.SourceTypeIssue, Ref: "Acme/App#3"}
+	own := memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/plans#12"}
 	incident := memory.RecordSource{Type: memory.SourceTypeIncident, Ref: "acme-prod/us-east1/prod/default@inc-1"}
 	cases := []struct {
 		name    string
@@ -74,9 +76,15 @@ func TestProjectRecordRefusal(t *testing.T) {
 		{"an untyped entry beside a visible one", srcs(pr, memory.RecordSource{Ref: "see the wiki"}), asker, memory.SourceRefusalUnknownType},
 		{"a pr ref that doesn't parse", srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/app 12"}), asker, memory.SourceRefusalBadRef},
 		{"an incident ref that doesn't parse", srcs(memory.RecordSource{Type: memory.SourceTypeIncident, Ref: "prod@1"}), asker, memory.SourceRefusalBadRef},
-		{"a pr on an unmanaged repository", srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "other/app#1"}), asker, projectSourceRepoNotManaged},
-		{"one visible source does not carry an unmanaged one", srcs(pr, memory.RecordSource{Type: memory.SourceTypeIssue, Ref: "other/app#1"}), asker, projectSourceRepoNotManaged},
-		{"the managed list unreadable", srcs(pr), projectAsker{managed: []string{"acme/app"}, scopeOK: true}, projectSourceRepoNotManaged},
+		{"a pr in the record's own project repository", srcs(own), asker, ""},
+		{"a project and a managed source together", srcs(own, pr), asker, ""},
+		{"a pr on a repository on neither list", srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "other/app#1"}), asker, projectSourceRepoNotListed},
+		{"one visible source does not carry an unlisted one", srcs(own, memory.RecordSource{Type: memory.SourceTypeIssue, Ref: "other/app#1"}), asker, projectSourceRepoNotListed},
+		{"the managed list unreadable", srcs(pr), projectAsker{managed: []string{"acme/app"}, project: []string{"acme/plans"}, projectOK: true, scopeOK: true}, projectSourceRepoListUnreadable},
+		{"the managed list unreadable, a project source", srcs(own), projectAsker{managed: []string{"acme/app"}, project: []string{"acme/plans"}, projectOK: true, scopeOK: true}, ""},
+		{"the project list unreadable", srcs(own), projectAsker{managed: []string{"acme/app"}, managedOK: true, project: []string{"acme/plans"}, scopeOK: true}, projectSourceRepoListUnreadable},
+		{"the project list unreadable, a managed source", srcs(pr), projectAsker{managed: []string{"acme/app"}, managedOK: true, project: []string{"acme/plans"}, scopeOK: true}, ""},
+		{"the project list unreadable, an unlisted source", srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "other/app#1"}), projectAsker{managed: []string{"acme/app"}, managedOK: true, scopeOK: true}, projectSourceRepoListUnreadable},
 		{"a cluster outside the scope", srcs(memory.RecordSource{Type: memory.SourceTypeIncident, Ref: "acme-prod/us-east1/dev/default@inc-1"}), asker, projectSourceClusterNotInScope},
 		{"a project outside the scope", srcs(memory.RecordSource{Type: memory.SourceTypeIncident, Ref: "acme-dev1/us-east1/prod/default@inc-1"}), asker, projectSourceClusterNotInScope},
 		{"the scope unreadable", srcs(incident), projectAsker{managed: []string{"acme/app"}, managedOK: true}, projectSourceScopeUnavailable},
@@ -147,15 +155,20 @@ func startPlannerRig(t *testing.T, fake *fakeProjectQuery) *rig {
 	r.g.cfg.ProjectPlannerProfile = "planner"
 	r.g.profiles.put("planner", &lib.AgentCard{Name: "planner"})
 	r.g.projectQueryFn = fake.query
+	// One role per repository, as an install lists them: the records come
+	// from the project repository acme/plans, and acme/app is managed.
 	r.g.managedReposFn = func() ([]string, error) { return []string{"https://github.com/acme/app"}, nil }
+	r.g.projectReposFn = func() ([]string, error) { return []string{"https://github.com/acme/plans"}, nil }
 	return r
 }
 
 func plannerReply() memory.MemoryQueryResponse {
 	return memory.MemoryQueryResponse{Schema: memory.ProjectReplySchema, Backend: "hindsight", Results: []memory.HindsightRecallResult{
-		{DocumentID: "okf:acme/app:kept", Repo: "acme/app", Text: "KEPT-RECORD-TEXT", Source: srcs(memory.RecordSource{Type: "pr", Ref: "acme/app#7"})},
-		{DocumentID: "okf:acme/app:other", Repo: "acme/app", Text: "UNMANAGED-RECORD-TEXT", Source: srcs(memory.RecordSource{Type: "pr", Ref: "other/app#7"})},
-		{DocumentID: "okf:acme/app:none", Repo: "acme/app", Text: "NO-SOURCE-RECORD-TEXT", Source: srcs()},
+		// The kept record cites its own project repository and a managed
+		// one, so it needs both lists.
+		{DocumentID: "okf:acme/plans:kept", Repo: "acme/plans", Text: "KEPT-RECORD-TEXT", Source: srcs(memory.RecordSource{Type: "pr", Ref: "acme/plans#7"}, memory.RecordSource{Type: "issue", Ref: "acme/app#3"})},
+		{DocumentID: "okf:acme/plans:other", Repo: "acme/plans", Text: "UNMANAGED-RECORD-TEXT", Source: srcs(memory.RecordSource{Type: "pr", Ref: "other/app#7"})},
+		{DocumentID: "okf:acme/plans:none", Repo: "acme/plans", Text: "NO-SOURCE-RECORD-TEXT", Source: srcs()},
 	}}
 }
 
@@ -268,6 +281,7 @@ func TestAPlannerScheduledRunCarriesTheVisibleProjectRecords(t *testing.T) {
 	tr.g.profiles.put("planner", &lib.AgentCard{Name: "planner", Tiers: []string{"read", "unattended"}})
 	tr.g.projectQueryFn = fake.query
 	tr.g.managedReposFn = func() ([]string, error) { return []string{"acme/app"}, nil }
+	tr.g.projectReposFn = func() ([]string, error) { return []string{"acme/plans"}, nil }
 
 	other := goodScheduleSubmit()
 	if reply := tr.submit(t, "schedule", other); reply.Refused != nil {
@@ -475,5 +489,41 @@ func TestAPlannerQuestionOfMarkupIsAskedFitted(t *testing.T) {
 	calls := fake.calls()
 	if len(calls) != 1 || calls[0].Query != fitProjectQuery(question) || len(calls[0].Query) >= projectQueryTextCap {
 		t.Fatalf("requests = %d, query length %d; want one, fitted below %d bytes", len(calls), len(calls[0].Query), projectQueryTextCap)
+	}
+}
+
+// An unreadable project list refuses a record citing a project repository,
+// and the task starts without it: the list that might have named it couldn't
+// be read, so the record fails closed. The same with the managed list
+// unreadable, for the managed source the kept record also cites.
+func TestAnUnreadableRepositoryListRefusesTheRecordsItWouldPass(t *testing.T) {
+	t.Parallel()
+	for name, unread := range map[string]func(*rig){
+		"the project list": func(r *rig) {
+			r.g.projectReposFn = func() ([]string, error) { return nil, errors.New("permission denied") }
+		},
+		"the managed list": func(r *rig) {
+			r.g.managedReposFn = func() ([]string, error) { return nil, errors.New("permission denied") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+			unread(r)
+			r.adapter.inbox <- profileTurn("discord:1/1", "planner", nil)
+			text := submittedText(t, r, lib.SubmitSubjectPrefix+"planner.>")
+			if strings.Contains(text, "KEPT-RECORD-TEXT") {
+				t.Fatalf("a record attached with %s unreadable:\n%s", name, text)
+			}
+			if !strings.Contains(text, "what's wrong with it") {
+				t.Fatalf("the task's question is missing:\n%s", text)
+			}
+			// By name: the asker read from the failing list refuses an
+			// unlisted repository as repo-list-unreadable, not as unlisted.
+			other := srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "other/app#1"})
+			if got := projectRecordRefusal(other, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != projectSourceRepoListUnreadable {
+				t.Fatalf("refusal = %q, want %q", got, projectSourceRepoListUnreadable)
+			}
+		})
 	}
 }

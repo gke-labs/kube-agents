@@ -6174,20 +6174,29 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
     def test_A3_project_records_need_a_source_the_asker_can_see(self) -> None:
         # A recalled record reaches the planner only when every source it
         # cites is one the asker could already see, read from the gateway's
-        # own inputs: a pr or issue on the managed list, an incident on a
-        # cluster the gateway's scope check accepts and the task's grant
-        # holds. No source refuses; an unreadable input refuses.
+        # own inputs: a pr or issue on the managed or the project list (the
+        # planner reads both), an incident on a cluster the gateway's scope
+        # check accepts and the task's grant holds. No source refuses; an
+        # unreadable input refuses.
         recall = (h.REPO_ROOT / self._RECALL).read_text()
         record = self._go_body(recall, "func projectRecordRefusal(")
         self.assertIn("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone", record)
         self.assertIn('if why := projectSourceRefusal(src, a); why != "" {\n\t\t\treturn why', record)
         source = self._go_body(recall, "func projectSourceRefusal(")
         self.assertIn('if why := memory.SourceRefusal(src); why != "" {', source)
-        self.assertIn('if !a.managedOK || key == "" || !slices.Contains(a.managed, key) {\n\t\t\treturn projectSourceRepoNotManaged', source)
+        self.assertIn('if key != "" && (a.managedOK && slices.Contains(a.managed, key) || a.projectOK && slices.Contains(a.project, key)) {\n\t\t\treturn ""\n\t\t}\n'
+                      "\t\tif !a.managedOK || !a.projectOK {\n\t\t\treturn projectSourceRepoListUnreadable\n\t\t}\n"
+                      "\t\treturn projectSourceRepoNotListed\n", source)
         self.assertIn("if !a.scopeOK || a.inScope == nil {\n\t\t\treturn projectSourceScopeUnavailable", source)
         self.assertIn("if !a.inScope(clusterTarget{Project: parts[0], Location: parts[1], Cluster: parts[2]}) {\n\t\t\treturn projectSourceClusterNotInScope", source)
         self.assertIn("default:\n\t\treturn memory.SourceRefusalUnknownType", source)
         asker = self._go_body(recall, "func (g *Gateway) projectRecallAsker(")
+        self.assertIn("if entries, err := g.managedRepos(); err == nil {\n\t\ta.managedOK = true", asker)
+        self.assertIn("if entries, err := g.projectRepos(); err == nil {\n\t\ta.projectOK = true", asker)
+        planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
+        self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
+                      "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n",
+                      self._go_body(planner, "func withGatewayProjectRecall("))
         self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil", asker)
         self.assertNotIn("Results", asker)
         parts = self._go_body(recall, "func (g *Gateway) projectRecallParts(")

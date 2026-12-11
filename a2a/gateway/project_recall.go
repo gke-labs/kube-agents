@@ -58,7 +58,8 @@ const (
 // The source check's refusals beyond the ones a source's own grammar names
 // (memory.SourceRefusal*): what the asker can't see.
 const (
-	projectSourceRepoNotManaged     = "repo-not-managed"
+	projectSourceRepoNotListed      = "repo-not-listed"
+	projectSourceRepoListUnreadable = "repo-list-unreadable"
 	projectSourceClusterNotInScope  = "cluster-not-in-scope"
 	projectSourceScopeUnavailable   = "scope-unavailable"
 	projectRecallUntrustedBlockName = "project-memory"
@@ -85,13 +86,19 @@ func projectRecallRefusal(planner, profile string, credential bool) string {
 }
 
 // projectAsker is what the asker could already see, from the gateway's own
-// inputs and never the curator's reply: the install's managed repositories
-// and the resolved scope's clusters.
+// inputs and never the curator's reply: the install's managed and project
+// repositories and the resolved scope's clusters.
 type projectAsker struct {
-	// managed is the managed list's canonical keys; managedOK is false when
-	// the list couldn't be read, which refuses every repository.
+	// managed is the managed list's canonical keys and project the project
+	// list's: the named planner, the only asker, reads both (a project
+	// repository on the broker's read-only credential). managedOK and
+	// projectOK are false when that list couldn't be read; a repository on
+	// neither readable list is then refused as repo-list-unreadable, since
+	// the unread list might have named it.
 	managed   []string
 	managedOK bool
+	project   []string
+	projectOK bool
 	// inScope says whether a cluster is one the asking task may read: the
 	// gateway's own scope verdict (the declaration, then the resolved scope
 	// for a target only a folder, organization or selector reaches), the
@@ -122,8 +129,8 @@ func projectRecordRefusal(sources *[]memory.RecordSource, a projectAsker) string
 
 // projectSourceRefusal is why the asker can't see one source, or "". Its
 // grammar is checked first (unknown-source-type, unparseable-ref); then a pr
-// or issue must name a managed repository, and an incident a cluster the
-// asking task may read (projectAsker.inScope).
+// or issue must name a managed or project repository, and an incident a
+// cluster the asking task may read (projectAsker.inScope).
 func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 	if why := memory.SourceRefusal(src); why != "" {
 		return why
@@ -133,10 +140,13 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 	case memory.SourceTypePR, memory.SourceTypeIssue:
 		repo, _, _ := strings.Cut(ref, "#")
 		key := memory.CanonicalRepoID(repo)
-		if !a.managedOK || key == "" || !slices.Contains(a.managed, key) {
-			return projectSourceRepoNotManaged
+		if key != "" && (a.managedOK && slices.Contains(a.managed, key) || a.projectOK && slices.Contains(a.project, key)) {
+			return ""
 		}
-		return ""
+		if !a.managedOK || !a.projectOK {
+			return projectSourceRepoListUnreadable
+		}
+		return projectSourceRepoNotListed
 	case memory.SourceTypeIncident:
 		if !a.scopeOK || a.inScope == nil {
 			return projectSourceScopeUnavailable
@@ -156,7 +166,8 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 }
 
 // projectRecallAsker reads what a task at taskScope could already see: the
-// managed list (an unreadable one refuses every repository) and the clusters
+// managed and project lists (a repository on neither readable list is
+// refused while either can't be read) and the clusters
 // the gateway's scope check accepts for a target, held to the task's grant
 // scope, as the scope-clusters page decides them (a declaration or a
 // published resolved scope that can't be read refuses every incident; none
@@ -168,6 +179,14 @@ func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope,
 		for _, entry := range entries {
 			if key := memory.CanonicalRepoID(entry); key != "" && !slices.Contains(a.managed, key) {
 				a.managed = append(a.managed, key)
+			}
+		}
+	}
+	if entries, err := g.projectRepos(); err == nil {
+		a.projectOK = true
+		for _, entry := range entries {
+			if key := memory.CanonicalRepoID(entry); key != "" && !slices.Contains(a.project, key) {
+				a.project = append(a.project, key)
 			}
 		}
 	}
@@ -202,6 +221,14 @@ func (g *Gateway) managedRepos() ([]string, error) {
 		return g.managedReposFn()
 	}
 	return memory.ConfiguredManagedRepos()
+}
+
+// projectRepos is the install's project repository list.
+func (g *Gateway) projectRepos() ([]string, error) {
+	if g.projectReposFn != nil {
+		return g.projectReposFn()
+	}
+	return memory.ConfiguredProjectRepos()
 }
 
 // projectRecallQuery asks the curator; a test replaces it.
@@ -270,9 +297,10 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 		}
 		kept = append(kept, r)
 	}
-	// managed is the list's length, so an install whose list is missing or
-	// unmounted reads as zero, not as every repository refused at random.
-	logArgs := []any{"taskId", taskID, "results", len(resp.Results), "kept", len(kept), "managed", len(asker.managed)}
+	// managed and project are the lists' lengths, so an install whose lists
+	// are missing or unmounted reads as zero, not as every repository refused
+	// at random.
+	logArgs := []any{"taskId", taskID, "results", len(resp.Results), "kept", len(kept), "managed", len(asker.managed), "project", len(asker.project)}
 	for _, name := range slices.Sorted(maps.Keys(refused)) {
 		logArgs = append(logArgs, "refused."+name, refused[name])
 	}

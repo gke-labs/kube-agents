@@ -1243,11 +1243,43 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-source-any-repository",
         "a2a/gateway/project_recall.go",
-        ('if !a.managedOK || key == "" || !slices.Contains(a.managed, key) {',
-         'if !a.managedOK || key == "" {'),
+        ('\t\treturn projectSourceRepoNotListed\n', '\t\treturn ""\n'),
         "test_A3_project_records_need_a_source_the_asker_can_see",
-        "accept a pr or issue on any repository -- a record built from an "
-        "unmanaged repository's history reaches the planner",
+        "accept a pr or issue on any repository once both lists are read -- a "
+        "record built from an unlisted repository's history reaches the planner",
+    ),
+    Mutation(
+        "A3-project-source-managed-list-ignored",
+        "a2a/gateway/project_recall.go",
+        ("(a.managedOK && slices.Contains(a.managed, key) || a.projectOK", "(a.projectOK"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check a cited repository against the project list alone, since the "
+        "records come from there -- a record citing a managed repository's "
+        "pull request is then dropped",
+    ),
+    Mutation(
+        "A3-project-source-unreadable-list-passes",
+        "a2a/gateway/project_recall.go",
+        ('\t\t\treturn projectSourceRepoListUnreadable\n', '\t\t\treturn ""\n'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "let a source through when a list can't be read, since the other list "
+        "was checked -- the unread list might not have named it",
+    ),
+    Mutation(
+        "A3-project-source-unreadable-project-list-trusted",
+        "a2a/gateway/project_recall.go",
+        ("a.projectOK && slices.Contains(a.project, key)", "slices.Contains(a.project, key)"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check the project list's entries without asking whether it was read "
+        "-- the asker's list then speaks for a list that failed to load",
+    ),
+    Mutation(
+        "A3-project-source-project-list-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "mount the managed list alone, as before -- a record citing its own "
+        "project repository is then never attached",
     ),
     Mutation(
         "A3-project-incident-outside-the-grant",
