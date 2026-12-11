@@ -470,11 +470,7 @@ def _link(repo, version, asset):
 
 
 def _code(text):
-    """`text` as a Markdown code span, so nothing in it is read as Markdown.
-
-    A statement's text is free text: left bare, an `@name` mentions a user, a
-    `#12` links an issue and `<!--` hides the rest of the release body.
-    """
+    """`text` as a Markdown code span, used for CVE IDs, image names, and justification codes."""
     text = " ".join(str(text).split())
     longest = run = 0
     for ch in text:
