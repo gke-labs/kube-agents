@@ -2084,7 +2084,9 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 		}
 		newest = max(newest, lineSeq)
 		for _, n := range notices {
-			if n.seq > shown {
+			// One the send window already returned (st.notices) isn't shown
+			// again.
+			if n.seq > shown && !slices.Contains(st.notices, n.text) {
 				out = append(out, n.text)
 			}
 			newest = max(newest, n.seq)

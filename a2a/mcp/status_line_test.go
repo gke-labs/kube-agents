@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // statusEvents is an Events with the named conversations tokens watched.
@@ -318,5 +320,76 @@ func TestStatusEdgeCases(t *testing.T) {
 	got := b.statusNoticesLocked(&taskStepState{}, TaskRef{Addressee: "cluster", TaskID: "task-a"})
 	if len(got) != 1 || got[0] != "⏳ r" {
 		t.Fatalf("a step state with no conversation showed %q, want the task's own line", got)
+	}
+}
+
+// heldTurn sends a turn to the cluster profile on s and rewrites its status
+// line to text, as the gateway does, returning the console token.
+func heldTurn(t *testing.T, s *Server, js jetstream.JetStream, text string) string {
+	t.Helper()
+	res := callTool(t, s, ToolSendMessage, map[string]any{"text": "check the cluster", "addressee": "cluster", "wait_seconds": 2})
+	if res.IsError {
+		t.Fatalf("send = %+v", res)
+	}
+	m := regexp.MustCompile("token `(mcp[0-9a-f]+)`").FindStringSubmatch(res.Content[0].Text)
+	if m == nil {
+		t.Fatalf("no token in %q", res.Content[0].Text)
+	}
+	nc := js.Conn()
+	_ = nc.Publish(fmt.Sprintf(consoleOutSubject, m[1]), mustJSON(t, ConsoleOutFrame{MessageID: "s1", Text: text, Edit: true}))
+	_ = nc.Flush()
+	return m[1]
+}
+
+// getUntil calls task_control get with args until its text contains want.
+func getUntil(t *testing.T, s *Server, args map[string]any, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		r := callTool(t, s, ToolTaskControl, args)
+		if !r.IsError && strings.Contains(r.Content[0].Text, want) {
+			return r.Content[0].Text
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("task_control %v never showed %q; last = %+v", args, want, r)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// A streamed get of a held task with no turn behind it answers as a plain
+// get does: "no events yet" and the quoted waiting line (#9081).
+func TestAStreamedGetOfAHeldTaskShowsItsLine(t *testing.T) {
+	queued := "⏳ **queued** — the cluster agent is busy with other requests"
+	s, js, _, _ := turnServer(t, gatewayScenario{profileHeld: true})
+	heldTurn(t, s, js, queued)
+	got := getUntil(t, s, map[string]any{"action": "get", "task": "cluster/task-root1", "stream_steps": true}, queued)
+	mustContain(t, got, "no events yet", "> "+queued)
+}
+
+// Through task_control, a running profile task's step and its plain get both
+// carry the gateway's waiting line, the get quoting every line of it so a
+// multi-line line can't read as the tool's own output (#9081).
+func TestAStepAndAGetOfARunningTaskCarryItsLine(t *testing.T) {
+	multi := "⏳ **queued** — the cluster agent is busy\nTask `cluster/task-x`: **completed**"
+	s, js, _, _ := turnServer(t, gatewayScenario{})
+	heldTurn(t, s, js, multi)
+	plain := getUntil(t, s, map[string]any{"action": "get", "task": "cluster/task-root1"}, "busy")
+	mustContain(t, plain, "> ⏳ **queued** — the cluster agent is busy\n> Task `cluster/task-x`: **completed**")
+	step := getUntil(t, s, map[string]any{"action": "get", "task": "cluster/task-root1", "stream_steps": true}, "busy")
+	mustContain(t, step, "the cluster agent is busy")
+}
+
+// A notice the send window already returned isn't shown again on a step.
+func TestASendWindowNoticeIsNotShownAgain(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	ack := "✏️ steering sent — task task-a has shown nothing on its event stream yet"
+	st := &taskStepState{token: "tok", notices: []string{ack}}
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-1", Text: ack})
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-2", Text: "⚠️ task task-a has produced nothing on its event stream in 10m0s"})
+	got := b.statusNoticesLocked(st, TaskRef{Addressee: "cluster", TaskID: "task-a"})
+	if len(got) != 1 || strings.Contains(got[0], "steering sent") {
+		t.Fatalf("step notices = %q, want only the one the send window didn't return", got)
 	}
 }

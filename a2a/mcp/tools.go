@@ -503,6 +503,12 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				if shouldStreamSteps(ctx, a.StreamSteps) {
 					stepOut, err := bus.WaitForTurnStep(ctx, convs, nil, ref, waitFor(waitSecs))
 					if err != nil {
+						// A task with nothing on its stream has no step to
+						// stream; its waiting line answers instead, as for a
+						// plain get.
+						if waiting, ok := waitingAnswer(convs, ref, err); ok {
+							return waiting, nil
+						}
 						return "", err
 					}
 					title, md, resText := FormatTurnCustomToolEnvelope(stepOut)
@@ -519,13 +525,8 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 					// gateway's waiting line is about (#9081): answer with
 					// that line, under "no events yet", rather than the
 					// bare not-found.
-					if errors.Is(err, ErrTaskNotFound) && convs != nil {
-						if line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID); line != "" && waitingLine(line) {
-							var sb strings.Builder
-							writeTask(&sb, ref, nil)
-							sb.WriteString("\n" + line + "\n")
-							return sb.String(), nil
-						}
+					if waiting, ok := waitingAnswer(convs, ref, err); ok {
+						return waiting, nil
 					}
 					return "", err
 				}
@@ -542,7 +543,7 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				// line says about it (#9081), which no event carries.
 				if convs != nil && (task == nil || !task.Final) {
 					if line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID); line != "" && waitingLine(line) {
-						sb.WriteString("\n" + line + "\n")
+						sb.WriteString("\n" + quoteLines(line) + "\n")
 					}
 				}
 				return sb.String(), nil
@@ -648,6 +649,31 @@ func writeNotices(sb *strings.Builder, notices []string) {
 // writeTask renders a task's state and, once it has one, its answer. The
 // answer is the agents' own markdown, shown as written: it is what the
 // caller asked for. Progress shows while the task runs.
+// waitingAnswer is a get's answer for a task with nothing on its stream yet
+// (err is ErrTaskNotFound): "no events yet" and the gateway's waiting line,
+// quoted (#9081). ok is false when err is another error or no waiting line is
+// known, and the caller returns err as before.
+func waitingAnswer(convs *Conversations, ref TaskRef, err error) (string, bool) {
+	if !errors.Is(err, ErrTaskNotFound) || convs == nil {
+		return "", false
+	}
+	line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID)
+	if line == "" || !waitingLine(line) {
+		return "", false
+	}
+	var sb strings.Builder
+	writeTask(&sb, ref, nil)
+	sb.WriteString("\n" + quoteLines(line) + "\n")
+	return sb.String(), true
+}
+
+// quoteLines quotes every line of text with "> ", as a step quotes a gateway
+// notice (writeNotices), so text the gateway shows can't read as the tool's
+// own output.
+func quoteLines(text string) string {
+	return "> " + strings.ReplaceAll(text, "\n", "\n> ")
+}
+
 func writeTask(sb *strings.Builder, ref TaskRef, t *lib.Task) {
 	if t == nil {
 		fmt.Fprintf(sb, "Task `%s`: no events yet.\n", ref)
