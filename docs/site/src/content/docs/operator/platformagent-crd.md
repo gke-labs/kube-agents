@@ -2286,12 +2286,12 @@ With the A2A gateway's election on, `Ready` follows the elected leader. That is 
 `AnotherPlatformAgentInNamespace` means the namespace holds an older PlatformAgent, and the operator runs one PlatformAgent per namespace. The oldest one (the earliest `metadata.creationTimestamp`, then the lowest name) is the active agent. Every newer one is parked:
 
 - It renders nothing new, and the rest of the operator doesn't see it. AgentProfiles, schedules, inference gateway keys and the schedule runners list all follow the active agent.
-- About a minute after it is first parked, it scales the Deployments and StatefulSets it controls to zero and deletes its Jobs. Its PersistentVolumeClaims and Secrets stay.
-- Once its pods are gone, it removes its own RBAC and its session and profile fences. It keeps each fence until the active agent's matching fence is in place.
+- About a minute after it is first parked, it scales the Deployments and StatefulSets it controls to zero, deletes its Jobs, and removes its profile namespace quota. Its PersistentVolumeClaims and Secrets stay.
+- Once its pods are gone, including its gateway's session pods, it removes its own RBAC (in its namespace and the profile namespace) and its session and profile fences. It keeps each fence until the active agent's matching fence is in place.
 - It leaves alone any object it doesn't control, and any whose name another agent in the namespace also renders.
 - It never writes to the active agent or its objects.
 
-Deleting the active agent promotes the next oldest one in the namespace: its next pass renders it in full, with its replicas restored from its spec. While the active agent is being deleted it stays active, so the parked one waits, and the message names the finalizers it waits on. Profiles and schedules stall with the terminating agent until it is gone. To keep one agent, delete the others.
+Deleting the active agent promotes the next oldest one in the namespace: its next pass renders it in full, with its replicas restored from its spec. Tasks queued on its bus before it was parked can still run if it's promoted within 72 hours, how long the bus keeps them. While the active agent is being deleted it stays active, so the parked one waits, and the message names the finalizers it waits on. Profiles and schedules stall with the terminating agent until it is gone. To keep one agent, delete the others.
 
 `UniverseDomainMismatch` returns before rendering workloads whenever `spec.harness.universeDomain` is malformed, is under `googleapis.com`, or disagrees with the host cluster's GKE metadata server. Of the reasons that park `phase: Degraded`, `ShellSandboxKeysMissing` renders the stack in full and reports at the end rather than returning early, because the objects are wanted in place so the Pod starts by itself once the Secret appears.
 

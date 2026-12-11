@@ -426,6 +426,11 @@ func TestAParkedAgentWindsDownOnlyItsOwnObjects(t *testing.T) {
 	if n, _ := deploymentReplicas(t, cl, newer.Namespace, broker); n == 0 {
 		t.Error("the promoted agent's broker came back at zero replicas")
 	}
+	// The Deployment the park scaled to zero is its own agent Deployment,
+	// which the promoted pass applies again from its spec.
+	if n, _ := deploymentReplicas(t, cl, newer.Namespace, "b-agent-gateway"); n == 0 {
+		t.Error("the Deployment the park scaled to zero stayed at zero after promotion")
+	}
 }
 
 // Names two agents both render (agents "x" and "x-a2a" both render
@@ -436,7 +441,7 @@ func TestAParkedAgentLeavesANameAnotherAgentAlsoRenders(t *testing.T) {
 		name, olderName, newerName string
 		shared, own                string
 	}{
-		{"the parked agent's name extends the active one's", "x", "x-a2a", "x-a2a-gateway", ""},
+		{"the parked agent's name extends the active one's", "x", "x-a2a", "x-a2a-gateway", "x-a2a-credential-proxy"},
 		{"the active agent's name extends the parked one's", "x-a2a", "x", "x-a2a-gateway", "x-gateway"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -683,5 +688,207 @@ func TestADeletedAgentsProfileFenceGoesOnlyBesideAnotherAgentsFence(t *testing.T
 				t.Errorf("fence gone = %v, want %v", gone, tc.wantFenceGone)
 			}
 		})
+	}
+}
+
+// A parked agent whose name extends the active one's by more than a rendered
+// suffix ("kube-agents-2" beside "kube-agents") shares no name with it, so it
+// winds down every object of its own: its Deployments reach zero, and only
+// once its pods are gone are its grants and its profile-namespace RBAC and
+// quota removed. The shared-name guard compares exact rendered names, never a
+// prefix.
+func TestAParkedAgentWhoseNameExtendsTheActiveOnesStillWindsDown(t *testing.T) {
+	older, newer := parkPair("kube-agents-2")
+	older.Name, older.UID = "kube-agents", "uid-kube-agents"
+	gateway := ownedDeployment(newer, "kube-agents-2-gateway", 1)
+	broker := ownedDeployment(newer, "kube-agents-2-credential-proxy", 2)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "kube-agents-2-gateway-abc", Namespace: newer.Namespace, Labels: map[string]string{"app": "kube-agents-2-gateway"}}}
+	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: "kubeagents:platform:test-ns:kube-agents-2",
+		Labels: map[string]string{
+			"kubeagents.x-k8s.io/agent-name":      newer.Name,
+			"kubeagents.x-k8s.io/agent-namespace": newer.Namespace,
+		},
+	}}
+	profileNS := profileNamespaceName(newer)
+	dispatcherRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: a2aDispatcherName(newer), Namespace: profileNS, Labels: a2aLabels(newer, "dispatcher")}}
+	dispatcherBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: a2aDispatcherName(newer), Namespace: profileNS, Labels: a2aLabels(newer, "dispatcher")}}
+	brokerRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: credentialBrokerPodReadName(newer), Namespace: profileNS, Labels: a2aLabels(newer, credentialBrokerPodReadComponent)}}
+	kubeProxyBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: kubeProxyPodReadName(newer), Namespace: profileNS, Labels: a2aLabels(newer, kubeProxyProfilePodReadComponent)}}
+	quota := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: profileQuotaName(newer), Namespace: profileNS, Labels: a2aLabels(newer, profileQuotaComponent)}}
+	olderQuota := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: profileQuotaName(older), Namespace: profileNS, Labels: a2aLabels(older, profileQuotaComponent)}}
+
+	r, cl := newSplitReconciler(t, newer, older, gateway, broker, pod, crb, dispatcherRole, dispatcherBinding, brokerRole, kubeProxyBinding, quota, olderQuota)
+	now := parkT0.Add(24 * time.Hour)
+	r.nowFn = func() time.Time { return now }
+	ctx := context.Background()
+	if _, err := reconcileAgent(t, r, newer); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(parkSettle + time.Second)
+	if _, err := reconcileAgent(t, r, newer); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"kube-agents-2-gateway", "kube-agents-2-credential-proxy"} {
+		if n, _ := deploymentReplicas(t, cl, newer.Namespace, name); n != 0 {
+			t.Errorf("the parked agent left its own %s at %d replicas", name, n)
+		}
+	}
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(quota), &corev1.ResourceQuota{}) {
+		t.Error("the parked agent's profile quota still caps the profile namespace")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(olderQuota), &corev1.ResourceQuota{}) {
+		t.Error("the parked agent deleted the active agent's profile quota")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
+		t.Fatal("the grants went before the parked agent's pods were gone")
+	}
+	if err := cl.Delete(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconcileAgent(t, r, newer); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []struct {
+		obj client.Object
+		key types.NamespacedName
+	}{
+		{&rbacv1.ClusterRoleBinding{}, client.ObjectKeyFromObject(crb)},
+		{&rbacv1.Role{}, client.ObjectKeyFromObject(dispatcherRole)},
+		{&rbacv1.RoleBinding{}, client.ObjectKeyFromObject(dispatcherBinding)},
+		{&rbacv1.Role{}, client.ObjectKeyFromObject(brokerRole)},
+		{&rbacv1.RoleBinding{}, client.ObjectKeyFromObject(kubeProxyBinding)},
+	} {
+		if parkObjExists(t, cl, gone.key, gone.obj) {
+			t.Errorf("the parked agent's %T %s is still there", gone.obj, gone.key)
+		}
+	}
+}
+
+// The suffixes the rendered-name check uses come from the name helpers, and
+// a name that merely starts with another agent's name is not that agent's.
+func TestAgentRendersNameMatchesExactRenderedNames(t *testing.T) {
+	x := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "ns"}}
+	for name, want := range map[string]bool{
+		"x":                  true,
+		"x-gateway":          true,
+		"x-a2a-gateway":      true,
+		"x-credential-proxy": true,
+		"x-2-gateway":        false,
+		"x-a2a-a2a-gateway":  false,
+		"xy-gateway":         false,
+	} {
+		if got := agentRendersName(x, name); got != want {
+			t.Errorf("agentRendersName(x, %q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// A parked agent's session pods (owned by its A2A gateway Deployment) and its
+// Jobs' pods hold its grants in place until they're gone.
+func TestAParkedAgentWaitsForItsSessionAndJobPods(t *testing.T) {
+	older, newer := parkPair("b-agent")
+	gw := ownedDeployment(newer, a2aGatewayName(newer), 1)
+	gw.UID = "uid-b-gateway"
+	session := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "session-1", Namespace: newer.Namespace, Labels: a2aSessionPodSelector(),
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: gw.Name, UID: gw.UID}},
+	}}
+	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: "kubeagents:platform:test-ns:b-agent",
+		Labels: map[string]string{
+			"kubeagents.x-k8s.io/agent-name":      newer.Name,
+			"kubeagents.x-k8s.io/agent-namespace": newer.Namespace,
+		},
+	}}
+	r, cl := newSplitReconciler(t, newer, older, gw, session, crb)
+	now := parkT0.Add(24 * time.Hour)
+	r.nowFn = func() time.Time { return now }
+	for pass := 0; pass < 2; pass++ {
+		if _, err := reconcileAgent(t, r, newer); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(parkSettle + time.Second)
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
+		t.Fatal("the grants went while a session pod of the parked agent's gateway was still running")
+	}
+	if err := cl.Delete(context.Background(), session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconcileAgent(t, r, newer); err != nil {
+		t.Fatal(err)
+	}
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
+		t.Error("the grants stayed after the session pod was gone")
+	}
+}
+
+// The bus stream poller and the usage poller skip a parked agent: its status
+// is never written by them.
+func TestThePollersSkipAParkedAgent(t *testing.T) {
+	older, newer := parkPair("b-agent")
+	stale := metav1.Condition{Type: busStreamsPresentConditionType, Status: metav1.ConditionTrue, Reason: "Present", LastTransitionTime: metav1.NewTime(parkT0)}
+	older.Status.Conditions = []metav1.Condition{stale}
+	newer.Status.Conditions = []metav1.Condition{stale}
+	r, cl := newSplitReconciler(t, newer, older)
+	p := &BusStreamPoller{r: r, now: func() time.Time { return parkT0 }, streaks: map[types.UID]*busStreamStreak{}}
+	p.pollOnce(context.Background())
+	got := func(a *agentv1alpha1.PlatformAgent) *metav1.Condition {
+		live := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(a), live); err != nil {
+			t.Fatal(err)
+		}
+		return meta.FindStatusCondition(live.Status.Conditions, busStreamsPresentConditionType)
+	}
+	if got(older) != nil {
+		t.Fatal("precondition: the poller didn't reach the active agent (its unprovisioned bus's condition stayed)")
+	}
+	if got(newer) == nil {
+		t.Error("the bus stream poller wrote the parked agent's status")
+	}
+	keys := activeAgentKeys([]agentv1alpha1.PlatformAgent{*older, *newer})
+	if !keys[client.ObjectKeyFromObject(older)] || keys[client.ObjectKeyFromObject(newer)] {
+		t.Errorf("the usage poller's set = %v, want the active agent alone", keys)
+	}
+}
+
+// handleDeletion removes the deleted agent's profile fence beside another
+// agent whose own fence is in place.
+func TestHandleDeletionRemovesTheProfileFenceBesideAnotherAgent(t *testing.T) {
+	older, newer := parkPair("b-agent")
+	newer.DeletionTimestamp = ptr.To(metav1.NewTime(parkT0.Add(time.Hour)))
+	fence := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+		Name: profileNetpolName(newer), Namespace: profileNamespaceName(newer),
+		Labels: map[string]string{labelInstance: instanceLabel(newer.Namespace, newer.Name)},
+	}}
+	olderFence := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: profileNetpolName(older), Namespace: profileNamespaceName(older)}}
+	r, cl := newSplitReconciler(t, newer, older, fence, olderFence)
+	if _, err := r.handleDeletion(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(fence), &networkingv1.NetworkPolicy{}) {
+		t.Error("the deleted agent's profile fence outlived it beside another agent's")
+	}
+}
+
+// After a promotion, the active agent removes an ownerless profile fence left
+// by an agent that's gone, once its own fence is in place, and never one of
+// a live agent.
+func TestTheActiveAgentRemovesAGoneAgentsStaleProfileFence(t *testing.T) {
+	agent := brokerPodAgent()
+	gone := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "gone", Namespace: agent.Namespace}}
+	ns := profileNamespaceName(agent)
+	own := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: profileNetpolName(agent), Namespace: ns, Labels: a2aLabels(agent, profileNetpolComponent)}}
+	stale := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: profileNetpolName(gone), Namespace: ns, Labels: a2aLabels(gone, profileNetpolComponent)}}
+	r, cl := newSplitReconciler(t, agent, own, stale)
+	if parked, _, err := r.parkIfNotActive(context.Background(), agent); parked || err != nil {
+		t.Fatalf("the lone agent was parked (%v) or failed: %v", parked, err)
+	}
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(stale), &networkingv1.NetworkPolicy{}) {
+		t.Error("a gone agent's ownerless profile fence stayed")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(own), &networkingv1.NetworkPolicy{}) {
+		t.Error("the active agent deleted its own profile fence")
 	}
 }

@@ -84,9 +84,15 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 	}
 	if isActiveAgent(agent, agents.Items) {
 		r.forgetParked(agent.UID)
+		r.removeStaleProfileFences(ctx, agent, agents.Items)
 		return false, ctrl.Result{}, nil
 	}
 	active := activeAgentOf(agents.Items)
+	if active == nil {
+		// The uncached list doesn't hold this agent: it was deleted after
+		// the cached read that started this pass. Nothing to park.
+		return false, ctrl.Result{}, nil
+	}
 	others := make([]agentv1alpha1.PlatformAgent, 0, len(agents.Items))
 	for i := range agents.Items {
 		if agents.Items[i].UID != agent.UID || agents.Items[i].Name != agent.Name {
@@ -102,6 +108,14 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 	podsLeft := 0
 	var windErr error
 	if settled {
+		// Its profile quota caps the whole profile namespace, the active
+		// agent's profiles included: removed on park, by its own name and
+		// labels.
+		if parkedAgentOwnsName(profileQuotaName(agent), agent, others) {
+			windErr = r.deleteProfileQuota(ctx, agent)
+		}
+	}
+	if settled && windErr == nil {
 		podsLeft, windErr = r.windDownParkedAgent(ctx, agent, others)
 		if windErr == nil && podsLeft == 0 {
 			windErr = r.removeParkedAgentGrants(ctx, agent, active, others)
@@ -137,24 +151,133 @@ func parkedMessage(agent, active *agentv1alpha1.PlatformAgent) string {
 // parkedAgentMayTouch reports whether a parked agent may act on obj: it
 // controls obj (controller owner reference, by UID), obj's name is one of its
 // own (its name, or its name and a dash), and no other agent in the namespace
-// could render that name too (another agent's name, or that name and a dash,
-// as a prefix: agents "x" and "x-a2a" both render "x-a2a-gateway"). An object
-// another agent also renders is left alone, whoever controls it now.
+// renders that exact name (agentRendersName: agents "x" and "x-a2a" both
+// render "x-a2a-gateway"; agents "kube-agents" and "kube-agents-2" share no
+// name). An object another agent also renders is left alone, whoever
+// controls it now.
 func parkedAgentMayTouch(obj metav1.Object, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) bool {
 	if !metav1.IsControlledBy(obj, agent) {
 		return false
 	}
-	name := obj.GetName()
+	return parkedAgentOwnsName(obj.GetName(), agent, others)
+}
+
+// parkedAgentOwnsName reports whether name is one of agent's own names that no
+// other agent in the namespace also renders.
+func parkedAgentOwnsName(name string, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) bool {
 	if name != agent.Name && !strings.HasPrefix(name, agent.Name+"-") {
 		return false
 	}
 	for i := range others {
-		if name == others[i].Name || strings.HasPrefix(name, others[i].Name+"-") {
+		if agentRendersName(&others[i], name) {
 			return false
 		}
 	}
 	return true
 }
+
+// agentRendersName reports whether the operator renders an object named name
+// for agent: its own name, or its name followed by one of the suffixes the
+// operator's per-agent names use (renderedNameSuffixes). The suffixes come
+// from the name helpers themselves, applied to a probe agent, so the set
+// follows them.
+func agentRendersName(agent *agentv1alpha1.PlatformAgent, name string) bool {
+	if name == agent.Name {
+		return true
+	}
+	rest, ok := strings.CutPrefix(name, agent.Name)
+	if !ok {
+		return false
+	}
+	_, rendered := renderedNameSuffixes()[rest]
+	return rendered
+}
+
+// renderedNameSuffixes is the set of suffixes the operator's per-agent object
+// names add to the agent's name, read off the name helpers applied to a probe
+// agent.
+func renderedNameSuffixes() map[string]struct{} {
+	probe := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: renderedNameProbe, Namespace: renderedNameProbe}}
+	names := []string{
+		probe.Name + "-gateway", // the agent's own Deployment (buildDeployment)
+		holdConfigMapName(probe),
+		gatewayServiceAccountName(probe),
+		agentEgressPolicyName(probe),
+		credentialBrokerName(probe),
+		credentialBrokerPodReadName(probe),
+		credentialProxyName(probe),
+		credentialProxyExecTierName(probe),
+		credentialProxyLeaseName(probe),
+		credentialProxyControlSecretName(probe),
+		kubeProxyName(probe),
+		kubeProxyPodReadName(probe),
+		kubeProxyTLSSecretName(probe),
+		kubeProxyCABundleName(probe),
+		shellSandboxName(probe),
+		shellSandboxServiceAccountName(probe),
+		shellSandboxDataClaimName(probe),
+		shellSandboxAuthorizedKeysSecretName(probe),
+		a2aNATSName(probe),
+		a2aNATSRoutesName(probe),
+		a2aNATSNetpolName(probe),
+		a2aNATSConfigSecretName(probe),
+		a2aNATSCABundleName(probe),
+		a2aCredsSecretName(probe),
+		a2aCalloutName(probe),
+		a2aCalloutKeysName(probe),
+		a2aAuthMapName(probe),
+		a2aTaskSigningKeyName(probe),
+		a2aSessionSigningKeyName(probe),
+		a2aGatewayName(probe),
+		a2aGatewayNetpolName(probe),
+		a2aGatewayEgressName(probe),
+		a2aGatewayLeaseName(probe),
+		a2aInjectName(probe),
+		a2aDoorName(probe),
+		a2aVerifierName(probe),
+		a2aVerifierNetpolName(probe),
+		a2aSessionNetpolName(probe),
+		a2aSessionServiceAccountName(probe),
+		a2aSessionQuotaName(probe),
+		a2aProvisionServiceAccountName(probe),
+		a2aKVCompactServiceAccountName(probe),
+		a2aDispatcherName(probe),
+		a2aDispatcherJobsRoleName(probe),
+		a2aDispatchConfigName(probe),
+		a2aCuratorName(probe),
+		a2aCuratorNetpolName(probe),
+		a2aMCPName(probe),
+		a2aMCPNetpolName(probe),
+		a2aMCPAccessName(probe),
+		a2aMCPServiceAccountName(probe),
+		a2aTiersName(probe),
+		a2aProfileNamesName(probe),
+		a2aHomeChannelRecordName(probe),
+		a2aHomeChannelProjectionName(probe),
+		teamsInboundName(probe),
+		teamsInboundNetpolName(probe),
+		scopePublisherName(probe),
+		scopeResolvedConfigMapName(probe),
+		settingsConfigMapName(probe),
+		usageCountersConfigMapName(probe),
+		scheduleDestinationsName(probe),
+		profileIdentitiesSecretName(probe),
+		profileGitopsStateName(probe),
+		profileNetpolName(probe),
+		profileQuotaName(probe),
+	}
+	suffixes := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		if rest, ok := strings.CutPrefix(n, probe.Name); ok && rest != "" {
+			suffixes[rest] = struct{}{}
+		}
+	}
+	return suffixes
+}
+
+// renderedNameProbe names the probe agent renderedNameSuffixes applies the
+// helpers to.
+const renderedNameProbe = "probe"
 
 // windDownParkedAgent scales to zero every Deployment and StatefulSet the
 // parked agent may touch, deletes its Jobs, and returns how many pods of
@@ -200,20 +323,65 @@ func (r *PlatformAgentReconciler) windDownParkedAgent(ctx context.Context, agent
 		}
 		pods += n
 	}
+	// Jobs are read uncached: Job isn't a kind this controller watches, and
+	// a cached list would start a cluster-wide informer for it.
 	var jobs batchv1.JobList
-	if err := r.List(ctx, &jobs, client.InNamespace(agent.Namespace)); err != nil {
+	if err := r.a2aReader().List(ctx, &jobs, client.InNamespace(agent.Namespace)); err != nil {
 		return 0, fmt.Errorf("list Jobs to wind down parked PlatformAgent %s: %w", agent.Name, err)
 	}
 	for i := range jobs.Items {
 		j := &jobs.Items[i]
-		if !parkedAgentMayTouch(j, agent, others) || !j.DeletionTimestamp.IsZero() {
+		if !parkedAgentMayTouch(j, agent, others) {
+			continue
+		}
+		n, err := r.podsSelectedBy(ctx, agent.Namespace, j.Spec.Selector)
+		if err != nil {
+			return 0, err
+		}
+		pods += n
+		if !j.DeletionTimestamp.IsZero() {
 			continue
 		}
 		if err := client.IgnoreNotFound(r.Delete(ctx, j, client.PropagationPolicy(metav1.DeletePropagationBackground))); err != nil {
 			return 0, fmt.Errorf("delete Job %s of parked PlatformAgent %s: %w", j.Name, agent.Name, err)
 		}
 	}
-	return pods, nil
+	// The session pods its A2A gateway spawned: the gateway Deployment owns
+	// them (a2a/gateway/spawn.go), so they go when it's scaled down only
+	// as their tasks end. Counted until they're gone.
+	n, err := r.ownedSessionPods(ctx, agent, deployments.Items, others)
+	if err != nil {
+		return 0, err
+	}
+	return pods + n, nil
+}
+
+// ownedSessionPods counts the session pods in agent's namespace owned by one
+// of the Deployments the parked agent may touch.
+func (r *PlatformAgentReconciler) ownedSessionPods(ctx context.Context, agent *agentv1alpha1.PlatformAgent, deployments []appsv1.Deployment, others []agentv1alpha1.PlatformAgent) (int, error) {
+	owners := map[types.UID]bool{}
+	for i := range deployments {
+		if parkedAgentMayTouch(&deployments[i], agent, others) {
+			owners[deployments[i].UID] = true
+		}
+	}
+	if len(owners) == 0 {
+		return 0, nil
+	}
+	var pods corev1.PodList
+	if err := r.podReader().List(ctx, &pods, client.InNamespace(agent.Namespace), client.MatchingLabels(a2aSessionPodSelector())); err != nil {
+		return 0, fmt.Errorf("list session pods to wind down: %w", err)
+	}
+	n := 0
+	for i := range pods.Items {
+		for _, ref := range pods.Items[i].OwnerReferences {
+			if owners[ref.UID] {
+				n++
+				break
+			}
+		}
+	}
+	return n, nil
 }
 
 // scaleToZero merge-patches obj's spec.replicas to 0 when it isn't already.
@@ -255,8 +423,10 @@ func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, a
 	if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 		return err
 	}
+	// Roles and RoleBindings are read uncached, as everywhere else: the
+	// controller watches neither kind.
 	var roles rbacv1.RoleList
-	if err := r.List(ctx, &roles, client.InNamespace(agent.Namespace)); err != nil {
+	if err := r.a2aReader().List(ctx, &roles, client.InNamespace(agent.Namespace)); err != nil {
 		return fmt.Errorf("list Roles of parked PlatformAgent %s: %w", agent.Name, err)
 	}
 	for i := range roles.Items {
@@ -267,7 +437,7 @@ func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, a
 		}
 	}
 	var bindings rbacv1.RoleBindingList
-	if err := r.List(ctx, &bindings, client.InNamespace(agent.Namespace)); err != nil {
+	if err := r.a2aReader().List(ctx, &bindings, client.InNamespace(agent.Namespace)); err != nil {
 		return fmt.Errorf("list RoleBindings of parked PlatformAgent %s: %w", agent.Name, err)
 	}
 	for i := range bindings.Items {
@@ -296,7 +466,36 @@ func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, a
 			return fmt.Errorf("read session fence %s: %w", key, err)
 		}
 	}
+	if err := r.deleteParkedProfileRBAC(ctx, agent, others); err != nil {
+		return err
+	}
 	return r.deleteParkedProfileFence(ctx, agent, active, others)
+}
+
+// deleteParkedProfileRBAC removes the parked agent's Roles and RoleBindings in
+// the profile namespace: the dispatcher's pod-read and Jobs pairs and the
+// broker's and kube-proxy's pod-read pairs. They can't carry an owner
+// reference (another namespace), so each existing helper matches them by this
+// agent's name and labels; a name another agent also renders is skipped.
+func (r *PlatformAgentReconciler) deleteParkedProfileRBAC(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
+	steps := []struct {
+		name string
+		run  func() error
+	}{
+		{a2aDispatcherName(agent), func() error { return r.deleteDispatcherPodReadRBAC(ctx, agent) }},
+		{a2aDispatcherJobsRoleName(agent), func() error { return r.deleteDispatcherJobResources(ctx, agent) }},
+		{credentialBrokerPodReadName(agent), func() error { return r.deleteCredentialBrokerProfilePodRead(ctx, agent) }},
+		{kubeProxyPodReadName(agent), func() error { return r.deleteKubeProxyProfileNamespace(ctx, agent, false) }},
+	}
+	for _, step := range steps {
+		if !parkedAgentOwnsName(step.name, agent, others) {
+			continue
+		}
+		if err := step.run(); err != nil {
+			return fmt.Errorf("parked PlatformAgent %s, profile namespace %s: %w", agent.Name, step.name, err)
+		}
+	}
+	return nil
 }
 
 // fenceInPlace reports whether the NetworkPolicy at key exists and isn't
@@ -386,4 +585,37 @@ func (r *PlatformAgentReconciler) deleteProfileFenceBesideAnotherAgent(ctx conte
 		}
 	}
 	return r.deleteParkedProfileFence(ctx, agent, activeAgentOf(others), others)
+}
+
+// removeStaleProfileFences deletes, on the active agent's pass, a profile
+// fence in its profile namespace left by an agent that no longer exists (an
+// older agent deleted while this one was parked, whose fence was kept because
+// this one had none yet). It carries no owner reference, so garbage
+// collection never takes it, and it selects every pod there, widening this
+// agent's fence. Only while this agent's own fence is in place; a fence whose
+// instance label matches a live agent in the namespace is never touched. A
+// failed read leaves everything as it is.
+func (r *PlatformAgentReconciler) removeStaleProfileFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, agents []agentv1alpha1.PlatformAgent) {
+	ns := profileNamespaceName(agent)
+	if !r.fenceInPlace(ctx, types.NamespacedName{Namespace: ns, Name: profileNetpolName(agent)}) {
+		return
+	}
+	live := map[string]bool{}
+	for i := range agents {
+		live[instanceLabel(agents[i].Namespace, agents[i].Name)] = true
+	}
+	var fences networkingv1.NetworkPolicyList
+	if err := r.a2aReader().List(ctx, &fences, client.InNamespace(ns), client.MatchingLabels{a2aComponentLabel: profileNetpolComponent}); err != nil {
+		return
+	}
+	for i := range fences.Items {
+		f := &fences.Items[i]
+		inst := f.Labels[labelInstance]
+		if inst == "" || live[inst] || len(f.OwnerReferences) > 0 || !f.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := client.IgnoreNotFound(r.Delete(ctx, f)); err != nil {
+			logf.FromContext(ctx).Info("could not delete a stale profile fence", "networkpolicy", client.ObjectKeyFromObject(f), "error", err.Error())
+		}
+	}
 }
