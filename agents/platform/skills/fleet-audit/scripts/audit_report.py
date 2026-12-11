@@ -8464,8 +8464,9 @@ def cross_check_manifest(data: dict, manifest: dict) -> None:
             raise ValidationError(
                 f"scope.clusters: {name!r} reports {', '.join(repr(s) for s in misfiled)} "
                 f"as run or not applicable, but the collector manifest for {audit_id} "
-                f"lists them in checks_unevaluated on {name!r}: the read each check "
-                "depends on failed, so it neither ran nor was found inapplicable. "
+                f"lists them in checks_unevaluated on {name!r}: a read each check "
+                "depends on failed or its inputs could not decide it, so it neither "
+                "ran nor was found inapplicable. "
                 "Leave them out of checks_run and checks_not_applicable and name "
                 "them in this target's `limitations`."
             )

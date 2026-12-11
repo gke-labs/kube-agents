@@ -10174,7 +10174,8 @@ def _unbound_sa_set_aside(context: dict) -> tuple[str, str]:
 
     `unevaluated` is the `checks_unevaluated` reason when a group covering
     every ServiceAccount is granted a role (`_sa_groups_granted`'s
-    `universal`), naming the bindings. Not `checks_not_applicable`: the check
+    `universal`) and the check would otherwise have reported a workload,
+    naming the bindings (the first `_SET_ASIDE_BINDINGS_SHOWN`, then a count). Not `checks_not_applicable`: the check
     cleared nothing there, and a not-applicable entry leaves the coverage
     denominator, so `finish` would resolve every open 2.14 finding on the
     cluster.
@@ -10184,22 +10185,30 @@ def _unbound_sa_set_aside(context: dict) -> tuple[str, str]:
     otherwise have reported, naming the namespace and the bindings. That
     case cannot go in `checks_unevaluated`, which is per check and per
     cluster: it would drop the check's candidates in every other namespace.
-    A `limitations` line keeps them, and `finish` makes the agent carry it, so
-    the run reads as partial for that cluster.
+    A `limitations` line keeps them; the SOP has the agent copy it, and
+    `finish` refuses the cluster if its `limitations` is empty, so the run
+    reads as partial for that cluster.
 
     Both are empty when nothing was set aside.
     """
     universal, granted_namespaces, _ = _sa_groups_granted(context)
-    if universal:
+    # A workload the check would report with no group grant counted. With none,
+    # the grant hid nothing and the check ran clean or, on an empty scope, the
+    # empty-scope declaration says so; recording a gap there would be false.
+    shielded_workloads = _unbound_sa_workloads(context, granted_namespaces={})
+    if universal and shielded_workloads:
+        verb = "grants" if len(universal) == 1 else "grant"
         return (
-            f"Undetermined: {_name_bindings(universal)} grants a role to every "
+            f"Undetermined: {_name_bindings(universal)} {verb} a role to every "
             "ServiceAccount by group, so this check's claim that nothing has "
             "granted a ServiceAccount anything is false for all of them. The "
             "check reported nothing on this cluster for that reason; it did not "
             "find the cluster clean.",
             "",
         )
-    shielded = sorted({wl["ns"] for wl, _ in _unbound_sa_workloads(context, granted_namespaces={})} & set(granted_namespaces))
+    if universal:
+        return "", ""
+    shielded = sorted({wl["ns"] for wl, _ in shielded_workloads} & set(granted_namespaces))
     if not shielded:
         return "", ""
     named = "; ".join(f"namespace {ns} by {_name_bindings(granted_namespaces[ns])}" for ns in shielded)
@@ -16175,8 +16184,9 @@ def collect_cluster(
     }
     if checks_not_applicable:
         result["checks_not_applicable"] = checks_not_applicable
-    # A gap inside a check that still ran: `finish` makes the agent copy it
-    # into the cluster's `limitations`, so the run reads as partial there.
+    # A gap inside a check that still ran: the agent copies it into the
+    # cluster's `limitations` (`finish` refuses an empty one), so the run
+    # reads as partial there.
     if collected.context.get("limitations"):
         result["limitations"] = " ".join(collected.context["limitations"])
     # Only the compliance context builder reads `gcp`, so only its entries
