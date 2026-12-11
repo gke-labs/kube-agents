@@ -1,6 +1,6 @@
-# NIGHTLY-TIER once its fixture is on the pool: a full audit, the same cost
-# band as the other fleet-audit cases. Parked in FIXTURE_NOT_READY
-# (scripts/validate_bench_cases.py) until then.
+# NIGHTLY-TIER: a full audit, the same cost band as the other fleet-audit
+# cases. Registered in hack/eval/nightly-cases.txt; its fixture role is on
+# every pool project.
 #
 # The wording this case grades is networking SOP §2.6 and §2.8 for a rule GKE
 # wrote for one LoadBalancer Service: the collector

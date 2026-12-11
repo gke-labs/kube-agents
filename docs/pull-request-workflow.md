@@ -320,8 +320,9 @@ Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy
 Each pin is a version and the sha256 of the download for amd64 and for arm64. gh also pins the
 sha256 of the license text that the image ships (`GH_LICENSE_SHA256`). The build reads that text
 from the source repository at the tag of the version. yq is different: the image build compiles it
-from source, so its pin is a version and one sha256, that of the source archive of the tag
-(`YQ_SOURCE_SHA256`). The image ships the license text of that same archive.
+from its Go module, so its pin is a version and one module sum (`YQ_MODULE_SUM`). That sum is the
+`h1:` hash of the module in a `go.sum` line. The build stops unless the module it downloads has that
+sum. The image ships the license text of that same module.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
 pin and opens no pull request: its report is the job summary, with one row for each tool. A pin
 moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
@@ -330,9 +331,12 @@ release only when its publish time on GitHub is 7 days old or more. That is the 
 `cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
 two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
 a pin moves, the job downloads the release file of each arch, computes its sha256, and requires
-that sum in the checksum file of the release; a tool with a failed read shows as not checked. No
-checksum file names the source archive of yq, so its sum is that of the download alone. The
-run keeps the pins that can move as one patch file, the artifact `tool-pin-patch`. To apply it, run
+that sum in the checksum file of the release; a tool with a failed read shows as not checked. For
+yq, the job downloads the zip file of the module from `proxy.golang.org`, computes the module sum,
+and requires that sum in the answer of the Go checksum database (`sum.golang.org`). The job does not
+verify the signed tree of that answer: the comparison trusts that host and the HTTPS transport. To
+get the sum by hand, run `go mod download -json github.com/mikefarah/yq/v4@v<version>` and read
+`Sum`. The run keeps the pins that can move as one patch file, the artifact `tool-pin-patch`. To apply it, run
 `gh run download <run id> -n tool-pin-patch` and then `git apply tool-pins.patch` in the repository
 root, and open a pull request with the change. A Critical or High security fix does not wait for
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`

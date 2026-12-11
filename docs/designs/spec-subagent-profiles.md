@@ -462,7 +462,12 @@ What the operator renders per profile, as built (amended 10/6):
     when every one passes that same test (a full or truncated list is refused, and `advance`
     still needs one open proposal); `proposal-create` only from a bare `platform-agent/` branch
     of this repository, with no field beyond `repository`, `title`, `body`, `source`, `target`
-    and `draft`, so `owner:branch` and any source-repository field are refused. A
+    and `draft`, so `owner:branch` and any source-repository field are refused. None of the
+    three reaches `platform-agent/schedule` or a branch below it, a schedule's branches
+    (`docs/designs/unattended-write-permit.md`, row 7): the `branch` of a `publish`, the
+    `source` and the `target` of a `proposal-create`, and the head branch of a
+    `proposal-update` are refused there with code `SCHEDULE_BRANCH_RESERVED` under rule
+    `caller.vcs-schedule-branch`. A
     `proposal-update` carries only `repository`, `number`, `title` and `body`: a label edit
     (`labelsAdd`, `labelsRemove`, or any key naming labels) is refused even on the install's
     own proposal, with code `PROFILE_LABELS_FORBIDDEN` under rule `caller.vcs-labels`, since a
@@ -474,8 +479,9 @@ What the operator renders per profile, as built (amended 10/6):
     `capabilities`, which skip the managed list, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
-    credential, which the broker refuses here, or a repository-read one, below), so it reaches
-    no version-control verb unless its profile sets `spec.repositoryReads`; and `submit-suggestion` deletes a spent branch with
+    credential, which the broker refuses here unless its table lists the run's schedule on its
+    profile, or a repository-read one, below), so it reaches no version-control verb unless its
+    profile sets `spec.repositoryReads` or the broker lists its schedule; and `submit-suggestion` deletes a spent branch with
     `branch-delete`, so on a profile worker that one path is refused.
   - A report credential (no target, the `unattended` tier and a trigger; #5619) is refused on
     `/v1/exec` and the MCP relay before any of this runs.
