@@ -96,20 +96,21 @@ class _JwtShape:
 
         The last part's alphabet takes in an `eyJ` and what follows it up to
         the next `.`, so a JWT that starts there would otherwise end at the
-        match and keep its later parts. Only the first `eyJ` in the last part
-        is tried: a later one has a shorter first part and the same parts
-        after it, so it fails too. Each step moves the end forward, so this
-        is linear in what it takes.
+        match and keep its later parts. Every `eyJ` from the last part's start
+        up to the end so far is tried, the end moving out as each one reaches
+        past it, so a JWT that starts in a joined one's middle part goes too.
+        A start that doesn't reach past the end skips the rest of its first
+        segment, as `search` does: every `eyJ` in that segment reaches the
+        same `.` with a shorter first part. Linear in what it reads.
         """
-        end, last = match.end(), match
-        while True:
-            at = text.find(_JWT_PREFIX, last.start() + last.group(0).rfind(".") + 1, end)
-            if at == -1:
-                return end
+        end = match.end()
+        at = text.find(_JWT_PREFIX, match.start() + match.group(0).rfind(".") + 1, end)
+        while at != -1:
             joined = self._inside.match(text, at)
-            if joined is None or joined.end() <= end:
-                return end
-            end, last = joined.end(), joined
+            if joined is not None and joined.end() > end:
+                end = joined.end()
+            at = text.find(_JWT_PREFIX, _JWT_FIRST_SEGMENT.match(text, at).end(), end)
+        return end
 
     def subn(self, replacement: Any, text: str) -> tuple[str, int]:
         pieces: list[str] = []
@@ -708,6 +709,9 @@ def _cut_wrapped_start(text: str) -> int | None:
     return best
 
 
+_CUT_PARTS_AFTER_MASK = re.compile(re.escape(REDACTED) + r"(?:\.[A-Za-z0-9_-]*){1,2}\Z")
+
+
 def redact_cut_tail(text: str) -> tuple[str, int]:
     """A text a byte cap cut, with a shape's partial start at its end replaced by REDACTED.
 
@@ -719,6 +723,14 @@ def redact_cut_tail(text: str) -> tuple[str, int]:
     start = _cut_wrapped_start(text)
     if start is not None:
         return text[:start] + REDACTED, 1
+    # A mask then one or two dotted parts at the cut: a JWT whose mask ran
+    # into the start of the next one (`_JwtShape.end_through_overlap`), or
+    # one masked whole with a cut JWT glued to it, so the next one's `eyJ`
+    # is under the mask and the prefix shapes below can't see it. Masked to
+    # the end, failing closed.
+    after_mask = _CUT_PARTS_AFTER_MASK.search(text, max(0, len(text) - CUT_TAIL_WINDOW_CHARS))
+    if after_mask is not None:
+        return text[: after_mask.start()] + REDACTED, 1
     offset = max(0, len(text) - CUT_TAIL_WINDOW_CHARS)
     window = text[offset:]
     for pattern in CUT_PREFIX_SHAPES:

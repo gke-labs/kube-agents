@@ -1150,20 +1150,21 @@ class AuditRedactor:
 
         The last part's alphabet takes in an `eyJ` and what follows it up to
         the next `.`, so a JWT that starts there would otherwise end at the
-        match and keep its later parts. Only the first `eyJ` in the last part
-        is tried: a later one has a shorter first part and the same parts
-        after it, so it fails too. Each step moves the end forward, so this
-        is linear in what it takes.
+        match and keep its later parts. Every `eyJ` from the last part's start
+        up to the end so far is tried, the end moving out as each one reaches
+        past it, so a JWT that starts in a joined one's middle part goes too.
+        A start that doesn't reach past the end skips the rest of its first
+        segment, as `_search_jwt` does: every `eyJ` in that segment reaches the
+        same `.` with a shorter first part. Linear in what it reads.
         """
-        end, last = match.end(), match
-        while True:
-            at = text.find("eyJ", last.start() + last.group(0).rfind(".") + 1, end)
-            if at == -1:
-                return end
+        end = match.end()
+        at = text.find("eyJ", match.start() + match.group(0).rfind(".") + 1, end)
+        while at != -1:
             joined = cls.JWT_PATTERN.match(text, at)
-            if joined is None or joined.end() <= end:
-                return end
-            end, last = joined.end(), joined
+            if joined is not None and joined.end() > end:
+                end = joined.end()
+            at = text.find("eyJ", cls.JWT_FIRST_SEGMENT_PATTERN.match(text, at).end(), end)
+        return end
 
     @classmethod
     def _mask_jwts(cls, text: str) -> str:

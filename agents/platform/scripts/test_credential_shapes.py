@@ -798,6 +798,25 @@ class JwtOverlapTest(unittest.TestCase):
                 text = "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CC" + glue + self.REAL + " end"
                 self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
 
+    def test_a_jwt_starting_in_a_joined_jwts_middle_part_goes_too(self):
+        third = "-eyJ" + "X" * 12 + "." + "Y" * 12 + "." + "Z" * 12
+        joined = "eyJ" + "R" * 12 + "." + "P" * 12
+        text = f"x {self._short(12)}{joined}{third} end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_cut_after_a_mask_takes_the_dotted_parts_left_at_the_end(self):
+        # The cut JWT's start is under the mask; what follows it at the cut goes too.
+        for text in (
+            f"x {self._short(12)}eyJ" + "R" * 12 + "." + "P" * 12 + ".SSSS-eyJ" + "T" * 12 + ".UUUUUUU",
+            f"x {self._short(12)}eyJ" + "T" * 12 + ".UUUU",
+        ):
+            with self.subTest(text=text[-20:]):
+                redacted, _ = cs.redact_tool_output_counted(text)
+                self.assertEqual((f"x {cs.REDACTED}", 1), cs.redact_cut_tail(redacted))
+        self.assertEqual(("plain text ends here", 0), cs.redact_cut_tail("plain text ends here"))
+
     def test_a_chain_of_overlaps_goes_whole(self):
         text = f"x {self._short(12)}{self._short(12)}{self.REAL} end"
         self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
