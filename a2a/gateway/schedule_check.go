@@ -437,4 +437,5 @@ func controlledByAPlatformAgent(refs []metav1.OwnerReference) bool {
 // AgentSchedules through client, until ctx ends (Config.ScheduleCheck).
 func (g *Gateway) SetScheduleSource(ctx context.Context, client dynamic.Interface, namespace string) {
 	g.schedules = newInformerScheduleSource(ctx, client, namespace, g.log.Error)
+	g.scheduleStore = newDynamicScheduleStore(client, namespace)
 }

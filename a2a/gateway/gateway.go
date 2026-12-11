@@ -488,6 +488,10 @@ type Gateway struct {
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
 	schedules scheduleSource
+	// scheduleStore is the AgentSchedules the schedule tool's writer acts on
+	// (schedule_writer.go); nil until SetScheduleSource, and then the tool
+	// answers not available.
+	scheduleStore scheduleStore
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -1343,6 +1347,7 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	g.startScheduleAsks(ctx)
 	go g.reapLoop(ctx)
 	if g.reports.durable != nil {
 		go g.reportPruneLoop(ctx)
