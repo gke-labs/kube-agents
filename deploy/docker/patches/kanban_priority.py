@@ -624,7 +624,11 @@ class ReservedSlot:
                 and assignee.startswith(CLUSTER_ASSIGNEE_PREFIX)
                 and self.cluster_bg_running.get(assignee, 0) >= MAX_BACKGROUND_PER_CLUSTER
             ):
-                result.skipped_reserved.append(task_id)
+                cluster_skipped = getattr(result, "skipped_cluster_cap", None)
+                if cluster_skipped is None:
+                    cluster_skipped = []
+                    setattr(result, "skipped_cluster_cap", cluster_skipped)
+                cluster_skipped.append(task_id)
                 return True
         except Exception as exc:  # noqa: BLE001
             logger.warning("kanban priority: reservation check failed: %r", exc)
@@ -797,13 +801,15 @@ def note_waiting(
             return
         user_waiting = [tid for tid, priority in waiting if is_user_priority(priority)]
         held = set(getattr(result, "skipped_reserved", ()) or ())
+        held_cluster = set(getattr(result, "skipped_cluster_cap", ()) or ())
         held_user = [tid for tid in user_waiting if tid in held]
         reserved = len(held)
-        if not user_waiting and not reserved and result.saturation is None:
+        cluster_capped = len(held_cluster)
+        if not user_waiting and not reserved and not cluster_capped and result.saturation is None:
             return
         if result.saturation is None:
             running = count_running_host(conn, board)
-            if running < int(max_in_progress) and not reserved:
+            if running < int(max_in_progress) and not reserved and not cluster_capped:
                 return
             record_saturation(conn, result, running, int(max_in_progress), board)
         if result.saturation is None:
@@ -811,6 +817,7 @@ def note_waiting(
         result.saturation["reserved"] = reserved
         result.saturation["reserved_user"] = len(held_user)
         result.saturation["reserved_background"] = reserved - len(held_user)
+        result.saturation["reserved_cluster_cap"] = cluster_capped
         if dry_run:
             return
         full = int(result.saturation["running"]) >= int(max_in_progress)
@@ -1056,6 +1063,12 @@ def _held_back_text(sat: dict) -> str:
         text += (
             f"; {held_user} user card(s) held back because one slot is reserved "
             "for background triage"
+        )
+    held_cluster = int(sat.get("reserved_cluster_cap") or 0)
+    if held_cluster:
+        text += (
+            f"; {held_cluster} background card(s) held back by the "
+            "per-cluster cap"
         )
     return text
 

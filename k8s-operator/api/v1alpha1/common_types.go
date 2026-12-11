@@ -1068,14 +1068,14 @@ type TuningSpec struct {
 	// every worker it spawns — platform and cluster alike — draws on the same model
 	// quota. Setting it to 1 serialises all delegated work.
 	//
-	// One slot is guaranteed to each class of card. At 2 or more, background work (event
-	// triage and cron report relays) may hold every slot but one, so a question asked in
-	// chat starts at once even while triage runs, and user cards may hold every slot but
-	// one, so a door's fan-out cannot silence alerts. The slots between go to whoever is
-	// first, user cards sorting first; at 2 each class gets one. At 1 nothing is held: a
-	// user card still goes ahead of waiting triage but waits for the running card. When
-	// every slot is busy the gateway logs "kanban dispatcher saturated", and a user card
-	// left waiting is told in its thread that it is queued.
+	// One slot is guaranteed to each class of card at 2–3, and at 4 or more background
+	// work (event triage and cron report relays) is capped at half the slots (rounded
+	// down, e.g. 3 of 6 at the default cap) with at most 2 concurrent background cards
+	// per cluster, reserving the remaining slots for interactive user requests while
+	// user cards may hold every slot but one so a door's fan-out cannot silence alerts.
+	// At 1 nothing is held: a user card still goes ahead of waiting triage but waits for
+	// the running card. When every slot is busy the gateway logs "kanban dispatcher
+	// saturated", and a user card left waiting is told in its thread that it is queued.
 	//
 	// Unset means 6, the operator's default — not Hermes' own behaviour, which does not
 	// cap concurrency at all. The default exists because a worker is a full agent process

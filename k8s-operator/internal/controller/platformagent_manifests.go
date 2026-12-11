@@ -1355,8 +1355,10 @@ const clusterProfileClassKey = "profileclass-cluster" + profileOverlaySuffix
 // existing volume: the image template reaches it only for keys it is missing (step 2d's
 // fill-only back-fill), so a volume seeded at 2 kept 2 after this constant became 6.
 //
-// One slot of the cap is guaranteed to each class of card, user and background
-// (deploy/docker/patches/kanban_priority.py), and the four between are shared. A worker
+// At 4 or more slots, background work is capped at half the slots (3 of 6 at the
+// default cap, at most 2 per cluster; deploy/docker/patches/kanban_priority.py) so
+// interactive user cards keep dedicated headroom while one slot stays available for
+// background triage. A worker
 // measured about 430 MiB, so six are about 2.6 GiB over the 1.8 GiB idle set, under the
 // gateway's 8Gi limit (resolveResources), with room for waiting coordinators, which stay
 // resident without holding a slot. The credential proxy's 2Gi default admits ten

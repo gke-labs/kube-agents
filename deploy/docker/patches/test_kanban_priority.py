@@ -648,7 +648,8 @@ class ReservedSlotTest(unittest.TestCase):
         b.card("other1", assignee="cluster-other")
         spawned, res = b.tick(cap=6)
         self.assertEqual(spawned, ["noisy1", "noisy2", "other1"])
-        self.assertEqual(res.skipped_reserved, ["noisy3"])
+        self.assertEqual(res.skipped_reserved, [])
+        self.assertEqual(res.skipped_cluster_cap, ["noisy3"])
 
     def test_already_running_cluster_cards_hold_back_third_and_allow_other_cluster(self):
         b = Board(self)
@@ -662,7 +663,8 @@ class ReservedSlotTest(unittest.TestCase):
         )
         spawned, res = b.tick(cap=6)
         self.assertEqual(spawned, ["other1"])
-        self.assertEqual(res.skipped_reserved, ["noisy3"])
+        self.assertEqual(res.skipped_reserved, [])
+        self.assertEqual(res.skipped_cluster_cap, ["noisy3"])
 
     def test_waiting_coordinator_is_discounted_from_per_cluster_count(self):
         b = Board(self)
