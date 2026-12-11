@@ -181,6 +181,17 @@
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_cache_control_strip_callback.proxy_handler_instance" }}
 {{- /*
+  The Gemma batch-hint hook runs on every install too: it appends a short
+  parallel read-only batching instruction to tool-bearing requests bound for
+  a Gemma model, and leaves Gemini, Claude, OpenAI, and tool-free requests as
+  sent.
+*/}}
+{{- $gemmaBatchHintSource := .Files.Get "files/litellm_gemma_batch_hint_callback.py" }}
+{{- if empty $gemmaBatchHintSource }}
+{{- fail "the chart's files/litellm_gemma_batch_hint_callback.py is missing" }}
+{{- end }}
+{{- $callbackList = append $callbackList "litellm_gemma_batch_hint_callback.proxy_handler_instance" }}
+{{- /*
   The caller-auth hook, which general_settings.custom_auth names (the config
   helper in _helpers.tpl). Not a callback: LiteLLM awaits it on every
   authenticated route. Its docstring says what it admits and why no raw key
@@ -302,8 +313,8 @@
 {{- $fallback := .Values.litellm.fallback | default dict }}
 {{- $config := include "kube-agents.litellmConfig" (merge (dict "provider" $provider "model" $model "callbacks" $callbacks "maxTokens" .Values.litellm.maxTokens "reasoningEffort" .Values.litellm.reasoningEffort "dropParams" .Values.litellm.dropParams "fallback" $fallback "timeoutSeconds" $fallback.timeoutSeconds "numRetries" $fallback.numRetries "retryAfterSeconds" $fallback.retryAfterSeconds "budget" .Values.litellm.budget "replicas" .Values.litellm.replicaCount) $configEndpoint) }}
 {{- /*
-  Every key the ConfigMap carries feeds the checksum: the thinking-replay
-  and cache-marker hooks, the caller-auth hook, the rule file, the two redaction modules, the OAuth2
+  Every key the ConfigMap carries feeds the checksum: the thinking-replay,
+  cache-marker, and Gemma batch-hint hooks, the caller-auth hook, the rule file, the two redaction modules, the OAuth2
   hook, the session-affinity hook and the optional trace logger are subPath
   mounts too, so an edit to any of them has to roll the pods the same way an
   edit to config.yaml does. With redaction or trace logging off their extras
@@ -311,7 +322,7 @@
   while those hooks are not shipped. The slot count reaches the pod as an env
   var, which rolls it by itself.
 */}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
+{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $gemmaBatchHintSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
 {{- /*
   The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
   is). On, it and the LiteLLM pods are told apart by one label key with two
@@ -337,6 +348,8 @@ data:
     {{- $thinkingReplaySource | nindent 4 }}
   litellm_cache_control_strip_callback.py: |
     {{- $cacheControlStripSource | nindent 4 }}
+  litellm_gemma_batch_hint_callback.py: |
+    {{- $gemmaBatchHintSource | nindent 4 }}
   litellm_caller_auth.py: |
     {{- $callerAuthSource | nindent 4 }}
   {{- if $redactionEnabled }}
@@ -729,6 +742,9 @@ spec:
             - name: config-volume
               mountPath: /app/litellm_cache_control_strip_callback.py
               subPath: litellm_cache_control_strip_callback.py
+            - name: config-volume
+              mountPath: /app/litellm_gemma_batch_hint_callback.py
+              subPath: litellm_gemma_batch_hint_callback.py
             - name: config-volume
               mountPath: /app/litellm_caller_auth.py
               subPath: litellm_caller_auth.py

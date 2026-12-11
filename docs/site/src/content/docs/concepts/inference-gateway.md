@@ -176,6 +176,7 @@ litellm_settings:
       "prometheus",
       "litellm_thinking_replay_callback.proxy_handler_instance",
       "litellm_cache_control_strip_callback.proxy_handler_instance",
+      "litellm_gemma_batch_hint_callback.proxy_handler_instance",
     ]
 router_settings:
   fallbacks:
@@ -263,6 +264,16 @@ model_list:
 LiteLLM maps it to `includeThoughts` alone, with no `thinkingLevel` or `thinkingBudget`, so the model thinks as deeply as it did before and its thought summaries come back as `reasoning_content` beside the answer. The agent keeps them out of its replies. The agent's API answers with the reply text alone, and the Slack and Google Chat gateways never display reasoning. The agent image never uses the reasoning as a reply, which the harness would otherwise do for a turn that ends with reasoning and no answer, or a safety refusal that gives no explanation. `/reasoning show` answers that display is turned off, and a `show_reasoning` setting in the agent's config has no effect.
 
 No other model gets the key. LiteLLM refuses it on a model it does not treat as a reasoning model, such as `gemini-2.0-flash`, and on Claude it would turn thinking on. Setting `litellm.reasoningEffort` replaces it: LiteLLM asks for the thoughts with that value too, and refuses the two together on Gemini 3.x. A request that names its own `reasoning_effort` overrides it the same way. The kustomize dev copy does not render the key.
+
+### Gemma tool-call batching
+
+Gemma models tend to run independent read-only diagnostic commands one turn at a time and continue inspecting after the root cause is already confirmed. Because the agent calls `model-default` without knowing which model sits behind the alias, the chart loads a pre-call hook (`litellm_gemma_batch_hint_callback.proxy_handler_instance`). When the router resolves an alias exclusively to a Gemma model, the hook appends this instruction to the system prompt of shell-tool requests:
+
+> Batch independent read-only kubectl/gcloud commands in parallel and stop once the root cause is confirmed.
+
+Matching checks `gemma*` case-insensitively on the final `/`-separated path segment, so publisher-prefixed names such as `google/gemma-3-27b-it` and `publishers/google/models/gemma-3-27b-it` match too. The hook supports OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and Gemini `generateContent` (`core-agent`) requests, and fires only when a shell tool (`terminal`, `bash`, `shell`, `run_command`, `run_shell_command`, `execute_command`, or `exec`) is declared.
+
+Requests bound for Gemini, Claude, OpenAI, or any mixed deployment group are left as sent. Non-shell callers (such as the front-door Planning Agent), tool-free probes, classifiers, embeddings, and requests whose system instructions or opening user turn already carry the hint are skipped as well. Operators serving a custom Gemma checkpoint under a different alias prefix can set `LITELLM_GEMMA_MODEL_PREFIXES` as a comma-separated list. The gateway log records each modified request as `kube_agents.litellm_gemma_batch_hint INFO gemma batch hint: injected parallel read-only hint for '<alias>'`. The kustomize dev copy does not load it.
 
 ### Replayed thinking on Gemini
 
