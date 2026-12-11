@@ -420,10 +420,8 @@ readonly REPLAY_LANE_COMMIT_SOURCE_MAIN="main"
 # builds by commit (--night-out), so the lane's report grades each case against
 # the night that ran the commit it replays (--newest-night).
 readonly REPLAY_LANE_NEWEST_NIGHT_FILE="newest-night.json"
-# The commit passed to fetch_cache.py --ancestor-of: the checkout. On a
-# recording commit the fetch takes it too, so the night prefer_anchor()
-# anchors on is the one --print-commit chose; the report-only anchor check
-# (_replay_lane_check_ancestor_anchor) passes it either way.
+# The commit the lane's report-only anchor check (_replay_lane_check_ancestor_anchor)
+# passes to fetch_cache.py --ancestor-of: the checkout.
 readonly REPLAY_LANE_ANCESTOR_REF="HEAD"
 # The variable the chart stamps the mode into, read back the same way: the
 # deploy decides the mode once, and the eval's collector runs in that mode.
@@ -1540,7 +1538,6 @@ prepare_replay_lane_cache() {
   resolve_replay_shadow || return 1
   [ "${REPLAY_SHADOW_MODE}" = "${REPLAY_MODE_REPLAY}" ] || return 0
   local namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}" deployed work
-  local -a ancestor=()
   deployed="$(_replay_shadow_deployed_mode "${namespace}")" || deployed="${REPLAY_SHADOW_MODE_UNREADABLE}"
   if [ "${deployed}" != "${REPLAY_MODE_REPLAY}" ]; then
     echo "ERROR: the replay lane needs the proxy installed in replay mode; ${REPLAY_SHADOW_DEPLOYMENT} reads '${deployed}'." >&2
@@ -1552,15 +1549,10 @@ prepare_replay_lane_cache() {
   REPLAY_LANE_NIGHTLY_RUNS="${work}/nightly-runs.json"
   REPLAY_LANE_NEWEST_NIGHT="${work}/${REPLAY_LANE_NEWEST_NIGHT_FILE}"
   mkdir -p "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}" || return 1
-  # On the commit --print-commit chose, anchor on the night it chose (the
-  # newest on that commit or an ancestor); a lane on main keeps the newest night.
-  if [ "${REPLAY_LANE_COMMIT_SOURCE:-}" = "${REPLAY_LANE_COMMIT_SOURCE_RECORDING}" ]; then
-    ancestor=(--ancestor-of "${REPLAY_LANE_ANCESTOR_REF}" --repo "${REPLAY_CHECKOUT_DIR:-${PWD}}")
-  fi
   if ! python3 "${REPLAY_CACHE_FETCH_SCRIPT}" --bucket "${REPLAY_CACHE_BUCKET}" --dest "${REPLAY_LANE_SEED_DIR}" \
     --runs-out "${REPLAY_LANE_NIGHTLY_RUNS}" --night-out "${REPLAY_LANE_NEWEST_NIGHT}" --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" \
     --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}" \
-    --forge "${EVAL_FORGE:-}" ${ancestor[@]+"${ancestor[@]}"} \
+    --forge "${EVAL_FORGE:-}" \
     < /dev/null; then
     echo "ERROR: the replay lane found nothing to replay in gs://${REPLAY_CACHE_BUCKET} from the last ${REPLAY_LANE_CACHE_MAX_AGE_HOURS}h of nightlies at this checkout's normalizer version, refused what it found, or could not list it (the summary line above says which, by its error class)." >&2
     return 1

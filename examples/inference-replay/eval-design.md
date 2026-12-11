@@ -843,8 +843,8 @@ The lane loads only answers that a graded run of a night inside its 30-hour wind
 (older-layout answers aside). A night's record lists the answers its graded runs gave, so an older
 object that a later night only found already in the bucket never comes in on that night's record.
 The record also counts how many requests from graded runs got each answer, and the lane adds the
-counts of the nights in its window, except that a night missing a conversation root the anchor
-night has (a prompt changed between them) gives, at a key the anchor produced, only the answers the
+counts of the nights in its window, except that a night that ran most of the anchor night's shards
+but lacks a conversation root the anchor night has (a prompt changed between them) gives, at a key the anchor produced, only the answers the
 anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
 
 ### Prompts change often

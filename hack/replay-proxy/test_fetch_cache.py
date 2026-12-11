@@ -1338,6 +1338,8 @@ WORKER_ROOT = "3" * 64 + "-" + "4" * 16
 CHANGED_WORKER_ROOT = "5" * 64 + "-" + "6" * 16
 # Comfortably above the rare-root threshold.
 MANY = FC.ROOT_MIN_COUNT + 10
+# Each extra shard of a multi-shard night gives its own key from here (PreferAnchorTest.shards).
+SHARD_KEY = 100
 OLDER, ANCHOR = "100", "101"
 
 
@@ -1356,14 +1358,20 @@ class PreferAnchorTest(unittest.TestCase):
         self.objects(VERSION, *names)
         return names
 
-    def night(self, build, created, counts, roots):
+    def night(self, build, created, counts, roots, job=None):
         """One night's build: `counts` maps a key to {answer: count}; `roots` its root counts, or None for none."""
         names = [f"alts/{fp(k)}-{fp(a)}.json" for k, answers in counts.items() for a in answers]
         self.objects(VERSION, *names)
-        self.record(build, 1, {VERSION: names}, created=created,
+        self.record(build, 1, {VERSION: names}, created=created, job=job or self.NEXT_GITHUB,
                     produced={VERSION: {fp(k): sorted(fp(a) for a in answers) for k, answers in counts.items()}},
                     counts={VERSION: {fp(k): {fp(a): c for a, c in answers.items()} for k, answers in counts.items()}},
                     roots=None if roots is None else {VERSION: roots})
+
+    def shards(self, builds, created, jobs, counts, roots):
+        """A night of one build per job: the first gives `counts` and `roots`, each other its own key and no root."""
+        for i, (build, job) in enumerate(zip(builds, jobs)):
+            self.night(build, created + i, counts if i == 0 else {SHARD_KEY + i: {SHARD_KEY + i: 1}},
+                       roots if i == 0 else {}, job=dict(self.NEXT_GITHUB, name=job))
 
     def arrived(self, key):
         try:
@@ -1473,6 +1481,48 @@ class PreferAnchorTest(unittest.TestCase):
         rule = result.night_rules[0]
         self.assertEqual((rule.roots_only_anchor, rule.roots_only_night), (0, 1), "reported, not decisive")
 
+    # The anchor's four shards; only the first ran the worker whose root the others lack.
+    ANCHOR_SHARDS = ("201", "202", "203", "204")
+    JOBS = ("shard-a", "shard-b", "shard-c", "shard-d")
+
+    def test_a_one_shard_rerun_newer_than_the_anchor_is_not_compared(self):
+        # A rerun of shard-b lacks the root of the worker only shard-a ran: one
+        # shard of four says nothing about a prompt change, so it pools.
+        self.shards(self.ANCHOR_SHARDS, NOW - 8 * HOUR, self.JOBS, self.NEWEST, {FRONT_ROOT: MANY, WORKER_ROOT: MANY})
+        self.night("210", NOW, {1: {8: 5}}, {FRONT_ROOT: MANY}, job=dict(self.NEXT_GITHUB, name=self.JOBS[1]))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.night_builds, list(self.ANCHOR_SHARDS))
+        self.assertEqual(self.rules(result), {("210",): FC.NIGHT_UNCOMPARED})
+        self.assertEqual(self.arrived(1), [7, 8])
+        self.assertEqual(result.skipped, {})
+
+    def test_an_older_night_with_half_its_shards_aged_out_is_not_compared(self):
+        self.shards(self.ANCHOR_SHARDS, NOW, self.JOBS, self.NEWEST, {FRONT_ROOT: MANY, WORKER_ROOT: MANY})
+        self.shards(("101", "102"), NOW - 24 * HOUR, self.JOBS[2:], self.SHARED, {FRONT_ROOT: MANY})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.rules(result), {("101", "102"): FC.NIGHT_UNCOMPARED})
+        self.assertEqual(self.arrived(1), [7, 8])
+
+    def test_coverage_is_of_the_anchors_jobs_not_the_windows(self):
+        # The older night ran three of the window's five jobs but one of the anchor's three.
+        self.shards(self.ANCHOR_SHARDS[:3], NOW, self.JOBS[:3], self.NEWEST, {FRONT_ROOT: MANY, WORKER_ROOT: MANY})
+        self.shards(("101", "102", "103"), NOW - 24 * HOUR, ("shard-a", "shard-d", "shard-e"), self.SHARED,
+                    {FRONT_ROOT: MANY})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.night_builds, list(self.ANCHOR_SHARDS[:3]))
+        self.assertEqual(self.rules(result), {("101", "102", "103"): FC.NIGHT_UNCOMPARED})
+
+    def test_an_older_night_of_most_shards_lacking_an_anchor_root_prefers_the_anchor(self):
+        for kept in (4, 3):
+            with self.subTest(shards=kept):
+                self.setUp()
+                self.shards(self.ANCHOR_SHARDS, NOW, self.JOBS, self.NEWEST, {FRONT_ROOT: MANY, WORKER_ROOT: MANY})
+                older = ("101", "102", "103", "104")[:kept]
+                self.shards(older, NOW - 24 * HOUR, self.JOBS[4 - kept:], self.SHARED, {FRONT_ROOT: MANY})
+                result = self.fetcher().fetch(self.dest)
+                self.assertEqual(self.rules(result), {older: FC.NIGHT_ANCHOR_PREFERRED})
+                self.assertEqual(self.arrived(1), [7])
+
     def test_a_key_whose_anchor_answer_never_arrives_gets_the_differing_nights_back(self):
         # The anchor's only answer at key 1 is gone from the bucket (lifecycle,
         # a failed copy): the alternates the rule left out there are restored
@@ -1486,6 +1536,18 @@ class PreferAnchorTest(unittest.TestCase):
         self.assertEqual(self.weights(fp(1)), {fp(8): 5, fp(12): 2})
         self.assertEqual(self.arrived(2), [9], "a key whose anchor answer arrived keeps the rule")
         self.assertEqual((result.restored, result.skipped, result.night_rules[0].left_out), (2, {}, 0))
+        self.assertEqual((result.objects, result.downloaded), (4, 3), "the restored alternates count as objects")
+
+    def test_a_restored_alternate_left_out_for_room_is_counted_once(self):
+        # The anchor's answer is gone and no room is left: the restored 8 arrives
+        # and is removed for room, so it leaves `skipped` and counts as removed.
+        self.night(OLDER, NOW - 24 * HOUR, {1: {7: 3, 8: 5}}, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, self.NEWEST, {CHANGED_WORKER_ROOT: MANY})
+        os.remove(os.path.join(self.bucket.root, "replay-cache", VERSION, f"alts/{fp(1)}-{fp(7)}.json"))
+        result = self.fetcher(max_bytes=1).fetch(self.dest)
+        self.assertEqual(self.arrived(1), [])
+        self.assertEqual((result.restored, result.skipped, result.removed), (0, {}, {"alts": 1}))
+        self.assertEqual((result.objects, result.downloaded, result.night_rules[0].left_out), (2, 0, 0))
 
     def test_a_key_with_a_pooling_nights_answer_restores_nothing(self):
         # The anchor's answer is gone, but a night that pools with it gave 8: the key has an answer.

@@ -1220,8 +1220,6 @@ class PrepareLaneCacheTest(_LifecycleBase):
                 for flag in ("--bucket", "--max-age-hours", "--forge"):
                     self.assertEqual(pairs(check).get(flag), pairs(fetch)[flag], f"{flag}: the records the fetch read")
                 self.assertEqual((pairs(check).get("--ancestor-of"), pairs(check).get("--repo")), ("HEAD", str(_ROOT)))
-                self.assertEqual((pairs(fetch).get("--ancestor-of"), pairs(fetch).get("--repo")), ("HEAD", str(_ROOT)),
-                                 "on a recording commit the fetch anchors where --print-commit did")
                 self.assertNotIn("--dest", check, "report-only: it downloads no cache")
                 self.assertEqual(f"agrees with the checkout: {head}" in proc.stdout, agrees, proc.stdout)
                 self.assertEqual("WARNING: the ancestor anchor" in proc.stderr, not agrees, proc.stderr)
@@ -1234,7 +1232,6 @@ class PrepareLaneCacheTest(_LifecycleBase):
                                             REPLAY_CHECKOUT_DIR=str(_ROOT), REPLAY_LANE_COMMIT_SOURCE=source)
                 self.assertIn("seed rc=0", proc.stdout, proc.stderr)
                 self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
-                self.assertNotIn("--ancestor-of", calls[0], "a lane on main anchors on the newest night")
                 self.assertIn("the ancestor anchor check does not apply", proc.stdout)
                 self.assertNotIn("WARNING: the ancestor anchor", proc.stderr)
 
