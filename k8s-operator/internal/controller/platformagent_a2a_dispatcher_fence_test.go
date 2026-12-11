@@ -67,9 +67,11 @@ func TestTheDispatcherFenceIsKeptOnTheRefusalPath(t *testing.T) {
 
 // TestTheDispatcherFenceIsAppliedOncePerPass counts the server-side applies
 // of the dispatcher's fence and Deployment across reconcileA2A: the pass that
-// first renders the dispatcher, then a pass over the running install. Each
-// applies the fence exactly once, ahead of the Deployment, as the gateway's
-// fence is (TestTheA2AGatewayFenceIsAppliedOncePerPass).
+// first renders the dispatcher (theCalloutIsServing's, with no Deployment
+// beforehand, so the render writes the fence itself), then passes over the
+// running install (the fences pass writes it). Each applies the fence exactly
+// once, ahead of the Deployment, as the gateway's fence is
+// (TestTheA2AGatewayFenceIsAppliedOncePerPass).
 func TestTheDispatcherFenceIsAppliedOncePerPass(t *testing.T) {
 	withDispatcher(t)
 	t.Setenv(a2aInjectBackendEnvVar, "")
@@ -99,10 +101,19 @@ func TestTheDispatcherFenceIsAppliedOncePerPass(t *testing.T) {
 		WithInterceptorFuncs(funcs).
 		Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	theCalloutIsServing(t, ctx, cl, r, agent)
-
 	want := []string{"fence", "deployment"}
-	for _, pass := range []string{"first render", "running install"} {
+
+	// The first render: no dispatcher Deployment exists yet, so the fences
+	// pass applies no fence and the render writes it ahead of the Deployment.
+	if err := cl.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("precondition: the dispatcher Deployment exists before the first render (err=%v)", err)
+	}
+	theCalloutIsServing(t, ctx, cl, r, agent)
+	if !reflect.DeepEqual(applies, want) {
+		t.Errorf("first render: dispatcher applies in order %v, want %v (the render's fence, ahead of the Deployment)", applies, want)
+	}
+
+	for _, pass := range []string{"running install", "running install again"} {
 		applies = nil
 		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatalf("%s: reconcileA2A: %v", pass, err)
