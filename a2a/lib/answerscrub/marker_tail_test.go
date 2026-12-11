@@ -156,6 +156,9 @@ func TestScrubReadsLongTextAfterAMarkerInLinearTime(t *testing.T) {
 			return repeat("the token is [REDACTED]", "a-")(size) + "token='a1b2c3d4e5'"
 		}},
 		{"dashed keys after a marker", repeat("the token is [REDACTED]", "a1b2c3d4e5-token=")},
+		{"one long key that opens with its credential word", func(size int) string {
+			return repeat("the token is [REDACTED]token", "-a")(size) + "='a1b2c3d4e5'"
+		}},
 		{"markers in prose", repeat("", "the pod is [REDACTED] a1b2c3d4e5f6 ")},
 	}
 	for _, sh := range shapes {
@@ -266,5 +269,9 @@ func TestScrubCutsAGluedValueFromAKeyJoinedByADashOrADot(t *testing.T) {
 		"the token is [REDACTED]/db.password='" + v + "'":             "the token is [REDACTED]/db.password='[redacted]'",
 		"the token is [REDACTED]/db.a1b2c3d4e5f6g7-token='" + v + "'": "the token is [REDACTED]/db.a1b2c3d4e5f6g7-token='[redacted]'",
 		"the token is [REDACTED]tokenA1b2c3d4e5f6g7-path='" + v + "'": "the token is [REDACTED]tokenA1b2c3d4e5f6g7-path='[redacted]'",
+		"the token is [REDACTED]-" + w + "-token='" + v + "'":         "the token is [redacted]-token='[redacted]'",
+		"the token is [REDACTED]." + w + ".token='" + v + "'":         "the token is [redacted].token='[redacted]'",
+		"the token is [REDACTED]" + w + "-pwd: " + v:                  "the token is [redacted]-pwd: [redacted]",
+		"the token is [REDACTED]" + w + "-auth='" + v + "'":           "the token is [redacted]-auth='[redacted]'",
 	})
 }
