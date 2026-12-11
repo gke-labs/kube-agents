@@ -340,8 +340,10 @@ func noRepeatedKeys(data []byte) error {
 }
 
 // foldKey maps each rune of key to the least rune of its simple case
-// folding orbit, so two keys encoding/json matches to one field (it folds
-// case, including the long s and the Kelvin sign) map to one string.
+// folding orbit, as encoding/json's own fold of a field name does, so two
+// keys it matches to one field (the long s and the Kelvin sign included)
+// map to one string. TestTheRepeatedKeyFoldMatchesTheDecoders holds the two
+// together.
 func foldKey(key string) string {
 	return strings.Map(func(r rune) rune {
 		least := r

@@ -1202,6 +1202,41 @@ func TestADelegateRequestRefusesTrailingDataAndRepeatedKeys(t *testing.T) {
 	}
 }
 
+// foldKey makes two keys one exactly when encoding/json decodes them to one
+// field, for the runes whose case folding differs between Unicode's simple
+// folding and a plain upper or lower case: the long s, the Kelvin and
+// Angstrom signs, the dotted and dotless i, the final sigma and the Greek
+// theta symbol. A Go release that changed the decoder's fold would let a key
+// the decoder takes as a repeat past the repeated-key check, or refuse one it
+// doesn't; this fails first.
+func TestTheRepeatedKeyFoldMatchesTheDecoders(t *testing.T) {
+	type fields struct {
+		Script string `json:"script"`
+		Tasks  []any  `json:"tasks"`
+		Text   string `json:"text"`
+	}
+	odd := []rune{'\u017f', '\u212a', '\u212b', '\u0130', '\u0131', '\u03c2', '\u03d1', '\u00c5', '\u00e5', '\u03c3', '\u03b8'}
+	for _, field := range []string{"script", "tasks", "text"} {
+		for i := range field {
+			for _, r := range odd {
+				key := field[:i] + string(r) + field[i+1:]
+				raw, err := json.Marshal(map[string]string{key: "v"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dec := json.NewDecoder(strings.NewReader(string(raw)))
+				dec.DisallowUnknownFields()
+				var f fields
+				err = dec.Decode(&f)
+				decoded := err == nil || !strings.Contains(err.Error(), "unknown field")
+				if folded := foldKey(key) == foldKey(field); folded != decoded {
+					t.Errorf("%q against %q: the decoder takes it as the field: %v; foldKey: %v", key, field, decoded, folded)
+				}
+			}
+		}
+	}
+}
+
 // A batch as large as a valid one gets, every entry's text at the cap and
 // its parameters set, parses: the repeated-key walk reads a real payload
 // whole.
