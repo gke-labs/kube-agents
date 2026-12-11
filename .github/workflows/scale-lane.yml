@@ -292,9 +292,11 @@ jobs:
             exit 1
           fi
           echo "Sweep: ${sweep}; memory limit mode: ${limit_mode}; caller: ${caller}; profile: ${PROFILE}"
-          echo "sweep=${sweep}" >> "$GITHUB_OUTPUT"
-          echo "limit_mode=${limit_mode}" >> "$GITHUB_OUTPUT"
-          echo "caller=${caller}" >> "$GITHUB_OUTPUT"
+          {
+            echo "sweep=${sweep}"
+            echo "limit_mode=${limit_mode}"
+            echo "caller=${caller}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0

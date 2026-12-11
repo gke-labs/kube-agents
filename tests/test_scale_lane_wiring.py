@@ -1720,7 +1720,7 @@ class SaturationWiringTest(unittest.TestCase):
             resolve["run"],
         )
         self.assertIn('*) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE"; caller="$FULL_CALLER" ;;', resolve["run"])
-        self.assertIn('echo "caller=${caller}" >> "$GITHUB_OUTPUT"', resolve["run"])
+        self.assertIn('  echo "caller=${caller}"\n} >> "$GITHUB_OUTPUT"', resolve["run"])
         run = next(step for step in sweep["steps"] if _SATURATION.name in step.get("run", ""))
         self.assertEqual(run["env"]["SATURATION_SWEEP"], "${{ steps.sweep.outputs.sweep }}")
         self.assertEqual(run["env"]["SATURATION_MEMORY_LIMIT_MODE"], "${{ steps.sweep.outputs.limit_mode }}")
