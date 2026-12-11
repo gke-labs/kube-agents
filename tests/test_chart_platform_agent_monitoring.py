@@ -561,11 +561,14 @@ class MonitoringRenderTest(unittest.TestCase):
         self.assertIn(9095, ports)
         self.assertIn(9097, ports)
 
-        # Ingress rule 1: same-namespace agent API (8642/8643)
-        self.assertEqual(gw_np["spec"]["ingress"][1]["from"][0]["podSelector"], {})
-        ports_api = [p["port"] for p in gw_np["spec"]["ingress"][1]["ports"]]
-        self.assertIn(8642, ports_api)
-        self.assertIn(8643, ports_api)
+        # Ingress rule 1: the agent API door (8643), from the web console alone
+        self.assertEqual(
+            gw_np["spec"]["ingress"][1]["from"],
+            [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "web-console"}}}],
+        )
+        self.assertEqual([p["port"] for p in gw_np["spec"]["ingress"][1]["ports"]], [8643])
+        for rule in gw_np["spec"]["ingress"]:
+            self.assertNotIn(8642, [p["port"] for p in rule.get("ports", [])])
 
         # Ingress rule 2: operator poller on 9095/9097
         self.assertEqual(
@@ -684,6 +687,58 @@ class MonitoringRenderTest(unittest.TestCase):
         self.assertIn(f"{_AGENT}-a2a-mon-netpol", netpols)
         gw_np = netpols[f"{_AGENT}-gw-mon-netpol"]
         self.assertEqual(len(gw_np["spec"]["ingress"]), 4)
+
+    def test_the_agent_api_clients_value_widens_the_door_rule_alone(self):
+        proc = subprocess.run(
+            [
+                "helm", "template", "test-release", str(_CHART),
+                *_REQUIRED, *_ON_PROMETHEUS,
+                "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+                "--set-json", 'platformAgent.networkPolicy={"agentAPIClients":[{"podLabels":{"app":"my-client"}}]}',
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        docs = [d for d in yaml.safe_load_all(proc.stdout) if isinstance(d, dict)]
+        gw_np = next(d for d in docs if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == f"{_AGENT}-gw-mon-netpol")
+        self.assertEqual(
+            gw_np["spec"]["ingress"][1]["from"],
+            [
+                {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "web-console"}}},
+                {"podSelector": {"matchLabels": {"app": "my-client"}}},
+            ],
+        )
+        self.assertEqual([p["port"] for p in gw_np["spec"]["ingress"][1]["ports"]], [8643])
+        cr = next(d for d in docs if d.get("kind") == "PlatformAgent")
+        self.assertEqual(cr["spec"]["networkPolicy"]["agentAPIClients"], [{"podLabels": {"app": "my-client"}}])
+
+    def test_agent_api_clients_are_guarded_against_an_older_crd(self):
+        # helm upgrade leaves CRDs alone; against one without the field the API
+        # server prunes the entries and the operator narrows the door without
+        # them. `lookup` is empty under helm template, so pin the guard as text.
+        cr = (_CHART / "templates" / "platform-agent-cr.yaml").read_text(encoding="utf-8")
+        self.assertIn(
+            '{{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.networkPolicy.agentAPIClients" '
+            '"path" (list "networkPolicy") "field" "agentAPIClients") }}',
+            cr,
+        )
+
+    def test_an_agent_api_client_without_labels_fails_the_render(self):
+        # Rendered, any of these is an empty pod selector: every pod in the
+        # namespace admitted to the agent API.
+        for entry in ('{"podLabels":{}}', '{"podLabels":null}', '{"podLabel":{"app":"x"}}', '"app=x"'):
+            with self.subTest(entry=entry):
+                proc = subprocess.run(
+                    [
+                        "helm", "template", "test-release", str(_CHART),
+                        *_REQUIRED, *_ON_PROMETHEUS,
+                        "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+                        "--set-json", f'platformAgent.networkPolicy={{"agentAPIClients":[{entry}]}}',
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stdout[-500:])
+                self.assertIn("non-empty podLabels", proc.stderr)
 
     def test_monitoring_scraper_namespace_pattern_validation(self):
         # Valid DNS-1123 labels succeed

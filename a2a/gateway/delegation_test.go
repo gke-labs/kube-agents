@@ -453,17 +453,18 @@ func TestADelegateIsIgnoredAndLogged(t *testing.T) {
 			rule: ruleDelegationMalformed},
 		// Decoded strictly: a key the request shape doesn't name is
 		// malformed, never dropped, so a field this gateway doesn't know
-		// (a script ref, say) can't be stripped into a model child.
+		// can't be stripped into a model child. The key is one no shape
+		// names: a script with text is malformed on its own.
 		{name: "an unknown key",
 			art: func(t *testing.T) lib.Artifact {
 				return lib.Artifact{Name: lib.ArtifactDelegate, Parts: []lib.Part{{Kind: "data",
-					Data: json.RawMessage(`{"addressee":"platform","text":"x","script":"stall-scan"}`)}}}
+					Data: json.RawMessage(`{"addressee":"platform","text":"x","priority":"high"}`)}}}
 			},
 			rule: ruleDelegationMalformed},
 		{name: "an unknown key in a batch entry",
 			art: func(t *testing.T) lib.Artifact {
 				return lib.Artifact{Name: lib.ArtifactDelegate, Parts: []lib.Part{{Kind: "data",
-					Data: json.RawMessage(`{"tasks":[{"addressee":"platform","text":"x","script":"stall-scan"}]}`)}}}
+					Data: json.RawMessage(`{"tasks":[{"addressee":"platform","text":"x","priority":"high"}]}`)}}}
 			},
 			rule: ruleDelegationMalformed},
 		{name: "two parts",

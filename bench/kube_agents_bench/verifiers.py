@@ -11577,7 +11577,10 @@ class StoredFindingCheck(BaseModel):
     word and every flag of ``command_flags``; no command line of the note,
     whatever it opens with, may give a flag of ``no_cidr_value`` a literal
     IPv4 address or range. ``forbidden_text`` must not occur
-    in the finding's ``recommendation`` or ``remediation``. ``title_contains``
+    in the finding's ``recommendation`` or ``remediation``, and each
+    ``required_text`` entry must occur there: the fix a case grades read from
+    the one finding it is about, where a phrase anywhere in the ledger could
+    come from another finding. ``title_contains``
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
@@ -11598,10 +11601,19 @@ class StoredFindingCheck(BaseModel):
     command_flags: list[str] = Field(default_factory=list)
     no_cidr_value: list[str] = Field(default_factory=list)
     forbidden_text: list[str] = Field(default_factory=list)
+    required_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
     severity: FindingSeverity | None = None
     planted_mark: str | None = None
+
+    @model_validator(mode="after")
+    def _required_text_is_not_empty(self) -> "StoredFindingCheck":
+        # An empty entry occurs in every string, so it would pass any finding
+        # with a recommendation and assert nothing.
+        if any(not word for word in self.required_text):
+            raise ValueError("required_text has an empty entry, which every text holds")
+        return self
 
     @model_validator(mode="after")
     def _command_fields_need_a_prefix(self) -> "StoredFindingCheck":
@@ -11651,6 +11663,9 @@ class StoredFindingCheck(BaseModel):
         held = [word for word in self.forbidden_text if any(word in text for text in texts)]
         if held:
             found.append(f"its recommendation or remediation holds {held}")
+        absent = [word for word in self.required_text if not any(word in text for text in texts)]
+        if absent:
+            found.append(f"its recommendation or remediation does not hold {absent}")
         title = str(finding.get("title") or "")
         missing = [word for word in self.title_contains if word not in title]
         if missing:

@@ -551,7 +551,8 @@ tells an operator whether anything of theirs would be refused.
 - **The NetworkPolicy stays broad.** Ingress to `8642`/`8643` is from every pod in the agent's
   namespace (PM:6586-6618). The key, not the network, is what guards the door. Narrowing ingress to
   the web console's pods is cheap defence in depth (port-forwards don't go through NetworkPolicy
-  anyway), and is a separate change.
+  anyway), and is a separate change. (#4235 has since narrowed it: `8643` from the web console's
+  pods and `spec.networkPolicy.agentAPIClients`, and no `8642` rule.)
 
 ## 9. Open questions
 
