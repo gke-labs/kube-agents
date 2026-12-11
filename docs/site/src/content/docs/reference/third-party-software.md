@@ -57,7 +57,7 @@ The Hermes agent files in `platform-agent` include JavaScript that the Hermes bu
 
 The three license files under `/opt` are where their projects put them. The user `hermes` owns the license of the `hermes-otel` plugin, and root owns the other two.
 
-The `kube-agents` directory holds a `README`, the license of kube-agents in `LICENSE`, and `third_party/`. `third_party/` has the license of each Go module in the binaries, and the license of Go itself. `platform-agent` and `credential-proxy` have binaries from two Go modules of this repository. They have one such set for each module: `/usr/share/licenses/kube-agents/k8s-operator/` and `/usr/share/licenses/kube-agents/a2a/`.
+The `kube-agents` directory holds a `README`, the license of kube-agents in `LICENSE`, and `third_party/`. `third_party/` has the license of each Go module in the binaries, and the license of Go itself. In `platform-agent`, `credential-proxy`, `a2a-worker`, `kube-proxy` and `k8s-api-proxy`, it also has the other license and notice files that are beside the license in the module: `NOTICE`, `PATENTS`, `AUTHORS` or a second license file. In the other images, it has the `NOTICE` file and no other such file. `platform-agent` and `credential-proxy` have binaries from two Go modules of this repository. They have one such set for each module: `/usr/share/licenses/kube-agents/k8s-operator/` and `/usr/share/licenses/kube-agents/a2a/`.
 
 The Google Cloud CLI packages in `credential-proxy` are Debian packages from Google. Each has a `copyright` file like the other packages in the package list.
 

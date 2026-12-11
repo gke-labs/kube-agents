@@ -619,6 +619,25 @@ MOCK_GO_LICENSES_LOG = "go-licenses.log"
 MOCK_GO_LICENSE_TEXT = "mock Go LICENSE\n"
 MOCK_GO_PATENTS_TEXT = "mock Go PATENTS\n"
 MOCK_DEPENDENCY_MODULE = "example.com/dependency"
+# The source of that module, in the directory of the mock go: `go list` names
+# it. Beside the LICENSE that the mock go-licenses saves, it holds a second
+# license file, notice files, and files that are not license files.
+MOCK_DEPENDENCY_SOURCE = "mock-module"
+MOCK_DEPENDENCY_LICENSE_FILES = {
+    "LICENSE.libyaml": "mock license of the code from another project\n",
+    "NOTICE": "mock NOTICE\n",
+    "PATENTS": "mock PATENTS\n",
+    "AUTHORS": "mock AUTHORS\n",
+    "COPYING.LESSER": "mock COPYING.LESSER\n",
+}
+MOCK_DEPENDENCY_OTHER_FILES = ("README.md", "license.go", "copyright_test.go", "licenses.json")
+# Read by the mock go-licenses: the directories under --save_path, separated
+# by spaces, that `save` writes the LICENSE to (default: MOCK_DEPENDENCY_MODULE),
+# as go-licenses names a library for the packages it has, not for its module.
+MOCK_LIBRARY_ENV = "MOCK_GO_LICENSES_LIBRARY"
+# Read by the mock go: the text of the LICENSE in the module's source
+# (default: the text the mock go-licenses saves).
+MOCK_SOURCE_LICENSE_ENV = "MOCK_GO_MODULE_LICENSE"
 
 
 def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_matching=None, fail_license_matching=None):
@@ -636,7 +655,11 @@ def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_m
     exists), and fail_license_matching, a pattern matched like
     fail_build_matching, makes the calls it matches report a license that is
     not allowed. `go env GOROOT` prints a directory holding a LICENSE and a
-    PATENTS file.
+    PATENTS file. `go list` prints MOCK_DEPENDENCY_MODULE and the directory of
+    its source, as notices.sh asks for them, and a blank line as a package of
+    the standard library gives; the source holds the LICENSE that `save`
+    writes for the platform, MOCK_DEPENDENCY_LICENSE_FILES and
+    MOCK_DEPENDENCY_OTHER_FILES.
     """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
@@ -647,6 +670,12 @@ def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_m
     goroot.mkdir(exist_ok=True)
     (goroot / "LICENSE").write_text(MOCK_GO_LICENSE_TEXT)
     (goroot / "PATENTS").write_text(MOCK_GO_PATENTS_TEXT)
+    module_source = bin_path / MOCK_DEPENDENCY_SOURCE
+    module_source.mkdir(exist_ok=True)
+    for name, text in MOCK_DEPENDENCY_LICENSE_FILES.items():
+        (module_source / name).write_text(text)
+    for name in MOCK_DEPENDENCY_OTHER_FILES:
+        (module_source / name).write_text("not a license file\n")
     build_exit = "exit 1" if fail_build else ""
     matching_exit = f'case "$GOOS/$GOARCH $*" in {fail_build_matching}) exit 1 ;; esac' if fail_build_matching else ""
     license_exit = (
@@ -667,8 +696,10 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$save_path" ] || exit 1
 if [ -e "$save_path" ]; then echo "mock go-licenses: $save_path already exists" >&2; exit 1; fi
-mkdir -p "$save_path/{MOCK_DEPENDENCY_MODULE}"
-printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "$save_path/{MOCK_DEPENDENCY_MODULE}/LICENSE"
+for library in ${{{MOCK_LIBRARY_ENV}:-{MOCK_DEPENDENCY_MODULE}}}; do
+  mkdir -p "$save_path/$library"
+  printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "$save_path/$library/LICENSE"
+done
 """
     )
     go_licenses_path.chmod(0o755)
@@ -676,6 +707,16 @@ printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "$save_path/{MOCK_
 echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go $@" >> "{log_path}"
 if [ "$1" = "env" ] && [ "$2" = "GOROOT" ]; then
   echo "{goroot}"
+  exit 0
+fi
+if [ "$1" = "list" ]; then
+  if [ -n "${{{MOCK_SOURCE_LICENSE_ENV}:-}}" ]; then
+    printf '%s\\n' "${MOCK_SOURCE_LICENSE_ENV}" > "{module_source}/LICENSE"
+  else
+    printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "{module_source}/LICENSE"
+  fi
+  echo
+  printf '%s\\t%s\\n' "{MOCK_DEPENDENCY_MODULE}" "{module_source}"
   exit 0
 fi
 # `go -C <dir> build`, as go-licenses is built from its own module.
