@@ -456,7 +456,7 @@ are not there: an install pulls them from GHCR, Docker Hub, Quay and another pro
 `third-party` entry of `images.json` into one private Artifact Registry repository, so that the
 same scanner reads them. The copies are for the scan only: no install pulls from that repository.
 
-The workflow starts when a release is published (the pins of that release), each Monday (the pins
+The workflow starts when a release is published (the pins of that release), each day (the pins
 of the newest release) and on a dispatch, which can name a branch or a tag of this repository in
 `inventory_ref`: `main` gives the pins of the next release. `read_scan_image_inventory.sh` reads
 the `images.json` of that ref. It refuses a pull request head and a bare commit, which can hold
@@ -472,7 +472,7 @@ is inside the first-party images, and the scan of those covers it.
 
 Artifact Analysis stops the updates of the findings of an image that nobody pushed or pulled for 30
 days. A copy of an image that is already there at the source's digest is one existence check, with
-no upload, so the run also reads the manifest of each destination back (`--read-back`). The weekly
+no upload, so the run also reads the manifest of each destination back (`--read-back`). The daily
 run is meant to keep each copy inside the 30 days this way. That is not verified: Artifact Analysis
 may not count a read of a manifest as a pull. `(stale)` on a copy's findings shows that it does not.
 

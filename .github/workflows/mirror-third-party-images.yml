@@ -29,9 +29,9 @@ name: Mirror Third-Party Images for Scanning
 # - `release`: `release-publish.yml` publishes the GitHub Release with the
 #   token of the release App, so the event starts this workflow with no step in
 #   the release workflow. The run copies the pins of that release.
-# - `schedule`: each week, the pins of the newest release. Artifact Analysis
+# - `schedule`: each day, the pins of the newest release. Artifact Analysis
 #   stops the updates of the findings of an image that nobody pushed or pulled
-#   for 30 days. The weekly read-back is meant to keep each copy inside that
+#   for 30 days. The daily read-back is meant to keep each copy inside that
 #   time. Not verified: Artifact Analysis may not count a read of a manifest as
 #   a pull. `(stale)` in the findings of a copy shows that it does not.
 # - `workflow_dispatch`: the pins of the newest release, or of `inventory_ref`
@@ -42,7 +42,7 @@ name: Mirror Third-Party Images for Scanning
 
 on:
   schedule:
-    - cron: "41 7 * * 1" # Mondays, before image-scan.yml's daily 08:23 run
+    - cron: "41 7 * * *" # each day, before image-scan.yml's 08:23 run
   release:
     types: [published]
   #checkov:skip=CKV_GHA_7:A hand-started copy can name the ref whose pins it copies
