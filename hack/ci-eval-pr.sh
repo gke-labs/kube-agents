@@ -230,10 +230,11 @@ readonly EVAL_SHAPE_FILE="shape.json"
 # results.json (harness.py, KUBE_AGENTS_EVAL_RUN_FILE), so a retried
 # repetition's attempt is told apart from the first in the replay proxy's log.
 readonly EVAL_RUN_TAG_FILE="eval_run.json"
-# Each call a kanban worker made to session_search or a memory tool, beside
-# results.json (harness.py, KUBE_AGENTS_WORKER_MEMORY_FILE), so a run whose
-# workers read what earlier runs left is visible (#1730). Recorded, never
-# scored: neither bench-gate nor the scorer reads it.
+# Each call a kanban worker made to session_search, a memory tool or the
+# decision-memory script, beside results.json (harness.py,
+# KUBE_AGENTS_WORKER_MEMORY_FILE), so a run whose workers read what earlier
+# runs left is visible (#1730). Recorded, never scored: neither bench-gate
+# nor the scorer reads it.
 readonly EVAL_WORKER_MEMORY_FILE="worker_memory_calls.json"
 # The record's status: what the harness writes for a run that did not succeed.
 readonly EVAL_NOT_RUN_STATUS="failed"

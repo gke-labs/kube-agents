@@ -16,9 +16,11 @@ Only the workers' calls are recorded: trajectory entries carrying an ``agent``
 tag (``worker_trajectory``). The front door's own memory reads are its
 sanctioned capability (``harness._FRONT_DOOR_NON_ACTION_TOOLS``) and are not
 part of the question. Besides the tools, a worker's shell call of the
-decision-memory skill's script (``decision_memory.py <subcommand>``), which
-reads and writes the install's Hindsight store, is recorded as the tool
-``decision_memory <subcommand>``.
+decision-memory skill's script (``decision_memory.py [flags] <subcommand>``,
+flags such as ``--repo <clone>`` first, as every documented invocation writes
+it), which reads and writes the install's Hindsight store, is recorded as the
+tool ``decision_memory <subcommand>``. The call is read as shell words, so
+quoted values and a ``bash -c`` string are read as the shell would.
 
 The record says whether the worker capture was whole. A capture that could
 not be read, was withheld, or stopped at its call cap leaves a
@@ -30,7 +32,9 @@ in a partial capture" rather than "none made".
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 from typing import Any
 
 from kube_agents_bench import worker_trajectory
@@ -48,8 +52,25 @@ MEMORY_TOOLS = frozenset(
         "memory_retain",
     }
 )
-#: The decision-memory skill's script run from a worker's shell, and its subcommand.
-_DECISION_MEMORY_RE = re.compile(r"decision_memory\.py\s+([a-z][a-z-]*)")
+#: The decision-memory skill's script's subcommands
+#: (agents/platform/skills/decision-memory/scripts/decision_memory.py, ``main``).
+DECISION_MEMORY_SUBCOMMANDS = ("validate", "index", "recall", "check", "why", "runbook", "from-outcome", "dream", "bootstrap")
+#: The script's file name, as a shell word's basename.
+DECISION_MEMORY_SCRIPT = "decision_memory.py"
+#: The script's top-level flags that take a value, and the one that takes none
+#: (``main``'s parser, before its subcommands).
+DECISION_MEMORY_VALUE_FLAGS = ("--repo", "--hindsight-url", "--bank", "--repo-id", "--llm-url", "--llm-model")
+DECISION_MEMORY_SWITCHES = ("--no-llm",)
+#: What runs a script: a Python interpreter by its basename.
+_PYTHON_RE = re.compile(r"python[0-9.]*\Z")
+#: Shell words that end one command and start the next.
+_SHELL_OPERATOR_RE = re.compile(r"[;&|()]+\Z")
+#: How deep a quoted command string (``bash -c "..."``) is read for the script.
+_NESTED_DEPTH = 2
+#: The tool a decision-memory call is recorded as: this prefix and its subcommand.
+DECISION_MEMORY_TOOL = "decision_memory"
+#: What a gap entry with no list of gaps is recorded as.
+UNNAMED_GAP = "unnamed gap"
 #: How much of a call's arguments the record keeps.
 ARGS_CHARS = 300
 #: The record's version.
@@ -70,6 +91,60 @@ def _args_text(entry: dict[str, Any]) -> str:
     return text[:ARGS_CHARS]
 
 
+def _argvs(text: str) -> list[list[str]]:
+    """The commands of a shell line as argvs, split at shell operators. A line
+    the shell reader can't take (an unclosed quote) is split on whitespace."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        words = text.split()
+    argvs: list[list[str]] = [[]]
+    for word in words:
+        if _SHELL_OPERATOR_RE.match(word):
+            argvs.append([])
+        else:
+            argvs[-1].append(word)
+    return [argv for argv in argvs if argv]
+
+
+def _subcommand_after(argv: list[str], at: int) -> str | None:
+    """The subcommand the script at ``argv[at]`` runs, past its top-level flags."""
+    i = at + 1
+    while i < len(argv):
+        word = argv[i]
+        if word == "--":
+            i += 1
+            break
+        if word in DECISION_MEMORY_VALUE_FLAGS:
+            i += 2
+        elif word.startswith("-"):
+            i += 1  # a switch, a flag=value, or a flag the parser would refuse
+        else:
+            break
+    if i < len(argv) and argv[i] in DECISION_MEMORY_SUBCOMMANDS:
+        return argv[i]
+    return None
+
+
+def _decision_memory_calls(text: str, depth: int = _NESTED_DEPTH) -> list[str]:
+    """The subcommands of each run of the script in a shell line: as the
+    command word, or after a Python interpreter, not as any word (``grep ...
+    decision_memory.py``). A word that holds a command line of its own
+    (``bash -c "..."``) is read too."""
+    found: list[str] = []
+    for argv in _argvs(text):
+        for at, word in enumerate(argv):
+            if os.path.basename(word) == DECISION_MEMORY_SCRIPT and (at == 0 or _PYTHON_RE.match(os.path.basename(argv[at - 1]))):
+                sub = _subcommand_after(argv, at)
+                if sub:
+                    found.append(sub)
+            elif depth > 1 and DECISION_MEMORY_SCRIPT in word and any(c.isspace() for c in word):
+                found.extend(_decision_memory_calls(word, depth - 1))
+    return found
+
+
 def _tools(entry: dict[str, Any], code_text: str | None) -> list[str]:
     """The memory tools an entry called: its own name, a ``tool_call``
     wrapper's wrapped names, or the decision-memory script in a shell call."""
@@ -79,8 +154,8 @@ def _tools(entry: dict[str, Any], code_text: str | None) -> list[str]:
     wrapped = sorted(worker_trajectory.wrapped_tool_names(entry) & MEMORY_TOOLS)
     if wrapped:
         return wrapped
-    if code_text:
-        return [f"decision_memory {sub}" for sub in dict.fromkeys(_DECISION_MEMORY_RE.findall(code_text))]
+    if code_text and DECISION_MEMORY_SCRIPT in code_text:
+        return [f"{DECISION_MEMORY_TOOL} {sub}" for sub in dict.fromkeys(_decision_memory_calls(code_text))]
     return []
 
 
@@ -130,7 +205,7 @@ def capture_gaps(trajectory: list[Any] | None) -> list[str]:
             if isinstance(listed, list):
                 gaps.extend(str(g) for g in listed)
             else:
-                gaps.append("unnamed gap")
+                gaps.append(UNNAMED_GAP)
     return gaps
 
 

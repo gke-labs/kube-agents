@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -103,7 +105,7 @@ def test_a_partial_capture_makes_the_record_incomplete(gap: str) -> None:
 
 def test_a_gap_entry_without_named_gaps_still_makes_it_incomplete() -> None:
     rec = worker_memory.record([{"name": worker_trajectory.GAP_ENTRY, "args": "odd"}])
-    assert rec["complete"] is False and rec["gaps"] == ["unnamed gap"]
+    assert rec["complete"] is False and rec["gaps"] == [worker_memory.UNNAMED_GAP]
 
 
 @pytest.mark.parametrize("sub", ["recall", "check", "why", "runbook", "index", "from-outcome"])
@@ -130,3 +132,96 @@ def test_entries_built_the_way_the_worker_capture_builds_them_are_read() -> None
     rows = worker_memory.calls([plain, wrapped])
     assert [(r["task"], r["tool"], r["status"]) for r in rows] == [("t_9", "session_search", "completed"), ("t_9", "memory", "called")]
     assert rows[0]["result_chars"] == 3
+
+
+_REPO = Path(__file__).resolve().parents[2]
+_SCRIPT = _REPO / "agents" / "platform" / "skills" / "decision-memory" / "scripts" / "decision_memory.py"
+
+
+def test_the_subcommands_are_the_scripts_own() -> None:
+    script = _SCRIPT.read_text(encoding="utf-8")
+    assert sorted(set(re.findall(r'sub\.add_parser\("([a-z-]+)"', script))) == sorted(worker_memory.DECISION_MEMORY_SUBCOMMANDS)
+
+
+@pytest.mark.parametrize(
+    ("command", "sub"),
+    [
+        ("python3 decision_memory.py --repo /work/gitops why clusters/a.yaml", "why"),
+        ("python3 decision_memory.py --repo=/work/gitops check --base origin/main", "check"),
+        ("python3 decision_memory.py --bank b --repo-id r --no-llm recall --query q", "recall"),
+        ("python3 decision_memory.py --no-llm index", "index"),
+        ("python3 decision_memory.py --repo /work/clone from-outcome outcome.json --write", "from-outcome"),
+    ],
+)
+def test_flags_before_the_subcommand_are_read_past(command: str, sub: str) -> None:
+    (call,) = worker_memory.calls([_worker("terminal", args={"command": command})])
+    assert call["tool"] == f"{worker_memory.DECISION_MEMORY_TOOL} {sub}"
+
+
+
+def test_the_flags_are_the_scripts_own() -> None:
+    """The top-level flags, read from ``main``'s parser before its subcommands."""
+    script = _SCRIPT.read_text(encoding="utf-8")
+    top = script[script.index("ap = argparse.ArgumentParser(") : script.index("sub = ap.add_subparsers(")]
+    flags = dict(re.findall(r'ap\.add_argument\("(--[a-z-]+)"(.*?)\)\n', top, re.DOTALL))
+    switches = {flag for flag, rest in flags.items() if 'action="store_true"' in rest}
+    assert sorted(switches) == sorted(worker_memory.DECISION_MEMORY_SWITCHES)
+    assert sorted(set(flags) - switches) == sorted(worker_memory.DECISION_MEMORY_VALUE_FLAGS)
+
+
+@pytest.mark.parametrize(
+    ("command", "sub"),
+    [
+        ('python3 "$HOME/my clone/decision_memory.py" --repo "/my repo" why p', "why"),
+        ("python3 decision_memory.py --repo '/my repo' why", "why"),
+        ('bash -c "python3 d/decision_memory.py --repo \\"/a b\\" why x"', "why"),
+        ('python3 decision_memory.py --repo x "why" p', "why"),
+        ("python3 decision_memory.py --repo x -- why p", "why"),
+        ("python3 decision_memory.py --bank recall why x", "why"),
+        ("python3 decision_memory.py --repo-id check index", "index"),
+        ("cd /work && python3 decision_memory.py --no-llm dream | tail -5", "dream"),
+        ("./decision_memory.py --repo x validate", "validate"),
+    ],
+)
+def test_the_call_is_read_as_the_shell_reads_it(command: str, sub: str) -> None:
+    (call,) = worker_memory.calls([_worker("terminal", args={"command": command})])
+    assert call["tool"] == f"{worker_memory.DECISION_MEMORY_TOOL} {sub}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'grep -n "check" decision_memory.py --color why',
+        "cat decision_memory.py why.txt",
+        "python3 decision_memory.py --repo x why.txt",
+        "python3 decision_memory.py --help",
+    ],
+)
+def test_a_call_that_does_not_run_a_subcommand_is_not_recorded(command: str) -> None:
+    assert worker_memory.calls([_worker("terminal", args={"command": command})]) == []
+
+
+def test_every_documented_invocation_is_recorded_as_its_subcommand() -> None:
+    """Each place the repository shows the script run with arguments records a row
+    for the subcommand it names."""
+    docs = [p for root in ("agents", "docs") for p in (_REPO / root).rglob("*.md")]
+    pattern = re.compile(r"decision_memory\.py((?: +[^`\n|]+)?)")
+    lines = []
+    for doc in docs:
+        for match in pattern.finditer(doc.read_text(encoding="utf-8")):
+            words = match.group(1).split()
+            subs = [w for w in words if not w.startswith(("-", "<", "[", '"', "'")) and w in worker_memory.DECISION_MEMORY_SUBCOMMANDS]
+            if subs:
+                lines.append((doc, "python3 decision_memory.py" + match.group(1), subs[0]))
+    assert len(lines) >= 11, lines
+    for doc, line, sub in lines:
+        rows = worker_memory.calls([_worker("terminal", args={"command": line.replace("<", "").replace(">", "")})])
+        assert [r["tool"] for r in rows] == [f"{worker_memory.DECISION_MEMORY_TOOL} {sub}"], (doc, line)
+
+def test_a_long_run_of_flags_with_no_subcommand_stays_cheap() -> None:
+    import time
+
+    started = time.monotonic()
+    worker_memory.calls([_worker("terminal", args={"command": "decision_memory.py " + "--a b " * 2000 + "-x " * 2000})])
+    assert time.monotonic() - started < 2.0
+
