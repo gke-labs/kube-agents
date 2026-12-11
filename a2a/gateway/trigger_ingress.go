@@ -778,17 +778,21 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 	if err != nil {
 		g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
 	}
-	expects := task.State == lib.StateCompleted && g.expectsStoredReport(rec, *ref)
+	// A run the gateway stopped (ref.Canceled) writes no record (relayTerminal:
+	// its stop is its record), so there is nothing to wait for: it answers at
+	// once, as any run did before the hold (#9145).
+	expects := task.State == lib.StateCompleted && !ref.Canceled && g.expectsStoredReport(rec, *ref)
 	if expects && (view == nil || view.Undecided) && g.triggerStatusHolds(endedAt) {
 		// The operator settles a run's outcome on the first terminal
 		// answer, and the relay's handling of the same terminal, which can
 		// come later, decides whether the record fails it: a record not
-		// yet written, or one a try wrote before it read the store (it
-		// went back untried with no time left), has not decided. So a run
-		// whose schedule stores its report answers not yet terminal until
-		// its record has decided, for triggerStatusHoldMax from the
-		// terminal at most; past that it answers as any run does, so a
-		// record that never decides still settles the run.
+		// yet written, or one a try that went back for want of time left
+		// (it read the store, but the next try reads it again), has not
+		// decided. So a run whose schedule stores its report answers not
+		// yet terminal until its record has decided, for
+		// triggerStatusHoldMax from the terminal at most; past that it
+		// answers as any run does, so a record that never decides still
+		// settles the run.
 		return lib.TriggerStatusReply{Found: true, State: lib.StateWorking}
 	}
 	if view != nil {

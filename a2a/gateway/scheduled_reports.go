@@ -727,9 +727,10 @@ func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID stri
 // Cause.
 type scheduledRunView struct {
 	Status, Reason, Cause string
-	// Undecided is a record a try wrote before it read the store: posting,
-	// no attempt made and no post started, as a try that went back for
-	// want of time leaves it. Its Cause is not yet the run's.
+	// Undecided is a record a try that went back for want of time left:
+	// posting, no attempt made and no post started. That try read the
+	// store, and its Cause may already be set, but the next try reads the
+	// store again and may change it, so the Cause is not yet the run's.
 	Undecided bool
 }
 
