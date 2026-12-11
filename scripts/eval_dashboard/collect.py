@@ -317,6 +317,8 @@ HEAD_SHA_CHARS = 7
 STARTED_REPOS_KEY = "repos"
 REPOS_SEGMENT_SEP = ","
 REPOS_REF_SEP = ":"
+# The validated-capabilities lane's record (validated_capabilities.py), with --validated-capabilities.
+VALIDATED_FIELD = "validated_capabilities"
 
 # The shape of a Prow presubmit build-directory glob,
 # gs://<bucket>/pr-logs/pull/<org_repo>/<pr or *>/<job>/*, from which the
@@ -2544,6 +2546,8 @@ def collect(
     lane_globs: dict[str, list[str]] | None = None,
     lane_nightly_prefixes: dict[str, list[str]] | None = None,
     slack_lane_prefix: str | None = None,
+    validated_capabilities: bool = False,
+    validated_runner=None,
 ) -> dict:
     # gh=None skips pr_merged resolution entirely (runs carry no key), which
     # keeps library callers and unit tests hermetic; the CLI passes its --gh
@@ -2958,6 +2962,17 @@ def collect(
     by_build = {o["build_id"]: o for o in known} | {o["build_id"]: o for o in fresh}
     if by_build:
         data["slack_overhead"] = sorted(by_build.values(), key=lambda o: int(o["build_id"]), reverse=True)[:SLACK_OVERHEAD_NIGHTS]
+    prior_validated = (prior_data or {}).get(VALIDATED_FIELD)
+    if validated_capabilities:
+        # Imported here: validated_capabilities reaches periodics, which imports this module.
+        try:
+            from . import validated_capabilities as validated
+        except ImportError:
+            import validated_capabilities as validated
+        runner = validated_runner or subprocess.run
+        data[VALIDATED_FIELD] = validated.collect_field(prior_validated, now_dt, repo_root, runner=runner)
+    elif isinstance(prior_validated, dict):
+        data[VALIDATED_FIELD] = prior_validated
     return data
 
 
@@ -3114,6 +3129,13 @@ def main(argv: list[str] | None = None) -> int:
         " job, on a watermark of their own",
     )
     parser.add_argument(
+        "--validated-capabilities",
+        action="store_true",
+        help=f"also read the newest GA release the validated-capabilities lane graded into {VALIDATED_FIELD}"
+        " (validated_capabilities.py; a full lane read only when a lane job's newest build changed)."
+        " Omitted: none read, and --merge-with's field is carried forward",
+    )
+    parser.add_argument(
         "--slack-lane-prefix",
         nargs="?",
         const=SLACK_LANE_PREFIX,
@@ -3229,6 +3251,7 @@ def main(argv: list[str] | None = None) -> int:
         and args.gitlab_nightly_prefix is None
         and not args.lane_pr_glob
         and not args.lane_nightly_prefix
+        and not args.validated_capabilities
     ):
         parser.error(
             "nothing to collect: pass --pr-glob, --gitlab-pr-glob, --gitlab-nightly-prefix,"
@@ -3237,7 +3260,7 @@ def main(argv: list[str] | None = None) -> int:
             " --nightly-main-c-prefix, --nightly-main-d-prefix, --nightly-main-e-prefix,"
             " --nightly-writers-b-prefix, --nightly-writers-c-prefix,"
             " --from-dir, --rc-glob,"
-            " --rc-from-dir and/or --merge-with"
+            " --rc-from-dir, --validated-capabilities and/or --merge-with"
         )
     if args.rc_limit < 1:
         parser.error("--rc-limit must be at least 1")
@@ -3261,6 +3284,7 @@ def main(argv: list[str] | None = None) -> int:
         gh=args.gh or None,
         merge_with=args.merge_with,
         slack_lane_prefix=args.slack_lane_prefix,
+        validated_capabilities=args.validated_capabilities,
         since_days=args.since_days,
         stale_after_s=args.stale_after_s,
         index_prefix=args.index_prefix,

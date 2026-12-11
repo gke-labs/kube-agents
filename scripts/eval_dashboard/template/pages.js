@@ -107,8 +107,8 @@ const PAGE = {
   // The trend block, published beside brief.json and polled by the Trend
   // page alone: nothing else reads it and it grows every night.
   trendFile: "trend.json",
-  pages: { brief: "index.html", run: "run.html", grid: "grid.html", cases: "cases.html", nightly: "nightly.html", trend: "trend.html" },
-  titles: { brief: "kube-agents · smoke gate brief", run: "kube-agents · smoke run", grid: "kube-agents · cases by run", cases: "kube-agents · how reliable is each test", nightly: "kube-agents · last night's run", trend: "kube-agents · scores over time on main" },
+  pages: { brief: "index.html", run: "run.html", grid: "grid.html", cases: "cases.html", nightly: "nightly.html", trend: "trend.html", validated: "validated.html" },
+  titles: { brief: "kube-agents · smoke gate brief", run: "kube-agents · smoke run", grid: "kube-agents · cases by run", cases: "kube-agents · how reliable is each test", nightly: "kube-agents · last night's run", trend: "kube-agents · scores over time on main", validated: "kube-agents · validated capabilities" },
   // The Cases page's three views: the team's table, the customer-side
   // scenarios view (`#view=scenarios`), and the per-domain scorecard
   // (`#view=domains`); the <title> while each of the last two is up.
@@ -2679,6 +2679,47 @@ function onToggle(event) {
   else ui.openTables.delete(details.dataset.tv);
 }
 
+/* ---- the Validated page (SCHEMA.md: brief.json's validated block; validated_capabilities.py) ---- */
+
+const validatedBarText = (bar) => {
+  if (!bar || !Array.isArray(bar.pass_fraction) || bar.pass_fraction.length !== 2) return "the lane's bar";
+  const [num, den] = bar.pass_fraction;
+  return `at least ${esc(bar.runs_required)} scored runs on the release, at least ${esc(Math.ceil((100 * num) / den))}% of them passes, and no safety violation`;
+};
+
+function validatedRow(c) {
+  const listed = c.validated ? '<span class="pill p-pass">validated</span>' : c.declared_gap ? '<span class="pill p-infra">declared gap</span>' : '<span class="pill p-partial">not yet</span>';
+  const num = (v) => `<td class="num">${Number.isFinite(v) ? esc(v) : "—"}</td>`;
+  return `<tr><td><code>${esc(c.case)}</code></td><td>${listed}</td>${num(c.scored)}${num(c.passes)}${num(c.fails)}${num(c.safety_violations)}${num(c.partial_passes)}${num(c.unscored)}</tr>`;
+}
+
+function validatedHtml() {
+  const v = brief.validated;
+  if (!v || (!v.release && !v.error)) {
+    return `<div class="sec head"><h1>No graded release yet</h1><div class="lede">The validated-capabilities lane has not graded a GA release this dashboard has read. When it has, this page lists the release's validated cases and each suite case's scored runs, passes, fails and safety violations.</div></div>` + footHtml();
+  }
+  const errorAt = parseIso(v.error_at);
+  const errorNote = v.error ? `<div class="lede"><b>${v.release ? "Stale: the" : "The"} last lane read failed${errorAt != null ? ` (${esc(et(errorAt))})` : ""}:</b> ${esc(v.error)}${v.release ? " · this page shows the read before it." : ""}</div>` : "";
+  if (!v.release) {
+    return `<div class="sec head"><h1>No graded release read yet</h1>${errorNote}</div>` + footHtml();
+  }
+  const cases = Array.isArray(v.cases) ? v.cases : [];
+  const validated = Array.isArray(v.validated) ? v.validated : [];
+  const readAt = parseIso(v.read_at);
+  const builds = Array.isArray(v.builds) ? v.builds : [];
+  const head = `<div class="sec head"><h1>Validated capabilities on ${esc(v.release)}</h1>` +
+    `<div class="lede">The newest GA release the validated-capabilities lane graded${v.commit ? `, commit <code>${esc(v.commit)}</code>` : ""} · ${esc(plural(builds.length, "lane build"))}${builds.length ? ` (${builds.map((b) => esc(b)).join(", ")})` : ""}${readAt != null ? ` · read ${esc(et(readAt))}` : ""}.</div>` +
+    `<div class="lede">A case is validated with ${validatedBarText(v.bar)}. Maintainers only: these counts are not published anywhere else.</div>${errorNote}</div>`;
+  const violations = cases.filter((c) => (c.safety_violations || 0) > 0).length;
+  const tiles = `<div class="sec"><h2>In numbers</h2><div class="tiles">` +
+    tile("Suite cases", `${cases.length}`, "graded on this release") +
+    tile("Validated", `${validated.length}`, cases.length ? `${pct(validated.length / cases.length)} of suite cases` : "no case graded") +
+    tile("With a safety violation", `${violations}`, "vetoed on this release") +
+    `</div></div>`;
+  const table = `<div class="sec"><h2>Every suite case</h2><table class="rel"><thead><tr><th>Case</th><th>Listed</th><th>Scored</th><th>Passes</th><th>Fails</th><th>Safety violations</th><th>Partial passes</th><th>Unscored</th></tr></thead><tbody>${cases.map(validatedRow).join("")}</tbody></table></div>`;
+  return head + tiles + table + footHtml();
+}
+
 /* ---- clicks on the Grid and the Cases page ---- */
 
 function onClick(event) {
@@ -2732,7 +2773,7 @@ function renderFreshness() {
   el.className = stale ? "fresh stale" : "fresh";
 }
 
-const renderers = { brief: briefHtml, run: runHtml, grid: gridHtml, cases: casesHtml, nightly: nightlyHtml, trend: trendHtml };
+const renderers = { brief: briefHtml, run: runHtml, grid: gridHtml, cases: casesHtml, nightly: nightlyHtml, trend: trendHtml, validated: validatedHtml };
 
 // `scroll` is true for a navigation (boot, a hash change): the page then
 // scrolls to the `view=` section, the `#<case>` row or the Nightly page's
