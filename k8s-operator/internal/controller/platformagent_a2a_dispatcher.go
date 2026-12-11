@@ -1132,7 +1132,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 
 // reconcileA2ADispatcherFenced is reconcileA2ADispatcherWithJobMode for a
 // pass whose fences may already have written the dispatcher's fence
-// (reconcileA2ANetworkFencesAll): fenced says so, and the fence is left out
+// (reconcileA2ANetworkFences): fenced says so, and the fence is left out
 // of this render, so a running install applies it once per pass.
 func (r *PlatformAgentReconciler) reconcileA2ADispatcherFenced(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, draining []a2aDispatchProfile, supervisorForm string, fenced bool) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
 	// Past the size one identity-map shard can carry, the map leaves the
@@ -1336,7 +1336,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherFenced(ctx context.Conte
 		buildA2ADispatcherConfigRoleBinding(agent),
 	}
 	// The fence before the pod whose listener it guards, unless this pass's
-	// fences already applied it (reconcileA2ANetworkFencesAll).
+	// fences already applied it (reconcileA2ANetworkFences).
 	if !fenced {
 		owned = append(owned, buildA2ADispatcherNetworkPolicy(agent))
 	}

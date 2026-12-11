@@ -8608,16 +8608,11 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 // gatewayFenced reports whether this pass applied the gateway's own fence.
 // reconcileA2A reads it so that fence is written once per pass (see the
 // gateway section there); the refusal path has no use for it.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced bool, err error) {
-	gatewayFenced, profileFenced, _, err = r.reconcileA2ANetworkFencesAll(ctx, agent)
-	return gatewayFenced, profileFenced, err
-}
-
-// reconcileA2ANetworkFencesAll is reconcileA2ANetworkFences, also reporting
-// whether this pass applied the profile dispatcher's fence
+//
+// dispatcherFenced reports the same of the profile dispatcher's fence
 // (buildA2ADispatcherNetworkPolicy), which reconcileA2A hands to the
 // dispatcher's render so that fence too is written once per pass.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesAll(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced, dispatcherFenced bool, err error) {
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced, dispatcherFenced bool, err error) {
 	dnsClusterIPs := r.a2aSessionDNSClusterIPs(ctx, agent)
 	// The profile namespace's fence goes first, and the bus admits that
 	// namespace only once the fence is in place (agentprofile_namespace.go).
@@ -9007,11 +9002,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, err
 	}
 
-	// The A2A fences ride reconcileA2ANetworkFencesAll so they appear and
+	// The A2A fences ride reconcileA2ANetworkFences so they appear and
 	// disappear with the stack they fence — including the skew freeze, where a
 	// frozen, running bus keeps its ingress policy and the workers on it keep
 	// their egress one.
-	gatewayFenced, profileFenced, dispatcherFenced, err := r.reconcileA2ANetworkFencesAll(ctx, agent)
+	gatewayFenced, profileFenced, dispatcherFenced, err := r.reconcileA2ANetworkFences(ctx, agent)
 	var pnErr *profileNamespaceError
 	if goerrors.As(err, &pnErr) {
 		*profileErr = pnErr.err

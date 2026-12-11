@@ -4495,7 +4495,7 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	// No server count is resolved here: this path does not reconcile the
 	// bus, so it must not write status.busReplicas or announce a
 	// conversion, and the bus fence does not depend on the count.
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, guardrailAgent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFences(ctx, guardrailAgent); err != nil {
 		var pnErr *profileNamespaceError
 		if goerrors.As(err, &pnErr) {
 			r.profileNamespaceFailure(ctx, guardrailAgent, "fence", pnErr.err)

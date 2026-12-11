@@ -1322,7 +1322,7 @@ func TestAFailedFenceReadOnKeepAppliesNoFence(t *testing.T) {
 	if after := fence(); after.ResourceVersion != before.ResourceVersion || !profileFenceOpensKubeProxy(&after, agent) {
 		t.Error("a failed read of the applied fence rewrote it on a guess")
 	}
-	_, profileFenced, err := r.reconcileA2ANetworkFences(kubeProxyRouteContext(profileKubeProxyKeep), agent)
+	_, profileFenced, _, err := r.reconcileA2ANetworkFences(kubeProxyRouteContext(profileKubeProxyKeep), agent)
 	var confined *profileNamespaceError
 	if !errors.As(err, &confined) || profileFenced {
 		t.Errorf("reconcileA2ANetworkFences returned profile fenced %v, err %v; want the profile namespace's error alone", profileFenced, err)

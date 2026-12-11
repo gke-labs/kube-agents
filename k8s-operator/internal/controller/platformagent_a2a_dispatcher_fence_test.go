@@ -35,7 +35,7 @@ func TestTheDispatcherFenceIsKeptOnTheRefusalPath(t *testing.T) {
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, dep).
 			WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-		if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+		if _, _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
 			t.Fatal(err)
 		}
 		np := &networkingv1.NetworkPolicy{}
@@ -52,7 +52,7 @@ func TestTheDispatcherFenceIsKeptOnTheRefusalPath(t *testing.T) {
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).
 			WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-		_, _, fenced, err := r.reconcileA2ANetworkFencesAll(ctx, agent)
+		_, _, fenced, err := r.reconcileA2ANetworkFences(ctx, agent)
 		if err != nil {
 			t.Fatal(err)
 		}

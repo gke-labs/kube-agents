@@ -86,7 +86,7 @@ func TestTheNATSFenceAdmitsProfilePodsOnlyWhenTheyAreFenced(t *testing.T) {
 		}
 		return false
 	}
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
 		t.Fatalf("fences with no profile namespace: %v", err)
 	}
 	if admitted() {
@@ -95,7 +95,7 @@ func TestTheNATSFenceAdmitsProfilePodsOnlyWhenTheyAreFenced(t *testing.T) {
 	if err := c.Create(ctx, chartProfileNamespace(agent)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
 		t.Fatalf("fences with the profile namespace: %v", err)
 	}
 	if !admitted() {
@@ -422,7 +422,7 @@ func TestATerminatingProfileNamespaceWithholdsNoOtherFence(t *testing.T) {
 	if exists, err := r.profileNamespaceExists(ctx, agent); err != nil || exists {
 		t.Errorf("a terminating profile namespace: exists=%v err=%v, want absent", exists, err)
 	}
-	if _, fenced, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil || fenced {
+	if _, fenced, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil || fenced {
 		t.Fatalf("fences with a terminating profile namespace: fenced=%v err=%v, want unfenced and no error", fenced, err)
 	}
 	var nats networkingv1.NetworkPolicy
@@ -473,7 +473,7 @@ func TestAProfileFenceFailureStillAppliesTheOtherFences(t *testing.T) {
 		},
 	})
 	r := &PlatformAgentReconciler{Client: failing, Scheme: scheme}
-	if _, fenced, err := r.reconcileA2ANetworkFences(ctx, agent); err == nil || fenced {
+	if _, fenced, _, err := r.reconcileA2ANetworkFences(ctx, agent); err == nil || fenced {
 		t.Fatalf("fences with a failing profile write: fenced=%v err=%v, want unfenced and the error", fenced, err)
 	}
 	var nats networkingv1.NetworkPolicy
