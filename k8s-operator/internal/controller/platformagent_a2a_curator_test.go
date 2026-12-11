@@ -433,6 +433,13 @@ func TestNoBrowserReadsAMemorySubject(t *testing.T) {
 			t.Fatalf("with the curator on the browsers' deny list is %q, want %q", got, want)
 		}
 		for _, id := range browsers() {
+			// Outside a2a.memory the read is unchanged.
+			for _, subj := range []string{"a2a.tasks.x.y.in", "a2a.topics.x"} {
+				if !slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, subj) }) ||
+					slices.ContainsFunc(id.denySubscribe, func(g string) bool { return subjectMatches(g, subj) }) {
+					t.Errorf("%s may not read %s", id.user, subj)
+				}
+			}
 			for _, subj := range subjects {
 				reads := slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, subj) })
 				denied := slices.ContainsFunc(id.denySubscribe, func(g string) bool { return subjectMatches(g, subj) })

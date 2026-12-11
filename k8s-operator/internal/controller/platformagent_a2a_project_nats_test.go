@@ -147,7 +147,7 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 	}
 	for _, account := range accounts {
 		conf = a2aWithAccountTestUser(t, conf, account,
-			`{ user: "memory-pub-`+account+`", password: "t", permissions: { publish: { allow: ["`+a2aMemorySubjects+`"] } } }`)
+			`{ user: "memory-pub-`+account+`", password: "t", permissions: { publish: { allow: ["`+a2aMemorySubjects+`", "a2a.topics.memory-test-control"] } } }`)
 		conf = a2aWithAccountTestUser(t, conf, account,
 			`{ user: "memory-sub-`+account+`", password: "t", permissions: { subscribe: { allow: ["`+a2aMemorySubjects+`"] } } }`)
 		users = append(users, "memory-pub-"+account, "memory-sub-"+account)
@@ -167,11 +167,23 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 		t.Cleanup(nc.Close)
 		return nc
 	}
+	// A publish outside a2a.memory reaches every browser, so their `a2a.>`
+	// subscriptions are seen to deliver.
+	const control = "a2a.topics.memory-test-control"
 	seen := make(chan string, 64)
+	controls := map[string]chan struct{}{}
 	for _, id := range browsers {
 		nc := connect("memory-browser-" + id.user)
 		user := id.user
-		if _, err := nc.Subscribe("a2a.>", func(m *nats.Msg) { seen <- user + " " + m.Subject }); err != nil {
+		ctl := make(chan struct{}, 1)
+		controls[user] = ctl
+		if _, err := nc.Subscribe("a2a.>", func(m *nats.Msg) {
+			if m.Subject == control {
+				ctl <- struct{}{}
+				return
+			}
+			seen <- user + " " + m.Subject
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if err := nc.Flush(); err != nil {
@@ -202,6 +214,22 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 			case <-got:
 			case <-time.After(5 * time.Second):
 				t.Fatalf("a plain subscriber in %s didn't receive every memory publish", account)
+			}
+		}
+		if err := pub.Publish(control, []byte("c")); err != nil {
+			t.Fatal(err)
+		}
+		if err := pub.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range browsers {
+			if id.account != account {
+				continue
+			}
+			select {
+			case <-controls[id.user]:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s's grants didn't receive %s: its a2a.> subscription delivers nothing", id.user, control)
 			}
 		}
 	}
