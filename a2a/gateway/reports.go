@@ -208,6 +208,17 @@ func reportWriteAddress(conversation, root string) (lib.ReportAddress, bool) {
 // the report in the bucket when there is one. The stored row names no
 // message.
 func (p *pushedReports) put(conversation, root, message, text string) {
+	if store := p.keepMemory(conversation, root, message, text); store != nil {
+		store()
+	}
+}
+
+// keepMemory records text in memory as a report posted into conversation as
+// message on root's behalf, cut to the cap, drops any cached bucket read for
+// its address, and returns the durable bucket write when one is owed (nil
+// otherwise), so the notify route can answer the requester once memory holds
+// the report and write the bucket after. The stored row names no message.
+func (p *pushedReports) keepMemory(conversation, root, message, text string) func() {
 	if len(text) > lib.PushedReportTextCap {
 		// truncateRunes appends its one-rune mark, so the budget leaves room
 		// for it as well as the note.
@@ -216,28 +227,30 @@ func (p *pushedReports) put(conversation, root, message, text string) {
 	postedAt := p.clock()
 	p.mu.Lock()
 	p.keepLocked(conversation, root, message, text, postedAt)
-	p.mu.Unlock()
 	if p.durable == nil {
-		return
+		p.mu.Unlock()
+		return nil
 	}
 	addr, ok := reportWriteAddress(conversation, root)
 	if !ok {
-		return
+		p.mu.Unlock()
+		return nil
 	}
-	p.mu.Lock()
 	p.dropMissLocked(addr.Key())
 	p.dropHitLocked(addr.Key())
 	p.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
-	defer cancel()
-	err := p.durable.PutReport(ctx, &lib.ReportRecord{
-		Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
-		Conversation: strings.TrimSpace(conversation), Root: root,
-		ChatID: addr.ChatID, ThreadID: addr.ThreadID,
-	})
-	if err != nil {
-		p.logger().Warn("pushed report not stored; it is kept in memory alone and a restart forgets it",
-			"conversation", conversation, "root", root, "key", addr.Key(), "err", err)
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
+		defer cancel()
+		err := p.durable.PutReport(ctx, &lib.ReportRecord{
+			Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
+			Conversation: strings.TrimSpace(conversation), Root: root,
+			ChatID: addr.ChatID, ThreadID: addr.ThreadID,
+		})
+		if err != nil {
+			p.logger().Warn("pushed report not stored; it is kept in memory alone and a restart forgets it",
+				"conversation", conversation, "root", root, "key", addr.Key(), "err", err)
+		}
 	}
 }
 

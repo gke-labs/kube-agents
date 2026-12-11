@@ -72,13 +72,57 @@ func TestTheInjectNotifierPostsTheReportOnTheTranscriptAndKeepsIt(t *testing.T) 
 	}
 }
 
-// A report is kept before the notify request is answered, so a caller or
-// follow-up turn acting as soon as the reply arrives finds the kept report.
+type stagedTestConversations struct {
+	*fakeConversations
+	reports pushedReports
+}
+
+func (s *stagedTestConversations) KeepReportMemory(conversation, root, message, text string) func() {
+	s.fakeConversations.KeepReport(conversation, root, message, text)
+	return s.reports.keepMemory(conversation, root, message, text)
+}
+
+type observingFrames struct {
+	inner  consoleFramePoster
+	onPost func()
+}
+
+func (o observingFrames) PostNotifyFrame(conversation, messageID, text, replyTo string, report, edit bool) (string, error) {
+	if o.onPost != nil {
+		o.onPost()
+	}
+	return o.inner.PostNotifyFrame(conversation, messageID, text, replyTo, report, edit)
+}
+
+// A report is kept in memory before the frame goes out (so a long-poller
+// woken by the frame finds it at once) and before the notify request is
+// answered, while the durable bucket write runs after job.answer so KV
+// latency never holds the notify reply.
 func TestTheInjectNotifierKeepsTheReportBeforeAnswering(t *testing.T) {
-	n, _, conv := newTestInjectNotifier(t)
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeReports{}
+	conv := &stagedTestConversations{
+		fakeConversations: &fakeConversations{contexts: map[string]string{
+			testInjectConversation: testInjectContext,
+			"slack:C1/1699.1":      "ctx-slack-1",
+		}},
+		reports: pushedReports{durable: store},
+	}
 	const report = "card report: np-quartz-7 is at 92%"
+	var keptAtFrame string
 	var keptAtAnswer []string
+	var storedAtAnswer int
 	var answered lib.NotifyReply
+	n := NewInjectNotifier(observingFrames{
+		inner: door,
+		onPost: func() {
+			keptAtFrame, _ = conv.reports.byRoot(testInjectConversation, "task-7")
+		},
+	}, nil)
+	n.SetConversations(conv)
 	n.post(notifyJob{
 		req: lib.NotifyRequest{
 			Text:         report,
@@ -92,14 +136,62 @@ func TestTheInjectNotifierKeepsTheReportBeforeAnswering(t *testing.T) {
 			conv.mu.Lock()
 			keptAtAnswer = append([]string(nil), conv.kept...)
 			conv.mu.Unlock()
+			storedAtAnswer = len(store.rows)
 		},
 	})
 	if answered.Error != "" || answered.MessageID == "" {
 		t.Fatalf("reply = %+v, want a post", answered)
 	}
+	if keptAtFrame != report {
+		t.Fatalf("kept in memory before PostNotifyFrame = %q, want %q", keptAtFrame, report)
+	}
 	want := []string{testInjectConversation + " task-7 " + report}
 	if !reflect.DeepEqual(keptAtAnswer, want) {
 		t.Fatalf("kept inside answer = %q, want %q", keptAtAnswer, want)
+	}
+	if storedAtAnswer != 0 {
+		t.Fatalf("durable store rows inside answer = %d, want 0 (written after job.answer)", storedAtAnswer)
+	}
+	injectRowKey := lib.ReportKey(testInjectConversation, testInjectConversation+lib.ReportReplyTaskSep+"task-7")
+	if got := store.rows[injectRowKey]; got.Text != report {
+		t.Fatalf("durable row after reply = %+v, want %q", got, report)
+	}
+
+	// A chat-thread report (which does not take postConsole) is likewise
+	// kept in memory before job.answer and written to the durable store after.
+	slackN := newTestSlackNotifier(t, &fakeNotifyPoster{})
+	slackN.SetConversations(conv)
+	var threadKeptAtAnswer string
+	var threadKeptByMessageAtAnswer string
+	var threadStoredAtAnswer int
+	slackN.post(notifyJob{
+		req: lib.NotifyRequest{
+			Text:         report,
+			Conversation: "slack:C1/1699.1",
+			ContextID:    "ctx-slack-1",
+			Report:       true,
+		},
+		answer: func(r lib.NotifyReply) {
+			answered = r
+			threadKeptAtAnswer, _, _ = conv.reports.latest("slack:C1/1699.1")
+			threadKeptByMessageAtAnswer, _, _ = conv.reports.byMessage("slack:C1/1699.1", r.MessageID)
+			threadStoredAtAnswer = len(store.rows)
+		},
+	})
+	if answered.Error != "" || answered.MessageID == "" {
+		t.Fatalf("thread reply = %+v, want a post", answered)
+	}
+	if threadKeptAtAnswer != report {
+		t.Fatalf("thread report in memory inside answer = %q, want %q", threadKeptAtAnswer, report)
+	}
+	if threadKeptByMessageAtAnswer != report {
+		t.Fatalf("thread report byMessage(%q) in memory inside answer = %q, want %q", answered.MessageID, threadKeptByMessageAtAnswer, report)
+	}
+	if threadStoredAtAnswer != 1 {
+		t.Fatalf("durable store rows inside thread answer = %d, want 1 (thread row written after job.answer)", threadStoredAtAnswer)
+	}
+	if got := store.rows[lib.ReportKey("C1", "1699.1")]; got.Text != report {
+		t.Fatalf("thread durable row after reply = %+v, want %q", got, report)
 	}
 }
 
