@@ -336,19 +336,15 @@ paths:
   failure; a task that never started is dispatched normally.
 - **Caps:** `spec.concurrency` is the profile's own ceiling. The sizing budget, once it exists,
   sets the effective value, which never exceeds `spec.concurrency`. An install-wide ceiling on
-  the PlatformAgent caps the total across profiles, and reserves `max(1, ceil(ceiling / 3))`
-  slots for interactive tiers, so unattended work cannot starve users. Caps must be dynamic,
+  the PlatformAgent caps the total across profiles, and reserves ~~`max(1, ceil(ceiling / 3))`~~
+  about a third of its slots (amended 12/11, below) for interactive tiers, so unattended work cannot starve users. Caps must be dynamic,
   from 10 clusters to 10,000. Amended 10/28 (#3655): a child reserve keeps waiting parents
   from holding every slot; the reserves are disjoint, filled child first, and leave at least
-  one slot for top-level unattended work, so at a ceiling that can't fit both (1, 2 and 4
-  with the default reserves) not every reserve is honoured in full, and the PlatformAgent
+  one slot for top-level unattended work, so at a ceiling that can't fit both (~~1, 2 and 4~~
+  1 and 2 with the default reserves since 12/11) not every reserve is honoured in full, and the PlatformAgent
   carries a `ProfileReservesShort` warning saying which and the smallest ceiling that does.
   At a ceiling of 2 there is a child reserve and no interactive one. At a ceiling of 1 there
   is neither: every task runs alone, so a parent can never start a child.
-  Amended 12/11 (#9356): the interactive reserve is `max(1, ceiling / 3)` rounded to the
-  nearest, not up. Rounded up, both reserves took a slot at ceilings 7, 10, 13 and so on, so
-  raising the ceiling from 6 to 7 cut the shared slots from 2 to 1. Rounded, the shared slots
-  never fall as the ceiling rises, and only ceilings 1 and 2 leave a reserve short.
   Amended 12/09 (#8864): past the child reserve, a child of a person's chain (any depth below a
   human turn) takes the interactive reserve, then the shared slots, as that person's top-level
   task does. A child below an unattended trigger's run takes only the shared slots. The
@@ -357,6 +353,10 @@ paths:
   restart counts as an unattended chain's until it ends. So a trigger's run and its children
   never hold the slots people need (a user schedule's run takes its creator's tier, as before). When admission stalls over a cap, the
   dispatcher's warning names the cap and counts the tasks holding slots by kind and side.
+  Amended 12/11 (#9356): the interactive reserve is `max(1, ceiling / 3)` rounded to the
+  nearest, not up. Rounded up, both reserves took a slot at ceilings 7, 10, 13 and so on, so
+  raising the ceiling from 6 to 7 cut the shared slots from 2 to 1. Rounded, the shared slots
+  never fall as the ceiling rises, and only ceilings 1 and 2 leave a reserve short.
 - ~~Each durable counts against the TASKS consumer budget (#2077), so that formula includes
   them.~~ Amended 10/28: the durables live on `PROFILE_SUBMITS`, whose `max_consumers` is
   their allowance (64, so 16 profiles with both tiers). They take no TASKS slot.
