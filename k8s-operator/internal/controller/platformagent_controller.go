@@ -463,25 +463,32 @@ const (
 	// storageDroppedMessageFormat is the same condition's report of the
 	// storages StorageDropped leaves out (#9045), each with why. The webhook
 	// refuses them, so a CR reaches this only when admission did not run.
-	storageDroppedMessageFormat = "Storages whose volume the API server would refuse are left out of the Pod template " +
-		"the operator renders, with their mount: %s. No claim is created for them; one an earlier operator created stays " +
-		"until the PlatformAgent is deleted. Each storage renders a volume named after it with \"" + storageVolumeNameSuffix +
-		"\" appended. That name must not be one the operator renders into the agent Pod, and must be a valid volume name: " +
-		"lowercase letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of " +
-		"at most 59. Rename or remove the storage to clear this condition."
-	// storageDroppedEntryFormat names one dropped storage, its volume name and why.
-	storageDroppedEntryFormat = "%s[%d] %q (volume %q %s)"
-	storageCollidesWhy        = "is an operator volume"
-	storageInvalidWhy         = "is not a valid volume name"
+	storageDroppedMessageFormat = "Storages whose volume or claim the API server would refuse are left out of the Pod " +
+		"template the operator renders, with their mount, and the mounts of an invalid name's volume on the spec's " +
+		"containers: %s. No claim is created for them; one an earlier operator created stays until the PlatformAgent is " +
+		"deleted. Each storage renders a volume named after it with \"" + storageVolumeNameSuffix + "\" appended, and a " +
+		"claim named after it. The volume name must not be one the operator renders into the agent Pod, and must be a " +
+		"valid volume name: lowercase letters, digits and '-', starting with a letter or digit, at most 63 characters, so " +
+		"a storage name of at most 59. The claim name must also end with a letter or digit. Rename or remove the storage " +
+		"to clear this condition."
+	// storageDroppedEntryFormat names one dropped storage, its volume name and
+	// why; storageClaimDroppedEntryFormat one dropped for its claim name.
+	storageDroppedEntryFormat      = "%s[%d] %q (volume %q %s)"
+	storageClaimDroppedEntryFormat = "%s[%d] %q (claim %q is not a valid claim name)"
+	storageCollidesWhy             = "is an operator volume"
+	storageInvalidWhy              = "is not a valid volume name"
 	// pluginVolumeDroppedMessageFormat is the same condition's report of the
 	// entries the render drops for an attached plugin's volume name (#9034).
 	// The webhook cannot refuse them: plugins attach through their own
 	// spec.agentRef, so the collision exists only once one is attached.
+	// A storage is named with the volume it renders, since that is the name
+	// that collides; its claim is still created.
 	pluginVolumeDroppedEntryFormat   = "%s[%d] %q (volume of AgentPlugin %q)"
+	pluginStorageDroppedEntryFormat  = "%s[%d] %q (volume %q of AgentPlugin %q)"
 	pluginVolumeDroppedMessageFormat = "Entries under the volume name of an attached AgentPlugin are left out of the " +
 		"Pod template the operator renders, along with every volumeMount naming them: %s. The plugin's volume " +
-		"keeps the name, and a second volume under it is refused by the API server. Rename the volumes, and the " +
-		"mounts naming them, to clear this condition."
+		"keeps the name, and a second volume under it is refused by the API server. A storage keeps its claim. " +
+		"Rename the volumes or storages, and the mounts naming them, to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -6806,26 +6813,25 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 }
 
 // storageDroppedEntries names, field and index, each storage StorageDropped
-// leaves out, with its volume name and why. The same predicate as
-// renderedStorages, read back against the spec.
+// leaves out, with its volume or claim name and why, then each mount of an
+// invalid name's volume on the spec's containers. The same predicates as
+// renderedStorages and the render's mount strip, read back against the spec.
 func storageDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
 	if agent.Spec.Deployment == nil {
 		return nil
 	}
 	var entries []string
 	for i, st := range agent.Spec.Deployment.Storages {
-		why := ""
 		switch {
 		case StorageVolumeNameInvalid(st.Name):
-			why = storageInvalidWhy
+			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageInvalidWhy))
+		case StorageClaimNameInvalid(st.Name):
+			entries = append(entries, fmt.Sprintf(storageClaimDroppedEntryFormat, storagesField, i, st.Name, st.Name))
 		case StorageVolumeNameCollides(agent, st.Name):
-			why = storageCollidesWhy
-		default:
-			continue
+			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageCollidesWhy))
 		}
-		entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), why))
 	}
-	return entries
+	return append(entries, volumeMountDroppedEntries(agent, storageDroppedVolumeNames(agent))...)
 }
 
 // caBundleDroppedEntries names, field and index, each user entry the render
