@@ -278,6 +278,38 @@ func TestRedactNodeMetadataResponse(t *testing.T) {
 		}
 	})
 
+	t.Run("a table with no column definitions before any were judged is refused", func(t *testing.T) {
+		for _, columns := range []string{`"columnDefinitions":null,`, ``} {
+			obj, err := parseJSONObject([]byte(`{"apiVersion":"meta.k8s.io/v1","kind":"Table",` + columns + `"rows":[{"cells":["c","planted-node-metadata-value"]}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := redactNodeMetadataObject(obj); err == nil {
+				t.Errorf("a buffered table with %q passed", columns)
+			}
+		}
+		first := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":null,"rows":[{"cells":["c","planted-node-metadata-value"]}]}`
+		resp := jsonResponse([]byte(`{"type":"ADDED","object":`+first+"}\n"), nil)
+		var refused error
+		redactNodeMetadataResponse(resp, &nodeMetadataRedaction{verb: verbWatch}, func(err error) { refused = err })
+		body, _ := io.ReadAll(resp.Body)
+		if refused == nil || strings.Contains(string(body), "planted-node-metadata-value") {
+			t.Errorf("a watch whose first table has no columns: refused %v: %s", refused, body)
+		}
+	})
+
+	t.Run("a later event's column definitions are judged again", func(t *testing.T) {
+		good := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"}],"rows":[{"cells":["c"]}]}`
+		bad := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"},{"name":"Startup"}],"rows":[{"cells":["c","planted-node-metadata-value"]}]}`
+		resp := jsonResponse([]byte(`{"type":"ADDED","object":`+good+"}\n"+`{"type":"MODIFIED","object":`+bad+"}\n"), nil)
+		var refused error
+		redactNodeMetadataResponse(resp, &nodeMetadataRedaction{verb: verbWatch}, func(err error) { refused = err })
+		body, _ := io.ReadAll(resp.Body)
+		if refused == nil || strings.Contains(string(body), "planted-node-metadata-value") {
+			t.Errorf("refused %v: %s", refused, body)
+		}
+	})
+
 	t.Run("column definitions that aren't an array are refused", func(t *testing.T) {
 		for _, columns := range []string{`{"name":"Name"}`, `"Name"`, `7`} {
 			obj, err := parseJSONObject([]byte(`{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":` + columns + `,"rows":[{"cells":["c"]}]}`))

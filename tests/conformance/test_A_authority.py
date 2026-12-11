@@ -6366,22 +6366,26 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
         assert columns is not None
         self.assertEqual(sorted(re.findall(r'"([^"]+)"', columns.group(1))), ["Age", "Name", "Ready", "Status", "Status Age"])
         self.assertIn(
-            "kind == asTable:\n\t\tif err := checkTableColumns(obj); err != nil {\n\t\t\treturn err\n",
-            h.go_function_body(source, "redactNodeMetadataObject"),
+            "kind == asTable:\n\t\tif err := s.checkTableColumns(obj); err != nil {\n\t\t\treturn err\n",
+            h.go_function_body(source, "redactInStream"),
         )
-        # Column definitions that aren't an array are refused; none at all is a later watch
-        # event, whose rows follow the columns the first event sent and had judged.
+        # Column definitions that aren't an array are refused. None at all passes only after an
+        # earlier Table of the same response had its definitions judged (a watch's later
+        # events); a buffered body and a watch each get their own stream.
         check = h.go_function_body(source, "checkTableColumns")
-        self.assertIn("\tif raw == nil {\n\t\treturn nil\n\t}\n\tcolumns, ok := raw.([]any)\n\tif !ok {\n\t\treturn errors.New(", check)
+        self.assertIn("\tif raw == nil {\n\t\tif s.columnsJudged {\n\t\t\treturn nil\n\t\t}\n\t\treturn errors.New(", check)
+        self.assertIn("\tcolumns, ok := raw.([]any)\n\tif !ok {\n\t\treturn errors.New(", check)
         self.assertIn("\t\tif !kccTableColumns.Has(name) {\n\t\t\treturn fmt.Errorf(", check)
+        self.assertIn("\ts.columnsJudged = true\n\treturn nil\n", check)
+        self.assertIn("\tstream := &nodeMetadataStream{}\n", h.go_function_body(source, "redactNodeMetadataResponse"))
         # A metadata-only view of these kinds takes the same steps.
         self.assertRegex(
-            h.go_function_body(source, "redactNodeMetadataObject"),
+            h.go_function_body(source, "redactInStream"),
             r"kind == asPartial:\n\t\treturn redactKCCObject\(obj\)\n"
             r"[^\n]*kind == asPartialList:\n\t\treturn eachItem\(obj, redactKCCObject\)\n",
         )
         self.assertRegex(
-            h.go_function_body(source, "redactNodeMetadataObject"),
+            h.go_function_body(source, "redactInStream"),
             r"\tdefault:\n\t\treturn fmt\.Errorf\(",
         )
 

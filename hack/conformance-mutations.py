@@ -6554,11 +6554,19 @@ Mutation(
     Mutation(
         "A3-kcc-table-columns-unchecked",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
-        ("\t\tif err := checkTableColumns(obj); err != nil {\n",
-         "\t\tif err := checkTableColumns(obj); false && err != nil {\n"),
+        ("\t\tif err := s.checkTableColumns(obj); err != nil {\n",
+         "\t\tif err := s.checkTableColumns(obj); false && err != nil {\n"),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "pass a Table whatever its columns, so a printer column on spec "
         "returns a node metadata value in a cell",
+    ),
+    Mutation(
+        "A3-kcc-table-columns-missing-at-first",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\tif s.columnsJudged {\n\t\t\treturn nil\n\t\t}\n",
+         "\t\tif true {\n\t\t\treturn nil\n\t\t}\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a Table with no column definitions before any were judged, so its cells go out unjudged",
     ),
     Mutation(
         "A3-kcc-table-columns-any-shape",

@@ -75,11 +75,24 @@ func rewriteNodeMetadataRequest(h http.Header, info *request.RequestInfo) *nodeM
 // watch, ends it with an ERROR event) when it can't: a body that isn't JSON, an object of a
 // kind this request doesn't return, or a nodeConfig.metadata that isn't a map.
 func redactNodeMetadataResponse(resp *http.Response, plan *nodeMetadataRedaction, onRefuse func(error)) bool {
-	return redactJSONResponse(resp, plan.verb, redactNodeMetadataObject, nodeMetadataRedactionFailed, onRefuse)
+	stream := &nodeMetadataStream{}
+	return redactJSONResponse(resp, plan.verb, stream.redactInStream, nodeMetadataRedactionFailed, onRefuse)
 }
 
-// redactNodeMetadataObject redacts obj by its kind.
+// nodeMetadataStream redacts the objects of one response: the one object of a buffered body, or
+// each event of a watch, in order. columnsJudged is whether a Table in it has had its column
+// definitions judged; in a watch the API server sends them on the first event alone.
+type nodeMetadataStream struct {
+	columnsJudged bool
+}
+
+// redactNodeMetadataObject redacts obj by its kind, as a response of its own.
 func redactNodeMetadataObject(obj map[string]any) error {
+	return (&nodeMetadataStream{}).redactInStream(obj)
+}
+
+// redactInStream redacts obj by its kind, as the next object of the stream.
+func (s *nodeMetadataStream) redactInStream(obj map[string]any) error {
 	apiVersion, _ := obj[fieldAPIVersion].(string)
 	kind, _ := obj[fieldKind].(string)
 	group, _, _ := strings.Cut(apiVersion, "/")
@@ -95,7 +108,7 @@ func redactNodeMetadataObject(obj map[string]any) error {
 	case apiVersion == metaAPIVersion && kind == asPartialList:
 		return eachItem(obj, redactKCCObject)
 	case apiVersion == metaAPIVersion && kind == asTable:
-		if err := checkTableColumns(obj); err != nil {
+		if err := s.checkTableColumns(obj); err != nil {
 			return err
 		}
 		return eachTableObject(obj, redactNodeMetadataObject)
@@ -138,12 +151,17 @@ func redactKCCObject(obj map[string]any) error {
 var kccTableColumns = sets.New("Name", "Age", "Ready", "Status", "Status Age")
 
 // checkTableColumns refuses a Table whose columns aren't all kccTableColumns. A Table with no
-// column definitions passes: in a watch the API server sends them on the first event alone, and
-// that event's are judged; rows follow the columns already sent.
-func checkTableColumns(table map[string]any) error {
+// column definitions passes only after an earlier Table of the same stream had its definitions
+// judged: a watch's later events, whose rows follow the columns already sent. A first Table, or
+// the one Table of a buffered body, with none is refused, and definitions on a later event are
+// judged again.
+func (s *nodeMetadataStream) checkTableColumns(table map[string]any) error {
 	raw := table[fieldColumnDefinitions]
 	if raw == nil {
-		return nil
+		if s.columnsJudged {
+			return nil
+		}
+		return errors.New("table column definitions are missing")
 	}
 	columns, ok := raw.([]any)
 	if !ok {
@@ -156,6 +174,7 @@ func checkTableColumns(table map[string]any) error {
 			return fmt.Errorf("unexpected table column %q", name)
 		}
 	}
+	s.columnsJudged = true
 	return nil
 }
 
