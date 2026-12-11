@@ -201,6 +201,14 @@ type answerBudget struct {
 	dropped int
 }
 
+// releasedFinal is a final renewal heard while no hold had its task: when,
+// and the state it named (LeaseRenewal.State), for the re-adoption that
+// settles it.
+type releasedFinal struct {
+	at    time.Time
+	state lib.TaskState
+}
+
 // renewal is a renewal from the pod the subject names, with the state a
 // final one carries (LeaseRenewal.State), "" when it names none.
 type renewal struct {
@@ -256,9 +264,9 @@ type Dispatcher struct {
 	heldNoticed map[holdKey]bool
 	lastAdmit   map[string]time.Time
 	// released is the lease keys of tasks whose final renewal came while no
-	// hold here had them, by when: settled, not failed, when the
-	// submission comes back.
-	released map[string]time.Time
+	// hold here had them, by when and the state the renewal named: settled,
+	// not failed, when the submission comes back, with that state counted.
+	released map[string]releasedFinal
 	// verified is the verifier's last permit for a waiting submission:
 	// when, and for which ref and target.
 	verified map[holdKey]permit
@@ -428,7 +436,7 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 		waiting:     map[holdKey]waiting{},
 		heldNoticed: map[holdKey]bool{},
 		lastAdmit:   map[string]time.Time{},
-		released:    map[string]time.Time{},
+		released:    map[string]releasedFinal{},
 		verified:    map[holdKey]permit{},
 		answers:     map[string]*answerBudget{},
 		orphanBusy:  map[string]bool{},
@@ -1661,8 +1669,10 @@ func (d *Dispatcher) adopt(ctx context.Context, log *slog.Logger, del lib.Delive
 		return
 	}
 	d.active[hk] = h
-	_, released := d.released[key]
+	final, released := d.released[key]
 	delete(d.released, key)
+	// The state the worker named, heard before this holding existed.
+	h.workerState = final.state
 	graceUntil := d.started.Add(seconds(snap.RestartGraceSeconds))
 	d.mu.Unlock()
 	if released {
@@ -2243,11 +2253,11 @@ func (d *Dispatcher) renewOrphan(profile, tier, pod, key string, r lib.LeaseRene
 		d.mu.Lock()
 		h := d.heldOnLocked(profile, tier, pod, r.TaskID)
 		if h == nil {
-			d.released[key] = d.now()
+			d.released[key] = releasedFinal{at: d.now(), state: r.State}
 		}
 		d.mu.Unlock()
 		if h != nil {
-			deliverRenewal(h, renewal{pod: pod, final: true})
+			deliverRenewal(h, renewal{pod: pod, final: true, state: r.State})
 		}
 		return
 	}
@@ -2275,8 +2285,8 @@ func (d *Dispatcher) renewOrphan(profile, tier, pod, key string, r lib.LeaseRene
 func (d *Dispatcher) prune() {
 	now := d.now()
 	d.mu.Lock()
-	for key, at := range d.released {
-		if now.Sub(at) > d.cfg.SweepAfter {
+	for key, rel := range d.released {
+		if now.Sub(rel.at) > d.cfg.SweepAfter {
 			delete(d.released, key)
 		}
 	}

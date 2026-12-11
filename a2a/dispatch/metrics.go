@@ -40,17 +40,17 @@ const (
 	// closed list.
 	metricsLabelOther = "other"
 	// workerStateUnstated is a final renewal that named no state: a worker
-	// that predates the field, or a re-adopted task whose renewal came
-	// while no holding was there to hear its state.
+	// that predates the field.
 	workerStateUnstated = "unstated"
 )
 
-// metricsWorkerStates is the worker_state label's closed list: the terminal
-// states a worker publishes.
-var metricsWorkerStates = []lib.TaskState{lib.StateCompleted, lib.StateFailed, lib.StateCanceled, lib.StateRejected}
+// metricsWorkerStateLabels is every value of the worker_state label, for
+// seed: the terminal states (lib.TaskState.Terminal), other and unstated.
+var metricsWorkerStateLabels = []string{string(lib.StateCompleted), string(lib.StateFailed), string(lib.StateCanceled), string(lib.StateRejected), metricsLabelOther, workerStateUnstated}
 
-// The values of the end label. finished is the worker's final renewal,
-// which carries no state today, so it says the task ended and not how. Every
+// The values of the end label. finished is the worker's final renewal: the
+// end label says the task ended and not how, and the state the renewal names
+// is the worker's own word, counted apart (workerStatesName). Every
 // other end is one the dispatcher decided and wrote itself: a failure, by
 // its reason, a cancel (a stop, or an administrator ending the tier), or a
 // refusal at admission. A task that waited past its queue timeout is a
@@ -142,7 +142,7 @@ func (m *Metrics) taskEnded(profile, tier, kind, end string, ran time.Duration, 
 // increase() over it misses that first end; a series scraped at zero first
 // does not. The dispatcher runs as one pod, and a new pod starts every series
 // again, so ends between its start and its first scrape can still be missed.
-// That is 16 series per profile and tier. Durations are not seeded: the health
+// That is 16 series per profile and tier, and the worker states 12 more. Durations are not seeded: the health
 // rule reads the counter only, and a histogram series is 15 (12 buckets, +Inf,
 // sum, count), up to 150 per profile and tier once each held end has occurred.
 func (m *Metrics) seed(profile, tier, kind string) {
@@ -151,6 +151,9 @@ func (m *Metrics) seed(profile, tier, kind string) {
 	}
 	for _, end := range metricsEnds {
 		m.taskEnds.WithLabelValues(profile, tier, kind, end)
+	}
+	for _, state := range metricsWorkerStateLabels {
+		m.workerStates.WithLabelValues(profile, tier, kind, state)
 	}
 }
 
@@ -167,7 +170,7 @@ func (m *Metrics) workerStated(profile, tier, kind string, state lib.TaskState) 
 	switch {
 	case state == "":
 		label = workerStateUnstated
-	case !slices.Contains(metricsWorkerStates, state):
+	case !state.Terminal():
 		label = metricsLabelOther
 	}
 	m.workerStates.WithLabelValues(profile, tier, kind, label).Inc()
