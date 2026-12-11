@@ -3526,7 +3526,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		}
 		kept = extEnvs[:0]
 		for _, e := range extEnvs {
-			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == enabledProfilesEnvVar ||
+			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == chatIntegrationEnabledEnvVar || e.Name == enabledProfilesEnvVar ||
 				e.Name == agentv1alpha1.GoogleCloudUniverseDomainEnv || e.Name == agentv1alpha1.CloudSDKUniverseDomainEnv ||
 				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) {
 				continue
@@ -3797,6 +3797,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	}
 	if conversations != "" {
 		envVars = append(envVars, corev1.EnvVar{Name: a2aNotifyConversationsEnvVar, Value: conversations})
+	}
+	if a2aSlackArmed(agent) || a2aChatArmed(agent) || a2aTeamsArmed(agent) || slackEnabled(agent) || googleChatEnabled(agent) || teamsEnabled(agent) {
+		envVars = append(envVars, corev1.EnvVar{Name: chatIntegrationEnabledEnvVar, Value: "true"})
 	}
 	if a2aActivityHookWanted(agent) {
 		envVars = append(envVars, a2aActivitySecretEnv(agent))

@@ -16604,9 +16604,11 @@ class ScheduledWebConsoleFallbackTest(unittest.TestCase):
             db = Path(tmp) / "state.db"
             self._create_state_db(db)
             sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            # Operator-managed pod with malformed homeChannel: no *_HOME_CHANNEL or
+            # A2A_NOTIFY_CONVERSATIONS env var is rendered, only CHAT_INTEGRATION_ENABLED=true.
             with patch.dict(
                 os.environ,
-                {"API_SERVER_ENABLED": "true", "SLACK_HOME_CHANNEL": "#alerts"},
+                {"API_SERVER_ENABLED": "true", "CHAT_INTEGRATION_ENABLED": "true"},
                 clear=False,
             ), \
                  patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
@@ -16623,6 +16625,15 @@ class ScheduledWebConsoleFallbackTest(unittest.TestCase):
                 self.assertEqual(row, (sid, 2))
             finally:
                 conn.close()
+
+    def test_chat_home_projection_dir_blocks_web_console_only_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chat_home = Path(tmp) / "chat-home"
+            chat_home.mkdir()
+            with patch.dict(os.environ, {"API_SERVER_ENABLED": "true"}, clear=True), \
+                 patch.object(session_kv_server.chat_notify, "gateway_platforms", return_value=[]), \
+                 patch.object(session_kv_server, "CHAT_HOME_PROJECTION_DIR", str(chat_home)):
+                self.assertFalse(session_kv_server._is_web_console_only_install())
 
 
 if __name__ == "__main__":

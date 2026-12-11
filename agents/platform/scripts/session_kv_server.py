@@ -291,7 +291,9 @@ STATE_DB_WRITE_TIMEOUT_S = 10.0
 MESSAGES_PER_SCHEDULED_REPORT = 2
 API_SERVER_ENABLED_ENV = "API_SERVER_ENABLED"
 TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+CHAT_HOME_PROJECTION_DIR = "/etc/kube-agents/chat-home"
 CHAT_CONFIGURED_ENV_KEYS = (
+    "CHAT_INTEGRATION_ENABLED",
     "GOOGLE_CHAT_HOME_CHANNEL",
     "SLACK_HOME_CHANNEL",
     "TEAMS_HOME_CHANNEL",
@@ -6832,13 +6834,17 @@ def _is_web_console_only_install() -> bool:
     """True when the gateway serves the Web Console API with no chat platform configured.
 
     Distinguishes an intentional chat-less Web Console install from a chat-enabled
-    install whose ``homeChannel`` failed validation: if any gateway chat backend
-    or chat configuration env var is present, scheduled delivery must still
-    surface ``_no_chat_route_error()`` so ``chat_delivery_watch`` catches it.
+    install whose ``homeChannel`` failed validation: if any gateway chat backend,
+    chat integration env var (including operator-rendered ``CHAT_INTEGRATION_ENABLED``),
+    or mounted ``/etc/kube-agents/chat-home`` projection directory is present,
+    scheduled delivery must still surface ``_no_chat_route_error()`` so
+    ``chat_delivery_watch`` catches it.
     """
     if os.environ.get(API_SERVER_ENABLED_ENV, "").strip().lower() not in TRUTHY_ENV_VALUES:
         return False
     if chat_notify.gateway_platforms():
+        return False
+    if os.path.isdir(CHAT_HOME_PROJECTION_DIR):
         return False
     return not any(os.environ.get(k, "").strip() for k in CHAT_CONFIGURED_ENV_KEYS)
 
