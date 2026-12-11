@@ -4803,7 +4803,12 @@
       // a2a/lib/chattext/testdata/label-host-cases.json. An unreadable target
       // counts as a mismatch when the label names any URL.
       function linkLabelMisnamesHost(label, href) {
-        const claims = label.replace(LABEL_IGNORABLE, "").match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
+        const shown = label.replace(LABEL_IGNORABLE, "");
+        // A Hangul filler beside "http": a URL drawn with a blank in it, which
+        // neither dropping nor keeping the filler reads safely
+        // (chattext.fillerClaim).
+        if (/[\u115F\u1160\u3164\uFFA0]/u.test(shown) && /http/i.test(shown)) return true;
+        const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
         try {

@@ -40,7 +40,8 @@ func asRendered(label string) string {
 // Mongolian ones), U+17B4..17B5 (#9316). Except the four Hangul fillers
 // (hangulFillers): Unicode counts them ignorable, but browsers draw them as
 // a blank of normal width, so dropping one would join two words the reader
-// sees apart into one host (`docs.google.com<filler>.evil.example`). A few Cf
+// sees apart into one host (`docs.google.com<filler>.evil.example`); a label
+// that holds one beside "http" misnames its destination (fillerClaim). A few Cf
 // characters do draw something (the prepended concatenation marks such as
 // U+0600); \p{Cf} dropped them before #9316 too, and still does. The web
 // console page uses the same set (linkLabelMisnamesHost):
@@ -91,6 +92,9 @@ func LinkLabelMisnamesHost(label, dest string) bool {
 // rules: the chat message validator reads a url as the today presenter
 // does, and must not refuse one for a second reader's parse.
 func LabelMisnamesHost(label, destHost string) bool {
+	if fillerClaim(label) {
+		return true
+	}
 	for _, claim := range urlLabelRE.FindAllString(asRendered(label), -1) {
 		lu, err := url.Parse(strings.TrimRight(claim, hostTrailingPunct))
 		if err != nil || lu.User != nil || lu.Hostname() == "" || !strings.EqualFold(lu.Hostname(), destHost) {
@@ -102,5 +106,17 @@ func LabelMisnamesHost(label, destHost string) bool {
 
 // labelClaims reports whether label, read as it renders, carries a URL.
 func labelClaims(label string) bool {
-	return urlLabelRE.MatchString(asRendered(label))
+	return urlLabelRE.MatchString(asRendered(label)) || fillerClaim(label)
+}
+
+// fillerClaim reports whether label carries a Hangul filler and the letters
+// "http": a URL with a filler in it renders as a URL with a blank in it, and
+// neither dropping the filler (which joins two hosts) nor keeping it (which
+// hides the URL from urlLabelRE) reads it safely, so such a label is a claim
+// the check can't vouch for and misnames its destination. An honest label
+// almost never holds both.
+func fillerClaim(label string) bool {
+	shown := asRendered(label)
+	return strings.ContainsFunc(shown, func(r rune) bool { return hangulFillers[r] }) &&
+		strings.Contains(strings.ToLower(shown), "http")
 }

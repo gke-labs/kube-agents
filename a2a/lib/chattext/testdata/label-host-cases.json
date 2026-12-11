@@ -78,10 +78,10 @@
     "misnames": true
   },
   {
-    "name": "Hangul filler (drawn as a blank, kept)",
+    "name": "Hangul filler inside the scheme",
     "label": "https:/\u3164/good.example/x",
     "dest": "https://evil.example/y",
-    "misnames": false
+    "misnames": true
   },
   {
     "name": "ignorable in an honest label",
@@ -100,5 +100,11 @@
     "label": "see https://good.example\uffa0evil.example/login",
     "dest": "https://good.exampleevil.example/login",
     "misnames": true
+  },
+  {
+    "name": "Hangul filler in prose",
+    "label": "\u3164report for good.example",
+    "dest": "https://evil.example/y",
+    "misnames": false
   }
 ]
