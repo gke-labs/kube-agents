@@ -1413,11 +1413,19 @@ HEAVY_LIST_EXCERPT_TEMPLATE = (
     "not a measured slowdown"
 )
 HEAVY_LIST_EXCERPT_JOIN = "; "
+# A caller's parts come most-listed first; past this many the excerpt would
+# outrun the report's excerpt clip (`audit_report.MAX_EXCERPT_CHARS`) and lose
+# the truncation note, so the rest are counted, not listed.
+HEAVY_LIST_EXCERPT_MAX_PARTS = 6
+HEAVY_LIST_MORE_PARTS = "and {count} more types listed at the threshold"
+# The workload fields a hit carries for `emit` (a cluster check has no workload).
+RECONCILER_HIT_KEY = "reconciler"
+RELEASE_HIT_KEY = "release"
 # A cut-off read is newest first: a caller counted at the threshold in it has
 # at least that many in the window, so it is filed, with the note; a read that
 # named nobody decides nothing.
 HEAVY_LIST_TRUNCATED_NOTE = (
-    " The read reached its limit of {limit} lines, so the counts are a lower bound."
+    ". The read reached its limit of {limit} lines, so the counts are a lower bound."
 )
 HEAVY_LIST_TRUNCATED_CLEAN_REASON = (
     "{prefix} the API server request log read reached its limit of {limit} lines "
@@ -9476,12 +9484,16 @@ def heavy_list_hits(
     truncated: bool,
     survivors: frozenset,
     node_addresses: frozenset[str] = frozenset(),
+    workload_records: dict[tuple[str, str, str], dict] | None = None,
 ) -> list[dict]:
     """§3.36's hits: each caller with a resource listed at least
     `HEAVY_LIST_MIN_COUNT` times, grouped by the workload (or outside caller)
     it resolves to. A provider address and a pod the standard exclusions drop
     (`_heavy_list_pod_excluded`, S1 here) are left out, and so is a pod address
-    with no pod (gone since): the exclusions are read from the pod."""
+    with no pod (gone since): the exclusions are read from the pod. A hit on a
+    workload carries that workload's `reconciler` and `release` from
+    `workload_records`, keyed as `survivors` is, since a cluster check's
+    finding takes them from its hit."""
     grouped: dict[tuple[str, str], dict] = {}
     for (address, agent, resource), count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
         if count < HEAVY_LIST_MIN_COUNT:
@@ -9503,6 +9515,11 @@ def heavy_list_hits(
                 continue
             obj = f"{owner_kind}/{owner_name}"
         hit = grouped.setdefault((namespace, obj), {"namespace": namespace, "object": obj, "parts": []})
+        if pod is not None:
+            record = (workload_records or {}).get((namespace, owner_kind, owner_name)) or {}
+            for key in (RECONCILER_HIT_KEY, RELEASE_HIT_KEY):
+                if record.get(key):
+                    hit[key] = record[key]
         hit["parts"].append(
             HEAVY_LIST_EXCERPT_TEMPLATE.format(
                 resource=resource, count=count, window=HEAVY_LIST_WINDOW_MINUTES, ip=address, agent=agent
@@ -9510,7 +9527,11 @@ def heavy_list_hits(
         )
     hits = []
     for hit in grouped.values():
-        excerpt = HEAVY_LIST_EXCERPT_JOIN.join(hit.pop("parts"))
+        parts = hit.pop("parts")
+        if len(parts) > HEAVY_LIST_EXCERPT_MAX_PARTS:
+            more = len(parts) - HEAVY_LIST_EXCERPT_MAX_PARTS
+            parts = parts[:HEAVY_LIST_EXCERPT_MAX_PARTS] + [HEAVY_LIST_MORE_PARTS.format(count=more)]
+        excerpt = HEAVY_LIST_EXCERPT_JOIN.join(parts)
         if truncated:
             excerpt += HEAVY_LIST_TRUNCATED_NOTE.format(limit=HEAVY_LIST_LOG_LIMIT)
         hits.append({**hit, "excerpt": excerpt})
@@ -9618,10 +9639,16 @@ def _collect_heavy_list_callers(
         running = [p for p in items if isinstance(p, dict) and (p.get("status") or {}).get("phase") == POD_PHASE_RUNNING]
         if running or items:
             pods_by_ip[address] = (running or items)[0]
-    survivors = frozenset((w["ns"], w["kind"], w["name"]) for w in workloads)
+    workload_records = {(w["ns"], w["kind"], w["name"]): w for w in workloads}
     node_addresses = node_internal_addresses(context.get(CONTEXT_NODES) or [])
     hits = heavy_list_hits(
-        counts, pod_cidrs, pods_by_ip, truncated=truncated, survivors=survivors, node_addresses=node_addresses
+        counts,
+        pod_cidrs,
+        pods_by_ip,
+        truncated=truncated,
+        survivors=frozenset(workload_records),
+        node_addresses=node_addresses,
+        workload_records=workload_records,
     )
     if truncated and not hits:
         _heavy_list_unevaluated(
