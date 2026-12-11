@@ -2325,6 +2325,15 @@ class ShapeTest(unittest.TestCase):
                 [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [gke_rule]}]}], slices, "1.35.8-gke.1975000")
                 self.assertEqual(shape["confidence"], ur.HIGH)
                 self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])
+        # A rule with scope "*" or none that names only a namespaced kind reaches no cluster-scoped
+        # write, so the selector exempts it as before: the matcher can't tell a gke.io kind's scope.
+        for scope in ("*", None):
+            with self.subTest(scope=scope, resource="managedcertificates"):
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["managedcertificates"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [gke_rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.MEDIUM)
         # A CRD write is cluster-scoped whatever scope the rule names: a rule with scope "*", or with
         # none, matches it too, and the selector exempts nothing there.
         for scope in ("*", None):

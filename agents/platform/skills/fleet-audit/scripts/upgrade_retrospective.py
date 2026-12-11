@@ -4735,7 +4735,8 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, cont
     # node's, a CSR's, a volume attachment's, a ClusterRole's, a CRD's), so no
     # selector exempts one. The set is the readiness module's own rows, each
     # in the label its matcher writes, and, per hook, the system CRD writes
-    # its rules can match at the cluster scope (scope Cluster, `*`, or none).
+    # its rules can match at the cluster scope (scope Cluster, or `*` or none
+    # on a wildcard resource).
     cluster_scoped_writes = {readiness.UPGRADE_PATH_LABEL.format(operation=operation, resource=resource) for _, _, resource, operation, scope in readiness.GRADED_TARGETS if scope == readiness.SCOPE_CLUSTER}
     cluster_scoped_writes |= {readiness.SYSTEM_CRD_MATCH_LABEL.format(operation=operation, resource=resource, group=group) for group, _, resource, operation, scope in readiness.SYSTEM_CRD_CLUSTER_WRITES if scope == readiness.SCOPE_CLUSTER}
     ready = _ready_services(endpointslices)
@@ -4755,12 +4756,15 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, cont
             cluster_scoped = cluster_scoped_writes
             if system_crd_writes_apply and not addon:
                 blocking += readiness.system_crd_write_matches(hook)
-                # `*` and an absent scope match cluster-scoped writes too; each
-                # such rule is pinned to the cluster scope so only those match.
-                # The matcher drops such a rule behind a selector that leaves
-                # out kube-system, so its cluster-scoped writes join the
-                # blocking writes here as well: no selector exempts them.
-                cluster_rules = [{**rule, "scope": readiness.SCOPE_CLUSTER} for rule in hook["rules"] if isinstance(rule, dict) and (rule.get("scope") or readiness.SCOPE_ANY) in (readiness.SCOPE_CLUSTER, readiness.SCOPE_ANY)]
+                # `*` and an absent scope match cluster-scoped writes too, but
+                # the matcher can't tell a cluster-scoped gke.io kind from a
+                # namespaced one, so such a rule counts only on a wildcard
+                # resource, which reaches the cluster-scoped kinds; it is
+                # pinned to the cluster scope so only those match. The matcher
+                # drops it behind a selector that leaves out kube-system, so
+                # its cluster-scoped writes join the blocking writes here as
+                # well: no selector exempts them.
+                cluster_rules = [{**rule, "scope": readiness.SCOPE_CLUSTER} for rule in hook["rules"] if isinstance(rule, dict) and (rule.get("scope") == readiness.SCOPE_CLUSTER or (not rule.get("scope") or rule.get("scope") == readiness.SCOPE_ANY) and any(isinstance(spec, str) and spec.split("/")[0] == readiness.WILDCARD for spec in rule.get("resources") or []))]
                 pinned = readiness.system_crd_write_matches({**hook, "rules": cluster_rules})
                 blocking += [label for label in pinned if label not in blocking]
                 cluster_scoped = cluster_scoped | set(pinned)
