@@ -627,3 +627,76 @@ class ScheduleAnswerShapeTest(unittest.TestCase):
         refused = schedule_tool.answer(7, {"code": "refused", "text": "no", "result": [1]})
         self.assertTrue(refused["result"]["isError"])
         self.assertEqual([{"type": "text", "text": "refused: no"}], refused["result"]["content"])
+
+
+class ScheduleSwitchDefaultTest(unittest.TestCase):
+    """The tool is dark unless the operator renders the switch exactly "true"."""
+
+    def test_a_fresh_broker_is_off(self):
+        import subprocess
+        import sys
+
+        out = subprocess.run(
+            [sys.executable, "-c", "import credential_proxy as c; print(c.CredentialProxyHandler.schedule_tool_enabled)"],
+            cwd=str(Path(__file__).resolve().parent), capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual("False", out)
+
+    def test_only_exactly_true_turns_it_on(self):
+        for environ, want in (
+            ({}, False),
+            ({schedule_tool.SCHEDULE_TOOL_ENV: ""}, False),
+            ({schedule_tool.SCHEDULE_TOOL_ENV: "TRUE"}, False),
+            ({schedule_tool.SCHEDULE_TOOL_ENV: "1"}, False),
+            ({schedule_tool.SCHEDULE_TOOL_ENV: "true"}, True),
+        ):
+            with self.subTest(environ=environ):
+                self.assertIs(want, schedule_tool.enabled(environ))
+
+
+class ProfileBindingRefusalTest(ProfileScheduleRouteTest):
+    """A credential bound to another pod, UID, profile or tier is refused before any claim is returned."""
+
+    def assert_refused_before_the_handler(self):
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"), token=CLAIMS_ONLY["token"])
+        self.assertEqual(403, status, body)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+        self.assertEqual([], self.seen, "the handler saw claims from a credential bound elsewhere")
+
+    def test_another_pod_or_uid(self):
+        for change in ({"pod": "another-pod"}, {"pod_uid": "another-uid"}):
+            with self.subTest(**change):
+                self.seen.clear()
+                fields = {"workload": PROFILE_SA, "uid": "sa-uid", "role": credential_proxy.CALLER_ROLE_PROFILE,
+                          "pod": POD, "pod_uid": POD_UID, **change}
+                CredentialProxyHandler.authenticator = _StubAuthenticator(credential_proxy.Principal(**fields))
+                self.assert_refused_before_the_handler()
+
+    def test_another_profile_or_tier(self):
+        for identity in (task_credential.ProfileIdentity("another-profile", "read"),
+                         task_credential.ProfileIdentity("auditor", "unattended")):
+            with self.subTest(identity=identity):
+                self.seen.clear()
+                CredentialProxyHandler.profile_gate = credential_proxy.ProfileTaskGate(
+                    trusted=tuple(DOC["trusted"]), identities={PROFILE_SA: identity},
+                    max_lifetime_raw=f"{DOC['max_lifetime_seconds']}s", clock=lambda: self.now,
+                )
+                self.assert_refused_before_the_handler()
+
+
+class SessionBindingRefusalTest(SessionScheduleRouteTest):
+    """A session credential bound to another pod or UID is refused before any claim is returned."""
+
+    def test_another_pod_or_uid(self):
+        for change in ({"pod": "another-pod"}, {"pod_uid": "another-uid"}):
+            with self.subTest(**change):
+                self.seen.clear()
+                fields = {"workload": session_fixtures.SESSION_SA, "uid": "sa-uid",
+                          "role": credential_proxy.CALLER_ROLE_SESSION, "pod": session_fixtures.SESSION_POD,
+                          "pod_uid": session_fixtures.POD_UID, **change}
+                CredentialProxyHandler.authenticator = _StubAuthenticator(credential_proxy.Principal(**fields))
+                status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"),
+                                         token=session_fixtures.SESSION["token"])
+                self.assertEqual(403, status, body)
+                self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+                self.assertEqual([], self.seen)

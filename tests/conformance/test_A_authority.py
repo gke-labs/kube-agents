@@ -4028,7 +4028,7 @@ class A3TheScheduleToolFailsClosed(unittest.TestCase):
                 for tool in st.TOOL_NAMES:
                     with self.subTest(verb=verb, tool=tool):
                         message = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                                   "params": {"name": tool, "arguments": {"verb": verb, "name": "x"}}}
+                                   "params": {"name": tool, "arguments": {"action": verb, "name": "x"}}}
                         handler, replies = self._handler(True, message)
                         handler._handle_schedule_tool()
                         self.assertEqual([(cp.HTTPStatus.OK, st.not_available(7))], replies)
