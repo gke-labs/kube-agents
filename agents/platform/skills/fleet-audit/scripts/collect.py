@@ -10175,7 +10175,9 @@ def _unbound_sa_set_aside(context: dict) -> tuple[str, str]:
     `unevaluated` is the `checks_unevaluated` reason when a group covering
     every ServiceAccount is granted a role (`_sa_groups_granted`'s
     `universal`) and the check would otherwise have reported a workload,
-    naming the bindings (the first `_SET_ASIDE_BINDINGS_SHOWN`, then a count). Not `checks_not_applicable`: the check
+    naming the bindings (the first `_SET_ASIDE_BINDINGS_SHOWN`, then a count).
+    The same sentence is also returned as `limitation`, so the drafted report
+    names the bindings. Not `checks_not_applicable`: the check
     cleared nothing there, and a not-applicable entry leaves the coverage
     denominator, so `finish` would resolve every open 2.14 finding on the
     cluster.
@@ -10198,14 +10200,16 @@ def _unbound_sa_set_aside(context: dict) -> tuple[str, str]:
     shielded_workloads = _unbound_sa_workloads(context, granted_namespaces={})
     if universal and shielded_workloads:
         verb = "grants" if len(universal) == 1 else "grant"
-        return (
-            f"Undetermined: {_name_bindings(universal)} {verb} a role to every "
-            "ServiceAccount by group, so this check's claim that nothing has "
-            "granted a ServiceAccount anything is false for all of them. The "
-            "check reported nothing on this cluster for that reason; it did not "
-            "find the cluster clean.",
-            "",
+        why = (
+            f"{_name_bindings(universal)} {verb} a role to every ServiceAccount by "
+            "group, so this check's claim that nothing has granted a ServiceAccount "
+            "anything is false for all of them. The check reported nothing on this "
+            "cluster for that reason; it did not find the cluster clean."
         )
+        # The same sentence as a limitation: `draft` copies the entry's
+        # `limitations` but only the slug of a `checks_unevaluated` entry, so
+        # without it the published gap would name no binding.
+        return f"Undetermined: {why}", f"§2.14 (unbound-sa-automount) was set aside: {why}"
     if universal:
         return "", ""
     shielded = sorted({wl["ns"] for wl, _ in shielded_workloads} & set(granted_namespaces))
