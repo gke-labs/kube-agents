@@ -14,9 +14,11 @@ checked against the shell that ships (lifted out of the script) with
   - it reaches one pod only: the leased project's host-cluster context
     (AGENT_CLUSTER_CONTEXT, which names PROJECT_ID), the lease's namespace, the
     operator's `<agent>-shell` StatefulSet's one replica, container `shell`;
-  - it removes one path only: the stream's note under /opt/data/scratch, the
-    audit id a bare label, handed to the pod's shell as data rather than
-    spliced into a command line; the `.lock` beside the note stays;
+  - it removes two paths only: the stream's note under /opt/data/scratch and,
+    after it, the stream's chat report (#9236), the audit id a bare label,
+    both handed to the pod's shell as data rather than spliced into a command
+    line; the `.lock` beside the note stays; a note it could not remove exits
+    non-zero and warns, a chat report it could not remove is named only;
   - a note that is there is given the grace period to be released by its own
     run first, since a unit that ended on its ceiling may have left a live
     worker, and is removed only if it outlives that;
@@ -206,8 +208,8 @@ class ReleaseStepTest(unittest.TestCase):
             argv[:12],
             ["--context", CONTEXT, "-n", NAMESPACE, "exec", POD, "-c", "shell", "--request-timeout=30s", "--", "sh", "-c"],
         )
-        # The path, the grace and the poll step are the shell's positionals,
-        # never part of the -c script.
+        # The note, the grace, the poll step and the chat report are the
+        # shell's positionals, never part of the -c script.
         self.assertEqual(argv[13:], ["sh", NOTE, str(grace_seconds()), str(poll_step_seconds()), CHAT_REPORT])
         self.assertIn('"$1"', argv[12])
         self.assertNotIn("compliance-audit", argv[12])
@@ -228,7 +230,7 @@ class ReleaseStepTest(unittest.TestCase):
     def test_a_timed_out_exec_warns_and_the_unit_goes_on(self):
         result = self.run_step(timeout_fires=True)
         self.assertIn(
-            f"WARNING: In-flight note (compliance-rbac-overgrant rep 2): kubectl exec into {NAMESPACE}/{POD} exited 124 (timed out after {grace_seconds() + round_trip_seconds()}s; the loop left in the pod may still remove the note)",
+            f"WARNING: In-flight note (compliance-rbac-overgrant rep 2): kubectl exec into {NAMESPACE}/{POD} exited 124 (timed out after {grace_seconds() + round_trip_seconds()}s; the loop left in the pod may still remove the note, and the chat report most likely stays for the next unit's release)",
             result.stderr,
         )
         self.assertFalse(self.argv_file.exists())
@@ -273,6 +275,24 @@ class ReleaseStepTest(unittest.TestCase):
         result = run(stuck)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"could not remove {stuck}", result.stdout)
+
+    def test_a_note_that_cannot_be_removed_still_exits_non_zero(self):
+        """The exit status is the note's, so the caller's warning fires for it,
+        whatever the chat report's removal did."""
+        snippet = pod_snippet()
+        note = self.dir / "inflight_compliance-audit.json"
+        (note / "inner").mkdir(parents=True)  # rm -f cannot remove a non-empty directory
+        report = self.dir / "chat_report_compliance-audit.json"
+        report.write_text("{}")
+        result = subprocess.run(
+            ["sh", "-c", snippet, "sh", str(note), "0", str(poll_step_seconds()), str(report)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(f"removed {note}", result.stdout)
+        self.assertIn(f"removed {report}, an earlier run record", result.stdout)
 
     def test_a_dead_repetitions_verdict_is_inherited_until_the_report_goes(self):
         """The leak, against audit_report.py itself: a `finish` that died after
