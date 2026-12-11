@@ -665,6 +665,7 @@ def _character_set(ranges: str) -> frozenset[str]:
     return frozenset(chars)
 
 
+_WRAPPED_HEAD_CHARS = _character_set(_WRAPPED_HEAD_ALPHABET)
 _CUT_WRAPPED_LEADS: tuple[tuple[re.Pattern[str], frozenset[str]], ...] = tuple(
     (_tool_output_form(re.compile(lead)), _character_set(alphabet)) for lead, alphabet in _WRAPPED_TOKEN_LEADS
 )
@@ -696,6 +697,14 @@ def _cut_wrapped_start(text: str) -> int | None:
         return None
     run = len(tail.group(0).lstrip("\r\n \t"))
     line_start = max(text.rfind("\n", 0, brk) + 1, brk - CUT_TAIL_WINDOW_CHARS)
+    # A run that starts with a JWT's `.` straight after a mask is the rest of
+    # a JWT whose start, and whose lead, the mask already took
+    # (`_JwtShape.end_through_overlap`): it goes from the mask on.
+    head_start = brk
+    while head_start > line_start and text[head_start - 1] in _WRAPPED_HEAD_CHARS:
+        head_start -= 1
+    if text.startswith(".", head_start) and text.endswith(REDACTED, 0, head_start):
+        return head_start - len(REDACTED)
     best = None
     for lead, alphabet in _CUT_WRAPPED_LEADS:
         run_start = brk
