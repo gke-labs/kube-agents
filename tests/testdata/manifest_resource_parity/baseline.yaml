@@ -100,12 +100,6 @@ entries:
     measure: 2
     detail: "missing limits.ephemeral-storage, requests.ephemeral-storage"
     issue: 4341
-  - workload: "golden Deployment/platformagent-a2a-console"
-    container: console
-    rule: resources-declared
-    measure: 2
-    detail: "missing limits.ephemeral-storage, requests.ephemeral-storage"
-    issue: 4341
   - workload: "golden Deployment/platformagent-a2a-gateway"
     container: gateway
     rule: resources-declared

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
+	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/tokenreview"
 )
 
 const (
@@ -329,5 +331,114 @@ func TestOptionsAudienceCallersUnsetChangeNothing(t *testing.T) {
 	cfg := embedderConfig(t, up.srv.URL, Options{AudienceCallers: map[string][]string{}})
 	if rec := getPods(buildTestHandler(t, cfg, slog.New(slog.DiscardHandler)), testCallerToken); rec.Code != http.StatusOK {
 		t.Errorf("--auth-mode=none with an empty AudienceCallers: code = %d, want 200", rec.Code)
+	}
+}
+
+// A reloadable audience admits the callers its set holds at each request, and nobody another
+// audience admits: the set is read per request, through the whole handler.
+func TestOptionsReloadableAudienceCallersFollowTheirSet(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv(sessionAudienceEnv, testSessionAudience)
+	t.Setenv(sessionCallersEnv, testSessionCaller)
+	up := newCountingUpstream(t)
+	review := newReviewServer(t, map[string]reviewedToken{
+		"own":                     {testReviewCaller, testReviewAudience},
+		"listed":                  {testEmbedderCaller, testEmbedderAudience},
+		"unlisted":                {testUnlistedCaller, testEmbedderAudience},
+		"own-caller-reloadable":   {testReviewCaller, testEmbedderAudience},
+		"session-reloadable":      {testSessionCaller, testEmbedderAudience},
+		"listed-caller-own-token": {testEmbedderCaller, testReviewAudience},
+	})
+	workers := tokenreview.NewCallerList(testEmbedderCaller, testReviewCaller, testSessionCaller)
+	h := buildTestHandler(t, assembled(t, tokenReviewArgs(up.srv.URL, review.URL, "--cache-max-bytes=0"), Options{
+		ReloadableAudienceCallers: map[string]tokenreview.CallerSet{testEmbedderAudience: workers},
+	}), slog.New(slog.DiscardHandler))
+
+	expect := func(when string, want map[string]int) {
+		t.Helper()
+		for _, token := range slices.Sorted(maps.Keys(want)) {
+			before := up.calls.Load()
+			rec := getPods(h, token)
+			if rec.Code != want[token] {
+				t.Errorf("%s, token %q: code = %d, want %d; body = %s", when, token, rec.Code, want[token], rec.Body.String())
+			}
+			if forwarded := up.calls.Load() - before; want[token] != http.StatusOK && forwarded != 0 {
+				t.Errorf("%s, token %q: the upstream got %d requests for a refused caller", when, token, forwarded)
+			}
+		}
+	}
+	expect("with the caller on the set", map[string]int{
+		"own":                     http.StatusOK,
+		"listed":                  http.StatusOK,
+		"unlisted":                http.StatusUnauthorized,
+		"own-caller-reloadable":   http.StatusUnauthorized,
+		"session-reloadable":      http.StatusUnauthorized,
+		"listed-caller-own-token": http.StatusUnauthorized,
+	})
+	workers.Store(nil)
+	expect("with the set emptied", map[string]int{"own": http.StatusOK, "listed": http.StatusUnauthorized})
+	workers.Store([]string{testEmbedderCaller})
+	expect("with the caller back", map[string]int{"listed": http.StatusOK})
+}
+
+func TestOptionsReloadableAudienceCallersFailStartup(t *testing.T) {
+	jwtArgs := []string{"--auth-mode=jwt", "--upstream-url=" + testUnusedAPIServer, "--jwt-issuer=https://issuer.test", "--jwt-audiences=" + testJWTAudience}
+	noneArgs := []string{"--auth-mode=none", "--listen-addr=127.0.0.1:18443", "--upstream-url=" + testUnusedAPIServer}
+	set := tokenreview.NewCallerList(testEmbedderCaller)
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		env        map[string]string
+		fixed      map[string][]string
+		reloadable map[string]tokenreview.CallerSet
+		want       string
+	}{
+		{name: "the server's own audience", reloadable: map[string]tokenreview.CallerSet{testReviewAudience: set}, want: "already configured by --audience"},
+		{
+			name:       "the session audience",
+			env:        map[string]string{sessionAudienceEnv: testSessionAudience, sessionCallersEnv: testSessionCaller},
+			reloadable: map[string]tokenreview.CallerSet{testSessionAudience: set},
+			want:       "already configured by another audience's caller list",
+		},
+		{
+			name:       "an AudienceCallers audience",
+			fixed:      map[string][]string{testEmbedderAudience: {testEmbedderCaller}},
+			reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: set},
+			want:       "already configured by another audience's caller list",
+		},
+		{name: "an empty audience", reloadable: map[string]tokenreview.CallerSet{"": set}, want: "is not one audience name"},
+		{name: "a padded audience", reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience + " ": set}, want: "is not one audience name"},
+		{name: "two audiences in one key", reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience + ",other": set}, want: "is not one audience name"},
+		{name: "a nil set", reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: nil}, want: "has no caller set"},
+		{name: "a typed-nil set", reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: (*tokenreview.CallerList)(nil)}, want: "has no caller set"},
+		{name: "auth mode none", args: noneArgs, reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: set}, want: "--auth-mode=none cannot be combined with Options.ReloadableAudienceCallers"},
+		{name: "auth mode jwt alone", args: jwtArgs, reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: set}, want: `Options.ReloadableAudienceCallers requires "token-review"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProxyEnv(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			args := tc.args
+			if len(args) == 0 {
+				args = tokenReviewArgs(testUnusedAPIServer, testUnusedAPIServer)
+			}
+			opts := Options{AudienceCallers: tc.fixed, ReloadableAudienceCallers: tc.reloadable}
+			_, err := buildHandler(context.Background(), assembled(t, args, opts), k8sapiproxy.ModeReadOnlyWithDryRun, slog.New(slog.DiscardHandler), k8sapiproxy.NewMetrics(), nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("buildHandler: err = %v, want one containing %q", err, tc.want)
+			}
+			var refused *AudienceCallersError
+			if !errors.As(err, &refused) {
+				t.Errorf("err = %v (%T), want an *AudienceCallersError", err, err)
+			}
+		})
+	}
+	// An empty set starts: it admits no one until its owner fills it.
+	clearProxyEnv(t)
+	if _, err := buildHandler(context.Background(), assembled(t, tokenReviewArgs(testUnusedAPIServer, testUnusedAPIServer), Options{
+		ReloadableAudienceCallers: map[string]tokenreview.CallerSet{testEmbedderAudience: &tokenreview.CallerList{}},
+	}), k8sapiproxy.ModeReadOnlyWithDryRun, slog.New(slog.DiscardHandler), k8sapiproxy.NewMetrics(), nil); err != nil {
+		t.Errorf("an empty reloadable set: %v", err)
 	}
 }

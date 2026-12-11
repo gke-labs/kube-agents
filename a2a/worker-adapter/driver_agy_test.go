@@ -91,9 +91,6 @@ func TestTheAgyDecoderReadsASuccessfulTurn(t *testing.T) {
 	if u.InputTokens != 7828 || u.OutputTokens != 1 || u.DurationMs != 2349 || u.Model != "model-default" {
 		t.Errorf("usage %+v", u)
 	}
-	if r.Telemetry.hasTotal {
-		t.Error("agy reports no cost, so there must be no running total")
-	}
 }
 
 func TestAnAgyTurnWithDeniedActionsFails(t *testing.T) {
@@ -188,9 +185,6 @@ func TestTheAgyDriverKeepsItsContract(t *testing.T) {
 	if got := d.WithResume(argv, ""); !slices.Equal(got, argv) {
 		t.Errorf("no session resumes nothing: %v", got)
 	}
-	if _, ok := d.WithDelegateServerEnv(argv, "K", "V"); ok || d.ConfiguresMCP(argv) {
-		t.Error("agy's MCP configuration is #6712's; the driver configures none yet")
-	}
 	if d.ConfigDirEnv("/task/home") != "HOME=/task/home" {
 		t.Errorf("config dir env %q", d.ConfigDirEnv("/task/home"))
 	}
@@ -244,6 +238,130 @@ func TestAnAgyTaskRunsThroughTheAdapter(t *testing.T) {
 		if env.From.Session == session && env.From.AgentType != string(persona.Antigravity) {
 			t.Errorf("%s from %+v, want agent type antigravity", env.Kind, env.From)
 		}
+	}
+}
+
+// agyNoResult as agyLines' response leaves the stream with no result line.
+const agyNoResult = "\x00"
+
+// agyLines writes agy stream-json lines for one conversation to a harness
+// stub: init, then each step_update given, then a SUCCESS result unless the
+// response is agyNoResult.
+func agyLines(t *testing.T, response string, steps ...map[string]any) []string {
+	t.Helper()
+	const conv = "6bd4ed09-0000-4000-8000-0000000000d1"
+	line := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	lines := []string{line(map[string]any{"event": "init", "conversation_id": conv, "init": map[string]any{"model": "model-default"}})}
+	for _, su := range steps {
+		su["conversation_id"] = conv
+		lines = append(lines, line(map[string]any{"event": "step_update", "step_update": su}))
+	}
+	if response != agyNoResult {
+		lines = append(lines, line(map[string]any{"event": "result", "result": map[string]any{"conversation_id": conv, "status": "SUCCESS", "response": response}}))
+	}
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return stub(t, fmt.Sprintf("read first || exit 1\ncat %q\n", path))
+}
+
+func agyDelta(index int, text string) map[string]any {
+	return map[string]any{"step_index": index, "state": "ACTIVE", "step_type": "agent_response", "text_delta": text}
+}
+
+// agy streams the answer in text deltas, and a step line can be split
+// across two of them: neither half reaches progress, which carries the
+// answer's prose and no step line, as it does for a harness that sends
+// whole blocks (TestProgressCarriesNoStepLine).
+func TestAnAgyStepLineSplitAcrossDeltasStaysOffProgress(t *testing.T) {
+	answer := "payments-api is OOMKilled on every start.\n\n[next: raise payments-api's memory limit]"
+	for name, deltas := range map[string][]string{
+		"inside the label":   {"payments-api is OOMKilled on every start.\n\n[next: raise", " payments-api's memory limit]"},
+		"inside the opener":  {"payments-api is OOMKilled on every start.\n\n[ne", "xt: raise payments-api's memory limit]"},
+		"across three":       {"payments-api is OOMKilled on every start.\n\n[", "next: raise payments-api's", " memory limit]"},
+		"whole in one delta": {"payments-api is OOMKilled on every start.\n\n[next: raise payments-api's memory limit]"},
+		"at the line start":  {"payments-api is OOMKilled on every start.\n\n", "[next: raise payments-api's memory limit]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var steps []map[string]any
+			for _, d := range deltas {
+				steps = append(steps, agyDelta(1, d))
+			}
+			id := "task-agy-step-" + strings.ReplaceAll(name, " ", "-")
+			out, _, task := runAgyTask(t, "chat-agy-step-"+strings.ReplaceAll(name, " ", "-"), id, agyLines(t, answer, steps...))
+			if out.err != nil || out.res.State != lib.StateCompleted {
+				t.Fatalf("state=%q err=%v", out.res.State, out.err)
+			}
+			got := artifactText(task, lib.ArtifactProgress)
+			if !strings.Contains(got, "OOMKilled") {
+				t.Fatalf("progress %q, want the answer's prose", got)
+			}
+			if strings.Contains(got, "[") || strings.Contains(got, "memory limit") {
+				t.Errorf("progress %q carries part of the step line", got)
+			}
+		})
+	}
+}
+
+// A held tail that is no step line isn't lost: it goes out at the turn's
+// next tool call, at its result, or when the stream ends with no result. A
+// whole step line that more prose follows is no step, and stays as text.
+func TestAnAgyHeldTailThatIsNoStepLineStillReachesProgress(t *testing.T) {
+	tool := map[string]any{"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command",
+		"tool_info": map[string]any{"name": "run_command", "parameters": map[string]any{"CommandLine": "kubectl get pods"}}}
+	for name, steps := range map[string][]map[string]any{
+		"before a tool call":        {agyDelta(1, "Checking the pods.\n[ne"), tool, agyDelta(3, "Found them.")},
+		"before the result":         {agyDelta(1, "Checking the pods.\n[ne")},
+		"before no result":          {agyDelta(1, "Checking the pods.\n[ne")},
+		"before more prose":         {agyDelta(1, "Checking the pods.\n[ne"), agyDelta(1, "xt: a]"), agyDelta(1, "\nMore prose.")},
+		"newline before more prose": {agyDelta(1, "Checking the pods.\n[next: a]\n"), agyDelta(1, "More prose.")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := "task-agy-tail-" + strings.ReplaceAll(name, " ", "-")
+			response, want := "Done.", lib.StateCompleted
+			if name == "before no result" {
+				response, want = agyNoResult, lib.StateFailed
+			}
+			out, events, task := runAgyTask(t, "chat-agy-tail-"+strings.ReplaceAll(name, " ", "-"), id, agyLines(t, response, steps...))
+			if out.err != nil || out.res.State != want {
+				t.Fatalf("state=%q err=%v, want %q", out.res.State, out.err, want)
+			}
+			if name == "before more prose" || name == "newline before more prose" {
+				if got := artifactText(task, lib.ArtifactProgress); !strings.Contains(got, "[next: a]\nMore prose.") {
+					t.Errorf("progress %q, want the step line kept as text before the prose after it", got)
+				}
+				return
+			}
+			if got := artifactText(task, lib.ArtifactProgress); !strings.Contains(got, "Checking the pods.") || !strings.Contains(got, "[ne") {
+				t.Errorf("progress %q, want the prose and its held tail", got)
+			}
+			// The tail goes out ahead of the tool call's activity, where it was written.
+			var order []string
+			for _, env := range events {
+				var upd lib.ArtifactUpdate
+				if env.Kind != lib.KindArtifactUpdate || json.Unmarshal(env.Payload, &upd) != nil {
+					continue
+				}
+				for _, p := range upd.Artifact.Parts {
+					if upd.Artifact.Name == lib.ArtifactProgress && p.Kind == "text" {
+						order = append(order, p.Text)
+					}
+				}
+				if upd.Artifact.Name == lib.ArtifactActivity {
+					order = append(order, "<activity>")
+				}
+			}
+			if joined := strings.Join(order, "|"); name == "before a tool call" && !strings.Contains(joined, "[ne|<activity>") {
+				t.Errorf("progress and activity in order %q, want the held tail just before the tool call", joined)
+			}
+		})
 	}
 }
 

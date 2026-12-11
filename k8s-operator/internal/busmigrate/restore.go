@@ -162,7 +162,7 @@ var ErrOverRenderedLimits = errors.New("snapshot does not fit the operator's ren
 // (widenedMaxConsumers).
 func withRenderedLimits(cfg nats.StreamConfig, policy StreamPolicy) nats.StreamConfig {
 	cfg.MaxBytes = policy.MaxBytes
-	cfg.MaxAge = policy.MaxAge
+	cfg.MaxAge = widenedMaxAge(cfg.MaxAge, policy.MaxAge, policy.KeepWiderMaxAge)
 	cfg.MaxConsumers = widenedMaxConsumers(cfg.MaxConsumers, policy.MaxConsumers)
 	return cfg
 }
@@ -179,6 +179,21 @@ func widenedMaxConsumers(snapshot, rendered int) int {
 		return snapshot
 	}
 	return rendered
+}
+
+// widenedMaxAge is the max_age a forward restore creates a stream with: the
+// render's, unless keepWider and the snapshot's is longer. A snapshot with no
+// age (zero) keeps none: zero is an age not yet set, and the render's is only
+// the floor, which can be shorter than the install's bound, so setting it
+// could drop entries still in use. A render of zero is no age either way.
+func widenedMaxAge(snapshot, rendered time.Duration, keepWider bool) time.Duration {
+	if !keepWider || rendered <= 0 {
+		return rendered
+	}
+	if snapshot <= 0 {
+		return 0
+	}
+	return max(snapshot, rendered)
 }
 
 // fitsRenderedLimits refuses a snapshot whose state, as its pinned metadata
@@ -218,7 +233,9 @@ type Opener func() (io.ReadCloser, error)
 // restores, hashing exactly the bytes it sends, and sends the restore's
 // final message, the one on which nats-server builds the stream, only when
 // they match too. On a late mismatch it withholds that message and deletes
-// the name, which a clustered server keeps reserved after a stalled restore.
+// the name, which a clustered server keeps reserved after a stalled restore,
+// then waits out the abandoned restore (abandonedRestoreWait) before it
+// returns, so a caller doesn't restore the same name inside that window.
 // state is the snapshot's, which the server uses only to size the restore.
 func RestoreVerified(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, state nats.StreamState, takenAt time.Time, open Opener, wantDigest string, policy StreamPolicy) error {
 	_, err := RestoreVerifiedCounting(ctx, nc, cfg, state, takenAt, open, wantDigest, policy)
@@ -233,6 +250,9 @@ func RestoreVerifiedCounting(ctx context.Context, nc *nats.Conn, cfg nats.Stream
 	// The stream is held to the width it is sent with, on the way in and on
 	// read-back, as it is to the rendered max_bytes and max_age.
 	policy.MaxConsumers = cfg.MaxConsumers
+	// And to the age it is sent with, which a policy that keeps a wider
+	// max_age may have taken from the snapshot (widenedMaxAge).
+	policy.MaxAge = cfg.MaxAge
 	if d := policy.Check(cfg); len(d) != 0 {
 		return 0, fmt.Errorf("stream %s: %w: %s", cfg.Name, ErrOutsidePolicy, strings.Join(d, "; "))
 	}
@@ -299,10 +319,41 @@ func restoreChecked(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, s
 			if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, cfg.Name), nil, nil); derr != nil {
 				return 0, fmt.Errorf("stream %s: %w, and freeing its name failed: %v", cfg.Name, err, derr)
 			}
+			// The abandoned restore is still open on the server until its
+			// stall timer fires, and that cleanup removes whatever
+			// stream holds the name by then: a restore of the same name
+			// started sooner would be deleted under its caller.
+			if werr := waitOutAbandonedRestore(ctx); werr != nil {
+				return 0, werr
+			}
 		}
 		return 0, fmt.Errorf("stream %s: %w", cfg.Name, err)
 	}
 	return consumers, verifyOrDelete(ctx, nc, policy)
+}
+
+// abandonedRestoreWait is how long a restore the client stopped sending
+// stays open on the server: nats-server gives up on a restore after 5s with
+// no chunk (processStreamRestore's activity interval), plus margin for the
+// clustered path to apply the cleanup. A stream restored under the same name
+// within that window can be deleted when the abandoned one is cleaned up:
+// measured on 2.11.17 in about half of the runs of TestOneToThreeKeepsTheBus,
+// and seen on 2.15.3 in CI (TestAFailedThreeToOneRunIsUndone). It is a margin,
+// not a confirmation: the server says nothing when the cleanup has been
+// applied, so a meta leader slow enough to apply it later still could, and
+// verifyRestoredStreams is the check after it. A var so tests can shorten it.
+var abandonedRestoreWait = 7 * time.Second
+
+// waitOutAbandonedRestore waits abandonedRestoreWait, or until ctx ends.
+func waitOutAbandonedRestore(ctx context.Context) error {
+	t := time.NewTimer(abandonedRestoreWait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func digestOf(open Opener) (string, error) {

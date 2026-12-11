@@ -78,9 +78,29 @@ RUN_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 # equal), as this file imports nothing (the module docstring).
 RUN_STARTS_DIR = "run-starts"
 RUN_START_PREFIX = "started-"
+# A run's declared-intent record (#7950): the declared-intent search the broker
+# ran for a scheduled built-in run when the run asked, stored once under
+# `runs/declared-<run id>` and read back by that run's finish. Mirrored from audit_report_store.DECLARED_PREFIX.
+DECLARED_PREFIX = "declared-"
 RUN_ID_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 RUN_START_HISTORY = 8
 RUN_START_MAX_BYTES = 4096
+
+# A run's state and report records (#5619): an audit's run-over-run state and
+# the report a reader reads, for an audit that keeps them (the upgrade
+# retrospective). Broker store only, `runs/state-<run>` and `runs/report-<run>`
+# on the wire. The run's own task writes its own, and the shell writes the
+# one-time seed's, `<prefix>seed`. Restated from audit_report_store
+# (STATE_PREFIX, REPORT_RECORD_PREFIX, the caps) and credential_proxy
+# (REPORT_SEED_RUN, the writer header and stamp); tests hold them equal.
+STATE_RECORD_PREFIX = "state-"
+REPORT_RECORD_PREFIX = "report-"
+RUN_RECORD_PREFIXES = (STATE_RECORD_PREFIX, REPORT_RECORD_PREFIX)
+STATE_MAX_BYTES = 1 << 20
+REPORT_RECORD_MAX_BYTES = 1 << 20
+SEED_RUN = "seed"
+REPORT_WRITER_HEADER = "X-Report-Writer"
+REPORT_WRITER_BUILTIN = "builtin-schedule"
 # The store's own time of first receipt, which orders the records: the
 # listener sets it, replacing any a writer sends, and the done mark keeps it;
 # the file store sets it as it writes. A record with none (written before it
@@ -148,9 +168,11 @@ def stream_is_shadow(stream: dict) -> bool:
 # and runs to megabytes; `ledger_body` is the rendered issue body, which is
 # `finish`'s memory and not a status; the three id lists are summarised as
 # `new`/`resolved`/`current`, and the reader that wants the ids themselves
-# reads the envelope through `load_latest` instead.
+# reads the envelope through `load_latest` instead. `report` is the chat report
+# the A2A gateway posts for a scheduled run (#5618): the same words the chat
+# relay posted, and its `silent` is not the run's `silent_ok`.
 _NEVER_PROJECTED = frozenset(
-    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids"}
+    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids", "report"}
 )
 
 
@@ -1075,7 +1097,9 @@ def task_credential_headers(path: str) -> dict[str, str]:
 
     The task credential is sent only when the file holds one, and a report
     credential (one that names no target, as a claims-only one also does) only
-    on the audit-report routes.
+    on the audit-report routes. A repository-read credential (no target,
+    `repo_read` true) is sent on the version-control read verbs alone, so never
+    here.
     Every request this client makes is on those routes, so in practice: sent
     when present. A missing file is no task. A file that cannot be read, or
     whose value is not one compact JWT, raises ReportStoreUnavailable rather
@@ -1097,23 +1121,26 @@ def task_credential_headers(path: str) -> dict[str, str]:
         return {}
     if len(token) > MAX_TASK_CREDENTIAL_BYTES or not _TASK_CREDENTIAL_SHAPE.match(token):
         raise ReportStoreUnavailable("the task credential file does not hold a task credential")
-    if _is_report_credential(token) and not _audit_reports_path(path):
+    nats = _targetless_nats(token)
+    if nats is not None and (nats.get("repo_read") is True or not _audit_reports_path(path)):
         return {}
     return {TASK_CREDENTIAL_HEADER: token}
 
 
-def _is_report_credential(token: str) -> bool:
-    """credential_proxy_client._is_report_credential: claims read unverified."""
+def _targetless_nats(token: str) -> dict | None:
+    """credential_proxy_client._targetless_nats: claims read unverified."""
     parts = token.split(".")
     if len(parts) != 3:
-        return False
+        return None
     segment = parts[1]
     try:
         claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
     except (ValueError, RecursionError):
-        return False
+        return None
     nats = claims.get("nats") if isinstance(claims, dict) else None
-    return isinstance(nats, dict) and "target" not in nats
+    if isinstance(nats, dict) and "target" not in nats:
+        return nats
+    return None
 
 
 def _task_credential_nats_claims() -> dict | None:
@@ -1140,6 +1167,70 @@ def _task_credential_nats_claims() -> dict | None:
         return None
     nats = claims.get("nats") if isinstance(claims, dict) else None
     return nats if isinstance(nats, dict) else None
+
+
+# An audit's cross-run carry (#7466): what a run leaves for the next one of its
+# stream that isn't the ledger, on profile work, where scratch is emptied after
+# every task. A scheduled run's `finish` writes it once as its own state record
+# (`state-<task>`, audit_report._save_carry), from the scratch files the run's
+# steps left; the next run's `start` reads the current record
+# (current_run_record) back into those files (audit_report._restore_carry), so
+# the steps read scratch as they do in the shell. A carry state record says
+# CARRY_RECORD_VERSION; the upgrade retrospective's own state records say
+# another version and are never read or written as carry. A missing piece
+# reads as none: a run with no carry behaves as a first run, as every run on
+# profile work did before.
+CARRY_RECORD_VERSION = "carry-1"
+CARRY_KEY = "carry"
+# The pieces: manifest_delta's scheduled digest record, and patch_readiness's
+# per-project served-order stamps (project -> {cluster: stamp}).
+CARRY_MANIFEST_DIGEST = "manifest_digest"
+CARRY_READINESS_LAST_RUN = "patch_readiness_last_run"
+
+
+def read_carry_record(store: "BrokerReportStore", stream: str, repo: str) -> tuple[str | None, dict]:
+    """(run, carry) of `stream`'s current state record: (None, {}) for none.
+
+    None of these is an error: a stream whose runs published before carry
+    records existed (current_run_record raises then, for the retrospective's
+    sake), and a record of another version (the retrospective's own) or of
+    no readable shape, all read as no carry, a first run. A store that can't
+    answer raises ReportStoreUnavailable: a writer must not take an outage
+    for an empty carry and write over the one there is.
+    """
+    try:
+        current = current_run_record(store, STATE_RECORD_PREFIX, stream, repo)
+    except ReportStoreUnavailable:
+        raise
+    except Exception:  # noqa: BLE001 -- no readable carry is a first run, never a failed one
+        return None, {}
+    if current is None:
+        return None, {}
+    run, data = current
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return run, {}
+    if not isinstance(record, dict) or record.get("version") != CARRY_RECORD_VERSION:
+        return run, {}
+    carry = record.get(CARRY_KEY)
+    return run, carry if isinstance(carry, dict) else {}
+
+
+def read_carry(store: "BrokerReportStore", stream: str, repo: str) -> dict:
+    """The carry of `stream`'s current state record: {} for none, and for a store that can't answer."""
+    try:
+        return read_carry_record(store, stream, repo)[1]
+    except ReportStoreUnavailable:
+        return {}
+
+
+def carry_record(run: str, carry: dict) -> bytes:
+    """A carry state record's bytes. Raises ValueError over the store's cap."""
+    data = (json.dumps({"version": CARRY_RECORD_VERSION, "run_id": run, CARRY_KEY: carry}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > STATE_MAX_BYTES:
+        raise ValueError(f"the {STATE_RECORD_PREFIX}{run} record is {len(data)} bytes, over the store's {STATE_MAX_BYTES}")
+    return data
 
 
 def task_id_from_credential() -> str | None:
@@ -1184,6 +1275,20 @@ def task_trigger_is_schedule() -> bool:
     return RUN_ID_RE.match(name[len(TASK_TRIGGER_SCHEDULE_PREFIX):]) is not None
 
 
+def task_trigger_stream() -> str | None:
+    """The stream this pod's builtin schedule trigger names (`schedule/<stream>`), or None.
+
+    Read unverified, as `task_trigger_is_schedule` reads it. A run keeps its
+    state and report records (#5619) under this stream: a canary row's is its
+    own (`<audit>-canary`), so it never reads or moves the live job's baseline.
+    The broker verifies the trigger again on every write.
+    """
+    if not task_trigger_is_schedule():
+        return None
+    nats = _task_credential_nats_claims() or {}
+    return str(nats["trigger"]["name"])[len(TASK_TRIGGER_SCHEDULE_PREFIX):]
+
+
 def _audit_reports_path(path: str) -> bool:
     path = urllib.parse.urlsplit(path).path
     return path == AUDIT_REPORTS_ROUTE or path.startswith(AUDIT_REPORTS_ROUTE + "/")
@@ -1223,6 +1328,53 @@ def _broker_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
+def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, repo: str) -> tuple[str, bytes] | None:
+    """The current state or report record (#5619) of a stream: `(run, bytes)`, or None for a first run.
+
+    The record of the newest run this stream published that saved one: first
+    the run `latest` came from, which the broker stamped
+    `builtin-schedule:<audit>:<task>`, then the ring's other runs, newest
+    first. A run that died before `finish` wrote no ring entry, so it never
+    moves the baseline, whatever record it saved; a run whose save failed is
+    passed over for the one before it. Failing every run, the shell's one-time
+    seed. None only when no run of this stream has published either: a first
+    run. A stream whose runs published and none saved a record, with no seed,
+    raises ReportStoreError, because a run from no state would announce every
+    held finding resolved. A store that can't answer raises, as every read does.
+    """
+    stamp = f"{REPORT_WRITER_BUILTIN}:{audit_id}:"
+
+    def own_run(writer: str | None) -> str | None:
+        return writer[len(stamp):] if writer and writer.startswith(stamp) else None
+
+    def candidates():
+        # Lazily: the ring is listed, and its entries read, only when
+        # `latest`'s run saved no record.
+        yield own_run(store.latest_writer(audit_id, repo))
+        for name in reversed(store.list_runs(audit_id, repo)):
+            yield own_run(store.run_writer(audit_id, repo, name))
+
+    published = False
+    seen: set[str] = set()
+    for run in candidates():
+        if run is None or run in seen:
+            continue
+        seen.add(run)
+        published = True
+        data = store.read_run_record(prefix, audit_id, repo, run)
+        if data is not None:
+            return run, data
+    data = store.read_run_record(prefix, audit_id, repo, SEED_RUN)
+    if data is not None:
+        return SEED_RUN, data
+    if published:
+        raise ReportStoreError(
+            f"{audit_id}'s runs published and none saved a {prefix}record, and there is no seed: "
+            "nothing to start from but an empty state, which would read every held finding as resolved"
+        )
+    return None
+
+
 class BrokerReportStore(str):
     """The report store, read and written through the broker's /v1/audit-reports.
 
@@ -1258,6 +1410,10 @@ class BrokerReportStore(str):
 
     def _request(self, method: str, path: str, body: bytes | None = None) -> bytes:
         """One request; the body of a 2xx answer. Raises as the class says."""
+        return self._exchange(method, path, body)[0]
+
+    def _exchange(self, method: str, path: str, body: bytes | None = None) -> tuple[bytes, dict[str, str]]:
+        """One request; the body and headers of a 2xx answer. Raises as the class says."""
         if not self.url:
             raise ReportStoreUnavailable(f"the report store is unavailable: {BROKER_URL_ENV} is unset")
         if urllib.parse.urlsplit(self.url).scheme not in ("http", "https"):
@@ -1268,7 +1424,7 @@ class BrokerReportStore(str):
         request = urllib.request.Request(self.url + path, data=body, method=method, headers=headers)
         try:
             with _broker_opener().open(request, timeout=BROKER_TIMEOUT_S) as response:
-                return response.read()
+                return response.read(), {k.lower(): v for k, v in response.headers.items()}
         except urllib.error.HTTPError as exc:
             status = exc.code
             answer = _answer_body(exc)
@@ -1386,6 +1542,31 @@ class BrokerReportStore(str):
         except FileNotFoundError:
             return None
 
+    def request_declared(self, stream: str, repo: str, run_id: str) -> bytes:
+        """Ask the broker for this run's declared-intent record (`runs/declared-<run id>`, #7950); the record's bytes.
+
+        An empty PUT: the broker searches the install's publish repository
+        itself and stores the result once, so nothing this task sends shapes
+        it; a stored record is answered as it is. Only the run itself may ask,
+        under its own task id on its trigger's stream, and the broker refuses
+        anything else. Raises as `_request` does; the caller treats any failure
+        as no record.
+        """
+        return self._request("PUT", self._stream_path(stream, repo, "runs", self._declared_name(run_id)), b"")
+
+    def read_declared(self, audit_id: str, repo: str, run_id: str) -> bytes | None:
+        """One run's declared-intent record's bytes; None when the store holds none."""
+        try:
+            return self._request("GET", self._stream_path(audit_id, repo, "runs", self._declared_name(run_id)))
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _declared_name(run_id: str) -> str:
+        if not RUN_ID_RE.match(str(run_id)):
+            raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
+        return DECLARED_PREFIX + run_id
+
     def last_run_start(self, audit_id: str, repo: str) -> dict | None:
         """The newest record the stream list carries for this stream (`last_run_start`)."""
         key = broker_store_key(repo)
@@ -1399,6 +1580,41 @@ class BrokerReportStore(str):
         if not RUN_ID_RE.match(str(run_id)):
             raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
         return RUN_START_PREFIX + run_id
+
+    def latest_writer(self, audit_id: str, repo: str) -> str | None:
+        """Who wrote `latest`, as the broker stamped it (REPORT_WRITER_HEADER); None when unstamped or absent."""
+        try:
+            _, headers = self._exchange("GET", self._stream_path(audit_id, repo, "latest"))
+        except FileNotFoundError:
+            return None
+        return headers.get(REPORT_WRITER_HEADER.lower())
+
+    def run_writer(self, audit_id: str, repo: str, name: str) -> str | None:
+        """Who wrote one ring entry, as the broker stamped it (REPORT_WRITER_HEADER); None when unstamped or gone."""
+        try:
+            _, headers = self._exchange("GET", self._stream_path(audit_id, repo, "runs", self._stamp(name)))
+        except FileNotFoundError:
+            return None
+        return headers.get(REPORT_WRITER_HEADER.lower())
+
+    @staticmethod
+    def _run_record_name(prefix: str, run_id: str) -> str:
+        if prefix not in RUN_RECORD_PREFIXES:
+            raise ValueError(f"{prefix!r} is not a run record's prefix")
+        if not RUN_ID_RE.match(str(run_id)):
+            raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
+        return prefix + run_id
+
+    def read_run_record(self, prefix: str, audit_id: str, repo: str, run_id: str) -> bytes | None:
+        """One run's state or report record (#5619); None when the store holds none for that run."""
+        try:
+            return self._request("GET", self._stream_path(audit_id, repo, "runs", self._run_record_name(prefix, run_id)))
+        except FileNotFoundError:
+            return None
+
+    def write_run_record(self, prefix: str, audit_id: str, repo: str, run_id: str, data: bytes) -> None:
+        """PUT one run's state or report record (#5619). Written once: the same bytes again is a retry."""
+        self._request("PUT", self._stream_path(audit_id, repo, "runs", self._run_record_name(prefix, run_id)), data)
 
     def write_latest(self, audit_id: str, repo: str, data: bytes) -> None:
         self._maybe_seed(audit_id, repo)

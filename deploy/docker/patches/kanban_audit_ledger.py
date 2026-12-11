@@ -65,12 +65,18 @@ such a card completes with no ``audit_report.py start`` command in the
 session, refused or not, the gate refuses once with the next step
 (:data:`REQUEST_REFUSAL`), saving the submitted result marked "Not
 published" first, and accepts the retry with that mark
-(:data:`REQUEST_NOT_PUBLISHED_PREFIX`). A card that names no SOP, or whose
+(:data:`REQUEST_NOT_PUBLISHED_PREFIX`, built by :func:`request_not_published_prefix`,
+which ends the note with the stream's run request from :data:`RUN_REQUESTS`, #5076).
+A card that names no SOP, or whose
 worker issued a ``start`` command (a ``START REFUSED`` included), is read as
 above. Known limits of the match, which lets such cards through unrefused: a
 run request split across sentences ("Run the audit. Follow the X SOP."), one
 in another language, and one phrased as a question or a request ("can you
-run ..."). The card is read from the board (``connect``); a failed read lets the
+run ..."). A sentence that really ends at "e.g." or "i.e." runs on into the
+next (:data:`NOT_A_SENTENCE_END`). The other way, a card whose verb's object
+is other work on the audit is refused unless a noun in
+:data:`NOT_AFTER_AN_AUDIT` follows "audit" ("Run the audit cleanup, following
+the X SOP" is). The card is read from the board (``connect``); a failed read lets the
 completion through. Only this card's session is read, as above: a run card
 is never handed to a child card, because the skill makes the worker that
 holds it the audit worker ("Run an audit", form 1; ``on-demand.md`` form 1),
@@ -210,13 +216,16 @@ AUDIT_NAMES = {
 AUDIT_IDS = tuple(AUDIT_NAMES)
 #: What a "Not published" line calls a stream it has no name for.
 UNNAMED_AUDIT = "fleet audit"
+#: Markdown emphasis a card may put around a word: ``**bold**``, ``*italic*``.
+_EMPHASIS = r"(?:\*\*|__|\*|_)?"
 #: The SOP a sentence names: "following the `stockout-prevention` SOP", "per
-#: the compliance-audit SOP"; group 1 is the stream. Only half of a run
+#: the **compliance-audit** SOP"; group 1 is the stream. Only half of a run
 #: request: :data:`RUN_REQUEST_RE` is the other.
 SOP_RUN_RE = re.compile(
-    r"\b(?:follow(?:ing|s)?|per|according\s+to|using|as)\s+(?:the\s+)?`?("
+    r"\b(?:follow(?:ing|s)?|per|according\s+to|using|as)\s+(?:the\s+)?"
+    + _EMPHASIS + r"`?("
     + "|".join(re.escape(audit) for audit in AUDIT_IDS)
-    + r")`?\s+SOP\b",
+    + r")`?" + _EMPHASIS + r"\s+SOP\b",
     re.IGNORECASE,
 )
 #: Words that cannot sit inside the audit's name in a run request: a
@@ -235,7 +244,16 @@ NOT_IN_AN_AUDIT_NAME = (
 #: At most this many words of the audit's name before "audit".
 AUDIT_NAME_MAX_WORDS = 10
 _NAME_WORD = r"(?!(?:" + "|".join(NOT_IN_AN_AUDIT_NAME) + r")(?![\w&/.'-]))[\w&/.'-]+"
-_EMPHASIS = r"(?:\*\*|__|\*|_)?"
+#: Nouns that, right after "audit", make it a modifier: the verb's object is
+#: other work on the audit, not the audit ("Run the audit remediation from
+#: last week"). A scope after the audit ("across every cluster", "now") is
+#: not one of them, and neither is the audit's own output ("the audit
+#: report", "results", "findings"): a run request may name what it wants
+#: back, and a missed run costs more than an extra refusal.
+NOT_AFTER_AN_AUDIT = (
+    "remediations?", "reviews?", "fix(?:es)?", "follow-?ups?", "backlog",
+    "trail", "logs?", "tickets?",
+)
 #: The text before :data:`SOP_RUN_RE`'s match in a sentence that asks for a
 #: run, whose verb's direct object is the audit: a list marker, a blockquote
 #: or a short label ("Goal:") may come first, then "please", an imperative
@@ -252,16 +270,25 @@ RUN_REQUEST_RE = re.compile(
     + _EMPHASIS
     + r"\s+(?:(?:the|a|an|this|that|our|your)\s+)?"
     + r"(?:" + _NAME_WORD + r"\s+){0," + str(AUDIT_NAME_MAX_WORDS) + r"}"
-    + r"(?:[\w&./-]*-)?(?:audit|retrospective)\b",
+    + r"(?:[\w&./-]*-)?(?:audit|retrospective)\b"
+    + r"(?!\s+(?:" + "|".join(NOT_AFTER_AN_AUDIT) + r")\b)",
     re.IGNORECASE,
 )
 #: A sentence that names the schedule rather than a run here: form 2, which
 #: ``fleet-audit/references/on-demand.md`` says never to run inline.
 NOT_A_RUN_RE = re.compile(r"\b(?:cron|trigger\w*|schedul\w*)\b", re.IGNORECASE)
-#: Where a card's request is cut into sentences: after ``.``, ``!`` or ``?``,
-#: at a blank line, and before a list item or blockquote. A single line break
-#: inside a sentence (hard-wrapped text) does not end it.
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n(?=[ \t]*(?:[-*+>]|\d+[.)])\s)")
+#: Abbreviations whose closing ``.`` does not end a sentence. "etc." is not
+#: here: it often does end one.
+NOT_A_SENTENCE_END = ("e.g.", "i.e.")
+#: Where a card's request is cut into sentences: after ``.``, ``!`` or ``?``
+#: (not after an abbreviation in :data:`NOT_A_SENTENCE_END`), at a blank line,
+#: and before a list item or blockquote. A single line break inside a
+#: sentence (hard-wrapped text) does not end it.
+SENTENCE_SPLIT_RE = re.compile(
+    "".join(r"(?<!\b" + re.escape(abbr) + ")" for abbr in NOT_A_SENTENCE_END)
+    + r"(?<=[.!?])\s+|\n\s*\n|\n(?=[ \t]*(?:[-*+>]|\d+[.)])\s)",
+    re.IGNORECASE,
+)
 QUESTION_MARK = "?"
 #: ``kanban_report_format.FORMAT_MARKER``: the stanza from it down is the
 #: image's, not the request, and is not read.
@@ -312,8 +339,31 @@ REQUEST_REFUSAL = (
 
 REQUEST_NOT_PUBLISHED_PREFIX = (
     "⚠️ **Not published:** the {name} you asked for did not run, so it "
-    "published no findings issue. What follows is not the audit's report.\n\n"
+    "published no findings issue.{guide} What follows is not the audit's report.\n\n"
 )
+#: The sentence that a :data:`REQUEST_NOT_PUBLISHED_PREFIX` note carries for a
+#: stream in :data:`RUN_REQUESTS`: the words a person can send to try the full
+#: audit again (#5076). The person's choice, not an order, because the chat
+#: front door reads a done card's result again on a later turn. The request is
+#: in quotes, and the gate's matcher does not read a quoted request, so a note
+#: carried into a later card does not read as a new run request.
+REQUEST_GUIDE = ' If you want to try the full audit again, you can send: "{request}".'
+#: The run request a person can send for each stream, in words the gate's own
+#: matcher (:func:`requested_audit`) reads as that stream's run by its SOP; a
+#: test holds every entry to that and to :data:`AUDIT_NAMES`. The SOP name is
+#: content the person sends, not plumbing.
+RUN_REQUESTS = {
+    "compliance-audit": "Run the Security & RBAC Posture Audit following the compliance-audit SOP",
+    "security-patch-orchestrator": "Run the patch readiness audit following the security-patch-orchestrator SOP",
+    "obtainability-audit": "Run the Workload Reliability Audit following the obtainability-audit SOP",
+    "fleet-wide-cost-analysis": "Run the Fleet Waste Audit following the fleet-wide-cost-analysis SOP",
+    "fleet-consistency-drift": "Run the drift audit following the fleet-consistency-drift SOP",
+    "ai-security-audit": "Run the AI security audit following the ai-security-audit SOP",
+    "stockout-prevention": "Run the stockout audit following the stockout-prevention SOP",
+    "gcp-networking-fabric-audit": "Run the networking audit following the gcp-networking-fabric-audit SOP",
+    "gce-compute-fleet-audit": "Run the compute fleet audit following the gce-compute-fleet-audit SOP",
+    "upgrade-retrospective": "Run the upgrade retrospective following the upgrade-retrospective SOP",
+}
 
 NOT_PUBLISHED_PREFIX = (
     "⚠️ **Not published:** the {name} started but did not finish, so it "
@@ -601,6 +651,14 @@ def _append(text: str, lines: str) -> str:
     return gate.append_section(text, lines.strip("\n"))
 
 
+def request_not_published_prefix(audit: str | None) -> str:
+    """The "Not published" note for a run card that ran no audit, with the
+    words that ask for the full audit when the stream has them."""
+    request = RUN_REQUESTS.get(str(audit or ""))
+    guide = REQUEST_GUIDE.format(request=request) if request else ""
+    return REQUEST_NOT_PUBLISHED_PREFIX.format(name=audit_name(audit), guide=guide)
+
+
 def audit_name(audit: str | None) -> str:
     """The human name of ``audit`` for a "Not published" line."""
     return AUDIT_NAMES.get(str(audit or ""), UNNAMED_AUDIT)
@@ -651,7 +709,7 @@ def _require_requested_run(key, connect, result, nudge_spent):
         return None, result
     if audit is None:
         return None, result
-    marked = REQUEST_NOT_PUBLISHED_PREFIX.format(name=audit_name(audit)) + ("" if result is None else str(result))
+    marked = request_not_published_prefix(audit) + ("" if result is None else str(result))
     if nudge_spent:
         logger.warning(
             "kanban_audit_ledger: %s asked for the %s audit and completes with no "

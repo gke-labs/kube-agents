@@ -130,6 +130,10 @@ func a2aStateFrom(t *testing.T, ctx context.Context, r *PlatformAgentReconciler,
 	// The server count as the CR already carries it: a settled pass has
 	// nothing to write for it (busReplicasStatusCurrent).
 	state := a2aProvisionState{jobName: buildA2AProvisionJob(agent).Name, busReplicasPersisted: agent.Status.BusReplicas}
+	// So is the bus version the guard last reported.
+	if c := meta.FindStatusCondition(agent.Status.Conditions, a2aBusServerVersionConditionType); c != nil {
+		state.busVersion = a2aBusVersionState{status: c.Status, reason: c.Reason, message: c.Message}
+	}
 	gw := &appsv1.Deployment{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gw); err == nil {
 		state.gatewayWaking = gw.Status.ReadyReplicas < 1 && a2aGatewayConditionStands(agent)

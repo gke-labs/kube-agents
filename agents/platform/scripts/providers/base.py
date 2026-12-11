@@ -281,6 +281,11 @@ class Forge:
     # CLI-backed forge grants no forge CLI.
     transport = "http"
     cli = ""
+    # Arguments the CLI is given on a raw read (`raw=`, a media type the body
+    # comes back as text in, such as a diff), after the request's own. A CLI
+    # that guards its output against terminal escape sequences needs to be
+    # told that this side returns the text, never prints it.
+    cli_raw_read_args: tuple[str, ...] = ()
     scheme = "https"
     schemes: tuple[str, ...] = ("https",)
     accepts_port = False

@@ -1189,9 +1189,9 @@ spec:
                           type: array
                       type: object
                     browserArgs:
-                      description:
-                        BrowserArgs specifies custom command-line arguments
-                        to pass to the agent's browser (e.g. --no-sandbox).
+                      description: |-
+                        BrowserArgs specifies custom command-line arguments to pass to the agent's browser (e.g. --no-sandbox).
+                        The shipped agent image has no browser, so the field has an effect only on an image built with one.
                       items:
                         type: string
                       type: array
@@ -9396,11 +9396,12 @@ spec:
                             the opposite of EventWatcher, and the reason is a dependency rather than
                             caution: the detector reads a Pub/Sub subscription that exists only where the
                             drift-pubsub Terraform module was applied. An install without one that started
-                            the detector anyway would get a process that never exits and never reports a
-                            change — the subscription is not checked at startup, and a pull that fails
-                            because it does not exist is retried for the life of the pod. The pod stays
-                            Ready, so an install left on by accident is indistinguishable from a fleet
-                            nobody has touched.
+                            the detector anyway would get a process that never reports a change — the
+                            subscription is not checked at startup, and a pull that fails because it does
+                            not exist is retried until --first-pull-deadline (ten minutes) passes; the
+                            detector then exits and is restarted, and the third such exit logs the
+                            entrypoint's ALERT. The pod stays Ready, so an install left on by accident is
+                            otherwise indistinguishable from a fleet nobody has touched.
 
                             Setting it is necessary and not sufficient. The detector also needs
                             spec.harness.projectId, .location and .clusterName, because it verifies the
@@ -9922,13 +9923,15 @@ spec:
                         type:
                           description: |-
                             Type is the harness the session worker image runs. Absent is
-                            claude-code. The operator passes it to the gateway as
-                            A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
-                            to each session pod as A2A_HARNESS, which the worker adapter's
-                            harness selector reads. It is pod configuration only: no route, bus
-                            subject or permission depends on it. claude-code is the only value
-                            accepted today.
+                            core-agent, the harness the worker image carries. The operator passes
+                            it to the gateway as A2A_SESSION_HARNESS, only when it is set, and the
+                            gateway passes it to each session pod as A2A_HARNESS, which the worker
+                            adapter's harness selector reads. It is pod configuration only: no
+                            route, bus subject or permission depends on it. claude-code is still
+                            accepted so an existing install validates, but the worker image no
+                            longer carries it.
                           enum:
+                            - core-agent
                             - claude-code
                           type: string
                       type: object
@@ -10499,6 +10502,37 @@ spec:
                                 "(has(self.restartGraceSeconds) ? self.restartGraceSeconds
                                 : 60) >= 2 * (has(self.renewSeconds) ? self.renewSeconds
                                 : 20)"
+                        runClaims:
+                          description: |-
+                            RunClaims has the A2A gateway mint run claims and session turn
+                            credentials (#4685, Track 7): on a person's profile task, who started
+                            the chain and whether the task is that person's own turn; on a
+                            person's own turn on a session pod, a claims-only credential for the
+                            broker. Off when unset or false, which renders the gateway as before.
+                            On, it is refused, with the RunClaims condition saying why, unless the
+                            gateway and broker images are the ones the operator derives or the
+                            install vouches for them.
+
+                            The gateway and the credential-proxy broker must both be at the release
+                            that ends a session turn credential with its turn, or later. Image tags
+                            can't be compared as versions, so the operator turns it on only while
+                            both images are the ones it derives from the operator's own image
+                            (OPERATOR_IMAGE, which must match the image the operator runs; mirrors
+                            included). An image override (A2A_GATEWAY_IMAGE,
+                            CREDENTIAL_PROXY_IMAGE, PLATFORM_AGENT_IMAGE or spec.deployment.image)
+                            counts only when it renders something other than the derived image.
+                            One that does, an OPERATOR_IMAGE that differs from the running image or
+                            is pinned by digest alone, or a running image the operator can't read,
+                            is refused unless the annotation
+                            kubeagents.x-k8s.io/run-claims-images-verified lists both rendered
+                            refs, comma-separated. The RunClaims condition says which applies.
+
+                            Set it once an upgrade has finished rolling out, so no older broker is
+                            still serving, and run pinned image tags: a mutable tag such as :latest
+                            can resolve to an older image on a node. The gateway restarts whenever
+                            the field or the verdict changes, including when an image change flips
+                            the verdict.
+                          type: boolean
                         sessionIdleMinutes:
                           description: |-
                             SessionIdleMinutes is how long a session pod is kept after the last
@@ -10518,15 +10552,20 @@ spec:
                             SessionResources are the A2A session pods' CPU and memory requests and
                             limits (#2371). Each of requests.cpu, requests.memory, limits.cpu and
                             limits.memory is this field's if set to a positive quantity, else its
-                            default (150m, 320Mi, 2 and 2Gi), independently; a zero or negative key
-                            keeps its default. A request set alone above its default limit raises
-                            the limit to match; otherwise a request above its limit is lowered to
-                            it (ResolveSessionResources). Only cpu and memory are read. Ephemeral
-                            storage isn't set here. What it costs: the session cap multiplies the
-                            requests, and on Autopilot the requests are billed (on Autopilot
-                            without Pod bursting, its per-pod minimums of 250m and 512Mi apply
-                            instead). A change rolls the gateway; session pods already running keep
-                            their shape until they respawn.
+                            default (150m, 320Mi, 2 and 2Gi; the memory limit is 6Gi where
+                            spec.deployment.env sets KUBEAGENTS_KUBECTL_COST_TIER=fleet, so the
+                            session pods admit the cluster-wide kubectl lists that tier charges),
+                            independently; a zero or negative key keeps its default. A request set
+                            alone above its default limit raises the limit to match; otherwise a
+                            request above its limit is lowered to it
+                            (ResolveSessionResourcesForTier). Only cpu and memory are read.
+                            Ephemeral storage isn't set here. What it costs: the session cap
+                            multiplies the requests, and on Autopilot the requests are billed (on
+                            Autopilot without Pod bursting, its per-pod minimums of 250m and 512Mi
+                            apply instead, and each limit follows its request, so the fleet tier's
+                            6Gi takes effect there only with requests.memory set). A change rolls
+                            the gateway; session pods already running keep their shape until they
+                            respawn.
                           properties:
                             claims:
                               description: |-
@@ -10618,8 +10657,11 @@ spec:
                             spare runs without a warm pod (status.effectiveWarmSessions) rather
                             than losing a session, and a new stream is created with room for
                             them. On the platform route, which an unset defaultRoute means, no
-                            warm pod runs and nothing is rendered for one. A change rolls the
-                            gateway on the session route.
+                            warm pod runs and nothing is rendered for one. Once the gateway keeps
+                            no pool (the platform route, 0, or a cap or TASKS with room for none),
+                            its sweep deletes the unclaimed warm pods nothing was sent to, about a
+                            minute after it takes over. A change rolls the gateway on the session
+                            route.
                           maximum: 100
                           minimum: 0
                           type: integer
@@ -10784,6 +10826,195 @@ spec:
                             - user
                           x-kubernetes-list-type: map
                       type: object
+                    billingExport:
+                      description: |-
+                        BillingExport lets the credential broker run its catalogue of read-only
+                        cost queries against the install's Cloud Billing export.
+                      properties:
+                        acknowledgeWholeAccount:
+                          description: |-
+                            AcknowledgeWholeAccount accepts that a table named without viewSources
+                            is the raw export and exposes the spend of every project on the billing
+                            account to everyone who can ask the agent a question.
+                          type: boolean
+                        detailedTable:
+                          description: |-
+                            DetailedTable is the detailed export with resource-level rows, or a
+                            view over it. Absent, the catalogue's queries that need it are refused.
+                          properties:
+                            partitionColumn:
+                              description: |-
+                                PartitionColumn is the column under which a view exposes the export's
+                                partition time.
+                              maxLength: 128
+                              pattern: ^[A-Za-z_][A-Za-z0-9_]{0,127}$
+                              type: string
+                            table:
+                              description: |-
+                                Table is project.dataset.table: a project id (not a project number, and
+                                it may carry a domain prefix), a dataset id and a table id, with no
+                                wildcard.
+                              maxLength: 352
+                              pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                              type: string
+                            viewSources:
+                              description: |-
+                                ViewSources are the tables a view reads, each as project.dataset.table.
+                                The broker accepts a dry run that reads exactly the view and these.
+                              items:
+                                maxLength: 352
+                                pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: set
+                          required:
+                            - table
+                          type: object
+                          x-kubernetes-validations:
+                            - message:
+                                a billingExport view names both viewSources, the
+                                tables it reads, and partitionColumn, the name under which
+                                it exposes the export's partition time; a table that is
+                                the export itself names neither
+                              rule:
+                                (has(self.viewSources) && size(self.viewSources) >
+                                0) == has(self.partitionColumn)
+                            - message:
+                                billingExport viewSources lists the tables a view
+                                reads, not the view itself
+                              rule:
+                                "!has(self.viewSources) || !self.viewSources.exists(v,
+                                v == self.table)"
+                        jobProject:
+                          description: |-
+                            JobProject is the project the query jobs run in and are billed to: one
+                            project id, which may carry a domain prefix (example.com:finops).
+                          maxLength: 94
+                          pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$
+                          type: string
+                        location:
+                          description: |-
+                            Location is the BigQuery location of the tables, such as EU or
+                            us-central1. A job runs in one location; the broker sends this one.
+                          maxLength: 32
+                          pattern: ^[A-Za-z][A-Za-z0-9-]{1,31}$
+                          type: string
+                        maxBytesBilledPerDay:
+                          description: |-
+                            MaxBytesBilledPerDay is the most the broker's queries may be billed for
+                            in one UTC day, as a byte quantity such as 200Gi. It has no default.
+                          maxLength: 20
+                          pattern: ^[1-9][0-9]{0,17}(Ki|Mi|Gi|Ti)?$
+                          type: string
+                        maxBytesBilledPerQuery:
+                          description: |-
+                            MaxBytesBilledPerQuery is the most one query may be billed for, as a
+                            byte quantity such as 10Gi. It has no default.
+                          maxLength: 20
+                          pattern: ^[1-9][0-9]{0,17}(Ki|Mi|Gi|Ti)?$
+                          type: string
+                        standardTable:
+                          description:
+                            StandardTable is the standard usage cost export,
+                            or a view over it.
+                          properties:
+                            partitionColumn:
+                              description: |-
+                                PartitionColumn is the column under which a view exposes the export's
+                                partition time.
+                              maxLength: 128
+                              pattern: ^[A-Za-z_][A-Za-z0-9_]{0,127}$
+                              type: string
+                            table:
+                              description: |-
+                                Table is project.dataset.table: a project id (not a project number, and
+                                it may carry a domain prefix), a dataset id and a table id, with no
+                                wildcard.
+                              maxLength: 352
+                              pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                              type: string
+                            viewSources:
+                              description: |-
+                                ViewSources are the tables a view reads, each as project.dataset.table.
+                                The broker accepts a dry run that reads exactly the view and these.
+                              items:
+                                maxLength: 352
+                                pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: set
+                          required:
+                            - table
+                          type: object
+                          x-kubernetes-validations:
+                            - message:
+                                a billingExport view names both viewSources, the
+                                tables it reads, and partitionColumn, the name under which
+                                it exposes the export's partition time; a table that is
+                                the export itself names neither
+                              rule:
+                                (has(self.viewSources) && size(self.viewSources) >
+                                0) == has(self.partitionColumn)
+                            - message:
+                                billingExport viewSources lists the tables a view
+                                reads, not the view itself
+                              rule:
+                                "!has(self.viewSources) || !self.viewSources.exists(v,
+                                v == self.table)"
+                      required:
+                        - jobProject
+                        - location
+                        - maxBytesBilledPerDay
+                        - maxBytesBilledPerQuery
+                        - standardTable
+                      type: object
+                      x-kubernetes-validations:
+                        - message:
+                            "a billingExport table named without viewSources is
+                            the raw export, which holds every project on the billing account:
+                            name views over the export, or set acknowledgeWholeAccount:
+                            true"
+                          rule:
+                            (has(self.standardTable.viewSources) && size(self.standardTable.viewSources)
+                            > 0 && (!has(self.detailedTable) || (has(self.detailedTable.viewSources)
+                            && size(self.detailedTable.viewSources) > 0))) || (has(self.acknowledgeWholeAccount)
+                            && self.acknowledgeWholeAccount)
+                        - message:
+                            billingExport.maxBytesBilledPerQuery may be at most
+                            100Ti
+                          rule:
+                            quantity(self.maxBytesBilledPerQuery).compareTo(quantity('100Ti'))
+                            <= 0
+                        - message:
+                            "billingExport.maxBytesBilledPerQuery is below BigQuery's
+                            minimum bill for standardTable: 10Mi for each table the query
+                            reads, and a view reads each of its viewSources"
+                          rule:
+                            "quantity(self.maxBytesBilledPerQuery).asApproximateFloat()
+                            >= 10485760.0 * double(has(self.standardTable.viewSources)
+                            && size(self.standardTable.viewSources) > 0 ? size(self.standardTable.viewSources)
+                            : 1)"
+                        - message:
+                            "billingExport.maxBytesBilledPerQuery is below BigQuery's
+                            minimum bill for detailedTable: 10Mi for each table the query
+                            reads, and a view reads each of its viewSources"
+                          rule:
+                            "!has(self.detailedTable) || quantity(self.maxBytesBilledPerQuery).asApproximateFloat()
+                            >= 10485760.0 * double(has(self.detailedTable.viewSources)
+                            && size(self.detailedTable.viewSources) > 0 ? size(self.detailedTable.viewSources)
+                            : 1)"
+                        - message: billingExport.maxBytesBilledPerDay may be at most 1000000Ti
+                          rule:
+                            quantity(self.maxBytesBilledPerDay).compareTo(quantity('1000000Ti'))
+                            <= 0
+                        - message:
+                            billingExport.maxBytesBilledPerDay must be at least
+                            maxBytesBilledPerQuery
+                          rule:
+                            quantity(self.maxBytesBilledPerDay).compareTo(quantity(self.maxBytesBilledPerQuery))
+                            >= 0
                     forges:
                       description: |-
                         Forges declares the forges this agent works with: which provider each
@@ -11217,8 +11448,8 @@ spec:
                         Repositories declares the repositories this agent works with, each on
                         one of Forges, and what the agent does with it. The operator seeds them
                         into the gitops-state ConfigMap: the GitOps repository and the managed
-                        ones into managed_repos, in that order, and the context ones into
-                        context_repos. Seeding only adds; an entry removed here stays in the
+                        ones into managed_repos, in that order, the context ones into
+                        context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
                         ConfigMap until an administrator removes it there too.
                       items:
                         description: |-
@@ -11231,7 +11462,7 @@ spec:
                               target. The credential broker enforces it: it refuses a proposal onto
                               any other branch, and a clone that names no branch checks it out. Empty
                               means the repository's own default branch. It may be set on a "gitops"
-                              or a "managed" repository, not on a "context" one, which is never
+                              or a "managed" repository, not on a "context" or "project" one, which is never
                               written and whose branch pin is the ref in the gitops-state ConfigMap.
                               The deprecated GitHub alias has no place for it: pinning the GitOps
                               repository's base takes Forges and Repositories.
@@ -11303,11 +11534,13 @@ spec:
                             description: |-
                               Role is what the agent does with the repository: "gitops" for the
                               repository its GitOps work lands in, "managed" for a further repository
-                              it writes to, "context" for one it only reads.
+                              it writes to, "context" for one it only reads, "project" for one holding
+                              a project's planner records, which only the planner profile reads.
                             enum:
                               - gitops
                               - managed
                               - context
+                              - project
                             type: string
                         required:
                           - forge
@@ -11316,12 +11549,12 @@ spec:
                         type: object
                         x-kubernetes-validations:
                           - message:
-                              "baseBranch may not be set on a context repository:
-                              it is never written, and its branch pin is the ref in the
-                              gitops-state ConfigMap"
+                              "baseBranch may not be set on a context or project
+                              repository: it is never written, and its branch pin is the
+                              ref in the gitops-state ConfigMap"
                             rule:
                               "!has(self.baseBranch) || size(self.baseBranch) == 0
-                              || self.role != 'context'"
+                              || (self.role != 'context' && self.role != 'project')"
                       maxItems: 64
                       type: array
                       x-kubernetes-list-type: atomic
@@ -11464,8 +11697,12 @@ spec:
                           default: false
                           description: |-
                             AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
-                            The check is on the conversation's tenant, not each sender's, so in a shared channel or a
-                            group chat a member of another organization is admitted too.
+                            Where tenantId is set, on either backend, each sender's member record is read in a channel
+                            or a group chat, and a sender whose record names another tenant is refused.
+                            A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
+                            group chat, with an older credential broker, every sender whose Entra object ID is not in
+                            allowedUsers gets no answer. A guest account of the install's tenant is served, and an Entra
+                            object ID listed in allowedUsers admits one outside person.
                             When false (default), users not listed in allowedUsers are rejected.
                           type: boolean
                         allowedUsers:
@@ -11581,15 +11818,36 @@ spec:
                           description: |-
                             Inbound is the receiver for the messages Microsoft delivers to the
                             bot. Without it the bot can post to Teams, but a message typed in
-                            Teams does not reach the agent: Bot Framework delivers each message
-                            by an HTTPS request to the address registered for the bot, and no
-                            component of the install listens for it. With it the operator runs a
-                            small pod that verifies Microsoft's signed token on each request,
-                            pins the tenant, and hands the message to the credential broker's
-                            Teams queue; the admin exposes its Service with their own Ingress and
-                            TLS certificate and registers that address with the bot. It needs
-                            tenantId. The receiver holds no credential of the install's own.
+                            Teams does not reach the agent: no component of the install takes
+                            what Microsoft delivers for the bot. With it the operator runs a
+                            small pod that checks each message, pins the tenant, and hands the
+                            message to the credential broker's Teams queue. Under the default
+                            delivery, "https", Bot Framework delivers each message by an HTTPS
+                            request to the address registered for the bot: the pod verifies
+                            Microsoft's signed token on each request, and the admin exposes its
+                            Service with their own Ingress and TLS certificate and registers that
+                            address with the bot. Under "socket" the pod opens connections to
+                            Microsoft and reads the messages from them, and no address is
+                            published. It needs tenantId. The receiver holds no credential of the
+                            install's own.
                           properties:
+                            delivery:
+                              default: https
+                              description: |-
+                                Delivery is how Microsoft hands the bot's activities to the receiver.
+                                With "https", the default, Microsoft posts each activity to the
+                                address the admin publishes for the receiver's Service. With "socket"
+                                the receiver opens connections outward to Microsoft and reads the
+                                activities from them: no address is published, and the operator
+                                renders no Service and no ingress rule for the public port. Socket
+                                mode is a preview at Microsoft. The bot's own delivery method is a
+                                setting at Microsoft and must be switched there to match; the install
+                                cannot change it. While the two differ, no Teams message reaches the
+                                agent.
+                              enum:
+                                - https
+                                - socket
+                              type: string
                             enabled:
                               default: false
                               description: |-
@@ -11799,6 +12057,19 @@ spec:
                       required:
                         - endpoint
                       type: object
+                  type: object
+                projectPlanner:
+                  description: |-
+                    ProjectPlanner names the AgentProfile that reads the install's project
+                    repositories (role project).
+                  properties:
+                    profile:
+                      description:
+                        Profile is the AgentProfile's name. Empty means no
+                        planner.
+                      maxLength: 63
+                      pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
                   type: object
                 proxy:
                   description:
@@ -12245,9 +12516,10 @@ spec:
                         True omits `secrets` from the ClusterRole.
                         False grants `get`, `list`, and `watch` on `secrets` (`<name>-kube-proxy`
                         strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-                        Absent (nil) grants `secrets` on a new install where the ClusterRole does
-                        not exist yet (when the operator holds `list` and `watch` on `secrets`).
-                        On an existing install, absent preserves the existing ClusterRole's `secrets` rule.
+                        Absent (nil) omits `secrets` on a new install where the ClusterRole does
+                        not exist yet. On an existing install, absent preserves the existing
+                        ClusterRole's `secrets` rule; an install whose ClusterRole was deleted or
+                        renamed reads as new.
                       type: boolean
                     egressAllowlist:
                       description: |-
@@ -12582,17 +12854,19 @@ spec:
                         agent container reaches on its own would go away:
 
                           - DuckDuckGo web search, which the shared default config turns on for
-                            every profile, and the "browser" toolset, which only the Chat Agent
-                            disables;
+                            every profile, and the "browser" toolset on an image built with a
+                            browser (the agent image ships none, and every profile disables the
+                            toolset);
                           - github.com reached directly from the sandbox, though not the gh and
                             git wrappers, which go through the broker;
                           - nothing in cluster_agent_reconcile.py, which reads its management
                             project from GKE_PROJECT_ID (pinned in the managed .env, beside
                             RECONCILE_PROJECT pinned empty) and asks no metadata server.
 
-                        Those would not be accidental casualties. A headless browser with
-                        unrestricted egress is the exfiltration path, so the capabilities this
-                        would remove are the same ones that make the control worth having. Restore
+                        Those would not be accidental casualties. Unrestricted egress from a
+                        container that searches the web, or drives a browser on an image built
+                        with one, is the exfiltration path, so the capabilities this would
+                        remove are the same ones that make the control worth having. Restore
                         individual destinations with egressAllowlist.extraRules — noting that
                         NetworkPolicy matches addresses, never DNS names, so restoring a hosted
                         service means naming its address ranges.
@@ -12886,7 +13160,7 @@ spec:
                               carries it), their user id on Slack or Discord.
                             maxLength: 128
                             minLength: 1
-                            pattern: ^[^,=\s]+$
+                            pattern: ^[^,=\s\v\x85\p{Z}]+$
                             type: string
                         required:
                           - backend
@@ -13690,7 +13964,7 @@ spec:
                         NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
                         feedback totals and the three inference totals (InputTokensTotal,
                         OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,
-                        and the six proposal readings never move it.
+                        and none of the readings or TopTools move it.
                         Scheduled maintenance jobs that run brokered commands move it too --
                         the Controller Stall Watch cron runs some every 30 minutes by default
                         -- so it marks agent activity of any origin, not human or operator use
@@ -13978,6 +14252,54 @@ spec:
                         InputTokensTotal is. A model LiteLLM has no price for adds nothing here
                         while its tokens still count above. Does not move LastActiveTime. Absent
                         while the served CRD predates it.
+                      format: int64
+                      type: integer
+                    stockoutProposalsAuthored:
+                      description: |-
+                        StockoutProposalsAuthored is the forge's count now of Stockout
+                        Investigator proposals (platform-agent/remediate-stockout-* source
+                        branches; scheduled stockout-prevention fleet-audit branches are not
+                        included) this install authored in its managed repositories across open,
+                        merged and closed: kubeagents_vcs_stockout_proposals summed over state.
+                        Part of the stockout proposals reading, served by the broker alongside
+                        the details reading: absent while the details reading is warming or
+                        stale (older than an hour), against a broker that does not export the
+                        series, after two polls in a row without a reading, and while the served
+                        CRD predates the field. A 0 is a reading. Moves neither LastActiveTime
+                        nor LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsClosed:
+                      description: |-
+                        StockoutProposalsClosed is the forge's count now of this install's
+                        Stockout Investigator proposals closed without a merge as the forge
+                        reports (every closer included, so StockoutProposalsAuthored equals
+                        open plus merged plus closed, unlike RemediationsClosedUnmergedTotal
+                        which excludes install-closed proposals):
+                        kubeagents_vcs_stockout_proposals under state closed. Part of the
+                        stockout proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsMerged:
+                      description: |-
+                        StockoutProposalsMerged is the forge's count now of this install's
+                        Stockout Investigator proposals that are merged:
+                        kubeagents_vcs_stockout_proposals under state merged. Part of the
+                        stockout proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsOpen:
+                      description: |-
+                        StockoutProposalsOpen is the forge's count now of this install's
+                        Stockout Investigator proposals that are open:
+                        kubeagents_vcs_stockout_proposals under state open. Part of the stockout
+                        proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
                       format: int64
                       type: integer
                     toolExecutionsBlockedTotal:

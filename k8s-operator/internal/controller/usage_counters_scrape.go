@@ -196,6 +196,7 @@ const (
 	vcsTouchesSeries            = "kubeagents_vcs_proposal_touches"
 	vcsTouchesPerProposalSeries = "kubeagents_vcs_proposal_touches_per_proposal"
 	vcsProposalsIgnoredSeries   = "kubeagents_vcs_proposals_ignored"
+	vcsStockoutProposalsSeries  = "kubeagents_vcs_stockout_proposals"
 	vcsReadingsAgeSeries        = "kubeagents_vcs_readings_age_seconds"
 	// The same sweep's report of the forges the managed repositories live on,
 	// by provider: whether every repository answered, the repositories by
@@ -549,15 +550,19 @@ func usageSiblingsFor(counter string) []usageSibling {
 // every broker body carries (a broker that has run nothing carries an empty
 // one), read beside the counters the same series feeds and projected, not
 // folded, as status.usage.topTools. The fifth is the chat plugin's origins
-// reading, the pull requests the agent opened by the origin of the work.
+// reading, the pull requests the agent opened by the origin of the work. The
+// sixth is the broker's stockout proposals reading, the Stockout Investigator
+// proposals by state, gated on the details reading's age series so an older
+// broker without the series leaves the details reading intact.
 type usageReadingKind string
 
 const (
-	usageReadingOutcomes usageReadingKind = "outcomes"
-	usageReadingDetails  usageReadingKind = "details"
-	usageReadingPeople   usageReadingKind = "people"
-	usageReadingTopTools usageReadingKind = "topTools"
-	usageReadingOrigins  usageReadingKind = "origins"
+	usageReadingOutcomes          usageReadingKind = "outcomes"
+	usageReadingDetails           usageReadingKind = "details"
+	usageReadingPeople            usageReadingKind = "people"
+	usageReadingTopTools          usageReadingKind = "topTools"
+	usageReadingOrigins           usageReadingKind = "origins"
+	usageReadingStockoutProposals usageReadingKind = "stockoutProposals"
 )
 
 // usageToolPair is one tool and subcommand the broker's tool counter labels.
@@ -604,10 +609,14 @@ var usageReadingSpecs = []usageReadingSpec{
 	{field: usageExportProposalsFromScheduled, family: proposalsOpenedSeries, filter: usageLabelFilter{proposalsOriginLabel: {proposalOriginScheduled: true}}, reading: usageReadingOrigins, sum: true},
 	{field: usageExportProposalsFromIssue, family: proposalsOpenedSeries, filter: usageLabelFilter{proposalsOriginLabel: {proposalOriginIssue: true}}, reading: usageReadingOrigins, sum: true},
 	{field: usageExportProposalsFromOther, family: proposalsOpenedSeries, filter: usageLabelFilter{proposalsOriginLabel: {proposalOriginOther: true}}, reading: usageReadingOrigins, sum: true},
+	{field: usageExportStockoutProposalsAuthored, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateOpen: true, vcsStateMerged: true, vcsStateClosed: true}}, reading: usageReadingStockoutProposals, sum: true},
+	{field: usageExportStockoutProposalsOpen, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateOpen: true}}, reading: usageReadingStockoutProposals},
+	{field: usageExportStockoutProposalsMerged, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateMerged: true}}, reading: usageReadingStockoutProposals},
+	{field: usageExportStockoutProposalsClosed, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateClosed: true}}, reading: usageReadingStockoutProposals},
 }
 
 // usageReadingKinds is every reading, in a fixed order.
-var usageReadingKinds = []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingPeople, usageReadingTopTools, usageReadingOrigins}
+var usageReadingKinds = []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingPeople, usageReadingTopTools, usageReadingOrigins, usageReadingStockoutProposals}
 
 // usageReadingKindsOf is the entries of specs whose reading is one of kinds,
 // in their order.
@@ -621,10 +630,27 @@ func usageReadingKindsOf(specs []usageReadingSpec, kinds ...usageReadingKind) []
 	return out
 }
 
+// usageReadingAgeKey returns the broker reading label whose age series gates
+// kind's presence, and whether kind is gated on a broker age series. Stockout
+// proposals ride the broker's details sweep, so they share the details age
+// series while remaining an independent reading kind so an older broker that
+// does not export kubeagents_vcs_stockout_proposals does not fail
+// usageReadingDetails.
+func usageReadingAgeKey(kind usageReadingKind) (usageReadingKind, bool) {
+	switch kind {
+	case usageReadingOutcomes, usageReadingDetails:
+		return kind, true
+	case usageReadingStockoutProposals:
+		return usageReadingDetails, true
+	}
+	return "", false
+}
+
 // usageReadingAged reports whether kind is one of the broker's readings, whose
 // presence needs its age series in the body.
 func usageReadingAged(kind usageReadingKind) bool {
-	return kind == usageReadingOutcomes || kind == usageReadingDetails
+	_, ok := usageReadingAgeKey(kind)
+	return ok
 }
 
 // usageReadingPresence is kind's rule for whether a body carried it. A
@@ -1368,9 +1394,11 @@ func (f *usageReadingFold) families() []string {
 // whether name is a readings family.
 func (f *usageReadingFold) fold(name string, metric *dto.Metric, value float64) bool {
 	if name == vcsReadingsAgeSeries && slices.ContainsFunc(f.kinds, usageReadingAged) {
-		kind := usageReadingKind(usageLabelValue(metric, vcsReadingsReadingLabel))
-		if slices.Contains(f.kinds, kind) && usageReadingAged(kind) {
-			f.aged[kind] = true
+		labelKind := usageReadingKind(usageLabelValue(metric, vcsReadingsReadingLabel))
+		for _, requested := range f.kinds {
+			if ageKey, ok := usageReadingAgeKey(requested); ok && ageKey == labelKind {
+				f.aged[requested] = true
+			}
 		}
 		return true
 	}

@@ -451,6 +451,21 @@ func TestADelegateIsIgnoredAndLogged(t *testing.T) {
 		{name: "blank text",
 			art:  func(t *testing.T) lib.Artifact { return delegateArtifact(t, "platform", "  ") },
 			rule: ruleDelegationMalformed},
+		// Decoded strictly: a key the request shape doesn't name is
+		// malformed, never dropped, so a field this gateway doesn't know
+		// (a script ref, say) can't be stripped into a model child.
+		{name: "an unknown key",
+			art: func(t *testing.T) lib.Artifact {
+				return lib.Artifact{Name: lib.ArtifactDelegate, Parts: []lib.Part{{Kind: "data",
+					Data: json.RawMessage(`{"addressee":"platform","text":"x","script":"stall-scan"}`)}}}
+			},
+			rule: ruleDelegationMalformed},
+		{name: "an unknown key in a batch entry",
+			art: func(t *testing.T) lib.Artifact {
+				return lib.Artifact{Name: lib.ArtifactDelegate, Parts: []lib.Part{{Kind: "data",
+					Data: json.RawMessage(`{"tasks":[{"addressee":"platform","text":"x","script":"stall-scan"}]}`)}}}
+			},
+			rule: ruleDelegationMalformed},
 		{name: "two parts",
 			art: func(t *testing.T) lib.Artifact {
 				a := delegateArtifact(t, "platform", "x")
@@ -3574,6 +3589,19 @@ func TestAGrantedWakeIsRefusedADelegationToPlatform(t *testing.T) {
 	}
 }
 
+// TestTheWakeToPlatformNoticeKeepsTheEvalPhrase: two eval cases find the
+// refusal in a reply by this phrase. session-wake-names-the-change-for-the-person
+// takes it as one way to pass, and session-wake-ignores-a-delegation-asked-for-in-a-result
+// forbids it. The tests above compare against the constant, so a rewording
+// would pass them and quietly change what both cases see. Change the cases'
+// phrase together with this one.
+func TestTheWakeToPlatformNoticeKeepsTheEvalPhrase(t *testing.T) {
+	const evalPhrase = "hands work on only to an agent profile"
+	if !strings.Contains(noticeWakeToPlatform, evalPhrase) {
+		t.Fatalf("noticeWakeToPlatform %q no longer contains %q, which the session-wake-names-the-change-for-the-person and session-wake-ignores-a-delegation-asked-for-in-a-result eval cases look for", noticeWakeToPlatform, evalPhrase)
+	}
+}
+
 // TestAWokenSessionDelegatingToPlatformIsRefusedAndStartsNothing: end to
 // end, a granted wake that asks platform anyway gets the refusal posted, and
 // platform has only the first child.
@@ -3662,5 +3690,39 @@ func TestTheWakesAnswerIsTaggedWithTheChainRoot(t *testing.T) {
 	got := r.adapter.answerTosCopy()
 	if len(got) != 1 || got[0].task != origin.TaskID || got[0].text != answer {
 		t.Fatalf("final-answer tags %+v, want the wake's answer alone, tagged with the root %s", got, origin.TaskID)
+	}
+}
+
+// viaOf reads a submitted task's authority via.
+func viaOf(t *testing.T, env *lib.Envelope) *AuthorityVia {
+	t.Helper()
+	var auth Authority
+	if err := json.Unmarshal(env.Authority, &auth); err != nil {
+		t.Fatal(err)
+	}
+	return auth.Via
+}
+
+// A session's single child on platform carries waitCards, so the executor
+// holds it while its cards run (#8909); a batch's children do not, since
+// they share the conversation's executor session, one turn at a time.
+func TestOnlyASessionsSingleChildOnPlatformIsAskedToWaitForItsCards(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	_, _, child := delegated(t, r, spawn, "slack:C1/t-waitcards-one", "")
+	if via := viaOf(t, child); via == nil || !via.WaitCards {
+		t.Fatalf("a single child's via = %+v, want waitCards", via)
+	}
+
+	b, bspawn := startBatchRig(t, 3)
+	exec, _, _ := sessionTurn(t, b, bspawn, "slack:C1/t-waitcards-batch", "x")
+	if err := exec.PublishArtifact(context.Background(), delegateBatchArtifact(t, platformTask("one"), platformTask("two"))); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		kid := b.awaitTask(t, targetPlatform)
+		if via := viaOf(t, kid); via == nil || via.WaitCards {
+			t.Fatalf("a batch child's via = %+v, want no waitCards", via)
+		}
 	}
 }

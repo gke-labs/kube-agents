@@ -281,9 +281,8 @@ func a2aBusTokenVolumeMount() corev1.VolumeMount {
 // wearing the `agent` identity, and one that also holds bridge-password holds
 // the union of the two grant sets -- `worker` rebuilt out of a volumeMount.
 // Reachable in an ordinary CR: spec.deployment.sidecars and .initContainers are
-// copied verbatim, the volume is in the pod under `next`, and the bridge image
-// is built FROM the platform-agent image (a2a/docs/hermes-bridge.md) so it
-// already ships the client that would read it.
+// copied verbatim, the volume is in the pod under `next`, and a sidecar on the
+// platform-agent image already ships the client that would read it.
 //
 // Stripped rather than rejected, for the reason SensitiveEnvVars gives one
 // field over: the validating webhook's chart default failurePolicy is Ignore,
@@ -335,6 +334,29 @@ func a2aStripBusTokenVolumeMounts(mounts []corev1.VolumeMount) []corev1.VolumeMo
 // which wedges every reconcile of the CR with nothing in status to say why.
 func a2aStripBusTokenVolume(volumes []corev1.Volume) []corev1.Volume {
 	return stripMatching(volumes, func(v corev1.Volume) bool { return v.Name == a2aBusTokenVolume })
+}
+
+// a2aStripCABundleVolume removes a user-supplied volume that shadows the bus CA
+// bundle's name. The agent pod always carries the operator's bundle volume, so
+// a second one under the name is a Deployment the API server refuses, wedging
+// every reconcile of the CR with nothing in status (#3698). Only the volume:
+// the bundle is public, and a container mounting it by name keeps that mount
+// and gets the operator's bundle (agentv1alpha1.A2ANATSCAVolumeName says why
+// this is reserved differently from the bus token).
+func a2aStripCABundleVolume(volumes []corev1.Volume) []corev1.Volume {
+	return stripMatching(volumes, func(v corev1.Volume) bool { return v.Name == a2aNATSCABundleVolumeName })
+}
+
+// a2aStripCABundleMountPath removes a user-authored mount at the bundle's mount
+// path: a spec.deployment.extraVolumeMounts entry, or the mount a
+// spec.deployment.storages entry renders. Both reach the platform-agent
+// container, which already mounts the bundle there, and two mounts at one path
+// in one container is a Deployment the API server refuses (#3698).
+//
+// At, under or above the path: agentv1alpha1.A2ANATSCAMountPathOverlaps says
+// why a nested or parent mount is as bad as a duplicate one.
+func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount {
+	return stripMatching(mounts, func(m corev1.VolumeMount) bool { return agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) })
 }
 
 // a2aBusCredentialVolumeNames is the set of user-authored volumes, on both of
@@ -488,7 +510,7 @@ func a2aExecutorSidecarEnv(containers []corev1.Container) []corev1.Container {
 		c.Env = mergeEnvVars(mergeEnvVars(namespaceDefault, c.Env), switchOverride)
 		mount := a2aNATSCABundleMount()
 		if !slices.ContainsFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool {
-			return m.Name == mount.Name || m.MountPath == mount.MountPath
+			return m.Name == mount.Name || agentv1alpha1.IsA2ANATSCAMountPath(m.MountPath)
 		}) {
 			c.VolumeMounts = append(slices.Clone(c.VolumeMounts), mount)
 		}

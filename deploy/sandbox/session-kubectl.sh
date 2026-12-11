@@ -18,7 +18,8 @@
 # With KUBE_PROXY_URL (a session pod with the cluster view, or a profile worker
 # the operator routes through kube-proxy, where the URL is worker-adapter's
 # loopback), stock kubectl runs against <agent>-kube-proxy, in steps:
-#   1. the kubeconfig context is ensured, as before;
+#   1. the kubeconfig context is ensured, as before, and a KUBECONFIG that names
+#      one missing file, with nothing else naming a cluster, is refused (#7965);
 #   2. on a pod where the admission can refuse nothing (all_fast below: not gVisor, and
 #      a memory limit at or above the figure the image build wrote for the tier the
 #      gateway names, so the tier's largest read fits), every argv execs kubectl directly.
@@ -45,9 +46,26 @@
 # Without KUBE_PROXY_URL, a broker URL sends kubectl to the broker (a profile
 # worker the operator has not routed through kube-proxy), and with neither
 # kubectl runs as installed.
+#
+# Wherever this wrapper runs the kubectl in this image (every path but the broker's),
+# it first names the image's preferences file in KUBERC (KUBERC_FILE below, from
+# deploy/sandbox/kubectl-kuberc.yaml). kubectl 1.36 prints no Events for a describe
+# that matches more than one object unless --show-events is given, and the file's
+# one entry defaults `describe` to --show-events=true. The file is root-owned and
+# holds no other default and no alias. The variable is set here on every call, so a
+# KUBERC the caller exported, or a ~/.kube/kuberc the caller wrote, is not read.
+# KUBECTL_KUBERC is unset beside it: kubectl reads no preferences at all when that
+# is false, and it looks there before it looks at KUBERC, so a caller's export of
+# it would turn the default off for every later call.
+# --kuberc on the command line is not refused here: kubectl takes the flag ahead of
+# the variable, as it did before this file existed. A caller here already chooses
+# every flag on its own command line, and the cluster credential is held at
+# kube-proxy. The broker's path is not touched: the credential proxy refuses
+# --kuberc and runs its own kubectl with KUBECTL_KUBERC=false.
 
 readonly REAL_KUBECTL=/usr/local/libexec/kubectl
 readonly CLIENT=/opt/credential-proxy/libexec/credential-proxy-exec
+readonly KUBERC_FILE=/usr/local/share/kube-agents/kubectl-kuberc.yaml
 
 # Whether kubectl-admit.py would pass this argv through uncharged (exit 0), read as its
 # parse() reads it: a verb other than get or describe, a named object, --raw, a watch or a
@@ -185,6 +203,9 @@ all_fast() {
 }
 
 if [ -n "${KUBE_PROXY_URL:-}" ]; then
+  # Before any path below: each one runs kubectl, directly or under the admission.
+  export KUBERC="$KUBERC_FILE"
+  unset KUBECTL_KUBERC
   case " $* " in
   *" --context"*)
     /usr/local/libexec/kubectl-context-registered "$@" 2>/dev/null || PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --ensure-kubectl-context "$@" 2>/dev/null || true
@@ -193,6 +214,46 @@ if [ -n "${KUBE_PROXY_URL:-}" ]; then
     if [ ! -f "${HOME}/.kube/config" ]; then
       PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --ensure-kubectl-context "$@" 2>/dev/null || true
     fi
+    # A KUBECONFIG that names one file which doesn't exist leaves kubectl with
+    # no cluster, and kubectl then asks localhost:8080. On a profile worker that
+    # is worker-adapter's status port, which answers every API path with a
+    # plain 404, read back as "the server could not find the requested
+    # resource" (#7965). Refused here with the real reason instead. Only when
+    # nothing else can name a cluster: no --context (registered above) and no
+    # --kubeconfig or --server. Profile workers and session pods mount no
+    # service account token, so kubectl has no in-cluster config either. Not for the
+    # commands that read no cluster (config, completion, help, plugin,
+    # kustomize, options, version --client, --local, --dry-run=client), and a
+    # word that only looks like one of them leaves kubectl to run as before.
+    case ${KUBECONFIG:-} in
+    '' | *:*) ;;
+    *)
+      if [ ! -e "$KUBECONFIG" ]; then
+        refuse=1
+        for a do
+          case $a in
+          --kubeconfig | --kubeconfig=* | --server | --server=* | -s | -s?* | --local | --local=* | --dry-run=client | config | completion | help | plugin | kustomize | options | --client | --client=* | -h | --help) refuse='' ;;
+          esac
+        done
+        if [ -n "$refuse" ]; then
+          printf '%s\n' "kubectl: KUBECONFIG names $KUBECONFIG, which does not exist, so no cluster is configured for this command. Fetch the cluster's credentials into it first (gcloud container clusters get-credentials), or unset KUBECONFIG and name the cluster with --context." >&2
+          # A refusal is a failure before kubectl reached kube-proxy, which
+          # the write-attempt record below counts the same (#6816): under a
+          # read-only proxy with a record file, a write argv refused here
+          # still stops the turn. The client records only an argv that tried
+          # a change.
+          case "${KUBE_PROXY_MODE:-}" in
+          read-only | read-only-dry-run)
+            if [ -n "${CREDENTIAL_PROXY_REFUSAL_FILE:-}" ]; then
+              PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --record-kubectl-write-attempt 1 "$@" </dev/null || true
+            fi
+            ;;
+          esac
+          exit 1
+        fi
+      fi
+      ;;
+    esac
     ;;
   esac
   # The write-attempt record (#6816): only when the gateway has said kube-proxy
@@ -233,4 +294,6 @@ fi
 if [ -n "${CREDENTIAL_PROXY_URL:-}" ] || [ -n "${CREDENTIAL_PROXY_EXEC_URL:-}" ]; then
   exec "$CLIENT" kubectl "$@"
 fi
+export KUBERC="$KUBERC_FILE"
+unset KUBECTL_KUBERC
 exec "$REAL_KUBECTL" "$@"

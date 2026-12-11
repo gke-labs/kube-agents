@@ -27,6 +27,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/gateway"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -277,6 +278,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 	// eval installs only; the operator renders A2A_INJECT_LISTEN and the
 	// token only under its eval flag. See a2a/gateway/inject.go.
 	var doors []gateway.DoorSpec
+	var injectDoor *gateway.InjectAdapter
 	if cfg.InjectArmed() {
 		door, err := newInjectDoor(cfg, log)
 		if err != nil {
@@ -284,6 +286,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 			return err
 		}
 		doors = append(doors, gateway.InjectDoorSpec(door))
+		injectDoor = door
 	}
 	// The A2A door is the same kind of thing for an agent caller: armed
 	// beside any backend or alone, routed by its own key prefix, its
@@ -321,6 +324,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	armResolvedScope(cfg, gw, log)
+	armScheduleCheck(ctx, cfg, gw, log)
 	// lead is all of the gateway's work: the chat.notify routes and Run.
 	// Under the election it runs only while this replica holds the lease.
 	lead := func(ctx context.Context, opts gateway.RunOptions) error {
@@ -348,6 +352,14 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		consoleNotifier := gateway.NewConsoleNotifier(console, log)
 		consoleNotifier.SetConversations(gw.Conversations(console))
 		defer runNotifier(ctx, consoleNotifier, client)()
+		// The inject door's route, on the console's code path, runs only
+		// with the door armed: a card filed from an eval turn reports back
+		// into its inject conversation, where the harness reads it. On any
+		// other gateway nothing subscribes to chat.notify.inject, and the
+		// operator grants the subject only under the same eval flag.
+		if n := injectNotifier(injectDoor, gw.Conversations, log); n != nil {
+			defer runNotifier(ctx, n, client)()
+		}
 		return gw.RunWith(ctx, opts)
 	}
 
@@ -468,6 +480,25 @@ func chatNotifiers(cfg *gateway.Config, backends map[string]gateway.Adapter, con
 	return notifiers
 }
 
+// injectNotifier builds the inject door's chat.notify route, or nil when the
+// door is not armed (door nil): the gateway then neither subscribes to nor
+// answers chat.notify.inject, and a publish there finds no responder even
+// where a grant would let it through. It also arms the door's eval-only plant
+// route with the same conversations' report keeper (inject_plant.go), so the
+// plant route exists exactly where the inject notify route does.
+func injectNotifier(door *gateway.InjectAdapter, conversations func(gateway.Adapter) gateway.NotifyConversations, log *slog.Logger) *gateway.Notifier {
+	if door == nil {
+		return nil
+	}
+	conv := conversations(door)
+	n := gateway.NewInjectNotifier(door, log)
+	n.SetConversations(conv)
+	if keeper, ok := conv.(gateway.ReportKeeper); ok {
+		door.SetReportKeeper(keeper)
+	}
+	return n
+}
+
 // chatNotifier builds the chat.notify route for the backend adapter, or nil
 // when the backend has none. The route posts the agent's messages that answer
 // no live turn: proactive posts to the home channel, and a kanban card's
@@ -547,6 +578,29 @@ func armResolvedScope(cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger
 	}
 	gw.SetResolvedScope(cs, cfg.Namespace, cfg.ResolvedScopeConfigMap)
 	log.Info("resolved scope armed", "configmap", cfg.ResolvedScopeConfigMap)
+}
+
+// armScheduleCheck starts the AgentSchedule watch the schedule check reads
+// (Config.ScheduleCheck), on every replica, so a new leader's cache is
+// already warm. With the check on and no watch (no in-cluster config, no
+// client), every schedule submission is answered unavailable: the check
+// fails closed, never open.
+func armScheduleCheck(ctx context.Context, cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger) {
+	if !cfg.ScheduleCheck {
+		return
+	}
+	rc, err := gateway.InClusterRESTConfig()
+	if err != nil {
+		log.Error("schedule check has no watch: no in-cluster config; schedule submissions are answered unavailable", "err", err)
+		return
+	}
+	dc, err := dynamic.NewForConfig(rc)
+	if err != nil {
+		log.Error("schedule check has no watch: no Kubernetes client; schedule submissions are answered unavailable", "err", err)
+		return
+	}
+	gw.SetScheduleSource(ctx, dc, cfg.Namespace)
+	log.Info("schedule check armed", "namespace", cfg.Namespace)
 }
 
 // armHomeLearn lets a Slack or Google Chat backend learn its home channel
@@ -664,6 +718,6 @@ func logSessionHarnessRefused(log *slog.Logger, cfg *gateway.Config) {
 	if cfg.SessionHarnessRefused == "" {
 		return
 	}
-	log.Error("A2A_SESSION_HARNESS names a harness this gateway doesn't spawn sessions for; session pods run the default harness (claude-code)",
+	log.Error("A2A_SESSION_HARNESS names a harness this gateway doesn't spawn sessions for; session pods run the default harness (core-agent)",
 		"harness", cfg.SessionHarnessRefused)
 }

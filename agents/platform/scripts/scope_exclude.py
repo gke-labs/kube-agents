@@ -180,6 +180,13 @@ NODE_SEGMENT_START = "/(instances|disks|instanceGroupManagers|instanceGroups|ins
 # characters every node name keeps, which can match a node of another cluster
 # whose name starts with them. More than the exclusion, never less.
 NODE_NAME_CLUSTER_CHARS = 16
+# `gcloud logging read --freshness` adds its time bound only to a filter that
+# does not hold this word, and the broker adds its clause to the caller's
+# filter before gcloud reads it. A cluster or a profile namespace named with
+# the word would so take the bound off every read. In a regex the last letter as a class of one
+# matches the same names.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_WORD_SPELLED = "timestam[p]"
 # A Compute Engine instance's name: a lowercase letter first, so an all-digit
 # instance id is not one.
 INSTANCE_NAME = re.compile(r"^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$")
@@ -194,8 +201,13 @@ def _node_prefix(cluster: str) -> str:
     return cluster[:NODE_NAME_CLUSTER_CHARS]
 
 
+def spelled(name: str) -> str:
+    """A name as a regex that matches it and does not hold FILTER_TIME_WORD."""
+    return name.replace(FILTER_TIME_WORD, FILTER_TIME_WORD_SPELLED)
+
+
 def _node_prefixes(triples: frozenset[tuple[str, str, str]]) -> str:
-    return LOG_REGEX_OR.join(sorted({_node_prefix(cluster) for _, _, cluster in triples}))
+    return LOG_REGEX_OR.join(sorted({spelled(_node_prefix(cluster)) for _, _, cluster in triples}))
 
 
 def _node_name_regex(triples: frozenset[tuple[str, str, str]]) -> str:
@@ -216,7 +228,7 @@ def _log_clause(triples: frozenset[tuple[str, str, str]]) -> str:
     held to the GKE name grammar by _parse_cluster_refs, so they need no
     escaping in the regex or the quotes. An entry with neither label passes
     both terms, as a negated comparison on a missing field does."""
-    names = sorted({cluster for _, _, cluster in triples})
+    names = sorted({spelled(cluster) for _, _, cluster in triples})
     cluster_term = (
         f'{LOG_CLAUSE_NOT}{LOG_CLUSTER_LABEL}{LOG_REGEX_MATCH}"{LOG_REGEX_OPEN}{LOG_REGEX_OR.join(names)}{LOG_REGEX_CLOSE}"'
     )

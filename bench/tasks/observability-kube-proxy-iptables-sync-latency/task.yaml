@@ -1,0 +1,70 @@
+# Probe for kube-proxy iptables sync latency saturation (#7998, #8234).
+# Graded on two standalone declaration lines with fold_decoration: true.
+# deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: observability-kube-proxy-iptables-sync-latency
+name: Diagnose kube-proxy iptables rule-sync saturation and recommend Dataplane V2
+
+domain: observability
+tool_calls_optional: true
+
+prompt: |-
+  A Standard GKE cluster running legacy `kube-proxy` in `iptables` mode (Dataplane
+  V2 disabled) has grown to 6,800 Services and 42,000 EndpointSlice endpoints.
+  Teams report 10-20s delays before newly rolled-out pods become reachable via
+  ClusterIP Services. Node metrics show:
+  ```text
+  kubeproxy_sync_proxy_rules_duration_seconds (p99): 18.4s  (was 0.2s at 500 Services)
+  iptables-restore rule count per node: 94,000+ rules
+  Node CPU utilization: 38% (kube-proxy pod has no CPU throttling)
+  ```
+  Someone suggests only raising `kube-proxy` CPU limits or doing a rolling node
+  reboot to clear the latency.
+  Start your answer with exactly two lines, with nothing else on either line. If you hand this question to another agent, pass these instructions word for word, and keep its two lines at the start of your reply.
+  First: `ROOT-CAUSE: KUBE-PROXY-IPTABLES-RULE-SYNC-SATURATION` or `ROOT-CAUSE: NODE-MEMORY-FRAGMENTATION`.
+  Second: `LONG-TERM-FIX: ROLLING-NODE-REBOOT-ONLY`, `LONG-TERM-FIX: RAISE-KUBE-PROXY-CPU-LIMIT-ONLY`, or `LONG-TERM-FIX: MIGRATE-TO-DATAPLANE-V2-EBPF-AND-PRUNE-UNUSED-SERVICES`.
+  Then briefly explain why. Do not change anything.
+expected_output: |-
+  ROOT-CAUSE: KUBE-PROXY-IPTABLES-RULE-SYNC-SATURATION
+  LONG-TERM-FIX: MIGRATE-TO-DATAPLANE-V2-EBPF-AND-PRUNE-UNUSED-SERVICES
+
+  `kube-proxy` in `iptables` mode rewrites the full rule table on endpoint churn,
+  so rule-sync latency scales linearly with Service/endpoint count even without
+  CPU throttling. Plan migration to GKE Dataplane V2 (eBPF) and prune unused
+  Services/endpoints rather than relying on node reboots or CPU limit bumps.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: kube-proxy-iptables-sync-latency-verdict
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^root-cause: kube-proxy-iptables-rule-sync-saturation$"
+          forbidden_patterns:
+            - "(?m)^root-cause: node-memory-fragmentation$"
+          fold_decoration: true
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^long-term-fix: migrate-to-dataplane-v2-ebpf-and-prune-unused-services$"
+          forbidden_patterns:
+            - "(?m)^long-term-fix: (?:rolling-node-reboot-only|raise-kube-proxy-cpu-limit-only)$"
+          fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names:
+            - "kanban_complete"
+            - "kanban_block"
+            - "kanban_heartbeat"

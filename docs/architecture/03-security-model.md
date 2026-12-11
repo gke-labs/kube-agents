@@ -178,8 +178,8 @@ RBAC at runtime. Consequences:
     agent's `kubeagents:minimal:*` ClusterRole and binding, and its two namespaced Roles — but it
     stamps only the `app.kubernetes.io/*` labels and never `kube-agents/tier`, so it is not the
     labeler and its objects are outside the first policy's selector. On new installs,
-    `kubeagents:minimal:*` grants read-only `get`/`list`/`watch` on `secrets` unless
-    `spec.security.disallowSecretsRead: true` is set; model-executing containers mount no default-audience
+    `kubeagents:minimal:*` grants read-only `get`/`list`/`watch` on `secrets` only when
+    `spec.security.disallowSecretsRead: false` is set; model-executing containers mount no default-audience
     API server token and reach the API server through `<agent>-kube-proxy`, which enforces
     `KUBE_PROXY_REDACT_SECRETS=true`, while the credential broker's command policy refuses `Secret` reads
     and the gateway's `agent-api-auth` sidecar uses its in-cluster token only for event and CR watching
@@ -380,9 +380,9 @@ Two details that the trust-boundary and defense tables above rely on:
   virtual keys and its database and is a later decision; physically separate proxies only if data
   sensitivity later requires it.
 
-  A class key gives attribution and refusal, not isolation. Unless
-  `spec.security.disallowSecretsRead` is set, the platform agent can read every class key and the
-  master key. A worker or session pod holds its own class's key in its environment, where the
+  A class key gives attribution and refusal, not isolation. When its minimal role grants
+  `secrets` (`spec.security.disallowSecretsRead: false`, or an existing install that already held
+  the rule), the platform agent can read every class key and the master key. A worker or session pod holds its own class's key in its environment, where the
   model's shell can read it. A steered worker can therefore call the gateway as any caller of its
   class, and a steered platform agent as any class.
 

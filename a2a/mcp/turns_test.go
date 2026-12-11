@@ -590,6 +590,52 @@ func TestATaskWaitFoldsOnlyAfterAFinalStatus(t *testing.T) {
 	}
 }
 
+// A streamed poll looks at a running task many times a second, and a look
+// folds the task only when the watch has taken an event since the last look:
+// the same events fold to the same task, and a fold parses every payload read
+// so far. Folding a task near readMaxBytes on every look took a streamed
+// poll of TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles
+// one to two seconds a look on a loaded runner, twice per pass.
+func TestAStreamedLookFoldsATaskOnlyWhenItHasNewEvents(t *testing.T) {
+	url, js := testBus(t)
+	b := dial(t, url)
+	ref := TaskRef{Addressee: fakeAddressee, TaskID: "task-foldonchange"}
+	publishRun(t, js, ref.Addressee, ref.TaskID, "", false)
+	w, err := b.watchTask(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close()
+	readTo := func(n int) {
+		t.Helper()
+		for len(w.events) < n {
+			if err := w.next(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	readTo(2)
+	first := w.foldOnChange()
+	if first == nil || first.State != lib.StateWorking {
+		t.Fatalf("the first look folded %+v; want the working task", first)
+	}
+	if again := w.foldOnChange(); again != first {
+		t.Error("a look with no new event folded the task again")
+	}
+	publishResult(t, js, ref.Addressee, ref.TaskID, answerText)
+	readTo(3)
+	next := w.foldOnChange()
+	if next == first {
+		t.Fatal("a look after a new event answered the fold from before it")
+	}
+	if next == nil || next.Artifact(lib.ArtifactResult) == nil {
+		t.Fatalf("the look after the result folded %+v; want the result in it", next)
+	}
+	if again := w.foldOnChange(); again != next {
+		t.Error("a second look with no new event folded the task again")
+	}
+}
+
 // A turn that hands its work to kanban cards completes with its
 // acknowledgement, and send_message returns at once rather than following
 // the handoff as if a wake task were coming: the cards report over the
@@ -832,6 +878,7 @@ func TestTurnFate(t *testing.T) {
 		"/feedback":                 {true, nil},
 		"/feedback the bot is slow": {false, []string{"/feedback the bot is slow"}},
 		"/feedback summary":         {true, nil},
+		"/new":                      {false, []string{"/new"}},
 	} {
 		settled, texts := turnFate(text)
 		if settled != want.settled || strings.Join(texts, "|") != strings.Join(want.texts, "|") {
@@ -1518,8 +1565,15 @@ func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &env); err != nil {
 		t.Fatalf("unmarshal envelope: %v", err)
 	}
-	if strings.HasPrefix(env.Result, StreamingStepContinuePrefix) {
-		// If the first step returned before the child settled, one follow-up poll settles it.
+	// The client polls on while the turn reads as running, as the tool's
+	// answer tells it to. How many polls the read of the 4 MiB child takes is
+	// the runner's speed, not the behavior under test: each poll looks for
+	// one step window (firstStepWaitWindow, nextStepWaitWindow), and on a
+	// loaded runner the read, then the settle after it, outlasted the two
+	// polls this test used to allow. The bound is on the clock; what the
+	// test asserts is that the chain settles and the child was read once.
+	const settleBy = time.Minute
+	for deadline := time.Now().Add(settleBy); strings.HasPrefix(env.Result, StreamingStepContinuePrefix) && time.Now().Before(deadline); {
 		res2 := callTool(t, s, ToolTaskControl, map[string]any{
 			"action":       "get",
 			"task_id":      "platform/task-root1",
@@ -1543,7 +1597,7 @@ func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing
 }
 
 // When a streamed delegated turn has aliased step state under root R and
-// followed children C1, C2 while running[token] points to C1, a follow-up
+// followed children C1, C2 while running[token] points to C2 (the last unfinished), a follow-up
 // send_message's awaitRunningTurn waits for the children once without
 // multiplying readers, marks the aliased step state superseded (left for its
 // streaming client, no longer the conversation's running turn), and does not
@@ -1615,22 +1669,21 @@ func TestAwaitRunningTurnSupersedesAliasedDelegatedStepState(t *testing.T) {
 	publishResult(t, js, "cluster-b", "task-deleg2", "child b done")
 	publishStatus(t, js, "cluster-b", "task-deleg2", lib.StateCompleted, true)
 
-	var rootReads, c1Reads, c2Reads atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		data := string(m.Data)
-		switch {
-		case strings.Contains(data, "task-root1"):
-			rootReads.Add(1)
-		case strings.Contains(data, "task-deleg1"):
-			c1Reads.Add(1)
-		case strings.Contains(data, "task-deleg2"):
-			c2Reads.Add(1)
-		}
-	})
+	// Count the reads (consumer creates) the second turn makes. The
+	// subscription is synchronous and flushed both ways (#8616): the flush
+	// after subscribing has the server hold the interest before the turn's
+	// first read, and the flush after the turn returns has every create the
+	// server routed before it queued on sub, so draining sub counts them all.
+	// A callback subscription without the flushes could miss a read made
+	// right after subscribing, or count one after the asserts had run.
+	sub, err := js.Conn().SubscribeSync("$JS.API.CONSUMER.CREATE.>")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = sub.Unsubscribe() }()
+	if err := js.Conn().Flush(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Send the second turn; awaitRunningTurn must settle the prior delegated turn cleanly.
 	res2 := callTool(t, s, ToolSendMessage, map[string]any{
@@ -1642,14 +1695,40 @@ func TestAwaitRunningTurnSupersedesAliasedDelegatedStepState(t *testing.T) {
 	}
 	mustContain(t, res2.Content[0].Text, fakeAddressee+"/task-root2", answerText)
 
-	if r := rootReads.Load(); r != 0 {
-		t.Errorf("awaitRunningTurn re-read finished root task-root1 %d times, want 0", r)
+	if err := js.Conn().Flush(); err != nil {
+		t.Fatal(err)
 	}
-	if c1 := c1Reads.Load(); c1 != 1 {
-		t.Errorf("awaitRunningTurn read task-deleg1 %d times, want 1", c1)
+	var rootReads, c1Reads, c2Reads int
+	for {
+		n, _, err := sub.Pending()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		m, err := sub.NextMsg(time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := string(m.Data)
+		switch {
+		case strings.Contains(data, "task-root1"):
+			rootReads++
+		case strings.Contains(data, "task-deleg1"):
+			c1Reads++
+		case strings.Contains(data, "task-deleg2"):
+			c2Reads++
+		}
 	}
-	if c2 := c2Reads.Load(); c2 != 1 {
-		t.Errorf("awaitRunningTurn read task-deleg2 %d times, want 1", c2)
+	if rootReads != 0 {
+		t.Errorf("awaitRunningTurn re-read finished root task-root1 %d times, want 0", rootReads)
+	}
+	if c1Reads != 1 {
+		t.Errorf("awaitRunningTurn read task-deleg1 %d times, want 1", c1Reads)
+	}
+	if c2Reads != 1 {
+		t.Errorf("awaitRunningTurn read task-deleg2 %d times, want 1", c2Reads)
 	}
 
 	convs.mu.Lock()
@@ -2143,6 +2222,207 @@ func TestAStreamedDelegationSettlesOnTheWakeTasksAnswer(t *testing.T) {
 				t.Errorf("answer from %v; want %s/%s", out.Outcome.AnswerFrom, fakeAddressee, wakeID)
 			}
 			mustContain(t, txt, wakeAnswer)
+			if out.Outcome.ChainPending {
+				t.Error("a chain that answered settled as pending")
+			}
+			mustNotContain(t, txt, "**pending**", "has not answered yet")
+		})
+	}
+}
+
+// A streamed delegated turn whose profile child waits queued at the
+// dispatcher follows no task until the wake (#8865). Past
+// delegationFollowGrace it settles pending: it says where the chain's answer
+// will come, rather than presenting the root's "delegated to" as the answer.
+// When the chain answers, poll_events returns the root's result frame as the
+// chain result for that root.
+func TestAPendingDelegationsAnswerReachesPollEvents(t *testing.T) {
+	url, js := testBus(t)
+	nc, err := nats.Connect(url, nats.UserInfo("admin", "admin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	rootID, childID := "task-queued-root", "task-queued-child"
+	_, err = nc.Subscribe("chat.console.*.in", func(m *nats.Msg) {
+		conv := "console:" + strings.Split(m.Subject, ".")[2]
+		var f ConsoleInFrame
+		if json.Unmarshal(m.Data, &f) != nil {
+			return
+		}
+		publishSubmission(t, js, fakeAddressee, rootID, conv, f.Text, "")
+		publishRun(t, js, fakeAddressee, rootID, "", false)
+		publishArtifact(t, js, fakeAddressee, rootID, lib.ArtifactDelegate, "cluster-a: inspect")
+		publishResult(t, js, fakeAddressee, rootID, "delegated to cluster-a")
+		publishStatus(t, js, fakeAddressee, rootID, lib.StateCompleted, true)
+		// Queued at the dispatcher: submitted, never run.
+		publishProfileSubmission(t, nc, "cluster-a", childID, conv, "inspect", rootID)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	b := dial(t, url)
+	convs := NewConversations().WithEvents(b.Events())
+	token, _, err := convs.ResolveCall("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, w, err := b.SendTurn(t.Context(), convs, token, "delegate", TurnAddress{}, 5*time.Second)
+	if err != nil || res.Task == nil {
+		t.Fatalf("SendTurn: res=%+v err=%v", res, err)
+	}
+	convs.initTaskStepState(*res.Task, token, DefaultConversation, false, res.Notices, w)
+	var out TurnStepOutcome
+	graced := false
+	for i := 0; i < 40; i++ {
+		out, err = b.WaitForTurnStep(t.Context(), convs, nil, *res.Task, time.Second)
+		if err != nil {
+			t.Fatalf("WaitForTurnStep: %v", err)
+		}
+		if !out.StillRunning {
+			break
+		}
+		// Once the poll waits on the chain, its grace is wound back rather
+		// than waited out.
+		convs.mu.Lock()
+		st := convs.steps[rootID]
+		convs.mu.Unlock()
+		st.mu.Lock()
+		if !st.awaitAnswerSince.IsZero() {
+			st.awaitAnswerSince = time.Now().Add(-delegationFollowGrace)
+			graced = true
+		}
+		st.mu.Unlock()
+	}
+	if out.StillRunning || !graced {
+		t.Fatalf("the turn did not settle on the grace (still running %v, grace reached %v)", out.StillRunning, graced)
+	}
+	if !out.Outcome.ChainPending {
+		t.Fatal("settled on the grace, but not as pending")
+	}
+	title, md, txt := FormatTurnCustomToolEnvelope(out)
+	mustContain(t, txt,
+		"Task `"+res.Task.String()+"`: **pending**; it delegated, and the delegated chain has not answered yet.",
+		"The root's delegation step, not the answer: `delegated to cluster-a`",
+		fmt.Sprintf("The delegated chain (root `%s`) has not answered yet: its answer will arrive on poll_events as the chain result "+
+			"for root `%s` (conversation_token `%s`, since %d); poll it there", rootID, rootID, token, out.Outcome.ReportCursor))
+	mustNotContain(t, txt, "**completed**", "no handoff or card subtask seen on them")
+	mustContain(t, title+md, statusPending)
+	mustNotContain(t, md, "delegated to cluster-a")
+
+	// The woken session answers; the gateway posts the chain's end under
+	// the root.
+	answer := "the root cause is a held slot"
+	end := resultFrame(rootID, false)
+	end.Text = answer
+	publishNotify(nc, token, end)
+	s := mustServer(t, PollEventsTool(b.Events(), convs))
+	got := poll(t, s, map[string]any{"conversation_token": token, "since": out.Outcome.ReportCursor, "wait_seconds": 10})
+	mustContain(t, got, "Chain result for root `"+rootID+"` (message `r-"+rootID, answer)
+	mustNotContain(t, got, "No new events", "Report from a card")
+}
+
+// A streamed delegated turn that followed a child which ended with no
+// result (it delegated on) can settle with no answer in view: its watch
+// closed (a caller that paused past MaxTurnWait), or a followed task is too
+// large to read. It settles pending, does not mark its root answered, and
+// the root's later result is returned by poll_events.
+func TestAnUnansweredChainThatLostItsViewStaysOwed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lose func(st *taskStepState, child TaskRef)
+	}{
+		{"watch closed", func(st *taskStepState, _ TaskRef) { st.closeAll() }},
+		{"unreadable child", func(st *taskStepState, child TaskRef) {
+			st.mu.Lock()
+			delete(st.finalTasks, child)
+			st.failedTasks[child] = ErrReadByteBudget
+			st.mu.Unlock()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, js := testBus(t)
+			nc, err := nats.Connect(url, nats.UserInfo("admin", "admin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(nc.Close)
+			rootID := "task-lost-root"
+			child := TaskRef{Addressee: "cluster-a", TaskID: "task-lost-child"}
+			_, err = nc.Subscribe("chat.console.*.in", func(m *nats.Msg) {
+				conv := "console:" + strings.Split(m.Subject, ".")[2]
+				var f ConsoleInFrame
+				if json.Unmarshal(m.Data, &f) != nil {
+					return
+				}
+				publishSubmission(t, js, fakeAddressee, rootID, conv, f.Text, "")
+				publishRun(t, js, fakeAddressee, rootID, "", false)
+				publishArtifact(t, js, fakeAddressee, rootID, lib.ArtifactDelegate, "cluster-a: inspect")
+				publishResult(t, js, fakeAddressee, rootID, "delegated to cluster-a")
+				publishStatus(t, js, fakeAddressee, rootID, lib.StateCompleted, true)
+				// The child delegates on: it ends with no result.
+				publishSubmission(t, js, child.Addressee, child.TaskID, conv, "inspect", rootID)
+				publishRun(t, js, child.Addressee, child.TaskID, "", false)
+				publishStatus(t, js, child.Addressee, child.TaskID, lib.StateCompleted, true)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := nc.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			b := dial(t, url)
+			convs := NewConversations().WithEvents(b.Events())
+			token, _, err := convs.ResolveCall("", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, w, err := b.SendTurn(t.Context(), convs, token, "delegate", TurnAddress{}, 5*time.Second)
+			if err != nil || res.Task == nil {
+				t.Fatalf("SendTurn: res=%+v err=%v", res, err)
+			}
+			convs.initTaskStepState(*res.Task, token, DefaultConversation, false, res.Notices, w)
+			convs.mu.Lock()
+			st := convs.steps[rootID]
+			convs.mu.Unlock()
+			var out TurnStepOutcome
+			lost := false
+			for i := 0; i < 40; i++ {
+				out, err = b.WaitForTurnStep(t.Context(), convs, nil, *res.Task, time.Second)
+				if err != nil {
+					t.Fatalf("WaitForTurnStep: %v", err)
+				}
+				if !out.StillRunning {
+					break
+				}
+				st.mu.Lock()
+				waiting := !st.awaitAnswerSince.IsZero()
+				st.mu.Unlock()
+				// Once the child is followed and the poll waits on the
+				// chain, it loses its view.
+				if waiting && !lost {
+					tc.lose(st, child)
+					lost = true
+				}
+			}
+			if out.StillRunning || !lost {
+				t.Fatalf("the turn did not settle after losing its view (still running %v, lost %v)", out.StillRunning, lost)
+			}
+			if !out.Outcome.ChainPending {
+				t.Fatal("settled with no answer in view, but not as pending")
+			}
+			_, _, txt := FormatTurnCustomToolEnvelope(out)
+			mustContain(t, txt, "**pending**", fmt.Sprintf("The delegated chain (root `%s`) has not answered yet", rootID))
+
+			end := resultFrame(rootID, false)
+			end.Text = "the chain's real answer"
+			publishNotify(nc, token, end)
+			s := mustServer(t, PollEventsTool(b.Events(), convs))
+			got := poll(t, s, map[string]any{"conversation_token": token, "since": out.Outcome.ReportCursor, "wait_seconds": 10})
+			mustContain(t, got, "Chain result for root `"+rootID+"`", "the chain's real answer")
 		})
 	}
 }
@@ -2965,6 +3245,187 @@ func TestAPollOnCachedFinalTasksDoesNotReparseThem(t *testing.T) {
 	// finds them cached.
 	if n := collects.Load(); n > 2 {
 		t.Errorf("the poll parsed the cached tasks' steps %d times, want at most 2", n)
+	}
+}
+
+// A too-large error on the pull a poll's window ended on is the task's answer
+// for good, as on any other pull: the poll closes the watch and records the
+// failure. The window here is over before the first pull of the child (a
+// 1 ns wait, on a watch opened ahead of the poll), so the too-large pull is
+// past it whatever the runner's speed. The mutant this kills: leaving that
+// error for the next poll, whose pull comes back empty with an event still
+// pending, so the watch is dropped as stalled and the child read again.
+func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
+	url, js := bigBus(t)
+	b := dial(t, url)
+	convs := NewConversations().WithEvents(b.Events())
+
+	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-window-root"}
+	child := TaskRef{Addressee: "cluster-a", TaskID: "task-window-child"}
+	var reads atomic.Int32
+	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
+		if strings.Contains(string(m.Data), child.TaskID) {
+			reads.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	if err := js.Conn().Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	publishSubmission(t, js, fakeAddressee, root.TaskID, "console:window", "delegate", "")
+	publishRun(t, js, fakeAddressee, root.TaskID, "", false)
+	publishArtifact(t, js, fakeAddressee, root.TaskID, lib.ArtifactDelegate, "cluster-a: inspect")
+	publishStatus(t, js, fakeAddressee, root.TaskID, lib.StateCompleted, true)
+	publishSubmission(t, js, child.Addressee, child.TaskID, "console:window", "inspect", root.TaskID)
+	publishRun(t, js, child.Addressee, child.TaskID, "", false)
+	for range readMaxBytes/(800<<10) + 1 {
+		publishArtifact(t, js, child.Addressee, child.TaskID, lib.ArtifactResult, strings.Repeat("x", 800<<10))
+	}
+
+	st := convs.getOrCreateTaskStepState(root, &turnWatch{stop: make(chan struct{}), followed: []TaskRef{child}})
+	t.Cleanup(st.closeAll)
+	// What a poll before this one left: the root read final and cached, and
+	// the child's watch open with none of it read.
+	st.mu.Lock()
+	rootTask, _, err := b.pollSingleTaskLocked(t.Context(), st, root)
+	if err == nil && (rootTask == nil || !rootTask.Final) {
+		err = fmt.Errorf("the root read as %+v; want it final", rootTask)
+	}
+	var tw *taskWatch
+	if err == nil {
+		tw, err = b.watchTask(t.Context(), child)
+	}
+	if err == nil {
+		st.taskWatches[child] = tw
+	}
+	st.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := b.WaitForTurnStep(t.Context(), convs, nil, root, time.Nanosecond)
+	if err != nil {
+		t.Fatalf("WaitForTurnStep: %v", err)
+	}
+	if !out.StillRunning {
+		t.Fatal("the turn settled inside delegationSettle")
+	}
+	st.mu.Lock()
+	failed, held := st.failedTasks[child], st.taskWatches[child] != nil
+	st.mu.Unlock()
+	if !tooLargeToRead(failed) {
+		t.Errorf("after the poll whose window ended on the too-large pull, the child's recorded failure is %v; want too large to read", failed)
+	}
+	if held {
+		t.Error("the poll kept the watch of a task too large to read")
+	}
+
+	const settleBy = time.Minute
+	for deadline := time.Now().Add(settleBy); out.StillRunning && time.Now().Before(deadline); {
+		if out, err = b.WaitForTurnStep(t.Context(), convs, nil, root, 0); err != nil {
+			t.Fatalf("WaitForTurnStep: %v", err)
+		}
+	}
+	if out.StillRunning {
+		t.Fatalf("the chain did not settle in %s", settleBy)
+	}
+	if f := out.Outcome.Followed; len(f) != 1 || f[0].Ref != child || !tooLargeToRead(f[0].Err) {
+		t.Errorf("the settled chain followed %+v; want %s, too large to read", f, child)
+	}
+	if err := js.Conn().Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if n := reads.Load(); n != 1 {
+		t.Errorf("read the over-budget child task %d times across the polls; want once", n)
+	}
+}
+
+// windowEndSource is a read whose pull ends the poll's window (end) and
+// brings one message, which a reader with no budget left finds too large.
+type windowEndSource struct{ end context.CancelFunc }
+
+func (s windowEndSource) Fetch(int, ...nats.PullOpt) ([]*nats.Msg, error) {
+	s.end()
+	return []*nats.Msg{{Subject: "a2a.tasks.x", Data: []byte("{}")}}, nil
+}
+func (windowEndSource) Unsubscribe() error { return nil }
+
+// A look pulls in two places, events already pending and then the next one,
+// and at each a too-large error on the pull the window ended on is kept: the
+// look closes the watch, records the failure and returns it. The window ends
+// inside the pull itself here. The mutant this kills, at either place:
+// leaving the error for the next poll.
+func TestALookKeepsATooLargeReadFromEitherPullItsWindowEndsOn(t *testing.T) {
+	for name, pending := range map[string]uint64{"events pending": 1, "the next event": 0} {
+		t.Run(name, func(t *testing.T) {
+			ctx, end := context.WithCancel(t.Context())
+			defer end()
+			ref := TaskRef{Addressee: "cluster-a", TaskID: "task-window-end"}
+			closed := 0
+			tw := &taskWatch{ref: ref, r: &budgetReader{sub: windowEndSource{end}, batch: 1, pending: pending}, pending: pending, release: func(bool) { closed++ }}
+			st := &taskStepState{
+				ref:         TaskRef{Addressee: fakeAddressee, TaskID: "task-window-end-root"},
+				taskWatches: map[TaskRef]*taskWatch{ref: tw},
+				finalTasks:  map[TaskRef]*lib.Task{},
+				failedTasks: map[TaskRef]error{},
+			}
+			_, _, err := (&NATSBus{}).pollSingleTaskLocked(ctx, st, ref)
+			if ctx.Err() == nil {
+				t.Fatal("the look made no pull, so its window did not end on one")
+			}
+			if !tooLargeToRead(err) {
+				t.Errorf("the look returned %v; want too large to read", err)
+			}
+			if !tooLargeToRead(st.failedTasks[ref]) {
+				t.Errorf("the look recorded %v for the task; want too large to read", st.failedTasks[ref])
+			}
+			if st.taskWatches[ref] != nil || closed != 1 {
+				t.Errorf("the look kept the watch (held %v, closed %d times); want it closed once and dropped", st.taskWatches[ref] != nil, closed)
+			}
+		})
+	}
+}
+
+// A poll waiting on a running task that takes no new event does not parse
+// its steps again on every look: a look folds the task only on a new event
+// (foldOnChange), so each look's snapshot is the last one again
+// (sameTurnSnapshot). The mutant this kills: folding on every look, which
+// makes a new task of the same events each time.
+func TestAPollOnARunningTaskWithNoNewEventsDoesNotReparseIt(t *testing.T) {
+	url, js := testBus(t)
+	b := dial(t, url)
+	convs := NewConversations().WithEvents(b.Events())
+
+	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-live-root"}
+	publishSubmission(t, js, fakeAddressee, root.TaskID, "console:live", "look", "")
+	publishRun(t, js, fakeAddressee, root.TaskID, "", false)
+
+	st := convs.getOrCreateTaskStepState(root, &turnWatch{stop: make(chan struct{})})
+	t.Cleanup(st.closeAll)
+
+	var collects atomic.Int32
+	collectTurnStepDetails = func(out TurnOutcome) ([]StepDetail, int) {
+		collects.Add(1)
+		return CollectTurnStepDetails(out)
+	}
+	t.Cleanup(func() { collectTurnStepDetails = CollectTurnStepDetails })
+
+	// Ten looks' worth: each look waits stepPollWait for the next event.
+	out, err := b.WaitForTurnStep(t.Context(), convs, nil, root, 10*stepPollWait)
+	if err != nil {
+		t.Fatalf("WaitForTurnStep: %v", err)
+	}
+	if !out.StillRunning || out.Outcome.Task == nil || out.Outcome.Task.Final {
+		t.Fatalf("the poll read %+v (still running %v); want the running task", out.Outcome.Task, out.StillRunning)
+	}
+	// The first look reads the task off the bus; every look after it finds
+	// the watch with nothing new.
+	if n := collects.Load(); n > 2 {
+		t.Errorf("the poll parsed the unchanged running task's steps %d times, want at most 2", n)
 	}
 }
 

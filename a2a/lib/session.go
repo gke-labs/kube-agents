@@ -1,7 +1,5 @@
 package lib
 
-import "strings"
-
 // Session consumer naming — the contract between a session worker and the
 // grants the auth callout mints for it.
 //
@@ -54,8 +52,9 @@ const (
 	// EnvProfileExecutor marks a pod the dispatcher spawned for an
 	// AgentProfile (the A2A profile resource, not a Hermes profile
 	// directory). Literal "true" is on. Such a pod has no A2A_SESSION: it
-	// publishes as its profile and names its consumers for its pod, which is
-	// what the callout's profile narrowing grants. The worker refuses an
+	// publishes as its profile and names its consumers for its pod and its
+	// task (TaskConsumerStem), which is what the callout's profile narrowing
+	// grants on a task connection. The worker refuses an
 	// empty A2A_SESSION under a bus token unless this says otherwise, so a
 	// session pod whose spawner dropped its session name still fails at
 	// startup rather than publishing as its profile.
@@ -75,18 +74,18 @@ const (
 	// EnvHarness names the harness a worker runs, session pod or profile
 	// worker alike (persona.ClaudeCode, persona.Antigravity or
 	// persona.CoreAgent): its driver, its argv and env, and a profile
-	// worker's persona adapter. Unset is Claude Code; a value the worker
-	// doesn't know refuses to start. Antigravity also needs
-	// EnvHarnessUnisolated and A2A_HARNESS_PATH, and core-agent
-	// EnvHarnessUnisolated (cmd/worker-adapter's selectHarness).
+	// worker's persona adapter. Unset is core-agent; claude-code, removed
+	// from the image, and a value the worker doesn't know refuse to start.
+	// Antigravity also needs EnvHarnessUnisolated and A2A_HARNESS_PATH
+	// (cmd/worker-adapter's selectHarness).
 	EnvHarness = "A2A_HARNESS"
 	// EnvProfileHarness is EnvHarness's older name, read only by a profile
 	// worker and only when EnvHarness is unset. It once picked the persona
 	// adapter alone.
 	EnvProfileHarness = "PROFILE_HARNESS"
 	// EnvHarnessUnisolated must be HarnessUnisolatedAllow for a worker to
-	// select persona.Antigravity or persona.CoreAgent, which run without
-	// their isolation until #6710 lands; #6710 removes it.
+	// select persona.Antigravity, which runs without the isolation #6710
+	// gave core-agent. core-agent needs no waiver.
 	// Nothing in the operator or chart sets it to allow; the operator
 	// renders it empty beside A2A_HARNESS on a profile that names
 	// spec.harness.type.
@@ -208,30 +207,14 @@ func SessionConsumerName(session, role string) string {
 // two ends share this number.
 const ProfileWorkerStatusPort = 8080
 
-// The session pod's shipped Claude Code home: the persona file and the
-// skills directory cmd/session-persona writes at image build, beside the
-// state the harness keeps in the same directory.
-const (
-	SessionHomePersonaFile = "CLAUDE.md"
-	SessionHomeSkillsDir   = "skills"
-)
-
-// SessionHomeCovers reports whether a path relative to the session pod's
-// Claude Code home is part of what the image shipped there, and so what its
-// build-time content manifest covers: the persona file and everything under
-// the skills directory. The harness's own state beside them is not.
-func SessionHomeCovers(rel string) bool {
-	return rel == SessionHomePersonaFile || rel == SessionHomeSkillsDir ||
-		strings.HasPrefix(rel, SessionHomeSkillsDir+"/")
-}
-
 // ProfilePersonaDir is where a profile pod mounts its persona, read-only
 // (#3662). The operator's profilepod.PersonaMountPath is the same path.
 const ProfilePersonaDir = "/persona"
 
-// EnvProfileConfigRoot is where a profile worker makes each task's harness
-// config directory: its own emptyDir, apart from the working directory.
-// ProfileConfigRoot is the path the operator mounts it at.
+// EnvProfileConfigRoot and ProfileConfigRoot name the emptyDir the operator
+// still mounts on a profile worker for a per-task harness config directory.
+// The worker writes none now (core-agent reads its sealed persona), so it
+// reads neither; they go when the operator stops mounting it (#7795).
 const (
 	EnvProfileConfigRoot = "A2A_PROFILE_CONFIG_ROOT"
 	ProfileConfigRoot    = "/var/run/kube-agents/harness-config"

@@ -13,7 +13,7 @@ structured audit records (`pkg/k8sapiproxy/audit.go`), Prometheus metrics
 flags, environment variables and lifecycle.
 
 `tokenreview.NewAuthenticator` (`pkg/tokenreview`) is the binary's default `CallerAuthenticator` (`--auth-mode=token-review`): it accepts a bearer token
-that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, or `AudienceCallers`), from a username in that audience's allowlist, and caches each acceptance or refusal for ten seconds by default. The audiences should
+that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, `AudienceCallers` or `ReloadableAudienceCallers`), from a username in that audience's allowlist, and caches each TokenReview's answer for ten seconds by default (the allowlist check runs on every request). The audiences should
 be ones the API server does not accept, so a token sent to the proxy cannot be used against the API
 server directly; the operator picks them. A review that fails is a 503 rather than a 401. It also
 holds each request to the pod its token was issued to (`podbinding.go`): the TokenReview names the pod
@@ -165,7 +165,7 @@ to judge, and is still a plain error by choice, so a chain can admit the caller 
 
 `upstream.Transport` (`upstream.New`, distinct from `upstream.StaticTransport` below) sends `in-cluster`, and the proxy's `--host-cluster-id` `gke_` cluster, to the API server through the pod's service account. Any other
 `gke_` cluster is reached with the proxy's Google credentials (Workload Identity Federation or
-Application Default Credentials): it describes the cluster through the Container API and picks its
+Application Default Credentials): it describes the cluster through the Container API (sending `Config.UserAgent` when set, validated with `k8sapiproxy.ValidateUserAgentSuffix`) and picks its
 endpoint by rules 1, 2 and 4 of
 [`private-endpoint-selection.md`](../docs/designs/private-endpoint-selection.md) (the private
 endpoint of rule 3 is not chosen yet). A resolved endpoint is reused for ten minutes and a failed
@@ -186,7 +186,7 @@ ends, so a watch or an `exec` session is recorded when it closes. The event hold
 authenticator names them), the
 cluster, the API server's classification of the request, the outcome (`forwarded`,
 `unauthenticated`, `auth_unavailable` when the TokenReview or a key set fetch fails, `refused` with its reason,
-`upstream_error`, `canceled` when the caller gives up, `throttled` when the in-flight cap or a caller's own limit
+`upstream_error` (with the reason `upstream_fail_fast` when the handler answered without a connection attempt), `canceled` when the caller gives up, `throttled` when the in-flight cap or a caller's own limit
 answered 429 (only the caller's limit sets a reason), or `aborted` when a response fails mid-copy otherwise or an upgrade's 101 cannot be
 written), the status, the duration, and the response cache's result when the cache handled the request (a `hit` or `coalesced` request never reached the cluster). An upgraded session that breaks off after its 101 is recorded as
 `forwarded`, because the reverse proxy reports nothing about the stream itself. The handler
@@ -198,7 +198,8 @@ writes each event as one `slog` record, and the reverse proxy's own errors go to
 
 The policy has three modes. `read-only` permits `get`, `list` and `watch` and the discovery
 paths. `read-only-dry-run`, the default and the mode kube-agents runs, also permits `create`,
-`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. Every mode refuses
+`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. A `get`, `list` or
+`watch` request must use `GET` or `HEAD` in every mode. Every mode refuses
 stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt in),
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
@@ -240,6 +241,73 @@ over it is answered `429 Too Many Requests` with `Retry-After: 1`, which client-
 `kubectl`, waits out and retries up to ten times. A watch and the `log`, `exec`, `attach`,
 `portforward` and `proxy` subresources stay open for as long as the caller follows them, and take
 no slot.
+
+A cluster that cannot be reached can fill those slots, each request waiting for a connection
+attempt of its own to fail. The handler can answer for such a cluster instead. This is off by
+default: `--connect-failure-ttl` (`Config.ConnectFailureTTL`) turns it on with the length of the
+window, and `5s` is a reasonable one.
+
+| Flag                    | Environment variable             | Meaning                                                                                                                                                                                                                                                                                         |
+| ----------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--connect-failure-ttl` | `KUBE_PROXY_CONNECT_FAILURE_TTL` | The window, a duration with its unit (`5s`, not `5`). `0`, the default, is off, and so is a zero `Config.ConnectFailureTTL`. A negative value stops the binary at startup; the library reads a negative `Config` field as off. A variable that does not parse logs a warning and leaves it off. |
+
+Turned on, it works like this. When the upstream fails to connect to a cluster twice, the second
+attempt begun after the first was seen to fail, within a minute of it, and with no sign from
+that cluster between the two, the handler answers the cluster's requests with the same `502`
+and without calling the upstream. A sign is a response of any status or a newly established
+connection. A failure to connect is a name that does not resolve, a dial that is refused or
+times out, a TLS handshake that fails or times out, or an outbound proxy that refuses the
+tunnel. Nothing else counts: not a response, nor a connection that broke after it was
+established, a failed endpoint resolution, a missing upstream credential, or a request whose
+caller left. Attempts that fail together count once, a failure of an attempt that began before
+the cluster's last sign is ignored, and so is the failed dial of an upgrade (`exec`, `attach`,
+`port-forward`), which dials a connection of its own each time and so says nothing about the
+pooled connections reads use. No response is replayed, so a `401` or `403` is never answered
+from it.
+
+The window lasts the configured time. Then one request, the probe, is forwarded, and every other
+request for the cluster, an upgrade included, is still answered at once until a probe gives a
+sign or ends; a probe that has given none for a whole window is joined by a second. A sign from
+the cluster, to a probe or to a request forwarded earlier, ends the window; a probe that fails
+to connect starts the next one; a probe that ends any other way hands the probe to the next
+request. No other failure seen while a window is open lengthens it, the late failure of a
+probe that a second one replaced included, and a probe is admitted at most one window after the
+one before. So a cluster that came back is refused for less than two windows plus the time a
+probe takes to connect. An answer given this way is audited as
+`upstream_error` with `rejection_reason` `upstream_fail_fast` and counted in
+`kubeagents_kube_proxy_upstream_fail_fast_total`; an attempt that failed is an `upstream_error`
+with no reason.
+
+What turning it on trades, and where it does not help:
+
+- A short failure of something that is not the cluster, such as an egress proxy or a resolver,
+  fails connections to every cluster behind it. Each of those clusters is then refused for up to
+  a window after the proxy or resolver recovers, where without this the next request succeeds.
+- It engages only when attempts fail. A caller that gives up before the 30-second dial timeout
+  leaves nothing counted, so a cluster that drops packets, met by callers with short deadlines,
+  never opens a window. The response cache is such a caller: a `get` or `list` it fetches has a
+  60-second deadline that starts before the dial, so behind an outbound proxy that leaves
+  `CONNECT` unanswered, where an error would count, the fetch ends on its deadline and is not
+  counted. A cluster like that, met only by cached reads, never opens a window.
+- The count is kept per cluster and caller partition in each replica, so every replica needs two
+  failed attempts of its own. Up to 4096 cluster and partition pairs are tracked per replica,
+  each for up to about two minutes after it last failed (the count lasts a minute, and stale
+  ones are dropped at most once a minute, on a request); a pair past that is never answered
+  for.
+- The requests already connecting when the window opens each wait out their own attempt, and a
+  cluster that accepts connections and then answers slowly is not covered.
+- The connect timeouts are unchanged: `pkg/upstream` dials with the 30-second timeout of
+  client-go and `net/http` and their 10-second TLS handshake timeout, a connection
+  `StaticConfig.CAFile` (`--upstream-ca-file`) verifies is dialled by `certreload` with the same
+  two values, and no transport has a response-header timeout, because a large list can take tens
+  of seconds to its first byte. Behind an outbound proxy (`HTTPS_PROXY`) the dial timeout covers
+  only the TCP connection to the proxy: the wait for the proxy's answer to `CONNECT` is bounded
+  by `net/http`'s own one minute, so a request to a dead cluster can hold a slot that long.
+
+A custom `UpstreamTransport` takes part by returning an `*UpstreamConnectError`, which
+`RoundTripUpstream` does for one built on `net/http`. Off, `RoundTripUpstream` is a plain round
+trip and the handler keeps no state and forwards as if none of this existed; the counter
+`kubeagents_kube_proxy_upstream_fail_fast_total` is still exported, at `0`.
 
 Gauges on the metrics listener show how full the proxy is.
 `kubeagents_kube_proxy_in_flight_slots_in_use` is the shared slots held right now and
@@ -376,13 +444,42 @@ func main() {
 ```
 
 `Options.Authorize` and `Options.ExtraCallerHeaders` become the `Config` fields of the same names,
+`Options.UserAgentSuffix` becomes `Config.UserAgentSuffix` (and is also sent on the server's own
+Container API discovery, WIF/IAM token exchange, and host-cluster API requests),
 and `Options.Version` is what `--version` and the startup log report after the name
-`k8s-api-proxy`.
+`k8s-api-proxy`. `Config.UserAgentSuffix` appends a space-separated suffix (without duplicating it when already
+present at whitespace boundaries) to each forwarded request's outbound `User-Agent` after header
+sanitization (or sets `User-Agent` when the caller sent none or named it in `Connection`),
+preserving the caller's leading product token and leaving `AuditEvent.UserAgent` unchanged; a value
+over 128 bytes, with leading/trailing spaces, or with non-printable or non-ASCII bytes
+(`ValidateUserAgentSuffix`) is a startup error. This `User-Agent` stamping is for metrics-only
+attribution and is not an authorization signal (a caller can supply its own suffix segment, which
+deduplication preserves).
 
 `Options.CallerLimits` is `Config.CallerLimits` for an embedder that limits some callers and not
 others. The two per-caller flags stay the limits of a caller it does not answer for: a
 `MaxInFlight` or `MaxLongRunning` it returns as zero takes the flag's value, and a negative one is
 no limit for that caller whatever the flag says. Its key and group fields are used as returned.
+
+`Options.Streams` is `Config.Streams`: a `k8sapiproxy.Streams` the embedder creates with
+`NewStreams` and keeps. The handler registers every long-running request it forwards in it, by
+caller: a `watch`, any pod log read, and the `exec`, `attach`, `port-forward` and `proxy`
+subresources. A caller is authenticated once, when its request arrives, so a stream opened before
+the caller lost access otherwise runs until it ends by itself. `Streams.Close(match)` ends every
+tracked stream whose caller `match` reports true. A watch or log follow stops at the upstream, and
+an upgraded connection is closed. The audit event records the stream as `canceled`, with
+`k8sapiproxy.ErrStreamClosed` as its error. A `Close` also reaches a request that was already
+authenticated but not yet tracked when it ran: that request is refused with a 401 before it reaches
+the upstream, audited as `unauthenticated` with the same error. So a caller the embedder revokes and
+then closes keeps no stream, however its request raced the revocation. A tracked stream that a
+`Close` ends before the upstream has answered gets the same 401, audited as `canceled`. `match`
+runs under the `Streams` lock and must not call back into it. A `match` that panics fails the `Close` and each pending request it is then called for, and no other request: the lock is released, and streams the `Close` had already matched are still ended. Requests that aren't long-running are never tracked.
+Nil tracks nothing, which is what the stock binary does.
+
+`Options.Collectors` are the embedder's own Prometheus collectors, registered on the metrics
+endpoint beside the server's (`Metrics.Register`). A collector the registry refuses stops `Run`:
+one reusing a metric name the server exports, or an unchecked one whose `Describe` sends nothing,
+since a clash it hid would fail every scrape, the server's own metrics included.
 
 `Options.AudienceCallers` maps a TokenReview audience to the caller usernames admitted for it, and
 adds those entries to the audiences the flags and the environment configure. A caller admitted this
@@ -394,6 +491,24 @@ empty, padded with whitespace or holds a comma; an audience with no caller, or w
 caller that another audience already admits; and a non-empty map when `--auth-mode` does not include
 `token-review`. Each is an `*AudienceCallersError`, so an embedder that fills the map from settings
 of its own can find it with `errors.As` and name those settings. An empty map changes nothing.
+
+`Options.ReloadableAudienceCallers` maps a TokenReview audience to a `tokenreview.CallerSet` whose
+members may change while the server runs, such as a `tokenreview.CallerList` an embedder refills
+from a file it watches. Every request is checked against the set as it is at that moment, so a
+caller added to the set is admitted from its next request and a caller taken off it is refused from
+its next request, with no restart. The token review cache keeps reviews, not admissions, so it
+doesn't delay either change. The check is made once per request: a long-running request (a
+`watch`, an `exec` or `attach` stream, `logs -f`) admitted before its caller left the set runs
+on until it ends, so an embedder that revokes callers this way closes those itself. As with
+`Options.AudienceCallers`, a caller is held to its pod, so the proxy's ServiceAccount needs `get`
+on `pods` in the caller's namespace. The audiences themselves are fixed at startup and follow the
+`Options.AudienceCallers` rules: one audience name per key, none the server or
+`Options.AudienceCallers` already accepts, a non-nil set, and `token-review` in `--auth-mode`.
+Breaking any of these is an `*AudienceCallersError` at startup. Because a set can change, the rule
+that a caller is admitted for one audience is checked on every request instead of at startup: a
+caller that `--allowed-callers`, the session callers, `Options.AudienceCallers` or another
+reloadable set admits is refused for a reloadable audience. An empty set admits no one. So does one
+set bound to two reloadable audiences: each audience's check finds the caller in the other's set.
 
 `proxyserver.NewHandler` returns the handler `Run` would serve for the same arguments and options,
 with the flags registered on a `flag.FlagSet` the caller passes and nothing started. It is for a
@@ -411,7 +526,9 @@ starts nothing.
 
 Each kube-agents GitHub Release attaches the binary for Linux and macOS on amd64 and arm64
 (`k8s-api-proxy_<X.Y.Z>_<os>_<arch>.tar.gz`), for running the proxy outside a cluster; verify an
-archive against the release's signed `checksums.txt`. `k8s-api-proxy --version` prints the release an
+archive against the release's signed `checksums.txt`. Its `licenses/` directory holds the licenses of the
+third-party Go modules compiled into the binary; archives from releases before the directory was
+added have none. `k8s-api-proxy --version` prints the release an
 archive was built for; an image prints the commit it was built from, and a local build
 prints `dev`. Archives from releases before the flag existed have no `--version`. Releases published before the pipeline built
 it carry none.
@@ -420,12 +537,10 @@ Two container images hold the proxy, and they are not the same binary:
 
 - `ghcr.io/gke-labs/kube-agents/k8s-api-proxy` runs `cmd/k8s-api-proxy`, the binary this README
   describes, with no kube-agents code in it. Use it to run the proxy for another platform; the
-  [examples](examples/) do. Each publish run that completes on `main` pushes it under that commit's
-  SHA and `latest`, signed with Cosign; not every commit gets a run. A kube-agents release that
-  ships it tags it `X.Y.Z` and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that
-  asset on the release. A release without it has no image of this name, which covers releases cut
-  before the image joined the release and later patches on those lines. Until a release ships it,
-  pin a commit SHA tag.
+  [examples](examples/) do. A kube-agents release that ships it tags it `X.Y.Z`, signed with
+  Cosign, and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that asset on the
+  release; `latest` is the newest release. A release without it has no image of this name, which
+  covers releases cut before the image joined the release and later patches on those lines.
 - `ghcr.io/gke-labs/kube-agents/kube-proxy` is the image a kube-agents install runs. It runs
   [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server with the kube-agents task
   credential gate linked in, and is not meant for use outside an install.
@@ -719,7 +834,7 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 ```
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
-`AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `UpstreamConnectError`, `RoundTripUpstream`, `WithConnectFailures`, `AuditSink`, `CacheStore`,
+`AuditEvent`, `ValidateCallerHeaderNames`, `ValidateUserAgentSuffix`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.

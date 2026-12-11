@@ -4,6 +4,8 @@
 package upstream
 
 import (
+	"bytes"
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"golang.org/x/sync/singleflight"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/rest"
 
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
@@ -34,12 +37,18 @@ const (
 	httpsScheme         = "https"
 	schemeSeparator     = "://"
 	authorizationHeader = "Authorization"
+	userAgentHeader     = "User-Agent"
 	connectionHeader    = "Connection"
 	upgradeToken        = "upgrade"
 	http1Proto          = "http/1.1"
 	// adcNotFound opens the error of a gke_ request made without Config.TokenSource
 	// where no Application Default Credentials are found.
 	adcNotFound = "Google Application Default Credentials are needed for a gke_ cluster and were not found"
+	// maxRetiredTransports bounds how many expired active cluster transports are kept for reuse
+	// across concurrent EndpointTTL refresh waves.
+	maxRetiredTransports = 4096
+	// maxTransportWrapDepth caps RoundTripper unwrapping when locating the underlying idle closer.
+	maxTransportWrapDepth = 16
 )
 
 // Config configures a Transport.
@@ -59,6 +68,9 @@ type Config struct {
 	ContainerAPIURL string
 	// EndpointTTL is how long a resolved GKE endpoint is reused; zero is ten minutes.
 	EndpointTTL time.Duration
+	// UserAgent, when non-empty, is sent as the User-Agent header on GKE Container API
+	// cluster discovery requests. Empty leaves net/http's default User-Agent in place.
+	UserAgent string
 }
 
 // Transport forwards requests to the cluster a request's cluster ID names.
@@ -69,24 +81,78 @@ type Transport struct {
 	tokens          oauth2.TokenSource
 	discovery       *http.Client
 	containerAPIURL string
+	userAgent       string
 	endpointTTL     time.Duration
+	maxRetired      int
 	// dnsCAData, when set, replaces the system roots for a DNS endpoint. Tests only.
 	dnsCAData []byte
 	now       func() time.Time
 
-	mu       sync.Mutex
-	clusters map[string]clusterEntry
-	resolve  singleflight.Group
+	mu            sync.RWMutex
+	clusters      map[string]clusterEntry
+	retired       map[string]retiredEntry
+	expiry        expiryHeap
+	retiredExpiry expiryHeap
+	closerRefs    map[idleCloser]int
+	resolve       singleflight.Group
 }
 
 var _ k8sapiproxy.UpstreamTransport = (*Transport)(nil)
 
+type expiryItem struct {
+	clusterID string
+	expires   time.Time
+	index     int
+}
+
+type expiryHeap []*expiryItem
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].expires.Before(h[j].expires) }
+func (h expiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *expiryHeap) Push(x any) {
+	it := x.(*expiryItem)
+	it.index = len(*h)
+	*h = append(*h, it)
+}
+func (h *expiryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	it := old[n-1]
+	old[n-1] = nil
+	it.index = -1
+	*h = old[:n-1]
+	return it
+}
+
+type cachedTransport struct {
+	target *url.URL
+	rt     *roundTrippers
+	dns    bool
+	caData []byte
+}
+
+func (c cachedTransport) matches(target *url.URL, dns bool, caData []byte) bool {
+	return c.rt != nil && c.dns == dns && c.target != nil &&
+		c.target.Scheme == target.Scheme && c.target.Host == target.Host &&
+		bytes.Equal(c.caData, caData)
+}
+
+type retiredEntry struct {
+	cachedTransport
+	heapItem *expiryItem
+}
+
 type clusterEntry struct {
-	target   *url.URL
-	rt       *roundTrippers
+	cachedTransport
 	err      error
 	resolved time.Time
 	expires  time.Time
+	heapItem *expiryItem
 }
 
 // defaultCredentials is a TokenSource over Application Default Credentials that looks them
@@ -162,21 +228,37 @@ func New(_ context.Context, cfg Config) (*Transport, error) {
 		// The Container API is sent the proxy's Google token.
 		return nil, errors.New("container API URL must be https")
 	}
+	if err := k8sapiproxy.ValidateUserAgentSuffix(cfg.UserAgent); err != nil {
+		return nil, fmt.Errorf("invalid Config.UserAgent: %w", err)
+	}
 	ttl := cfg.EndpointTTL
 	if ttl <= 0 {
 		ttl = defaultEndpointTTL
 	}
-	return &Transport{
+	tr := &Transport{
 		hostClusterID:   cfg.HostClusterID,
 		inClusterTarget: target,
 		inClusterRT:     inClusterRT,
 		tokens:          tokens,
 		discovery:       &http.Client{Transport: &oauth2.Transport{Source: tokens}, Timeout: discoveryTimeout},
 		containerAPIURL: apiURL,
+		userAgent:       cfg.UserAgent,
 		endpointTTL:     ttl,
+		maxRetired:      maxRetiredTransports,
 		clusters:        make(map[string]clusterEntry),
+		retired:         make(map[string]retiredEntry),
+		expiry:          make(expiryHeap, 0),
+		retiredExpiry:   make(expiryHeap, 0),
+		closerRefs:      make(map[idleCloser]int),
 		now:             time.Now,
-	}, nil
+	}
+	// Retain inClusterRT's underlying closers when client-go built standard *http.Transports so
+	// evicting a GKE cluster entry that happens to share inCluster's CA cannot close idle
+	// connections on inClusterRT.
+	if inCluster.Transport == nil {
+		tr.retainRTLocked(inClusterRT)
+	}
+	return tr, nil
 }
 
 // RoundTripCluster sends req to the cluster clusterID names: the proxy's own cluster for
@@ -185,6 +267,7 @@ func New(_ context.Context, cfg Config) (*Transport, error) {
 func (t *Transport) RoundTripCluster(ctx context.Context, clusterID string, req *http.Request) (*http.Response, error) {
 	var target *url.URL
 	var rt *roundTrippers
+	var resolved time.Time
 	switch {
 	case clusterID == k8sapiproxy.InClusterID || t.hostClusterID != "" && clusterID == t.hostClusterID:
 		target, rt = t.inClusterTarget, t.inClusterRT
@@ -195,7 +278,7 @@ func (t *Transport) RoundTripCluster(ctx context.Context, clusterID string, req 
 		if err != nil {
 			return nil, err
 		}
-		target, rt = entry.target, entry.rt
+		target, rt, resolved = entry.target, entry.rt, entry.resolved
 	}
 
 	out := req.Clone(ctx)
@@ -204,12 +287,25 @@ func (t *Transport) RoundTripCluster(ctx context.Context, clusterID string, req 
 	// client-go's bearer token round tripper keeps an Authorization header it finds, so a
 	// caller's credential must not reach it even if a caller of this method left one.
 	out.Header.Del(authorizationHeader)
-	resp, err := rt.forRequest(out).RoundTrip(out)
+	// For a handler that asks (k8sapiproxy.Config.ConnectFailureTTL), a failure to connect
+	// comes back as a *k8sapiproxy.UpstreamConnectError, which it counts towards answering
+	// the cluster's requests without calling here. An upgrade is left out: it dials a
+	// connection of its own every time, so its failure says nothing about the pooled
+	// connections the cluster's other requests use. The transports stay as client-go builds
+	// them: its 30-second dial and 10-second TLS handshake timeouts, and no
+	// response-header timeout, which would cut off a slow list.
+	var resp *http.Response
+	var err error
+	if isUpgrade(out) {
+		resp, err = rt.forRequest(out).RoundTrip(out)
+	} else {
+		resp, err = k8sapiproxy.RoundTripUpstream(rt.forRequest(out), out)
+	}
 	if err != nil {
 		if ctx.Err() == nil && target != t.inClusterTarget {
 			// The endpoint may have moved, as when a cluster is recreated; resolve it again,
 			// though no sooner than a failed resolution would be retried.
-			t.forget(clusterID, rt)
+			t.forget(clusterID, rt, resolved)
 		}
 		return nil, err
 	}
@@ -230,11 +326,12 @@ func (t *Transport) cluster(ctx context.Context, clusterID string) (clusterEntry
 		return entry, entry.err
 	}
 	ch := t.resolve.DoChan(clusterID, func() (any, error) {
+		if entry, ok := t.cached(clusterID); ok {
+			return entry, nil
+		}
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discoveryTimeout)
 		defer cancel()
-		entry := t.resolveCluster(rctx, clusterID)
-		t.store(clusterID, entry)
-		return entry, nil
+		return t.resolveAndStore(rctx, clusterID), nil
 	})
 	select {
 	case res := <-ch:
@@ -246,45 +343,196 @@ func (t *Transport) cluster(ctx context.Context, clusterID string) (clusterEntry
 }
 
 func (t *Transport) cached(clusterID string) (clusterEntry, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
 	entry, ok := t.clusters[clusterID]
+	t.mu.RUnlock()
 	return entry, ok && t.now().Before(entry.expires)
 }
 
-// store caches entry and drops expired entries, so cluster IDs a caller makes up do not
-// accumulate.
-func (t *Transport) store(clusterID string, entry clusterEntry) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := t.now()
-	for id, e := range t.clusters {
-		if !now.Before(e.expires) {
-			delete(t.clusters, id)
-		}
+func (t *Transport) retainRTLocked(rt *roundTrippers) {
+	if rt == nil {
+		return
 	}
-	t.clusters[clusterID] = entry
+	if t.closerRefs == nil {
+		t.closerRefs = make(map[idleCloser]int)
+	}
+	if rt.rtCloser != nil {
+		t.closerRefs[rt.rtCloser]++
+	}
+	if rt.upgradeCloser != nil {
+		t.closerRefs[rt.upgradeCloser]++
+	}
 }
 
-// forget shortens the entry holding rt to expire failureTTL after it was resolved, so an
-// endpoint that cannot be dialled costs a Container API call at most that often.
-func (t *Transport) forget(clusterID string, rt *roundTrippers) {
+func (t *Transport) releaseRTLocked(rt *roundTrippers, stale *[]idleCloser) {
+	if rt == nil {
+		return
+	}
+	release := func(c idleCloser) {
+		if c == nil {
+			return
+		}
+		if n := t.closerRefs[c] - 1; n <= 0 {
+			delete(t.closerRefs, c)
+			*stale = append(*stale, c)
+		} else {
+			t.closerRefs[c] = n
+		}
+	}
+	release(rt.rtCloser)
+	release(rt.upgradeCloser)
+}
+
+func closeIdleAll(closers []idleCloser) {
+	for _, c := range closers {
+		c.CloseIdleConnections()
+	}
+}
+
+// refreshIfUnchanged atomically promotes an existing active or retired transport back into
+// t.clusters when rediscovery returned the same scheme, host, DNS mode, and CA bytes,
+// avoiding any window where a concurrent retired sweep could close its idle connections.
+func (t *Transport) refreshIfUnchanged(clusterID string, target *url.URL, dns bool, caData []byte) (clusterEntry, bool) {
+	t.mu.Lock()
+	var prev cachedTransport
+	if entry, exists := t.clusters[clusterID]; exists && entry.err == nil {
+		prev = entry.cachedTransport
+	} else if ret, exists := t.retired[clusterID]; exists {
+		prev = ret.cachedTransport
+	}
+	if !prev.matches(target, dns, caData) {
+		t.mu.Unlock()
+		return clusterEntry{}, false
+	}
+	now := t.now()
+	entry := clusterEntry{
+		cachedTransport: prev,
+		resolved:        now,
+		expires:         now.Add(t.endpointTTL),
+	}
+	stale := t.storeLocked(clusterID, entry, now)
+	t.mu.Unlock()
+	closeIdleAll(stale)
+	return entry, true
+}
+
+// store caches entry and drops expired entries via the expiry min-heap, so cluster IDs a
+// caller makes up do not accumulate. Expired active cluster transports are parked in
+// t.retired (bounded by maxRetired and ordered in a second min-heap by old.expires +
+// endpointTTL) so concurrent EndpointTTL wave refreshes can reuse unchanged transports
+// without rebuilding TLS pools.
+func (t *Transport) store(clusterID string, entry clusterEntry) {
+	t.mu.Lock()
+	stale := t.storeLocked(clusterID, entry, t.now())
+	t.mu.Unlock()
+	closeIdleAll(stale)
+}
+
+func (t *Transport) storeLocked(clusterID string, entry clusterEntry, now time.Time) []idleCloser {
+	var stale []idleCloser
+	// Retain entry's closers before releasing replaced entries so a reused *roundTrippers or
+	// an underlying client-go tlsTransportCache *http.Transport still shared with entry (or
+	// another cluster) never drops to zero and gets its idle connections closed.
+	t.retainRTLocked(entry.rt)
+
+	for len(t.expiry) > 0 && !now.Before(t.expiry[0].expires) {
+		it := heap.Pop(&t.expiry).(*expiryItem)
+		old, ok := t.clusters[it.clusterID]
+		if !ok || old.heapItem != it {
+			continue
+		}
+		delete(t.clusters, it.clusterID)
+		retExp := old.expires.Add(t.endpointTTL)
+		if it.clusterID != clusterID && old.err == nil && old.rt != nil && now.Before(retExp) {
+			if t.retired == nil {
+				t.retired = make(map[string]retiredEntry)
+			}
+			if prevRet, hadRet := t.retired[it.clusterID]; hadRet {
+				if prevRet.heapItem != nil && prevRet.heapItem.index >= 0 {
+					heap.Remove(&t.retiredExpiry, prevRet.heapItem.index)
+				}
+				t.releaseRTLocked(prevRet.rt, &stale)
+			}
+			retItem := &expiryItem{clusterID: it.clusterID, expires: retExp}
+			heap.Push(&t.retiredExpiry, retItem)
+			// old.rt moves 1-for-1 from t.clusters to t.retired, so closerRefs stays unchanged.
+			t.retired[it.clusterID] = retiredEntry{
+				cachedTransport: old.cachedTransport,
+				heapItem:        retItem,
+			}
+		} else {
+			t.releaseRTLocked(old.rt, &stale)
+		}
+	}
+	if prev, ok := t.clusters[clusterID]; ok {
+		t.releaseRTLocked(prev.rt, &stale)
+		if prev.heapItem != nil && prev.heapItem.index >= 0 {
+			prev.heapItem.expires = entry.expires
+			entry.heapItem = prev.heapItem
+			heap.Fix(&t.expiry, prev.heapItem.index)
+		}
+	}
+	if ret, ok := t.retired[clusterID]; ok {
+		delete(t.retired, clusterID)
+		if ret.heapItem != nil && ret.heapItem.index >= 0 {
+			heap.Remove(&t.retiredExpiry, ret.heapItem.index)
+		}
+		t.releaseRTLocked(ret.rt, &stale)
+	}
+	for len(t.retiredExpiry) > 0 && !now.Before(t.retiredExpiry[0].expires) {
+		it := heap.Pop(&t.retiredExpiry).(*expiryItem)
+		if ret, ok := t.retired[it.clusterID]; ok && ret.heapItem == it {
+			delete(t.retired, it.clusterID)
+			t.releaseRTLocked(ret.rt, &stale)
+		}
+	}
+	maxRetired := t.maxRetired
+	if maxRetired <= 0 {
+		maxRetired = maxRetiredTransports
+	}
+	for len(t.retired) > maxRetired && len(t.retiredExpiry) > 0 {
+		it := heap.Pop(&t.retiredExpiry).(*expiryItem)
+		if ret, ok := t.retired[it.clusterID]; ok && ret.heapItem == it {
+			delete(t.retired, it.clusterID)
+			t.releaseRTLocked(ret.rt, &stale)
+		}
+	}
+	if entry.heapItem == nil {
+		it := &expiryItem{clusterID: clusterID, expires: entry.expires}
+		entry.heapItem = it
+		heap.Push(&t.expiry, it)
+	}
+	t.clusters[clusterID] = entry
+	return stale
+}
+
+// forget shortens the entry holding rt from resolved to expire failureTTL after it was
+// resolved, so an endpoint that cannot be dialled costs a Container API call at most that
+// often, while a stale failure from before an unchanged TTL refresh cannot shorten the newer
+// entry.
+func (t *Transport) forget(clusterID string, rt *roundTrippers, resolved time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if entry, ok := t.clusters[clusterID]; ok && entry.rt == rt {
+	if entry, ok := t.clusters[clusterID]; ok && entry.rt == rt && entry.resolved.Equal(resolved) {
 		if retry := entry.resolved.Add(failureTTL); retry.Before(entry.expires) {
 			entry.expires = retry
+			if entry.heapItem != nil && entry.heapItem.index >= 0 {
+				entry.heapItem.expires = retry
+				heap.Fix(&t.expiry, entry.heapItem.index)
+			}
 			t.clusters[clusterID] = entry
 		}
 	}
 }
 
-func (t *Transport) resolveCluster(ctx context.Context, clusterID string) clusterEntry {
+func (t *Transport) resolveAndStore(ctx context.Context, clusterID string) clusterEntry {
 	// Entries are stamped when the resolution ends, so a describe slower than failureTTL is
 	// still cached.
 	fail := func(err error) clusterEntry {
 		now := t.now()
-		return clusterEntry{err: fmt.Errorf("cluster %q: %w", clusterID, err), resolved: now, expires: now.Add(failureTTL)}
+		entry := clusterEntry{err: fmt.Errorf("cluster %q: %w", clusterID, err), resolved: now, expires: now.Add(failureTTL)}
+		t.store(clusterID, entry)
+		return entry
 	}
 	coords, err := parseGKEClusterID(clusterID)
 	if err != nil {
@@ -302,6 +550,9 @@ func (t *Transport) resolveCluster(ctx context.Context, clusterID string) cluste
 	if ep.dns {
 		caData = t.dnsCAData
 	}
+	if entry, ok := t.refreshIfUnchanged(clusterID, target, ep.dns, caData); ok {
+		return entry
+	}
 	rt, err := newRoundTrippers(&rest.Config{
 		Host:            target.String(),
 		TLSClientConfig: rest.TLSClientConfig{CAData: caData},
@@ -313,7 +564,44 @@ func (t *Transport) resolveCluster(ctx context.Context, clusterID string) cluste
 		return fail(err)
 	}
 	now := t.now()
-	return clusterEntry{target: target, rt: rt, resolved: now, expires: now.Add(t.endpointTTL)}
+	entry := clusterEntry{
+		cachedTransport: cachedTransport{
+			target: target,
+			rt:     rt,
+			dns:    ep.dns,
+			caData: caData,
+		},
+		resolved: now,
+		expires:  now.Add(t.endpointTTL),
+	}
+	t.store(clusterID, entry)
+	return entry
+}
+
+type idleCloser interface {
+	CloseIdleConnections()
+}
+
+// unwrapIdleCloser walks a client-go/oauth2 wrapper chain to find an underlying
+// CloseIdleConnections implementation without ever closing process-global http.DefaultTransport.
+func unwrapIdleCloser(rt http.RoundTripper) idleCloser {
+	for range maxTransportWrapDepth {
+		if rt == nil || rt == http.DefaultTransport {
+			return nil
+		}
+		if c, ok := rt.(idleCloser); ok {
+			return c
+		}
+		switch v := rt.(type) {
+		case *oauth2.Transport:
+			rt = v.Base
+		case utilnet.RoundTripperWrapper:
+			rt = v.WrappedRoundTripper()
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // roundTrippers holds a cluster's transport and an HTTP/1.1-only one for upgrades. client-go
@@ -321,7 +609,8 @@ func (t *Transport) resolveCluster(ctx context.Context, clusterID string) cluste
 // WebSocket on that connection, where the HTTP/2 transport refuses an Upgrade header: a SPDY
 // exec, attach or port-forward would fail.
 type roundTrippers struct {
-	rt, upgrade http.RoundTripper
+	rt, upgrade             http.RoundTripper
+	rtCloser, upgradeCloser idleCloser
 }
 
 func newRoundTrippers(cfg *rest.Config) (*roundTrippers, error) {
@@ -335,14 +624,33 @@ func newRoundTrippers(cfg *rest.Config) (*roundTrippers, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &roundTrippers{rt: rt, upgrade: upgrade}, nil
+	// Without custom CA roots, client-go returns process-global transports
+	// (http.DefaultTransport for rt and a shared NextProtos=["http/1.1"] cache entry for
+	// upgrade); leave idle closers nil so one cluster's eviction never closes idle
+	// connections shared across other DNS-endpoint clusters or discovery.
+	var rtCloser, upgradeCloser idleCloser
+	if len(cfg.TLSClientConfig.CAData) > 0 || cfg.TLSClientConfig.CAFile != "" {
+		rtCloser = unwrapIdleCloser(rt)
+		upgradeCloser = unwrapIdleCloser(upgrade)
+	}
+	return &roundTrippers{
+		rt:            rt,
+		upgrade:       upgrade,
+		rtCloser:      rtCloser,
+		upgradeCloser: upgradeCloser,
+	}, nil
 }
 
 func (r *roundTrippers) forRequest(req *http.Request) http.RoundTripper {
-	if httpguts.HeaderValuesContainsToken(req.Header[connectionHeader], upgradeToken) {
+	if isUpgrade(req) {
 		return r.upgrade
 	}
 	return r.rt
+}
+
+// isUpgrade reports a request that asks to switch protocols, which goes over r.upgrade.
+func isUpgrade(req *http.Request) bool {
+	return httpguts.HeaderValuesContainsToken(req.Header[connectionHeader], upgradeToken)
 }
 
 // targetURL parses an API server address, adding https:// to a bare host or IP address, and

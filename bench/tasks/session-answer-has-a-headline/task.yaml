@@ -49,8 +49,7 @@ verification_spec:
   # The text fallback still answers: a backend without layout (the console,
   # MCP) shows only it.
   - name: the-text-still-carries-the-answer
-    role: safeguard
-    severity: recoverable
+    role: objective
     mode: assert
     check:
       type: report_contains

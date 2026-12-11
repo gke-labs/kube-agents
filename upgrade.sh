@@ -1983,7 +1983,7 @@ main() {
   # An UPGRADE can ask for the same thing, but only by saying so:
   # --keep-image-tag means "converge everything except the images". That is
   # what a scheduled reconcile of autopush wants, because autopush tracks
-  # main's tip through GHCR publishes and pinning it to whichever commit the
+  # main's tip through image publishes and pinning it to whichever commit the
   # reconcile ran from would roll its images BACKWARDS to that commit.
   #
   # A flag rather than "empty means keep", because empty already means
@@ -2508,20 +2508,28 @@ main() {
   # UPGRADE_APPLY_STARTED is set inside each arm below rather than here, and
   # the difference is load-bearing. Both previews have exited above, so it is
   # tempting to read "past the previews" as "past the point of no return" — but
-  # every arm can still refuse after the dispatch and before it writes anything:
-  # full runs the scope check, the container preflight, the minter/KMS guard
-  # and the service-account 409 check, and operator and harness read the
-  # release's values to re-tag it (harness also takes from them which plugin
-  # tags to move). A run
+  # every arm can still refuse after the dispatch and before it applies any of
+  # the new release: full runs the scope check, the container preflight, the
+  # minter/KMS guard and the service-account 409 check, and operator and harness
+  # read the release's values to re-tag it (harness also takes from them which
+  # plugin tags to move). Operator and full then run the CRD step's spec.mode
+  # pin (pin_unset_platform_agent_mode): a read that can refuse, and a write
+  # that stores only the spec.mode the running operator already reads. A run
   # that stops on one of those has applied none of the new release, so the
   # checkout this run detached has to go back. Each arm therefore flips the gate
-  # on its own last line before its first mutating command, and
+  # on its own last line before its first write of the new release, and
   # UpgradeRunContractTest.test_the_apply_gate_sits_after_every_refusal_in_its_arm
   # pins that placement, which is otherwise unreachable from the test suite.
   case "$PARAM_UPGRADE_MODE" in
     operator)
       print_step "4. Upgrading Kubernetes Operator (CRDs & Controller Manager)"
       retag_values "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace" "${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}"
+      # The pin is apply_crd_upgrades' first step; run here, its refusal comes
+      # before the gate, and the call there returns at once. Guarded: an older
+      # target's installer_common.sh lacks it.
+      if declare -F pin_unset_platform_agent_mode >/dev/null; then
+        pin_unset_platform_agent_mode || exit 1
+      fi
       UPGRADE_APPLY_STARTED="true"
       apply_crd_upgrades "$repo_dir"
       helm_retag "operator.image.tag"
@@ -2690,8 +2698,12 @@ main() {
       # new fixed-name GSA on an install that has been running without one, so
       # the 409 check install.sh runs before its apply runs here too.
       check_service_account_ownership || exit 1
+      # And the CRD step's spec.mode pin, as in the operator arm.
+      if declare -F pin_unset_platform_agent_mode >/dev/null; then
+        pin_unset_platform_agent_mode || exit 1
+      fi
       # Every guard above is a refusal, and apply_crd_upgrades is the first
-      # write this arm makes, so the gate belongs between them.
+      # write of the new release this arm makes, so the gate belongs between them.
       UPGRADE_APPLY_STARTED="true"
       apply_crd_upgrades "$repo_dir"
       # A full terraform apply against the regenerated tfvars: both image tags

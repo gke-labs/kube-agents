@@ -3167,6 +3167,161 @@ run_menu_system "."
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("RC=0", proc.stdout)
 
+    # A kubectl for settle_managed_otel_discovery: it logs every call, answers
+    # the collector Service lookup with SVC_RC, and reports the PlatformAgent's
+    # telemetry source as BEFORE until the operator is restarted and AFTER
+    # from then on.
+    _OTEL_SETTLE_STUB = (
+        'echo "$*" >> @COUNTER@\n'
+        'case "$*" in\n'
+        '  "get service"*) exit SVC_RC ;;\n'
+        '  "get platformagent"*)\n'
+        '    if grep -q "^rollout restart" @COUNTER@; then echo "AFTER"; else echo "BEFORE"; fi ;;\n'
+        'esac\n'
+        'exit 0'
+    )
+
+    def _run_otel_settle(self, before, after, svc_rc=0, prelude=""):
+        stub = (
+            self._OTEL_SETTLE_STUB.replace("SVC_RC", str(svc_rc))
+            .replace("BEFORE", before)
+            .replace("AFTER", after)
+        )
+        return self._run_with_kubectl_stub(
+            # main() has loaded installer_common.sh, which names the operator's
+            # Deployment, by the time it reaches this step.
+            "KUBE_AGENTS_OPERATOR_DEPLOYMENT=kube-agents-controller-manager\n"
+            f"{prelude}rc=0; settle_managed_otel_discovery ns my-ctx || rc=$?; "
+            'echo "RC=$rc"; echo "CALLS:"; cat @COUNTER@',
+            stub,
+        )
+
+    def test_otel_settle_restarts_the_operator_when_the_agent_recorded_no_collector(self):
+        """The race behind the dropped chat reply.
+
+        The scope is set after the apply, so the operator has already cached
+        "no collector" and would otherwise restart the agent minutes after the
+        install reports done. The restart happens here instead, and the wait
+        ends only once the PlatformAgent stops reporting None.
+        """
+        proc = self._run_otel_settle("None", "Discovered")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn(
+            "get service opentelemetry-collector -n gke-managed-otel --context my-ctx", proc.stdout
+        )
+        self.assertIn(
+            "rollout restart deployment/kube-agents-controller-manager -n ns --context my-ctx",
+            proc.stdout,
+        )
+        self.assertIn("wired to the managed OpenTelemetry collector", proc.stdout)
+
+    def test_otel_settle_leaves_the_operator_alone_when_there_is_nothing_to_pick_up(self):
+        """An explicit endpoint, discovery off, or a collector already found."""
+        for source in ("Discovered", "Spec", "Default"):
+            with self.subTest(source=source):
+                proc = self._run_otel_settle(source, source)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("RC=0", proc.stdout)
+                self.assertNotIn("rollout restart", proc.stdout)
+                self.assertNotIn("Could not read", proc.stdout + proc.stderr)
+
+    def test_otel_settle_says_so_when_the_status_cannot_be_read(self):
+        """An empty read is not "nothing to pick up": no restart, but a warning."""
+        proc = self._run_otel_settle("", "", prelude="OTLP_SOURCE_READ_TIMEOUT_SECS=0\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertNotIn("rollout restart", proc.stdout)
+        self.assertIn("Could not read the PlatformAgent's telemetry status", proc.stdout + proc.stderr)
+
+    def test_otel_settle_retries_an_empty_status_read_before_giving_up(self):
+        """One failed read must not skip the restart: the second read here
+        answers None, and the operator is restarted on it."""
+        stub = (
+            'echo "$*" >> @COUNTER@\n'
+            'case "$*" in\n'
+            '  "get platformagent"*)\n'
+            '    if grep -q "^rollout restart" @COUNTER@; then echo Discovered\n'
+            '    elif [ "$(grep -c "^get platformagent" @COUNTER@)" -ge 2 ]; then echo None; fi ;;\n'
+            'esac\n'
+            'exit 0'
+        )
+        proc = self._run_with_kubectl_stub(
+            "KUBE_AGENTS_OPERATOR_DEPLOYMENT=kube-agents-controller-manager\n"
+            'rc=0; settle_managed_otel_discovery ns my-ctx || rc=$?; echo "RC=$rc"; cat @COUNTER@',
+            stub,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("rollout restart deployment/kube-agents-controller-manager", proc.stdout)
+        self.assertNotIn("Could not read", proc.stdout + proc.stderr)
+
+    def test_otel_settle_does_not_take_a_failed_read_for_a_settled_agent(self):
+        """After the restart an empty status is a read that failed, so the wait
+        runs out its budget instead of announcing a collector nobody observed."""
+        proc = self._run_otel_settle(
+            "None", "", prelude="OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS=0\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("did not record the collector within 0s", proc.stdout + proc.stderr)
+        self.assertNotIn("wired to the managed OpenTelemetry collector", proc.stdout)
+
+    def test_main_settles_otel_discovery_after_a_set_scope_and_before_the_rollout_checks(self):
+        """The wiring the functions' own tests cannot see.
+
+        The step runs only after a scope update that took, so an existing
+        cluster never has its operator restarted, and it runs before the
+        rollout loop, which is what waits out the gateway restart it causes.
+        """
+        source = _INSTALL_SH.read_text()
+        main = source[source.index("\nmain() {") :]
+        set_scope = main.index(
+            '    if apply_managed_otel_scope "$project_id" "$cluster_name" "$region"; then\n'
+            "      otel_scope_set=true\n"
+        )
+        settle = main.index(
+            '  if [ "$otel_scope_set" = "true" ]; then\n'
+            '    settle_managed_otel_discovery "$namespace" "$expected_ctx"\n'
+        )
+        rollouts = main.index("  local slow_rollouts=()")
+        self.assertLess(main.index("  local otel_scope_set=false"), set_scope)
+        self.assertLess(set_scope, settle)
+        self.assertLess(settle, rollouts)
+        self.assertEqual(
+            source.count('settle_managed_otel_discovery "$namespace" "$expected_ctx"'), 1
+        )
+        self.assertEqual(source.count("otel_scope_set=true"), 1)
+
+    def test_otel_settle_gives_up_on_a_collector_that_never_appears(self):
+        """Best-effort: the install still completes, and says what happens later."""
+        proc = self._run_otel_settle(
+            "None", "Discovered", svc_rc=1, prelude="MANAGED_OTEL_COLLECTOR_TIMEOUT_SECS=0\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("did not appear within 0s", proc.stdout + proc.stderr)
+        self.assertNotIn("rollout restart", proc.stdout)
+
+    def test_otel_settle_gives_up_on_an_operator_that_never_records_the_collector(self):
+        proc = self._run_otel_settle(
+            "None", "None", prelude="OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS=0\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("did not record the collector within 0s", proc.stdout + proc.stderr)
+
+    def test_apply_managed_otel_scope_reports_whether_the_scope_was_set(self):
+        """main() settles discovery only after an update that took."""
+        for gcloud_rc in (0, 1):
+            with self.subTest(gcloud_rc=gcloud_rc):
+                proc = self._run_install_func(
+                    f"gcloud() {{ return {gcloud_rc}; }}\n"
+                    'rc=0; apply_managed_otel_scope proj cluster us-central1 || rc=$?; echo "RC=$rc"'
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"RC={gcloud_rc}", proc.stdout)
+
     # main() is not callable from here -- reaching step 13 means provisioning a
     # cluster -- so its context gate is lifted out of the source and run in a
     # function of its own. The anchors are checked in _context_gate_body, so a
@@ -3256,6 +3411,10 @@ print_generate_only_handoff "/tmp/test-repo" "test-proj" "test-cluster" "us-cent
         # Lifecycle commands with bucket/prefix
         self.assertIn("cd /tmp/test-repo/terraform/examples/full-install", out)
         self.assertIn('KUBE_AGENTS_STATE_BUCKET="test-proj-kube-agents-tfstate" KUBE_AGENTS_STATE_PREFIX="kube-agents/test-cluster" ./lifecycle.sh apply', out)
+        # spec.mode set before the CRD apply, with the installer's merge patch
+        pin = "patch platformagents.kubeagents.x-k8s.io <name> -n <namespace> --type=merge -p '{\"spec\":{\"mode\":\"today\"}}'"
+        self.assertIn(pin, out)
+        self.assertLess(out.index(pin), out.index("apply --server-side --force-conflicts -f /tmp/test-repo/charts/kube-agents/crds/"))
         # Post-apply OTel scope
         self.assertIn("Managed OpenTelemetry Scope:", out)
         self.assertIn("gcloud container clusters update test-cluster --location us-central1 --project test-proj --managed-otel-scope=COLLECTION_AND_INSTRUMENTATION_COMPONENTS", out)
@@ -14053,6 +14212,45 @@ class ScopeCheckWiringTest(unittest.TestCase):
         menu_check = self.text.index('        check_scope_container_access || exit 1\n        check_scope_export_sink_access || exit 1\n        enable_scope_selector_apis "$PROJECT_ID"\n        apply_crd_upgrades "$repo_dir"')
         self.assertLess(menu_check, handoff)
 
+    def test_the_dry_run_plan_goes_through_lifecycle_s_filter(self):
+        # A dry run against an existing install plans the helm_release, whose
+        # metadata repeats every chart value; a failed refresh prints the
+        # values in a diagnostic on stderr. The plan runs through lifecycle.sh's
+        # run_redacted, which filters both streams, as every other plan does.
+        plan = self.text.index('print_info "Previewing the resources a real run would create (terraform plan)..."')
+        block = self.text[plan:self.text.index("\n        )\n", plan)]
+        self.assertIn("KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh", block)
+        self.assertIn("run_redacted terraform plan -input=false -lock=false", block)
+        self.assertNotIn("\n          terraform plan", block)
+
+    def test_lifecycle_s_filter_sources_cleanly_inside_the_installer(self):
+        # Sourced in the dry run's subshell after install.sh, lifecycle.sh must
+        # not trip over a readonly name install.sh already set, and its
+        # run_redacted must filter a diagnostic on stderr.
+        fake = "fake-dry-run-key-13579"
+        diag = (
+            "\u2577\n"
+            "\u2502 Error: Provider produced inconsistent result after apply\n"
+            "\u2502 When applying changes to helm_release.kube_agents[0], provider\n"
+            "\u2502 new value: .metadata.values: was\n"
+            f'\u2502 cty.StringVal("{{\\"api_key\\":\\"{fake}\\"}}")\n'
+            "\u2575\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = pathlib.Path(tmp) / "diag.txt"
+            errors.write_text(diag)
+            comp = _REPO_ROOT / "terraform" / "examples" / "full-install"
+            script = (
+                f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n'
+                f'( cd "{comp}"; KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh; '
+                f'run_redacted bash -c \'cat "{errors}" >&2; exit 3\' ) || echo "rc=$?"\n'
+            )
+            result = _run_installer_bash(script, get_isolated_test_env(), cwd=_REPO_ROOT)
+        both = result.stdout + result.stderr
+        self.assertIn("rc=3", result.stdout, both)
+        self.assertNotIn(fake, both)
+        self.assertIn("hidden by lifecycle.sh", both)
+
     def test_the_dry_run_skips_its_plan_while_a_selector_api_is_off(self):
         # A dry run enables nothing, so with a selector declared and one of
         # the three APIs off its plan would be refused for a reason the real
@@ -14165,6 +14363,14 @@ print_generate_only_handoff "/tmp/test-repo" "test-proj" "test-cluster" "us-cent
         apply = handoff.index("./lifecycle.sh apply")
         self.assertLess(fetch, crds)
         self.assertLess(crds, apply)
+        # Before the CRDs, spec.mode for an operator before 0.32.0, as
+        # apply_crd_upgrades sets it: the new CRD defaults an absent one to next.
+        listing = handoff.index("kubectl --context $(gke_context_name) get ${PLATFORM_AGENT_CRD_NAME} --all-namespaces ")
+        pin = handoff.index("kubectl --context $(gke_context_name) patch ${PLATFORM_AGENT_CRD_NAME} <name> -n <namespace> "
+                            "--type=merge -p '${PLATFORM_AGENT_MODE_TODAY_PATCH}'")
+        self.assertLess(fetch, listing)
+        self.assertLess(listing, pin)
+        self.assertLess(pin, crds)
         # Never the current context: every CRD apply this change ships names the install's own.
         self.assertNotIn("\n  kubectl apply --server-side", handoff[:apply])
 
@@ -14693,6 +14899,257 @@ main --menu {flag}
                 self.assertIn("--menu takes no --enable-stockout-investigator", combined)
                 self.assertIn("Option 4 -> Option 3", combined)
                 self.assertNotIn("SHOULD_NOT_RUN", combined)
+
+
+class EventWatcherSummaryTest(unittest.TestCase):
+    """The closing summary's lines on alerts: whether the event watcher runs,
+    and the daily alert ceilings in force with the keys that change them."""
+
+    _CEILING_KEYS = ("ALERT_DAILY_LIMIT_CRITICAL", "ALERT_DAILY_LIMIT_WARNING", "ALERT_DAILY_LIMIT_DRIFT")
+    _SESSION_SERVER = _REPO_ROOT / "agents" / "platform" / "scripts" / "session_kv_server.py"
+    _CEILING_PAGE = _REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "concepts" / "chatops.md"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._install_env = pathlib.Path(self._tmp.name) / "install.env"
+        self._install_env.write_text("", encoding="utf-8")
+        self._install_env.chmod(0o600)
+
+    def _run_bash(self, body, ceilings=None):
+        script = f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n{_SOURCE_INSTALLER_COMMON}\n{body}\n'
+        env = get_isolated_test_env(
+            overrides={"KUBE_AGENTS_INSTALL_ENV": str(self._install_env), "KUBECONFIG": os.devnull, **(ceilings or {})},
+            absent=self._CEILING_KEYS,
+        )
+        return _run_installer_bash(script, env=env, cwd=_REPO_ROOT)
+
+    _DRIFT_ON = "platform-agent||true||"
+    _DRIFT_OFF = "platform-agent||||"
+
+    def _summary(self, state=_DRIFT_ON, ceilings=None):
+        """state is live_event_watcher_state's answer: name|watcher|drift|exclude entry|exclude list."""
+        proc = self._run_bash(f"print_event_watcher_summary {shlex.quote(state)}", ceilings)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def _summary_lines(self, state):
+        """The lines of the summary alone, from its first line on."""
+        lines = self._summary(state).splitlines()
+        return lines[next(index for index, line in enumerate(lines) if "Event Watcher:" in line):]
+
+    def test_names_the_watcher_the_ceilings_their_defaults_and_their_keys(self):
+        out = self._summary()
+        self.assertIn(
+            "Event Watcher: On (PlatformAgent platform-agent: Warning and Critical events in every watched cluster "
+            "raise alerts)",
+            out,
+        )
+        self.assertIn(
+            "Daily Alert Ceiling (install.env): Critical 10 (default), Warning 5 (default), GitOpsDrift 20 (default) "
+            "alerts a day, counted across all clusters",
+            out,
+        )
+        self.assertIn("does not go to chat, and no triage starts. The count resets at 00:00 UTC.", out)
+        self.assertIn(
+            "Change a ceiling with ALERT_DAILY_LIMIT_CRITICAL, ALERT_DAILY_LIMIT_WARNING or ALERT_DAILY_LIMIT_DRIFT "
+            "in install.env: https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling",
+            out,
+        )
+
+    def test_a_key_that_is_set_replaces_its_default(self):
+        out = self._summary(ceilings={"ALERT_DAILY_LIMIT_CRITICAL": "25", "ALERT_DAILY_LIMIT_WARNING": "0",
+                                      "ALERT_DAILY_LIMIT_DRIFT": "08"})
+        self.assertIn("Critical 25, Warning no cap, GitOpsDrift 8 alerts a day", out)
+        self.assertNotIn("(default)", out)
+
+    def test_only_an_explicit_false_reads_off(self):
+        off = self._summary("my-agent|false|||")
+        # The line names the PlatformAgent that the run read.
+        self.assertIn("Event Watcher: Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent my-agent,", off)
+        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|true|||"))
+        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent||||"))
+        unread = self._summary("unread")
+        self.assertIn("Event Watcher: On by default (this run could not read its state", unread)
+        # The Critical and Warning ceilings do not depend on the read of the watcher.
+        for out in (off, unread):
+            self.assertIn("Daily Alert Ceiling (install.env): Critical 10 (default)", out)
+
+    def test_an_empty_answer_prints_the_lines_of_a_failed_read(self):
+        """A kubectl that ends with status 0 and prints nothing read no PlatformAgent."""
+        self.assertEqual(self._summary(""), self._summary("unread"))
+        empty = self._summary("", ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
+        self.assertIn("Event Watcher: On by default (this run could not read its state", empty)
+        self.assertIn("Warning 5 (default), GitOpsDrift 7 alerts a day", empty)
+        self.assertNotIn("PlatformAgent :", empty)
+        self.assertNotIn("The drift detector is", empty)
+
+    def test_the_drift_ceiling_and_its_key_follow_the_drift_field(self):
+        not_set = "The drift detector is not set to run"
+        is_set = "The drift detector is set to run on the PlatformAgent platform-agent.\n"
+        says_it_runs = r"detector (runs|is running|does not run)"
+        # The field is absent; the field is false; the watcher off and the field absent.
+        for state in (self._DRIFT_OFF, "platform-agent||false||", "platform-agent|false|||"):
+            with self.subTest(state=state):
+                out = self._summary(state, ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
+                self.assertIn("Critical 10 (default), Warning 5 (default) alerts a day, counted across all clusters", out)
+                self.assertNotIn("GitOpsDrift 7", out)
+                self.assertIn(
+                    f"{not_set} on the PlatformAgent platform-agent (ENABLE_DRIFT_DETECTOR in install.env), so no alert "
+                    "counts against a GitOpsDrift ceiling.\n",
+                    out,
+                )
+                # The key hint does not name the key of a ceiling that counts nothing.
+                self.assertIn("Change a ceiling with ALERT_DAILY_LIMIT_CRITICAL or ALERT_DAILY_LIMIT_WARNING in install.env:", out)
+                self.assertNotIn("ALERT_DAILY_LIMIT_DRIFT", out)
+                self.assertNotIn(is_set, out)
+                self.assertNotRegex(out, says_it_runs)
+        # The field sets the detector to run, also with the watcher off. A failed read says nothing
+        # about the detector: the ceiling and its key stay, and no line speaks of the detector.
+        for state in (self._DRIFT_ON, "platform-agent|false|true||", "unread"):
+            with self.subTest(state=state):
+                out = self._summary(state, ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
+                self.assertIn("Warning 5 (default), GitOpsDrift 7 alerts a day", out)
+                self.assertNotIn(not_set, out)
+                self.assertIn("ALERT_DAILY_LIMIT_WARNING or ALERT_DAILY_LIMIT_DRIFT in install.env:", out)
+                # The words say "is set to run"; they do not say that the operator started the detector.
+                self.assertEqual(is_set in out, state != "unread", out)
+                self.assertNotRegex(out, says_it_runs)
+
+    def test_the_lines_keep_their_order(self):
+        ceiling = "  • Daily Alert Ceiling (install.env): "
+        last_two = ["    An alert past its ceiling ", "    Change a ceiling with "]
+        cases = (
+            (self._DRIFT_ON, ["  • Event Watcher: On (", ceiling, "    The drift detector is set to run "] + last_two),
+            (self._DRIFT_OFF, ["  • Event Watcher: On (", ceiling, "    The drift detector is not set to run "] + last_two),
+            ("platform-agent|false|true||", ["  • Event Watcher: Off (", ceiling, "    The drift detector is set to run "] + last_two),
+            ("unread", ["  • Event Watcher: On by default (", ceiling] + last_two),
+        )
+        for state, starts in cases:
+            with self.subTest(state=state):
+                lines = self._summary_lines(state)
+                self.assertEqual(len(lines), len(starts), lines)
+                for line, start in zip(lines, starts):
+                    self.assertTrue(line.startswith(start), (line, start))
+
+    def test_each_field_of_the_read_reaches_its_line(self):
+        """A stand-in kubectl fills each field of the template with a value by its path. A swap of two
+        fields in the template prints other lines, also when the expected arguments of
+        test_the_live_read_asks_for_the_fields_and_reports_a_failed_read change with it."""
+        template = re.search(
+            r"^readonly EVENT_WATCHER_STATE_JSONPATH='(.*)'$", _INSTALL_SH.read_text(encoding="utf-8"), re.M
+        ).group(1)
+        fields = re.findall(r"\{[^{}]*\}", template)
+        self.assertEqual("|".join(fields), template)
+
+        def summary(watcher, drift, exclude):
+            by_path = {
+                "{.items[0].metadata.name}": "agent-by-path",
+                "{.items[0].spec.harness.eventWatcher.enabled}": watcher,
+                "{.items[0].spec.harness.driftDetector.enabled}": drift,
+                '{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}': "WATCHER_ALERT_EXCLUDE",
+                "{.items[0].spec.harness.eventWatcher.alertExclude}": exclude,
+            }
+            answer = "|".join(by_path[field] for field in fields)
+            proc = self._run_bash(
+                f"kubectl() {{ printf '%s' {shlex.quote(answer)}; }}\n"
+                'print_event_watcher_summary "$(live_event_watcher_state kubeagents-system ctx-1)"'
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout
+
+        # The watcher off, the drift field true, one rule in the list.
+        off = summary("false", "true", '[{"namespace":"load-test"}]')
+        self.assertIn("Event Watcher: Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent agent-by-path,", off)
+        self.assertIn("Warning 5 (default), GitOpsDrift 20 (default) alerts a day", off)
+        self.assertIn("The drift detector is set to run on the PlatformAgent agent-by-path.\n", off)
+        # The watcher on, the drift field false, an empty list: the entry of spec.deployment.env applies.
+        on = summary("true", "false", "[]")
+        self.assertIn(
+            "Event Watcher: On (PlatformAgent agent-by-path: Warning and Critical events raise alerts, except the "
+            "events that the WATCHER_ALERT_EXCLUDE entry of spec.deployment.env excludes)",
+            on,
+        )
+        self.assertIn("The drift detector is not set to run on the PlatformAgent agent-by-path ", on)
+
+    def test_an_alert_exclusion_changes_the_on_line(self):
+        rules = '[{"namespace":"load-test"},{"cluster":{"clusterName":"dev-cluster"},"reason":"a|b"}]'
+        head = "platform-agent||true|"
+        by_list = self._summary(f"{head}|{rules}")
+        self.assertIn(
+            "Event Watcher: On (PlatformAgent platform-agent: Warning and Critical events raise alerts, except the "
+            "events that a spec.harness.eventWatcher.alertExclude rule matches)",
+            by_list,
+        )
+        self.assertNotIn("every watched cluster", by_list)
+        # The exclude list is the last field: a | in it does not reach the drift field.
+        self.assertIn("Warning 5 (default), GitOpsDrift 20 (default) alerts a day", by_list)
+        # With no list, the operator takes a WATCHER_ALERT_EXCLUDE entry of spec.deployment.env.
+        by_entry = self._summary(f"{head}WATCHER_ALERT_EXCLUDE|")
+        self.assertIn(
+            "Event Watcher: On (PlatformAgent platform-agent: Warning and Critical events raise alerts, except the "
+            "events that the WATCHER_ALERT_EXCLUDE entry of spec.deployment.env excludes)",
+            by_entry,
+        )
+        # With a list, the operator does not take the entry, and the line names the list.
+        self.assertIn("alertExclude rule matches", self._summary(f"{head}WATCHER_ALERT_EXCLUDE|{rules}"))
+        self.assertIn("in every watched cluster raise alerts", self._summary(f"{head}|[]"))
+        self.assertIn("the WATCHER_ALERT_EXCLUDE entry", self._summary(f"{head}WATCHER_ALERT_EXCLUDE|[]"))
+        off = self._summary(f"platform-agent|false||WATCHER_ALERT_EXCLUDE|{rules}")
+        self.assertIn("Event Watcher: Off (", off)
+        self.assertNotIn("except the events", off)
+
+    def test_the_live_read_asks_for_the_fields_and_reports_a_failed_read(self):
+        # The probe drops the stub's stderr, so the stub records its arguments in a file.
+        args_file = pathlib.Path(self._tmp.name) / "kubectl-args"
+        rules = '[{"namespace":"load-test"}]'
+        with_rules = "platform-agent||true|WATCHER_ALERT_EXCLUDE|" + rules
+        cases = (
+            ("printf 'platform-agent|false|||'", "platform-agent|false|||"),
+            (f"printf '%s' {shlex.quote(with_rules)}", with_rules),
+            ("printf 'platform-agent||||'", "platform-agent||||"),
+            (":", ""),
+            ("return 1", "unread"),
+        )
+        for kubectl_body, want in cases:
+            with self.subTest(kubectl=kubectl_body):
+                proc = self._run_bash(
+                    f'kubectl() {{ printf "%s" "$*" > {shlex.quote(str(args_file))}; {kubectl_body}; }}\n'
+                    'echo "state=[$(live_event_watcher_state kubeagents-system ctx-1)]"'
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"state=[{want}]", proc.stdout)
+                self.assertEqual(
+                    args_file.read_text(encoding="utf-8"),
+                    "--context ctx-1 --request-timeout=10s get platformagents.kubeagents.x-k8s.io -n kubeagents-system "
+                    "-o jsonpath={.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|"
+                    "{.items[0].spec.harness.driftDetector.enabled}|"
+                    '{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}|'
+                    "{.items[0].spec.harness.eventWatcher.alertExclude}",
+                )
+
+    def test_the_defaults_are_the_session_servers(self):
+        """session_kv_server.py is the home of the defaults; the summary's copies follow it."""
+        server = self._SESSION_SERVER.read_text(encoding="utf-8")
+        drift = re.search(r"^DEFAULT_ALERT_DAILY_LIMIT_DRIFT = (\d+)$", server, re.M).group(1)
+        self.assertIn('_alert_daily_limit("ALERT_DAILY_LIMIT_DRIFT", DEFAULT_ALERT_DAILY_LIMIT_DRIFT)', server)
+        want = {
+            "CRITICAL": re.search(r'_alert_daily_limit\("ALERT_DAILY_LIMIT_CRITICAL", (\d+)\)', server).group(1),
+            "WARNING": re.search(r'_alert_daily_limit\("ALERT_DAILY_LIMIT_WARNING", (\d+)\)', server).group(1),
+            "DRIFT": drift,
+        }
+        source = _INSTALL_SH.read_text(encoding="utf-8")
+        for bucket, value in want.items():
+            self.assertIn(f"readonly ALERT_DAILY_LIMIT_DEFAULT_{bucket}={value}\n", source)
+
+    def test_the_closing_summary_prints_it_and_its_link_has_a_heading(self):
+        source = _INSTALL_SH.read_text(encoding="utf-8")
+        summary = source[source.index('echo -e "${C_BOLD}Component Status Summary:${C_RESET}"'):]
+        self.assertIn(
+            '  print_event_watcher_summary "$(live_event_watcher_state "$namespace" "$expected_ctx")"\n',
+            summary[:summary.index("print_chat_setup_checklists")],
+        )
+        self.assertIn("\n### Daily alert ceiling\n", self._CEILING_PAGE.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

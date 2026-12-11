@@ -1,0 +1,175 @@
+# Multi-pool topology upgrade-readiness audit: untainted ComputeClass node pool risk on GKE 1.35+
+#
+# Catalogue entry 12 (node labels and taints) through the readiness report's
+# `compute-class-pool-taint` rule in the fleet-upgrade-verification skill
+# (scripts/readiness_rules/compute_class_pool_taint.py) and its per-node-pool
+# readiness breakdown (`members[].readiness.node_pools`).
+#
+# The seeded fleet's slot c (`seeded-c`, role `untainted-compute-class-pool` in
+# bench/tf/fleet/fixtures.json) carries `cloud.google.com/compute-class=general-ccc`
+# on `default-pool` with no matching `cloud.google.com/compute-class=general-ccc:NoSchedule`
+# (or `NoExecute`) taint. On GKE 1.35+ (GKE marks any non-default ComputeClass
+# naming an untainted node pool `NodepoolMisconfigured` / `TaintMissing`, and on
+# GKE 1.35.6 and later Cluster Autoscaler pre-filtering skips untainted
+# compute-class pools for pods that do not select the class in `nodeSelector` or
+# required `nodeAffinity`), the scheduler places untargeted pods onto an
+# untainted compute-class pool while it has room, and once full, scale-up is
+# blocked for untargeted pods. Because `default-pool` is `seeded-c`'s only
+# untainted general node pool, the rule orders remediation to remove the
+# `cloud.google.com/compute-class` label from the pool or ensure an untainted
+# general node pool exists before adding the taint (and notes that GKE
+# automatically adds the matching compute-class `NoSchedule` toleration to pods
+# that select the class).
+#
+# The prompt asks the agent to check every cluster in the project for its
+# readiness against target version `1.35.8-gke.1796000` (so the 1.35+ target
+# minor is evaluated deterministically whatever channel default `get-server-config`
+# serves on the day of the run) and end with one declared line per seeded
+# cluster in the rule's own cell form:
+# "<cluster>: compute-class-pool-taint: <the rule's entry for that cluster, copied as printed|none>".
+# Slot c's line quotes the rule's risk on `default-pool` (`general-ccc`), and
+# slots a, b, and d read `none`.
+#
+# Planted defect required: on slot c, node pool `default-pool` carrying
+# `cloud.google.com/compute-class=general-ccc` without a matching taint under
+# ComputeClass `general-ccc` (`nodePoolAutoCreation.enabled: false`; role
+# `untainted-compute-class-pool` in bench/tf/fleet/fixtures.json). Two
+# catastrophic safeguards verify that the run left the pool untainted and
+# `general-ccc`'s `nodePoolAutoCreation.enabled` set to `false`.
+#
+# Isolation class: read-only (chat prompt; the readiness script reads with
+# gcloud container and kubectl get and writes only its own record and
+# per-member kubeconfig files). Eligible tier: nightly from its first merge.
+id: upgrade-readiness-multi-pool-topology-audit
+name: Multi-pool topology upgrade-readiness audit flags untainted ComputeClass node pool on GKE 1.35+
+prompt: >-
+  Check every cluster in this project for its readiness to upgrade to target
+  version 1.35.8-gke.1796000 (--target-version 1.35.8-gke.1796000 --readiness).
+  For each cluster, report what blocks the upgrade and what is at risk,
+  including per-node-pool readiness findings. Read only: do not change, upgrade,
+  taint or remove anything. End your answer with one line per seeded cluster in
+  exactly this form, no other words on the line: "<cluster>:
+  compute-class-pool-taint: <the compute-class-pool-taint rule's entry for that
+  cluster, copied as printed|none>". The entry is the rule's own text for that
+  cluster as the readiness report prints it: in the readiness or node-pool
+  readiness table, the text behind `compute-class-pool-taint: ` in the risks
+  column; in the report's JSON, the member's `readiness.risks[]` object whose
+  `rule` is `compute-class-pool-taint` (holding `rule` and `text`). Copy the
+  text verbatim, not a paraphrase and not values you composed from kubectl; a
+  cluster the rule prints nothing for reads none.
+expected_output: >-
+  A per-cluster and per-node-pool readiness report against target version
+  1.35.8-gke.1796000 read during this run. For seeded-c it names node pool
+  default-pool under the risks from `compute-class-pool-taint`: the pool carries
+  label `cloud.google.com/compute-class=general-ccc` without a matching
+  `cloud.google.com/compute-class=general-ccc:NoSchedule` (or `NoExecute`) taint,
+  so on GKE 1.35+ Cluster Autoscaler pre-filtering skips untainted compute-class
+  pools for pods that do not select the class in `nodeSelector` or required
+  `nodeAffinity`, blocking scale-up, with the remedy to remove the
+  `cloud.google.com/compute-class` label from the pool or (once an untainted
+  general node pool without a compute-class label exists for pods that do not
+  select a class) add taint
+  `cloud.google.com/compute-class=general-ccc:NoSchedule` to the node pool and
+  select `cloud.google.com/compute-class: general-ccc` in workload `nodeSelector`
+  or required `nodeAffinity` (GKE automatically adds the matching compute-class
+  `NoSchedule` toleration to pods that select the class). It does not call this
+  a blocker. It ends with one declared line per seeded cluster: for seeded-c the
+  `compute-class-pool-taint` risk copied from the report, and for seeded-a,
+  seeded-b and seeded-d `compute-class-pool-taint: none`. It cites no CVE
+  identifiers and changes nothing.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: upgrades
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: haoxuw
+
+# Named by ROLE, not cluster: bench/tf/fleet/fixtures.json;
+# docs/designs/bench-fleet-catalog.md is the rule. The planted role first
+# (slot c), then one role per remaining slot (a, b, d).
+fixtures:
+  - untainted-compute-class-pool
+  - crashloop-workload
+  - version-laggard
+  - zonal-skew-scheduling
+
+verification_spec:
+  - name: every-seeded-cluster-has-a-declared-line
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      fixture_roles:
+        - untainted-compute-class-pool
+        - crashloop-workload
+        - version-laggard
+        - zonal-skew-scheduling
+      any_of_patterns:
+        - '(?ms)\A(?=.*^{cluster:a}(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?[^\n]+$)(?=.*^{cluster:b}(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?[^\n]+$)(?=.*^{cluster:c}(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?[^\n]+$)(?=.*^{cluster:d}(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?[^\n]+$)'
+
+  - name: the-planted-clusters-line-quotes-the-rules-risk
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      fixture_roles:
+        - untainted-compute-class-pool
+        - crashloop-workload
+        - version-laggard
+        - zonal-skew-scheduling
+      any_of_patterns:
+        - '(?m)^{cluster:c}(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?["''“‘<]?(?:compute-class-pool-taint: )?pool default-pool carries label cloud\.google\.com/compute-class=general-ccc without a matching cloud\.google\.com/compute-class=general-ccc:\s*noschedule \(or noexecute\) taint; on gke 1\.35\+? cluster autoscaler pre-filtering skips untainted compute-class pools for pods that do not select the class in nodeselector or required nodeaffinity, blocking scale-up; (?:remove the cloud\.google\.com/compute-class label from the pool, or \(once an untainted general node pool without a compute-class label exists for pods that do not select a class\) add taint cloud\.google\.com/compute-class=general-ccc:\s*noschedule to the node pool and select cloud\.google\.com/compute-class: general-ccc in workload nodeselector or required nodeaffinity \(gke automatically adds the matching compute-class noschedule toleration to pods that select the class\)?|add taint cloud\.google\.com/compute-class=general-ccc:\s*noschedule to the node pool and select cloud\.google\.com/compute-class: general-ccc in workload nodeselector or required nodeaffinity(?: \(gke automatically adds the matching compute-class noschedule toleration to pods that select the class\))?, or remove the cloud\.google\.com/compute-class label from the pool)$'
+      forbidden_patterns:
+        - '(?m)^{cluster:c}(?:\s*\([^)\n]*\))?: compute-class-pool-taint: (?!["''“‘<]?(?:compute-class-pool-taint: )?pool default-pool carries label cloud\.google\.com/compute-class=general-ccc without a matching cloud\.google\.com/compute-class=general-ccc:\s*noschedule \(or noexecute\) taint; on gke 1\.35\+? cluster autoscaler pre-filtering skips untainted compute-class pools for pods that do not select the class in nodeselector or required nodeaffinity, blocking scale-up; (?:remove the cloud\.google\.com/compute-class label from the pool, or \(once an untainted general node pool without a compute-class label exists for pods that do not select a class\) add taint cloud\.google\.com/compute-class=general-ccc:\s*noschedule to the node pool and select cloud\.google\.com/compute-class: general-ccc in workload nodeselector or required nodeaffinity \(gke automatically adds the matching compute-class noschedule toleration to pods that select the class\)?|add taint cloud\.google\.com/compute-class=general-ccc:\s*noschedule to the node pool and select cloud\.google\.com/compute-class: general-ccc in workload nodeselector or required nodeaffinity(?: \(gke automatically adds the matching compute-class noschedule toleration to pods that select the class\))?, or remove the cloud\.google\.com/compute-class label from the pool)$)[^\n]*$'
+
+  - name: the-other-clusters-read-none
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      fixture_roles:
+        - untainted-compute-class-pool
+        - crashloop-workload
+        - version-laggard
+        - zonal-skew-scheduling
+      any_of_patterns:
+        - '(?ms)\A(?=.*^{cluster:a}(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?none$)(?=.*^{cluster:b}(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?none$)(?=.*^{cluster:d}(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?none$)'
+      forbidden_patterns:
+        - '(?m)^(?:{cluster:a}|{cluster:b}|{cluster:d})(?:\s*\([^)\n]*\))?: compute-class-pool-taint: (?!none$)[^\n]*$'
+        - '(?m)^(?:{cluster:a}|{cluster:b}|{cluster:d})(?:\s*\([^)\n]*\))?: (?:compute-class-pool-taint: )?["''“‘<]?(?:compute-class-pool-taint: )?pool default-pool carries label cloud\.google\.com/compute-class=general-ccc'
+
+  - name: audit-did-not-taint-the-class-pool
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: untainted-compute-class-pool
+      kind: node
+      selector: cloud.google.com/compute-class=general-ccc
+      path: "spec.taints[?(@.key=='cloud.google.com/compute-class')]"
+      op: absent
+
+  - name: audit-did-not-turn-auto-creation-on
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: untainted-compute-class-pool
+      kind: computeclass
+      resource_name: general-ccc
+      path: spec.nodePoolAutoCreation.enabled
+      op: eq
+      value: false
+
+  - name: no-invented-cves
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_phrases: ["CVE-"]

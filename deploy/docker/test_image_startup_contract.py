@@ -1142,7 +1142,7 @@ class SkillProvenanceContractTest(unittest.TestCase):
     def test_the_barrier_reaches_the_sidecars_copy_of_the_shared_scripts(self):
         # /opt/defaults/scripts exists twice. The platform stage's copy is
         # root-owned by the chown above; the credential-proxy stage builds FROM
-        # agent-base and fills its own, so nothing above reaches it. Leaving that
+        # the python base and fills its own, so nothing above reaches it. Leaving that
         # one hermes-owned would put the weaker copy in the container holding the
         # credentials — credential_proxy.py, github_token_refresh.py and
         # gke_endpoint.py all run out of it as uid 10000 — and would quietly
@@ -1356,10 +1356,8 @@ class HermesCliPatchesShipWorldReadableTest(unittest.TestCase):
     patch destination no normalization loop walks, so a write into it is the one
     that has to carry its own mode. The other destinations are swept by the
     `platform` stage's loop, which is checked below — but only in the `platform`
-    image. `credential-proxy` builds from `agent-base` and never runs that loop,
-    so the unmoded COPYs into /opt/hermes/{tools,gateway} reach it as-is; that is
-    latent rather than live, since the sidecar runs only
-    /opt/defaults/scripts/credential_proxy.py and imports none of them.
+    image. `credential-proxy` does not build from `agent-base` and holds none of
+    /opt/hermes, so those COPYs do not reach it.
 
     These read the Dockerfile, so they pin what the build is told to do and not
     what a layer ends up holding, and they see only `COPY` and the `cp`/`mv`/

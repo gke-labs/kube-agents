@@ -86,12 +86,14 @@ report_times_in_window = "kube_agents_bench.verifiers:ReportTimesInWindowVerifie
 report_manifest = "kube_agents_bench.verifiers:ReportManifestVerifier"
 sandbox_tree_matches_image = "kube_agents_bench.verifiers:SandboxTreeMatchesImageVerifier"
 schedule_report_not_posted = "kube_agents_bench.shadow_run:ScheduleReportNotPostedVerifier"
+shadow_report_leaks_none = "kube_agents_bench.shadow_run:ShadowReportLeaksNoneVerifier"
 shadow_report_stored = "kube_agents_bench.shadow_run:ShadowReportStoredVerifier"
 triage_starts = "kube_agents_bench.triage_starts:TriageStartsVerifier"
 worker_commands = "kube_agents_bench.verifiers:WorkerCommandsVerifier"
 worker_budget = "kube_agents_bench.verifiers:WorkerBudgetVerifier"
 tool_called = "kube_agents_bench.verifiers:ToolCalledVerifier"
 workload_incident_folded = "kube_agents_bench.incidents:WorkloadIncidentFoldedVerifier"
+planted_pull_cited = "kube_agents_bench.planted_pull:PlantedPullCitedVerifier"
 post_merge_outcome = "kube_agents_bench.post_merge:PostMergeOutcomeVerifier"
 
 # Required for the git-URL dependency pin above.
@@ -102,6 +104,8 @@ allow-direct-references = true
 dev = [
     "fastapi>=0.116,<1",
     "pytest>=8.0.0",
+    # What `make test-bench` spreads the suite over the cores with.
+    "pytest-xdist>=3.0",
     # Test-only, and deliberately not a runtime dependency: the harness never
     # parses a task.yaml itself -- devops-bench does, before this package is
     # imported. The roster-collision sweep in tests/test_verifiers.py and the

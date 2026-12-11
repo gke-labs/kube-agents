@@ -444,18 +444,29 @@ OOM_KILLED = "OOMKilled"
 #: The reconciler objects that can deliver a merge, as kubectl names them.
 ARGO_APPLICATIONS = "applications.argoproj.io"
 FLUX_KUSTOMIZATIONS = "kustomizations.kustomize.toolkit.fluxcd.io"
+FLUX_HELM_RELEASES = "helmreleases.helm.toolkit.fluxcd.io"
 FLUX_GIT_REPOSITORIES = "gitrepositories.source.toolkit.fluxcd.io"
+FLUX_GIT_SOURCE_KIND = "GitRepository"
+FLUX_HELM_RELEASE_KIND = "HelmRelease"
 #: Counted only when its source is the fix's repository and its dir holds a changed file.
 CONFIGSYNC_ROOTSYNCS = "rootsyncs.configsync.gke.io"
 CONFIGSYNC_REPOSYNCS = "reposyncs.configsync.gke.io"
 #: The lists one tick reads per cluster.
-RECONCILER_RESOURCES = (ARGO_APPLICATIONS, FLUX_KUSTOMIZATIONS, FLUX_GIT_REPOSITORIES, CONFIGSYNC_ROOTSYNCS, CONFIGSYNC_REPOSYNCS)
+RECONCILER_RESOURCES = (
+    ARGO_APPLICATIONS,
+    FLUX_KUSTOMIZATIONS,
+    FLUX_HELM_RELEASES,
+    FLUX_GIT_REPOSITORIES,
+    CONFIGSYNC_ROOTSYNCS,
+    CONFIGSYNC_REPOSYNCS,
+)
 #: An Argo CD Application deploys to the cluster it runs on when its
 #: destination names this server or this name (or none).
 ARGO_IN_CLUSTER = ({"", "https://kubernetes.default.svc"}, {"", "in-cluster"})
-#: kubectl's answers for a resource type the cluster does not serve, and for an object that is gone.
+#: kubectl's answers for a resource type the cluster does not serve, an object that is gone, and denied RBAC.
 NOT_SERVED = "doesn't have a resource type"
 NOT_FOUND = "NotFound"
+FORBIDDEN = "Forbidden"
 KUBECTL_REQUEST_TIMEOUT_SECONDS = 20
 KUBECTL_HOP_TIMEOUT_SECONDS = 45
 #: The workload kinds a disruption-budget fix covers.
@@ -651,6 +662,13 @@ def _holds(directory: object, paths: list[str]) -> bool:
     return not prefix or any(path == prefix or path.startswith(prefix + "/") for path in paths)
 
 
+def _git_repositories(lists: dict[str, dict]) -> dict[tuple[object, object], dict]:
+    return {
+        ((r.get("metadata") or {}).get("namespace"), (r.get("metadata") or {}).get("name")): r
+        for r in lists.get(FLUX_GIT_REPOSITORIES, {}).get("items", [])
+    }
+
+
 def _argo_is_git_source(source: dict) -> bool:
     """Whether an Argo CD ApplicationSource is a Git repository (not a Helm chart or OCI source)."""
     repo_url = str(source.get("repoURL") or "").strip()
@@ -700,13 +718,16 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     when one of its Git sources is ``repo`` (excluding non-Git Helm chart and
     OCI sources), it deploys to this cluster and its destination namespace is
     ``namespace``; a Flux Kustomization when its GitRepository is ``repo`` and
-    its ``targetNamespace`` is ``namespace``; a Config Sync RepoSync in
-    ``namespace`` with ``repo`` as its source. With ``paths`` (the files the fix
-    changed), those whose path (the Argo source's ``path`` or ``$<ref>/...``
-    Helm ``valueFiles`` / ``fileParameters``, the Kustomization's ``path``, the
-    RepoSync's ``dir``) holds one of them are preferred; when none does, all of
-    them still count, since a kustomization can reach files outside its own
-    directory. So a path narrows the match and never empties it.
+    its ``targetNamespace`` is ``namespace``; a Flux HelmRelease when its
+    GitRepository is ``repo`` and its ``targetNamespace`` (or its own
+    namespace) is ``namespace``; a Config Sync RepoSync in ``namespace`` with
+    ``repo`` as its source. With ``paths`` (the files the fix changed), those
+    whose path (the Argo source's ``path`` or ``$<ref>/...`` Helm
+    ``valueFiles`` / ``fileParameters``, the Kustomization's ``path``, the
+    HelmRelease's ``spec.chart.spec.chart``, the RepoSync's ``dir``) holds one
+    of them are preferred; when none does, all of them still count, since a
+    kustomization can reach files outside its own directory. So a path narrows
+    the match and never empties it.
     The cost: a match that reaches a changed file only through a ``../base``
     is dropped when another match holds it directly, so the record can read
     applied once that one has synced.
@@ -722,12 +743,14 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     match), so a fix delivered by one Application costs no diff read.
     """
     import clean_merges
+    import reconciler_sync
 
     repo_key = clean_merges.repo_key
     key = repo_key(repo)
     if not key:
         return []
     scoped: list[tuple[dict, list[object]]] = []
+    helm_scoped: list[tuple[dict, list[object]]] = []
     for app in lists.get(ARGO_APPLICATIONS, {}).get("items", []):
         spec = app.get("spec") or {}
         destination = spec.get("destination") or {}
@@ -742,34 +765,52 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
         if destination.get("namespace") == namespace and matching:
             dirs = [path for source in matching for path in _argo_source_paths(source, sources)]
             scoped.append((app, dirs))
-    repositories = {
-        ((r.get("metadata") or {}).get("namespace"), (r.get("metadata") or {}).get("name")): r
-        for r in lists.get(FLUX_GIT_REPOSITORIES, {}).get("items", [])
-    }
+    repositories = _git_repositories(lists)
     for kustomization in lists.get(FLUX_KUSTOMIZATIONS, {}).get("items", []):
         meta, spec = kustomization.get("metadata") or {}, kustomization.get("spec") or {}
         ref = spec.get("sourceRef") or {}
         source = repositories.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
-        if (ref.get("kind") == "GitRepository" and source and spec.get("targetNamespace") == namespace
+        if (ref.get("kind") == FLUX_GIT_SOURCE_KIND and source and spec.get("targetNamespace") == namespace
                 and repo_key((source.get("spec") or {}).get("url")) == key):
             scoped.append((kustomization, [spec.get("path")]))
+    for release in lists.get(FLUX_HELM_RELEASES, {}).get("items", []):
+        meta = release.get("metadata") or {}
+        spec = release.get("spec") or {}
+        if spec.get("kubeConfig"):
+            continue
+        ref, chart_path = reconciler_sync.flux_helm_source_ref(release)
+        source = repositories.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
+        target_ns = spec.get("targetNamespace") or meta.get("namespace")
+        if (ref.get("kind") == FLUX_GIT_SOURCE_KIND and source and target_ns == namespace
+                and repo_key((source.get("spec") or {}).get("url")) == key):
+            helm_scoped.append((release, [chart_path]))
     for sync in lists.get(CONFIGSYNC_REPOSYNCS, {}).get("items", []):
         git = (sync.get("spec") or {}).get("git") or {}
         if (sync.get("metadata") or {}).get("namespace") == namespace and repo_key(git.get("repo")) == key:
             scoped.append((sync, [git.get("dir")]))
-    found = [obj for obj, _ in scoped]
+    # When another reconciler (e.g. Flux Kustomization) already matches this
+    # namespace and repo, include a HelmRelease only when changed paths lie
+    # inside its chart directory — otherwise an unrelated ChartVersion
+    # HelmRelease would hold combined_sync pending/unknown.
     roots = [
         sync for sync in lists.get(CONFIGSYNC_ROOTSYNCS, {}).get("items", [])
         if str((sync.get("spec") or {}).get("sourceType") or "git") == "git"
         and repo_key(((sync.get("spec") or {}).get("git") or {}).get("repo")) == key
     ]
     if callable(paths):
-        paths = paths() if roots or len(scoped) > 1 else None
+        paths = paths() if roots or len(scoped) + len(helm_scoped) > 1 else None
     if paths:
-        within = [obj for obj, directories in scoped if any(_holds(d, paths) for d in directories)]
-        found = (within or found) + [
+        within_other = [obj for obj, directories in scoped if any(_holds(d, paths) for d in directories)]
+        within_helm = [obj for obj, directories in helm_scoped if any(_holds(d, paths) for d in directories)]
+        if within_other or within_helm:
+            found = within_other + within_helm
+        else:
+            found = [obj for obj, _ in scoped] if scoped else [obj for obj, _ in helm_scoped]
+        found = found + [
             sync for sync in roots if _holds(((sync.get("spec") or {}).get("git") or {}).get("dir"), paths)
         ]
+    else:
+        found = [obj for obj, _ in scoped] if scoped else [obj for obj, _ in helm_scoped]
     return found
 
 
@@ -777,6 +818,7 @@ def combined_sync(
     objects: list[dict],
     merge_commit: str,
     contains: Callable[[str, str], bool | None] | None = None,
+    sources: dict[tuple[object, object], dict] | None = None,
     repo: str | None = None,
 ) -> tuple[str, str]:
     """``(state, detail)`` over the reconcilers that deliver the fix: applied only when every one is."""
@@ -786,8 +828,14 @@ def combined_sync(
         return reconciler_sync.UNKNOWN, "no reconciler delivers the fix"
     readings = []
     for obj in objects:
+        source = None
+        if sources is not None and isinstance(obj, dict) and obj.get("kind") == FLUX_HELM_RELEASE_KIND:
+            meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+            ref, _ = reconciler_sync.flux_helm_source_ref(obj)
+            if ref.get("kind") == FLUX_GIT_SOURCE_KIND:
+                source = sources.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
         try:
-            readings.append(reconciler_sync.read_sync(obj, merge_commit, contains, repo=repo))
+            readings.append(reconciler_sync.read_sync(obj, merge_commit, contains, source=source, repo=repo))
         except (TypeError, ValueError) as exc:
             readings.append(reconciler_sync.SyncReading(reconciler_sync.UNKNOWN, "", "", str(exc)))
     for state in (reconciler_sync.ERROR, reconciler_sync.UNKNOWN, reconciler_sync.UNCONFIRMED, reconciler_sync.PENDING):
@@ -1065,6 +1113,16 @@ class SandboxKubectl:
         return json.loads(done.stdout or "{}")
 
 
+def _list_reconciler(kubectl_json: KubectlJson, record: dict, resource: str) -> dict:
+    try:
+        return kubectl_json(record, ["get", resource, "-A", "-o", "json", "--chunk-size=500"])
+    except ClusterReadError as exc:
+        if resource == FLUX_HELM_RELEASES and FORBIDDEN in str(exc):
+            logger.info("post-merge check: skipping %s (RBAC denied): %s", resource, exc)
+            return {"items": []}
+        raise
+
+
 def watch_health(
     conn: sqlite3.Connection,
     kubectl_json: KubectlJson | None = None,
@@ -1152,7 +1210,7 @@ def watch_health(
                 if cluster not in lists_by_cluster:
                     try:
                         lists_by_cluster[cluster] = {
-                            resource: kubectl_json(record, ["get", resource, "-A", "-o", "json", "--chunk-size=500"])
+                            resource: _list_reconciler(kubectl_json, record, resource)
                             for resource in RECONCILER_RESOURCES
                         }
                     except Exception as exc:
@@ -1189,7 +1247,9 @@ def watch_health(
                 else:
                     workload, pods = None, {"items": []}
                 if objects:
-                    state, detail = combined_sync(objects, record["merge_commit"], asked, repo=record["repo"])
+                    state, detail = combined_sync(
+                        objects, record["merge_commit"], asked, sources=_git_repositories(lists), repo=record["repo"]
+                    )
                     applied = state == reconciler_sync.APPLIED
                     if state == reconciler_sync.UNCONFIRMED:
                         # The broker could not say whether the applied commit contains the merge (an

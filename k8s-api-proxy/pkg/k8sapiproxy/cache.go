@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -68,6 +69,16 @@ const (
 	defaultMaxStaleDuration     = 24 * time.Hour
 	maxDeltaSeconds             = 1 << 31
 	defaultUpstreamFetchTimeout = 60 * time.Second
+
+	// readSlabSize is the pooled slab size used to bound-read chunked response bodies
+	// without io.ReadAll geometric slice doubling.
+	readSlabSize = 256 << 10
+	// inlineReadSlabCap fits the slabs needed to hold DefaultCacheMaxEntryBytes (2 MiB / 256 KiB)
+	// without a separate slice heap allocation.
+	inlineReadSlabCap = int(DefaultCacheMaxEntryBytes / readSlabSize)
+	// maxConsecutiveEmptyReads bounds zero-byte, nil-error reads before returning io.ErrNoProgress,
+	// matching bufio.Reader's progress guard.
+	maxConsecutiveEmptyReads = 100
 )
 
 var (
@@ -749,7 +760,7 @@ func (c *responseCache) fetchAndPopulate(
 		return &sfResult{tooLarge: true, streamResp: resp, auditErr: sfEv.Err}, nil
 	}
 
-	rawBody, exceeded, err := readBoundedBody(resp.Body, c.maxEntryBytes)
+	rawBody, prefixReader, exceeded, err := readBoundedBodyWithHint(resp.Body, resp.ContentLength, c.maxEntryBytes)
 	if err != nil {
 		_ = resp.Body.Close()
 		return nil, err
@@ -758,8 +769,9 @@ func (c *responseCache) fetchAndPopulate(
 		c.evictKey(req.Context(), key)
 		resp.Body = &cancelOnCloseReadCloser{
 			ReadCloser: &prefixedReadCloser{
-				Reader: io.MultiReader(bytes.NewReader(rawBody), resp.Body),
-				Closer: resp.Body,
+				Reader:  prefixReader,
+				Closer:  resp.Body,
+				cleanup: prefixReader.release,
 			},
 			cancel: cancelFetch,
 		}
@@ -1411,23 +1423,263 @@ func cloneHeader(h http.Header) http.Header {
 	return out
 }
 
-func readBoundedBody(r io.Reader, maxBytes int64) (data []byte, exceeded bool, err error) {
+type readSlab struct {
+	buf *[readSlabSize]byte
+	n   int
+}
+
+var readSlabPool = sync.Pool{
+	New: func() any {
+		return new([readSlabSize]byte)
+	},
+}
+
+func releaseSlabs(slabs []readSlab) {
+	for i := range slabs {
+		if slabs[i].buf != nil {
+			readSlabPool.Put(slabs[i].buf)
+			slabs[i] = readSlab{}
+		}
+	}
+}
+
+// slabPrefixReader replays buffered prefix bytes, pooled read slabs, and an optional
+// single overflow byte before streaming directly from tail. Each slab is returned to
+// readSlabPool as soon as it is drained, and release returns any remaining slabs on
+// early Close.
+type slabPrefixReader struct {
+	mu          sync.Mutex
+	closed      bool
+	prefix      []byte
+	prefOff     int
+	inlineSlabs [inlineReadSlabCap]readSlab
+	slabs       []readSlab
+	idx         int
+	off         int
+	overflow    byte
+	hasOverflow bool
+	tail        io.Reader
+}
+
+func (r *slabPrefixReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return 0, http.ErrBodyReadAfterClose
+	}
+	if len(p) == 0 {
+		r.mu.Unlock()
+		return 0, nil
+	}
+	if r.prefOff < len(r.prefix) {
+		n := copy(p, r.prefix[r.prefOff:])
+		r.prefOff += n
+		if r.prefOff >= len(r.prefix) {
+			r.prefix = nil
+		}
+		r.mu.Unlock()
+		return n, nil
+	}
+	for r.idx < len(r.slabs) {
+		s := &r.slabs[r.idx]
+		if s.buf == nil || r.off >= s.n {
+			if s.buf != nil {
+				readSlabPool.Put(s.buf)
+				*s = readSlab{}
+			}
+			r.idx++
+			r.off = 0
+			continue
+		}
+		n := copy(p, s.buf[r.off:s.n])
+		r.off += n
+		if r.off >= s.n {
+			readSlabPool.Put(s.buf)
+			*s = readSlab{}
+			r.idx++
+			r.off = 0
+		}
+		r.mu.Unlock()
+		return n, nil
+	}
+	if r.hasOverflow {
+		p[0] = r.overflow
+		r.hasOverflow = false
+		r.mu.Unlock()
+		return 1, nil
+	}
+	tail := r.tail
+	r.mu.Unlock()
+	if tail == nil {
+		return 0, io.EOF
+	}
+	return tail.Read(p)
+}
+
+func (r *slabPrefixReader) release() {
+	r.mu.Lock()
+	r.closed = true
+	r.prefix = nil
+	r.hasOverflow = false
+	r.tail = nil
+	releaseSlabs(r.slabs[r.idx:])
+	r.idx = len(r.slabs)
+	r.mu.Unlock()
+}
+
+// readBoundedBodyWithHint reads r up to maxBytes. When contentLength is known and within
+// maxBytes, it reads into a single sized buffer; otherwise (e.g. chunked responses with
+// contentLength == -1) it reads into pooled slabs so responses exceeding maxBytes stream
+// out without io.ReadAll slice doubling.
+func readBoundedBodyWithHint(r io.Reader, contentLength, maxBytes int64) (data []byte, prefixReader *slabPrefixReader, exceeded bool, err error) {
 	if r == nil {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
-	buf, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
-		return nil, false, err
+	if maxBytes < 0 {
+		maxBytes = 0
 	}
-	if int64(len(buf)) > maxBytes {
-		return buf, true, nil
+	if contentLength >= 0 && contentLength <= maxBytes && contentLength < int64(math.MaxInt) {
+		buf := make([]byte, contentLength+1)
+		n := 0
+		emptyReads := 0
+		for n < len(buf) {
+			nr, readErr := r.Read(buf[n:])
+			if nr > 0 {
+				n += nr
+				emptyReads = 0
+			} else if readErr == nil {
+				emptyReads++
+				if emptyReads > maxConsecutiveEmptyReads {
+					return nil, nil, false, io.ErrNoProgress
+				}
+			}
+			if readErr != nil && readErr != io.EOF {
+				return nil, nil, false, readErr
+			}
+			if int64(n) > maxBytes {
+				tail := r
+				if readErr == io.EOF {
+					tail = nil
+				}
+				return nil, &slabPrefixReader{prefix: buf[:n], tail: tail}, true, nil
+			}
+			if readErr == io.EOF {
+				return buf[:n], nil, false, nil
+			}
+		}
+		// Upstream delivered more than declared Content-Length while still <= maxBytes.
+		return readBoundedBodySlabs(r, buf[:n], maxBytes)
 	}
-	return buf, false, nil
+	return readBoundedBodySlabs(r, nil, maxBytes)
+}
+
+func readBoundedBodySlabs(r io.Reader, prefix []byte, maxBytes int64) (data []byte, prefixReader *slabPrefixReader, exceeded bool, err error) {
+	nTotal := int64(len(prefix))
+	var inlineSlabs [inlineReadSlabCap]readSlab
+	slabs := inlineSlabs[:0]
+	curIdx := -1
+	emptyReads := 0
+	hitEOF := false
+	for nTotal < maxBytes {
+		if curIdx < 0 {
+			slabs = append(slabs, readSlab{buf: readSlabPool.Get().(*[readSlabSize]byte)})
+			curIdx = len(slabs) - 1
+		}
+		cur := &slabs[curIdx]
+		remain := maxBytes - nTotal
+		avail := int64(len(cur.buf) - cur.n)
+		want := int(min(avail, remain))
+		n, readErr := r.Read(cur.buf[cur.n : cur.n+want])
+		if n > 0 {
+			cur.n += n
+			nTotal += int64(n)
+			emptyReads = 0
+		} else if readErr == nil {
+			emptyReads++
+			if emptyReads > maxConsecutiveEmptyReads {
+				releaseSlabs(slabs)
+				return nil, nil, false, io.ErrNoProgress
+			}
+		}
+		if cur.n == len(cur.buf) {
+			curIdx = -1
+		}
+		if readErr != nil && readErr != io.EOF {
+			releaseSlabs(slabs)
+			return nil, nil, false, readErr
+		}
+		if readErr == io.EOF {
+			hitEOF = true
+			break
+		}
+	}
+	if !hitEOF && nTotal == maxBytes {
+		var probe [1]byte
+		for {
+			nr, readErr := r.Read(probe[:])
+			if readErr != nil && readErr != io.EOF {
+				releaseSlabs(slabs)
+				return nil, nil, false, readErr
+			}
+			if nr > 0 {
+				tail := r
+				if readErr == io.EOF {
+					tail = nil
+				}
+				sr := &slabPrefixReader{
+					prefix:      prefix,
+					overflow:    probe[0],
+					hasOverflow: true,
+					tail:        tail,
+				}
+				if len(slabs) <= len(sr.inlineSlabs) {
+					copy(sr.inlineSlabs[:], slabs)
+					sr.slabs = sr.inlineSlabs[:len(slabs)]
+				} else {
+					sr.slabs = make([]readSlab, len(slabs))
+					copy(sr.slabs, slabs)
+				}
+				return nil, sr, true, nil
+			}
+			if readErr == io.EOF {
+				break
+			}
+			emptyReads++
+			if emptyReads > maxConsecutiveEmptyReads {
+				releaseSlabs(slabs)
+				return nil, nil, false, io.ErrNoProgress
+			}
+		}
+	}
+	if len(slabs) == 0 && prefix != nil {
+		return prefix, nil, false, nil
+	}
+	out := make([]byte, nTotal)
+	off := copy(out, prefix)
+	for _, s := range slabs {
+		off += copy(out[off:], s.buf[:s.n])
+	}
+	releaseSlabs(slabs)
+	return out, nil, false, nil
 }
 
 type prefixedReadCloser struct {
 	io.Reader
 	io.Closer
+	once    sync.Once
+	cleanup func()
+}
+
+func (r *prefixedReadCloser) Close() error {
+	defer r.once.Do(func() {
+		if r.cleanup != nil {
+			r.cleanup()
+		}
+	})
+	if r.Closer == nil {
+		return nil
+	}
+	return r.Closer.Close()
 }
 
 type cancelOnCloseReadCloser struct {

@@ -167,6 +167,25 @@ func TestAnAcceptAndARenewalAreChecked(t *testing.T) {
 	}
 }
 
+// An accept says that its worker restarts its container after each task only
+// when the worker set that: the key is restartsAfterTask, the JSON of each
+// other accept does not have the key, and an accept with the key reads back
+// and passes the checks.
+func TestAnAcceptSaysThatItsWorkerRestartsAfterEachTaskOnlyWhenSet(t *testing.T) {
+	raw, err := json.Marshal(DispatchAccept{TaskID: "t1", Accepted: true})
+	if err != nil || string(raw) != `{"taskId":"t1","accepted":true}` {
+		t.Errorf("an accept of a worker that did not set it = %s (%v), want no key for it", raw, err)
+	}
+	raw, err = json.Marshal(DispatchAccept{TaskID: "t1", Accepted: true, RestartsAfterTask: true})
+	if err != nil || string(raw) != `{"taskId":"t1","accepted":true,"restartsAfterTask":true}` {
+		t.Errorf("an accept of a worker that set it = %s (%v), want the key restartsAfterTask", raw, err)
+	}
+	var back DispatchAccept
+	if err := json.Unmarshal(raw, &back); err != nil || !back.RestartsAfterTask || back.Validate() != nil {
+		t.Errorf("that accept reads back as %+v (%v, %v)", back, err, back.Validate())
+	}
+}
+
 // A lease is expired only once ExpiresAt plus the grace has passed.
 func TestALeaseExpiresAfterItsGrace(t *testing.T) {
 	at := time.Date(2026, 10, 28, 18, 0, 0, 0, time.UTC)
@@ -346,8 +365,11 @@ func TestTheOperatorsDispatchConfigDecodesAndValidates(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("the operator's dispatch config fails the dispatcher's checks: %v", err)
 	}
-	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "tse" || len(cfg.Profiles[0].Parameters) != 3 || len(cfg.Profiles[0].DerivedDurables()) != 2 {
+	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "tse" || len(cfg.Profiles[0].Parameters) != 3 || len(cfg.Profiles[0].DerivedDurables()) != 2 || !cfg.Profiles[0].RepositoryReads {
 		t.Errorf("profiles = %+v", cfg.Profiles)
+	}
+	if !cfg.Profiles[0].ScriptsOnly {
+		t.Error("scriptsOnly didn't decode: the operator's JSON name and lib's differ")
 	}
 	if cfg.Version == "" || cfg.Namespace == "" || cfg.ProfileNamespace != cfg.Namespace+"-profiles" {
 		t.Errorf("version %q, namespace %q, profile namespace %q", cfg.Version, cfg.Namespace, cfg.ProfileNamespace)

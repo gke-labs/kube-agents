@@ -6,7 +6,7 @@ description: Check, recall, and explain infrastructure decisions and lessons in 
 # Task
 
 The GitOps repository stores infrastructure decisions and operational lessons as reviewed Open Knowledge Format (OKF) records (`DEC-YYYY-NNN` and `LES-YYYY-NNN`) under `knowledge/` (`decision/`, `lesson/`, `decisions/`, `lessons/`, or paths declared in `.kube-agents/intent.yaml`).
-The `index` subcommand also ingests external ADRs (`docs/adr/`), RFCs (`docs/rfcs/`), and runbooks (`docs/runbooks/` or `knowledge/runbooks/`) into the Hindsight `kube-agents-decisions` bank for `--semantic` recall.
+The `index` subcommand also ingests external ADRs (`docs/adr/`), RFCs (`docs/rfcs/`), and runbooks (`docs/runbooks/` or `knowledge/runbooks/`) into the Hindsight `kube-agents-decisions` bank for `--semantic` recall. It never indexes a project record (`role: project`) and deletes any earlier shared copy of one.
 Use this skill to check recorded guards before you modify a file or review a change.
 Every record update requires a pull request that a human merges.
 
@@ -61,6 +61,8 @@ evidence:
   commit: 1a2b3c4
   merged_by: alice
   finding_id: oom-kill.prod-eu.payments.checkout
+sources: # typed: pr | issue (owner/repo#N), incident (project/location/cluster/namespace@id)
+  - { type: pr, ref: acme/gitops#31 }
 supersedes: []
 ---
 ## What happened
@@ -70,6 +72,8 @@ supersedes: []
 ```
 
 Escape literal dots inside YAML keys with a backslash: `spec.hard.requests\.memory`.
+
+Other OKF `sources` entries (strings, or mappings of another type) are kept and never checked. A project record (`role: project`) needs at least one typed source, and every typed one must parse; `validate --project` holds every record to that.
 
 ## Commands
 

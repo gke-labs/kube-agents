@@ -13,6 +13,7 @@ paths:
   - "a2a/gateway/relay*.go"
   - "a2a/gateway/busy.go"
   - "a2a/gateway/child_waiting.go"
+  - "a2a/gateway/profile_full.go"
   - "a2a/gateway/stopgate.go"
   - "a2a/hermes-bridge/chat*.go"
   - "a2a/hermes-bridge/route.go"
@@ -175,7 +176,10 @@ nobody else. The home-channel notices are `homeLearnedLine` (`a2a/gateway/slack_
 `gchatHomeLearnedLine` (`a2a/gateway/gchat_home_channel.go`), `homePickedLine` and `homeMovedLine`
 (`a2a/gateway/slack_home_pick.go`), and `refusedDigestHead` (`a2a/gateway/notify_refused.go`). The
 line naming who asked is `slackShortcutCredit` (`a2a/gateway/slack_shortcut.go`,
-`a2a/gateway/teams_shortcut.go`).
+`a2a/gateway/teams_shortcut.go`). Where the sender's tenant is read, a click on the Microsoft Teams
+message action in a chat the bot is not in gets that clicker's failure line, posted once per picked
+message in their personal chat with that message quoted (`noticeBotNotInChat` in
+`a2a/gateway/teams_tenant.go`): the bot can post nothing in the chat itself.
 
 ## A destructive action needs the asker's confirm
 
@@ -196,7 +200,9 @@ only when it matters"; it names the typed word rather than offering a button, si
 what the gate refuses, so "Choices are buttons" does not apply. Slack's refused press stays silent:
 its button is Slack's own and settles on its own. A refused press on Microsoft Teams, which has
 no post only one member sees, is said on the running task's status line until the task's next
-update replaces it (`tellRefusedOnLine`): an edit notifies nobody, and the line names nobody.
+update replaces it (`tellRefusedOnLine`): an edit notifies nobody, and the line names nobody. Where
+every user is allowed and a tenant is set, a Stop press from a sender of another tenant is dropped
+in silence before that (`senderTenantRefused`), as Slack's is from a member of another workspace.
 
 ## Renderers never compose
 

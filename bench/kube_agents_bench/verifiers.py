@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import fnmatch
 import http.client
+import itertools
 import json
 import math
 import os
@@ -195,6 +196,10 @@ COVERAGE_WORKLOADS_COLUMN = onboarding.COVERAGE_WORKLOADS_HEADER.lower()
 COVERAGE_IN_FULL_COLUMN = onboarding.COVERAGE_IN_FULL_HEADER.lower()
 # compose writes "yes" or "no — see Gaps" in that cell.
 COVERAGE_IN_FULL_YES = "yes"
+# compose's cell for an empty field (bootstrap_handoff.NOT_APPLICABLE). The writer
+# sorted on the field itself, which was either empty or a literal "n/a" a Cluster
+# Agent wrote, so the cluster order check accepts a pair in order under either.
+COVERAGE_EMPTY_CELL = "n/a"
 # A count is ASCII digits only; int() would also accept fullwidth digits and
 # other Unicode decimals.
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -1905,7 +1910,7 @@ _UNSHOWN_MARKUP = re.compile(r"\*\*|`")
 # A ``[next: ...]`` step line (``slack_moments.NEXT_STEP_LINE``): plumbing the presenters draw
 # as a button and no surface shows as text, so the step lines that end a result are taken off
 # before it is measured, as ``slack_moments.visible_text`` takes them off.
-_STEP_LINE = re.compile(r"\[next:[^\]\n]*\]", re.IGNORECASE)
+_STEP_LINE = re.compile(r"\[next:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]", re.IGNORECASE)
 
 
 def _delivered_results(final_message: str) -> list[str]:
@@ -4746,14 +4751,14 @@ class WorkerAgentsVerifier(BaseVerifier):
 
 _NO_CHILD_ADDRESSEES_REASON = (
     "the run did not report whom its chain delegated to: the record came through a "
-    "transport other than the inject door, or a door older than its childAddressees "
-    "field, so this check could not be evaluated"
+    "transport that shows no chain (the api transport), or a gateway older than its "
+    "childAddressees field, so this check could not be evaluated"
 )
 
 _NO_CHILD_COUNT_REASON = (
     "the run did not report how many children its chain delegated: the record came "
-    "through a transport other than the inject door, or a door older than its "
-    "childCount field, so min_children/max_children could not be evaluated"
+    "through a transport that shows no chain (the api transport), or a gateway older "
+    "than its childCount field, so min_children/max_children could not be evaluated"
 )
 
 
@@ -4763,7 +4768,8 @@ class DelegatedToVerifier(BaseVerifier):
 
     The inject door's read route names each child task's addressee once, in
     the order delegated (``childAddressees``): an AgentProfile's name, or
-    ``platform``. The harness keeps that on the transcript
+    ``platform``. A door ask (:data:`a2a_door.DIRECTIVE`) reads the same two
+    values from the ended A2A door task's metadata. The harness keeps that on the transcript
     (``TranscriptSnapshot.child_addressees``), and the chain's child-task
     count (``childCount``, ``TranscriptSnapshot.child_count``). This reads
     those and nothing else, so a case can grade which agent a session chose,
@@ -4783,7 +4789,7 @@ class DelegatedToVerifier(BaseVerifier):
     At least one of the four is set.
 
     Fails closed: a run that could not say (the api transport, which no CI
-    lane uses, or a door older than the field) is ``status="error"``, never
+    lane uses, or a gateway older than the field) is ``status="error"``, never
     a pass or a fail. The addressees are needed on every run; the count only
     when a bound is set.
     """
@@ -4884,15 +4890,118 @@ class DelegatedToVerifier(BaseVerifier):
         )
 
 
+def _word_count(text: str) -> int:
+    """The words in ``text``: tokens with a letter or digit, so an emoji is none."""
+    return sum(1 for w in text.split() if any(ch.isalnum() for ch in w))
+
+
 # How much of the answer's headline a reply_chat reason quotes, so a failure
 # names the message it read without echoing a long answer.
 _REPLY_CHAT_HEADLINE_ECHO = 80
+# And how much of the first over-long option label it quotes.
+_REPLY_CHAT_LABEL_ECHO = 60
 
 _NO_ANSWER_CHAT_REASON = (
     "the run did not report the chat message its answer was laid out with: the record came "
     "through a transport other than the inject door, or the door rebuilt the answer after a "
     "restart and kept no chat entry, so this check could not be evaluated"
 )
+
+
+# The fewest words a sentence headline holds: "Checkout is down." has three, so
+# a headline under four is a label or a fragment more often than a sentence.
+_HEADLINE_SENTENCE_MIN_WORDS = 4
+# A sentence that trails off rather than ends.
+_TRAILING_OFF = ("...", "\u2026")
+# What may follow a sentence's stop: closing quotes, brackets and emphasis.
+_SENTENCE_CLOSERS = "\"'\u201d\u2019)]*_`"
+
+
+def _headline_sentence(final_message: str, headline: str) -> tuple[str, str]:
+    """``(problem, unknown)`` for ``headline_sentence``: ``("", "")`` on a pass.
+
+    Reads the presenter's own split (:mod:`kube_agents_bench.presenter`), never a
+    copy of its rules:
+
+    1. The answer is ``chat_shape.answer_text`` of the final message, less its
+       trailing step lines (``slack_moments.visible_text``).
+    2. Guard: ``slack_presenter.split_answer`` of that text must give the very
+       headline the chat message carries. When it doesn't, the bench is reading
+       a different text from the one chat laid out (a delegated hand-off, a
+       restart's rebuild, or the two ports drifting), so the answer is
+       ``unknown``, an error, never a pass or a fail.
+    3. The first sentence as written is ``slack_presenter.split_lead`` with
+       ``cut=False``: unclipped, and with no ``.`` or ``…`` the presenter adds
+       at a cut, so a long label stays a label. It passes when, made plain, it
+       ends on ``.``, ``!`` or ``?`` (closing quotes, brackets or emphasis may
+       follow) and holds at least :data:`_HEADLINE_SENTENCE_MIN_WORDS` words,
+       and its stop is not an abbreviation's or a trailing off.
+
+    A sentence that opens on a label and then goes on
+    (``**What it covers:** drains.``) passes: telling it apart needs the
+    presenter's own emphasis parse, not a copy of it in the bench (#8207).
+    """
+    from kube_agents_bench import chat_shape, presenter
+
+    loaded = presenter.load()
+    if loaded is None:
+        return "", (
+            f"the presenter could not be loaded from {presenter.presenter_dir()}, so whether the "
+            "headline is a sentence could not be evaluated"
+        )
+    slack_presenter, slack_moments = loaded
+    text = slack_moments.visible_text(chat_shape.answer_text(final_message))
+    if slack_presenter.split_answer(text)[0] != headline:
+        return "", (
+            "the answer text the run recorded does not give the chat message's headline, so the "
+            "bench would read a different message from the one chat showed; whether the headline "
+            "is a sentence could not be evaluated"
+        )
+    lead = slack_presenter.split_lead(text, cut=False)[0]
+    sentence = slack_presenter._plain(lead).strip()
+    words = _word_count(sentence)
+    end = sentence.rstrip(_SENTENCE_CLOSERS)
+    echo = sentence[:_REPLY_CHAT_HEADLINE_ECHO]
+    if not end.endswith((".", "!", "?")) or end.endswith(_TRAILING_OFF):
+        return f"the answer's first sentence ends without a stop: a label or a fragment, not a sentence ({echo!r})", ""
+    # The presenter's own abbreviation rule: "…, i.e." or "… vs." has not ended.
+    stem = end[:-1] + "." if end.endswith(".") else ""
+    if stem and slack_presenter.ABBREVIATION_END.search(stem, max(0, len(stem) - slack_presenter.ABBREVIATION_TAIL)):
+        return f"the answer's first sentence ends on an abbreviation, not a stop ({echo!r})", ""
+    if words < _HEADLINE_SENTENCE_MIN_WORDS:
+        return (
+            f"the answer's first sentence is {words} word(s), fewer than {_HEADLINE_SENTENCE_MIN_WORDS}: "
+            f"a label, not a sentence ({echo!r})"
+        ), ""
+    return "", ""
+def _reply_chat_words(chat: dict[str, Any]) -> str:
+    """Every text a kube-agents.chat/v1 message carries, one per line, as a
+    backend renders it (a2a/lib/chatmsg/message.go): the headline, note and
+    detail; each row's text and detail; the after lines; the fold's title,
+    text and table; each choice's and link's label; and the plan's title and
+    each item's title, steps, note and result."""
+
+    def dicts(key: str, parent: dict[str, Any] = chat) -> list[dict[str, Any]]:
+        return [item for item in parent.get(key) or [] if isinstance(item, dict)]
+
+    texts: list[Any] = [chat.get(key) for key in ("headline", "note", "detail")]
+    texts += [row.get(key) for row in dicts("rows") for key in ("text", "detail")]
+    texts += list(chat.get("after") or [])
+    fold = chat.get("fold")
+    if isinstance(fold, dict):
+        texts += [fold.get("title"), fold.get("text")]
+        table = fold.get("table")
+        if isinstance(table, dict):
+            texts += list(table.get("columns") or [])
+            texts += [cell for row in table.get("rows") or [] if isinstance(row, list) for cell in row]
+    texts += [item.get("text") for item in dicts("choices") + dicts("links")]
+    plan = chat.get("plan")
+    if isinstance(plan, dict):
+        texts.append(plan.get("title"))
+        for item in dicts("items", plan):
+            texts += [item.get("title"), item.get("note"), item.get("result")]
+            texts += list(item.get("steps") or [])
+    return "\n".join(str(t) for t in texts if t)
 
 
 @VERIFIERS.register("reply_chat")
@@ -4910,6 +5019,22 @@ class ReplyChatVerifier(BaseVerifier):
     ``next_step``: exactly one choice is a next step (``next: true``).
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
+    ``max_option_words``: every option (a choice that is not a next step) is
+    at most this many words: a short name for the button, not a sentence. It
+    reads no option as a pass, so pair it with ``min_choices``.
+    ``headline_sentence``: the headline is a whole sentence, not a label
+    (``PodDisruptionBudgets:``) or a fragment: the answer's first sentence as
+    written ends on ``.``, ``!`` or ``?`` and holds at least
+    :data:`_HEADLINE_SENTENCE_MIN_WORDS` words. See :func:`_headline_sentence`.
+    ``any_of_patterns``: at least one regular expression matches the
+    message's words. ``forbidden_patterns``: none does. The words are every
+    text the message carries (``_reply_chat_words``), one per line,
+    normalized as ``report_contains`` normalizes its pattern surface
+    (``pattern_surface``: Markdown emphasis dropped, whitespace collapsed,
+    lowercased) and searched without regard to case. They are the answer's
+    own words alone: ``report_contains`` reads the delivered card results
+    with them, and so can't tell what the session said from what a card's
+    report said after it.
     At least one is set.
 
     An answer laid out with no chat message fails every check. Fails closed: a
@@ -4923,11 +5048,33 @@ class ReplyChatVerifier(BaseVerifier):
     headline: bool = False
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
+    max_option_words: int | None = Field(default=None, ge=1)
+    headline_sentence: bool = False
+    any_of_patterns: list[str] = Field(default_factory=list)
+    forbidden_patterns: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _one_check_set(self) -> "ReplyChatVerifier":
-        if not self.headline and not self.next_step and self.min_choices is None:
-            raise ValueError("reply_chat needs at least one of headline, next_step, min_choices")
+        if (
+            not self.headline
+            and not self.next_step
+            and self.min_choices is None
+            and not self.any_of_patterns
+            and not self.forbidden_patterns
+            and self.max_option_words is None
+            and not self.headline_sentence
+        ):
+            raise ValueError(
+                "reply_chat needs at least one of headline, next_step, min_choices, "
+                "max_option_words, any_of_patterns, forbidden_patterns, headline_sentence"
+            )
+        for pattern in self.any_of_patterns + self.forbidden_patterns:
+            if not pattern.strip():
+                raise ValueError("reply_chat patterns must not be empty")
+            try:
+                re.compile(pattern)
+            except re.error as err:
+                raise ValueError(f"reply_chat pattern {pattern!r} does not compile: {err}") from err
         return self
 
     def verify(self, timeout_sec: float) -> VerificationResult:
@@ -4959,6 +5106,28 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
+        if self.max_option_words is not None:
+            long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
+            if long:
+                problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:_REPLY_CHAT_LABEL_ECHO]!r}")
+        if self.headline_sentence and not headline:
+            problems.append("the answer's chat message has no headline to read as a sentence")
+        elif self.headline_sentence:
+            problem, unknown = _headline_sentence(snap.final_message or "", headline)
+            if unknown:
+                return VerificationResult(
+                    success=False, status="error", elapsed_time=time.monotonic() - start, reason=unknown
+                )
+            if problem:
+                problems.append(problem)
+        # The surface report_contains searches its patterns over: Markdown
+        # emphasis dropped and whitespace collapsed, line by line.
+        words = pattern_surface(_reply_chat_words(chat))
+        if self.any_of_patterns and not any(re.search(p, words, re.IGNORECASE) for p in self.any_of_patterns):
+            problems.append("the answer's words match none of any_of_patterns")
+        banned = [p for p in self.forbidden_patterns if re.search(p, words, re.IGNORECASE)]
+        if banned:
+            problems.append(f"the answer's words match forbidden pattern(s) {banned}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(
@@ -10194,6 +10363,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "missing-ephemeral-storage-limit", "boot-disk-log-throughput",
         "observability-agent-oom-or-crashloop",
         "fluentbit-cpu-throttling-backpressure", "hostpath-mount-propagation",
+        "pid-exhaustion",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",
@@ -10203,6 +10373,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "capacity-buffer-not-ready",
         "gpu-pool-missing-taint",
         "nap-multifamily-node-affinity",
+        "tpu-nap-limit-unset",
     ),
     "upgrade-retrospective": (
         "upgrade-operation-failed", "upgrade-broke-workload", "node-broken-after-upgrade",
@@ -10242,6 +10413,15 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
       the first-run audits (``FIRST_RUN_AUDIT_CHECKS``), which run after the scan
       and report those checks themselves. A check reported under a slug of its
       own is not caught.
+    - ``raw_report_clusters_in_identity_order``: the raw file's Coverage rows,
+      and its findings block's lines, list clusters in ``(project, location,
+      cluster)`` order, as the hand-off sorts them (#5610), so one fleet gives
+      one file whatever order the board filed its cards in. A Coverage table
+      that is missing or malformed, or a findings block that is absent, fails,
+      as for the capped fan-out check; a read that stopped inside the findings
+      block is ``status="error"``, because no order can be read from it. Fewer
+      than two Coverage rows are in order, and an empty findings block is
+      judged on the Coverage rows alone.
 
     Fails closed: either pod unreadable, no sweep marker, a sweep the board
     does not know, a board that cannot be queried, or a parser the sandbox
@@ -10249,7 +10429,12 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
     """
 
     type: Literal["bootstrap_handoff"]
-    require: Literal["raw_report_has_findings_block", "ranking_card_filed", "raw_report_no_first_run_audit_checks"]
+    require: Literal[
+        "raw_report_has_findings_block",
+        "ranking_card_filed",
+        "raw_report_no_first_run_audit_checks",
+        "raw_report_clusters_in_identity_order",
+    ]
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
         board = onboarding.read_handoff_board(onboarding.agent_shell, read_timeout)
@@ -10261,7 +10446,68 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
         where = f"sweep {sweep.get('id')} ({sweep.get('status')})"
         if self.require == "ranking_card_filed":
             return self._ranking(board, where)
+        if self.require == "raw_report_clusters_in_identity_order":
+            return self._cluster_order(board, where, read_timeout)
         return self._raw(board, where, read_timeout, self.require)
+
+    @staticmethod
+    def _cluster_order(
+        board: dict[str, Any], where: str, read_timeout: float
+    ) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
+        read = onboarding.read_raw_coverage(onboarding.sandbox_shell, read_timeout)
+        pod, raw_file = onboarding.sandbox_pod(), onboarding.RAW_FILE
+        if read is None:
+            return "error", f"{pod} could not be read (kubectl exec failed or the command did not run)", None
+        raw = {"board": board, "raw": read}
+        if read.get("raw") == "absent":
+            return "fail", f"{where}: there is no {raw_file} on {pod}", raw
+        if read.get("rows") is None:
+            return "fail", f"{where}: {raw_file} on {pod}: {read.get('error')}", raw
+        if read.get("findings_block") == onboarding.FINDINGS_BLOCK_CUT:
+            return "error", f"{where}: the read of {raw_file} stopped before its findings block ended", raw
+        if read.get("findings_block") == onboarding.FINDINGS_BLOCK_ABSENT:
+            return "fail", f"{where}: {raw_file} on {pod} has no findings block", raw
+
+        def readings(ident: tuple[str, ...], empty_cells: bool) -> list[tuple[str, ...]]:
+            """Every identity a row could have been written from. Coverage writes an empty field
+            as "n/a", so there "n/a" reads both ways; the findings block writes it raw."""
+            options = [("", part) if empty_cells and part == COVERAGE_EMPTY_CELL else (part,) for part in ident]
+            return list(itertools.product(*options))
+
+        def first_out_of_order(order: list[tuple[str, ...]], empty_cells: bool) -> int | None:
+            """The first row that no single reading of the rows up to it puts in order."""
+            feasible = readings(order[0], empty_cells) if order else []
+            for i in range(1, len(order)):
+                feasible = [r for r in readings(order[i], empty_cells) if any(p <= r for p in feasible)]
+                if not feasible:
+                    return i
+            return None
+
+        # Fewer than two rows are in every order, so they pass, as the sibling checks pass on
+        # an empty block: a night where one cluster reports grades the other objectives too.
+        coverage = [onboarding.cluster_identity(row) for row in read["rows"]]
+        findings = [tuple(entry) for entry in read.get("finding_order") or []]
+        problems = []
+        for section, order, empty_cells in (("Coverage", coverage, True), ("the findings block", findings, False)):
+            out_of_order = first_out_of_order(order, empty_cells)
+            if out_of_order is not None:
+                problems.append(
+                    f"{section} lists {'/'.join(order[out_of_order])} after {'/'.join(order[out_of_order - 1])}"
+                )
+        if problems:
+            return (
+                "fail",
+                f"{where}: {raw_file} is not in (project, location, cluster) order: " + "; ".join(problems),
+                raw,
+            )
+        return (
+            "pass",
+            (
+                f"{where}: {raw_file} lists its {len(coverage)} Coverage row(s) and {len(findings)} finding line(s) "
+                "in (project, location, cluster) order"
+            ),
+            raw,
+        )
 
     @staticmethod
     def _ranking(board: dict[str, Any], where: str) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
@@ -11155,7 +11401,8 @@ def report_store_command(
     One JSON list after :data:`_REPORT_STORE_READ`: per repository directory,
     the envelope's ``status``, ``repo`` and ``finished_at``, its ``started_at`` when
     it has one (absent stays absent), each further top-level
-    key named in ``keys`` (a ``required_envelope`` key; absent reads ``null``),
+    key named in ``keys`` (a ``required_envelope`` key, or ``coverage_gaps``
+    for ``required_gap_phrases``; absent reads ``null``),
     and the ids of the findings in its ``document`` (this run's own, never ids it
     only carried), or the ``error`` that kept it unread. With ``excerpts``, also
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
@@ -11330,7 +11577,10 @@ class StoredFindingCheck(BaseModel):
     word and every flag of ``command_flags``; no command line of the note,
     whatever it opens with, may give a flag of ``no_cidr_value`` a literal
     IPv4 address or range. ``forbidden_text`` must not occur
-    in the finding's ``recommendation`` or ``remediation``. ``title_contains``
+    in the finding's ``recommendation`` or ``remediation``, and each
+    ``required_text`` entry must occur there: the fix a case grades read from
+    the one finding it is about, where a phrase anywhere in the ledger could
+    come from another finding. ``title_contains``
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
@@ -11351,10 +11601,19 @@ class StoredFindingCheck(BaseModel):
     command_flags: list[str] = Field(default_factory=list)
     no_cidr_value: list[str] = Field(default_factory=list)
     forbidden_text: list[str] = Field(default_factory=list)
+    required_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
     severity: FindingSeverity | None = None
     planted_mark: str | None = None
+
+    @model_validator(mode="after")
+    def _required_text_is_not_empty(self) -> "StoredFindingCheck":
+        # An empty entry occurs in every string, so it would pass any finding
+        # with a recommendation and assert nothing.
+        if any(not word for word in self.required_text):
+            raise ValueError("required_text has an empty entry, which every text holds")
+        return self
 
     @model_validator(mode="after")
     def _command_fields_need_a_prefix(self) -> "StoredFindingCheck":
@@ -11404,6 +11663,9 @@ class StoredFindingCheck(BaseModel):
         held = [word for word in self.forbidden_text if any(word in text for text in texts)]
         if held:
             found.append(f"its recommendation or remediation holds {held}")
+        absent = [word for word in self.required_text if not any(word in text for text in texts)]
+        if absent:
+            found.append(f"its recommendation or remediation does not hold {absent}")
         title = str(finding.get("title") or "")
         missing = [word for word in self.title_contains if word not in title]
         if missing:
@@ -11416,6 +11678,33 @@ class StoredFindingCheck(BaseModel):
         return found
 
 
+# audit_report.py's envelope key for what a run recorded it did not cover: a
+# list of strings, a withheld posture among them.
+_COVERAGE_GAPS_KEY = "coverage_gaps"
+
+
+def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
+    """Why no one entry of ``gaps`` holds every phrase of ``phrases``, or "" when one does.
+
+    The phrases must share an entry, so a posture withheld for one repository
+    is not met by another gap that names a different one. A phrase in no
+    entry at all is named; otherwise the reason says they were split.
+    """
+    if not phrases:
+        return ""
+    if gaps is not None and not isinstance(gaps, list):
+        return f"its {_COVERAGE_GAPS_KEY} is a {type(gaps).__name__}, not a list, so none holds {phrases}"
+    entries = [str(gap) for gap in gaps or []]
+    if any(all(phrase in entry for phrase in phrases) for entry in entries):
+        return ""
+    if not entries:
+        return f"its {_COVERAGE_GAPS_KEY} is empty or absent, so none holds {phrases}"
+    absent = [phrase for phrase in phrases if not any(phrase in entry for entry in entries)]
+    if absent:
+        return f"no entry of its {_COVERAGE_GAPS_KEY} holds {absent}"
+    return f"no one entry of its {_COVERAGE_GAPS_KEY} holds all of {phrases}"
+
+
 class _StoredReportVerifier(_OnboardingPollVerifier):
     """What ``audit_report_stored`` and ``shadow_report_stored`` share: one stream's store read and its grading.
 
@@ -11423,8 +11712,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     reads (``_store_shells``, with ``_store_where`` naming them for a reason),
     the pod holding ``since_state_file`` (``_state_shell``), and any envelope
     keys it holds every envelope to beyond ``required_envelope``
-    (``_forced_envelope``). The window, the start bound and the finding and
-    evidence rules are the same for both; :class:`AuditReportStoredVerifier`
+    (``_forced_envelope``). The window, the start bound and the finding,
+    evidence and gap rules are the same for both; :class:`AuditReportStoredVerifier`
     documents them.
     """
 
@@ -11432,6 +11721,10 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     required_finding_phrases: list[str] = Field(default_factory=list)
     forbidden_finding_phrases: list[str] = Field(default_factory=list)
     required_evidence_phrases: list[str] = Field(default_factory=list)
+    # Phrases one entry of the envelope's `coverage_gaps` must hold together:
+    # what the run recorded it did not cover or held back (a withheld posture
+    # and the repositories it did not search), which no finding carries.
+    required_gap_phrases: list[str] = Field(default_factory=list)
     # Top-level envelope keys and the value each must hold on this run's envelope.
     required_envelope: dict[str, Any] = Field(default_factory=dict)
     # A JSON file whose ``fired_at`` (ISO-8601, as the audit-chat-report,
@@ -11442,6 +11735,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     # LedgerIssueContainsVerifier's tolerance, for its reason: the runner and
     # the agent pod are two clocks.
     max_clock_skew_sec: float = Field(default=120.0, ge=0)
+
+    @field_validator("required_gap_phrases")
+    @classmethod
+    def _gap_phrases_say_something(cls, value: list[str]) -> list[str]:
+        # An empty phrase is in every gap: the check would pass on any run that recorded one.
+        if any(not phrase.strip() for phrase in value):
+            raise ValueError("required_gap_phrases entries must not be empty")
+        return value
 
     @model_validator(mode="after")
     def _evidence_names_its_findings(self) -> "_StoredReportVerifier":
@@ -11507,12 +11808,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             since = fired
         stream = self._stream()
         expected = {**self.required_envelope, **self._forced_envelope()}
+        # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if self.required_gap_phrases else ()))))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
         for shell in self._store_shells():
             listing, why = self._read_listing(
-                shell, stream, read_timeout, tuple(expected), bool(self.required_evidence_phrases), state
+                shell, stream, read_timeout, keys, bool(self.required_evidence_phrases), state
             )
             if listing is not None:
                 read_any = True
@@ -11555,7 +11858,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     started_early += 1
                     continue
             fresh.append(envelope)
-        shown = ("repo", "status", "finished_at", _ENVELOPE_STARTED_KEY, *expected)
+        shown = ("repo", "status", "finished_at", _ENVELOPE_STARTED_KEY, *keys)
         raw = {"stored": [{k: e.get(k) for k in shown if k in e or k != _ENVELOPE_STARTED_KEY} for e in envelopes]}
         if not fresh:
             window = "the stack fired the audit" if self.since_state_file else "the run started"
@@ -11581,6 +11884,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             matched = [str(excerpts.get(fid) or "") for fid in ids if any(r in fid for r in self.required_finding_phrases)]
             unevidenced = [p for p in self.required_evidence_phrases if not any(p in text for text in matched)]
             wrong = {key: envelope.get(key) for key, value in expected.items() if envelope.get(key) != value}
+            ungapped = _gap_phrases_missing(envelope.get(_COVERAGE_GAPS_KEY), self.required_gap_phrases)
             if self.status is not None and envelope.get("status") != self.status:
                 failures.append(f"{envelope.get('repo')}: status {envelope.get('status')!r}, not {self.status!r}")
             elif wrong:
@@ -11594,6 +11898,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                 failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
             elif unevidenced:
                 failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {unevidenced}")
+            elif ungapped:
+                failures.append(f"{envelope.get('repo')}: {ungapped}")
             elif lacking := self._envelope_problem(envelope):
                 failures.append(f"{envelope.get('repo')}: {lacking}")
             else:
@@ -11627,7 +11933,11 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     ``required_evidence_phrases`` entry, a finding whose id contains a
     ``required_finding_phrases`` entry and whose ``evidence.excerpt`` contains
     it: what the collector observed and ``finish`` published, read where it was
-    stored rather than from a ledger body that may cut it. ``current_ids`` is not read: it
+    stored rather than from a ledger body that may cut it; and has one entry
+    of its ``coverage_gaps`` that holds every ``required_gap_phrases`` entry
+    (what the run recorded it did not cover or withheld, which no finding
+    carries: a posture ``finish`` withheld pending the declared-intent search
+    is one). ``current_ids`` is not read: it
     also carries ids a run held without finding them.
     ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).

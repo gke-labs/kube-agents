@@ -1,0 +1,20 @@
+# kubectl's preferences file for the sandbox and session worker images, installed
+# root-owned at /usr/local/share/kube-agents/kubectl-kuberc.yaml. Both kubectl
+# wrappers name it in KUBERC before they run kubectl.
+#
+# It holds one default and nothing else: `describe` shows Events. kubectl 1.36
+# stopped printing them when a describe matches more than one object (a kind in
+# a namespace, a name prefix, several names) unless --show-events is on the
+# command line; a describe of one exact name still prints them. An explicit
+# --show-events=false still wins.
+#
+# A preferences file can set any flag's default, `as` included, and define
+# aliases. Keep this one to the entry below: tests/test_kubectl_kuberc.py fails
+# on any other entry, option or alias.
+apiVersion: kubectl.config.k8s.io/v1beta1
+kind: Preference
+defaults:
+  - command: describe
+    options:
+      - name: show-events
+        default: "true"

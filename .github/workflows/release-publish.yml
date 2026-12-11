@@ -320,7 +320,8 @@ jobs:
           syft-version: "v1.51.1"
 
       # The bundle step builds the k8s-api-proxy and kube-agents-mcp release binaries
-      # (build_release_binaries.sh) with the toolchain main's go.mod pins; the
+      # (build_release_binaries.sh), and go-licenses from hack/licenses/go.mod for
+      # their license notices, with the toolchain main's go.mod pins; the
       # build runs with GOTOOLCHAIN=local, so a release commit needing a newer
       # one fails rather than downloads it. No cache: a release build restores
       # nothing an earlier run left behind.
@@ -331,13 +332,18 @@ jobs:
           go-version-file: "k8s-api-proxy/go.mod"
           cache: false
 
-      - name: Package Release Bundle & Generate SBOMs
+      # The OpenVEX document (generate_release_vex.sh) is written beside the
+      # SBOMs, so checksums.txt lists it. The next step signs checksums.txt and
+      # the document itself, and the publish step attaches the document and its
+      # bundle. It reads each affected image's digest with the registry logins
+      # above. A release no statement applies to has no document.
+      - name: Package Release Bundle, Generate SBOMs & OpenVEX
         if: steps.verify-eligibility.outputs.skip_release != 'true'
         env:
           RELEASE_VERSION: ${{ steps.calculate-version.outputs.release_version }}
         run: ./scripts/release/package_release_bundle.sh
 
-      - name: Sign Release Bundle Checksums
+      - name: Sign Release Bundle Checksums & OpenVEX Document
         if: steps.verify-eligibility.outputs.skip_release != 'true'
         env:
           RELEASE_VERSION: ${{ steps.calculate-version.outputs.release_version }}

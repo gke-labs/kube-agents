@@ -84,6 +84,7 @@ mcp_servers:
         - list_k8s_events
         - list_node_pools
         - list_operations
+        - run_preflight_check
 
 platform_toolsets:
   cli:
@@ -161,6 +162,8 @@ MCP servers Hermes exposes to the agent. `developer_knowledge` is not listed her
 
 Every server is `lazy: true`, so none of them is started at boot. Hermes registers a server's tools from the profile's `cache/mcp_schema_cache.json` and spawns the child process on the first call to one of its tools. The agent sees an identical tool list either way; what changes is who pays the connect. It matters because most Platform Agent turns run in a throwaway kanban worker. Connecting every server eagerly cost each of those workers roughly three seconds before the agent could say anything, a cost the long-lived gateway pays once at boot and a worker re-paid every task. The trade is that a server which cannot start now fails on its first tool call rather than at startup.
 
+A server you add is started with the `command:` of its entry, in the `platform-agent` image. That image has `node` and `uv`/`uvx` but no `npm` or `npx`. A custom MCP server launched with `npx` does not start there. The exception is an unpinned `npx -y <package>` already in the agent's npm cache, which Hermes runs as that cached copy, frozen at the version cached. If the server also ships as a Python package, launch it through `uvx`. If not, run it as a separate MCP endpoint.
+
 - **`platform_control`** — In-pod Python MCP server (`agents/platform/scripts/platform_mcp_server.py`). Handles session state and agent-internal ops (chat ingress lives with the Planning Agent).
   - The `env:` block is an allowlist rather than a pass-through. Hermes gives a stdio MCP server a safe baseline (`PATH`, `HOME`, `TMPDIR`, `XDG_*`) plus exactly the keys named there and drops every other pod variable, so anything a tool needs has to be listed.
   - Currently listed: the Kubernetes DNS variables, Hermes home, the Chat Pub/Sub config, the project ids, the Google Chat and Slack home channels, the API server key, and the Session KV bearer token and database path. The allowlist also carries the agent's own cluster, the kube-api proxy flag, the scope file and the data root. The agent's own cluster (`GKE_PROJECT_ID`, `GKE_LOCATION`, `GKE_CLUSTER_NAME`) lets `gke_endpoint` decide whether a fleet cluster is reachable over its private endpoint. `KUBE_PROXY_IN_USE_URL` tells it when the kube-api proxy decides instead. `KUBEAGENTS_SCOPE_FILE`, the operator's render of `spec.scope`, is what `fleet_scope` reads before the first reconcile snapshot answers. The data root (`PLATFORM_AGENT_HOME`) is listed too; the Cluster Agent roster tools read the profiles tree from it.
@@ -172,7 +175,7 @@ Every server is `lazy: true`, so none of them is started at boot. Hermes registe
 
 The two servers reached through `mcp-remote` — `gke` here, and `developer_knowledge` from the shared defaults — each pass `--header User-Agent: kube-agents/${KUBE_AGENTS_VERSION} (daemon)`. Without it the request reaches Google as undici's default `node` and the API team serving the endpoint cannot separate kube-agents traffic from anything else running on Node. Hermes resolves `${KUBE_AGENTS_VERSION}` in `args` from the agent process environment, where the image build put it: the commit the image was built from, or `dev` for a build that passed no version.
 
-`(daemon)` is the execution mode. It is carried in the RFC 9110 comment after the product token because that is where the API team's telemetry parser reads it from. Every kube-agents profile is a background controller, so the value is the same for all of them. The string is the same everywhere it appears, including in the Cluster Agent template; it names the product, the build and the mode, and nothing else.
+`(daemon)` is the execution mode. It is carried in the RFC 9110 comment after the product token because that is where the API team's telemetry parser reads it from. Every kube-agents profile is a background controller, so the value is the same for all of them. Across Hermes `mcp-remote` profile configs (including the Cluster Agent template), that static string names the product, the build and the mode, and nothing else. On `AgentProfile` worker pods, `worker-adapter mcp-relay` starts from the same base string and appends `agent-name/kube-agents agent-skills/1.0 (skill:<name>)` when the turn has loaded a skill.
 
 A profile already on the volume when an image changes the string takes the new one at the next pod start. The entrypoint repairs the remote server entries in each cluster profile's `config.yaml`, and in the platform profile's when it is the front door, since the fill-only back-fill those two files get does not reach a value inside a list. For the two relayed servers that repair makes the whole `args` list and the token entry the image's; see [how config reaches each profile](/kube-agents/operator/platformagent-crd/#how-config-reaches-each-profile).
 

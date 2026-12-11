@@ -14,6 +14,7 @@ import hashlib
 import importlib
 import inspect
 import contextlib
+import copy
 import io
 import json
 import time
@@ -7880,6 +7881,7 @@ class TestCollectCluster(unittest.TestCase):
             "untargeted-compute-class-workload",
             "ingress-gateway-healthcheck-mismatch",
             "boot-disk-log-throughput",
+            "pid-exhaustion",
         }
         dump_commands = {
             c["command"]
@@ -7927,6 +7929,7 @@ class TestCollectCluster(unittest.TestCase):
             "untargeted-compute-class-workload",
             "ingress-gateway-healthcheck-mismatch",
             "boot-disk-log-throughput",
+            "pid-exhaustion",
         }
         dump_slugs = {c["check"] for c in result["commands"] if c["check"] not in extra_read_slugs}
         self.assertEqual({spec.slug for spec in collect.OBTAINABILITY_CHECKS} - extra_read_slugs, dump_slugs)
@@ -8350,10 +8353,10 @@ class TestManifestComposesWithAuditReport(unittest.TestCase):
                 # answers with one healthy object: served and empty would
                 # declare `configsync-reconciler-stalled` inapplicable.
                 return Run(argv, 0, json.dumps(dump_of(configsync_object("RootSync", "root-sync"))), "", 0.1)
-            if argv[:2] == ["kubectl", "get"] and argv[2] == collect.SERVICEENTRY_KIND:
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
                 # One ServiceEntry, for the same reason: served and empty would
                 # declare `serviceentry-host-collision` inapplicable.
-                return Run(argv, 0, projected(service_entry("egress", "team-a", ["api.example.com"])), "", 0.1)
+                return Run(argv, 0, json.dumps(dump_of(service_entry("egress", "team-a", ["api.example.com"]))), "", 0.1)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of()), "", 0.1)
             if argv[:3] == ["gcloud", "container", "clusters"]:
@@ -8583,7 +8586,7 @@ def configsync_reconciler_pod(kind, name, ns="config-management-system", restart
 
 
 def service_entry(name, ns, hosts, export_to=None, addresses=(), ports=((443, "TLS"),), resolution="DNS", endpoints=()):
-    """An Istio ServiceEntry as `kubectl get serviceentries.networking.istio.io -A -o json`
+    """An Istio ServiceEntry as a list of `serviceentries.networking.istio.io`
     returns it. `export_to=None` omits the field, which exports to every namespace."""
     spec = {
         "hosts": list(hosts),
@@ -8599,12 +8602,14 @@ def service_entry(name, ns, hosts, export_to=None, addresses=(), ports=((443, "T
     return {"apiVersion": "networking.istio.io/v1", "kind": "ServiceEntry", "metadata": {"namespace": ns, "name": name}, "spec": spec}
 
 
-def projected(*entries):
-    """ServiceEntries as the collector's jsonpath projection prints them: one
-    `<namespace>\\t<name>\\t<spec JSON>` line each, nothing for none."""
-    return "".join(
-        f"{e['metadata']['namespace']}\t{e['metadata']['name']}\t{json.dumps(e['spec'])}\n" for e in entries
-    )
+# What `kubectl get --raw` prints when the API server answers 404 for a
+# collection: Istio's group or version is not served.
+RAW_NOT_FOUND_STDERR = "Error from server (NotFound): the server could not find the requested resource"
+
+
+def istio_absent(argv):
+    """A ServiceEntry read on a cluster without Istio: 404 on the collection."""
+    return Run(argv, 1, "", RAW_NOT_FOUND_STDERR, 0.01)
 
 
 def compliance_workload(kind, name, ns="default"):
@@ -10019,6 +10024,131 @@ class TestUnboundSaAutomount(unittest.TestCase):
                     workloads=[{"kind": "Deployment", "ns": "shop", "name": "api", "spec": spec}],
                 )
                 self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    # GKE's fleet membership read grant: a ClusterRole `membership-reader`
+    # bound to an authenticated group. Read-only on memberships.hub.gke.io, it
+    # grants a ServiceAccount nothing the check is about, and counted it
+    # silenced the check on every fleet-registered cluster (#8413).
+    # The rule GKE writes, read on a cluster registered to a fleet (2026-12-07).
+    MEMBERSHIP_READ_RULE = [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}]
+
+    def fleet_ctx(self, rules, group="system:authenticated", role_in_dump=True):
+        roles = [cluster_role("membership-reader", rules)] if role_in_dump else []
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", group)])
+        return self.ctx(roles=roles, clusterrolebindings=[binding])
+
+    def test_the_fleet_membership_read_grant_does_not_silence_the_check(self):
+        for group in ("system:authenticated", "system:serviceaccounts"):
+            with self.subTest(group=group):
+                (hit,) = collect.check_unbound_sa_automount(self.fleet_ctx(self.MEMBERSHIP_READ_RULE, group=group))
+                self.assertEqual(hit["object"], "Deployment/api")
+
+    def test_the_role_and_binding_as_gke_writes_them_do_not_silence_the_check(self):
+        """The two objects as read on a fleet-registered cluster: a label, one
+        `get` rule, and a binding to `system:serviceaccounts`."""
+        role = {
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+            "metadata": {"name": "membership-reader", "labels": {"hub.gke.io/system": "true"}},
+            "rules": [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}],
+        }
+        binding = {
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+            "metadata": {"name": "membership-reader", "labels": {"hub.gke.io/system": "true"}},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "membership-reader"},
+            "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "system:serviceaccounts"}],
+        }
+        ctx = self.ctx(roles=[role], clusterrolebindings=[binding])
+        (hit,) = collect.check_unbound_sa_automount(ctx)
+        self.assertEqual(hit["object"], "Deployment/api")
+
+    def test_a_finding_made_under_the_fleet_skip_says_what_it_set_aside(self):
+        """The check treats the fleet read as no grant; the finding must not
+        say "nothing is granted" and names the binding it did not count."""
+        (hit,) = collect.check_unbound_sa_automount(self.fleet_ctx(self.MEMBERSHIP_READ_RULE))
+        self.assertIn("fleet membership", hit["impact"])
+        self.assertIn("other than that read", hit["impact"])
+        self.assertIn("ClusterRoleBinding/membership-reader", hit["excerpt"])
+        self.assertEqual(hit["impact"], collect._IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ)
+
+    def test_a_finding_with_no_fleet_read_keeps_the_original_impact(self):
+        (hit,) = collect.check_unbound_sa_automount(self.ctx())
+        self.assertNotIn("impact", hit)
+        self.assertNotIn("fleet membership", hit["excerpt"])
+
+    def test_read_only_verbs_and_resource_names_within_the_rule_are_skipped(self):
+        for rule in (
+            {"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "resourceNames": ["membership"], "verbs": ["get"]},
+        ):
+            with self.subTest(rule=rule):
+                self.assertEqual(len(collect.check_unbound_sa_automount(self.fleet_ctx([rule]))), 1)
+
+    def test_only_a_clusterrolebinding_to_a_universal_group_is_set_aside(self):
+        """A RoleBinding of the role, or a binding of it to one namespace's
+        group, counts like any other grant: it is not what GKE writes, and its
+        reach is not "every ServiceAccount"."""
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        for label, kwargs in (
+            ("a binding to one namespace's group covers that namespace",
+             {"clusterrolebindings": [role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts:shop")])]}),
+            ("a RoleBinding of the ClusterRole",
+             {"rolebindings": [role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts")], ns="shop")]}),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(collect.check_unbound_sa_automount(self.ctx(roles=[role], **kwargs)), [])
+
+    def test_another_namespaces_group_grant_does_not_put_fleet_text_on_a_finding_elsewhere(self):
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts:billing")])
+        (hit,) = collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding]))
+        self.assertEqual(hit["namespace"], "shop")
+        self.assertNotIn("impact", hit)
+        self.assertNotIn("fleet membership", hit["excerpt"])
+
+    def test_the_skip_reads_the_effective_rules_of_an_aggregated_role(self):
+        # The dump carries the rules the controller filled in, not the selector.
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        role["aggregationRule"] = {"clusterRoleSelectors": [{"matchLabels": {"agg": "yes"}}]}
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts")])
+        self.assertEqual(len(collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding]))), 1)
+        role["rules"] = self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+        self.assertEqual(collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding])), [])
+
+    def test_a_role_ref_of_kind_role_does_not_resolve_to_the_cluster_role_of_that_name(self):
+        # The dump holds the real ClusterRole; the binding names a Role of the
+        # same name, which is not the fleet grant and counts.
+        ctx = self.ctx(
+            roles=[cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)],
+            rolebindings=[role_binding("Role", "membership-reader", [subject("Group", "system:serviceaccounts:shop")], ns="shop")],
+        )
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    def test_a_membership_reader_role_with_any_wider_rule_still_counts_as_a_grant(self):
+        wider = [
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "update"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships", "secrets"], "verbs": ["get"]}],
+            [{"apiGroups": ["", "hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}],
+            self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["*"]}],
+            self.MEMBERSHIP_READ_RULE + [{"nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": []}],
+            [],
+        ]
+        for rules in wider:
+            with self.subTest(rules=rules):
+                self.assertEqual(collect.check_unbound_sa_automount(self.fleet_ctx(rules)), [])
+
+    def test_a_membership_reader_binding_whose_role_the_dump_lacks_still_counts(self):
+        ctx = self.fleet_ctx(self.MEMBERSHIP_READ_RULE, role_in_dump=False)
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    def test_a_role_kind_named_membership_reader_is_not_the_fleet_grant(self):
+        ctx = self.ctx(
+            roles=[cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE, ns="shop")],
+            rolebindings=[role_binding("Role", "membership-reader", [subject("Group", "system:serviceaccounts:shop")], ns="shop")],
+        )
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
 
     def test_the_pod_level_override_suppresses_it(self):
         ctx = self.ctx(workloads=[self.wl(automountServiceAccountToken=False)])
@@ -11797,14 +11927,14 @@ class TestComplianceCollectCluster(unittest.TestCase):
                         # "one served, one unserved" arm has to accept.
                         return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{kinds.split(".")[0]}" in group "configsync.gke.io"', 0.05)
                     return Run(argv, 0, json.dumps(dump_of(*configsync_items)), "", 0.05)
-                if kinds == collect.SERVICEENTRY_KIND:
+                if kinds in collect.SERVICEENTRY_RESOURCES:
                     if callable(serviceentry_items):
                         return serviceentry_items(argv, **kwargs)
                     if serviceentry_items is None:
                         # A cluster without Istio, which is most of a fleet
-                        # and the default here.
-                        return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "serviceentries" in group "networking.istio.io"', 0.05)
-                    return Run(argv, 0, projected(*serviceentry_items), "", 0.05)
+                        # and the default here: 404 on every version.
+                        return istio_absent(argv)
+                    return Run(argv, 0, json.dumps(dump_of(*serviceentry_items)), "", 0.05)
                 if kinds in collect.AUTOPILOT_ALLOWLIST_KINDS:
                     if callable(allowlist_items):
                         return allowlist_items(argv, **kwargs)
@@ -11896,6 +12026,7 @@ class TestComplianceCollectCluster(unittest.TestCase):
                 "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations?limit=500",
                 "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations?limit=500",
                 "/apis/discovery.k8s.io/v1/endpointslices?limit=500",
+                "/apis/networking.istio.io/v1/serviceentries?limit=500",
                 "/api/v1/serviceaccounts?limit=500",
             ],
             raw,
@@ -17032,6 +17163,26 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
         collect.declared_scope.set(None, None)
         self.assertEqual(collect.discover_fleet("acme-only", run=lambda *a, **k: run_of(1)).projects, ["acme-only"])
 
+    def test_a_profile_task_runs_the_project_it_names_and_discovers_none(self):
+        # A profile worker pod says "profile-task": the compliance fan-out's child command
+        # (--project <its project> --cluster <location>/<cluster>, no scope flags) runs that project
+        # as given, and a run that names none refuses rather than reading the active gcloud
+        # project or the projects listing.
+        def nothing_listed(argv, **kwargs):
+            raise AssertionError(f"a profile task discovers no project: {argv}")
+
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "profile-task"}):
+            with mock.patch.object(collect.declared_scope, "set", wraps=collect.declared_scope.set) as handed, self.assertRaises(SystemExit):
+                with mock.patch.object(collect, "discover_fleet", side_effect=SystemExit(0)) as discovered:
+                    collect.main(["compliance-audit", "--project", "payments-prod", "--cluster", "us-central1/lane-a"])
+            handed.assert_called_once_with(None, None, None)
+            self.assertEqual("payments-prod", discovered.call_args.args[0])
+            self.assertEqual(collect.discover_fleet("payments-prod", run=nothing_listed).projects, ["payments-prod"])
+            bare = collect.discover_fleet(None, run=nothing_listed)
+            self.assertEqual(bare.projects, [])
+            self.assertIn("this is a profile task", bare.error)
+            self.assertNotIn("fleet_scope", bare.error)
+
     def test_main_hands_the_flags_to_the_resolver(self):
         # The wiring the SOP relies on: the three flags main parses reach the
         # holder the resolver reads, before anything else runs.
@@ -17254,9 +17405,9 @@ class TestNodePoolsFromTheDiscoveryListing(unittest.TestCase):
                 return Run(argv, 0, json.dumps(dump_of(self.COMPUTE_CLASS)), "", 0.05)
             if argv[:2] == ["kubectl", "get"] and argv[2] == collect.COMPLIANCE_DUMP_KINDS:
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.1)
-            if argv[:2] == ["kubectl", "get"] and argv[2] == collect.SERVICEENTRY_KIND:
-                # Served and empty: the projection prints nothing.
-                return Run(argv, 0, "", "", 0.05)
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                # Served and empty.
+                return Run(argv, 0, json.dumps(dump_of()), "", 0.05)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of(*items)), "", 0.1)
             if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
@@ -17731,7 +17882,7 @@ class TestServiceEntryHostCollisionAtScale(unittest.TestCase):
         """`collect_fleet` over 40 clusters of 2,000 entries each: every cluster is
         collected, records the read, and reports its own two collisions."""
         clusters = [{"name": f"c{i:02d}", "location": "us-central1", "status": "RUNNING"} for i in range(self.CLUSTERS)]
-        payload = projected(*self.entries(self.ENTRIES_PER_CLUSTER, 200, 2))
+        payload = json.dumps(dump_of(*self.entries(self.ENTRIES_PER_CLUSTER, 200, 2)))
 
         def run(argv, **kwargs):
             if discovered := discovery_of_acme(argv):
@@ -17742,7 +17893,7 @@ class TestServiceEntryHostCollisionAtScale(unittest.TestCase):
                 return Run(argv, 0, "", "", 0.05)
             if argv[:2] == ["kubectl", "get"] and argv[2] == collect.COMPLIANCE_DUMP_KINDS:
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.1)
-            if argv[:2] == ["kubectl", "get"] and argv[2] == collect.SERVICEENTRY_KIND:
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
                 return Run(argv, 0, payload, "", 0.1)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of()), "", 0.1)
@@ -17806,17 +17957,24 @@ class TestServiceEntryCollection(unittest.TestCase):
         result = self.compliance(serviceentry_items=lambda argv, **kw: Run(argv, 0, "{not json", "", 0.1))
         self.assertIn("could not read", self.reason(result))
 
-    def test_a_reply_cut_mid_line_is_undetermined_not_a_shorter_list(self):
-        whole = projected(service_entry("a", "team-a", ["api.example.com"]), service_entry("b", "team-b", ["api.example.com"]))
+    def test_a_reply_cut_short_is_undetermined_not_a_shorter_list(self):
+        whole = json.dumps(dump_of(service_entry("a", "team-a", ["api.example.com"]), service_entry("b", "team-b", ["api.example.com"])))
         result = self.compliance(serviceentry_items=lambda argv, **kw: Run(argv, 0, whole[: len(whole) - 10], "", 0.1))
         self.assertIn("could not read", self.reason(result))
         self.assertNotIn(collect.SERVICEENTRY_HOST_COLLISION_SLUG, {c["check"] for c in result["candidates"]})
 
-    def test_the_read_is_a_projection_not_a_full_object_list(self):
+    def test_an_item_whose_spec_is_not_an_object_is_undetermined(self):
+        bad = service_entry("a", "team-a", ["api.example.com"])
+        bad["spec"] = "not-an-object"
+        result = self.compliance(serviceentry_items=[bad, service_entry("b", "team-b", ["api.example.com"])])
+        self.assertIn("Undetermined", self.reason(result))
+        self.assertIn(collect.SERVICEENTRY_NOT_AN_OBJECT_TEXT, self.reason(result))
+
+    def test_the_read_is_recorded_as_the_paged_read(self):
         result = self.compliance(serviceentry_items=[service_entry("a", "team-a", ["api.example.com"])])
         command = {c["check"]: c["command"] for c in result["commands"]}[collect.SERVICEENTRY_HOST_COLLISION_SLUG]
-        self.assertIn("jsonpath=", command)
-        self.assertNotIn("-o json", command)
+        self.assertIn("kubectl get --raw '/apis/networking.istio.io/v1/serviceentries?limit=500'", command)
+        self.assertNotIn("jsonpath", command)
 
     def test_a_planted_pair_is_a_candidate_held_for_triage_with_its_read_recorded(self):
         result = self.compliance(
@@ -17833,8 +17991,167 @@ class TestServiceEntryCollection(unittest.TestCase):
         self.assertEqual(found[0]["severity"], "major")
         self.assertEqual(found[0]["needs_triage"], collect.SERVICEENTRY_OWNER_TRIAGE)
         command = {c["check"]: c["command"] for c in result["commands"]}[collect.SERVICEENTRY_HOST_COLLISION_SLUG]
-        self.assertIn(collect.SERVICEENTRY_KIND, command)
+        self.assertIn("/apis/networking.istio.io/v1/serviceentries", command)
         self.assertIsNone(self.reason(result))
+
+
+class TestServiceEntryPagedRead(unittest.TestCase):
+    """§2.19's read through the real `collector_run.paged_list`, not the
+    module's one-shot adapter: raw pages of `/apis/networking.istio.io/<v>/serviceentries`,
+    v1 first and v1beta1 only after a 404, a 404 on both as Istio not
+    installed, and any other failed page as Undetermined."""
+
+    V1 = "/apis/networking.istio.io/v1/serviceentries"
+    V1BETA1 = "/apis/networking.istio.io/v1beta1/serviceentries"
+    FORBIDDEN = "Error from server (Forbidden): serviceentries.networking.istio.io is forbidden"
+    PLANTED = (
+        service_entry("external-api", "team-a", ["api.example.com"], export_to=["*"], addresses=["240.0.0.1"]),
+        service_entry("external-api", "team-b", ["api.example.com"], export_to=["*"], addresses=["240.0.0.2"]),
+        service_entry("scoped-api", "team-c", ["scoped.example.com"], export_to=["."]),
+        service_entry("scoped-api", "team-d", ["scoped.example.com"], export_to=["."]),
+        service_entry("same-api", "team-e", ["same.example.com"]),
+        service_entry("same-api", "team-f", ["same.example.com"]),
+    )
+
+    @staticmethod
+    def raw_item(entry):
+        # A raw list's items carry no `kind`/`apiVersion`; the server keeps managedFields.
+        item = {k: v for k, v in copy.deepcopy(entry).items() if k not in ("kind", "apiVersion")}
+        item["metadata"]["managedFields"] = [{"manager": "kubectl"}]
+        return item
+
+    def collect(self, answers):
+        """`answers` maps a collection path to a list of entries, served one per
+        page, or to a `Run` returned for every page of it. Returns the cluster
+        result and the raw ServiceEntry paths issued, in order."""
+        issued = []
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.05)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                path, _, query = argv[3].partition("?")
+                if "networking.istio.io" not in path:
+                    return Run(argv, 0, json.dumps({"metadata": {}, "items": []}), "", 0.01)
+                issued.append(argv[3])
+                answer = answers.get(path, istio_absent(argv))
+                if isinstance(answer, Run):
+                    return answer._replace(argv=argv)
+                index = int(dict(p.split("=", 1) for p in query.split("&")).get("continue", "0"))
+                token = str(index + 1) if index + 1 < len(answer) else ""
+                items = [self.raw_item(answer[index])] if answer else []
+                return Run(argv, 0, json.dumps({"metadata": {"continue": token}, "items": items}), "", 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.05)
+            if argv[:3] == ["gcloud", "container", "clusters"]:
+                return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.1)
+            if argv[:3] == ["gcloud", "container", "node-pools"]:
+                return Run(argv, 0, "[]", "", 0.1)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(collect, "paged_dump", _shared_run_tests.cr.paged_dump):
+            result = collect.collect_cluster(TestComplianceCollectCluster.CLUSTER, "compliance-audit", collect.COMPLIANCE_CHECKS, run=run)
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        return result, issued
+
+    @staticmethod
+    def reason(result):
+        for entry in (result.get("checks_not_applicable") or []) + (result.get("checks_unevaluated") or []):
+            if entry["check"] == collect.SERVICEENTRY_HOST_COLLISION_SLUG:
+                return entry["reason"]
+        return None
+
+    @staticmethod
+    def found(result):
+        return sorted(
+            (c["object"], c["severity"], c["excerpt"])
+            for c in result["candidates"]
+            if c["check"] == collect.SERVICEENTRY_HOST_COLLISION_SLUG
+        )
+
+    def test_the_paged_read_finds_what_the_check_finds_over_the_same_entries(self):
+        """Every entry on its own page, followed through `continue`: the
+        candidates are the ones the check returns over the entries as the old
+        projection handed them over (namespace, name, spec)."""
+        result, issued = self.collect({self.V1: list(self.PLANTED)})
+        self.assertEqual(len(issued), len(self.PLANTED))
+        self.assertTrue(all(p.startswith(self.V1 + "?limit=500") for p in issued), issued)
+        projected_entries = [
+            {"metadata": {"namespace": e["metadata"]["namespace"], "name": e["metadata"]["name"]}, "spec": e["spec"]}
+            for e in self.PLANTED
+        ]
+        expected = sorted(
+            (h["object"], h["severity"], h["excerpt"])
+            for h in collect.check_serviceentry_host_collision({"serviceentries": projected_entries})
+        )
+        self.assertEqual(len(expected), 2)
+        self.assertEqual(expected, self.found(result))
+        self.assertIsNone(self.reason(result))
+
+    def test_a_404_on_v1_falls_back_to_v1beta1(self):
+        result, issued = self.collect({self.V1BETA1: list(self.PLANTED[:2])})
+        self.assertEqual([p.partition("?")[0] for p in issued], [self.V1, self.V1BETA1, self.V1BETA1])
+        self.assertEqual([f[0] for f in self.found(result)], ["ServiceEntry host api.example.com"])
+        command = {c["check"]: c["command"] for c in result["commands"]}[collect.SERVICEENTRY_HOST_COLLISION_SLUG]
+        self.assertIn(self.V1BETA1, command)
+
+    def test_a_404_on_both_versions_is_istio_not_installed(self):
+        result, issued = self.collect({})
+        self.assertEqual([p.partition("?")[0] for p in issued], [self.V1, self.V1BETA1])
+        self.assertIn("Istio is not installed", self.reason(result))
+        self.assertNotIn("checks_unevaluated", result)
+        self.assertNotIn(collect.SERVICEENTRY_HOST_COLLISION_SLUG, {c["check"] for c in result["commands"]})
+
+    def test_any_other_failed_page_is_undetermined_and_never_falls_back(self):
+        for label, answers in (
+            ("forbidden on v1", {self.V1: Run([], 1, "", self.FORBIDDEN, 0.1)}),
+            ("timeout on v1", {self.V1: Run([], collect.TIMEOUT_RC, "", "", 60.0)}),
+            ("not JSON on v1", {self.V1: Run([], 0, "{not json", "", 0.1)}),
+            ("forbidden on v1beta1 after a v1 404", {self.V1BETA1: Run([], 1, "", self.FORBIDDEN, 0.1)}),
+        ):
+            with self.subTest(label):
+                result, issued = self.collect(answers)
+                unevaluated = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+                self.assertIn(collect.SERVICEENTRY_HOST_COLLISION_SLUG, unevaluated)
+                self.assertTrue(unevaluated[collect.SERVICEENTRY_HOST_COLLISION_SLUG].startswith(collect.UNDETERMINED_PREFIX))
+                self.assertNotIn(collect.SERVICEENTRY_HOST_COLLISION_SLUG, {c["check"] for c in result["commands"]})
+                if label.endswith("on v1"):
+                    self.assertEqual([p.partition("?")[0] for p in issued], [self.V1])
+
+    def test_a_later_page_that_fails_is_undetermined_not_a_shorter_list(self):
+        calls = []
+
+        def answer(argv, **kwargs):
+            calls.append(argv)
+            if len(calls) == 1:
+                body = {"metadata": {"continue": "next"}, "items": [self.raw_item(self.PLANTED[0]), self.raw_item(self.PLANTED[1])]}
+                return Run(argv, 0, json.dumps(body), "", 0.01)
+            return Run(argv, 1, "", "Error from server (InternalError): etcdserver: request timed out", 0.01)
+
+        issued = []
+
+        def run(argv, **kwargs):
+            if argv[:3] == ["kubectl", "get", "--raw"] and argv[3].startswith(self.V1):
+                issued.append(argv[3])
+                return answer(argv)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return Run(argv, 0, json.dumps({"metadata": {}, "items": []}), "", 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.05)
+            if argv[:3] == ["gcloud", "container", "clusters"]:
+                return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.1)
+            if argv[:3] == ["gcloud", "container", "node-pools"]:
+                return Run(argv, 0, "[]", "", 0.1)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(collect, "paged_dump", _shared_run_tests.cr.paged_dump):
+            result = collect.collect_cluster(TestComplianceCollectCluster.CLUSTER, "compliance-audit", collect.COMPLIANCE_CHECKS, run=run)
+        self.assertEqual(len(issued), 2)
+        self.assertIn("continue=next", issued[1])
+        reason = self.reason(result)
+        self.assertTrue(reason.startswith(collect.UNDETERMINED_PREFIX), reason)
+        self.assertIn("continue=…", reason)
+        self.assertEqual(self.found(result), [])
 
 
 def _der_wrap(tag: int, body: bytes) -> bytes:
@@ -19099,7 +19416,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.05)
             if argv[:2] == ["kubectl", "get"] and argv[2] == collect.NETPOL_DUMP_KINDS:
                 return Run(argv, 0, json.dumps(dump_of({"kind": "Namespace", "metadata": {"name": "infra", "annotations": {"cnrm.cloud.google.com/project-id": "acme"}}})), "", 0.05)
-            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp", *collect.AUTOPILOT_ALLOWLIST_KINDS):
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                return istio_absent(argv)
+            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp", *collect.AUTOPILOT_ALLOWLIST_KINDS):
                 return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of()), "", 0.02)
@@ -19143,7 +19462,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                     return Run(argv, 0, "[]", "", 0.01)
                 if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
                     return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
-                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                    return istio_absent(argv)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp"):
                     return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
                 if argv[:2] == ["kubectl", "get"]:
                     return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
@@ -19259,7 +19580,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                     return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
                 if argv[:2] == ["kubectl", "get"] and argv[2] == collect.NETPOL_DUMP_KINDS:
                     return Run(argv, 0, json.dumps(dump_of(ns_obj)), "", 0.01)
-                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                    return istio_absent(argv)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp"):
                     return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
                 if argv[:2] == ["kubectl", "get"]:
                     return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
@@ -19326,7 +19649,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                     return Run(argv, 0, "[]", "", 0.01)
                 if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
                     return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
-                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                    return istio_absent(argv)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp"):
                     return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
                 if argv[:2] == ["kubectl", "get"]:
                     return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
@@ -19416,7 +19741,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                 return Run(argv, 0, "[]", "", 0.01)
             if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
                 return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
-            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                return istio_absent(argv)
+            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp"):
                 return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
@@ -20410,6 +20737,407 @@ class TestHostpathMountPropagation(unittest.TestCase):
         )
         self.assertEqual(found[0]["impact"], collect._IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER)
         self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+
+
+
+class KubeletLogTimeBoundTest(unittest.TestCase):
+    """The kubelet log read names its cluster in the filter, and gcloud and the
+    relay add no time bound to a filter that holds the word timestamp. Both call
+    sites are held: the cluster read and the per-pool read (filter_override)."""
+
+    NAMED = "prod-timestamp-authority"
+    POOL_NODES = ' AND resource.labels.node_name:"gke-prod-timestamp-a-pool-1-"'
+
+    def issued_filter(self, cluster_name, filter_override=None):
+        calls = []
+        with mock.patch.object(collect, "_logging_reads_module", return_value=None):
+            _, _, error, _ = collect._read_kubelet_rotation_logs(
+                "proj-1", cluster_name, "us-central1", run=fake_run({}, calls), filter_override=filter_override
+            )
+        self.assertIsNone(error)
+        (argv,) = [a for a in calls if a[1:3] == ["logging", "read"]]
+        return argv[3]
+
+    def cluster_filter(self, cluster_name):
+        return collect.KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location="us-central1")
+
+    def assert_bound_around(self, issued, unbounded):
+        bound, joined, rest = issued.partition('" AND ')
+        self.assertTrue(bound.startswith('timestamp>="'), issued)
+        self.assertEqual(joined + rest, f'" AND ({unbounded})')
+
+    def test_a_cluster_named_with_the_time_word_gets_its_own_bound(self):
+        self.assert_bound_around(self.issued_filter(self.NAMED), self.cluster_filter(self.NAMED))
+
+    def test_a_pool_read_of_that_cluster_gets_its_own_bound(self):
+        pool_filter = self.cluster_filter(self.NAMED) + self.POOL_NODES
+        self.assert_bound_around(self.issued_filter(self.NAMED, pool_filter), pool_filter)
+
+    def test_another_cluster_keeps_the_filter_as_it_was(self):
+        self.assertEqual(self.issued_filter("prod"), self.cluster_filter("prod"))
+
+    def test_a_pool_read_of_another_cluster_keeps_the_filter_as_it_was(self):
+        pool_filter = self.cluster_filter("prod") + ' AND resource.labels.node_name:"gke-prod-pool-1-"'
+        self.assertEqual(self.issued_filter("prod", pool_filter), pool_filter)
+
+
+# The planted shape of the fleet role `multi-process-container` (bench/tf/fleet/fixtures.json):
+# a shell supervisor that starts two workers in the background, on the default pool.
+PID_SUPERVISOR_COMMAND = ["sh", "-c", "sleep infinity & sleep infinity & wait"]
+PID_OPEN_POOL = {"name": "default-pool", "status": "RUNNING", "config": {"machineType": "e2-standard-4"}}
+PID_LIMITED_POOL = {
+    "name": "limited",
+    "status": "RUNNING",
+    "config": {"machineType": "e2-highmem-8", "kubeletConfig": {"podPidsLimit": "4096"}},
+}
+PID_TAINTED_POOL = {
+    "name": "batch",
+    "status": "RUNNING",
+    "config": {"machineType": "n2-standard-8", "taints": [{"key": "dedicated", "value": "batch", "effect": "NO_SCHEDULE"}]},
+}
+
+
+def forking_worker(command=None, args=None, *, name="multi-process-worker", pool=None, init=False, **template_fields):
+    container = {"name": "supervisor", "resources": {"limits": {"memory": "32Mi"}}}
+    if command is not None:
+        container["command"] = command
+    if args is not None:
+        container["args"] = args
+    spec = {"containers": [{"name": "app", "resources": {}}]}
+    spec["initContainers" if init else "containers"] = [container]
+    if pool:
+        spec["nodeSelector"] = {"cloud.google.com/gke-nodepool": pool}
+    spec.update(template_fields)
+    return deployment(name, ns="seeded-shapes", **{"spec.template": {"spec": spec}})
+
+
+class TestPidExhaustion(unittest.TestCase):
+    """§3.35 (`pid-exhaustion`): a container whose command starts other
+    processes, on a pool it can run on that sets no pod PID limit."""
+
+    SLUG = "pid-exhaustion"
+
+    def _hits(self, *items, pools=(PID_OPEN_POOL,)):
+        dump = dump_of(*items)
+        workloads = collect.normalize_workloads(dump)
+        context = collect.build_context(dump, workloads)
+        context[collect.PID_POOLS_KEY] = list(pools)
+        return [h for w in workloads if (h := collect.check_pid_exhaustion(w, context)) is not None]
+
+    def test_planted_shape_is_flagged_with_the_pool_and_its_machine_type(self):
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND))
+        self.assertEqual(hit["object"], "Deployment/multi-process-worker")
+        self.assertNotIn("severity", hit)
+        self.assertIn("supervisor: runs a shell script that forks a background job", hit["excerpt"])
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertIn("could exhaust the node's process IDs", hit["excerpt"])
+        self.assertIn("not a measured leak", hit["excerpt"])
+
+    def test_the_check_is_on_the_roster_at_minor_with_its_impact(self):
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == self.SLUG)
+        self.assertEqual((spec.kind, spec.severity, spec.autopilot_severity), ("workload", "minor", None))
+        self.assertIn("PIDPressure", spec.impact)
+
+    def test_a_pool_with_a_pod_pid_limit_is_not_flagged(self):
+        for limit in ("4096", 4096, "1"):
+            with self.subTest(limit=limit):
+                pool = {**PID_OPEN_POOL, "config": {"machineType": "e2-standard-4", "kubeletConfig": {"podPidsLimit": limit}}}
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[pool]), [])
+
+    def test_an_unset_zero_or_unreadable_limit_is_no_limit(self):
+        for kubelet in ({}, {"podPidsLimit": "0"}, {"podPidsLimit": "-1"}, {"podPidsLimit": "many"}, {"cpuManagerPolicy": "static"}):
+            with self.subTest(kubelet=kubelet):
+                pool = {**PID_OPEN_POOL, "config": {"machineType": "e2-standard-4", "kubeletConfig": kubelet}}
+                self.assertEqual(len(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[pool])), 1)
+
+    def test_shell_scripts_that_start_background_jobs_are_flagged(self):
+        for command, args in (
+            (["sh", "-c", "worker & exec server"], None),
+            (["/bin/bash", "-c"], ["sleep 1 &\nwait"]),
+            (["sh"], ["-c", "a & b"]),
+            (["ash", "-ec", "w & wait"], None),
+            (["bash", "-lc", "w & wait"], None),
+            (["sh", "-x", "-c", "w & wait"], None),
+        ):
+            with self.subTest(command=command, args=args):
+                self.assertEqual(len(self._hits(forking_worker(command, args))), 1)
+        # A flag cluster without `c`, a long option, or a `-c` with no script names no script.
+        for argv in (["bash", "-e", "w & wait"], ["bash", "--norc", "w & wait"], ["sh", "-c"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._hits(forking_worker(argv)), [])
+
+    def test_and_lists_and_redirections_are_not_background_jobs(self):
+        for script in ("a && b", "run 2>&1", "run &> /dev/null", "run >& log", "run <&3", "a |& b", "exec server"):
+            with self.subTest(script=script):
+                self.assertEqual(self._hits(forking_worker(["sh", "-c", script])), [])
+
+    def test_an_ampersand_in_quotes_comments_or_positional_arguments_is_not_a_background_job(self):
+        for argv in (
+            ["sh", "-c", 'curl -fsS "http://svc/x?a=1&b=2" && exec app'],
+            ["sh", "-c", "sed 's/a/&/' file"],
+            ["sh", "-c", "exec app # not & here"],
+            ["sh", "-c", 'exec curl "$1"', "sh", "http://svc/x?a=1&b=2"],
+            ["sh", "-c", "echo a;# x & y"],
+            ["sh", "-c", "echo 'unclosed & quote"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._hits(forking_worker(argv)), [])
+        (hit,) = self._hits(forking_worker(["sh", "-c", 'echo "a&b"; worker &']))
+        self.assertIn("forks a background job", hit["excerpt"])
+
+    def test_the_readiness_rules_fork_shapes_are_read(self):
+        for argv in (["sh", "-c", "(sidecar &); exec app"], ["sh", "-c", "n=${#items[@]}; worker & wait"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(len(self._hits(forking_worker(argv))), 1)
+        image = forking_worker()
+        image["spec"]["template"]["spec"]["containers"][0]["image"] = "docker.io/phusion/baseimage:focal"
+        (hit,) = self._hits(image)
+        self.assertIn("whose entrypoint is a supervisor", hit["excerpt"])
+
+    def test_a_process_supervisor_is_flagged_by_its_program_name(self):
+        for program in ("supervisord", "/usr/bin/supervisord", "s6-svscan", "runsvdir"):
+            with self.subTest(program=program):
+                (hit,) = self._hits(forking_worker([program, "-n"]))
+                self.assertIn(os.path.basename(program), hit["excerpt"])
+
+    def test_a_container_with_no_command_or_a_plain_program_is_not_flagged(self):
+        self.assertEqual(self._hits(forking_worker()), [])
+        # `args` are read as the readiness rule reads them, so the two name the same containers.
+        self.assertEqual(len(self._hits(forking_worker(args=["sh", "-c", "a & b"]))), 1)
+        self.assertEqual(self._hits(forking_worker(["server", "--port", "8080", "&"])), [])
+
+    def test_an_init_container_is_read(self):
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, init=True))
+        self.assertIn("supervisor:", hit["excerpt"])
+
+    def test_a_pool_selector_decides_which_pool_is_read(self):
+        both = [PID_OPEN_POOL, PID_LIMITED_POOL]
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="limited"), pools=both), [])
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="default-pool"), pools=both)
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertNotIn("limited", hit["excerpt"])
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="gone"), pools=both), [])
+
+    def test_required_affinity_and_other_labels_narrow_the_pools(self):
+        labelled = {**PID_LIMITED_POOL, "config": {**PID_LIMITED_POOL["config"], "labels": {"tier": "jobs"}}}
+        both = [PID_OPEN_POOL, labelled]
+        affinity = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["limited"]}]}
+        ]}}}
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, affinity=affinity), pools=both), [])
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"tier": "jobs"}), pools=both), [])
+
+    def test_labels_gke_derives_from_pool_fields_decide_the_pools(self):
+        """GKE sets the OS, architecture, instance type, Spot, accelerator and zone labels
+        from pool fields; a selector on one of them is read against those fields."""
+        zoned = {**PID_OPEN_POOL, "locations": ["us-central1-a"]}
+
+        def zone_in(zone):
+            return {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": [zone]}]}
+            ]}}}
+
+        flagged = (
+            {"nodeSelector": {"kubernetes.io/os": "linux"}},
+            {"nodeSelector": {"kubernetes.io/arch": "amd64"}},
+            {"nodeSelector": {"node.kubernetes.io/instance-type": "e2-standard-4"}},
+            {"affinity": zone_in("us-central1-a")},
+        )
+        for fields in flagged:
+            with self.subTest(fields=fields):
+                (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned])
+                self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        not_flagged = (
+            {"nodeSelector": {"kubernetes.io/os": "windows"}},
+            {"nodeSelector": {"kubernetes.io/arch": "arm64"}},
+            {"nodeSelector": {"cloud.google.com/gke-spot": "true"}},
+            {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}},
+            {"affinity": zone_in("us-central1-b")},
+        )
+        for fields in not_flagged:
+            with self.subTest(fields=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned]), [])
+        # The derived label picks the limited pool it describes, not the open one beside it.
+        gpu = {"name": "gpu", "config": {"machineType": "g2-standard-8", "spot": True,
+               "accelerators": [{"acceleratorType": "nvidia-l4"}], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        arm = {"name": "arm", "config": {"machineType": "t2a-standard-4", "kubeletConfig": {"podPidsLimit": "4096"}}}
+        for fields in (
+            {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}},
+            {"nodeSelector": {"cloud.google.com/gke-spot": "true"}},
+            {"nodeSelector": {"kubernetes.io/arch": "arm64"}},
+        ):
+            with self.subTest(pinned=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned, gpu, arm]), [])
+        # An Arm machine family is arm64: an amd64 selector does not reach an open Arm pool.
+        open_arm = {"name": "open-arm", "config": {"machineType": "c4a-standard-4"}}
+        limited_amd = {**PID_LIMITED_POOL}
+        amd64 = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"kubernetes.io/arch": "amd64"})
+        self.assertEqual(self._hits(amd64, pools=[open_arm, limited_amd]), [])
+
+    def test_the_other_derived_labels_read_their_pool_fields(self):
+        pool = {"name": "p", "locations": ["us-central1-a"], "config": {
+            "machineType": "n2-standard-8", "imageType": "COS_CONTAINERD", "preemptible": True,
+            "workloadMetadataConfig": {"mode": "GKE_METADATA"}}}
+        windows = {"name": "w", "config": {"machineType": "n2-standard-8", "imageType": "WINDOWS_LTSC_CONTAINERD"}}
+        grace = {"name": "g", "config": {"machineType": "a4x-highgpu-4g"}}
+        axion = {"name": "x", "config": {"machineType": "n4a-standard-4"}}
+        gce_metadata = {"name": "m", "config": {"machineType": "n2-standard-8",
+            "workloadMetadataConfig": {"mode": "GCE_METADATA"}}}
+        cases = (
+            ({"cloud.google.com/machine-family": "n2"}, [pool], 1),
+            ({"cloud.google.com/machine-family": "e2"}, [pool], 0),
+            ({"node.kubernetes.io/instance-type": "n2-standard-4"}, [pool], 0),
+            ({"cloud.google.com/gke-preemptible": "true"}, [pool], 1),
+            ({"cloud.google.com/gke-os-distribution": "cos"}, [pool], 1),
+            ({"cloud.google.com/gke-os-distribution": "ubuntu"}, [pool], 0),
+            ({"iam.gke.io/gke-metadata-server-enabled": "true"}, [pool], 1),
+            ({"iam.gke.io/gke-metadata-server-enabled": "true"}, [gce_metadata], 0),
+            ({"kubernetes.io/os": "windows"}, [windows], 1),
+            ({"kubernetes.io/os": "linux"}, [windows], 0),
+            ({"kubernetes.io/arch": "arm64"}, [grace], 1),
+            ({"kubernetes.io/arch": "amd64"}, [grace], 0),
+            ({"kubernetes.io/arch": "arm64"}, [axion], 1),
+            ({"kubernetes.io/arch": "amd64"}, [axion], 0),
+        )
+        for selector, pools, expected in cases:
+            with self.subTest(selector=selector, pool=pools[0]["name"]):
+                hits = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector=selector), pools=pools)
+                self.assertEqual(len(hits), expected)
+
+    def test_an_n1_custom_or_shared_core_pool_is_in_the_n1_family(self):
+        for machine in ("custom-4-8192", "f1-micro", "g1-small"):
+            pool = {"name": "n1", "config": {"machineType": machine}}
+            for family, expected in (("n1", 1), ("custom", 0)):
+                with self.subTest(machine=machine, family=family):
+                    worker = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"cloud.google.com/machine-family": family})
+                    self.assertEqual(len(self._hits(worker, pools=[pool])), expected)
+
+    def test_a_gvisor_workload_reaches_only_sandbox_pools(self):
+        sandbox = {"name": "sandbox", "config": {"machineType": "n2-standard-8", "sandboxConfig": {"type": "GVISOR"},
+            "taints": [{"key": "sandbox.gke.io/runtime", "value": "gvisor", "effect": "NO_SCHEDULE"}]}}
+        limited_sandbox = {**sandbox, "config": {**sandbox["config"], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        worker = forking_worker(PID_SUPERVISOR_COMMAND, runtimeClassName="gvisor")
+        # The open default pool is not one it can run on; its limited sandbox pool is.
+        self.assertEqual(self._hits(worker, pools=[PID_OPEN_POOL, limited_sandbox]), [])
+        (hit,) = self._hits(worker, pools=[PID_LIMITED_POOL, sandbox])
+        self.assertIn("sandbox (n2-standard-8)", hit["excerpt"])
+
+    def test_a_namespace_default_compute_class_decides_the_pools(self):
+        ns = {"kind": "Namespace", "metadata": {"name": "seeded-shapes",
+            "labels": {collect.DEFAULT_COMPUTE_CLASS_LABEL: "batch-cc"}}}
+        cc_pool = {"name": "cc", "config": {"machineType": "n2-standard-8",
+            "labels": {"cloud.google.com/compute-class": "batch-cc"},
+            "taints": [{"key": "cloud.google.com/compute-class", "value": "batch-cc", "effect": "NO_SCHEDULE"}]}}
+        limited_cc = {**cc_pool, "config": {**cc_pool["config"], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        worker = forking_worker(PID_SUPERVISOR_COMMAND)
+        # Its pods land on the class's pool, not the open default pool.
+        self.assertEqual(self._hits(ns, worker, pools=[PID_OPEN_POOL, limited_cc]), [])
+        (hit,) = self._hits(ns, worker, pools=[PID_LIMITED_POOL, cc_pool])
+        self.assertIn("cc (n2-standard-8)", hit["excerpt"])
+
+    def test_a_selector_key_the_listing_does_not_decide_names_nothing(self):
+        not_in = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "example.com/rack", "operator": "NotIn", "values": ["r1"]}]}
+        ]}}}
+        for fields in (
+            {"nodeSelector": {"cloud.google.com/compute-class": "batch"}},
+            {"nodeSelector": {"example.com/rack": "r1"}},
+            # Absent from every pool listing, NotIn would match every pool; the key is not decided.
+            {"affinity": not_in},
+            # The scheduling helpers read neither, so a pin by field or by Gt/Lt leaves the pools unknown.
+            {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["node-1"]}]}]}}}},
+            {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "Gt", "values": ["1"]}]}]}}}},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields)), [])
+
+    def test_a_tolerated_taint_brings_its_pool_in(self):
+        pools = [PID_LIMITED_POOL, PID_TAINTED_POOL]
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, tolerations=[{"operator": "Exists"}]), pools=pools)
+        self.assertIn("batch (n2-standard-8)", hit["excerpt"])
+        self.assertNotIn("limited", hit["excerpt"])
+
+    def test_with_no_selector_every_untainted_pool_is_read_and_tainted_ones_are_not(self):
+        self.assertEqual(
+            self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[PID_LIMITED_POOL, PID_TAINTED_POOL]),
+            [],
+        )
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[PID_OPEN_POOL, PID_LIMITED_POOL, PID_TAINTED_POOL])
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertNotIn("batch", hit["excerpt"])
+        two_open = [PID_OPEN_POOL, {"name": "spare", "config": {}}]
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=two_open)
+        self.assertIn("default-pool (e2-standard-4), spare (machine type not listed)", hit["excerpt"])
+
+    def test_no_pool_read_names_nothing(self):
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[]), [])
+
+
+class TestPidExhaustionCollection(unittest.TestCase):
+    """The pool read behind §3.35: taken from the discovery listing or `node-pools list`,
+    not applicable on Autopilot, not evaluated when the read fails."""
+
+    SLUG = "pid-exhaustion"
+    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
+
+    def collect(self, pools_reply, cluster=None):
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.1)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(forking_worker(PID_SUPERVISOR_COMMAND))), "", 0.2)
+            if argv[:3] == ["gcloud", "container", "node-pools"] and "list" in argv:
+                return pools_reply(argv)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            return collect.collect_cluster(cluster or self.CLUSTER, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+
+    def candidates(self, result):
+        return [c for c in result.get("candidates") or [] if c["check"] == self.SLUG]
+
+    def test_an_open_pool_from_node_pools_list_yields_one_minor_candidate(self):
+        result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01))
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        (found,) = self.candidates(result)
+        self.assertEqual((found["object"], found["severity"]), ("Deployment/multi-process-worker", "minor"))
+        self.assertEqual(found["impact"], collect._IMPACT_PID_EXHAUSTION)
+        self.assertIs(found["impact_authoritative"], True)
+        # The record names the pool read that decided the check, after the workload dump.
+        command = next(c["command"] for c in result["commands"] if c["check"] == self.SLUG)
+        dump = next(c["command"] for c in result["commands"] if c["check"] == "no-requests")
+        self.assertTrue(command.startswith(dump + "; gcloud container node-pools list"), command)
+
+    def test_the_listing_pools_are_used_without_a_read_of_their_own(self):
+        cluster = {**self.CLUSTER, "listing_argv": ["gcloud", "container", "clusters", "list"], "listed_node_pools": [PID_LIMITED_POOL]}
+        refused = lambda argv: self.fail(f"read node pools again: {argv}")  # noqa: E731
+        self.assertEqual(self.candidates(self.collect(refused, cluster=cluster)), [])
+
+    def test_a_failed_pool_read_leaves_this_check_not_evaluated(self):
+        result = self.collect(lambda argv: Run(argv, 1, "", "PERMISSION_DENIED", 0.01))
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+        self.assertIn("node-pools list", reasons[self.SLUG])
+        self.assertTrue(reasons[self.SLUG].startswith(collect.UNDETERMINED_PREFIX))
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
+
+    def test_a_missing_readiness_predicate_leaves_this_check_not_evaluated(self):
+        with patch.object(collect, "_group_oom_kill_rule", side_effect=ImportError("no module")):
+            result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01))
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+        self.assertIn("readiness_rules.group_oom_kill", reasons[self.SLUG])
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
+
+    def test_autopilot_is_not_applicable(self):
+        result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01), cluster={**self.CLUSTER, "autopilot": True})
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_not_applicable") or []}
+        self.assertEqual(reasons[self.SLUG], collect.PID_EXHAUSTION_AUTOPILOT_NA_REASON)
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
 
 
 if __name__ == "__main__":

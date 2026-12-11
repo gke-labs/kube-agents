@@ -65,13 +65,16 @@ func TestARefusedToolGrantLogsItsOwnMessage(t *testing.T) {
 			wantErr: "no-such-harness",
 		},
 		{
-			name:    "core-agent without its isolation consent",
-			env:     with(map[string]string{lib.EnvHarnessUnisolated: ""}),
+			// core-agent needs no waiver since #6710; antigravity still does.
+			name:    "antigravity without its isolation consent",
+			env:     map[string]string{lib.EnvHarness: "antigravity", "A2A_HARNESS_PATH": "/bin/agy"},
 			wantMsg: "the worker's harness is not one it can run",
 			wantErr: "runs without its isolation",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			was := activeHarness
+			t.Cleanup(func() { activeHarness = was })
 			t.Setenv("TASK_ID", "task-grant-log")
 			t.Setenv("PROFILE", "chat")
 			t.Setenv("NATS_URL", "nats://127.0.0.1:1")
