@@ -341,13 +341,15 @@ holds each tool with a newer patch release; remove the part of a tool that must 
 leeway and gcloud stay a bump by hand. kubectl has a copy in each Dockerfile that installs it, and a
 version change measures its cost table again. The Go that compiles yq is not a tool pin: it is the
 Go builder image (`GOLANG_VERSION`), and `YQ_MIN_GO_VERSION` in the Dockerfile is the lowest Go the
-build accepts. Raise that floor, and `_GO_FLOOR` in `tests/test_sandbox_yq_from_source.py`, when a
-later Go patch corrects a finding that a scanner reports for yq. Check first that the mirror the
-presubmit build pulls `golang` from has that patch: a floating tag there can trail Docker Hub, and
-the build fails until it has. A kubectl bump also moves `KUBERNETES_TAR_SHA256` in
-each Dockerfile that has it: the sha256 of the `kubernetes.tar.gz` of that version, from the
-`.sha256` file beside it on `dl.k8s.io`. The build takes the license texts of kubectl from that
-archive.
+build accepts. The builder tag names a Go patch, so the images do not take a new Go patch by
+themselves. On each Go patch release, move the `toolchain` line of every `go.mod`, the `golang` tag
+of `images.json` and each `GOLANG_VERSION` default together in one change;
+`tests/test_go_toolchain_floor.py` fails when they name different patches. Check first that the
+mirror the presubmit build pulls `golang` from has that tag. Raise the floor, and `_GO_FLOOR` in
+`tests/test_sandbox_yq_from_source.py`, in the same change when the patch corrects a finding that a
+scanner reports for yq. A kubectl bump also moves `KUBERNETES_TAR_SHA256` in each Dockerfile that
+has it: the sha256 of the `kubernetes.tar.gz` of that version, from the `.sha256` file beside it on
+`dl.k8s.io`. The build takes the license texts of kubectl from that archive.
 
 **New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
 runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.

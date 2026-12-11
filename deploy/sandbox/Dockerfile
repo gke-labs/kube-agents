@@ -31,7 +31,7 @@
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine
 # `base` is the start of the image: the python base and the apt layer. The
 # image itself continues from it at the last FROM of this file; the yq-source
 # stage branches off it for its curl and ships nothing.
@@ -143,13 +143,15 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS yq-builder
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
-# The lowest Go that may build yq: the first 1.27 patch with the correction
-# for CVE-2026-97040. GOLANG_VERSION names a minor, so Docker Hub gives its
-# newest patch, but a mirrored copy of the builder stays at the patch it was
-# copied at. The build fails on a binary from an older Go; the answer is a
-# fresh mirror copy or a GOLANG_VERSION that names a patch at or above this.
+# The lowest Go that may build yq: the first 1.27 patch with the corrections
+# for CVE-2026-97050 (encoding/json) and the mime and net/http findings of the
+# same release; 1.27.4 was the floor for CVE-2026-97040. GOLANG_VERSION names
+# this patch by default, but a build can pass another tag, and a mirrored copy
+# of a tag that names a minor stays at the patch it was copied at. The build
+# fails on a binary from an older Go; the answer is a fresh mirror copy or a
+# GOLANG_VERSION that names a patch at or above this.
 # Raise it when a later Go patch corrects a CVE that a scanner reports for yq.
-ARG YQ_MIN_GO_VERSION=1.27.4
+ARG YQ_MIN_GO_VERSION=1.27.5
 COPY --from=yq-source /src/yq /src/yq
 WORKDIR /src/yq
 # CGO_ENABLED=0 and `-s -w` are the flags of upstream's release build
