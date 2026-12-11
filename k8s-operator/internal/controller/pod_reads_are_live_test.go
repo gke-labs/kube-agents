@@ -181,6 +181,7 @@ func TestThePluginFailureScanReadsPodsLive(t *testing.T) {
 		Spec:       agentv1alpha1.AgentPluginSpec{Image: "example.com/demo:v1"},
 	}
 	pod := gatewayPodWaiting(agent, platformAgentContainerName, reasonPodInitializing)
+	pod.Spec.InitContainers = operatorStagingPodSpec(plugin).InitContainers
 	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
 		Name:  buildPluginStagingContainerName(plugin.Name),
 		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},

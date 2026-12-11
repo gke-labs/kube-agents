@@ -272,6 +272,11 @@ type TriggerRun struct {
 	// the field existed, which have no Request either and are not
 	// published again.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
+	// Delivery is the first submission's delivery, pinned like Trigger: a
+	// pending run is published again with it, whatever delivery the retry
+	// carries. Nil on runs recorded before the field existed, whose retry
+	// takes ingress's delivery checks and publishes its own.
+	Delivery *lib.ScheduleDelivery `json:"delivery,omitempty"`
 	// Request is what the first submission asked for, and the route its
 	// grant was minted for, pinned like Trigger: a pending run is published
 	// again with them, so the task, and the record that holds its children

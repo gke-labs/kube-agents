@@ -4787,10 +4787,71 @@
         return `$${v.toFixed(2)}`;
       }
 
+      // linkLabelMisnamesHost: whether a link's label (escaped text) names an
+      // http(s) URL whose host isn't the target's (escaped href), the check the
+      // chat renderers make (a2a/lib/chattext, LinkLabelMisnamesHost) so a
+      // label can't show one host and open another. Emphasis marks and format
+      // characters are dropped first; an unreadable target counts as a
+      // mismatch when the label names any URL.
+      function linkLabelMisnamesHost(label, href) {
+        const claims = label.replace(/[*_`\p{Cf}]/gu, "").match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
+        if (!claims) return false;
+        let dest;
+        try {
+          dest = new URL(href.replace(/&amp;/g, "&")).hostname.toLowerCase();
+        } catch {
+          return true;
+        }
+        return claims.some((claim) => {
+          // Trailing sentence punctuation trimmed by hand: a regex anchored at
+          // the end backtracks over every run, quadratic on a long one.
+          let hostPort = claim.slice(claim.indexOf("://") + 3);
+          let end = hostPort.length;
+          while (end > 0 && ".,;!".includes(hostPort[end - 1])) end--;
+          hostPort = hostPort.slice(0, end);
+          // A claim with user info (user@host) never equals a target's
+          // hostname, so it counts as another host, as the Go check rules.
+          if (hostPort === "") return true;
+          return hostPort.replace(/:\d+$/, "").toLowerCase() !== dest;
+        });
+      }
+
       // Inline formatting for text outside code fences, including @mention pills.
+      // Code spans are set aside first, so a link or a pill written inside
+      // backticks stays literal, and put back last. A markdown link becomes an
+      // anchor only for an http(s) URL, so a javascript: or data: target stays
+      // text; the label and URL are already escaped, so a quote cannot leave
+      // the href. Each anchor is set aside too, so a link inside bold is bold
+      // (#8867) while a ** or a pill rule cannot reach into its URL or label.
+      // The two placeholder characters are dropped from the input first. A
+      // label is bold where it closes a ** pair inside itself, and a link whose
+      // label names an http(s) host other than its target's stays text, as the
+      // Slack and Google Chat renderers leave it (linkLabelMisnamesHost).
+      // The URL may hold one level of balanced parentheses, as the gateway's
+      // link patterns allow (chatLinkURLPattern), and a label never takes in
+      // an earlier [ on the line.
       function renderInline(text) {
-        let html = escapeHtml(text);
-        html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+        let html = escapeHtml(String(text).replace(/[\u0000\u0001]/g, ""));
+        const codeSpans = [];
+        html = html.replace(/`([^`\n]+)`/g, (m0, code) => {
+          codeSpans.push(code);
+          return `\u0000${codeSpans.length - 1}\u0000`;
+        });
+        const anchors = [];
+        html = html.replace(
+          /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/g,
+          (m0, label, href) => {
+            // The check reads the label as written: a code span in it is put
+            // back first, so a URL in backticks is a claim like any other.
+            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+            if (linkLabelMisnamesHost(written, href)) return m0;
+            const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+            anchors.push(
+              `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
+            );
+            return `\u0001${anchors.length - 1}\u0001`;
+          },
+        );
         html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
         html = html.replace(
           /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
@@ -4805,6 +4866,11 @@
             Object.hasOwn(SKILL_BY_NAME, name) || skillUsage.has(name)
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
+        );
+        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        html = html.replace(
+          /\u0000(\d+)\u0000/g,
+          (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
         );
         return html
           .split(/\n{2,}/)
@@ -7122,9 +7188,44 @@
           desc: "JobSet restarts, checkpoint resumption and interruption root causes.",
         },
         {
+          name: "gke-ai-troubleshooting-node-unresponsive-timeout",
+          cat: "ai",
+          desc: "Unresponsive GKE nodes in NodeStatusUnknown (heartbeat timeout) and serial console triage.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-mxla-hang",
+          cat: "ai",
+          desc: "Multi-slice TPU Megascale XLA (MXLA) hangs, FINGERPRINT_MISMATCH, and ML Diagnostics triage.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-partition-overlap",
+          cat: "ai",
+          desc: "TPU dynamic slice creation failures caused by partition overlap conflicts.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-performance-degradation",
+          cat: "ai",
+          desc: "TPU training performance degradation, HBM saturation, and ML Diagnostics workload monitoring.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-reservation-stockout",
+          cat: "ai",
+          desc: "GKE TPU reservation stockouts (ZONE_RESOURCE_POOL_EXHAUSTED) and orphaned pool detection.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
+          cat: "ai",
+          desc: "GKE dynamic TPU slice MIGs stuck updating (isStable: false) with capacity or quota errors.",
+        },
+        {
           name: "gke-ai-troubleshooting-tpu-vbar-oom",
           cat: "ai",
           desc: "TPU VBAR out-of-memory diagnosis.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-vm-repair-stuck",
+          cat: "ai",
+          desc: "TPU VMs stuck in Compute Engine REPAIRING state after host errors.",
         },
         {
           name: "cluster-agent-lifecycle",

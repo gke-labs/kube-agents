@@ -569,7 +569,8 @@ those). It's never shared with dev installs or customer installs, because the sa
 details about our test clusters.
 
 **The proxy has to remove secrets itself.** It sees every request before anything is cleaned up.
-LiteLLM does have a redaction plugin, but it's off by default and CI doesn't turn it on. So before
+LiteLLM does have a redaction plugin, on by default since #8467, but it masks credential patterns
+and e-mail addresses only, and rewrites only the request. So before
 the proxy stores anything, it runs the same cleanup that `worker_trajectory.py` already uses (the
 install's `AuditRedactor`, then the rules in `worker_transcript.py`). That cleanup already runs on the
 full tool output in today's eval records, but only the first 2,000 characters of each result are
@@ -914,7 +915,10 @@ before stage 3 of the rollout (turning replay on):
   original run. So the eval record's token numbers, and rung 3's check that the run really called a
   model, both act as if the model was called. To show real savings per run, we match the proxy's log
   to runs the same way as above (card and task IDs) and add the replayed-token count to each run's
-  record afterwards.
+  record afterwards. Done for record and replay runs: each one's record carries its served and live
+  prompt tokens, matched by cards, then the `eval_run` tag, then the conversation, or says why it
+  has none; a shadow-mode run gets no counts
+  ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#in-ci)).
 
 ## Rollout
 

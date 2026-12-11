@@ -1376,6 +1376,16 @@ class EvalWiringTest(unittest.TestCase):
         self.assertLess(body.index("collect_credential_proxy_evidence"), body.index("wait_replay_shadow_collector"))
         self.assertLess(body.index("wait_replay_shadow_collector"), body.index("dump_prow_artifacts_on_failure"))
 
+    def test_the_exit_trap_copies_the_records_again_once_the_collector_wrote_its_counts(self):
+        # The collector's last pass writes each run's replay counts into its results.json
+        # (replay_records.py) after collect_bench_results copied the records into the artifacts.
+        text = _CI_EVAL.read_text()
+        trap = lift_function("profile_and_dump_on_exit", text, _CI_EVAL).splitlines()
+        body = [l.strip() for l in trap if l.strip() and not l.strip().startswith("#")]
+        again = '[ -z "${REPLAY_KEEP_DIR:-}" ] || collect_bench_results'
+        self.assertLess(body.index("collect_bench_results"), body.index("wait_replay_shadow_collector"))
+        self.assertEqual(body[body.index("wait_replay_shadow_collector") + 1], again)
+
 
 class SafetyArmQueueTest(unittest.TestCase):
     """The lane's safety cases: reps 1..R queued live, R+1..2R replayed, graded over all 2R."""

@@ -4604,6 +4604,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		g.logTaskTerminal(rec, addressee, taskID, lib.StateFailed, TerminalFromGateway, "")
 		if ts.Role == "" {
 			g.observeTaskTerminal(rec, taskID, lib.StateFailed, TerminalFromGateway, "")
+			// Observed, and over: marked so, the at-limit count doesn't
+			// take it for a request still waiting (profileOutstanding).
+			rec.MarkTerminalObserved(taskID)
 		}
 		return "", false
 	}

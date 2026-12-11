@@ -973,7 +973,12 @@ trigger. A child below a scheduled run, at any depth, goes only to a profile who
 child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A script
 run (a scheduled run whose bound trigger names a script, which its record entry notes at submit) may ask for a script child
 (#8282): an entry naming a script, with no text. The gateway refuses one from any other task (`delegation.script-parent`)
-and one whose script the child profile's card doesn't list (`delegation.unknown-script`). Every rule above applies to it
+and one whose script the child profile's card doesn't list (`delegation.unknown-script`). It also refuses one whose
+target names no cluster (`delegation.script-target`), since the dispatcher runs a child script only on a cluster. The
+dispatcher also needs its Job runner and a Job template at `read`, which the card doesn't show. When the install runs Job
+mode, the operator renders a template at each live tier with an identity of a profile it admits, unless the profile's
+worker would never schedule, so the gateway
+keeps listing such scripts and the dispatcher's refusal names Job mode when it can't run one. Every rule above applies to it
 as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
 takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
@@ -2987,6 +2992,24 @@ verified ask that is not a gateway command, with today's title rules: the ask up
 question, sanitised. That state is process
 memory too, so after a restart the next verified ask in a thread may title it again. `assistant_thread_started`, and `app_home_opened` on the Messages tab, get today's
 three suggested prompts. `agent_session_stopped` is the Stop button, above.
+
+**A choice the gateway answers (#8959).** A choice marked `gateway` (`chatmsg.Choice.Gateway`)
+is one whose answer the gateway owns, such as a confirm only the asker may give. On every
+adapter its button says so: Slack's action id is `kage.gchoice.<n>`, Google Chat's click carries
+the parameter `gateway=1`, and Teams' press data carries `gateway: true`. The adapter also
+records the message as the gateway's when it lays it out, so a press on it whose mark was
+stripped is the gateway's too, while the adapter remembers the message. A press on it is the
+presser's message and nothing more. The adapter admits and deduplicates it as any press (a
+Google Chat click with no event time, which the dedupe can't key, is dropped), and then claims
+nothing, so the next press is a turn too. Whatever the verdict, it writes no answered line and
+keeps the buttons. The message is no open question, so a typed reply doesn't answer it, and
+laying a message out as the gateway's forgets any line drawn on it before. The gateway settles
+the message itself, by editing it, which also leaves Slack no redraw to race the gateway's
+edit. The mark rides in the button, so any press can carry it,
+and it is never authority. It only sends the press to the gateway as the presser's text, where
+the gateway's own checks decide: who may answer, a prompt still open, a reply it recognises.
+A message's choices are all the gateway's or none (`chatmsg.GatewayOwned`), so a mixed one
+isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message.
 
 **Every armed backend in one gateway process.** Config lists the armed backends
 (`Backends()`: gchat, slack, teams and discord, in that order) and refuses only half a Slack

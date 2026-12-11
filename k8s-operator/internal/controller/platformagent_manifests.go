@@ -38,8 +38,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
@@ -2755,7 +2757,7 @@ func hasCustomRWOStorage(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent.Spec.Deployment == nil {
 		return false
 	}
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range renderedStorages(agent) {
 		if isRWOStorage(storage) {
 			return true
 		}
@@ -2797,11 +2799,8 @@ func buildCustomPVCInstance(name, namespace string, accessModes []corev1.Persist
 
 // buildRWOVolumeClaimTemplates generates VolumeClaimTemplates for RWO custom storage specs in a StatefulSet
 func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.PersistentVolumeClaim {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil
-	}
 	var vcts []corev1.PersistentVolumeClaim
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range renderedStorages(agent) {
 		if isRWOStorage(storage) {
 			accessModes := storage.AccessModes
 			if len(accessModes) == 0 {
@@ -2817,7 +2816,7 @@ func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.P
 			}
 			vcts = append(vcts, corev1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: storage.Name + "-vol",
+					Name: StorageVolumeName(storage.Name),
 				},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					AccessModes:      accessModes,
@@ -2836,15 +2835,16 @@ func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.P
 
 // buildCustomPVCs generates PVC manifests for custom storage definitions specified in DeploymentSpec.Storages
 func buildCustomPVCs(agent *agentv1alpha1.PlatformAgent) ([]*corev1.PersistentVolumeClaim, error) {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil, nil
-	}
 	useSts := useStatefulSet(agent)
 	var pvcList []*corev1.PersistentVolumeClaim
-	for _, storage := range agent.Spec.Deployment.Storages {
-		if storage.Name == "" {
-			return nil, fmt.Errorf("storage name cannot be empty")
-		}
+	// A storage the render leaves out gets no claim either: its volume is not
+	// rendered. That covers a storage naming a claim the operator or the chart
+	// manages for another component (platformagent_managed_claims.go), and one
+	// StorageDropped names, where a name that is no valid volume name may be no
+	// valid claim name (a '.' is, an upper-case letter is not). An empty name is
+	// one of those ("-vol" starts with '-'), so it is dropped and reported
+	// under VolumesDropped rather than failing the reconcile here.
+	for _, storage := range renderedStorages(agent) {
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}
@@ -2872,7 +2872,7 @@ func buildCustomStorageVolumeMounts(storages []agentv1alpha1.StorageSpec) []core
 	for _, storage := range storages {
 		if storage.MountPath != "" {
 			mounts = append(mounts, corev1.VolumeMount{
-				Name:      storage.Name + "-vol",
+				Name:      StorageVolumeName(storage.Name),
 				MountPath: storage.MountPath,
 				SubPath:   storage.SubPath,
 				ReadOnly:  storage.ReadOnly,
@@ -2882,20 +2882,18 @@ func buildCustomStorageVolumeMounts(storages []agentv1alpha1.StorageSpec) []core
 	return mounts
 }
 
-// buildCustomStorageVolumes generates Pod Volumes for custom storage specs
-func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil
-	}
+// buildCustomStorageVolumes generates Pod Volumes for custom storage specs,
+// without the storages podStorages leaves out.
+func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) []corev1.Volume {
 	useSts := useStatefulSet(agent)
 	var vols []corev1.Volume
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range podStorages(agent, pv) {
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}
 		claimName := storage.Name
 		vols = append(vols, corev1.Volume{
-			Name: storage.Name + "-vol",
+			Name: StorageVolumeName(storage.Name),
 			VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 					ClaimName: claimName,
@@ -3147,12 +3145,40 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// spec.deployment, which is the same answer the scan would give. See
 	// hostPathVolumes for why the webhook's refusal is not enough on its own,
 	// and why the mounts have to go with the volume.
+	//
+	// A volume under an attached plugin's volume name goes the same way, with
+	// every mount naming it: the plugin keeps its volume, and a mount left
+	// behind would land on the plugin's (#9034, platformagent_plugin_volume_names.go).
+	// So does a volume source naming a claim the operator or the chart manages
+	// for another component, with every mount naming its volume
+	// (platformagent_managed_claims.go), and the volume of a storage left out
+	// for an invalid name (storageDroppedVolumeNames): the CR's mounts of it
+	// go, since no volume of that name is rendered.
 	droppedVolumes := hostPathVolumeNames(agent)
+	attachedPluginVols := attachedPluginVolumes(agentPlugins)
+	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVols)
+	managed := managedClaimVolumeNames(agent)
+	invalidStorages := storageDroppedVolumeNames(agent)
+	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 {
+		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages))
+		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages} {
+			for name := range set {
+				merged[name] = true
+			}
+		}
+		droppedVolumes = merged
+	}
+	dropUserVolume := func(v corev1.Volume) bool { return pluginCollisions[v.Name] || managedClaimVolume(agent, v) }
 	if agent.Spec.Deployment != nil {
-		initContainers = stripContainerMountsNamed(agent.Spec.Deployment.InitContainers, droppedVolumes)
-		sidecars = stripContainerMountsNamed(agent.Spec.Deployment.Sidecars, droppedVolumes)
-		sidecarVolumes = stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes)
-		extraVolumes = stripHostPathVolumes(agent.Spec.Deployment.ExtraVolumes)
+		// A CR container under one of the operator's container names is two
+		// containers of one name, which the API server refuses: the operator's
+		// keeps the name, and the CR's is left out before anything else reads
+		// it (#9120, platformagent_operator_container_names.go).
+		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
+		initContainers = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
+		sidecars = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
+		sidecarVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes), dropUserVolume)
+		extraVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.ExtraVolumes), dropUserVolume)
 		podAnnotations = agent.Spec.Deployment.PodAnnotations
 	}
 	// The watchers' broker token belongs to agent-api-auth alone, in either
@@ -3506,10 +3532,16 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// operator never renders it, the client prefers it over the projected
 		// path with no fallback, and a plugin that set it would choose which
 		// file this container presents as its bearer token.
+		//
+		// A2A_CURATOR_ENABLED (a2aCuratorAgentEnvVar) is the operator's signal
+		// that the curator is rendered, and the agent's curator grants with it.
+		// A plugin that set it would turn the scan gate's curator calls on where
+		// the bus refuses them (#9190). It is not in SensitiveEnvVars: it grants
+		// nothing, and a CR entry never reaches this container.
 		kept := extEnvs[:0]
 		for _, e := range extEnvs {
 			if e.Name == "NATS_URL" || e.Name == a2aNATSCAFileEnv || e.Name == a2aNATSTLSServerNameEnv || e.Name == a2aBusUserEnv ||
-				e.Name == a2aBusTokenFileEnv ||
+				e.Name == a2aBusTokenFileEnv || e.Name == a2aCuratorAgentEnvVar ||
 				e.Name == "NATS_USER" || e.Name == "NATS_PASSWORD" {
 				continue
 			}
@@ -3757,6 +3789,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 			Value: a2aAgentBusUser,
 		},
 	)
+	// Present only when the curator is rendered, as the agent identity's curator grants are.
+	envVars = append(envVars, a2aCuratorAgentEnv()...)
 	if len(opts.enabledProfiles) > 0 {
 		envVars = append(envVars, corev1.EnvVar{
 			Name:  enabledProfilesEnvVar,
@@ -3976,7 +4010,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 			})
 		}
 	}
-	volumes = append(volumes, buildCustomStorageVolumes(agent)...)
+	volumes = append(volumes, buildCustomStorageVolumes(agent, attachedPluginVols)...)
 	// The credential runtime's volumes go with it into its own Pod. The
 	// event-watcher pair stays, because buildAgentAPIAuthSidecar still hosts the
 	// watcher here, and so does the token the agent presents across the network.
@@ -4385,7 +4419,7 @@ func buildSandboxCredentialCleanup(image string, pullPolicy corev1.PullPolicy, m
 		script += "\n" + sandboxCleanupPluginsDirScript
 	}
 	return corev1.Container{
-		Name:            "sandbox-credential-cleanup",
+		Name:            sandboxCredentialCleanupContainerName,
 		Image:           image,
 		ImagePullPolicy: pullPolicy,
 		Command:         []string{"sh", "-ec"},
@@ -5502,7 +5536,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// choose whose task credentials the broker trusts, and so which
 		// cluster a profile task's calls are confined to; one that could set
 		// the lifetime would choose how long a credential lives. The map's
-		// hash rolls the broker on a binding, and is reserved with it.
+		// hash, rendered on a broker in rollout fallback, rolls it on a
+		// binding and pins the file, and is reserved with it.
 		credentialProxyProfileAudienceEnvVar,
 		credentialProxyProfileIdentitiesEnvVar,
 		credentialProxyProfileIdentitiesFileEnvVar,
@@ -6129,9 +6164,10 @@ func agentAPIProbe(periodSeconds, failureThreshold, timeoutSeconds int32) *corev
 }
 
 // buildBaseContainers generates the base containers for PlatformAgent.
-// droppedVolumes is the set of hostPath volume names the render is leaving out
-// of the Pod, from the caller, which needs it for the CR's own containers
-// anyway; see hostPathVolumeNames.
+// droppedVolumes is the set of hostPath, managed-claim and plugin-colliding
+// volume names the render is leaving out of the Pod, from the caller, which
+// needs it for the CR's own containers anyway; see hostPathVolumeNames,
+// managedClaimVolumeNames and pluginVolumeCollisions.
 func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVars []corev1.EnvVar, agentPlugins []*agentv1alpha1.AgentPlugin, isImageVolumeSupported bool, droppedVolumes map[string]bool) []corev1.Container {
 	homeDir := defaultAgentHome
 	if agent.Spec.Harness != nil && agent.Spec.Harness.Hermes != nil && agent.Spec.Harness.Hermes.AgentHome != "" {
@@ -6149,7 +6185,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		// mount at /tmp that the render is about to drop does not also take
 		// the tmp-scratch emptyDir with it.
 		extraVolumeMounts = stripVolumeMountsNamed(agent.Spec.Deployment.ExtraVolumeMounts, droppedVolumes)
-		storages = agent.Spec.Deployment.Storages
+		// Without the storages the render leaves out (podStorages), whose
+		// volume is not rendered either.
+		storages = podStorages(agent, attachedPluginVolumes(agentPlugins))
 	}
 	// The fifth user-authored mount surface, and the one the A5 reservation
 	// missed. buildPodTemplateSpec strips the bus token out of sidecars,
@@ -6463,7 +6501,7 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		// `hermes dashboard`, but only by accident of the word `gateway` being absent —
 		// which is how the leader-election gateway used to be excluded too.
 		containers = append(containers, corev1.Container{
-			Name:            "platform-agent-dashboard",
+			Name:            dashboardContainerName,
 			Image:           image,
 			ImagePullPolicy: pullPolicy,
 			Args:            []string{"hermes", "dashboard"},
@@ -6548,7 +6586,7 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	}
 
 	containers = append(containers, corev1.Container{
-		Name:  "fluent-bit",
+		Name:  fluentBitContainerName,
 		Image: fluentBitImage(),
 		Args: []string{
 			"-c",
@@ -7597,6 +7635,58 @@ func credentialProxyNetworkPolicyWithOperatorPeer(agent *agentv1alpha1.PlatformA
 	return np
 }
 
+// agentAPIPort is the agent-api-auth listener the agent's Service targets
+// (proxy-api): the door in front of the harness's API, which itself binds
+// loopback only and so takes no pod-network traffic.
+const agentAPIPort = 8643
+
+// webConsolePodName is the app.kubernetes.io/name label the chart's web
+// console pods carry (charts/kube-agents/templates/web-console.yaml): the one
+// pod in the namespace that calls the agent API on the pod network.
+const webConsolePodName = "web-console"
+
+// agentAPIIngressRule admits the agent API door, port agentAPIPort, from the
+// pods that call it on the pod network and from no other (#4235): the web
+// console's, and the pods each spec.networkPolicy.agentAPIClients entry
+// names, in the agent's namespace. Every other caller reaches the door over
+// loopback, kubectl port-forward or kubectl exec, which the policy never
+// sees, and the kubelet's probe of it is node-to-pod traffic, which a
+// NetworkPolicy does not refuse. A peer only lets a connection through: the
+// door still checks the agent API key.
+func agentAPIIngressRule(agent *agentv1alpha1.PlatformAgent) networkingv1.NetworkPolicyIngressRule {
+	tcp := corev1.ProtocolTCP
+	peers := []networkingv1.NetworkPolicyPeer{{
+		PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": webConsolePodName}},
+	}}
+	if np := agent.Spec.NetworkPolicy; np != nil {
+		for i, c := range np.AgentAPIClients {
+			if len(c.PodLabels) == 0 {
+				continue
+			}
+			// A label the API server refuses would fail the whole policy's
+			// apply, leaving the previous (possibly every-pod) policy in
+			// place and stopping the reconcile there. Drop the entry instead,
+			// and say so.
+			if errs := metav1validation.ValidateLabels(c.PodLabels, field.NewPath("spec", "networkPolicy", "agentAPIClients").Index(i).Child("podLabels")); len(errs) > 0 {
+				manifestsLog.Info("dropping an agentAPIClients entry the API server would refuse", "agent", agent.Name, "namespace", agent.Namespace, "error", errs.ToAggregate().Error())
+				continue
+			}
+			labels := make(map[string]string, len(c.PodLabels))
+			for k, v := range c.PodLabels {
+				labels[k] = v
+			}
+			peers = append(peers, networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: labels}})
+		}
+	}
+	return networkingv1.NetworkPolicyIngressRule{
+		From: peers,
+		Ports: []networkingv1.NetworkPolicyPort{{
+			Protocol: &tcp,
+			Port:     ptr.To(intstr.FromInt32(agentAPIPort)),
+		}},
+	}
+}
+
 func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, profile netpolProfile, fqdnEnabled bool, otlpEndpoint string, otlpDisabled bool) *networkingv1.NetworkPolicy {
 	udp := corev1.ProtocolUDP
 	tcp := corev1.ProtocolTCP
@@ -7611,37 +7701,7 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 		apiPeers = formatCIDRPeers([]string{"10.96.0.1"}, true)
 	}
 
-	ingressRules := []networkingv1.NetworkPolicyIngressRule{
-		{
-			From: []networkingv1.NetworkPolicyPeer{
-				{
-					PodSelector: &metav1.LabelSelector{},
-				},
-			},
-			Ports: []networkingv1.NetworkPolicyPort{
-				{
-					Protocol: &tcp,
-					Port:     ptr.To(intstr.FromInt32(8642)),
-				},
-				{
-					Protocol: &tcp,
-					Port:     ptr.To(intstr.FromInt32(8643)),
-				},
-			},
-		},
-	}
-
-	if isDashboardEnabled(agent) {
-		// Kept in step with the Service port rather than because pod-network
-		// traffic reaches the dashboard — it does not, the listener is loopback
-		// (see dashboardPort). Removing the rule would make the policy the reason
-		// a future non-loopback bind fails, which is not the failure to leave
-		// behind.
-		ingressRules[0].Ports = append(ingressRules[0].Ports, networkingv1.NetworkPolicyPort{
-			Protocol: &tcp,
-			Port:     ptr.To(intstr.FromInt32(dashboardPort)),
-		})
-	}
+	ingressRules := []networkingv1.NetworkPolicyIngressRule{agentAPIIngressRule(agent)}
 
 	// The audit-report store listener on agent-api-auth: the broker's pods
 	// alone, to its port (auditReportStoreIngressRule). Here rather than in a
@@ -7689,6 +7749,21 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 	})
 	if rule, ok := operatorMetricsIngressRule(profile.OperatorNamespace, chatMetricsPort); ok {
 		ingressRules = append(ingressRules, rule)
+	}
+
+	if isDashboardEnabled(agent) {
+		// Kept in step with the Service port rather than because pod-network
+		// traffic reaches the dashboard — it does not, the listener is loopback
+		// (see dashboardPort). Removing the rule would make the policy the reason
+		// a future non-loopback bind fails, which is not the failure to leave
+		// behind. Last, so the rules before it keep their places.
+		ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
+			From: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
+			Ports: []networkingv1.NetworkPolicyPort{{
+				Protocol: &tcp,
+				Port:     ptr.To(intstr.FromInt32(dashboardPort)),
+			}},
+		})
 	}
 
 	dnsPeers := clusterDNSPeers(dnsIPs)

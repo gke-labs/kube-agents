@@ -773,3 +773,116 @@ func TestSlackSessionsClientCallsTheJSONAPI(t *testing.T) {
 		t.Errorf("requests = %q, want first %q", seen, want)
 	}
 }
+
+// A gateway-owned choice (chatmsg.Choice.Gateway, #8959) draws a
+// <prefix>.gchoice.<n> button, and a press on it is the presser's message
+// and nothing more. Nothing is claimed, so a bystander's press and then the
+// asker's both reach the gateway. Nothing is redrawn whatever the verdict,
+// so the adapter can neither settle the prompt on a bystander's press nor
+// overwrite the gateway's own edit. A typed reply isn't read as its answer.
+// The action id rides in the payload, so it is no authority: a forged one
+// only sends the press to the gateway as text.
+func TestSlackGatewayOwnedPressPassesThroughUnclaimed(t *testing.T) {
+	api := &fakeSlackAPI{}
+	a, _ := newUXSlackAdapter(api)
+	conv := "slack:C1/40.0"
+	prompt := OutMessage{Text: "Start a fresh conversation?", Chat: &chatmsg.Message{Schema: chatmsg.Schema,
+		Headline: "Start a fresh conversation?",
+		Choices:  []chatmsg.Choice{{Text: "Start fresh", Primary: true, Gateway: true}, {Text: "Keep this conversation", Gateway: true}}}}
+	layout, err := renderSlackChat(prompt.Chat, prompt.Text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drawn, _ := json.Marshal(layout.Blocks)
+	for _, id := range []string{`"kage.gchoice.0"`, `"kage.gchoice.1"`} {
+		if !strings.Contains(string(drawn), id) {
+			t.Errorf("gateway-owned button %s not drawn: %s", id, drawn)
+		}
+	}
+	if strings.Contains(string(drawn), "kage.choice.") {
+		t.Errorf("a gateway-owned choice drew an adapter-settled button: %s", drawn)
+	}
+	a.trackQuestion(conv, "50.0", prompt)
+	if a.answersOpenQuestion(InboundMessage{Conversation: conv, Text: "yes"}) {
+		t.Error("a gateway-owned prompt is no question a typed reply answers")
+	}
+
+	bystander, ok := a.interactive(clickPayload(t, "U2", "T1", "C1", "40.0", "kage.gchoice.0", "Start fresh", "Start fresh", "60.1"))
+	if !ok {
+		t.Fatal("a gateway-owned press must reach the gateway")
+	}
+	want := InboundMessage{Conversation: conv, Kind: "group", AuthorID: "U2", MessageID: "60.1", Text: "Start fresh", Click: true}
+	if !reflect.DeepEqual(bystander, want) {
+		t.Errorf("bystander's turn = %+v, want %+v", bystander, want)
+	}
+	// The gateway refuses the bystander's answer; the adapter draws nothing.
+	a.InboundVerified(bystander.Conversation, bystander.MessageID, true)
+	asker, ok := a.interactive(clickPayload(t, "U1", "T1", "C1", "40.0", "kage.gchoice.1", "Keep this conversation", "Keep this conversation", "60.2"))
+	if !ok || asker.AuthorID != "U1" {
+		t.Fatalf("the asker's press after a bystander's must still reach the gateway: %+v ok=%v", asker, ok)
+	}
+	a.InboundVerified(asker.Conversation, asker.MessageID, false)
+	a.InboundVerified(asker.Conversation, asker.MessageID, true)
+	if len(api.updated) != 0 {
+		t.Errorf("the adapter redrew a gateway-owned message: %+v", api.updated)
+	}
+	// A redelivered press is still one turn.
+	if _, ok := a.interactive(clickPayload(t, "U1", "T1", "C1", "40.0", "kage.gchoice.1", "Keep this conversation", "Keep this conversation", "60.2")); ok {
+		t.Error("a redelivered gateway-owned press was a second turn")
+	}
+	// A press whose action id lost its mark is still the gateway's: who owns
+	// the message is the adapter's record, not the payload's word.
+	stripped, ok := a.interactive(clickPayload(t, "U3", "T1", "C1", "40.0", "kage.choice.0", "Start fresh", "Start fresh", "60.3"))
+	if !ok || stripped.AuthorID != "U3" {
+		t.Fatalf("a stripped press on a gateway-owned message: %+v ok=%v", stripped, ok)
+	}
+	a.InboundVerified(stripped.Conversation, stripped.MessageID, true)
+	if len(api.updated) != 0 {
+		t.Errorf("a stripped press redrew a gateway-owned message: %+v", api.updated)
+	}
+	if _, ok := a.interactive(clickPayload(t, "U1", "T1", "C1", "40.0", "kage.gchoice.0", "Start fresh", "Start fresh", "60.4")); !ok {
+		t.Error("after a stripped press, the next press must still reach the gateway")
+	}
+
+	// A message whose choices are partly the gateway's has two owners: not drawn.
+	mixed := &chatmsg.Message{Schema: chatmsg.Schema, Headline: "h",
+		Choices: []chatmsg.Choice{{Text: "Yes", Gateway: true}, {Text: "No"}}}
+	if _, err := renderSlackChat(mixed, "h"); err == nil {
+		t.Error("mixed gateway-owned and adapter-settled choices must not render")
+	}
+}
+
+// A forged gateway mark on an adapter-settled question only makes that press
+// skip settling it: the question stays open, and a real press answers it.
+// A message the adapter drew answered, laid out again as a gateway-owned
+// prompt, loses the old answered line.
+func TestSlackGatewayMarkOnAnAdapterQuestionSettlesNothing(t *testing.T) {
+	api := &fakeSlackAPI{users: map[string]*slack.User{"U1": {Name: "jay", Profile: slack.UserProfile{DisplayName: "Jayanti"}}}}
+	a, _ := newUXSlackAdapter(api)
+	forged, ok := a.interactive(clickPayload(t, "U2", "T1", "C1", "40.0", "kage.gchoice.0", "Option A", "Option A: restart", "60.1"))
+	if !ok {
+		t.Fatal("a forged gateway press still reaches the gateway as text")
+	}
+	a.InboundVerified(forged.Conversation, forged.MessageID, true)
+	if len(api.updated) != 0 {
+		t.Fatalf("a forged gateway press settled an adapter question: %+v", api.updated)
+	}
+	real, ok := a.interactive(clickPayload(t, "U1", "T1", "C1", "40.0", "kage.choice.0", "Option A", "Option A: restart", "60.2"))
+	if !ok {
+		t.Fatal("the question must still take a real press")
+	}
+	a.InboundVerified(real.Conversation, real.MessageID, true)
+	if len(api.updated) != 1 || !strings.Contains(api.updatedBlocks[0], "✓ Jayanti: Option A") {
+		t.Fatalf("the real press must settle the question: %+v", api.updated)
+	}
+	conv := "slack:C1/40.0"
+	prompt := OutMessage{Text: "Start a fresh conversation?", Chat: &chatmsg.Message{Schema: chatmsg.Schema,
+		Headline: "Start a fresh conversation?",
+		Choices:  []chatmsg.Choice{{Text: "Start fresh", Gateway: true}, {Text: "Keep this conversation", Gateway: true}}}}
+	if err := a.EditMessage(conv, "50.0", prompt); err != nil {
+		t.Fatal(err)
+	}
+	if last := api.updatedBlocks[len(api.updatedBlocks)-1]; strings.Contains(last, "✓ Jayanti") {
+		t.Errorf("a gateway-owned prompt kept the old answered line: %s", last)
+	}
+}
