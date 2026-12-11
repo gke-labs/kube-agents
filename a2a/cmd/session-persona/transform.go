@@ -29,7 +29,7 @@ const (
 	// titlePrefix opens a skill's H1 title, which the preamble follows.
 	titlePrefix = "# "
 	// maxSkillNameLen and maxSkillDescriptionLen are the Agent Skills limits
-	// on the two frontmatter fields Claude Code reads to list a skill.
+	// on the two frontmatter fields the skills toolset lists a skill by.
 	maxSkillNameLen        = 64
 	maxSkillDescriptionLen = 1024
 	// clusterAgentOnlyMarker names a tool only the cluster agent has. A
@@ -248,11 +248,10 @@ const (
 	blockWrite                         // changes a cluster or a project
 )
 
-// skillFrontmatter is the part of a SKILL.md's YAML block Claude Code reads
-// to list a skill. Anything else in the source block is dropped: fields such
-// as allowed-tools or hooks would widen what the skill may do when invoked,
-// and a skill with only these two fields is one the Skill tool runs without
-// a permission rule naming it.
+// skillFrontmatter is the part of a SKILL.md's YAML block the skills
+// toolset lists a skill by. Anything else in the source block is dropped:
+// fields such as allowed-tools or hooks could widen what the skill may do,
+// and a skill with only these two fields asks for nothing.
 type skillFrontmatter struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -310,7 +309,7 @@ func validateFrontmatter(dirName string, meta skillFrontmatter) error {
 	case len(meta.Name) > maxSkillNameLen || !skillNameRE.MatchString(meta.Name):
 		return fmt.Errorf("%s: name %q is not lowercase letters, digits and hyphens of at most %d characters", dirName, meta.Name, maxSkillNameLen)
 	case strings.TrimSpace(meta.Description) == "":
-		return fmt.Errorf("%s: empty description; Claude Code lists a skill by it", dirName)
+		return fmt.Errorf("%s: empty description; the skills toolset lists a skill by it", dirName)
 	case len(meta.Description) > maxSkillDescriptionLen:
 		return fmt.Errorf("%s: description is %d characters, over %d", dirName, len(meta.Description), maxSkillDescriptionLen)
 	}

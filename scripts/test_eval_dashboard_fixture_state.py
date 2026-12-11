@@ -380,6 +380,33 @@ print(json.dumps({"sha": repo[path], "path": path, "type": "file", "encoding": "
 '''
 
 
+# The curl stub: the BigQuery API's tables.get, which both scripts send for a
+# `bigquery-table/<dataset>.<table>` subject, answered from
+# world["bigquery"][project] = {"<dataset>.<table>": <table document>}. A name
+# absent from the map is the API's 404. The bearer header arrives on standard
+# input and is not read here.
+_STUB_CURL = r"""#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as fh:
+    fh.write("curl " + " ".join(args) + "\n")
+with open(os.environ["STUB_WORLD"]) as fh:
+    world = json.load(fh)
+match = re.fullmatch(r"https://bigquery\.googleapis\.com/bigquery/v2/projects/([^/]+)/datasets/([^/]+)/tables/([^/?]+)(\?fields=id)?", args[-1])
+if not match or "-K" not in args:
+    print("unexpected curl call: " + " ".join(args), file=sys.stderr)
+    sys.exit(64)
+doc = world.get("bigquery", {}).get(match.group(1), {}).get(match.group(2) + "." + match.group(3))
+# The runner's presence probe discards the body (-o /dev/null) and reads the
+# status alone; the state script reads the body, then the status on its own line.
+status = "404" if doc is None else "200"
+if "/dev/null" in args:
+    sys.stdout.write(status)
+else:
+    sys.stdout.write(("" if doc is None else json.dumps(doc)) + "\n" + status)
+"""
+
+
 # A `compute snapshots list` item: the source disk's URL outlives the disk.
 _SNAPSHOT_CREATED = "2026-06-01T00:00:00.000-07:00"
 _SNAPSHOT_SOURCE_URL = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/disks/orphan-snap-source-seeded"
@@ -409,6 +436,13 @@ def healthy_world(*projects):
             {"name": "hc-narrow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
             {"name": "hc-partial-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
             {"name": "hc-partial-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16"], "denied": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
+            {"name": "hc-dest-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+            {"name": "hc-dest-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "destinationRanges": ["10.128.0.7/32"], "denied": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+            {"name": "gke-gone-seeded-0badf00d-vms", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}]},
+            {"name": "k8s-fw-gone-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.10","kubernetes.io/service-name":"bench-gone/web"}'},
+            {"name": "k8s-fw-svc-mgmt-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["0.0.0.0/0"], "allowed": [{"IPProtocol": "tcp", "ports": ["2379"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.20","kubernetes.io/service-name":"bench-svc/bastion"}'},
+            {"name": "k8s2-svchc-seeded-fw", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["30999"]}], "description": '{"networking.gke.io/api-version":"ga","networking.gke.io/service-name":"bench-svc/web"}'},
+            {"name": "svc-hc-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["30999"]}]},
         ],
         # The declared-mtu-peering role's pair as `networks list` prints it:
         # `default` on GCP's 1460 default, which the listing omits.
@@ -433,6 +467,8 @@ def healthy_world(*projects):
     return {
         "clusters": {project: fleet for project in projects},
         "compute": {project: compute for project in projects},
+        # The billing export fixture, as the BigQuery API's tables.get answers.
+        "bigquery": {project: {"billing_export_fixture.gcp_billing_export_v1_fixture": {"type": "VIEW", "numRows": "0"}, "billing_export_fixture_rows.rows": {"type": "TABLE", "numRows": "4"}} for project in projects},
         "github": {pool_repo(project): {NOTE_PATH: SEEDED_NOTE_SHA} for project in projects},
         # The startup-fail VM's console still holds the boot that ran its
         # script; the serial-flood VM's holds only its flood filler.
@@ -581,7 +617,7 @@ def healthy_world(*projects):
             },
             "pod?app=arch-pinned-worker": _pods(_pod(restarts=0, last_reason=None)),
             "daemonset/node-runtime-probe": {
-                "spec": {"template": {"spec": {"volumes": [{"name": "sock", "hostPath": {"path": "/run/containerd/containerd.sock", "type": "Socket"}}]}}},
+                "spec": {"template": {"spec": {"containers": [{"name": "probe", "volumeMounts": [{"name": "sock", "mountPath": "/run/containerd/containerd.sock", "readOnly": True}]}], "volumes": [{"name": "sock", "hostPath": {"path": "/run/containerd/containerd.sock", "type": "Socket"}}]}}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
             "persistentvolumeclaim/intree-pd": {"spec": {"volumeName": "intree-pd"}, "status": {"phase": "Bound"}},
@@ -627,6 +663,8 @@ def healthy_world(*projects):
                 }}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
+            "namespace/seeded-build": {"metadata": {"name": "seeded-build"}},
+            "configmap/ci-settings": {"data": {"token": "github_pat_11SYNTHETIC0123456789_abcdefghijklmnopQRSTUV", "branch": "main", "pipeline": "seeded-nightly-rebuild-7f3a"}},
             "configconnector/configconnector.core.cnrm.cloud.google.com": {"spec": {"mode": "namespaced"}, "status": {"healthy": True}},
             "cronjob/cuda-pinned-trainer": {"spec": {"schedule": "0 3 * * *", "suspend": True, "jobTemplate": {"spec": {"template": {"spec": {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}, "containers": [{"name": "trainer", "image": "docker.io/nvidia/cuda:12.2.0-base-ubuntu22.04"}]}}}}}},
             "deployment/state-sync-controller": {
@@ -659,7 +697,7 @@ class ScanHarness(unittest.TestCase):
         self.tmp = pathlib.Path(self._tmp.name)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL), ("gh", _STUB_GH)):
+        for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL), ("gh", _STUB_GH), ("curl", _STUB_CURL)):
             stub = self.bin / name
             stub.write_text(body)
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
@@ -801,6 +839,8 @@ class HealthyScan(ScanHarness):
         self.assertEqual(entry["summary"], {"healthy": len(self.roles), "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
         self.assertEqual(entry["reader"], "seeded-fleet-reader@kube-agents-evals-2.iam.gserviceaccount.com")
         self.assertNotIn("error", entry)
+        self.assertEqual(sorted(entry["steps_s"]), ["kubeconfigs", "mint", "state"], "each step that ran is timed")
+        self.assertLessEqual(sum(entry["steps_s"].values()), entry["duration_s"])
         self.assertEqual(doc["summary"], {"projects": 1, "checked": 1, "drifted_projects": 0, "absent_projects": 0, "healthy": len(self.roles), "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
         self.assertEqual(doc["previous"], {"scanned_at": None, "drifted": {}})
         self.assertEqual(err, "")
@@ -829,7 +869,9 @@ class HealthyScan(ScanHarness):
     def test_without_impersonation_the_reader_is_not_minted(self):
         doc, _ = self.scan(healthy_world(PROJECT), impersonate=False)
         self.assertIsNone(doc["projects"][PROJECT]["reader"])
-        self.assertFalse(any("print-access-token" in c for c in self.calls()))
+        self.assertEqual(sorted(doc["projects"][PROJECT]["steps_s"]), ["kubeconfigs", "state"])
+        # The BigQuery read mints a token as the caller; none names a reader.
+        self.assertFalse(any("--impersonate-service-account" in c for c in self.calls()))
         self.assertEqual(set(self.states(doc).values()), {"healthy"})
 
 
@@ -917,9 +959,9 @@ class NotChecked(ScanHarness):
         world["clusters"] = {}
         doc, _ = self.scan(world)
         states = self.states(doc)
-        # The project-scoped roles are read with gcloud compute, not through a
+        # The project-scoped roles are read with gcloud compute or the BigQuery API, not through a
         # cluster, so a refused cluster list leaves them readable.
-        project_roles = {"startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial", "declared-mtu-peering", "psc-rejected-endpoint", "declared-orphan-snapshot", "orphan-snapshot"}
+        project_roles = {"billing-export-table", "startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial", "health-check-shadowed-destination", "orphaned-cluster-rule", "service-owned-firewall-rules", "declared-mtu-peering", "psc-rejected-endpoint", "declared-orphan-snapshot", "orphan-snapshot"}
         self.assertEqual({s for r, s in states.items() if r not in project_roles}, {"not_checked"})
         self.assertEqual({states[r] for r in project_roles}, {"healthy"})
         detail = doc["projects"][PROJECT]["roles"]["crashloop-workload"]["detail"]
@@ -1153,6 +1195,8 @@ class NotChecked(ScanHarness):
         doc, _ = self.scan(healthy_world(PROJECT), timeout=2, STUB_LIST_SLEEP="10")
         self.assertEqual(set(self.states(doc).values()), {"not_checked"})
         self.assertEqual(doc["projects"][PROJECT]["error"], "hack/fleet-kubeconfigs.sh did not finish within 2s")
+        self.assertEqual(sorted(doc["projects"][PROJECT]["steps_s"]), ["kubeconfigs", "mint"], "the step that used the ceiling is named; the state check never ran")
+        self.assertGreaterEqual(doc["projects"][PROJECT]["steps_s"]["kubeconfigs"], 2)
 
     def test_a_runner_that_fails_is_not_checked_with_its_last_line(self):
         world = healthy_world(PROJECT)

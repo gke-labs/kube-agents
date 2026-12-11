@@ -28,6 +28,7 @@ _STUBS = "\n".join(
         "start_event_watcher",
         "start_drift_detector",
         "start_audit_report_store",
+        "start_session_revocations",
     )
 )
 
@@ -64,7 +65,7 @@ class StartServicesRoleTest(unittest.TestCase):
         for role, started in (
             ("combined", [*runtime, *watchers]),
             ("", [*runtime, *watchers]),
-            ("broker", runtime),
+            ("broker", [*runtime, "start_session_revocations"]),
             ("api-proxy", ["write_wif_credentials", "start_credential_runtime", *watchers, "start_audit_report_store"]),
             ("exec", runtime),
         ):

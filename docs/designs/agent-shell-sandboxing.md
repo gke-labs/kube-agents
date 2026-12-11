@@ -1054,7 +1054,9 @@ reason.
 Nothing is estimated at run time. The table is measured ahead of time by
 [`scripts/dev/profile_kubectl_costs.py`](../../scripts/dev/profile_kubectl_costs.py), which runs
 each command alone, with the Linux `kubectl` the image pins, against a reference cluster and records
-its peak. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
+its peak. Each column records the `kubectl` it was measured with, and a test holds that equal to the
+pin; the pin runs ahead of the table only as the one pair that test names, until the table is
+measured again. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
 67 MiB on a cluster of about 80 Pods and at 14,307 MiB on one of 104,944. So the table has one
 column per sizing tier, and the install picks one with `KUBEAGENTS_KUBECTL_COST_TIER` in
 `spec.deployment.env` (`default` when unset). The charge comes from the tier, not from the cluster
@@ -1952,7 +1954,7 @@ explicit allowlist: `sandbox_exec.py`, `forge.py`, `pr_triggers.py`,
 `github_token_refresh.py`, `gitops_workspace.py`, `gke_endpoint.py`, `cluster_preflight.sh`,
 `stall_report.py`, `audit_cluster.sh`, the four Cluster Agent domain collectors (`audit_storage.py`, `audit_networking.py`,
 `audit_certificates.py`, `kcc_fleet_audit.py`) and `inventory_findings.py` — the entry points an agent is told to run,
-plus the transitive closure of what they import, and the shared modules the skill-tree collectors import from `/opt/defaults/scripts` (`credential_proxy_client.py`, `fleet_scope_args.py`, `collector_run.py`, `broker_admission.py`). `inventory_findings.py extract` and `select`
+plus the transitive closure of what they import, and the shared modules the skill-tree collectors import from `/opt/defaults/scripts` (`credential_proxy_client.py`, `fleet_scope_args.py`, `collector_run.py`, `broker_admission.py`, and `declared_intent_search.py`, which fleet-audit's `audit_report.py` imports when it loads). `inventory_findings.py extract` and `select`
 work there, and `select` chooses the report's items from the scores file alone. `register` calls
 the Session KV server on the agent pod's loopback and exits 13 from the sandbox, and the
 prioritization SOP answers that exit by going on to `select` and writing the report.
@@ -2803,8 +2805,8 @@ unidentified caller gets an undifferentiated `401` rather than a reason. `CREDEN
 TokenReview usernames the broker will serve — the sandbox's ServiceAccount, which is where
 every credentialed command originates, the gateway's, because the chat relays go through
 the same listener, on every install the A2A gateway's, the A2A MCP server's own
-ServiceAccount unless `A2A_MCP_DOOR=false` (and while this `PlatformAgent` controls it), under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it) the session pods', and, with
-an `AgentProfile` bound, each profile tier's ServiceAccount. The operator grants
+ServiceAccount unless `A2A_MCP_DOOR=false` (and while this `PlatformAgent` controls it), under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it) the session pods'. A profile tier's ServiceAccount is not on it: the profile
+audience admits the identity map's keys (below). The operator grants
 the broker exactly one verb, `create` on `tokenreviews`, to do it.
 
 **The audience is per Pod, and it is what separates the callers.** The sandbox's token is
@@ -2881,7 +2883,17 @@ label name, is refused under `caller.vcs-query`. A profile `identity` with no re
 managed repositories' names, read-only, and nothing else. The shell is held to none of this. No
 other write is the profile role's. It is bound the same way: `CREDENTIAL_PROXY_PROFILE_IDENTITIES` maps each
 profile tier's ServiceAccount to its (profile, tier), and that account may present only the
-profile audience. Each call also carries the dispatcher's signed task credential in
+profile audience. The profile audience's callers are the map's keys alone, so a profile ServiceAccount needs no
+entry in `CREDENTIAL_PROXY_ALLOWED_CALLERS`, and an entry there doesn't widen who may present the profile audience.
+The map can come from a file instead (`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`), so it changes without a restart.
+Set, the file is the only source of the map. The broker checks it at most once a second, when a caller authenticates or `/metrics` is scraped.
+It binds the profile role to the map as it is now on every request, cached `TokenReview` answers included, so a
+worker a reload takes out is refused on its next request. A file that can't be read or parsed, or is blank, keeps
+the map last loaded. So does one whose SHA-256 is not `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, which the operator renders from the map it wrote, unless it only takes workers away.
+An unbind thus takes effect on the reload, and a file edited in place of the operator's can't add a worker or change one's tier. A failure is logged and counted in `kubeagents_credential_proxy_profile_gate_reload_failures_total`,
+and one missing or bad at startup leaves the map empty. `kubeagents_credential_proxy_profile_gate_info` carries the loaded
+map's generation, the SHA-256 of the file's bytes, which a bad file never changes. Without `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, or with it equal to another role's audience, the broker still starts: it confers no profile role, logs an error and reports
+the generation as `unconfigured`. Each call also carries the dispatcher's signed task credential in
 `X-Kube-Agents-Task-Credential`, bound to the caller's pod, and is confined to that
 credential's cluster and project. Profile calls together hold at most
 `CREDENTIAL_PROXY_PROFILE_SLOTS` of the command slots
@@ -3078,22 +3090,41 @@ and the other state that keeps the broker at one pod.
 
 Building `credential-proxy` on the `platform` image would ship the model's personas,
 skills, plugins and cluster templates into the one container whose purpose is to be
-where credentials live. It builds on `agent-base` instead, through a `proxy-tools`
-stage that adds the credential-aware CLIs, the Envoy binary and the entrypoint, and a
-final stage that copies in the scripts directory. What it inherits from `agent-base`
-is the Hermes venv, the `k8s-event-watcher` binary and `/opt/defaults` — none of the
-agent's own content.
+where credentials live. Building it on `agent-base`, as it was for a time, kept the
+agent's own content out and still shipped the whole Hermes image: Node, a browser,
+compilers and about 150 Python distributions, none of which the proxy runs, all of
+them in reach of a process holding the install's tokens.
 
-Two consequences. `/opt/defaults/scripts` is now filled by two separate lists that
-have to agree rather than by one image being the other, which
-`scripts/test_check_prompt_assets.py` asserts. And `platform`, not
-`credential-proxy`, is the deepest chain shipped, so `scripts/check_image_layers.py`
-measures that one.
+It builds on the `python` base image instead, the one the inventory already pins for
+the shell sandbox. A `proxy-tools` stage adds what the proxy runs and nothing else:
+the Python packages `deploy/docker/credential-proxy-requirements.txt` pins by hash;
+`gcloud`, `kubectl`, `gh` and `git`, the first three at stated versions; the Envoy
+binary and its config; the `k8s-event-watcher`, `drift-detector` and `a2a` binaries; and the
+entrypoint. A final stage copies in the scripts directory. Nothing of Hermes is in
+the image. The broker's scripts name one Hermes module, in an import guarded for the
+agent pod, and the broker takes the fallback.
 
-The federated credential path is written against the standard library alone for this
-reason: it runs in a container whose package set is inherited rather than declared for
-it, and a dependency added upstream to serve the agent is not a dependency the proxy
-should come to rely on.
+Three things are kept because something outside the image depends on them. Uid 10000
+keeps the name, group and home the Hermes image gave it, since the operator runs
+every container of this image as that uid. `/opt/hermes/.venv/bin/python3` stays as
+a symlink to the interpreter, for the tests and tools that `kubectl exec` that path
+in a running container. `curl` and `procps` stay for the feedback summary's metrics
+read and for `start-services`.
+
+Three consequences. `/opt/defaults/scripts` is filled by two separate lists that have
+to agree rather than by one image being the other, which
+`scripts/test_check_prompt_assets.py` asserts. `platform`, not `credential-proxy`, is
+the deepest chain shipped, so `scripts/check_image_layers.py` measures that one. And
+the proxy's package set is declared rather than inherited: an import the broker gains
+needs a line in `credential-proxy-requirements.in`, and
+`tests/test_credential_proxy_requirements.py` fails until it has one. The two images
+share no base layer, so a node pulls the proxy's base and packages separately from the
+agent image's.
+
+The federated credential path is written against the standard library alone. It was
+written that way while the package set was inherited, so that a dependency added
+upstream to serve the agent did not become one the proxy relied on. It stays that
+way: the path needs nothing more.
 
 ### Names and selectors
 

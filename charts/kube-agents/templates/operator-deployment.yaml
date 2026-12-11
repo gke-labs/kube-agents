@@ -108,6 +108,15 @@ spec:
             - name: A2A_GATEWAY_POD_POLICY
               value: "true"
             {{- end }}
+            {{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}
+            # The chart rendered the AgentSchedule creator admission policy
+            # (templates/agentschedule-creator-admission-policy.yaml), from the same
+            # helper. Without it the operator admits no user schedule: a run's tier
+            # is its creator's, and only the policy keeps the creator honest. It
+            # says the policy was rendered; the operator reads it before trusting it.
+            - name: A2A_AGENTSCHEDULE_CREATOR_POLICY
+              value: "true"
+            {{- end }}
             {{- if include "kube-agents.a2aDispatcherJobPolicyEnabled" . }}
             # The chart rendered the A2A dispatcher's Job admission policy, from the
             # same helper. The operator runs the dispatcher's Job mode only under it.
@@ -211,6 +220,12 @@ spec:
             - name: A2A_NATS_EXPORTER_IMAGE
               value: {{ include "kube-agents.a2aBusImage" (dict "root" $ "key" "prometheusExporter") | quote }}
             {{- end }}
+            {{- /* The NATS versions a bus upgrade steps through, as version=image
+                   pairs (kube-agents.a2aBusHopImages), mirrored like the four
+                   above. The operator walks the bus through them to the nats
+                   pin (#8031). */}}
+            - name: A2A_NATS_HOP_IMAGES
+              value: {{ include "kube-agents.a2aBusHopImages" $ | quote }}
             {{- /* The pull identity for those same pods. Redundant for the CR
                    this release renders, which carries the secrets itself, and
                    load-bearing for any OTHER PlatformAgent written against this
@@ -221,7 +236,8 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
-                   operator.profileDispatcher.enabled, operator.slackTestUsers). */}}
+                   operator.profileDispatcher.enabled, operator.agentSchedules.enabled,
+                   operator.slackTestUsers). */}}
             {{- with (include "kube-agents.operatorFlagEnv" .) }}
             {{- . | nindent 12 }}
             {{- end }}

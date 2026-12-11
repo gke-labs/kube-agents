@@ -9,7 +9,7 @@ the Dockerfile it builds with `$_DOCKER_HUB_MIRROR/...`. The check runs per
 build invocation, so an override dropped from one step is caught even when
 another step passes the same ARG.
 
-Literal `FROM busybox:musl@sha256:...` lines (the persona and AgentPlugin
+Literal `FROM debian:trixie-slim@sha256:...` lines (the persona and AgentPlugin
 images) are not ARGs, and hack/check-image-inventory.sh pins them as literals,
 so they are out of this test's reach.
 """

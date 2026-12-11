@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Report a newer release of the tool pins of the image Dockerfiles, with a patch file.
+
+The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
+(`deploy/docker/Dockerfile`). Each has three `ARG` lines: a version and the
+sha256 of its download for amd64 and for arm64. yq has a fourth: the sha256 of
+the license text that the image ships, which the build reads from the source
+repository at the tag of the version. For each tool, the report shows:
+
+- the pin;
+- the newest patch release on the line of the pin that can move now (`3.22.1`
+  -> `3.22.2`); the line of a pin is each number but the last;
+- a newer patch release that is still in the cooldown (COOLDOWN_DAYS from its
+  publish time), with the day on which it leaves the cooldown; with
+  `--skip-cooldown` such a release moves, and its row keeps that mark;
+- the newest release on a newer line (`4.3.3`). That is for a person: the
+  report never moves a pin to another line.
+
+It is a report and not a gate. It changes no file of the repository and opens
+no pull request. For the pins that can move, it writes one patch file, which a
+person applies with `git apply` from the repository root. A read that fails
+does not make it fail: that tool shows as "not checked" with the reason, and it
+is not in the patch. The exit code is 0 unless the script cannot read a
+Dockerfile or cannot find an `ARG` line of a tool.
+
+Before a pin goes into the patch, the script downloads the release file of each
+arch, computes its sha256, and requires that sum in the checksum file that the
+release publishes. A checksum file has the same origin as its download, so this
+shows a broken download and not a bad release; the cooldown and the person who
+reads the patch are the defence against a bad release. A license text has no
+published checksum: its sum is the sum of the text at the tag of the release,
+which is the address that the build reads. The line changes in the patch only
+when the text changed, and the person who applies the patch reads why.
+
+The release list of a tool is `<tool>.json` in `--releases-dir`: a JSON list
+with `tag_name`, `draft`, `prerelease` and `published_at` for each release, the
+names of the release list of the GitHub REST API
+(`repos/<owner>/<repo>/releases`). A step of image-pin-report.yml writes it
+from one GraphQL read. This script calls no GitHub API and gets no credential.
+Its downloads are anonymous.
+
+kubectl is not in the report: it has three copies, and a version change needs a
+cost table that a person measures and a new `KUBERNETES_TAR_SHA256` (the sha256
+of the `kubernetes.tar.gz` of the version, which holds the license texts). leeway and gcloud are not in the report
+either. The pins of helm and tofu under `hack/` are also not in the report.
+
+Run: python3 scripts/tool_pin_report.py --releases-dir DIR --patch-output FILE
+     [--skip-cooldown] [--github-output FILE] [--root DIR]
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import difflib
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+# How a release file of GitHub is addressed, as the `curl` lines of the Dockerfiles have it.
+GITHUB_DOWNLOAD_URL = "https://github.com/{repo}/releases/download/v{version}/{file}"
+# How the license text of a release is addressed, as the `curl` lines of the Dockerfiles have it.
+GITHUB_LICENSE_URL = "https://raw.githubusercontent.com/{repo}/v{version}/LICENSE"
+# The tools, in the order of the report. `repo` names the release list; `arg` is
+# the prefix of the three ARG names; `file` and `url` are the download of the
+# `curl` line of the Dockerfile; `checksums` is the checksum file that the
+# release publishes, at the same `url` form. `license`, where a tool has it, is
+# the ARG name of the sha256 of its license text and the address of that text.
+TOOLS = (
+    {
+        "name": "helm",
+        "dockerfile": "deploy/sandbox/Dockerfile",
+        "arg": "HELM",
+        "repo": "helm/helm",
+        "file": "helm-v{version}-linux-{arch}.tar.gz",
+        "url": "https://get.helm.sh/{file}",
+        "checksums": "{file}.sha256sum",
+    },
+    {
+        "name": "yq",
+        "dockerfile": "deploy/sandbox/Dockerfile",
+        "arg": "YQ",
+        "repo": "mikefarah/yq",
+        "file": "yq_linux_{arch}",
+        "url": GITHUB_DOWNLOAD_URL,
+        # One line for each file, with one column for each kind of hash.
+        "checksums": "checksums",
+        "license": {"arg": "YQ_LICENSE_SHA256", "url": GITHUB_LICENSE_URL},
+    },
+    {
+        "name": "tofu",
+        "dockerfile": "deploy/sandbox/Dockerfile",
+        "arg": "OPENTOFU",
+        "repo": "opentofu/opentofu",
+        "file": "tofu_{version}_linux_{arch}.tar.gz",
+        "url": GITHUB_DOWNLOAD_URL,
+        "checksums": "tofu_{version}_SHA256SUMS",
+    },
+    {
+        "name": "gh",
+        "dockerfile": "deploy/docker/Dockerfile",
+        "arg": "GH",
+        "repo": "cli/cli",
+        "file": "gh_{version}_linux_{arch}.deb",
+        "url": GITHUB_DOWNLOAD_URL,
+        "checksums": "gh_{version}_checksums.txt",
+    },
+)
+# The key of a tool that holds the pin of its license text.
+LICENSE_KEY = "license"
+# The file of `--releases-dir` that holds the release list of a tool.
+RELEASES_FILE = "{tool}.json"
+# The arches that each tool has a sha256 pin for.
+ARCHES = ("amd64", "arm64")
+# The three ARG names of a tool, from its prefix.
+VERSION_ARG = "{arg}_VERSION"
+SHA256_ARG = "{arg}_SHA256_{arch}"
+# One ARG line with a value. `{name}` is escaped before use.
+ARG_LINE = r"^ARG {name}=(.*)$"
+# The days that a release must be old before the report moves a pin to it: the
+# repository's number, `cooldown: default-days` in .github/dependabot.yml.
+# scripts/test_tool_pin_report.py holds the two in step.
+COOLDOWN_DAYS = 7
+# One number of a version: ASCII digits with no leading zero. `\d` also takes
+# digits of other scripts, and `int` reads those and a leading zero as a number.
+NUMBER = r"(?:0|[1-9][0-9]*)"
+# A version: numbers with dots, two numbers or more, so that a pin always has a line.
+VERSION_RE = re.compile(rf"{NUMBER}(?:\.{NUMBER})+")
+# The tag of a release that counts: `v` and a version. A tag of another form
+# (`v3.22.0-rc.1`, `helm-3.22.1`, `v3.22.02`) is not compared.
+TAG_RE = re.compile(rf"v(?P<version>{VERSION_RE.pattern})")
+# A sha256 as the Dockerfiles hold it.
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# The form of `published_at` in the release list (UTC).
+PUBLISHED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# The form of the day on which a release leaves the cooldown (UTC).
+DAY_FORMAT = "%Y-%m-%d"
+# The only scheme of a download, also after a redirect.
+DOWNLOAD_SCHEME = "https"
+# The time limit of one step of a download (connect, one read), and of one
+# whole download. A download takes seconds; the limits are a backstop.
+SOCKET_TIMEOUT_SECONDS = 60
+DOWNLOAD_TIMEOUT_SECONDS = 300
+# The size limit of one download. The largest file today is about 35 MB.
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+# How much of a download one read takes.
+CHUNK_BYTES = 1024 * 1024
+# How much of the text of a fault goes into the report.
+FAULT_CHARS = 300
+# The characters of a fault text that get a backslash in a table cell: Markdown
+# reads them as markup or as the end of the cell. The backslash is first,
+# because it is the escape itself.
+MARKDOWN_CHARS = "\\`[]!*_~|"
+SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
+# The id of the workflow run, for the download line of the report.
+RUN_ID_ENV = "GITHUB_RUN_ID"
+RUN_ID_PLACEHOLDER = "<run id>"
+# The name of the step output that says if the run wrote a patch file.
+PATCH_OUTPUT = "has_patch"
+# The name of the artifact that image-pin-report.yml keeps the patch file as.
+PATCH_ARTIFACT = "tool-pin-patch"
+NO_VALUE = "—"
+
+
+class PinFault(ValueError):
+    """A Dockerfile does not hold the ARG lines of a tool as the script reads them."""
+
+
+def arg_names(tool):
+    """The ARG names of a tool: (the version, the sha256 of each arch in the order of ARCHES)."""
+    version = VERSION_ARG.format(arg=tool["arg"])
+    return version, [SHA256_ARG.format(arg=tool["arg"], arch=arch.upper()) for arch in ARCHES]
+
+
+def license_arg(tool):
+    """The ARG name of the sha256 of the license text of a tool; None for a tool with none."""
+    return tool["license"]["arg"] if LICENSE_KEY in tool else None
+
+
+def _arg_line_re(name):
+    return re.compile(ARG_LINE.format(name=re.escape(name)), re.MULTILINE)
+
+
+def load_pins(texts):
+    """The version pin of each tool, by name. `texts` holds the text of each Dockerfile by
+    path. Each ARG line of a tool must be in its Dockerfile one time."""
+    pins = {}
+    for tool in TOOLS:
+        version_arg, sha256_args = arg_names(tool)
+        values = {}
+        for name in filter(None, (version_arg, *sha256_args, license_arg(tool))):
+            found = _arg_line_re(name).findall(texts[tool["dockerfile"]])
+            if len(found) != 1:
+                raise PinFault(f"{tool['dockerfile']} has {len(found)} lines `ARG {name}=<value>`; the report needs one")
+            values[name] = found[0]
+        pins[tool["name"]] = values[version_arg]
+    return pins
+
+
+def version_key(version):
+    return tuple(int(number) for number in version.split("."))
+
+
+def load_releases(path):
+    """The releases of the list that count: not a draft, not a prerelease, with a tag `v<version>`.
+    A file that is not the list of the API raises (a missing file, an error answer, other JSON)."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("the file holds no list of releases")
+    releases = []
+    for item in data:
+        match = TAG_RE.fullmatch(item["tag_name"])
+        if item["draft"] or item["prerelease"] or not match:
+            continue
+        releases.append(
+            {"version": match["version"], "key": version_key(match["version"]), "published_at": item["published_at"]}
+        )
+    return releases
+
+
+def choose(pin, releases, now, skip_cooldown):
+    """(the version that the pin can move to now, the newer patch release in the cooldown as
+    (version, the time at which it leaves), the newest version on a newer line); None where
+    there is none. With `skip_cooldown`, a release in the cooldown moves and keeps its mark:
+    it is both the first and the second value. A pin or a publish time of another form raises."""
+    if not VERSION_RE.fullmatch(pin):
+        raise ValueError(f"the pin {pin!r} is no version")
+    pin_key = version_key(pin)
+    # A list without the release of the pin does not reach the line of the pin (the API
+    # gives the newest 100), so it cannot say that nothing is newer.
+    if not any(release["key"] == pin_key for release in releases):
+        raise ValueError(f"the release list does not hold the pin {pin}")
+    on_line, newer_line = [], None
+    for release in releases:
+        key = release["key"]
+        if len(key) != len(pin_key) or key <= pin_key:
+            continue
+        if key[:-1] == pin_key[:-1]:
+            on_line.append(release)
+        elif newer_line is None or key > newer_line["key"]:
+            newer_line = release
+    move = cooling = None
+    for release in sorted(on_line, key=lambda r: r["key"]):
+        published = datetime.datetime.strptime(release["published_at"], PUBLISHED_FORMAT)
+        leaves = published.replace(tzinfo=datetime.timezone.utc) + datetime.timedelta(days=COOLDOWN_DAYS)
+        if leaves <= now:
+            move, cooling = release["version"], None
+        else:
+            cooling = (release["version"], leaves)
+            if skip_cooldown:
+                move = release["version"]
+    return move, cooling, (newer_line["version"] if newer_line else None)
+
+
+def _require_https(url):
+    if urllib.parse.urlsplit(url).scheme != DOWNLOAD_SCHEME:
+        raise ValueError(f"the address {url!r} is not {DOWNLOAD_SCHEME}")
+
+
+class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to an address of DOWNLOAD_SCHEME."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_https(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_https(url, opener=None):
+    """The bytes of one address, with no credential. `opener` is the test seam of the limits.
+    A fault raises (another scheme, a status that is not 200, a time or size limit)."""
+    _require_https(url)
+    opener = opener or urllib.request.build_opener(_HttpsRedirects)
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
+    chunks, size = [], 0
+    with opener.open(url, timeout=SOCKET_TIMEOUT_SECONDS) as response:
+        # `read1` gives what one read of the socket has. `read` waits until it has the whole
+        # chunk, so on a slow host the time limit below would not hold.
+        while chunk := response.read1(CHUNK_BYTES):
+            size += len(chunk)
+            if size > MAX_DOWNLOAD_BYTES:
+                raise ValueError(f"the download is larger than {MAX_DOWNLOAD_BYTES} bytes")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"the download took more than {DOWNLOAD_TIMEOUT_SECONDS} seconds")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def published_sums(text, file_name):
+    """The sums of `file_name` in a checksum file: the other fields of the line that names it.
+    That is one sha256 (helm, tofu, gh) or one sum for each kind of hash (yq)."""
+    for line in text.splitlines():
+        fields = line.split()
+        if file_name in fields:
+            return [field for field in fields if field != file_name]
+    return []
+
+
+def verified_sums(tool, version, fetch):
+    """The sha256 of the download of each arch, computed here from the download and found in
+    the checksum file of the release. A download that fails or a sum that is not there raises."""
+    sums = {}
+    # The text of each checksum file by its address: yq, tofu and gh publish one file for the
+    # two arches, and it is fetched one time.
+    published = {}
+    for arch in ARCHES:
+        file_name = tool["file"].format(version=version, arch=arch)
+        checksums = tool["checksums"].format(version=version, file=file_name)
+        computed = hashlib.sha256(fetch(tool["url"].format(repo=tool["repo"], version=version, file=file_name))).hexdigest()
+        checksums_url = tool["url"].format(repo=tool["repo"], version=version, file=checksums)
+        if checksums_url not in published:
+            published[checksums_url] = fetch(checksums_url).decode("utf-8")
+        if computed not in published_sums(published[checksums_url], file_name):
+            raise ValueError(f"the sha256 of {file_name} ({computed}) is not in the published {checksums}")
+        sums[arch] = computed
+    return sums
+
+
+def license_sum(tool, version, fetch):
+    """The sha256 of the license text of a tool at the tag of `version`, computed here from
+    the download; None for a tool with no such pin. A download that fails raises."""
+    if LICENSE_KEY not in tool:
+        return None
+    return hashlib.sha256(fetch(tool[LICENSE_KEY]["url"].format(repo=tool["repo"], version=version))).hexdigest()
+
+
+def pin_values(tool, version, sums, license_sha256=None):
+    """The new value of each ARG line of a tool, by ARG name. A value of another form raises:
+    no text of a release list or of a download goes into a file before this check."""
+    version_arg, sha256_args = arg_names(tool)
+    if not VERSION_RE.fullmatch(version):
+        raise ValueError(f"{version!r} is no version")
+    values = {version_arg: version}
+    named = dict(zip(sha256_args, (sums[arch] for arch in ARCHES)))
+    if license_arg(tool):
+        named[license_arg(tool)] = license_sha256
+    for name, value in named.items():
+        if not isinstance(value, str) or not SHA256_RE.fullmatch(value):
+            raise ValueError(f"{value!r} is no sha256")
+        values[name] = value
+    return values
+
+
+def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
+    """One row of the report. A fault of a read goes into the row and never out of this function."""
+    row = {
+        "tool": tool["name"],
+        "dockerfile": tool["dockerfile"],
+        "pin": pin,
+        # The version that the pin moves to and the new value of each ARG line; None if it stays.
+        "move": None,
+        "cooling": None,
+        "newer_line": None,
+        "not_checked": [],
+    }
+    # Each guard is wide on purpose: a read that fails (a missing list, an error answer of
+    # the API, a host that does not answer, a sum that does not agree) must not end the run.
+    try:
+        releases = load_releases(Path(releases_dir) / RELEASES_FILE.format(tool=tool["name"]))
+        version, row["cooling"], row["newer_line"] = choose(pin, releases, now, skip_cooldown)
+    except Exception as err:
+        row["not_checked"].append(f"releases: {type(err).__name__}: {err}")
+        return row
+    if version:
+        try:
+            sums = verified_sums(tool, version, fetch)
+            row["move"] = {"version": version, "values": pin_values(tool, version, sums, license_sum(tool, version, fetch))}
+        except Exception as err:
+            row["not_checked"].append(f"{version}: {type(err).__name__}: {err}")
+    return row
+
+
+def patch_text(texts, rows):
+    """One unified diff over each Dockerfile with a pin that moves, for `git apply` from the
+    repository root; "" when no pin moves. Only the ARG lines of such a tool change."""
+    parts = []
+    for path, old in texts.items():
+        new = old
+        for row in rows:
+            if row["move"] and row["dockerfile"] == path:
+                for name, value in row["move"]["values"].items():
+                    new = _arg_line_re(name).sub(f"ARG {name}={value}", new)
+        if new != old:
+            parts.extend(
+                difflib.unified_diff(
+                    old.splitlines(keepends=True), new.splitlines(keepends=True), fromfile=f"a/{path}", tofile=f"b/{path}"
+                )
+            )
+    return "".join(parts)
+
+
+def _cell_text(text):
+    """A fault text as a table cell: no HTML, no Markdown markup, no cell end, one line. The
+    text can come from a host (a redirect address, a reason phrase). A bare address in it
+    can still show as a link."""
+    cell = html.escape(" ".join(text.split())[:FAULT_CHARS], quote=False)
+    for char in MARKDOWN_CHARS:
+        cell = cell.replace(char, "\\" + char)
+    return cell
+
+
+def render(rows, skip_cooldown, patch_name):
+    """The report as Markdown: the counts, the pins in the patch, and one table row for each tool."""
+    counts = (
+        f"{sum(bool(r['move']) for r in rows)} can move now, "
+        f"{sum(bool(r['cooling']) for r in rows)} with a patch release in the cooldown, "
+        f"{sum(bool(r['newer_line']) for r in rows)} with a newer line, "
+        f"{sum(bool(r['not_checked']) for r in rows)} not checked"
+    )
+    moved = [f"`{r['tool']}`" for r in rows if r["move"]]
+    if moved:
+        run_id = os.environ.get(RUN_ID_ENV) or RUN_ID_PLACEHOLDER
+        patch = (
+            f"In the patch: {', '.join(moved)}. To apply it: `gh run download {run_id} -n {PATCH_ARTIFACT}`, "
+            f"then `git apply {patch_name}` in the repository root."
+        )
+    else:
+        patch = "In the patch: none. The run wrote no patch file."
+    if skip_cooldown:
+        cooldown = (
+            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool with a newer "
+            f"patch release. A release that is younger than {COOLDOWN_DAYS} days keeps its mark in the column "
+            '"In the cooldown". Before you apply the patch, remove the part of a tool that must wait.'
+        )
+    else:
+        cooldown = f"A release moves a pin only when it is {COOLDOWN_DAYS} days old or more (the cooldown)."
+    lines = [
+        "## Tool pin report",
+        "",
+        f"{len(rows)} tool pins of the image Dockerfiles: {counts}.",
+        "",
+        patch,
+        "",
+        "This report changes no pin. A pin moves only to a patch release on its own line; a newer line "
+        f"is for a person. {cooldown} Each sha256 in the patch is computed from the download and is in "
+        "the checksum file of the release. The steps are in `docs/pull-request-workflow.md` (Tool pins).",
+        "",
+        "| Tool | Pin | Moves to | In the cooldown | Newer line | Not checked |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        cooling = NO_VALUE
+        if r["cooling"]:
+            version, leaves = r["cooling"]
+            cooling = f"`{version}` until {leaves.strftime(DAY_FORMAT)}"
+        cells = [
+            f"`{r['tool']}`",
+            f"`{r['pin']}`",
+            f"**`{r['move']['version']}`**" if r["move"] else NO_VALUE,
+            cooling,
+            f"`{r['newer_line']}`" if r["newer_line"] else NO_VALUE,
+            _cell_text("; ".join(r["not_checked"])) if r["not_checked"] else NO_VALUE,
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None, fetch=None, now=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument(
+        "--releases-dir", type=Path, required=True, help="the folder with the release list `<tool>.json` of each tool"
+    )
+    parser.add_argument("--patch-output", type=Path, required=True, help="write the patch to this file, if a pin can move")
+    parser.add_argument(
+        "--skip-cooldown",
+        action="store_true",
+        help=f"also move a pin to a release that is younger than {COOLDOWN_DAYS} days (an on-demand run for a security fix)",
+    )
+    parser.add_argument("--github-output", type=Path, help=f"append the step output `{PATCH_OUTPUT}` to this file")
+    args = parser.parse_args(argv)
+    fetch = fetch or fetch_https
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+
+    try:
+        texts = {path: (args.root / path).read_text(encoding="utf-8") for path in dict.fromkeys(t["dockerfile"] for t in TOOLS)}
+        pins = load_pins(texts)
+    except (OSError, ValueError) as err:
+        print(f"tool pin report: cannot read the pins: {err}", file=sys.stderr)
+        return 1
+    rows = [assess(tool, pins[tool["name"]], args.releases_dir, now, args.skip_cooldown, fetch) for tool in TOOLS]
+    patch = patch_text(texts, rows)
+    if patch:
+        args.patch_output.write_text(patch, encoding="utf-8")
+    report = render(rows, args.skip_cooldown, args.patch_output.name)
+    sys.stdout.write(report)
+    summary = os.environ.get(SUMMARY_ENV)
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(report)
+    if args.github_output:
+        with open(args.github_output, "a", encoding="utf-8") as handle:
+            handle.write(f"{PATCH_OUTPUT}={'true' if patch else 'false'}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

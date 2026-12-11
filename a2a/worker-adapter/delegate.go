@@ -113,6 +113,11 @@ const delegatePlatform = "platform"
 // profile declares), this one keeps junk off the bus.
 func validateDelegate(req lib.DelegateRequest) string {
 	switch {
+	case req.Script != "":
+		// A script child (#8282) is a script run's to ask for, and a script
+		// run has no turn here: every request this adapter takes is a
+		// model's, which names an agent and text, never a script.
+		return refuseDelegateScript
 	case strings.TrimSpace(req.Addressee) == "":
 		return "addressee is required"
 	case strings.TrimSpace(req.Text) == "":
@@ -137,6 +142,7 @@ func validateDelegate(req lib.DelegateRequest) string {
 // the entry a per-entry refusal is about.
 const (
 	refuseBatchNoWidth   = "this conversation takes one task per call; send addressee and text"
+	refuseDelegateScript = "a delegation names an agent and the task's text; it can't name a script"
 	refuseBatchOverWidth = "%d tasks; this conversation may hand out at most %d in one call: split them over turns or pick the ones that matter"
 	batchEntryRefusal    = "task %d: %s"
 )
@@ -150,7 +156,7 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 	if !req.IsBatch() {
 		return validateDelegate(req)
 	}
-	if req.Addressee != "" || req.Text != "" || len(req.Parameters) > 0 || len(req.Tasks) == 0 {
+	if req.Addressee != "" || req.Text != "" || req.Script != "" || len(req.Parameters) > 0 || len(req.Tasks) == 0 {
 		return lib.ValidateDelegateRequest(req).Error()
 	}
 	if width <= 1 {
@@ -160,7 +166,7 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 		return fmt.Sprintf(refuseBatchOverWidth, len(req.Tasks), width)
 	}
 	for i, e := range req.Tasks {
-		if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Parameters: e.Parameters}); why != "" {
+		if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}); why != "" {
 			return fmt.Sprintf(batchEntryRefusal, i+1, why)
 		}
 	}
@@ -204,52 +210,14 @@ func taskDelegateSocket(base string) (string, error) {
 	return filepath.Join(filepath.Dir(base), name), nil
 }
 
-// withDelegateSocket tells one turn's harness its delegate socket: in the
-// environment, and in the delegate MCP server's own env inside the
-// --mcp-config argument, which is where the harness passes it on to the
-// server (cmd/worker-adapter builds that argument once, with the configured
-// path). An argv with no such entry (an A2A_HARNESS_CMD override) is left as
-// it is, and rewrote reports whether the delegate server's entry was found.
-// Neither input is modified.
-func withDelegateSocket(argv, env []string, socket string) (out, outEnv []string, rewrote bool) {
-	return withDelegateSocketFor(claudeDriver{}, argv, env, socket)
-}
-
-// withDelegateSocketFor is withDelegateSocket for the harness d drives.
-func withDelegateSocketFor(d Driver, argv, env []string, socket string) (out, outEnv []string, rewrote bool) {
+// withDelegateSocketEnv is env with this turn's delegate socket added, for
+// the harness to pass on to the delegate server it starts (the server's own
+// env, in the turn's envelope, carries it too).
+func withDelegateSocketEnv(env []string, socket string) []string {
 	if env == nil {
 		env = os.Environ()
 	}
-	outEnv = append(slices.Clone(env), EnvDelegateSocket+"="+socket)
-	out, rewrote = d.WithDelegateServerEnv(argv, EnvDelegateSocket, socket)
-	return out, outEnv, rewrote
-}
-
-// withDelegateTargets hands one turn's delegateTargets part to the delegate
-// MCP server, as JSON in its env inside --mcp-config. A submission with no
-// part, or one that doesn't parse, leaves argv as it is, and the server names
-// platform only. It reports whether the server's entry was found. A
-// scopeClusters part beside the targets goes to the server the same way
-// (EnvScopeClusters); one that doesn't parse is left off, and the targets
-// still go.
-func withDelegateTargets(argv []string, origin *lib.Envelope) ([]string, bool) {
-	return withDelegateTargetsFor(claudeDriver{}, argv, origin)
-}
-
-// withDelegateTargetsFor is withDelegateTargets for the harness d drives.
-func withDelegateTargetsFor(d Driver, argv []string, origin *lib.Envelope) ([]string, bool) {
-	raw, ok := delegateTargetsJSON(origin)
-	if !ok {
-		return argv, false
-	}
-	out, rewrote := d.WithDelegateServerEnv(argv, EnvDelegateTargets, raw)
-	if !rewrote {
-		return out, false
-	}
-	if scope, ok := delegateScopeJSON(origin); ok {
-		out, _ = d.WithDelegateServerEnv(out, EnvScopeClusters, scope)
-	}
-	return out, true
+	return append(slices.Clone(env), EnvDelegateSocket+"="+socket)
 }
 
 // delegateScopeJSON is the submission's scopeClusters part as the JSON the
@@ -318,35 +286,4 @@ func delegateRoundsOf(origin *lib.Envelope) int {
 		return 1
 	}
 	return targets.Rounds()
-}
-
-// withDelegateServerEnv sets key to value in the delegate MCP server's env
-// inside the --mcp-config argument, reporting whether the server's entry was
-// found. argv is not modified.
-func withDelegateServerEnv(argv []string, key, value string) (out []string, rewrote bool) {
-	out = slices.Clone(argv)
-	for i := 1; i < len(out); i++ {
-		if out[i-1] != MCPConfigFlag {
-			continue
-		}
-		var cfg map[string]map[string]map[string]any
-		if err := json.Unmarshal([]byte(out[i]), &cfg); err != nil {
-			continue
-		}
-		srv, ok := cfg[MCPServersKey][DelegateMCPServer]
-		if !ok {
-			continue
-		}
-		srvEnv, _ := srv[MCPEnvKey].(map[string]any)
-		if srvEnv == nil {
-			srvEnv = map[string]any{}
-		}
-		srvEnv[key] = value
-		srv[MCPEnvKey] = srvEnv
-		if b, err := json.Marshal(cfg); err == nil {
-			out[i] = string(b)
-			rewrote = true
-		}
-	}
-	return out, rewrote
 }

@@ -1,13 +1,14 @@
 """Show a Slack thread's delegated work as one plan, and keep its session status valid.
 
 Installed into the image at ``/opt/hermes/gateway/slack_ux_status.py``.
-``apply_slack_ux_status.py`` makes the Slack adapter's thread-status setter
-and its message-event builder hand over to this module when ``KAGE_SLACK_UX``
-is on, ``gateway/kanban_progress_lines.py`` calls :func:`start_row`,
+``gateway/kanban_progress_lines.py`` calls :func:`start_row`,
 :func:`deliver_row` and :func:`settle_row` for a Slack card, and
-``gateway/slack_ux_reactions.py`` calls :func:`expect_cards` for the cards a
-turn opened. With the flag off none of those callers
-reaches anything here. What the blocks look like is
+``gateway/slack_ux_reactions.py`` calls :func:`expect_cards` for the
+follow-ups a completion extends its ask to. With the flag off none of those callers
+reaches anything here. No patch wires this module into Hermes' own Slack adapter,
+which an operator install does not run, so nothing in the image calls
+:func:`set_thread_status`, and :func:`note_ask` is reached only from
+``gateway/slack_ux_clicks.py``. What the blocks look like is
 ``agents/platform/scripts/slack_status.py``; this module decides when to post
 them.
 
@@ -67,8 +68,7 @@ The plan holds the thread's session status: ``processing`` while a row runs,
 turn ending in the thread does not close it under either. It also holds
 ``processing`` for each card a turn in the thread just handed work to until
 that card starts, rolls a note or settles (:func:`expect_cards`, which
-``slack_ux_reactions`` calls as the turn ends, after its acknowledgement has
-posted), so Working… stays on from the acknowledgement to the card's row. A
+``slack_ux_reactions`` calls for the follow-ups of a completion), so Working… stays on from the acknowledgement to the card's row. A
 card waiting on its parents holds only while nothing on the plan waits on the
 user or gave up, since behind either it may never start. Once no row is
 running or waiting, the session is closed and the plan is forgotten here, and

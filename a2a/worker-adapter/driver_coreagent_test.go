@@ -423,3 +423,57 @@ func TestCoreAgentKeepsOnlyTheResumedConversation(t *testing.T) {
 		t.Errorf("a turn that resumes nothing kept %v", d.conv.history)
 	}
 }
+
+// The worker's turn budget travels in every turn's envelope, through each
+// per-turn copy of the driver (a profile task's policy, a turn's MCP servers
+// and allow rules), and WithMaxTurns leaves any other driver as it is.
+func TestTheCoreAgentEnvelopeCarriesTheTurnBudget(t *testing.T) {
+	budget := func(d Driver) int {
+		t.Helper()
+		b, err := d.EncodeUser("hi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env coreagentwire.Envelope
+		if err := json.Unmarshal(b, &env); err != nil {
+			t.Fatal(err)
+		}
+		return env.MaxTurns
+	}
+	d := WithMaxTurns(NewCoreAgentDriver(coreagentwire.Policy{}, nil), 7)
+	for name, got := range map[string]Driver{
+		"the pod's driver":   d,
+		"a profile's policy": d.(coreAgentDriver).WithPolicy(coreagentwire.Policy{Tools: []string{"read_file"}}),
+		"a turn's servers":   turnDriver(d, nil, nil),
+		"a turn's allow":     d.(coreAgentDriver).WithAllow([]string{"mcp:a2a/delegate"}),
+	} {
+		if n := budget(got); n != 7 {
+			t.Errorf("%s: max_turns %d, want 7", name, n)
+		}
+	}
+	if n := budget(NewCoreAgentDriver(coreagentwire.Policy{}, nil)); n != 0 {
+		t.Errorf("a driver without a budget sent max_turns %d", n)
+	}
+	if got := WithMaxTurns(agyDriver{}, 7); got != (agyDriver{}) {
+		t.Errorf("WithMaxTurns changed a non-core-agent driver: %#v", got)
+	}
+}
+
+// A turn the harness ended at its budget fails with error_max_turns, the
+// token the gateway words for the person; any other failure keeps
+// error_during_execution.
+func TestATurnThatUsedItsBudgetFailsWithErrorMaxTurns(t *testing.T) {
+	for line, want := range map[string]string{
+		`{"type":"result","failed":true,"reason":"max_turns","error":"the turn used its model calls (20)"}`: coreAgentMaxTurnsToken,
+		`{"type":"result","failed":true,"error":"model: boom"}`:                                             coreAgentErrorToken,
+		`{"type":"result","failed":true,"reason":"something-newer","error":"x"}`:                            coreAgentErrorToken,
+	} {
+		evs, err := coreAgentDriver{}.NewDecoder().Decode([]byte(line))
+		if err != nil || len(evs) != 1 || !evs[0].Failed {
+			t.Fatalf("%s: events %+v, err %v", line, evs, err)
+		}
+		if tok, _, _ := strings.Cut(evs[0].Token, reasonDetailSeparator); tok != want {
+			t.Errorf("%s: token %q, want %q", line, evs[0].Token, want)
+		}
+	}
+}

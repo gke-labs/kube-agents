@@ -100,6 +100,19 @@ func (p *PrincipalMap) Section(keyPrefix, valuePrefix string) *PrincipalMap {
 	return out
 }
 
+// Users is every mapped backend user id, in no order.
+func (p *PrincipalMap) Users() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([]string, 0, len(p.m))
+	for k, v := range p.m {
+		if v != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 // Len reports how many identities are mapped.
 func (p *PrincipalMap) Len() int {
 	p.mu.RLock()

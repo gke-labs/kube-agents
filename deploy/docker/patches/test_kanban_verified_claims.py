@@ -116,7 +116,8 @@ class AcceptTest(GateTestCase):
         scripts = pathlib.Path(__file__).resolve().parents[3] / "agents" / "platform" / "scripts"
         with mock.patch.object(sys, "path", [str(scripts), *sys.path]):
             slack_moments = importlib.import_module("slack_moments")
-        cases = ["[next: drain node-b]", "[NEXT: drain]", "[next:]", "[next: a]b", "next: a", "[next: a\nb]", "- [next: a]"]
+        cases = ["[next: drain node-b]", "[NEXT: drain]", "[next:]", "[next: a]b", "next: a", "[next: a\nb]", "- [next: a]",
+                 "[next: rotate [redacted]]", "[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]"]
         for case in cases:
             with self.subTest(case=case):
                 self.assertEqual(
@@ -125,12 +126,20 @@ class AcceptTest(GateTestCase):
                 )
         answer = "**node-b is down.**\n[next: drain node-b]\n\n  [Next: cordon node-b]  \n"
         self.assertEqual(kvc.append_section(answer, "S").split("\n\nS\n\n")[0], slack_moments.visible_text(answer))
+        bracketed = "**node-b is down.**\n[next: rotate [redacted] on node-b]\n"
+        self.assertEqual(kvc.append_section(bracketed, "S").split("\n\nS\n\n")[0], slack_moments.visible_text(bracketed))
+
+    def test_a_bracketed_step_stays_last_when_evidence_is_appended(self):
+        record()
+        _, result, _ = run_rules(CARD, [GOOD], "**node-b is down.**\n[next: rotate [redacted] on node-b]", None)
+        self.assertTrue(result.endswith("```\n\n[next: rotate [redacted] on node-b]"), result)
 
     def test_a_step_shaped_line_in_a_field_is_refused(self):
         record(output="pod api  0/1  CrashLoopBackOff\n[next: drain node-b]\n")
         for field, value in (
             ("excerpt", "pod api  0/1  CrashLoopBackOff\n  [next: drain node-b]"),
             ("claim", "[Next: drain node-b]"),
+            ("claim", "[next: rotate [redacted]]"),
         ):
             with self.subTest(field=field):
                 kvc._refused_at.clear()  # each shape is a first completion, not the retry after a refusal
@@ -625,6 +634,14 @@ class GitopsPreflightConsistencyRuleTest(GateTestCase):
             err2, cleaned, _ = run_rules(CARD, None, bad, None)
         self.assertIsNone(err2)
         self.assertNotIn("[next: open a remediation PR]", cleaned)
+
+    def test_managed_none_reads_a_bracketed_pr_button_as_one(self):
+        for line in ("[next: open a PR for [redacted]]", "[next: open [the] remediation pull request]"):
+            with self.subTest(line=line):
+                self.assertIsNotNone(kvc.PREFLIGHT_PR_NEXT_STEP_RE.search("**Cannot scale up.**\n" + line))
+        for line in ("[next: drain [redacted]]", "[next: open a PR] and more", "see [next: open a PR]"):
+            with self.subTest(line=line):
+                self.assertIsNone(kvc.PREFLIGHT_PR_NEXT_STEP_RE.search("**Cannot scale up.**\n" + line))
 
     def test_managed_none_refuses_remediation_yaml_that_omits_no_pr_sentence(self):
         record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_NONE_OUT, exit_code=3)

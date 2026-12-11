@@ -9,8 +9,8 @@
 # must produce no finding (gke-labs/kube-agents#1982, #2599, #7097).
 #
 # Why `obtainability-audit` rather than `gcp-networking-fabric-audit`: the
-# networking fabric audit reads GCP APIs only with no cluster `kubectl` reads,
-# whereas `obtainability-audit` already sweeps every cluster via `kubectl` and
+# networking fabric audit reads no in-cluster objects except the Services
+# behind per-Service firewall rules, whereas `obtainability-audit` already sweeps every cluster via `kubectl` and
 # reads Gateway API `HTTPRoute` objects (§3.26, as in
 # `networking-gateway-ingress-port-mismatch` and
 # `networking-ip-masq-agent-missing-ccc-toleration`). The prompt asks for the

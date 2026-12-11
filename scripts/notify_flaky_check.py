@@ -71,6 +71,28 @@ again and that fails, since the sweep lists successes and reads a run's latest
 attempt, so that run is not seen until an attempt after the red goes green,
 and then every failed attempt behind it is a row.
 
+Which issues it has written is kept between runs, by number. The issue list
+(`GET /issues?labels=ci:flaky`) is not current after a write: on 2026-12-02 it
+did not show the tracker its own earlier issues for about 95 minutes, nor the
+runs recorded on an issue closed that hour, and six sweeps in a row each opened
+a new issue for the same two runs (gke-labs/kube-agents#7972). A read of one
+issue by number was current at once in every measurement; no form of the list
+was. So `--index-file` (or `FLAKY_CHECK_INDEX_FILE`) names a JSON file holding
+the numbers of the tracker's issues, which the workflow carries from one run
+to the next in the Actions cache. When a workflow's issues are listed, its
+indexed issues are read by number, once per run, and laid over the list. The
+file is rewritten after every issue write and at the end of the run: what was
+loaded, what this run wrote, and the tracker's issues the lists showed, so a
+healthy list rebuilds a lost index. An open issue stays in it; a closed one
+leaves `SWEEP_WINDOW_DAYS` plus a day after its close, when no run the sweep
+can still list was recorded on it; one that is gone or transferred leaves at
+once. Without the file, or with one that cannot be read, a run trusts the list
+as before. A run that finds no file asks the Actions cache whether an entry
+exists for its branch: if one does, the restore failed, and the run leaves the
+index unsaved so that its thinner file does not become the newest entry in
+place of the one the next run can still restore. What the index does not cover is beside `INDEX_CLOSED_KEEP_DAYS`
+and `MAX_INDEX_ISSUES` below, and in the workflow's comment on concurrency.
+
 Setup: none. It writes to this repository with the workflow's own `GITHUB_TOKEN`
 and creates the `ci:flaky` label the first time it needs it.
 
@@ -85,6 +107,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -129,6 +152,12 @@ ISSUE_BODY_FIELD = "body"
 # What GitHub answers for an issue that was deleted. The overlay reads issues
 # by number and has nothing to lay over for one of these.
 ISSUE_GONE_STATUSES = (404, 410)
+ISSUE_CLOSED_AT_FIELD = "closed_at"
+ISSUE_LABELS_FIELD = "labels"
+ISSUE_LABEL_NAME_FIELD = "name"
+# The key the issue endpoints put on a pull request and on nothing else.
+ISSUE_PULL_REQUEST_FIELD = "pull_request"
+ISSUE_UPDATED_AT_FIELD = "updated_at"
 UNKNOWN_LOGIN = "unknown"
 
 # Lines in a job log that name what failed, each with one capture group holding
@@ -282,6 +311,11 @@ SEEN_FIELD_SEPARATOR = ":"
 SEEN_KEY_FIELDS = 3
 MAX_SEEN_KEYS = 1000
 
+# The workflow id inside an issue's marker line: which workflow's listing an
+# indexed issue belongs to, so a run reads only the indexed issues of the
+# workflows it lists.
+MARKER_WORKFLOW = re.compile(re.escape(MARKER_PREFIX) + r"workflow=(\d+) ")
+
 WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 
 # The workflows `--sweep` reads, by the `name:` each declares. What may go on
@@ -290,7 +324,9 @@ WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 # `Validate PR Title`, which a title edit legitimately turns green without a
 # commit, and `UX Evidence`, which a body edit does; `Security Scanning`, whose advisory database moves between attempts,
 # so a green re-run there is the database changing rather than the check
-# flaking; and the `pull_request_target` automations (`Risk Classification`,
+# flaking; `Image Vulnerability Scan`, a report on registries and the
+# vulnerability data of the day that gates nothing and shows a failure of
+# those in its summary; and the `pull_request_target` automations (`Risk Classification`,
 # `Hold Unresolved Threads`, `Merge Gate`, `Auto Enqueue`), which are not checks
 # on the tree at all; and `Scale Lane`, a measurement lane that downloads a
 # control plane and seeds a cluster, gates nothing, and reports a red of its
@@ -302,6 +338,8 @@ WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
+    "Bus nats-server Version Tests",
+    "Chart Release Size Encoder Tests",
     "CodeQL",
     "Conformance",
     "Docker Build",
@@ -311,6 +349,7 @@ WATCHED_WORKFLOWS = (
     "GHES Proxy Tests",
     "Installer Cross-OS Validation Matrix",
     "Installer tests on bash 3.2",
+    "License Check",
     "Operator Tests",
     "Prettier Check",
     "Python Unit Tests",
@@ -332,6 +371,75 @@ SLICE_DAYS = 1
 # The list endpoint returns at most this many runs however many match.
 RUNS_LIST_CAP = 1000
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+# The index of the tracker's issues that survives between runs (the module
+# docstring says why). The file is one JSON object:
+#
+#     {"version": 1,
+#      "issues": {"7861": {"workflow": 283093120, "state": "open", "closed_at": null}}}
+#
+# keyed on the issue number, with what pruning and the per-workflow read need
+# and nothing a run could not rebuild from the issue itself. It holds no time
+# of writing, so a run that changes nothing leaves the bytes alone and the
+# workflow saves no new cache entry for it.
+INDEX_FILE_ENV = "FLAKY_CHECK_INDEX_FILE"
+INDEX_VERSION = 1
+INDEX_VERSION_FIELD = "version"
+INDEX_ISSUES_FIELD = "issues"
+INDEX_WORKFLOW_FIELD = "workflow"
+INDEX_STATE_FIELD = "state"
+INDEX_CLOSED_AT_FIELD = "closed_at"
+INDEX_ENCODING = "utf-8"
+INDEX_TEMP_SUFFIX = ".tmp"
+# The most of the file a run reads, and the most digits an issue number in it
+# may have. At MAX_INDEX_ISSUES entries the file is about ten kilobytes; a
+# larger one, or a longer number, is not something this script wrote, and
+# parsing either could cost the run (Python refuses to convert a digit string
+# past a few thousand characters).
+INDEX_MAX_BYTES = 1 << 20
+INDEX_MAX_NUMBER_DIGITS = 18
+# How a run that found no index file tells a first run from a failed restore:
+# the key prefix the workflow saves the index under, and the run's own ref,
+# which is the cache scope its saves go to. The cache list endpoint takes
+# both -- `key` matches as a prefix -- and answers with a count, so one entry
+# a page is all the question needs.
+INDEX_CACHE_PREFIX_ENV = "FLAKY_CHECK_INDEX_CACHE_PREFIX"
+REF_ENV = "GITHUB_REF"
+CACHE_LIST_PATH = "/repos/{repo}/actions/caches"
+CACHE_KEY_PARAMETER = "key"
+CACHE_REF_PARAMETER = "ref"
+CACHE_PAGE_SIZE_PARAMETER = "per_page"
+CACHE_QUESTION_PAGE_SIZE = 1
+CACHE_COUNT_FIELD = "total_count"
+# How long a closed issue stays indexed after its close. The tracker adds
+# rows to open issues only, so every run recorded on a closed issue was
+# created before the close, and the sweep lists runs created in the last
+# SWEEP_WINDOW_DAYS: past that long after the close no run it lists can be on
+# the issue. The extra day is margin for clocks and for a sweep that started
+# before the close was stamped. After that the issue is found through the
+# list alone, as every closed issue was before the index: what that can cost
+# is the link back from a recurrence opened while the closed list is stale,
+# and a second issue for a run older than the window that someone dispatches
+# by id while it is.
+INDEX_CLOSED_MARGIN_DAYS = 1
+INDEX_CLOSED_KEEP_DAYS = SWEEP_WINDOW_DAYS + INDEX_CLOSED_MARGIN_DAYS
+# The most issues the index keeps. Each indexed issue of a workflow costs one
+# read by number in every run that lists that workflow's issues. What that
+# is spent from: GitHub's REST rate-limit page gives `GITHUB_TOKEN` 1,000
+# requests an hour per repository, and 15,000 for resources that belong to a
+# GitHub Enterprise Cloud account, which this repository's organisation is
+# (its plan reads `enterprise`). Measured on 2026-12-03, a dry-run sweep of
+# this repository cost 235 requests with no index and 268 with an index of
+# 33 issues, so four sweeps an hour are about 940 and 1,070; an index at the
+# bound with every workflow listed adds at most 400 an hour to the first
+# figure. That fits the 15,000 with room and would not fit the 1,000, so a
+# repository on the lower limit needs a smaller bound or a longer interval.
+# On 2026-12-03 three `ci:flaky` issues were open and 152 closed in all. Past the
+# bound the closed issues go first, the longest closed first, then the open
+# ones with the lowest numbers; an issue dropped this way is found through
+# the list, and comes back into the index when the list shows it and there
+# is room.
+MAX_INDEX_ISSUES = 100
 
 # `warn` writes a runner annotation as well as a log line when this is set:
 # the sweep's "left to the next one" outcomes are worth a yellow mark on the
@@ -473,7 +581,7 @@ def keys(failed_jobs):
     attempt as the others: a leg that died downloading is not the same flake as
     the leg that failed a test. One exception: a job with no matrix suffix that
     names no test drops out when a matrix leg of the same name failed. That is
-    a join over its legs, such as `Run Python Unit Tests` over its `(shard k/3)`
+    a join over its legs, such as `Run Python Unit Tests` over its `(shard k/n)`
     shards, failing because a shard did; its log names no test, and filing it
     would open an issue per failed join step on every shard failure. A failure
     of the join's own, such as a coverage download, beside a failed shard drops
@@ -482,7 +590,9 @@ def keys(failed_jobs):
     and so does a matrix leg that names no test beside one that does. When one
     attempt names more containers than MAX_CONTAINERS_PER_ATTEMPT the failure
     is the jobs', not the tests', and every job files under its name with the
-    ids it named.
+    ids it named -- except the join, which drops out beside its failed legs on
+    this side of the cap as on the other: sixty classes red in a shard fail the
+    join for the same reason one class does.
     """
 
     with_ids = [job for job in failed_jobs if job["test_ids"]]
@@ -490,18 +600,20 @@ def keys(failed_jobs):
     ids = all_test_ids(with_ids)
     containers = sorted({container(test_id) for test_id in ids})
     found = {}
+    failed_legs = {MATRIX_SUFFIX.sub("", job["name"]) for job in failed_jobs if MATRIX_SUFFIX.search(job["name"])}
+    # Before the cap is read, not under one side of it: past the cap every
+    # job files by name, and the join would be one of them.
+    joins = [
+        job for job in without if not MATRIX_SUFFIX.search(job["name"]) and job["name"] in failed_legs
+    ]
     if len(containers) > MAX_CONTAINERS_PER_ATTEMPT:
         without = failed_jobs
     else:
         for key in containers:
             found[key] = [test_id for test_id in ids if container(test_id) == key]
-        failed_legs = {
-            MATRIX_SUFFIX.sub("", job["name"]) for job in failed_jobs if MATRIX_SUFFIX.search(job["name"])
-        }
-        without = [
-            job for job in without if MATRIX_SUFFIX.search(job["name"]) or job["name"] not in failed_legs
-        ]
     for job in without:
+        if any(job is join for join in joins):
+            continue
         for key in job_keys(job):
             found[key] = sorted(set(found.get(key, [])) | set(job["test_ids"]))
     return found
@@ -746,6 +858,199 @@ def render_comment(repo, added, count):
 
 
 # --------------------------------------------------------------------------- #
+# The index of the tracker's issues that survives between runs
+# --------------------------------------------------------------------------- #
+
+
+def _parse_time(text):
+    """An API timestamp as a datetime, or None for anything else."""
+    try:
+        return datetime.strptime(text, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def marker_workflow(body):
+    """The workflow id in an issue body's marker, or None when it has none."""
+    match = MARKER_WORKFLOW.search(body or "")
+    return int(match.group(1)) if match else None
+
+
+def has_label(issue):
+    """Whether an issue read by number carries the `ci:flaky` label, which is
+    what the list filters on: an issue someone took the label off is no more
+    the tracker's by number than by list."""
+    labels = issue.get(ISSUE_LABELS_FIELD) or []
+    return LABEL in [label.get(ISSUE_LABEL_NAME_FIELD) if isinstance(label, dict) else label for label in labels]
+
+
+def index_entry(issue, previous, now):
+    """What the index keeps for one issue, from a copy of the issue.
+
+    `previous` is the entry it replaces, if any. A closed issue always carries
+    the time of its close on GitHub; a copy that does not keeps the time the
+    index already had, or takes `now`, so the entry still leaves on schedule.
+    """
+    closed_at = None
+    state = ISSUE_OPEN
+    if issue.get(ISSUE_STATE_FIELD) == ISSUE_CLOSED:
+        state = ISSUE_CLOSED
+        closed_at = issue.get(ISSUE_CLOSED_AT_FIELD)
+        if _parse_time(closed_at) is None:
+            closed_at = (previous or {}).get(INDEX_CLOSED_AT_FIELD)
+        if _parse_time(closed_at) is None:
+            closed_at = now.strftime(TIMESTAMP_FORMAT)
+    return {
+        INDEX_WORKFLOW_FIELD: marker_workflow(issue.get(ISSUE_BODY_FIELD)),
+        INDEX_STATE_FIELD: state,
+        INDEX_CLOSED_AT_FIELD: closed_at,
+    }
+
+
+def load_index(path):
+    """The index file as (number -> entry, whether a file was there). Never
+    raises: a file that is missing, empty, too large or not an index is an
+    empty index, and one log line says which. Whatever else a file can do to
+    the parser is caught here too: a run that died on its index would leave
+    the file as it was, restore it again, and die on every later run."""
+    if not path:
+        return {}, False
+    try:
+        return _read_index(path)
+    except Exception as error:  # noqa: BLE001 -- see the docstring
+        log(f"index: {path} could not be loaded ({type(error).__name__}: {error}); this run trusts the issue list alone")
+        return {}, True
+
+
+def _read_index(path):
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(INDEX_MAX_BYTES + 1)
+    except FileNotFoundError:
+        log(f"index: {path} does not exist; this run trusts the issue list alone")
+        return {}, False
+    except OSError as error:
+        log(f"index: {path} cannot be read ({error}); this run trusts the issue list alone")
+        return {}, True
+    if len(data) > INDEX_MAX_BYTES:
+        log(f"index: {path} is larger than {INDEX_MAX_BYTES} bytes; this run trusts the issue list alone")
+        return {}, True
+    try:
+        raw = data.decode(INDEX_ENCODING)
+    except UnicodeDecodeError as error:
+        log(f"index: {path} cannot be read ({error}); this run trusts the issue list alone")
+        return {}, True
+    if not raw.strip():
+        log(f"index: {path} is empty; this run trusts the issue list alone")
+        return {}, True
+    try:
+        document = json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        # RecursionError: nesting deeper than the parser's stack.
+        log(f"index: {path} is not JSON ({type(error).__name__}: {error}); this run trusts the issue list alone")
+        return {}, True
+    issues = document.get(INDEX_ISSUES_FIELD) if isinstance(document, dict) else None
+    if not isinstance(issues, dict) or document.get(INDEX_VERSION_FIELD) != INDEX_VERSION:
+        log(f"index: {path} is not a version {INDEX_VERSION} index; this run trusts the issue list alone")
+        return {}, True
+    entries = {}
+    for key, value in issues.items():
+        # A hand edit can leave anything; an entry is a positive issue number
+        # of a believable length and an object, and each field falls back to
+        # the value that costs a read rather than a miss.
+        if not (
+            isinstance(key, str)
+            and len(key) <= INDEX_MAX_NUMBER_DIGITS
+            and key.isascii()
+            and key.isdigit()
+            and int(key)
+            and isinstance(value, dict)
+        ):
+            continue
+        workflow = value.get(INDEX_WORKFLOW_FIELD)
+        closed = value.get(INDEX_STATE_FIELD) == ISSUE_CLOSED
+        closed_at = value.get(INDEX_CLOSED_AT_FIELD)
+        entries[int(key)] = {
+            INDEX_WORKFLOW_FIELD: workflow if isinstance(workflow, int) and not isinstance(workflow, bool) else None,
+            INDEX_STATE_FIELD: ISSUE_CLOSED if closed else ISSUE_OPEN,
+            INDEX_CLOSED_AT_FIELD: closed_at if closed and isinstance(closed_at, str) else None,
+        }
+    log(f"index: {len(entries)} issue(s) from {path}")
+    return entries, True
+
+
+def prune_index(entries, now):
+    """The entries worth keeping: every open issue, and a closed one until
+    INDEX_CLOSED_KEEP_DAYS after its close, MAX_INDEX_ISSUES at most."""
+    kept = {}
+    for number, entry in entries.items():
+        if entry[INDEX_STATE_FIELD] == ISSUE_CLOSED:
+            closed_at = _parse_time(entry[INDEX_CLOSED_AT_FIELD])
+            if closed_at is None:
+                # A close with no readable time is kept as though just closed.
+                entry = dict(entry, **{INDEX_CLOSED_AT_FIELD: now.strftime(TIMESTAMP_FORMAT)})
+            elif now - closed_at >= timedelta(days=INDEX_CLOSED_KEEP_DAYS):
+                continue
+        kept[number] = entry
+    if len(kept) > MAX_INDEX_ISSUES:
+        # First to go first: closed, longest closed first; then open, oldest first.
+        order = sorted(
+            kept,
+            key=lambda number: (
+                kept[number][INDEX_STATE_FIELD] != ISSUE_CLOSED,
+                kept[number][INDEX_CLOSED_AT_FIELD] or "",
+                number,
+            ),
+        )
+        kept = {number: kept[number] for number in order[-MAX_INDEX_ISSUES:]}
+    return kept
+
+
+def render_index(entries):
+    """The index file's text: the same entries give the same bytes."""
+    document = {
+        INDEX_VERSION_FIELD: INDEX_VERSION,
+        INDEX_ISSUES_FIELD: {str(number): entries[number] for number in sorted(entries)},
+    }
+    return json.dumps(document, indent=1) + "\n"
+
+
+def write_index(path, entries):
+    """Write the index file, whole or not at all. Never raises: the index is
+    an aid, and a run that cannot keep it has still recorded its flakes.
+
+    The text goes to a temporary file beside the target and is renamed over
+    it, so a run killed mid-write leaves the earlier file. An unchanged index
+    is not rewritten, and an index with no issue does not create the file: a
+    file is what the workflow saves, and an empty one carries nothing a miss
+    does not.
+    """
+    text = render_index(entries)
+    try:
+        try:
+            with open(path, encoding=INDEX_ENCODING) as handle:
+                if handle.read() == text:
+                    return
+        except FileNotFoundError:
+            if not entries:
+                return
+        except UnicodeDecodeError:
+            pass
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(dir=directory, suffix=INDEX_TEMP_SUFFIX)
+        try:
+            with os.fdopen(descriptor, "w", encoding=INDEX_ENCODING) as handle:
+                handle.write(text)
+            os.replace(temporary, path)
+        except BaseException:
+            os.unlink(temporary)
+            raise
+    except OSError as error:
+        log(f"index: {path} could not be written ({error}); the next run trusts the issue list for this run's issues")
+
+
+# --------------------------------------------------------------------------- #
 # GitHub API
 # --------------------------------------------------------------------------- #
 
@@ -778,6 +1083,141 @@ class GitHubAPI(BaseGitHubAPI):
         # the answer over the list, so a later run in the same process sees the
         # issue and the body its own earlier write left.
         self.written = {}
+        # The same overlay for issues an earlier process wrote (`use_index`):
+        # `index` is the file's entries by number, `index_unread` the loaded
+        # numbers not yet read by number in this run, and `indexed` the copy
+        # each read returned. An indexed issue is read once per run, when its
+        # workflow's issues are first listed, and that copy is reused by every
+        # later listing; once this process writes the issue it moves to
+        # `written` and is read again each time, as above.
+        self.index_path = None
+        self.index_writable = False
+        self.index = {}
+        self.index_unread = set()
+        self.indexed = {}
+
+    def use_index(self, path, writable, cache_prefix=None, ref=None):
+        """Load the index file at `path`. `writable` is False under --dry-run,
+        which reads the index and leaves the file alone.
+
+        `cache_prefix` and `ref` are the key prefix and the branch the
+        workflow saves the index under. With a prefix, a run that finds no
+        file asks the cache whether an entry exists there (`_restore_failed`). One that does was not
+        restored -- the cache service refused the download, or the workflow's
+        segment timeout cut it short -- and a file saved by this run would be
+        the newest entry, restored by every later run in place of the fuller
+        one. So this run keeps no file: the workflow has nothing to save, and
+        the next run restores the entry that is still there.
+        """
+        self.index_path = path
+        entries, found = load_index(path)
+        self.index_writable = bool(path) and writable
+        if self.index_writable and not found and cache_prefix and self._restore_failed(cache_prefix, ref):
+            self.index_writable = False
+        self.index = prune_index(entries, _utcnow())
+        self.index_unread = set(self.index)
+
+    def _restore_failed(self, cache_prefix, ref):
+        """Whether the cache holds, or may hold, an index entry this run
+        should have been given.
+
+        Only a count of zero is a first run. Whatever leaves the question
+        unanswered counts as yes, and the run saves nothing: no ref to ask
+        about (a runner always sets one), a failure that may pass, an answer
+        that is not a count. The next run asks again, and what this one risks
+        is its own issues' numbers, not the entry. The one exception is a
+        question GitHub refuses: a token that may not ask would otherwise
+        mean no index is ever saved, which is the larger loss, so that run
+        saves as a first run would and the warning says so.
+        """
+        if not ref:
+            warn(f"index: ${REF_ENV} is not set, so the cache cannot be asked about; this run does not save its index")
+            return True
+        query = urllib.parse.urlencode(
+            {
+                CACHE_KEY_PARAMETER: cache_prefix,
+                CACHE_REF_PARAMETER: ref,
+                CACHE_PAGE_SIZE_PARAMETER: CACHE_QUESTION_PAGE_SIZE,
+            }
+        )
+        try:
+            answer = self.get(f"{CACHE_LIST_PATH.format(repo=self.repo)}?{query}")
+        except (urllib.error.HTTPError, urllib.error.URLError) as error:
+            if is_refusal(error):
+                warn(
+                    f"index: GitHub refused the cache list ({error}), so a failed restore cannot be told from a first run; "
+                    "this run saves its index as a first run would"
+                )
+                return False
+            warn(f"index: the cache list could not be read ({type(error).__name__}: {error}); this run does not save its index")
+            return True
+        count = answer.get(CACHE_COUNT_FIELD) if isinstance(answer, dict) else None
+        if not isinstance(count, int) or isinstance(count, bool):
+            warn("index: the cache list answered without a count; this run does not save its index")
+            return True
+        if count:
+            warn(
+                f"index: the cache holds an entry under {cache_prefix} for {ref} and none was restored; "
+                "this run trusts the issue list alone and does not save its index, so the next run restores that entry"
+            )
+            return True
+        return False
+
+    def save_index(self):
+        """Write the index: what was loaded and is still worth keeping, what
+        this run wrote, and the tracker's issues the lists showed."""
+        if self.index_writable:
+            self.index = prune_index(self.index, _utcnow())
+            self.index_unread &= set(self.index)
+            write_index(self.index_path, self.index)
+
+    def _note(self, issue):
+        """Keep the index entry of one of the tracker's issues current."""
+        number = issue[ISSUE_NUMBER_FIELD]
+        self.index[number] = index_entry(issue, self.index.get(number), _utcnow())
+
+    def _read_indexed(self, workflow_id):
+        """Read by number, once per run, the indexed issues of one workflow
+        (and any whose workflow the file does not say).
+
+        An issue that is gone, that answers under another number (a transfer),
+        or that no longer carries a marker or the label is not the tracker's
+        any more and leaves the index. A read that fails raises like a failed listing, and
+        the number stays unread for the next listing or the next run: going
+        on without it is how a second issue gets opened.
+        """
+        for number in sorted(self.index_unread, reverse=True):
+            if self.index[number][INDEX_WORKFLOW_FIELD] not in (workflow_id, None):
+                continue
+            issue = self.get(f"/repos/{self.repo}/issues/{number}", tolerate=ISSUE_GONE_STATUSES)
+            self.index_unread.discard(number)
+            if (
+                not issue
+                or issue.get(ISSUE_NUMBER_FIELD) != number
+                or ISSUE_PULL_REQUEST_FIELD in issue
+                or not has_label(issue)
+                or marker_workflow(issue.get(ISSUE_BODY_FIELD)) is None
+            ):
+                log(f"index: #{number} is gone, moved, or without its marker or label; dropping it")
+                del self.index[number]
+                continue
+            self.indexed[number] = issue
+            self._note(issue)
+
+    def _current(self, listed, reread):
+        """The copy to use for an issue the list returned: the one just read
+        again by number if this process wrote it, else whichever of the listed
+        copy and this run's indexed read GitHub changed last."""
+        number = listed.get(ISSUE_NUMBER_FIELD)
+        if number in reread:
+            return reread[number]
+        held = self.indexed.get(number)
+        if held is None:
+            return listed
+        if (listed.get(ISSUE_UPDATED_AT_FIELD) or "") > (held.get(ISSUE_UPDATED_AT_FIELD) or ""):
+            self.indexed[number] = listed
+            return listed
+        return held
 
     def run(self, run_id):
         return self.get(f"/repos/{self.repo}/actions/runs/{run_id}")
@@ -927,21 +1367,36 @@ class GitHubAPI(BaseGitHubAPI):
         """`ci:flaky` issues carrying this workflow's marker, newest first.
 
         The list endpoint returns pull requests too, so anything carrying a
-        `pull_request` key is dropped. The list can trail a write by seconds,
-        and a stale copy would open a second issue or rebuild a body without
-        the row just added. So every issue this process wrote for this
-        workflow is read again by number, and that copy stands in for the
-        listed one or is added where the list does not hold it yet. The read
-        is GitHub's current copy, not this process's memory: a row another
-        writer added, or a person closing the issue, shows in it. An answer
-        under another number is a transferred issue, which the read follows
-        to its new repository; it is left out, like one that is gone.
+        `pull_request` key is dropped. The list can trail a write, by seconds
+        or by more than an hour (2026-11-25 in `__init__`'s comment, 2026-12-02
+        in the module docstring), and a
+        stale copy would open a second issue or rebuild a body without the
+        row just added. So every issue this process wrote for this workflow
+        is read again by number, and that copy stands in for the listed one
+        or is added where the list does not hold it yet. The read is GitHub's
+        current copy, not this process's memory: a row another writer added,
+        or a person closing the issue, shows in it. An answer under another
+        number is a transferred issue, which the read follows to its new
+        repository; it is left out, like one that is gone.
+
+        The issues earlier processes wrote come from the index the same way,
+        at one read each per run, not per listing (`_read_indexed`). Such a
+        copy can be minutes old by a later listing, so where the list also
+        returns the issue the copy GitHub updated last is the one used. Where
+        the list does not return it, the held copy is used as it was read: a
+        list that trails and an issue a person closed since the read look the
+        same from here. So a run can add a row to an issue that was closed
+        after this run read it, where a fresh read would have opened a
+        recurrence; the next run reads the close. Every issue returned is
+        noted in the index, which is how the index starts and how it recovers
+        what a lost or older file did not hold.
         """
         # Every page: the closed list is the one the link back to an old
         # recurrence depends on, and it only grows.
         query = urllib.parse.urlencode({"labels": LABEL, "state": state})
         listed = self.get_all(f"/repos/{self.repo}/issues?{query}", per_page=PAGE_SIZE)
         prefix = workflow_marker(workflow_id)
+        self._read_indexed(workflow_id)
         reread = {}
         for number in sorted(self.written, reverse=True):
             if prefix not in self.written[number]:
@@ -949,16 +1404,23 @@ class GitHubAPI(BaseGitHubAPI):
             issue = self.get(f"/repos/{self.repo}/issues/{number}", tolerate=ISSUE_GONE_STATUSES)
             if issue and issue.get(ISSUE_NUMBER_FIELD) == number:
                 reread[number] = issue
+            else:
+                self.index.pop(number, None)
         listed_numbers = {issue.get(ISSUE_NUMBER_FIELD) for issue in listed}
-        issues = [issue for number, issue in reread.items() if number not in listed_numbers]
-        issues += [reread.get(issue.get(ISSUE_NUMBER_FIELD), issue) for issue in listed]
-        return [
+        by_number = {**self.indexed, **reread}
+        issues = [by_number[number] for number in sorted(by_number, reverse=True) if number not in listed_numbers]
+        issues += [self._current(issue, reread) for issue in listed]
+        found = [
             issue
             for issue in issues
             if issue.get(ISSUE_STATE_FIELD, state) == state
-            and "pull_request" not in issue
-            and prefix in (issue.get("body") or "")
+            and ISSUE_PULL_REQUEST_FIELD not in issue
+            and prefix in (issue.get(ISSUE_BODY_FIELD) or "")
         ]
+        for issue in found:
+            if isinstance(issue.get(ISSUE_NUMBER_FIELD), int):
+                self._note(issue)
+        return found
 
     def ensure_label(self):
         """422 is what GitHub returns for a label that already exists."""
@@ -970,9 +1432,16 @@ class GitHubAPI(BaseGitHubAPI):
         )
 
     def _remember(self, issue):
-        """Note a written issue for `issues_for_workflow` to read again."""
+        """Note a written issue for `issues_for_workflow` to read again, and
+        put it in the index file at once: a run that dies after this write
+        has still told the next run the issue's number."""
         if isinstance(issue, dict) and ISSUE_NUMBER_FIELD in issue:
-            self.written[issue[ISSUE_NUMBER_FIELD]] = issue.get(ISSUE_BODY_FIELD) or ""
+            number = issue[ISSUE_NUMBER_FIELD]
+            self.written[number] = issue.get(ISSUE_BODY_FIELD) or ""
+            self.indexed.pop(number, None)
+            self.index_unread.discard(number)
+            self._note(issue)
+            self.save_index()
         return issue
 
     def create_issue(self, title, body):
@@ -1115,7 +1584,20 @@ def parse_args(argv):
         default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO),
         help="owner/name (default: $GITHUB_REPOSITORY)",
     )
-    parser.add_argument("--dry-run", action="store_true", help="print the issue instead of writing it")
+    parser.add_argument(
+        "--index-file",
+        default=os.environ.get(INDEX_FILE_ENV) or None,
+        help=f"JSON file of the tracker's issue numbers, kept between runs (default: ${INDEX_FILE_ENV}; none: trust the issue list)",
+    )
+    parser.add_argument(
+        "--index-cache-prefix",
+        default=os.environ.get(INDEX_CACHE_PREFIX_ENV) or None,
+        help=(
+            "Actions cache key prefix the index file is saved under; with it, a run that finds no file "
+            f"saves none when the cache holds an entry it was not given (default: ${INDEX_CACHE_PREFIX_ENV})"
+        ),
+    )
+    parser.add_argument("--dry-run", action="store_true", help="print the issue instead of writing it or the index file")
     return parser.parse_args(argv)
 
 
@@ -1126,7 +1608,7 @@ def record(api, repo, run_id, attempt, dry_run):
     latest. The workflow's issues are listed here, just before the first
     write, never handed in: two runs recorded in one sweep must each see the
     other's writes, which the client reads again by number because the list
-    can trail them. Returns the exit status: 1 when a write was refused, so
+    can trail them, as it reads the indexed issues of earlier processes. Returns the exit status: 1 when a write was refused, so
     the run shows it.
     """
     current = api.attempt(run_id, attempt) if attempt else api.run(run_id)
@@ -1255,7 +1737,9 @@ def sweep(api, repo, dry_run):
                 # writes: two candidates sharing a fingerprint would otherwise
                 # both see the state before either wrote, and open two issues
                 # for one container. The list can trail a write, so the client
-                # reads again what this process wrote (`issues_for_workflow`).
+                # reads again by number what this process wrote, and once per
+                # run what the index says earlier ones did
+                # (`issues_for_workflow`).
                 known = recorded_greens(workflow_listings(api, workflow["id"]))
                 for run in candidates:
                     if (run["id"], run["run_attempt"]) in known:
@@ -1276,6 +1760,12 @@ def sweep(api, repo, dry_run):
     return 1 if missing or broken or refused_writes else 0
 
 
+def run(api, args):
+    if args.sweep:
+        return sweep(api, args.repo, args.dry_run)
+    return record(api, args.repo, args.run_id, args.attempt, args.dry_run)
+
+
 def main(argv=None):
     args = parse_args(argv)
 
@@ -1285,9 +1775,21 @@ def main(argv=None):
         return 1
 
     api = GitHubAPI(args.repo, token)
-    if args.sweep:
-        return sweep(api, args.repo, args.dry_run)
-    return record(api, args.repo, args.run_id, args.attempt, args.dry_run)
+    if not args.index_file:
+        return run(api, args)
+    api.use_index(
+        args.index_file,
+        writable=not args.dry_run,
+        cache_prefix=args.index_cache_prefix,
+        ref=os.environ.get(REF_ENV),
+    )
+    # The file is also written after each issue write; this is the write that
+    # carries what the lists showed and drops what the run found gone, and it
+    # runs when the sweep raises too.
+    try:
+        return run(api, args)
+    finally:
+        api.save_index()
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ performance:
   tokens (since install): in 1200100 / out 34000
   spend (since install): 3.03 USD
   latency: in scripts/feedback-summary.sh's block
-chat turns (14 days): unavailable
+gateway tasks (14 days): unavailable
 feedback:
   Rating: [ 👍 / 👎 / 😐 ]
   What worked well:

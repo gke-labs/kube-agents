@@ -734,10 +734,12 @@ class UpgradeRunContractTest(unittest.TestCase):
         checkout back, so a run that raises it and then refuses strands someone
         else's clone on this run's ref. Both previews exit before the mode
         dispatch, but refusals do not stop there: full still runs the scope check,
-        the minter/KMS guard and the service-account 409 check, and operator and
-        harness still read the release's values to re-tag it. So the gate cannot
-        be raised once above the `case`; each arm has to raise it on its own,
-        after its last refusal and before its first write.
+        the minter/KMS guard and the service-account 409 check, operator and
+        harness still read the release's values to re-tag it, and operator and
+        full then run the CRD step's spec.mode pin, whose read can refuse. So the
+        gate cannot be raised once above the `case`; each arm has to raise it on
+        its own, after its last refusal and before its first write of the new
+        release.
 
         A refusing run cannot observe this -- the refusal is all it produces,
         whichever side of it the flag was set on -- so the placement is pinned
@@ -766,14 +768,16 @@ class UpgradeRunContractTest(unittest.TestCase):
         def command(literal):
             return "\n      " + literal
 
-        for mode, last_refusal, first_write in (
-            ("operator", 'retag_values "$KUBE_AGENTS_HELM_RELEASE"', "apply_crd_upgrades"),
+        # Inside its declare -F guard, one level further in.
+        pin = "  pin_unset_platform_agent_mode || exit 1"
+        for mode, refusals, first_write in (
+            ("operator", ('retag_values "$KUBE_AGENTS_HELM_RELEASE"', pin), "apply_crd_upgrades"),
             (
                 "harness",
-                'harness_retag_keys "$RETAG_VALUES_JSON"',
+                ('harness_retag_keys "$RETAG_VALUES_JSON"',),
                 'helm_retag "${HARNESS_RETAG_KEYS[@]}"',
             ),
-            ("full", "check_service_account_ownership || exit 1", "apply_crd_upgrades"),
+            ("full", ("check_service_account_ownership || exit 1", pin), "apply_crd_upgrades"),
         ):
             with self.subTest(mode=mode):
                 opener = f"\n    {mode})\n"
@@ -794,16 +798,16 @@ class UpgradeRunContractTest(unittest.TestCase):
                     f"{mode} writes to the cluster before raising the gate, so a failure there "
                     "would restore a checkout the run had already started applying",
                 )
-                if last_refusal is not None:
+                for refusal in refusals:
                     self.assertIn(
-                        command(last_refusal),
+                        command(refusal),
                         arm,
-                        f"{mode}'s last refusal has moved out of its arm ({len(arm)} chars read)",
+                        f"{mode}'s refusal {refusal.strip()!r} has moved out of its arm ({len(arm)} chars read)",
                     )
                     self.assertLess(
-                        arm.index(command(last_refusal)),
+                        arm.index(command(refusal)),
                         arm.index(command(gate)),
-                        f"{mode} raises the gate before its last refusal, so refusing there "
+                        f"{mode} raises the gate before {refusal.strip()!r}, so refusing there "
                         "would leave the adopted checkout detached",
                     )
 
@@ -3794,6 +3798,7 @@ class FullArmRefusesSlackGatewaySettingsTest(unittest.TestCase):
             "refuse_apply_over_undeclared_scope() { :; }\n"
             "check_scope_container_access() { :; }\n"
             "check_service_account_ownership() { :; }\n"
+            "pin_unset_platform_agent_mode() { :; }\n"
             'apply_crd_upgrades() { echo "APPLIED crds"; }\n'
             'run_lifecycle() { echo "APPLIED terraform"; }\n'
         )
@@ -3964,6 +3969,67 @@ class FullArmRefusesSlackGatewaySettingsTest(unittest.TestCase):
         self.assertIn("if declare -F refuse_slack_gateway_settings_from_env >/dev/null; then\n        " + self._CALL, arm)
         self.assertLess(call, arm.index('UPGRADE_APPLY_STARTED="true"'))
 
+
+class CrdModePinRunsBeforeTheApplyGateTest(unittest.TestCase):
+    """The CRD step's spec.mode pin (pin_unset_platform_agent_mode) can refuse
+    with none of the new release applied, so the operator and full arms run it
+    before UPGRADE_APPLY_STARTED, and cleanup() returns an adopted checkout after
+    its refusal. Each arm runs from the source with its other guards and its
+    writes stubbed; an EXIT trap reports the gate."""
+
+    _STUBS = (
+        'print_step() { :; }\nretag_values() { :; }\nhelm_retag() { echo "APPLIED helm"; }\n'
+        "refuse_apply_over_undeclared_scope() { :; }\nrefuse_apply_dropping_live_gitops() { :; }\n"
+        "refuse_slack_gateway_settings_from_env() { :; }\nwarn_gateway_home_channel_unset_from_env() { :; }\n"
+        "check_scope_container_access() { :; }\ncheck_scope_export_sink_access() { :; }\n"
+        "check_service_account_ownership() { :; }\n"
+        'apply_crd_upgrades() { echo "APPLIED crds"; }\nrun_lifecycle() { echo "APPLIED terraform"; }\n'
+    )
+    _PINS = {
+        "refuses": 'pin_unset_platform_agent_mode() { echo "PIN refused"; return 1; }',
+        "passes": 'pin_unset_platform_agent_mode() { echo "PIN"; }',
+        # An older target's installer_common.sh, which lacks the pin.
+        "absent": "unset -f pin_unset_platform_agent_mode",
+    }
+
+    def _run(self, mode, pin):
+        source = _UPGRADE_SH.read_text()
+        dispatch = source.index('case "$PARAM_UPGRADE_MODE" in\n    operator)')
+        opener = f"\n    {mode})\n"
+        start = source.index(opener, dispatch) + len(opener)
+        arm = source[start:source.index("\n      ;;\n", start)]
+        script = (
+            f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+            f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
+            f"{self._STUBS}{self._PINS[pin]}\n"
+            "trap 'echo \"GATE=$UPGRADE_APPLY_STARTED\"' EXIT\n"
+            f'repo_dir="{_REPO_ROOT}"; tfvars_file=/nonexistent; target_namespace=kube-agents\n'
+            f"_arm() {{\n{arm}\n}}\n_arm\n"
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+
+    def test_a_refused_pin_leaves_the_gate_down_and_applies_nothing(self):
+        for mode in ("operator", "full"):
+            with self.subTest(mode=mode):
+                proc = self._run(mode, "refuses")
+                out = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 1, out)
+                self.assertIn("PIN refused", proc.stdout)
+                self.assertIn("GATE=false", proc.stdout)
+                self.assertNotIn("APPLIED", out)
+
+    def test_a_pin_that_passes_or_is_absent_comes_before_the_gate_and_the_crds(self):
+        for mode in ("operator", "full"):
+            for pin in ("passes", "absent"):
+                with self.subTest(mode=mode, pin=pin):
+                    proc = self._run(mode, pin)
+                    out = proc.stdout + proc.stderr
+                    self.assertEqual(proc.returncode, 0, out)
+                    self.assertIn("APPLIED crds", proc.stdout)
+                    self.assertIn("GATE=true", proc.stdout)
+                    if pin == "passes":
+                        self.assertLess(proc.stdout.index("PIN"), proc.stdout.index("APPLIED crds"))
 
 
 class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):

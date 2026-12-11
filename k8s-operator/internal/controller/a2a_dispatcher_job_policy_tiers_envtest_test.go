@@ -82,6 +82,29 @@ func waitAdmitted(ctx context.Context, t *testing.T, dispatcher client.Client, n
 	}
 }
 
+// waitEnforced creates, as the dispatcher, a Job running as an account no
+// template runs as until the policy refuses it. A Job is admitted before the
+// API server enforces a policy it just stored as readily as an allowed one
+// after, so an admitted Job says nothing about enforcement; only the policy's
+// own refusal does (#8605). Any other refusal (RBAC before the dispatcher's
+// RoleBinding is seen) is waited out, not taken for enforcement.
+func waitEnforced(ctx context.Context, t *testing.T, dispatcher client.Client, tmpl *corev1.PodTemplateSpec) {
+	t.Helper()
+	probe := tmpl.DeepCopy()
+	probe.Spec.ServiceAccountName = "agentprofile-not-rendered"
+	deadline := time.Now().Add(2 * gatewayPodPolicyActivation)
+	for n := 0; ; n++ {
+		err := dispatcher.Create(ctx, dispatcherJob(fmt.Sprintf("enforced-%d", n), probe, nil))
+		if (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), dispatcherJobPolicyName) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the policy was not enforced within %s (last create: %v)", 2*gatewayPodPolicyActivation, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // The policy is unchanged by per-tier templates (#5646): it holds a Job to
 // the template of the ServiceAccount it runs as, and ServiceAccounts are
 // unique per (profile, tier). So a read-tier Job is admitted exactly as its
@@ -98,9 +121,11 @@ func TestTheJobPolicyHoldsAReadTierJobToItsOwnTemplate(t *testing.T) {
 	if read == nil || unattended == nil {
 		t.Fatalf("rendered %v, want both tiers", paramsOf(templates["tse"]))
 	}
+	waitEnforced(ctx, t, dispatcher, read)
 	waitAdmitted(ctx, t, dispatcher, "read", read)
 	waitAdmitted(ctx, t, dispatcher, "unattended", unattended)
 
+	n := 0
 	for name, c := range map[string]struct {
 		tmpl func() *corev1.PodTemplateSpec
 		rule string
@@ -121,7 +146,10 @@ func TestTheJobPolicyHoldsAReadTierJobToItsOwnTemplate(t *testing.T) {
 			return t
 		}, "must run as a profile ServiceAccount the operator rendered"},
 	} {
-		err := dispatcher.Create(ctx, dispatcherJob("borrow", c.tmpl(), nil))
+		// A name per case: one wrongly admitted Job mustn't fail the others
+		// on a name collision.
+		n++
+		err := dispatcher.Create(ctx, dispatcherJob(fmt.Sprintf("borrow-%d", n), c.tmpl(), nil))
 		if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
 			t.Errorf("%s: admitted (%v)", name, err)
 			continue
@@ -168,6 +196,7 @@ func TestTheJobPolicyAdmitsATemplateCarryingItsTiersKey(t *testing.T) {
 	mustCreate(ctx, t, admin, buildDispatchJobIndex(agent, templates))
 	read := templates["tse"][dispatchJobTierTemplatePrefix+"tse.read"]
 	unattended := templates["tse"][dispatchJobTemplatePrefix+"tse"]
+	waitEnforced(ctx, t, dispatcher, read)
 	waitAdmitted(ctx, t, dispatcher, "read-with-key", read)
 	waitAdmitted(ctx, t, dispatcher, "unattended-with-key", unattended)
 
@@ -180,6 +209,7 @@ func TestTheJobPolicyAdmitsATemplateCarryingItsTiersKey(t *testing.T) {
 		t.Fatalf("template carries no %s", workerInferenceKeyEnv)
 		return nil
 	}
+	keyCase := 0
 	for name, mutate := range map[string]func(*corev1.PodTemplateSpec){
 		"the read tier carrying the unattended tier's key": func(tmpl *corev1.PodTemplateSpec) {
 			keyRef(tmpl).ValueFrom.SecretKeyRef.Name = tierInferenceKeyClass(agent, agentv1alpha1.AgentProfileTierUnattended).secret.Name
@@ -191,7 +221,8 @@ func TestTheJobPolicyAdmitsATemplateCarryingItsTiersKey(t *testing.T) {
 	} {
 		tmpl := read.DeepCopy()
 		mutate(tmpl)
-		err := dispatcher.Create(ctx, dispatcherJob("borrow-key", tmpl, nil))
+		keyCase++
+		err := dispatcher.Create(ctx, dispatcherJob(fmt.Sprintf("borrow-key-%d", keyCase), tmpl, nil))
 		if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
 			t.Errorf("%s: admitted (%v)", name, err)
 			continue

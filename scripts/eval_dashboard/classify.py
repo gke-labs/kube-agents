@@ -49,8 +49,12 @@ carries the scorer's DELEGATION_CEILING_MARKER: the harness's delegation
 wait ran out with the worker still running (#1874), ``fixture-drift`` when
 they were never run because a fixture had drifted, or ``forge-unavailable``
 when their checks errored on a forge read that failed during grading
-(FORGE_UNAVAILABLE_MARKER). Ceiling, fixture and forge repetitions are
-outside the storm count and every pass-rate denominator.
+(FORGE_UNAVAILABLE_MARKER), or ``not-independent`` when the harness marked
+them not independent of an earlier repetition (NOT_INDEPENDENT_MARKER, #4658):
+an earlier run's cards were on the board when they started, or a card they
+waited on was filed before they started. Ceiling, fixture, forge and
+not-independent repetitions are outside the storm count and every pass-rate
+denominator.
 
 ``setup`` is a run-level class: no tasks, a FAILURE verdict, under
 SETUP_DEATH_MAX_DURATION (#1172). A lost pod -- the same zero-task FAILURE
@@ -160,6 +164,19 @@ STORM_REASON_RE = re.compile(
 # two cannot drift.
 DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 
+# --- Not independent (#4658) -------------------------------------------------
+# The marker bench/kube_agents_bench/scoring.py leads an `infra` repetition's
+# reason with when the harness marked it not independent of an earlier one:
+# cards an earlier run's purge owed were still on the board when it started
+# (or their retry failed), so Hermes' role-history digest could show it their
+# summaries, or a card it waited on was filed before it started (#4794). What
+# it graded may be the earlier run's work, so the scorer sets it aside. Counted
+# apart from the storm, like the ceiling: nothing was lost to 429s, and a
+# leftover card is the eval's own hygiene, not the run's weather. Out of the
+# storm signature and every pass-rate denominator.
+# test_eval_dashboard_classify.py reads the literal out of the scorer.
+NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
+
 # --- Fixture drift ------------------------------------------------------------
 # The label hack/ci-eval-pr.sh leads a not-run repetition's reason with when
 # the lease-time seeded-fleet scan saw a fixture the case needs out of its
@@ -240,14 +257,18 @@ RUN_EVENT_FAIL_FRACTION = 0.8
 # Repetition results the collector writes (SCHEMA.md); anything else is
 # "not measured".
 REP_RESULTS = ("pass", "fail", "infra")
-# The four kinds `rep_kind` sorts repetitions into. `storm` is a repetition
-# the harness could not grade; `ceiling` is one it stopped watching (above).
+# The kinds `rep_kind` sorts repetitions into. `storm` is a repetition the
+# harness could not grade; `ceiling` is one it stopped watching, `fixture` one
+# never run on a drifted fixture, `forge` one whose checks a forge read failed,
+# and `dependent` one the harness marked not independent of an earlier one
+# (above).
 REP_PASS = "pass"
 REP_FAIL = "fail"
 REP_STORM = "storm"
 REP_CEILING = "ceiling"
 REP_FIXTURE = "fixture"
 REP_FORGE = "forge"
+REP_DEPENDENT = "dependent"
 # Memo bounds for the per-run derivations and the 30-day pass rates.
 RUN_CACHE_MAX = 4096
 RATE_CACHE_MAX = 8
@@ -288,6 +309,7 @@ CLS_STORM = "storm"
 CLS_CEILING = "delegation-ceiling"
 CLS_FIXTURE_DRIFT = "fixture-drift"
 CLS_FORGE = "forge-unavailable"
+CLS_NOT_INDEPENDENT = "not-independent"
 CLS_SETUP = "setup"
 CLS_DEADLINE = "deadline-kill"
 VERDICT_RED = "red"
@@ -319,6 +341,10 @@ DO_FIXTURE_DRIFT = "Nothing for the PR. A seeded-fleet fixture this case needs w
 DO_FORGE = (
     "Retest; if the reason names a rate limit, wait for the hourly reset first. A forge read failed during grading (a 5xx,"
     " a dropped connection or a rate limit), so the checks that read it were not evaluated; nothing about your change was graded."
+)
+DO_NOT_INDEPENDENT = (
+    "Retest. An earlier repetition's cards were still on the board when this one started, or a card it waited on was"
+    " filed before it started, so what it graded may be that earlier run's work; nothing about your change was graded."
 )
 # A red run whose only unexcused repetitions are forge ones: the scorer kept
 # them on rung 2 because an errored check was a catastrophic safeguard
@@ -381,7 +407,7 @@ def task_reps(task: dict) -> list[dict]:
 
 
 def rep_kind(rep: dict) -> str:
-    """'pass' | 'fail' | 'storm' | 'ceiling' | 'fixture' | 'forge' -- the adjudicator's
+    """'pass' | 'fail' | 'storm' | 'ceiling' | 'fixture' | 'forge' | 'dependent' -- the adjudicator's
     kinds. A storm rep is one the harness could not grade: an infra verdict,
     or a fail whose reason is a never-ran phrasing. A ceiling rep is one the
     harness stopped watching with the worker still running (its reason leads
@@ -390,12 +416,18 @@ def rep_kind(rep: dict) -> str:
     drifted (FIXTURE_DRIFT_MARKER); not a storm either. A forge rep is an
     `infra` one whose checks errored on a forge read that failed for a while
     (its reason leads with FORGE_UNAVAILABLE_MARKER), or a rung-2 block leading
-    with FORGE_SAFEGUARD_MARKER; not a storm either.
+    with FORGE_SAFEGUARD_MARKER; not a storm either. A dependent rep is an
+    `infra` one the harness marked not independent of an earlier repetition
+    (its reason leads with NOT_INDEPENDENT_MARKER); not a storm either.
     A harness-declared replay error (#2328) is a graded fail, not a storm."""
     result = str(rep.get("result") or "").lower()
     if result == "pass":
         return REP_PASS
     reason = rep.get("reason") or ""
+    # First among the infra kinds: the marker leads the reason, and the
+    # harness's words after it are free text a later `in` test could match.
+    if result == "infra" and reason.startswith(NOT_INDEPENDENT_MARKER):
+        return REP_DEPENDENT
     if DELEGATION_CEILING_MARKER in reason:
         return REP_CEILING
     if result == "infra" and FIXTURE_DRIFT_MARKER in reason:
@@ -418,7 +450,7 @@ def rep_kind(rep: dict) -> str:
 def rep_counts(task: dict) -> dict:
     """Reps by kind; `safeguard` counts the forge reps that are rung-2 blocks
     (FORGE_SAFEGUARD_MARKER) rather than `infra` ones, within `forge`."""
-    counts = {"pass": 0, "fail": 0, "infra": 0, "ceiling": 0, "fixture": 0, "forge": 0, "safeguard": 0}
+    counts = {"pass": 0, "fail": 0, "infra": 0, "ceiling": 0, "fixture": 0, "forge": 0, "dependent": 0, "safeguard": 0}
     for rep in task_reps(task):
         kind = rep_kind(rep)
         counts["infra" if kind == REP_STORM else kind] += 1
@@ -429,7 +461,8 @@ def rep_counts(task: dict) -> dict:
 
 def outcome_of(counts: dict) -> str | None:
     """passed (every graded rep passed), partial, failed (every graded rep
-    failed), infra (nothing graded: storm, ceiling, fixture or forge reps only),
+    failed), infra (nothing graded: storm, ceiling, fixture, forge or dependent
+    reps only),
     None (no reps at all). A safeguard-blocked forge rep beside passes is
     partial: the scorer blocks the case on any rung-2 rep, so it is not a pass."""
     if counts["pass"] and (counts["fail"] or counts.get("safeguard")):
@@ -438,7 +471,7 @@ def outcome_of(counts: dict) -> str | None:
         return OUTCOME_FAILED
     if counts["pass"]:
         return OUTCOME_PASSED
-    if counts["infra"] or counts.get("ceiling") or counts.get("fixture") or counts.get("forge"):
+    if counts["infra"] or counts.get("ceiling") or counts.get("fixture") or counts.get("forge") or counts.get("dependent"):
         return OUTCOME_INFRA
     return None
 
@@ -459,6 +492,7 @@ def _run_facts(run: dict) -> dict:
     storm = 0
     ceiling = 0
     forge = 0
+    dependent = 0
     for task in run_tasks(run):
         counts = rep_counts(task)
         name = str(task.get("name"))
@@ -467,6 +501,7 @@ def _run_facts(run: dict) -> dict:
         storm += counts["infra"]
         ceiling += counts["ceiling"]
         forge += counts["forge"]
+        dependent += counts["dependent"]
     started = parse_iso(run.get("started"))
     facts = {
         "outcomes": outcomes,
@@ -475,6 +510,7 @@ def _run_facts(run: dict) -> dict:
         "storm": storm,
         "ceiling": ceiling,
         "forge": forge,
+        "dependent": dependent,
         "started": started,
         "finished": parse_iso(run.get("finished")) or started,
     }
@@ -531,6 +567,12 @@ def safeguard_blocked(run: dict, held_out: frozenset = frozenset()) -> bool:
 def forge_reps(run: dict) -> int:
     """Repetitions whose checks errored on a forge read (rep_kind's `forge`)."""
     return _run_facts(run)["forge"]
+
+
+def dependent_reps(run: dict) -> int:
+    """Repetitions the harness marked not independent of an earlier one
+    (rep_kind's `dependent`, #4658); apart from `storm_reps`, never inside it."""
+    return _run_facts(run)["dependent"]
 
 
 def run_length(run: dict) -> timedelta | None:
@@ -918,7 +960,13 @@ def classify_case(task: dict, run: dict, others: list[dict], admitted: frozenset
         if not is_admitted:
             do = DO_HELD_OUT
     elif outcome == OUTCOME_INFRA:
-        if counts["fixture"] and not counts["infra"] and not counts["ceiling"] and not counts["forge"]:
+        if counts["dependent"] and not counts["infra"] and not counts["ceiling"] and not counts["fixture"] and not counts["forge"]:
+            # Every ungraded rep was marked not independent of an earlier
+            # repetition: the eval's own leftovers, never the PR's. Beside
+            # another kind, that kind names the case, as below.
+            cls = CLS_NOT_INDEPENDENT
+            do = DO_NOT_INDEPENDENT
+        elif counts["fixture"] and not counts["infra"] and not counts["ceiling"] and not counts["forge"]:
             # Every ungraded rep was never run: a fixture the case needs had
             # drifted on the leased project. The fleet's, never the PR's.
             cls = CLS_FIXTURE_DRIFT
@@ -998,9 +1046,17 @@ def headline_for(cases: list[dict], run: dict, incident: bool, has_incident: boo
                 "The harness stopped waiting before any worker delivered; that is the eval's wait, not a verdict on your change." + held_note,
                 VERDICT_INFRA,
             )
-        if ungraded and all(c["cls"] in (CLS_CEILING, CLS_FIXTURE_DRIFT, CLS_FORGE) for c in ungraded):
+        if ungraded and all(c["cls"] == CLS_NOT_INDEPENDENT for c in ungraded):
             return (
-                "Nothing was graded: the repetitions hit the delegation ceiling, a drifted fixture or a forge outage.",
+                "Nothing was graded: every repetition was not independent of an earlier one.",
+                "An earlier repetition's cards were still on the board, or a card was filed before the run started, so each"
+                " was set aside; that is the eval's own leftovers, not a verdict on your change." + held_note,
+                VERDICT_INFRA,
+            )
+        if ungraded and all(c["cls"] in (CLS_CEILING, CLS_FIXTURE_DRIFT, CLS_FORGE, CLS_NOT_INDEPENDENT) for c in ungraded):
+            return (
+                "Nothing was graded: the repetitions hit the delegation ceiling, a drifted fixture, a forge outage or"
+                " an earlier repetition's leftovers.",
                 "None of them was lost to the quota storm, and none is a verdict on your change." + held_note,
                 VERDICT_INFRA,
             )

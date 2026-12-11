@@ -92,7 +92,7 @@ func TestAWarmPodIsReadyOnceItsWatcherIsLiveAndThenServesItsConversation(t *test
 	if p := readRun(t, dir, "prompt", 1); !strings.Contains(p, "first question") {
 		t.Errorf("the first run's prompt lacks its question: %q", p)
 	}
-	if a := readRun(t, dir, "argv", 2); !strings.HasSuffix(strings.TrimSpace(a), harnessResumeFlag+" sess-1") {
+	if a := resumedSession(t, dir, 2); a != "sess-1" {
 		t.Errorf("the second turn did not resume the first run's session: %q", a)
 	}
 	// Claimed and serving, the pod still answers its probe: readiness is the

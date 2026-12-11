@@ -16,6 +16,7 @@ import errno
 import inspect
 import io
 import json
+import shutil
 import os
 import re
 import stat
@@ -41,6 +42,7 @@ os.environ.pop("KUBEAGENTS_SCOPE_DECLARED", None)  # module-level, on purpose
 os.environ.pop("CREDENTIAL_PROXY_URL", None)  # module-level, on purpose
 os.environ.pop("CREDENTIAL_PROXY_EXEC_URL", None)  # module-level, on purpose
 import upgrade_retrospective as ur  # noqa: E402
+import report_status  # noqa: E402
 import test_collector_run as _shared_run_tests  # noqa: E402
 import audit_report  # noqa: E402
 
@@ -298,7 +300,7 @@ class FakeFleet:
 def args(**overrides):
     """The scheduled run's arguments: `--full` unless the test narrows the run
     with --cluster or --since, or says otherwise."""
-    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "manifest_file": None, "after_upgrade": False}
+    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "export_state": False, "latest_report": False, "manifest_file": None, "after_upgrade": False}
     base.update(overrides)
     base.setdefault("full", base["cluster"] is None and base["since"] is None and bool(base["scope_projects"]))
     if "full" in overrides:
@@ -2247,6 +2249,628 @@ print("held", flush=True)
 sys.stdin.readline()
 fcntl.flock(fd, fcntl.LOCK_UN)
 """
+
+
+class MemoryRecordStore:
+    """The audit-report store's state and report records (#5619), in memory, written once as the listener does."""
+
+    def __init__(self):
+        self.records: dict[tuple[str, str, str], bytes] = {}
+        self.writer: str | None = None
+        self.ring: dict[str, str] = {}
+        self.refuse_writes: Exception | None = None
+        self.refuse_reads: Exception | None = None
+
+    def latest_writer(self, audit_id, repo):
+        if self.refuse_reads:
+            raise self.refuse_reads
+        return self.writer
+
+    def list_runs(self, audit_id, repo):
+        # The ring as the broker lists it: one entry per finished run, its writer beside it.
+        return [f"{stamp}.json" for stamp in sorted(self.ring)]
+
+    def run_writer(self, audit_id, repo, name):
+        return self.ring.get(name[: -len(".json")])
+
+    def read_run_record(self, prefix, audit_id, repo, run):
+        if self.refuse_reads:
+            raise self.refuse_reads
+        return self.records.get((prefix, audit_id, run))
+
+    def write_run_record(self, prefix, audit_id, repo, run, data):
+        if self.refuse_writes:
+            raise self.refuse_writes
+        key = (prefix, audit_id, run)
+        if key in self.records and self.records[key] != data:
+            raise report_status.ReportStoreError("written already", 409)
+        self.records[key] = data
+
+    def record(self, prefix, run, stream=ur.AUDIT_ID) -> dict:
+        return json.loads(self.records[(prefix, stream, run)])
+
+
+class BrokerStateTest(unittest.TestCase):
+    """Profile work (#5619): the state and report live in the audit-report store, and no file is written."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = MemoryRecordStore()
+        self.run_id = "task-1"
+
+    def state(self, run=None):
+        return ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", run or self.run_id, True)
+
+    def collect(self, fleet=None, now=NOW, **overrides):
+        with mock.patch.object(ur, "broker_state", return_value=self.state()), redirect_stderr(io.StringIO()):
+            return ur.collect(args(**overrides), run=fleet or FakeFleet(), now=now, session=FakeSession())
+
+    def finished(self, run):
+        # `finish` wrote the run's ring entry, and the broker stamped it and latest with its task.
+        self.store.writer = f"builtin-schedule:{ur.AUDIT_ID}:{run}"
+        self.store.ring[f"20261008T18{len(self.store.ring):04d}.000000Z"] = self.store.writer
+
+    def test_a_full_run_saves_its_state_and_report_as_records_and_writes_no_file(self):
+        result = self.collect(manifest_file=str(self.home / "manifest.json"))
+        self.assertTrue(result["baseline_saved"])
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, "task-1")
+        self.assertEqual((ur.STATE_RECORD_VERSION, "task-1"), (state["version"], state["run_id"]))
+        self.assertEqual(ur.LEDGER_VERSION, state["ledger"]["version"])
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+        self.assertEqual(ur.GUARDS_VERSION, state["guards"]["version"])
+        report = self.store.record(report_status.REPORT_RECORD_PREFIX, "task-1")
+        self.assertEqual(result["report"], report["markdown"])
+        self.assertEqual([GEMMA, SEEDED], [r["cluster"] for r in report["index"]["reviews"]])
+        self.assertEqual({"cluster", "gate"}, set(report["index"]["reviews"][0]))
+        self.assertNotIn("what_failed", json.dumps(report["index"]))
+        # No state or report file on a volume the Job pod doesn't have (the
+        # per-run kubeconfigs are scratch, not state), and no limitation.
+        self.assertEqual(["manifest.json"], sorted(p.name for p in self.home.iterdir() if not p.name.startswith(".")))
+        self.assertNotIn("baseline not saved", json.dumps(result["manifest"]))
+
+    def test_the_next_run_starts_from_the_finished_runs_state(self):
+        self.collect()
+        self.finished("task-1")
+        self.run_id = "task-2"
+        second = self.collect()
+        self.assertEqual([], second["reviews"])
+        self.assertEqual([GEMMA, SEEDED], [u["cluster"] for u in second["unchanged"]])
+
+    def test_a_run_that_died_before_finish_does_not_move_the_baseline(self):
+        self.collect()
+        self.finished("task-1")
+        self.run_id = "task-2"
+        later = datetime(2026, 10, 9, 18, 0, tzinfo=timezone.utc)
+        self.collect(FakeFleet(broken=["gemma-gpu-upgraded"]), now=later)
+        # task-2 saved its state, but latest is still task-1's: task-3 reads task-1's.
+        self.run_id = "task-3"
+        with mock.patch.object(ur, "load_broker_state", wraps=ur.load_broker_state) as load:
+            self.collect(now=later)
+        current = report_status.current_run_record(self.store, report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "acme/fleet")
+        self.assertEqual("task-1", current[0])
+        load.assert_called_once()
+
+    def test_a_first_profile_run_starts_from_the_seed(self):
+        seed_ledger = {**ur.empty_ledger(), "clusters": {"p/l/seeded-only": {"control_plane": "1.30.0", "last_run": "2026-10-01T00:00:00Z"}}}
+        self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": ur.STATE_RECORD_VERSION, "run_id": "seed", "ledger": seed_ledger, "guards": ur.empty_guards()}
+        )
+        ledger, guards = ur.load_broker_state(self.state())
+        self.assertEqual(seed_ledger, ledger)
+        self.assertEqual(ur.empty_guards(), guards)
+
+    def test_a_scoped_run_writes_no_record(self):
+        result = self.collect(cluster=[SEEDED])
+        self.assertTrue(result["scoped"])
+        self.assertEqual({}, self.store.records)
+        self.assertNotIn("baseline_saved", result)
+
+    def test_a_dry_run_writes_no_record(self):
+        self.collect(dry_run=True)
+        self.assertEqual({}, self.store.records)
+
+    def test_a_refused_or_oversized_record_is_a_limitation_never_a_clean_run(self):
+        for name, refuse, cap in (
+            ("an older broker", report_status.ReportStoreUnavailable("HTTP 404 not_found", 404), None),
+            ("an older listener", report_status.ReportStoreError("HTTP 400 no such run", 400), None),
+            ("over the cap", None, 64),
+        ):
+            with self.subTest(name):
+                self.store = MemoryRecordStore()
+                self.store.refuse_writes = refuse
+                with mock.patch.object(report_status, "STATE_MAX_BYTES", cap or report_status.STATE_MAX_BYTES):
+                    result = self.collect(manifest_file=str(self.home / "manifest.json"))
+                self.assertFalse(result["baseline_saved"])
+                self.assertTrue(result["manifest"]["partial"])
+                self.assertIn(ur.BASELINE_NOT_SAVED_TEXT.format(error="")[:-1], result["manifest"]["limitations"])
+                self.assertEqual({}, self.store.records)
+                # What `finish` reads: the drafted document's coverage gaps, so the run is partial.
+                document = audit_report.draft_findings(result["manifest"], ur.AUDIT_ID)
+                gaps = audit_report.coverage_gaps(document)
+                self.assertTrue(any(ur.BASELINE_NOT_SAVED_TARGET in gap and "baseline not saved" in gap for gap in gaps), gaps)
+
+    def test_a_run_with_no_task_id_saves_nothing_and_says_so(self):
+        self.run_id = ""
+        with mock.patch.object(ur, "broker_state", return_value=ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", None, True)), \
+                redirect_stderr(io.StringIO()):
+            result = ur.collect(args(manifest_file=str(self.home / "m.json")), run=FakeFleet(), now=NOW, session=FakeSession())
+        self.assertIn("no task id", result["manifest"]["limitations"])
+        self.assertEqual({}, self.store.records)
+
+    def test_an_unreadable_store_or_record_stops_the_run_with_nothing_written(self):
+        self.store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 503", 503)
+        with self.assertRaises(ur.StateUnreadable):
+            self.collect()
+        self.store = MemoryRecordStore()
+        self.finished("task-0")
+        for name, body in (
+            ("not JSON", b"{"),
+            ("another record version", ur._record_bytes({"version": 99, "run_id": "task-0"})),
+            ("no ledger", ur._record_bytes({"version": ur.STATE_RECORD_VERSION, "run_id": "task-0", "guards": ur.empty_guards()})),
+            ("old guards", ur._record_bytes({"version": ur.STATE_RECORD_VERSION, "run_id": "task-0", "ledger": ur.empty_ledger(), "guards": {"version": 0}})),
+        ):
+            with self.subTest(name):
+                self.store.records = {(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-0"): body}
+                with self.assertRaises(ur.StateUnreadable):
+                    self.collect()
+                self.assertEqual([(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-0")], list(self.store.records))
+
+    def test_a_run_that_writes_nothing_saves_no_record_and_reports_no_gap(self):
+        # An on-demand run, or another audit's schedule: it reads and writes none.
+        with mock.patch.object(ur, "broker_state", return_value=self.state()._replace(writes=False)), \
+                redirect_stderr(io.StringIO()):
+            result = ur.collect(args(manifest_file=str(self.home / "m.json")), run=FakeFleet(), now=NOW, session=FakeSession())
+        self.assertEqual({}, self.store.records)
+        self.assertNotIn("baseline_saved", result)
+        self.assertNotIn("baseline not saved", json.dumps(result["manifest"]))
+
+    def test_main_takes_no_lock_on_profile_work(self):
+        with mock.patch.object(ur, "broker_state", return_value=self.state()), \
+                mock.patch.object(ur, "acquire_lock") as lock, \
+                mock.patch.object(ur, "discover_fleet", return_value=mock.Mock()), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                mock.patch.object(ur, "collect", return_value={"report": ""}):
+            self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
+        lock.assert_not_called()
+
+    def seed_files(self):
+        ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, {**ur.empty_ledger(), "clusters": {SEEDED: {"control_plane": "1.35"}}})
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
+        reports = self.home / ur.REPORTS_SUBDIR
+        reports.mkdir()
+        (reports / "20261122T180159Z.md").write_text("# report\n")
+        ur.write_json_atomically(reports / "20261122T180159Z.json", {"generated_at": "2026-11-22T18:01:59Z", "reviews": [{"cluster": SEEDED, "gate": "clear", "what_failed": []}]})
+        (reports / ur.LATEST_REPORT_LINK).symlink_to("20261122T180159Z.md")
+
+    def export(self):
+        with mock.patch.object(report_status, "BrokerReportStore", return_value=self.store), \
+                mock.patch.object(ur, "_sibling_scripts"), \
+                mock.patch.dict(sys.modules, {"audit_report": mock.Mock(shadow_store_repo=lambda audit: "acme/fleet")}):
+            return ur.export_state(self.home)
+
+    def test_the_seed_is_exported_once_and_a_retry_leaves_it(self):
+        self.seed_files()
+        rc, line = self.export()
+        self.assertEqual(0, rc, line)
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, "seed")
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+        report = self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")
+        self.assertEqual("# report\n", report["markdown"])
+        self.assertEqual([{"cluster": SEEDED, "gate": "clear"}], report["index"]["reviews"])
+        before = dict(self.store.records)
+        rc, line = self.export()
+        self.assertEqual(0, rc)
+        self.assertIn("already has its state and report seed", line)
+        self.assertEqual(before, self.store.records)
+
+    def test_a_half_finished_seed_is_completed_on_retry(self):
+        self.seed_files()
+        # A first export wrote state-seed and the store refused report-seed.
+        self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = b"{}"
+        rc, line = self.export()
+        self.assertEqual(0, rc, line)
+        self.assertEqual(b"{}", self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")])
+        self.assertEqual("# report\n", self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")["markdown"])
+
+    def test_a_file_store_a_run_would_refuse_is_not_seeded(self):
+        cases = (
+            ("guards absent beside a ledger", lambda: (self.home / ur.GUARDS_FILENAME).unlink(), "absent beside"),
+            ("a reset pending its baseline", lambda: (self.home / ur.RESET_MARKER_FILENAME).write_text("{}"), "reset is pending"),
+            ("a crash record", lambda: ((self.home / ur.LEDGER_FILENAME).rename(self.home / (ur.LEDGER_FILENAME + ".unreadable-20261122T180159Z"))), "crash record"),
+        )
+        for name, damage, said in cases:
+            with self.subTest(name):
+                for path in list(self.home.iterdir()):
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+                self.store = MemoryRecordStore()
+                self.seed_files()
+                damage()
+                rc, line = self.export()
+                self.assertEqual(ur.EXIT_USAGE, rc)
+                self.assertIn(said, line)
+                self.assertEqual({}, self.store.records)
+
+    def test_a_run_holding_the_lock_holds_the_seed(self):
+        self.seed_files()
+        with mock.patch.object(ur, "acquire_lock", return_value=None):
+            rc, line = self.export()
+        self.assertEqual(1, rc)
+        self.assertEqual({}, self.store.records)
+
+    def test_export_takes_no_other_mode_flag(self):
+        for extra in (["--dry-run"], ["--cluster", "not-a-cluster-path"], ["--probe-lock"], ["--ledger", "/x/ledger.json"],
+                      ["--guards", "/x/guards.json"], ["--project", "p"], ["--scope-projects", PROJECT]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ur.EXIT_USAGE, ur.main(["--export-state", *extra]))
+                self.assertIn("no other mode flag", err.getvalue())
+
+    def test_export_runs_bare_on_an_install_that_declares_a_scope(self):
+        # The seed sweeps no fleet, so the declared scope's flags aren't asked for.
+        # main sets the module's declared scope; put it back for the tests after.
+        self.addCleanup(ur.declared_scope.set, None, None, None)
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "true"}), \
+                mock.patch.object(ur, "export_state", return_value=(0, "seeded")) as export, \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, ur.main(["--export-state"]))
+        export.assert_called_once()
+        self.assertIn("seeded", out.getvalue())
+
+    def test_a_planted_report_link_publishes_nothing_outside_the_store(self):
+        self.seed_files()
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (outside / "secret.md").write_text("root-only text\n")
+        link = self.home / ur.REPORTS_SUBDIR / ur.LATEST_REPORT_LINK
+        reports = self.home / ur.REPORTS_SUBDIR
+        (reports / "20261122T180159Z-scoped.md").write_text("# scoped\n")
+        for name, target in (
+            ("an absolute path outside", str(outside / "secret.md")),
+            ("a relative walk out", "../../" + str(outside / "secret.md")),
+            ("a name that is not a report's", "notes.md"),
+            ("a scoped report", "20261122T180159Z-scoped.md"),
+        ):
+            with self.subTest(name):
+                self.store = MemoryRecordStore()
+                link.unlink()
+                link.symlink_to(target)
+                rc, line = self.export()
+                self.assertEqual(0, rc, line)
+                report = self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")
+                self.assertEqual("", report["markdown"])
+                self.assertNotIn("root-only", json.dumps(report))
+
+    def test_a_state_file_link_is_not_followed(self):
+        # The seed publishes what it reads, so a link at a state file's name is refused, never read.
+        for name in (ur.LEDGER_FILENAME, ur.GUARDS_FILENAME):
+            with self.subTest(name=name):
+                for path in list(self.home.iterdir()):
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+                self.store = MemoryRecordStore()
+                self.seed_files()
+                outside = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+                target = outside / name
+                target.write_bytes((self.home / name).read_bytes())
+                (self.home / name).unlink()
+                (self.home / name).symlink_to(target)
+                rc, line = self.export()
+                self.assertEqual(ur.EXIT_USAGE, rc)
+                self.assertEqual({}, self.store.records)
+
+    def test_a_state_file_of_another_version_is_not_seeded(self):
+        self.seed_files()
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {"version": 99, "guards": []})
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("version", line)
+        self.assertEqual({}, self.store.records)
+
+    def test_a_symlinked_reports_directory_is_refused(self):
+        self.seed_files()
+        reports = self.home / ur.REPORTS_SUBDIR
+        moved = self.home / "elsewhere"
+        reports.rename(moved)
+        reports.symlink_to(moved)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertEqual({}, self.store.records)
+
+    def test_the_store_is_checked_again_once_the_lock_is_held(self):
+        # A --reset-ledger held the lock while the export waited: it archived
+        # both files and left its marker. The export must not seed an empty state.
+        self.seed_files()
+
+        def reset_while_waiting(path):
+            (self.home / ur.LEDGER_FILENAME).unlink()
+            (self.home / ur.GUARDS_FILENAME).unlink()
+            (self.home / ur.RESET_MARKER_FILENAME).write_text("{}")
+            return mock.Mock()
+
+        with mock.patch.object(ur, "acquire_lock", side_effect=reset_while_waiting):
+            rc, line = self.export()
+        self.assertEqual({}, self.store.records)
+        self.assertNotEqual("seeded", line)
+
+    def test_no_ledger_means_nothing_to_seed(self):
+        rc, line = self.export()
+        self.assertEqual((0, {}), (rc, self.store.records))
+        self.assertIn("nothing to seed", line)
+
+    def test_a_store_that_refuses_the_seed_exits_two(self):
+        self.seed_files()
+        self.store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 404 not_found", 404)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("could not take the seed", line)
+
+
+class BrokerStateChoiceTest(unittest.TestCase):
+    """Which runs keep the broker's records (#5619): profile work, never the shell sandbox."""
+
+    def choose(self, task="task-1", store="broker", trigger=ur.AUDIT_ID, repo="acme/fleet"):
+        broker = mock.Mock(spec=report_status.BrokerReportStore)
+        chosen = broker if store == "broker" else "/opt/data/fleet-audit/reports"
+        repo_of = mock.Mock(side_effect=repo) if isinstance(repo, Exception) else mock.Mock(return_value=repo)
+        with mock.patch.object(report_status, "task_id_from_credential", return_value=task), \
+                mock.patch.object(report_status, "select_report_store", return_value=(chosen, "line")), \
+                mock.patch.object(report_status, "BrokerReportStore", type(broker)), \
+                mock.patch.object(report_status, "task_trigger_stream", return_value=trigger), \
+                mock.patch.object(audit_report, "shadow_store_repo", repo_of):
+            return ur.broker_state()
+
+    def test_the_shell_sandbox_keeps_the_file_store_with_the_switch_on(self):
+        # The shell has FLEET_AUDIT_REPORT_STORE=broker too, and no task credential.
+        self.assertIsNone(self.choose(task=None))
+        self.assertIsNone(self.choose(task=""))
+
+    def test_the_file_store_switch_keeps_the_file_store(self):
+        self.assertIsNone(self.choose(store="file"))
+
+    def test_a_scheduled_run_writes_its_own_stream_or_its_canarys(self):
+        for trigger in (ur.AUDIT_ID, ur.AUDIT_ID + ur.CANARY_STREAM_SUFFIX):
+            with self.subTest(trigger=trigger):
+                state = self.choose(trigger=trigger)
+                self.assertEqual((trigger, "task-1", True, "acme/fleet"), (state.stream, state.run, state.writes, state.repo))
+
+    def test_another_audits_schedule_or_no_trigger_reads_this_audits_stream_and_writes_nothing(self):
+        for trigger in ("fleet-consistency-drift", None):
+            with self.subTest(trigger=trigger):
+                state = self.choose(trigger=trigger)
+                self.assertEqual((ur.AUDIT_ID, False), (state.stream, state.writes))
+
+    def test_an_unreadable_install_key_is_one_line_not_a_traceback(self):
+        with self.assertRaises(ur.StateUnreadable):
+            self.choose(repo=RuntimeError("managed_repos could not be read"))
+
+    def test_main_on_the_shell_takes_the_lock_as_before(self):
+        with mock.patch.object(ur, "broker_state", return_value=None), \
+                mock.patch.object(ur, "acquire_lock", return_value=None) as lock, \
+                mock.patch.object(ur, "discover_fleet", return_value=mock.Mock()), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
+        lock.assert_called_once()
+
+
+class LatestReportTest(unittest.TestCase):
+    """`--latest-report` (#5619): the newest full report, from the files in the shell or the records on profile work."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def files(self):
+        ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, ur.empty_ledger())
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {**ur.empty_guards(), "guards": [{"kind": "risk", "cluster": SEEDED}]})
+        reports = self.home / ur.REPORTS_SUBDIR
+        reports.mkdir()
+        (reports / "20261122T180159Z.md").write_text("# the report\n")
+        ur.write_json_atomically(reports / "20261122T180159Z.json", {
+            "generated_at": "2026-11-22T18:01:59Z", "fleet": [SEEDED, GEMMA],
+            "reviews": [{"cluster": SEEDED, "gate": "clear", "what_failed": [{"pod": "x"}]}],
+            "unchanged": [{"cluster": GEMMA, "versions": {}}],
+            "upgrading": [{"cluster": "p/l/rolling", "operation": "op", "settling": True, "waiting": 2}],
+            "guards": [{"kind": "risk", "cluster": SEEDED}],
+        })
+        (reports / ur.LATEST_REPORT_LINK).symlink_to("20261122T180159Z.md")
+
+    def shell(self):
+        with mock.patch.object(ur, "broker_state", return_value=None):
+            return ur.latest_report(self.home)
+
+    def test_the_shell_reads_the_newest_full_report_and_the_guards(self):
+        self.files()
+        report = self.shell()
+        self.assertEqual(str(self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.md"), report["source"])
+        self.assertEqual(("2026-11-22T18:01:59Z", "# the report\n"), (report["generated_at"], report["markdown"]))
+        self.assertEqual([{"cluster": SEEDED, "gate": "clear"}], report["index"]["reviews"])
+        self.assertEqual([GEMMA], report["index"]["unchanged"])
+        self.assertEqual([{"cluster": "p/l/rolling", "settling": True}], report["index"]["upgrading"])
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], report["guards"])
+        self.assertNotIn("what_failed", json.dumps(report["index"]))
+
+    def test_no_full_run_yet_is_no_source(self):
+        report = self.shell()
+        self.assertEqual((None, "", []), (report["source"], report["markdown"], report["guards"]))
+
+    def profile(self, store):
+        state = ur.BrokerState(store, ur.AUDIT_ID, "acme/fleet", "task-2", False)
+        with mock.patch.object(ur, "broker_state", return_value=state):
+            return ur.latest_report(self.home)
+
+    def test_profile_work_reads_the_current_records(self):
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "markdown": "# from the record\n",
+             "index": {"generated_at": "2026-12-01T18:00:00Z", "reviews": [], "unchanged": [SEEDED], "upgrading": []}})
+        store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "ledger": ur.empty_ledger(), "guards": {**ur.empty_guards(), "guards": [{"kind": "failure"}]}})
+        store.writer = f"builtin-schedule:{ur.AUDIT_ID}:task-1"
+        store.ring["20261201T180000.000000Z"] = store.writer
+        report = self.profile(store)
+        self.assertIn("report-task-1", report["source"])
+        self.assertEqual(("2026-12-01T18:00:00Z", "# from the record\n"), (report["generated_at"], report["markdown"]))
+        self.assertEqual([SEEDED], report["index"]["unchanged"])
+        self.assertEqual([{"kind": "failure"}], report["guards"])
+        # Nothing read from the files: there are none on profile work.
+        self.assertEqual([], list(self.home.iterdir()))
+
+    def test_profile_work_with_only_the_seed_reads_the_seed(self):
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": 1, "run_id": "seed", "markdown": "# seeded\n", "index": {"generated_at": "2026-11-22T18:01:59Z"}})
+        report = self.profile(store)
+        self.assertIn("report-seed", report["source"])
+        # No state record for the seed's run: its guards are unknown, not none.
+        self.assertIsNone(report["guards"])
+        # A record that predates the index's newer keys reads them as null.
+        self.assertIsNone(report["index"]["unchanged"])
+
+    def test_profile_work_with_no_report_yet_is_no_source(self):
+        report = self.profile(MemoryRecordStore())
+        self.assertIsNone(report["source"])
+
+    def test_the_shells_guards_are_the_reports_not_the_live_file(self):
+        self.files()
+        # A crash state: guards.json gone beside a live ledger. The report's own guards still answer.
+        (self.home / ur.GUARDS_FILENAME).unlink()
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], self.shell()["guards"])
+        # A later scoped run's guards in the live file don't leak into the full report's.
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {**ur.empty_guards(), "guards": [{"kind": "failure", "cluster": "later"}]})
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], self.shell()["guards"])
+
+    def test_a_malformed_twin_is_one_line(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        for body in ("[]", "{", "7"):
+            with self.subTest(body=body):
+                twin.write_text(body)
+                with self.assertRaises(ur.StateUnreadable):
+                    self.shell()
+        twin.write_text('{"reviews": [1, {"cluster": "c", "gate": "clear"}]}')
+        self.assertEqual([{"cluster": "c", "gate": "clear"}], self.shell()["index"]["reviews"])
+
+    def test_the_guards_are_the_reports_own_runs(self):
+        # Run task-2 saved its state and its report write failed: the report is task-1's, and so are the guards.
+        store = MemoryRecordStore()
+        for run, kind in (("task-1", "one"), ("task-2", "two")):
+            store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, run)] = ur._record_bytes(
+                {"version": 1, "run_id": run, "ledger": ur.empty_ledger(), "guards": {**ur.empty_guards(), "guards": [{"kind": kind}]}})
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "markdown": "# one\n", "index": {}})
+        store.writer = f"builtin-schedule:{ur.AUDIT_ID}:task-2"
+        store.ring["20261202T180000.000000Z"] = f"builtin-schedule:{ur.AUDIT_ID}:task-1"
+        store.ring["20261203T180000.000000Z"] = store.writer
+        report = self.profile(store)
+        self.assertIn("report-task-1", report["source"])
+        self.assertEqual([{"kind": "one"}], report["guards"])
+
+    def test_a_seed_with_no_report_in_it_is_no_source(self):
+        # Exported from a store with no full report: the seed's report record is empty.
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": 1, "run_id": "seed", "markdown": "", "index": ur.report_index({})})
+        report = self.profile(store)
+        self.assertEqual((None, ""), (report["source"], report["markdown"]))
+
+    def test_a_twin_with_fields_of_the_wrong_type_reads_them_as_absent(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        for body in ('{"sections": 1}', '{"reviews": 1}', '{"sections": {"errors": 5}}', '{"unchanged": "x", "upgrading": [1]}'):
+            with self.subTest(body=body):
+                twin.write_text(body)
+                report = self.shell()
+                self.assertEqual("# the report\n", report["markdown"])
+                self.assertEqual({"errors": 0, "warnings": 0}, report["index"]["counts"])
+
+    def test_a_missing_twin_reads_as_unknown_not_none(self):
+        self.files()
+        (self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json").unlink()
+        report = self.shell()
+        self.assertEqual("# the report\n", report["markdown"])
+        self.assertIsNone(report["guards"])
+        self.assertIsNone(report["generated_at"])
+        self.assertTrue(all(value is None for value in report["index"].values()), report["index"])
+
+    def test_an_unreadable_twin_names_the_file(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        twin.write_bytes(b"\xff\xfe not utf-8")
+        with self.assertRaises(ur.StateUnreadable) as caught:
+            self.shell()
+        self.assertIn(str(twin), str(caught.exception))
+        twin.unlink()
+        twin.symlink_to(self.home / ur.GUARDS_FILENAME)
+        with self.assertRaises(ur.StateUnreadable) as caught:
+            self.shell()
+        self.assertIn(str(twin), str(caught.exception))
+
+    def test_a_fifo_at_the_twins_name_is_refused_not_waited_on(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        twin.unlink()
+        os.mkfifo(twin)
+        result: list = []
+
+        def read():
+            try:
+                self.shell()
+                result.append("read")
+            except ur.StateUnreadable as exc:
+                result.append(exc)
+
+        worker = threading.Thread(target=read, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        if worker.is_alive():
+            # Unblock the hung open before failing, so the test run doesn't hang.
+            with open(twin, "w"):
+                pass
+            self.fail("the reader blocked on a FIFO at the twin's name")
+        self.assertIsInstance(result[0], ur.StateUnreadable)
+
+    def test_a_malformed_report_record_is_one_line(self):
+        for name, body in (
+            ("not an object", b"[]"),
+            ("another version", ur._record_bytes({"version": 9, "run_id": "seed", "index": {}})),
+            ("no index", ur._record_bytes({"version": 1, "run_id": "seed", "index": []})),
+        ):
+            with self.subTest(name):
+                store = MemoryRecordStore()
+                store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = body
+                with self.assertRaises(ur.StateUnreadable):
+                    self.profile(store)
+
+    def test_a_store_that_cant_answer_is_one_line(self):
+        store = MemoryRecordStore()
+        store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 503", 503)
+        with self.assertRaises(ur.StateUnreadable):
+            self.profile(store)
+
+    def test_main_prints_the_report_as_json(self):
+        self.files()
+        self.addCleanup(ur.declared_scope.set, None, None, None)
+        with mock.patch.object(ur, "broker_state", return_value=None), \
+                mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "true"}), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, ur.main(["--latest-report"]))
+        self.assertEqual("# the report\n", json.loads(out.getvalue())["markdown"])
+
+    def test_it_takes_no_other_flag(self):
+        for extra in (["--full"], ["--export-state"], ["--probe-lock"], ["--cluster", "p/l/c"], ["--ledger", "/x"],
+                      ["--scope-network-hosts", "host-project"], ["--project", ""], ["--ledger", ""]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ur.EXIT_USAGE, ur.main(["--latest-report", *extra]))
+                self.assertIn("--latest-report takes no other", err.getvalue())
 
 
 class LedgerAndGuardsTest(unittest.TestCase):

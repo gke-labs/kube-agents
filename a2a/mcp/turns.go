@@ -1213,7 +1213,12 @@ type TurnResult struct {
 // applies (a2a/gateway/gateway.go's command switch, which the console page's
 // turnFate mirrors too): settled turns are answered with a notice and open no
 // task; any other turn opens or steers one under one of texts, the text as
-// sent or, for a delegate turn, its stripped rest.
+// sent or, for a delegate turn, its stripped rest. A bare "/new" (or
+// "/reset") is read as a task, conservatively: on the session route the
+// gateway answers it with a notice and opens none, but off it the platform
+// front door takes it as a turn, and the route isn't known here. Waiting for
+// a task that never opens ends in the "no task yet" note; the other mistake
+// would drop a task the platform did open.
 func turnFate(text string) (settled bool, texts []string) {
 	t := strings.TrimSpace(text)
 	// A bare /feedback and /feedback summary are answered in place, as
@@ -1913,6 +1918,18 @@ type TurnOutcome struct {
 	// had no watch to find its delegated tasks, so none was followed and
 	// the root's own artifact is not the turn's whole answer.
 	Unfollowed bool
+	// ChainPending: a streamed turn whose root delegated settled on
+	// delegationFollowGrace with no answer from its chain (chainAnswered)
+	// and no result frame for its root heard, as when the child waits
+	// queued at the dispatcher; or settled with no answer in view because
+	// its watch closed or a followed task is too large to read. The
+	// root's own result is only its delegation step; the chain's answer
+	// comes later, as the root's result frame, which poll_events returns.
+	ChainPending bool
+	// ChainResult is the root's result frame, when it was kept by the
+	// time a turn that reached the grace read the conversation's buffer:
+	// the chain answered after all, and its text is the turn's answer.
+	ChainResult *EventFrame
 }
 
 // cardsSignal is what the gateway's result frame for a turn's root said
@@ -1946,6 +1963,10 @@ const (
 	// reportsNoCardSignal: a streamed turn ended with no handoff, card
 	// step or result frame heard, so gathering stopped at once.
 	reportsNoCardSignal
+	// reportsChainUnanswered: a streamed turn settled with its delegated
+	// chain still to answer (TurnOutcome.ChainPending), so gathering
+	// stopped at once; the answer and later reports are poll_events'.
+	reportsChainUnanswered
 )
 
 // reportQuiet is how long, once a turn's tasks have ended, gathering waits
@@ -2006,6 +2027,11 @@ func (b *NATSBus) WaitForTurn(ctx context.Context, w *turnWatch, root TaskRef, w
 	out, ended, err := b.waitForChain(ctx, w, root)
 	if err != nil {
 		return out, err
+	}
+	// An ended chain's answer is returned now: its root's result frame,
+	// kept or still to come, is no news to poll_events.
+	if ended {
+		b.events.MarkAnswered(root.TaskID)
 	}
 	b.gatherReports(ctx, w, &out, ended)
 	return out, nil
@@ -2079,9 +2105,10 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 			}
 			return TurnStepOutcome{}, err
 		}
-		// Tasks read final are cached, so a snapshot of nothing but them
-		// is the last one again: its steps need not be parsed anew while
-		// the poll waits out a settle.
+		// A task read final is cached, and a live one is folded anew only
+		// on a new event, so a snapshot with nothing new is the last one
+		// again (sameTurnSnapshot): its steps need not be parsed anew
+		// while the poll waits out a settle or the next event.
 		if !collected || !sameTurnSnapshot(prevOut, out) {
 			details, totalActs = collectTurnStepDetails(out)
 			collected, prevOut = true, out
@@ -2120,6 +2147,9 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 		}
 	}
 
+	if chainSettled && st.watch == nil && out.ChainPending {
+		b.pendingWithoutWatch(st.token, &out)
+	}
 	if chainSettled && st.watch != nil {
 		gatherBudget := reportGatherBudget
 		if wait > 0 && wait < gatherBudget {
@@ -2187,6 +2217,12 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 	st.lastReportedActs = nextActs
 
 	if !stillRunning {
+		// Only a turn that returned its chain's answer marks its root
+		// answered; otherwise the root's result frame is the answer
+		// poll_events still owes.
+		if turnAnswered(out, st.rootResultHeardLocked()) {
+			b.events.MarkAnswered(root.TaskID)
+		}
 		if st.token != "" && !st.superseded.Load() {
 			convs.setRunning(st.token, nil)
 		}
@@ -2229,8 +2265,9 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 var collectTurnStepDetails = CollectTurnStepDetails
 
 // sameTurnSnapshot reports whether b read the very tasks a did, which is all
-// CollectTurnStepDetails reads: a task read live is folded anew each time, so
-// only cached tasks compare equal.
+// CollectTurnStepDetails reads: a task read live is folded anew only when its
+// watch has taken an event (foldOnChange), so a cached task, and a live one
+// with nothing new, compare equal.
 func sameTurnSnapshot(a, b TurnOutcome) bool {
 	if a.Root != b.Root || a.Task != b.Task || len(a.Followed) != len(b.Followed) {
 		return false
@@ -2335,7 +2372,11 @@ func (b *NATSBus) pollTurnStepSnapshotLocked(ctx context.Context, convs *Convers
 		if st.awaitAnswerSince.IsZero() {
 			st.awaitAnswerSince = time.Now()
 		}
-		return out, time.Since(st.awaitAnswerSince) >= delegationFollowGrace, waitedAny, nil
+		// Past the grace the turn settles, but not as answered: the
+		// chain's answer can still come, as the root's result frame.
+		graceOver := time.Since(st.awaitAnswerSince) >= delegationFollowGrace
+		out.ChainPending = graceOver
+		return out, graceOver, waitedAny, nil
 	}
 	st.awaitAnswerSince = time.Time{}
 	if allFollowedFinal {
@@ -2344,6 +2385,10 @@ func (b *NATSBus) pollTurnStepSnapshotLocked(ctx context.Context, convs *Convers
 			st.settledDelegationsAt = time.Now()
 		}
 		if time.Since(st.settledDelegationsAt) >= delegationSettle {
+			// Ended with no answer in view (the watch closed, or a
+			// followed task is unreadable): the chain may still answer,
+			// as the root's result frame, so the turn settles pending.
+			out.ChainPending = !chainAnswered(out) && !st.rootResultHeardLocked()
 			return out, true, waitedAny, nil
 		}
 	} else {
@@ -2351,6 +2396,37 @@ func (b *NATSBus) pollTurnStepSnapshotLocked(ctx context.Context, convs *Convers
 		st.settledDelegationsAt = time.Time{}
 	}
 	return out, false, waitedAny, nil
+}
+
+// turnAnswered reports whether a settled streamed turn returned its whole
+// answer: a finished root that delegated nothing, or a delegated chain that
+// answered (chainAnswered), whose root's result frame was heard, or whose
+// result was in hand (ChainResult).
+func turnAnswered(out TurnOutcome, rootResultHeard bool) bool {
+	if out.Task == nil || !out.Task.Final {
+		return false
+	}
+	return !delegated(out.Task) || chainAnswered(out) || rootResultHeard || out.ChainResult != nil
+}
+
+// pendingWithoutWatch finishes a pending settle that has no watch to
+// gather with: a root result this server kept is the answer after all;
+// otherwise the turn points at poll_events from the buffer's cursor, which
+// any later result comes after.
+func (b *NATSBus) pendingWithoutWatch(token string, out *TurnOutcome) {
+	page, _ := b.events.snapshot(token)
+	out.ReportCursor = page.Cursor
+	for _, f := range page.Frames {
+		if f.Kind == frameKindResult && f.TaskID == out.Root.TaskID {
+			r := f
+			out.ChainResult = &r
+		}
+	}
+	if out.ChainResult != nil {
+		out.ChainPending = false
+		return
+	}
+	out.ReportsEnd = reportsChainUnanswered
 }
 
 // rootResultHeardLocked reports whether the state's watch heard the
@@ -2385,7 +2461,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 		}
 		st.taskWatches[ref] = tw
 	}
-	if tw.pending == 0 && len(tw.events) == 0 && unsubmittedRoot {
+	if tw.pending == 0 && tw.empty() && unsubmittedRoot {
 		tw.close()
 		delete(st.taskWatches, ref)
 		return nil, false, ErrTaskNotFound
@@ -2395,7 +2471,9 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 	for tw.pending > 0 {
 		waited = true
 		if err := tw.nextWait(ctx, stepPollWait); err != nil {
-			if ctx.Err() != nil {
+			// Too large is the task's answer for good, whether or not
+			// the poll's window ended on the same pull (see below).
+			if ctx.Err() != nil && !tooLargeToRead(err) {
 				break
 			}
 			tw.close()
@@ -2406,7 +2484,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			return nil, waited, err
 		}
 	}
-	if unsubmittedRoot && len(tw.events) == 0 {
+	if unsubmittedRoot && tw.empty() {
 		tw.close()
 		delete(st.taskWatches, ref)
 		return nil, waited, ErrTaskNotFound
@@ -2414,7 +2492,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 
 	var t *lib.Task
 	if len(tw.events) > 0 {
-		t, _ = tw.fold()
+		t = tw.foldOnChange()
 	}
 	if t != nil && t.Final {
 		st.finalTasks[ref] = t
@@ -2425,7 +2503,14 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 
 	if ctx.Err() == nil {
 		waited = true
-		if err := tw.nextWait(ctx, stepPollWait); err != nil && ctx.Err() == nil {
+		// An error on a pull that the poll's window ended on is left for the
+		// next poll, except too large. The reader has dropped the message
+		// that took it past its budget. Without this exception the next
+		// poll's pull would come back empty with that event still counted
+		// pending, which the watch reads as a stall; the watch would be
+		// dropped, and the poll after it would read the whole task a
+		// second time to learn the same thing.
+		if err := tw.nextWait(ctx, stepPollWait); err != nil && (ctx.Err() == nil || tooLargeToRead(err)) {
 			tw.close()
 			delete(st.taskWatches, ref)
 			if tooLargeToRead(err) {
@@ -2434,7 +2519,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			return nil, waited, err
 		}
 		if len(tw.events) > 0 {
-			t, _ = tw.fold()
+			t = tw.foldOnChange()
 			if t != nil && t.Final {
 				st.finalTasks[ref] = t
 				tw.close()
@@ -2442,7 +2527,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			}
 		}
 	}
-	if t == nil && len(tw.events) == 0 {
+	if tw.empty() {
 		return nil, waited, ErrTaskNotFound
 	}
 	return t, waited, nil
@@ -2462,7 +2547,9 @@ func (b *NATSBus) gatherStepReports(ctx context.Context, w *turnWatch, out *Turn
 			}
 		}
 	}
-	if !hasCards {
+	// A chain still to answer stops gathering at once too: the turn has
+	// waited out the grace, and its caller reads on with poll_events.
+	if !hasCards || out.ChainPending {
 		page, _ := b.events.snapshot(w.token)
 		out.Reports, out.ReportCursor = nil, page.Cursor
 		out.ReportsDropped = page.Dropped > 0 && page.DroppedNewest > w.since
@@ -2471,11 +2558,36 @@ func (b *NATSBus) gatherStepReports(ctx context.Context, w *turnWatch, out *Turn
 				out.Reports = append(out.Reports, f)
 			}
 		}
+		// A turn that reached the grace may have had the root's result
+		// arrive since the settle looked: then the chain answered, and
+		// that result is the answer. Otherwise nothing of the root's is
+		// in the buffer yet, so its result comes after the cursor handed
+		// out, and no report shown comes again.
+		if out.ChainPending {
+			for _, f := range page.Frames {
+				if f.Kind == frameKindResult && f.TaskID == out.Root.TaskID && f.Cursor > w.since {
+					r := f
+					out.ChainResult = &r
+				}
+			}
+			if r := out.ChainResult; r != nil {
+				seen, pending = true, pending || r.CardsPending
+			}
+			out.ChainPending = !seen
+		}
 		// The step poll often sees the root end before the gateway's
 		// result frame arrives: name that frame only when it was heard.
-		if seen {
+		switch {
+		case out.ChainPending:
+			out.ReportsEnd = reportsChainUnanswered
+		case seen && pending:
+			// Only a chain that answered at the last moment gets here:
+			// its result handed work to cards, so their reports are
+			// gathered as for any such turn.
+			b.gatherReports(ctx, w, out, true)
+		case seen:
 			out.Cards, out.ReportsEnd = cardsNone, reportsNoCards
-		} else {
+		default:
 			out.ReportsEnd = reportsNoCardSignal
 		}
 		return

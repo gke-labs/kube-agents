@@ -79,7 +79,8 @@ type InboundMessage struct {
 	Parameters map[string]string
 	// ReplyTo, when set, is the task whose stored report this message
 	// answers, carried on the submission as a replyTo part
-	// (lib.ReplyToPart). The console door sets it from its frame's replyTo.
+	// (lib.ReplyToPart). The console door sets it from its frame's replyTo,
+	// the inject door from its request's.
 	ReplyTo string
 
 	// Intent, when set, is a control action the backend expressed directly
@@ -229,7 +230,8 @@ type Adapter interface {
 	// OpenDirect returns a DM conversation id for a backend user — the
 	// DM-switch primitive. The gateway ships the primitive; the classifier
 	// that decides to use it comes later. Until then everything posts to the
-	// room it came from.
+	// room it came from, but for one Microsoft Teams notice
+	// (noticeBotNotInChat).
 	OpenDirect(userID string) (conversation string, err error)
 
 	// React puts the reaction for a mark token on a message the conversation
@@ -375,6 +377,16 @@ func pieceSizeOf(a any, conversation string) int {
 	return discordChunk
 }
 
+// ContinuationPoster is the optional extension an Adapter implements to be
+// told which posts continue the message before them: the chunks after the
+// first of one long message (chatChunks). The inject door records it, so an
+// eval reading its transcript joins a message's chunks as one and keeps
+// separate messages apart (#9076). A backend that shows each post as its own
+// message has no use for it.
+type ContinuationPoster interface {
+	PostContinuation(conversation, text string) (string, error)
+}
+
 // OutMessage is one post or edit as a value: the text, and the chat message
 // that lays the same content out (spec-a2a-payloads.md, "Chat messages").
 type OutMessage struct {
@@ -412,6 +424,11 @@ type OutMessage struct {
 	// that started the task, so a console client takes the task its own turn
 	// started and not another turn's on the same conversation.
 	InReplyTo string
+	// Continues says the text continues the message posted just before it:
+	// a chunk after the first of one long message (chatChunks). Only a
+	// backend that records it (ContinuationPoster) reads it; every other
+	// backend posts the text as it always has.
+	Continues bool
 }
 
 // ErrTextOnly is a backend's answer to a message value with a chat message
@@ -898,18 +915,59 @@ type ConversationState struct {
 	// or route reports a pod name.
 	Route      string
 	SessionPod *string
+	// Children is each child task the chain minted under TaskID's root, in
+	// the order delegated, as its own stream reads at the probe
+	// (chainUsage): what it returned, or the question it paused on. Read
+	// only on a read that asked for the chain's usage, which already reads
+	// every link's stream once, so the per-poll probe costs nothing more;
+	// nil otherwise, and empty when the chain delegated nothing. The text
+	// is the executor's as published (the executors scrub before they
+	// publish): what the child returned, not what anyone saw, since the
+	// relay may cut, lay out or withhold it (a fan-out child's question goes
+	// to the session alone). Carried only by the inject door's read route,
+	// like ChildAddressees, for a harness grading what a session delegated.
+	Children []ChildState
 }
 
-// chainUsageKey marks a probe's context as asking for
-// ConversationState.Usage (withChainUsage).
+// ChildState is one delegated child task at a probe (ConversationState.Children).
+// State is its stream's latest state, "" when the stream holds no events,
+// and Unread reports that the stream could not be read, so nothing past
+// the record's TaskID and Addressee is known. Result is the result
+// artifact's text, Reason the terminal message's, and Question the ask of
+// a child paused input-required. TerminalSource, set once the child is
+// final, is whose word its end is: the executor's own (its events subject)
+// or the supervisor's (its supervisor subject, where the gateway or the
+// dispatcher wrote the end: a pod that exited without one, a lease that
+// expired, a stop the supervisor completed). An executor that fails on its
+// own account (its harness crashed, it was evicted, its deadline passed)
+// publishes on its events subject, so "executor" is not "ended cleanly":
+// read it with State. The cancel the gateway sends writes no terminal, so a
+// stopped child reads as ended once its executor confirms or the
+// supervisor completes the stop.
+type ChildState struct {
+	TaskID    string
+	Addressee string
+	State     lib.TaskState
+	Final     bool
+	Unread    bool
+	Result    string
+	Reason    string
+	Question  string
+	// TerminalSource is empty until the child is final.
+	TerminalSource TerminalSource
+}
+
+// chainUsageKey marks a probe's context as asking for the chain read:
+// ConversationState.Usage, ChildUsage and Children (withChainUsage).
 type chainUsageKey struct{}
 
-// withChainUsage asks the probe run under ctx to sum the front door's usage.
+// withChainUsage asks the probe run under ctx for the chain read: the usage
+// sums and the children.
 func withChainUsage(ctx context.Context) context.Context {
 	return context.WithValue(ctx, chainUsageKey{}, true)
 }
 
-// chainUsageAsked reports whether ctx asks the probe for usage.
+// chainUsageAsked reports whether ctx asks the probe for the chain read.
 func chainUsageAsked(ctx context.Context) bool {
 	asked, _ := ctx.Value(chainUsageKey{}).(bool)
 	return asked

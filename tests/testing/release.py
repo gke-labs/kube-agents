@@ -3,6 +3,7 @@
 import pathlib
 import re
 import shutil
+import tempfile
 
 from tests.testing.common import (
     INVALID_GA_RELEASE_TAGS,
@@ -28,10 +29,13 @@ MOCK_REQUIRED_RELEASE_IMAGES = [
     "persona-cluster",
     "persona-tse",
     "persona-fleet-audit",
+    "persona-helpers",
+    "persona-helpers-cluster",
+    "persona-project-planner",
     "a2a-authcallout",
     "a2a-verifier",
     "a2a-dispatcher",
-    "a2a-console",
+    "a2a-tools",
     "a2a-teams-inbound",
     "hermes-bridge",
     "web-console",
@@ -393,8 +397,12 @@ exit 0
     return curl_path, log_path, stdin_log_path
 
 
-def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False):
-    """Creates a mock cosign CLI supporting sign commands."""
+def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False, fail_sign_matching=""):
+    """Creates a mock cosign CLI supporting sign commands.
+
+    `fail_sign_matching` fails only a call whose last argument (the file or
+    image signed) contains it; every other call signs.
+    """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
     cosign_path = bin_path / "cosign"
@@ -402,6 +410,10 @@ def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False):
     exit_code = 1 if fail_sign else 0
     content = f"""#!/bin/sh
 echo "mock cosign: $@" >> "{log_path}"
+for last in "$@"; do :; done
+if [ -n "{fail_sign_matching}" ]; then
+  case "$last" in *"{fail_sign_matching}"*) exit 1 ;; esac
+fi
 if [ {exit_code} -eq 0 ]; then
   bundle_flag=0
   for arg in "$@"; do
@@ -420,8 +432,35 @@ exit {exit_code}
     return cosign_path, log_path
 
 
-def create_mock_gh_binary(bin_dir, log_file=None, existing_releases=()):
-    """Creates a mock gh CLI supporting release view and create commands."""
+def empty_vex_statements_file(test):
+    """A statements source with no entry, removed when `test` ends.
+
+    The release scripts read scripts/release/openvex_statements.json unless
+    VEX_STATEMENTS_FILE names another file. A test of anything else names this
+    one, so an assessment a maintainer adds to the real file does not send
+    that test to a registry for a digest.
+    """
+    temp_dir = tempfile.TemporaryDirectory()
+    test.addCleanup(temp_dir.cleanup)
+    path = pathlib.Path(temp_dir.name) / "openvex_statements.json"
+    path.write_text('{"statements": []}\n')
+    return str(path)
+
+
+def link_python3(bin_dir):
+    """Adds python3 to a minimal tools directory: the OpenVEX steps of the release scripts run it."""
+    link = pathlib.Path(bin_dir) / "python3"
+    if not link.exists():
+        link.symlink_to(shutil.which("python3"))
+    return bin_dir
+
+
+def create_mock_gh_binary(bin_dir, log_file=None, existing_releases=(), notes_copy=None):
+    """Creates a mock gh CLI supporting release view and create commands.
+
+    `notes_copy` is a path `release create` copies its --notes-file to: the
+    file is the caller's temporary one and is gone when the script returns.
+    """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
     gh_path = bin_path / "gh"
@@ -437,6 +476,13 @@ if [ "$1" = "release" ] && [ "$2" = "view" ]; then
   exit 1
 fi
 if [ "$1" = "release" ] && [ "$2" = "create" ]; then
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--notes-file" ] && [ -n "{notes_copy or ''}" ]; then
+      cp "$arg" "{notes_copy or ''}"
+    fi
+    prev="$arg"
+  done
   exit 0
 fi
 if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
@@ -566,31 +612,89 @@ exit 0
     return git_path, log_path
 
 
-def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_matching=None):
+# What the mock go and the mock go-licenses it builds write, for the tests of
+# the license notices (create_mock_go_binary).
+GO_LICENSES_PACKAGE = "github.com/google/go-licenses/v2"
+MOCK_GO_LICENSES_LOG = "go-licenses.log"
+MOCK_GO_LICENSE_TEXT = "mock Go LICENSE\n"
+MOCK_GO_PATENTS_TEXT = "mock Go PATENTS\n"
+MOCK_DEPENDENCY_MODULE = "example.com/dependency"
+
+
+def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_matching=None, fail_license_matching=None):
     """Creates a mock go CLI whose `build -o <path>` writes a placeholder binary.
 
     Each call logs its GOOS/GOARCH/CGO_ENABLED and arguments, so a test can read
     which platforms were built and with which flags. fail_build fails every
     build; fail_build_matching, a shell case pattern matched against
     "<GOOS>/<GOARCH> <arguments>", fails only the builds it matches.
+
+    A build of go-licenses writes a mock of it instead, which
+    hack/licenses/notices.sh can run: it logs each call to go-licenses.log
+    beside the go log, `save` writes one dependency's LICENSE naming the
+    platform under --save_path (and, like the real one, refuses a path that
+    exists), and fail_license_matching, a pattern matched like
+    fail_build_matching, makes the calls it matches report a license that is
+    not allowed. `go env GOROOT` prints a directory holding a LICENSE and a
+    PATENTS file.
     """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
     go_path = bin_path / "go"
     log_path = log_file if log_file else (bin_path / "go.log")
+    licenses_log_path = pathlib.Path(log_path).with_name(MOCK_GO_LICENSES_LOG)
+    goroot = bin_path / "mock-goroot"
+    goroot.mkdir(exist_ok=True)
+    (goroot / "LICENSE").write_text(MOCK_GO_LICENSE_TEXT)
+    (goroot / "PATENTS").write_text(MOCK_GO_PATENTS_TEXT)
     build_exit = "exit 1" if fail_build else ""
     matching_exit = f'case "$GOOS/$GOARCH $*" in {fail_build_matching}) exit 1 ;; esac' if fail_build_matching else ""
+    license_exit = (
+        f'case "$GOOS/$GOARCH $*" in {fail_license_matching}) echo "Not allowed license MOCK found for library {MOCK_DEPENDENCY_MODULE}." >&2; exit 1 ;; esac'
+        if fail_license_matching
+        else ""
+    )
+    go_licenses_path = bin_path / "mock-go-licenses"
+    go_licenses_path.write_text(
+        f"""#!/bin/sh
+echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go-licenses $@ cwd=$PWD" >> "{licenses_log_path}"
+{license_exit}
+[ "$1" = "save" ] || exit 0
+save_path=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--save_path" ]; then save_path="$2"; fi
+  shift
+done
+[ -n "$save_path" ] || exit 1
+if [ -e "$save_path" ]; then echo "mock go-licenses: $save_path already exists" >&2; exit 1; fi
+mkdir -p "$save_path/{MOCK_DEPENDENCY_MODULE}"
+printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "$save_path/{MOCK_DEPENDENCY_MODULE}/LICENSE"
+"""
+    )
+    go_licenses_path.chmod(0o755)
     content = f"""#!/bin/sh
 echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go $@" >> "{log_path}"
+if [ "$1" = "env" ] && [ "$2" = "GOROOT" ]; then
+  echo "{goroot}"
+  exit 0
+fi
+# `go -C <dir> build`, as go-licenses is built from its own module.
+if [ "$1" = "-C" ]; then shift 2; fi
 if [ "$1" = "build" ]; then
   {build_exit}
   {matching_exit}
   out=""
+  package=""
   while [ $# -gt 0 ]; do
     if [ "$1" = "-o" ]; then out="$2"; fi
+    package="$1"
     shift
   done
-  [ -n "$out" ] && printf 'binary %s/%s\\n' "$GOOS" "$GOARCH" > "$out"
+  if [ -n "$out" ] && [ "$package" = "{GO_LICENSES_PACKAGE}" ]; then
+    cp "{go_licenses_path}" "$out"
+  elif [ -n "$out" ]; then
+    printf 'binary %s/%s\\n' "$GOOS" "$GOARCH" > "$out"
+  fi
 fi
 exit 0
 """

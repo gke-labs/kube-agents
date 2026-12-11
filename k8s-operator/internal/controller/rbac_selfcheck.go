@@ -241,8 +241,8 @@ var requiredPermissions = []requiredPermission{
 	{Group: "", Resources: []string{"resourcequotas"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	// secrets, read, cluster-wide: `get` for checkShellSandboxKeys and
 	// stampSecretEnvHash, by name; `list` and `watch` held only so
-	// buildMinimalPlatformRole, which grants them to the agent's audit
-	// ClusterRole, passes escalation prevention. resolveMinimalRoleSecretsRead
+	// the agent's audit ClusterRole, which carries them when
+	// resolveMinimalRoleSecretsRead allows, passes escalation prevention. resolveMinimalRoleSecretsRead
 	// reads the list and watch denials out of Denied() by their labels
 	// (rbacSecretsListLabel, rbacSecretsWatchLabel), so this tuple stays
 	// cluster-scoped: a namespaced one is labelled with a suffix the match
@@ -273,6 +273,10 @@ var requiredPermissions = []requiredPermission{
 	// before the dispatcher gets its Jobs Role (dispatcherJobPolicyInPlace).
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: dispatcherJobPolicyName},
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: dispatcherJobPolicyName},
+	// The AgentSchedule creator admission policy and its binding, read by
+	// name before a user schedule is admitted (creatorPolicyInPlace).
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: agentScheduleCreatorPolicyName},
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: agentScheduleCreatorPolicyName},
 	{Group: "coordination.k8s.io", Resources: []string{"leases"}, Verbs: rbacReadVerbs},
 	{Group: "coordination.k8s.io", Resources: []string{"leases"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	{Group: "node.k8s.io", Resources: []string{"runtimeclasses"}, Verbs: rbacReadVerbs},

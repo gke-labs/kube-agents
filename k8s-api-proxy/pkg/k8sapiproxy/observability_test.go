@@ -227,6 +227,11 @@ func TestPrometheusMetricsAndCardinalitySafety(t *testing.T) {
 		`kubeagents_kube_proxy_secrets_redacted_total{action="accept_header_rewritten"} 1`,
 		`kubeagents_kube_proxy_secrets_redacted_total{action="payload_scrubbed"} 1`,
 		`kubeagents_kube_proxy_in_flight_requests 0`,
+		`kubeagents_kube_proxy_in_flight_slots_in_use 0`,
+		`kubeagents_kube_proxy_in_flight_slots_capacity 0`,
+		`kubeagents_kube_proxy_in_flight_slots_refused_total 0`,
+		`kubeagents_kube_proxy_upstream_fail_fast_total 0`,
+		`kubeagents_kube_proxy_long_running_requests 0`,
 		`kubeagents_kube_proxy_certificate_reload_failures_total 0`,
 		`# TYPE process_start_time_seconds gauge`,
 	}

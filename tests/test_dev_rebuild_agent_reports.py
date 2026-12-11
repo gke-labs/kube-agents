@@ -187,7 +187,7 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         self.assertEqual(agent_uri, f"{REGISTRY}/platform-agent:{tag}")
         self.assertEqual(agent["_IMAGE_URI"], agent_uri)
         # The operator takes the bridge from the deployed agent image: same path, same tag.
-        self.assertEqual(bridge, {"_BRIDGE_URI": f"{REGISTRY}/hermes-bridge:{tag}", "_PLATFORM_URI": agent_uri})
+        self.assertEqual(bridge, {"_BRIDGE_URI": f"{REGISTRY}/hermes-bridge:{tag}"})
         self.assertIn(f"{REGISTRY}/hermes-bridge:{tag}", proc.stdout)
 
     def test_the_bridge_build_config_takes_what_the_script_sends_and_pushes_the_image(self):
@@ -200,7 +200,8 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         args = step["args"]
         self.assertEqual(args[0], "build")
         self.assertEqual(args[args.index("-t") + 1], "$_BRIDGE_URI")
-        self.assertEqual(args[args.index("--build-arg") + 1], "PLATFORM_AGENT_IMAGE=$_PLATFORM_URI")
+        # The bridge is not built from the agent image: its Dockerfile takes no such argument.
+        self.assertNotIn("--build-arg", args)
         self.assertEqual(args[args.index("-f") + 1], BRIDGE_DOCKERFILE)
         self.assertEqual(args[args.index("--platform") + 1], "linux/amd64")
         # The context is the a2a module, where the Dockerfile's `COPY . .` reads from.
@@ -226,7 +227,7 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         words = calls[bridge_build].split()
         # One tag only, and it is the tag of the deployed agent image, not `latest`.
         self.assertEqual([words[index + 1] for index, word in enumerate(words) if word == "-t"], [bridge_uri])
-        self.assertIn(f"PLATFORM_AGENT_IMAGE={agent_uri}", words)
+        self.assertFalse([word for word in words if "PLATFORM_AGENT_IMAGE" in word], words)
         self.assertEqual(words[words.index("--platform") + 1], "linux/amd64")
         self.assertEqual(words[-1], str(self.root / "a2a"))
         self.assertLess(calls.index(f"push {agent_uri}"), bridge_build)

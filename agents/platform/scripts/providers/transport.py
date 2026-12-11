@@ -144,10 +144,12 @@ class CliTransport:
         runner: Callable[..., Any],
         executable: str,
         overrides: Mapping[int, Override] | None = None,
+        raw_read_args: tuple[str, ...] = (),
     ) -> None:
         self._runner = runner
         self._executable = executable
         self._overrides = overrides or {}
+        self._raw_read_args = tuple(raw_read_args)
 
     def api(
         self,
@@ -168,7 +170,7 @@ class CliTransport:
             )
         argv = [self._executable, "api", "--method", method, _with_query(path, params)]
         if raw:
-            argv += ["-H", f"Accept: {raw}"]
+            argv += ["-H", f"Accept: {raw}", *self._raw_read_args]
         stdin = None
         if body is not None:
             argv += ["--input", "-"]

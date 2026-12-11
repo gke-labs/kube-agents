@@ -291,6 +291,21 @@ readonly EVAL_LITELLM_RETRY_AFTER_SECONDS="${EVAL_LITELLM_RETRY_AFTER_SECONDS:-2
 # admits at least the slot cap, and the chart rendering it onto the CR.
 readonly EVAL_CREDENTIAL_PROXY_MEMORY_LIMIT="2Gi"
 
+# EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS: IPv4 CIDRs separated by commas, with no
+# spaces and no leading zeros. The cap and the floor below mirror the chart's
+# copies of the operator's bounds (openaiCompatibleEgress and
+# openaiCompatibleCIDRRefusal in charts/kube-agents/templates/_helpers.tpl),
+# and tests/test_scripted_model_smoke.py holds them to the chart's. Checking
+# them here stops a bad list before the image build instead of at step 5c.
+# The chart still applies the rest of its rule (no overlap with link-local) at
+# the render.
+readonly OPENAI_COMPATIBLE_EGRESS_CIDR='(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}/[1-9][0-9]?'
+readonly OPENAI_COMPATIBLE_EGRESS_CIDRS_FORM="^${OPENAI_COMPATIBLE_EGRESS_CIDR}(,${OPENAI_COMPATIBLE_EGRESS_CIDR})*\$"
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS=50
+readonly OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX=12
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_OCTET=255
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX=32
+
 # The gateway's session-affinity hook (litellm.vertex.sessionAffinity) routes
 # each Gemini conversation to one of a few replicas per prompt, so a worker's
 # first turn can read the system prompt and tools another worker warmed. It
@@ -367,12 +382,12 @@ readonly SANDBOX_SSH_KEY_COMMENT="kube-agents-ci-eval"
 #   - section 2b refuses a fan-out the bridge cannot be given as its
 #     concurrency, before anything is built, and sizes the CR's maxSessions
 #     so the first provisioning Job's budget holds the bridge's workers;
-#   - step 4 also builds the A2A gateway, auth callout, worker and console
+#   - step 4 also builds the A2A gateway, auth callout, worker and tools
 #     images from a2a/Dockerfile.* (the pull request's own builds, the same
 #     way the images above are; the operator would derive these same
 #     references from its own image, and step 5 names them anyway so the
-#     deploy's inputs are explicit) and the Hermes bridge sidecar image, FROM
-#     the platform-agent image of the same build; on the release-candidate
+#     deploy's inputs are explicit) and the Hermes bridge sidecar image, the
+#     bridge binary on the distroless base; on the release-candidate
 #     path it builds nothing and names the candidate's published images of
 #     the same six instead;
 #   - step 5 passes those references to the operator through the chart's
@@ -402,6 +417,14 @@ readonly PLATFORM_AGENT_CR_NAME="platform-agent"
 # to SCRIPT_DIR at the use site because the tests that lift this file's
 # readonly lines into a harness run them without SCRIPT_DIR.
 readonly CHART_CRD_DIR="charts/kube-agents/crds/"
+# The token-minter Apps the pool's installs sign as, one per row
+# (minter_app_for_project below), relative to this script's directory and
+# joined to SCRIPT_DIR at the use site like CHART_CRD_DIR; and the projects
+# per row, the ledger-reader Apps' rule (LEDGER_READER_SHARD_SIZE in
+# hack/ci-eval-pr.sh; scripts/test_verify_ci_pool_project.py holds the copies
+# of both equal).
+readonly EVAL_MINTER_APPS_FILE="eval/minter-apps.txt"
+readonly MINTER_APP_SHARD_SIZE=10
 # 5b′'s probe for a chart CRD still Terminating from a previous install: each
 # CRD's name and deletionTimestamp, which kubectl prints as this placeholder
 # when the field is absent (#6458, #3764).
@@ -443,6 +466,19 @@ readonly SLACK_LANE_BOT_TOKEN_SECRET="slack-eval-bot-token"
 readonly SLACK_LANE_APP_TOKEN_SECRET="slack-eval-app-token"
 readonly SLACK_LANE_CHANNEL_SECRET="slack-eval-channel-id"
 readonly SLACK_LANE_TEST_USER_SECRET="slack-eval-test-user-id"
+# The billing export fixture (bench/tf/fleet/billing-export.tf): the view the
+# install's billingExport names, the table behind it, the column the view
+# dates its rows on, the job role the fleet stack binds on the platform
+# service account, and the limits on what the fixture's queries may be billed.
+# The names are the stack's locals, restated; tests/test_ci_deploy_billing_export.py
+# holds the two equal.
+readonly BILLING_EXPORT_FIXTURE_VIEW="billing_export_fixture.gcp_billing_export_v1_fixture"
+readonly BILLING_EXPORT_FIXTURE_ROWS="billing_export_fixture_rows.rows"
+readonly BILLING_EXPORT_FIXTURE_LOCATION="US"
+readonly BILLING_EXPORT_FIXTURE_PARTITION_COLUMN="partition_time"
+readonly BILLING_EXPORT_JOBS_ROLE_ID="kubeAgentsBillingExportJobs"
+readonly BILLING_EXPORT_MAX_BYTES_PER_QUERY="1Gi"
+readonly BILLING_EXPORT_MAX_BYTES_PER_DAY="50Gi"
 readonly AGENT_DEPLOYMENT_NAME="${PLATFORM_AGENT_CR_NAME}-gateway"
 
 # The agent gateway runs one replica, so a node drain or an autoscaler
@@ -618,8 +654,8 @@ readonly BRIDGE_TEMPLATE_READ_ATTEMPTS=3
 # unset the rendered bridge carries no BRIDGE_EXECUTOR, and the bridge picks
 # api when BRIDGE_EXECUTOR is unset and the API_SERVER_KEY the operator sets on
 # it is present (bridgeExecutor in a2a/cmd/hermes-bridge/main.go).
-# A bridge without the key falls back to cli with a warning, so the start-line
-# wait below requires this executor rather than trusting the default. Under api
+# api is the one executor the bridge runs (without the key it refuses to
+# start), and the start-line wait below still requires it by name. Under api
 # a task is a turn in the pod's Hermes API server, whose profile is the chat
 # path's own (docs/designs/eval-next-transport.md, "What the lane grades").
 readonly BRIDGE_EXECUTOR_EXPECTED="api"
@@ -677,8 +713,9 @@ readonly FRONT_DOOR_SESSION_HEADROOM=2
 # inject transport ends as infrastructure.
 readonly BRIDGE_CONSUMING_LOG_MSG='"msg":"hermes bridge consuming"'
 readonly BRIDGE_CONSUMING_LOG_PROFILE='"profile":"platform"'
-# The executor field of that line, for BRIDGE_EXECUTOR_EXPECTED; a bridge that
-# fell back to cli logs the same line with "executor":"cli" and fails the wait.
+# The executor field of that line, for BRIDGE_EXECUTOR_EXPECTED; a bridge
+# without its key or told another executor exits at start, logs no such line,
+# and fails the wait.
 readonly BRIDGE_CONSUMING_LOG_EXECUTOR='"executor":"api"'
 readonly MODE_NEXT_BRIDGE_LOG_ATTEMPTS=60
 # The provisioning Job depends on NATS and on the callout. The operator now
@@ -756,15 +793,16 @@ readonly MODE_NEXT_ENTRYPOINT_SCAN_LINES=400
 readonly MODE_NEXT_ENTRYPOINT_MATCH_LINES=40
 # The operator's override variables (a2aGatewayImage and a2aWorkerImage in
 # platformagent_a2a_manifests.go, a2aCalloutImage in platformagent_a2a_callout.go,
-# a2aVerifierImage in platformagent_a2a_verifier.go, a2aConsoleImage in
-# platformagent_a2a_console.go) and the repository names step 4 pushes the
-# builds under, and the AgentProfile dispatcher's (a2aDispatcherImage in
-# platformagent_a2a_dispatcher.go), which runs by default.
+# a2aVerifierImage in platformagent_a2a_verifier.go, a2aToolsImage in
+# platformagent_a2a_mcp.go for the MCP server and curator) and the repository
+# names step 4 pushes the builds under, and the AgentProfile dispatcher's
+# (a2aDispatcherImage in platformagent_a2a_dispatcher.go), which runs by
+# default.
 readonly A2A_GATEWAY_IMAGE_ENV_VAR="A2A_GATEWAY_IMAGE"
 readonly A2A_CALLOUT_IMAGE_ENV_VAR="A2A_CALLOUT_IMAGE"
 readonly A2A_WORKER_IMAGE_ENV_VAR="A2A_WORKER_IMAGE"
 readonly A2A_VERIFIER_IMAGE_ENV_VAR="A2A_VERIFIER_IMAGE"
-readonly A2A_CONSOLE_IMAGE_ENV_VAR="A2A_CONSOLE_IMAGE"
+readonly A2A_TOOLS_IMAGE_ENV_VAR="A2A_TOOLS_IMAGE"
 readonly A2A_TEAMS_INBOUND_IMAGE_ENV_VAR="A2A_TEAMS_INBOUND_IMAGE"
 readonly A2A_DISPATCHER_IMAGE_ENV_VAR="A2A_DISPATCHER_IMAGE"
 # Two of the rendered bridge's four operator settings (a2aBridgeImageEnvVar
@@ -781,7 +819,7 @@ readonly A2A_GATEWAY_IMAGE_NAME="a2a-gateway"
 readonly A2A_CALLOUT_IMAGE_NAME="a2a-authcallout"
 readonly A2A_WORKER_IMAGE_NAME="a2a-worker"
 readonly A2A_VERIFIER_IMAGE_NAME="a2a-verifier"
-readonly A2A_CONSOLE_IMAGE_NAME="a2a-console"
+readonly A2A_TOOLS_IMAGE_NAME="a2a-tools"
 readonly A2A_TEAMS_INBOUND_IMAGE_NAME="a2a-teams-inbound"
 readonly A2A_DISPATCHER_IMAGE_NAME="a2a-dispatcher"
 # The cluster AgentProfile's persona image (a2a/Dockerfile.persona-cluster,
@@ -794,6 +832,17 @@ readonly PERSONA_TSE_IMAGE_NAME="persona-tse"
 # The fleet-audit AgentProfile's persona image (a2a/Dockerfile.persona-fleet-audit,
 # context agents/fleet-audit/persona), built the same way (#5623).
 readonly PERSONA_FLEET_AUDIT_IMAGE_NAME="persona-fleet-audit"
+# The helpers AgentProfile's persona image (a2a/Dockerfile.persona-helpers,
+# context agents/helpers/persona), built the same way (#5622).
+readonly PERSONA_HELPERS_IMAGE_NAME="persona-helpers"
+# The helpers-cluster AgentProfile's persona image
+# (a2a/Dockerfile.persona-helpers-cluster, context
+# agents/helpers-cluster/persona), built the same way (#5622).
+readonly PERSONA_HELPERS_CLUSTER_IMAGE_NAME="persona-helpers-cluster"
+# The project planner AgentProfile's persona image
+# (a2a/Dockerfile.persona-project-planner, context agents/project-planner/persona),
+# built the same way (#8279).
+readonly PERSONA_PROJECT_PLANNER_IMAGE_NAME="persona-project-planner"
 # The bridge image goes to the operator too (A2A_BRIDGE_IMAGE_ENV_VAR), which
 # renders the bridge sidecar from it.
 readonly A2A_BRIDGE_IMAGE_NAME="hermes-bridge"
@@ -840,17 +889,23 @@ readonly BUILD_FAILED_STATUSES="FAILURE INTERNAL_ERROR TIMEOUT CANCELLED EXPIRED
 readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # A build that ended failed on BuildKit's "flightcontrol: exceeded retry
 # timeout" is a Cloud Build builder flake, not the source: the same commit
-# builds on a second submit (#3911). That fixed string earns one resubmit, as
-# does the registry rate limit below, and nothing else does;
+# builds on a second submit (#3911). That fixed string earns one resubmit;
 # .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
-# publish and says why. Submits allowed in total: the first, plus one retry.
+# publish and says why.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
+readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=1
 # A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
-# is a registry rate limit, not the source (#7033): it earns the same one
-# resubmit, after a pause so the second build does not meet the same limit.
+# is a registry rate limit, not the source (#7033). It earns up to two
+# resubmits, each after a pause long enough to outlast the limit's window: a
+# 120 s pause with one resubmit lost three smokes on 12-02/03, two to a second
+# 429 and one to a flightcontrol flake on the resubmit. The two budgets are
+# counted apart, so a rate-limited build whose resubmit meets flightcontrol
+# still gets that flake's own resubmit. Nothing else is resubmitted. The worst
+# case is four submits, each under its own BUILD_WAIT_CAP_SECONDS, plus two
+# backoffs; the Prow job's timeout ends a run that long before section 4 does.
 readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
-readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-120}"
-readonly BUILD_MAX_ATTEMPTS=2
+readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-300}"
+readonly BUILD_RATE_LIMIT_MAX_RESUBMITS=2
 
 # ─── 1. Validation & Pre-checks ───────────────────────────────────────────────
 # Required on every eval provider: the judge reads it (JUDGE_API_KEY in
@@ -1000,6 +1055,10 @@ if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}"
   echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
 fi
+# EVAL_REPLAY_PROXY_FROM_BASE=true builds that image from PULL_BASE_SHA's
+# files, extracted under the directory step 4 uploads (the build's `.`);
+# stage_replay_proxy_base in ci-env.sh. Off, it sets nothing.
+stage_replay_proxy_base . || exit 1
 # Per-request eval run tags ride the proxy: on with it, off without it
 # (eval_run_tags_helm_args), and EVAL_RUN_TAGS=false turns them off alone.
 eval_run_tags_helm_args
@@ -1223,6 +1282,39 @@ if [ "${MODEL_PROVIDER}" = "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ]; then
     fi
     OPENAI_COMPATIBLE_HELM_ARGS+=(--set "litellm.openaiCompatible.targetPort=${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}")
   fi
+  # The CIDRs the server is reached at: the chart's
+  # litellm.openaiCompatible.egressCIDRs. Its render refuses a server outside
+  # the cluster at a private address, or on a port the gateway's 443 rule does
+  # not reach, unless this names where it is. The FATAL lines here name the
+  # variable and not its value. The chart's own refusals at step 5c (an entry
+  # that overlaps link-local; a private address with this unset) quote the
+  # entry or the base URL.
+  if [ -n "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS:-}" ]; then
+    if [[ ! "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}" =~ ${OPENAI_COMPATIBLE_EGRESS_CIDRS_FORM} ]]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS must be IPv4 CIDRs separated by commas, with no spaces and no leading zeros, each with a prefix from /${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX} to /${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}." >&2
+      exit 1
+    fi
+    IFS=',' read -r -a openai_compatible_egress_cidrs <<< "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}"
+    if [ "${#openai_compatible_egress_cidrs[@]}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS}" ]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds more than ${OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS} entries." >&2
+      exit 1
+    fi
+    for openai_compatible_egress_cidr in "${openai_compatible_egress_cidrs[@]}"; do
+      openai_compatible_egress_prefix="${openai_compatible_egress_cidr##*/}"
+      IFS='.' read -r -a openai_compatible_egress_octets <<< "${openai_compatible_egress_cidr%/*}"
+      for openai_compatible_egress_octet in "${openai_compatible_egress_octets[@]}"; do
+        if [ "${openai_compatible_egress_octet}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_OCTET}" ]; then
+          echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds an entry with an octet above ${OPENAI_COMPATIBLE_EGRESS_MAX_OCTET}." >&2
+          exit 1
+        fi
+      done
+      if [ "${openai_compatible_egress_prefix}" -lt "${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX}" ] || [ "${openai_compatible_egress_prefix}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}" ]; then
+        echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds an entry whose prefix is outside /${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX} to /${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}." >&2
+        exit 1
+      fi
+    done
+    OPENAI_COMPATIBLE_HELM_ARGS+=(--set "litellm.openaiCompatible.egressCIDRs={${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}}")
+  fi
 fi
 # --- openai_compatible endpoint: end
 # Default to enforcing CMEK database encryption on CI evaluation clusters.
@@ -1286,6 +1378,39 @@ if [ "${EVAL_SLACK_LANE:-}" = "1" ]; then
   fi
 fi
 
+# ─── 2a-ii. The billing export fixture ───────────────────────────────────────
+# The install answers cost questions from the fleet stack's billing export
+# fixture, on a project that already carries it. The reconcile plants the
+# fixture and binds the job role in one apply, some hours after the merge that
+# adds them, project by project; until it has reached the leased project the
+# install is left without billingExport, so no query is sent that BigQuery
+# would refuse. The binding is read, never made: the policy read is the
+# runner's roles/viewer. A read that fails leaves the setting off and says so.
+BILLING_EXPORT_HELM_ARGS=()
+billing_export_role="projects/${PROJECT_ID}/roles/${BILLING_EXPORT_JOBS_ROLE_ID}"
+billing_export_member="serviceAccount:${GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+if billing_export_bound="$(gcloud projects get-iam-policy "${PROJECT_ID}" \
+  --flatten='bindings[].members' \
+  --filter="bindings.role=${billing_export_role} AND bindings.members=${billing_export_member}" \
+  --format='value(bindings.role)' 2>/dev/null)"; then
+  if [ "${billing_export_bound}" = "${billing_export_role}" ]; then
+    BILLING_EXPORT_HELM_ARGS=(
+      --set-string "platformAgent.integration.billingExport.jobProject=${PROJECT_ID}"
+      --set-string "platformAgent.integration.billingExport.location=${BILLING_EXPORT_FIXTURE_LOCATION}"
+      --set-string "platformAgent.integration.billingExport.standardTable.table=${PROJECT_ID}.${BILLING_EXPORT_FIXTURE_VIEW}"
+      --set-string "platformAgent.integration.billingExport.standardTable.viewSources[0]=${PROJECT_ID}.${BILLING_EXPORT_FIXTURE_ROWS}"
+      --set-string "platformAgent.integration.billingExport.standardTable.partitionColumn=${BILLING_EXPORT_FIXTURE_PARTITION_COLUMN}"
+      --set-string "platformAgent.integration.billingExport.maxBytesBilledPerQuery=${BILLING_EXPORT_MAX_BYTES_PER_QUERY}"
+      --set-string "platformAgent.integration.billingExport.maxBytesBilledPerDay=${BILLING_EXPORT_MAX_BYTES_PER_DAY}"
+    )
+    echo "Billing export: ${billing_export_role} is bound on ${PROJECT_ID}; the install reads the fixture view ${BILLING_EXPORT_FIXTURE_VIEW}"
+  else
+    echo "Billing export: ${billing_export_role} is not bound on ${PROJECT_ID} (the fleet reconcile has not planted the fixture here); installing without billingExport"
+  fi
+else
+  echo "Billing export: could not read ${PROJECT_ID}'s IAM policy; installing without billingExport"
+fi
+
 # ─── 2b. GitOps Repository for This Run ───────────────────────────────────────
 # Every GitHub-writing eval scenario begins by reading the registered repositories
 # out of the gitops-state ConfigMap — the fleet-audit streams do it in `audit_report.py
@@ -1315,8 +1440,8 @@ fi
 # gitlab_project_for_project() below, and the same pair in _EXPECTED_MAPPING in
 # tests/test_ci_gitops_repo.py — no other edit in this file.
 #
-# A mapping here is a claim that the repo exists and that App 4675512 is
-# installed on it. It is not self-verifying: with the line present and either
+# A mapping here is a claim that the repo exists and that the project's
+# minter App (its row of EVAL_MINTER_APPS_FILE) is installed on it. It is not self-verifying: with the line present and either
 # of those missing, the deploy succeeds and every GitHub-writing scenario
 # fails at `audit_report.py start` with a clone or token error instead of the
 # named, actionable refusal below. Add the row when the repo and the
@@ -1663,10 +1788,12 @@ fi
 # says "the manual half is done for this project" — and if it is not, the
 # deploy failing loudly is the right outcome.
 #
-# The pool's App is kube-agents-evals-token-minter, id 4675512, installed on
-# the three *-infra repos above and nothing else. One App for the whole pool, so
-# the value is the same in every project's job environment; what is per-project
-# is the KMS key its PEM was imported into. That installation list -- not this
+# The pool's Apps are kube-agents-evals-token-minter, id 4675512, and its
+# numbered copies (EVAL_MINTER_APPS_FILE), each installed on its projects'
+# *-infra repos above and nothing else (the first also keeps a moved
+# project's until no checkout older than its row can deploy it). EVAL_GITHUB_APP_ID is the
+# same in every project's job environment; what is per-project is the KMS key its PEM
+# was imported into. That installation list -- not this
 # script, and not the minty rule the chart renders -- is what bounds where a
 # run can write, because a presubmit deploys the pull request's own chart and
 # could otherwise rewrite either of them.
@@ -1675,17 +1802,64 @@ fi
 # kubeagents-platform-gsa@<harness.projectId> — exactly the GSA_NAME/PROJECT_ID
 # pair this deploy annotates the agent KSA with, so the rule is keyed on this
 # project's platform GSA and no other's.
+#
+# Which App: the pool's repositories can be spread over copies of the App, one
+# per row of EVAL_MINTER_APPS_FILE, MINTER_APP_SHARD_SIZE projects per row in
+# number order, so that concurrent runs on different rows draw on different hourly
+# budgets. A mapped pool project is deployed as its row's App with its row's
+# key version; EVAL_GITHUB_APP_ID stays the switch. A repository named by
+# EVAL_GITOPS_REPO (a laptop run against another App) keeps
+# EVAL_GITHUB_APP_ID and the chart's key version.
+
+# Prints "<App id> <KMS key version>" for the minter App whose installation
+# holds <project id>'s repository: (number - 1) / MINTER_APP_SHARD_SIZE, the
+# bare kube-agents-evals being number 1. One row serves the whole pool. With
+# more rows, a project past the last gets the first row's with a warning:
+# that installation keeps every repository until a row's are moved off it.
+# Returns 1 when the file names no App.
+minter_app_for_project() { # <project id>
+  local -a apps=() fields=()
+  local line ordinal=1 shard
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    [[ "${line}" =~ [^[:space:]] ]] && apps+=("${line}")
+  done < "${SCRIPT_DIR}/${EVAL_MINTER_APPS_FILE}"
+  if [ "${#apps[@]}" -eq 0 ]; then
+    echo "ERROR: ${EVAL_MINTER_APPS_FILE} names no token-minter App; the minter has nothing to sign as." >&2
+    return 1
+  fi
+  if [[ "$1" =~ -([0-9]+)$ ]]; then ordinal="${BASH_REMATCH[1]}"; fi
+  shard=$(( (10#${ordinal} - 1) / MINTER_APP_SHARD_SIZE ))
+  if [ "${#apps[@]}" -eq 1 ]; then
+    shard=0
+  elif [ "${shard}" -ge "${#apps[@]}" ]; then
+    echo "WARNING: GitHub token minter: ${1} is on minter App $((shard + 1)) (${MINTER_APP_SHARD_SIZE} projects per App, in number order) and ${EVAL_MINTER_APPS_FILE} has ${#apps[@]} row(s); deploying as minter App 1, whose installation must still hold the repository. Register App $((shard + 1)) and append its row (docs/ci-pool-projects.md 5.2)." >&2
+    shard=0
+  fi
+  read -r -a fields <<< "${apps[${shard}]}"
+  echo "${fields[0]} ${fields[2]}"
+}
+
 if [ "${EVAL_FORGE_KIND}" = "gitlab" ]; then
   GITHUB_MINTER_ARGS=(--set "githubMinter.enabled=false")
   echo "GitHub token minter: off (EVAL_FORGE=${EVAL_FORGE})"
 elif [ -n "${GITOPS_REPO}" ] && [ -n "${EVAL_GITHUB_APP_ID:-}" ]; then
+  MINTER_APP_ID="${EVAL_GITHUB_APP_ID}"
+  MINTER_KEY_VERSION=""
+  if [ -z "${EVAL_GITOPS_REPO:-}" ]; then
+    MINTER_APP_ROW="$(minter_app_for_project "${PROJECT_ID}")" || exit 1
+    read -r MINTER_APP_ID MINTER_KEY_VERSION <<< "${MINTER_APP_ROW}"
+  fi
   GITHUB_MINTER_ARGS=(
     --set "githubMinter.enabled=true"
     --set-string "githubMinter.org=${GITOPS_REPO%%/*}"
     --set-string "githubMinter.repo=${GITOPS_REPO##*/}"
-    --set-string "githubMinter.appId=${EVAL_GITHUB_APP_ID}"
+    --set-string "githubMinter.appId=${MINTER_APP_ID}"
   )
-  echo "GitHub token minter: enabled for ${GITOPS_REPO} (app ${EVAL_GITHUB_APP_ID})"
+  if [ -n "${MINTER_KEY_VERSION}" ]; then
+    GITHUB_MINTER_ARGS+=(--set-string "githubMinter.kms.keyVersion=${MINTER_KEY_VERSION}")
+  fi
+  echo "GitHub token minter: enabled for ${GITOPS_REPO} (app ${MINTER_APP_ID}, key version ${MINTER_KEY_VERSION:-as the chart pins})"
 else
   GITHUB_MINTER_ARGS=(--set "githubMinter.enabled=false")
   echo "GitHub token minter: disabled (EVAL_GITHUB_APP_ID unset) — the agent can read" \
@@ -2060,13 +2234,16 @@ A2A_GATEWAY_URI="${A2A_IMAGE_PREFIX}/${A2A_GATEWAY_IMAGE_NAME}:${TAG}"
 A2A_CALLOUT_URI="${A2A_IMAGE_PREFIX}/${A2A_CALLOUT_IMAGE_NAME}:${TAG}"
 A2A_WORKER_URI="${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}:${TAG}"
 A2A_VERIFIER_URI="${A2A_IMAGE_PREFIX}/${A2A_VERIFIER_IMAGE_NAME}:${TAG}"
-A2A_CONSOLE_URI="${A2A_IMAGE_PREFIX}/${A2A_CONSOLE_IMAGE_NAME}:${TAG}"
+A2A_TOOLS_URI="${A2A_IMAGE_PREFIX}/${A2A_TOOLS_IMAGE_NAME}:${TAG}"
 A2A_TEAMS_INBOUND_URI="${A2A_IMAGE_PREFIX}/${A2A_TEAMS_INBOUND_IMAGE_NAME}:${TAG}"
 A2A_BRIDGE_URI="${A2A_IMAGE_PREFIX}/${A2A_BRIDGE_IMAGE_NAME}:${TAG}"
 A2A_DISPATCHER_URI="${A2A_IMAGE_PREFIX}/${A2A_DISPATCHER_IMAGE_NAME}:${TAG}"
 PERSONA_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}:${TAG}"
 PERSONA_TSE_URI="${A2A_IMAGE_PREFIX}/${PERSONA_TSE_IMAGE_NAME}:${TAG}"
 PERSONA_FLEET_AUDIT_URI="${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_IMAGE_NAME}:${TAG}"
+PERSONA_HELPERS_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}:${TAG}"
+PERSONA_HELPERS_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}:${TAG}"
+PERSONA_PROJECT_PLANNER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}:${TAG}"
 A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[0].name=${A2A_GATEWAY_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[0].value=${A2A_GATEWAY_URI}"
@@ -2080,8 +2257,11 @@ A2A_OPERATOR_ENV_ARGS=(
   # reads as a broken product rather than a missing override.
   --set-string "operator.extraEnv[3].name=${A2A_VERIFIER_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[3].value=${A2A_VERIFIER_URI}"
-  --set-string "operator.extraEnv[4].name=${A2A_CONSOLE_IMAGE_ENV_VAR}"
-  --set-string "operator.extraEnv[4].value=${A2A_CONSOLE_URI}"
+  # The tools image the MCP server (on by default) and the opt-in curator run
+  # from, from this build: unoverridden, the operator derives it from the
+  # operator's registry and tag, which on this lane is a CI tag ghcr never has.
+  --set-string "operator.extraEnv[4].name=${A2A_TOOLS_IMAGE_ENV_VAR}"
+  --set-string "operator.extraEnv[4].value=${A2A_TOOLS_URI}"
   --set-string "operator.extraEnv[5].name=${A2A_INJECT_BACKEND_ENV_VAR}"
   --set-string "operator.extraEnv[5].value=${A2A_INJECT_BACKEND_ON}"
   # The rendered bridge: its image and the concurrency section 2b admitted
@@ -2118,6 +2298,18 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "profiles.fleetAudit.persona.image.tag=${TAG}"
   --set-string "profiles.fleetAudit.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
   --set-string "profiles.fleetAudit.harness.image.tag=${TAG}"
+  --set-string "profiles.helpers.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}"
+  --set-string "profiles.helpers.persona.image.tag=${TAG}"
+  --set-string "profiles.helpers.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.helpers.harness.image.tag=${TAG}"
+  --set-string "profiles.helpersCluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}"
+  --set-string "profiles.helpersCluster.persona.image.tag=${TAG}"
+  --set-string "profiles.helpersCluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.helpersCluster.harness.image.tag=${TAG}"
+  --set-string "profiles.projectPlanner.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}"
+  --set-string "profiles.projectPlanner.persona.image.tag=${TAG}"
+  --set-string "profiles.projectPlanner.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.projectPlanner.harness.image.tag=${TAG}"
   # The A2A door, for the card-wait stopped ask (above).
   --set-string "operator.extraEnv[11].name=${A2A_AGENT_DOOR_ENV_VAR}"
   --set-string "operator.extraEnv[11].value=${A2A_AGENT_DOOR_ON}"
@@ -2130,6 +2322,52 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[13].value=${A2A_TEAMS_INBOUND_URI}"
 )
 
+# The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE, which hack/ci-env.sh
+# turns on for the nightly's main-c shard and hack/ci-eval-pr.sh reads too,
+# adds hack/eval/fleet-audit-lane-cases.txt, the scheduled-audit canaries, to
+# that shard. They need the fleet-audit profile, the AgentSchedule reconciler
+# (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
+# `unattended` on the cluster profile's card, since a scheduled run's
+# children are offered only profiles that list it and run at read. The
+# canaries' built-in schedules (compliance-audit-canary daily, and
+# fleet-consistency-drift-canary weekly, both rendered with the fleet-audit
+# profile) are suspended: their crons would otherwise fire real runs in the
+# middle of the shard, and a case fires one by run-now, which runs a
+# suspended schedule. This is a CI opt-in for this install, not a
+# change to the chart's defaults.
+EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
+FLEET_AUDIT_LANE_HELM_SETS=()
+case "${EVAL_FLEET_AUDIT_LANE}" in
+  false) ;;
+  true)
+    # The next free operator env index: the array above also carries the
+    # profiles' image sets, so count its extraEnv names, which run from 0.
+    fleet_audit_env_index=0
+    for fleet_audit_arg in "${A2A_OPERATOR_ENV_ARGS[@]}"; do
+      case "${fleet_audit_arg}" in
+        operator.extraEnv\[*\].name=*) fleet_audit_env_index=$((fleet_audit_env_index + 1)) ;;
+      esac
+    done
+    A2A_OPERATOR_ENV_ARGS+=(
+      --set-string "operator.extraEnv[${fleet_audit_env_index}].name=A2A_AGENT_SCHEDULES"
+      --set-string "operator.extraEnv[${fleet_audit_env_index}].value=true"
+    )
+    FLEET_AUDIT_LANE_HELM_SETS=(
+      --set "profiles.fleetAudit.enabled=true"
+      --set "profiles.cluster.allowedTiers={read,unattended}"
+      --set-string "platformAgent.schedules.overrides[0].name=compliance-audit-canary"
+      --set "platformAgent.schedules.overrides[0].suspend=true"
+      --set-string "platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary"
+      --set "platformAgent.schedules.overrides[1].suspend=true"
+    )
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit and drift canaries' crons (a case fires one by run-now)"
+    ;;
+  *)
+    echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
+    exit 1
+    ;;
+esac
+
 # Skipped whole on the release-candidate path: the candidate's images are what
 # is being evaluated, and a rebuild from the same source is a different artefact
 # — different base-image digests, different build timestamps, and a different
@@ -2137,14 +2375,14 @@ A2A_OPERATOR_ENV_ARGS=(
 # a rebuild would not be grading the thing the release ships.
 if [ -n "${RC_COMMIT_SHA:-}" ]; then
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Skipping image builds: installing published images at ${RC_COMMIT_SHA:0:7} ==="
-  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and console images, the cluster, tse and fleet-audit personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
+  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
-  # One build, not four. The two agent images share the agent-base chain, so
-  # building them as consecutive steps on one worker lets the second reuse the
-  # first's layers instead of rebuilding that chain on a cold daemon; the sandbox
-  # and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
+  # One build, not four. The platform and credential-proxy images share the
+  # Dockerfile's builder stages, so building them as consecutive steps on one
+  # worker lets the second reuse those instead of rebuilding them on a cold
+  # daemon; the sandbox and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
   # and #635.
   # Set REQUIRE_CACHE=true in the job environment to fail the build on a cache
   # miss instead of cold-building. Default false so a broken cache source cannot
@@ -2164,11 +2402,11 @@ else
   # The web console, built on every lane for the same reason: the deploy
   # installs it on every lane, at the reference section 2a gave the chart.
   WEB_CONSOLE_BUILD_SUBSTITUTIONS=",_WEB_CONSOLE_URI=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}:${TAG}"
-  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_CONSOLE_URI=${A2A_CONSOLE_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI}"
-  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, console and Teams inbound receiver images, the cluster, tse and fleet-audit personas and the Hermes bridge sidecar"
+  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI}"
+  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
-    REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}"
+    REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"
     echo "Shadow replay proxy: also building its image"
   fi
   # Submitted asynchronously and polled, never streamed (#3129). Without
@@ -2190,8 +2428,9 @@ else
   # A retry gets its own BUILD_WAIT_CAP_SECONDS: the cap bounds one build
   # (cloudbuild-ci.yaml's timeout plus queueing), and a shared one could cut off
   # a healthy resubmit of a build that failed late. The job's own timeout still
-  # bounds the pair.
-  CLOUD_BUILD_ATTEMPT=1
+  # bounds them all (see BUILD_RATE_LIMIT_MAX_RESUBMITS for the worst case).
+  CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=0
+  CLOUD_BUILD_RATE_LIMIT_RESUBMITS=0
   while :; do
     CLOUD_BUILD_ID=""
     CLOUD_BUILD_LOG_URL=""
@@ -2265,24 +2504,27 @@ else
       # another reason even when the line is in its log.
       case "${CLOUD_BUILD_OUTCOME}" in
         "ended FAILURE")
-          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again" >&2
-            rm -f "${CLOUD_BUILD_LOG}"
-            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
-            continue
-          fi
-          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
+          # The 429 is asked first: a log carrying both lines (a rate-limited pull
+          # that BuildKit then reports as flightcontrol) gets the backoff, and a
+          # spent budget on one line still leaves the other's to try.
+          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            CLOUD_BUILD_RATE_LIMIT_RESUBMITS=$((CLOUD_BUILD_RATE_LIMIT_RESUBMITS + 1))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (resubmit ${CLOUD_BUILD_RATE_LIMIT_RESUBMITS} of ${BUILD_RATE_LIMIT_MAX_RESUBMITS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
             sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
-            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
             continue
           fi
-          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, on the one resubmit it gets (#3911)" >&2
+          if [ "${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS}" -lt "${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=$((CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS + 1))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (resubmit ${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS} of ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again" >&2
+            rm -f "${CLOUD_BUILD_LOG}"
+            continue
           fi
-          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, on the one resubmit it gets (#7033)" >&2
+          if grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, after its ${BUILD_RATE_LIMIT_MAX_RESUBMITS} resubmits (#7033)" >&2
+          fi
+          if grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, after its ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS} resubmit(s) (#3911)" >&2
           fi ;;
       esac
       rm -f "${CLOUD_BUILD_LOG}"
@@ -2547,6 +2789,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     "${FORGE_ARGS[@]}" \
     "${GITHUB_MINTER_ARGS[@]}" \
     ${SLACK_LANE_HELM_ARGS[@]+"${SLACK_LANE_HELM_ARGS[@]}"} \
+    ${BILLING_EXPORT_HELM_ARGS[@]+"${BILLING_EXPORT_HELM_ARGS[@]}"} \
     --set "platformAgent.credentials.create=true" \
     --set-string "platformAgent.credentials.data.API_SERVER_KEY=${API_SERVER_KEY}" \
     --set-string "platformAgent.credentials.data.GEMINI_API_KEY=${AGENT_GEMINI_API_KEY}" \
@@ -2582,6 +2825,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
     --set "profiles.tse.enabled=true" \
+    ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[1].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_FLEET_NAMESPACE}" \
     --set "platformAgent.harness.driftDetector.enabled=true" \
@@ -3464,8 +3708,8 @@ for _ in $(seq 1 "${MODE_NEXT_BRIDGE_LOG_ATTEMPTS}"); do
 done
 if [ -z "${BRIDGE_CONSUMING}" ]; then
   echo "ERROR: the ${BRIDGE_SIDECAR_NAME} sidecar never logged ${BRIDGE_CONSUMING_LOG_MSG} with ${BRIDGE_CONSUMING_LOG_PROFILE} and ${BRIDGE_CONSUMING_LOG_EXECUTOR}"
-  echo "       The lane runs the bridge's default executor, ${BRIDGE_EXECUTOR_EXPECTED}. A consuming line with another executor means the"
-  echo "       bridge started without the agent container's API_SERVER_KEY, or the operator sets ${A2A_BRIDGE_EXECUTOR_OPERATOR_ENV_VAR}."
+  echo "       The lane runs the bridge's default executor, ${BRIDGE_EXECUTOR_EXPECTED}. A bridge that never logs the line may have refused to start:"
+  echo "       it needs the agent container's API_SERVER_KEY, and it refuses a BRIDGE_EXECUTOR other than ${BRIDGE_EXECUTOR_EXPECTED} (the operator's ${A2A_BRIDGE_EXECUTOR_OPERATOR_ENV_VAR})."
   echo "--- ${BRIDGE_SIDECAR_NAME} log ---"
   kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${BRIDGE_SIDECAR_NAME}" --tail="${MODE_NEXT_DIAG_LOG_LINES}" || true
   kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${BRIDGE_SIDECAR_NAME}" --previous --tail="${MODE_NEXT_DIAG_LOG_LINES}" 2>/dev/null || true
@@ -3688,6 +3932,23 @@ if [[ -n "${shipped_plugins_missing}" ]]; then
   exit 1
 fi
 echo "✓ The agent has the plugins its image ships, verified in $((SECONDS - STEP_START))s"
+
+# ─── 7d. What the cluster's admission does to the rendered templates (advisory) ─
+# The admission policies hold the dispatch Jobs and session pods the A2A stack
+# creates to what the operator rendered. The cluster's own admission can rewrite
+# those fields first: GKE Autopilot gives a safe-to-evict=false pod an
+# extended-duration affinity and a 500m CPU floor, which the Job policy then
+# refuses (#8140, #8143), and no case here creates a dispatch Job, so nothing
+# else would see it, although this host is Autopilot. autopilot_dry_run.py
+# server-side dry-runs the rendered fixtures here (nothing persists): the Job in
+# the profiles namespace beside a PodTemplate of it, as the operator defaults
+# the template the policy holds Jobs to, and reports any part the policy would
+# refuse. Advisory: it never stops the
+# deploy; its findings are in the job log and autopilot-dry-run.json.
+STEP_START=$SECONDS
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Dry-running the rendered templates against this cluster's admission (advisory) ==="
+python3 "${SCRIPT_DIR}/autopilot_dry_run.py" --namespace "${NAMESPACE}" --profiles-namespace "${NAMESPACE}${PROFILES_NAMESPACE_SUFFIX}" --out "${DEPLOY_ARTIFACT_DIR}/autopilot-dry-run.json" || echo "note: the template dry-run did not complete; see above"
+echo "✓ Template dry-run finished in $((SECONDS - STEP_START))s"
 
 TOTAL_DURATION=$((SECONDS - START_TIME))
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deployment Ready in Namespace: ${NAMESPACE} (Total Duration: ${TOTAL_DURATION}s) ==="

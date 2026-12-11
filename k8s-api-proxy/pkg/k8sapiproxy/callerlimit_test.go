@@ -279,6 +279,20 @@ func TestCallerLongRunningLimit(t *testing.T) {
 		if !strings.Contains(scrapeMetricsText(t, metrics), want) {
 			t.Errorf("metrics lack %q", want)
 		}
+		// The held watch is the one long-running request open: the two refused ones are not
+		// counted, and it holds no shared slot.
+		exposition := scrapeMetricsText(t, metrics)
+		for _, want := range []string{
+			"kubeagents_kube_proxy_long_running_requests 1\n",
+			"kubeagents_kube_proxy_in_flight_slots_in_use 0\n",
+			"kubeagents_kube_proxy_in_flight_slots_capacity 1\n",
+			// A caller's own limit is not the shared cap's refusal.
+			"kubeagents_kube_proxy_in_flight_slots_refused_total 0\n",
+		} {
+			if !strings.Contains(exposition, want) {
+				t.Errorf("metrics lack %q\n%s", want, exposition)
+			}
+		}
 		if rec := getAs(h, limitedCaller, limitNSPath); rec.Code != http.StatusOK {
 			t.Errorf("the limited caller's list: code = %d, want 200: a watch takes none of its in-flight limit", rec.Code)
 		}
@@ -295,6 +309,9 @@ func TestCallerLongRunningLimit(t *testing.T) {
 		}
 		if got := hh.callers.entries(); got != 0 {
 			t.Errorf("%d callers counted after the watch ended, want 0", got)
+		}
+		if want := "kubeagents_kube_proxy_long_running_requests 0\n"; !strings.Contains(scrapeMetricsText(t, metrics), want) {
+			t.Errorf("metrics lack %q after the watch ended", want)
 		}
 		if rec := getAs(h, limitedCaller, limitWatchPath); rec.Code != http.StatusOK {
 			t.Errorf("a watch after the first ended: code = %d, want 200", rec.Code)

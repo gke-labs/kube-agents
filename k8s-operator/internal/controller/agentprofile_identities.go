@@ -251,6 +251,25 @@ func sortedOldestFirst(profiles []agentv1alpha1.AgentProfile) []agentv1alpha1.Ag
 	return sorted
 }
 
+// boundProfileUnattendedTier is the first tier of the unattended mode that p,
+// a narrowed copy with spec.targetShape, lists; "" for a profile with no mark
+// or with no such tier. It reads each listed tier, not only the one that
+// renders: decideTiers leaves out two such tiers that conflict, and the
+// profile that lists them is refused all the same.
+func boundProfileUnattendedTier(p *agentv1alpha1.AgentProfile) string {
+	if p.Spec.TargetShape == "" {
+		return ""
+	}
+	tier, _, _ := strings.Cut(p.Annotations[listedUnattendedTiersAnnotation], ",")
+	return tier
+}
+
+// boundProfileTierRefusal refuses a profile with spec.targetShape that lists
+// tier, a tier of the unattended mode.
+func boundProfileTierRefusal(tier string) agentProfileResolution {
+	return agentProfileResolution{refused: fmt.Errorf("spec.targetShape is set, and allowedTiers lists %q, a tier of the unattended mode: a profile with spec.targetShape takes no unattended-mode tier", tier), reason: reasonAgentProfileInvalid}
+}
+
 // resolveOneAgentProfile decides one profile's identities, recording each
 // ServiceAccount it claims in claimedBy, so a later profile naming one is
 // refused. A profile is refused whole: one tier it can't render leaves the
@@ -265,10 +284,18 @@ func resolveOneAgentProfile(p *agentv1alpha1.AgentProfile, agent *agentv1alpha1.
 		// instead of failing the whole render.
 		return agentProfileResolution{refused: fmt.Errorf("profile name %q is not a dot-free DNS-1123 label", p.Name), reason: reasonAgentProfileInvalid}
 	case !agentProfileHarnessSupported(p.Spec.Harness.Type):
-		// The CRD's enum refuses these too. Refused here as well so that a
-		// type admitted by an older, newer or edited CRD renders no worker
-		// rather than one this operator would start as Claude Code.
-		return agentProfileResolution{refused: fmt.Errorf("spec.harness.type %q is not a harness this operator renders (supported: %s)", p.Spec.Harness.Type, agentv1alpha1.AgentProfileHarnessClaudeCode), reason: reasonAgentProfileHarnessNotSupported}
+		// No worker for a harness the worker image can't run: with none
+		// available (renderableHarness), every profile is refused here and
+		// dispatch has nothing to send it.
+		return agentProfileResolution{refused: agentProfileHarnessRefusal(p.Spec.Harness.Type), reason: reasonAgentProfileHarnessNotSupported}
+	case boundProfileUnattendedTier(p) != "":
+		// The CRD refuses the tier name unattended for a profile with
+		// spec.targetShape. It reads the name only, so a Tier of the
+		// unattended mode under another name is refused here, and so is the
+		// built-in name that an edited CRD admitted
+		// (docs/designs/profile-namespace-bound.md, "The profile and the
+		// binding").
+		return boundProfileTierRefusal(boundProfileUnattendedTier(p))
 	case malformedTopicGrant(p) != "":
 		return agentProfileResolution{refused: fmt.Errorf("topic grant %q is not shared.{topic} or agent.{agent}.{topic}", malformedTopicGrant(p)), reason: reasonAgentProfileInvalid}
 	case foreignPublishTopic(p) != "":
@@ -499,8 +526,38 @@ func isDispatcherBucketUser(name string) bool {
 	return err == nil && n >= 0 && n < a2aDispatcherBuckets
 }
 
-// agentProfileHarnessSupported is whether the operator renders workers for
-// a profile's spec.harness.type: absent (Claude Code) or claude-code.
+// renderableHarness is the harness the worker image runs for a profile that
+// names none, and the only one the operator renders workers for: core-agent.
+var renderableHarness = agentv1alpha1.AgentProfileHarnessCoreAgent
+
+// agentProfileHarnessRefusal is the refusal for a profile whose harness the
+// worker image can't run.
+func agentProfileHarnessRefusal(t string) error {
+	// renderableHarness is core-agent today, so this can't fire: it guards a
+	// future build whose worker image carries no harness.
+	if renderableHarness == "" {
+		return fmt.Errorf("no harness is available for profile workers: the worker image carries none until another harness is available (spec.harness.type %q)", t)
+	}
+	return fmt.Errorf("spec.harness.type %q is not a harness this operator renders (supported: %s)", t, renderableHarness)
+}
+
+// agentProfileHarnessSupported is whether the operator renders workers for a
+// profile's spec.harness.type: absent, meaning the install's default harness,
+// or that harness by name, and only when there is one (renderableHarness).
+// claude-code, the prototype harness removed from the worker image, is
+// refused like any other type the image can't run.
 func agentProfileHarnessSupported(t string) bool {
-	return t == "" || t == agentv1alpha1.AgentProfileHarnessClaudeCode
+	return renderableHarness != "" && agentProfileEffectiveHarness(t) == renderableHarness
+}
+
+// agentProfileEffectiveHarness is the harness a profile's worker runs for
+// its spec.harness.type: the type it names, or for none the default the
+// worker image runs (renderableHarness). Every decision that follows the
+// harness (whether it renders, its persona render and mount) reads it, so
+// an unset type and the default named explicitly can't render differently.
+func agentProfileEffectiveHarness(t string) string {
+	if t == "" {
+		return renderableHarness
+	}
+	return t
 }

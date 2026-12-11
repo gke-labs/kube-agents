@@ -31,6 +31,12 @@ from credential_proxy import (
     ProxyMetrics,
 )
 
+# How long a test waits for the broker to stop counting requests it has already
+# answered, and how often it looks. The bound is only ever reached by a failure:
+# a pass returns at the first status that reports nothing in flight.
+IDLE_WAIT_SECONDS = 10.0
+IDLE_POLL_SECONDS = 0.01
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -128,6 +134,27 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
                 setattr(CredentialProxyHandler, attr, value)
             elif hasattr(CredentialProxyHandler, attr):
                 delattr(CredentialProxyHandler, attr)
+
+    def _wait_until_idle(self, lifecycle: BrokerLifecycle) -> None:
+        """Wait until the broker's status reports no request in flight.
+
+        The broker counts a request from its request line until after its
+        answer is written (handle_one_request's finally), so a client can hold
+        the response while the request is still counted, and a drain called at
+        once would rightly report `draining`. A test that asserts an idle drain
+        waits here first, on the `in_flight` field /control/status serves. The
+        operator does not wait: it drains, and reads `state` again until it is
+        `drained`.
+        """
+        deadline = time.monotonic() + IDLE_WAIT_SECONDS
+        while (left := lifecycle.snapshot()["in_flight"]) and time.monotonic() < deadline:
+            time.sleep(IDLE_POLL_SECONDS)
+        self.assertEqual(
+            0,
+            left,
+            f"waited {IDLE_WAIT_SECONDS}s for the broker to stop counting answered requests "
+            f"before the drain; its status still reports in_flight={left}",
+        )
 
     def test_standby_activates_and_drains_over_live_http_listeners(self) -> None:
         activated = []
@@ -485,6 +512,9 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         old_lifecycle = BrokerLifecycle(enabled=True, control_file=self.token_path)
         old_lifecycle.set_warm()
         old_lifecycle.activate()
+        # The refused publishes above are answered, but each stays counted in
+        # flight until after its answer is written; an idle drain needs them gone.
+        self._wait_until_idle(old_lifecycle)
         drain_status, drain_snap = old_lifecycle.drain()
         self.assertEqual(HTTPStatus.OK, drain_status)
         self.assertEqual(BROKER_STATE_DRAINED, drain_snap["state"])
@@ -663,10 +693,20 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
 
         calls = [0]
         allow_absent = threading.Event()
+        four_probes = threading.Event()
+        first_probe_at: list[float] = []
+        grace_probe_completed = [False]
 
         def flaky_then_absent() -> bool | None:
             calls[0] += 1
             if not allow_absent.is_set():
+                now = time.monotonic()
+                if not first_probe_at:
+                    first_probe_at.append(now)
+                elif grace_probe_completed[0]:
+                    four_probes.set()
+                elif calls[0] >= 4 and now - first_probe_at[0] >= 0.04:
+                    grace_probe_completed[0] = True
                 if calls[0] % 2 == 1:
                     raise http.client.IncompleteRead(b"partial")
                 return None
@@ -684,7 +724,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         lifecycle.set_warm(on_activate=lambda: activated.append("survived"))
 
         # Stay in standby well past the grace window while probes fail/error.
-        time.sleep(0.12)
+        self.assertTrue(four_probes.wait(timeout=2.0))
         self.assertEqual(BROKER_STATE_STANDBY, lifecycle.state)
         self.assertEqual([], activated)
         self.assertGreaterEqual(calls[0], 4)

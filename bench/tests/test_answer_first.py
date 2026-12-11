@@ -248,7 +248,8 @@ def test_the_step_line_grammar_is_the_presenters():
         slack_moments = importlib.import_module("slack_moments")
     finally:
         sys.path.remove(str(scripts))
-    for case in ["[next: drain node-b]", "[NEXT: drain]", "[next:]", "[next: a]b", "next: a", "[next: a\nb]", "- [next: a]"]:
+    for case in ["[next: drain node-b]", "[NEXT: drain]", "[next:]", "[next: a]b", "next: a", "[next: a\nb]", "- [next: a]",
+                 "[next: rotate [redacted]]", "[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]"]:
         assert (verifiers._STEP_LINE.fullmatch(case) is None) == (slack_moments.NEXT_STEP_LINE.fullmatch(case) is None), case
     answer = "**Done.**\n[next: drain node-b]\n\n  [Next: cordon node-b]  \n"
     assert verifiers._visible(answer) == slack_moments.visible_text(answer)

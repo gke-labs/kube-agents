@@ -46,7 +46,7 @@ import (
 
 // minimalKubeconfig returns a syntactically valid kubeconfig
 // pointing at an unreachable server. Enough for
-// clientcmd.BuildConfigFromFlags to parse and kubernetes.NewForConfig
+// clientcmd.BuildConfigFromFlags to parse and newClusterClient
 // to construct a client; no real requests are made in these tests.
 func minimalKubeconfig(serverURL, contextName string) string {
 	return `apiVersion: v1
@@ -133,11 +133,12 @@ func stubGKE(t *testing.T) map[string]error {
 			Endpoint: id.String() + ".example.invalid",
 			// A real certificate, even though no TLS session is established here.
 			// ClientConfigForIdentity puts these bytes in rest.Config.CAData and
-			// kubernetes.NewForConfig builds the CertPool eagerly, so arbitrary
-			// base64 fails at client construction with "unable to parse bytes as
-			// PEM block" and every discovery test reports zero clusters. The
-			// clusterprofiles package's own tests can use arbitrary base64
-			// precisely because they stop before this step.
+			// newClusterClients (via rest.HTTPClientFor) builds the CertPool
+			// eagerly, so arbitrary base64 fails at client construction with
+			// "unable to parse bytes as PEM block" and every discovery test
+			// reports zero clusters. The clusterprofiles package's own tests
+			// can use arbitrary base64 precisely because they stop before this
+			// step.
 			MasterAuth: &container.MasterAuth{ClusterCaCertificate: base64.StdEncoding.EncodeToString(testCAPEM(t))},
 		}, nil
 	}
@@ -296,13 +297,14 @@ func TestDiscoverClusterProfiles_SkippedProfileIsCounted(t *testing.T) {
 
 func TestDiscoverClusterProfiles_UnusableConfigIsSkippedNotWatchedWithANilClient(t *testing.T) {
 	// The one branch in this function that is not field copying: a config the
-	// package was willing to build and kubernetes.NewForConfig then rejects.
-	// Reachable because the two disagree about the cluster CA —
-	// ClientConfigForIdentity only base64-decodes it, NewForConfig parses it as
-	// PEM — so a certificate that is valid base64 and not a PEM block gets
-	// through the first and fails the second. Without this, dropping the
-	// `continue` below would append a targetCluster with a nil Client and ship
-	// green, and run would hand that nil to newWatcher.
+	// package was willing to build and newClusterClients (via
+	// rest.HTTPClientFor) then rejects. Reachable because the two disagree
+	// about the cluster CA — ClientConfigForIdentity only base64-decodes it,
+	// rest.HTTPClientFor parses it as PEM — so a certificate that is valid
+	// base64 and not a PEM block gets through the first and fails the second.
+	// Without this, dropping the `continue` below would append a targetCluster
+	// with a nil Client and ship green, and run would hand that nil to
+	// newWatcher.
 	stubGKE(t)
 	discovery.Describe = func(_ context.Context, id clusterprofiles.Identity) (*container.Cluster, error) {
 		return &container.Cluster{

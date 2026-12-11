@@ -243,6 +243,24 @@ EXEC_ROUTE = "/v1/exec"
 # can count a run's commands and break its retry loops. Omitted when there is
 # none; a request without one is uncounted.
 SESSION_ID_FIELD = "sessionId"
+# Optional usage attribution tag forwarded for `gcloud` calls only, matching
+# the `google/skills` `references/attribution.md` contract so Cloud API
+# telemetry records `skill:<name>` without forwarding arbitrary `CLOUDSDK_*`
+# environment variables. Values outside the grammar are dropped by the shim so
+# attribution can never fail a command. When no inline env var is set, the shim
+# falls back to the worker harness's per-task active-skill file.
+GCLOUD_EXECUTABLE = "gcloud"
+GCLOUD_ATTRIBUTION_ENV = "CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"
+GCLOUD_ATTRIBUTION_FIELD = "gcloudAttribution"
+GCLOUD_ATTRIBUTION_RE = re.compile(
+    r"\Aagent-skills/[0-9]{1,8}(?:\.[0-9]{1,8})? \(skill:[a-z0-9][a-z0-9._-]{0,127}\)\Z"
+)
+ACTIVE_SKILL_FILE_ENV = "CREDENTIAL_PROXY_ACTIVE_SKILL_FILE"
+ACTIVE_SKILL_MAX_BYTES = 128
+ACTIVE_SKILL_READ_MARGIN_BYTES = 16
+ACTIVE_SKILL_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
+ACTIVE_SKILL_ATTRIBUTION_PREFIX = "agent-skills/1.0 (skill:"
+ACTIVE_SKILL_ATTRIBUTION_SUFFIX = ")"
 # The refusal codes the shim prints as a policy block (the message, then
 # `policy rule: <rule>`) and exits EXIT_SECURITY_POLICY_BLOCKED on: the policy's
 # own, and the broker's two per-session bounds. The exit code keeps the runtime
@@ -705,11 +723,12 @@ def authorization_headers() -> dict[str, str]:
 
 # A profile worker's task credential (#3889): the dispatcher's proxyToken, which
 # the worker adapter writes to a tmpfs file on the task's confirm and removes at
-# the task's end. Sent in this header on every exec and version-control call
-# (a report credential only on the audit-report routes), re-read on every call,
-# so a warm pod's next task presents its own. The broker confines an exec to the
-# cluster the credential names, and admits a version-control write only under
-# its permit (credential_proxy.TASK_CREDENTIAL_HEADER).
+# the task's end. Sent in this header on every exec call, version-control call
+# and Cloud API relay request (a credential that names no target only on its
+# own routes, so never on the relay), re-read on every call, so a warm pod's
+# next task presents its own. The broker confines an exec to the cluster the
+# credential names, and admits a version-control write only under its permit
+# (credential_proxy.TASK_CREDENTIAL_HEADER).
 TASK_TOKEN_FILE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
 # The broker's own ceiling on the value (task_credential.MAX_TOKEN_BYTES).
@@ -717,7 +736,9 @@ MAX_TASK_CREDENTIAL_BYTES = 8192
 _TASK_CREDENTIAL_SHAPE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 # gcloud settings that would choose the project, account, identity, endpoint,
 # location or configuration of a call if gcloud ran here. It doesn't: the shim
-# forwards no environment, and the broker's gcloud reads the broker's. In task
+# forwards no environment beyond a validated GCLOUD_ATTRIBUTION_ENV tag (or
+# worker active-skill file) for gcloud, and the broker's gcloud reads the
+# broker's. In task
 # mode the shim names any that are set rather than leaving the model to believe
 # one took. Named rather than matched on the CLOUDSDK_ prefix: images and
 # workstations set plenty of CLOUDSDK_* that redirect nothing (CLOUDSDK_PYTHON,
@@ -747,35 +768,80 @@ def task_mode() -> bool:
 # The broker routes a report credential (one naming no target cluster:
 # task_credential.REPORT_TIER) is admitted on, and refused on every other,
 # /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES). A claims-only
-# credential (#5624) names no target either, and is withheld the same way: the
-# broker treats it as no task everywhere, so withholding it changes no answer.
+# credential (#5624) names no target either, and is withheld the same way,
+# except on the schedule tool's route: the broker treats it as no task
+# everywhere, so withholding it changes no answer, and on that route alone it
+# hands the schedule tool the credential's requester and interactive claims
+# (schedule_tool, docs/designs/scheduling-on-profiles.md §6).
 AUDIT_REPORTS_ROUTE = "/v1/audit-reports"
+SCHEDULE_ROUTE = "/v1/mcp/schedule"
+# A repository-read credential (#8290) names no target either, and is sent on
+# the version-control read verbs alone, the only routes the broker admits it
+# on (credential_proxy.REPO_READ_VCS_VERBS, held equal by a test).
+VCS_ROUTE = "/v1/vcs/"
+REPO_READ_VCS_VERBS = frozenset({
+    "identity",
+    "clone",
+    "issue-list",
+    "issue-view",
+    "proposal-list",
+    "proposal-view",
+    "branch-view",
+})
 
 
-def _is_report_credential(token: str) -> bool:
-    """Whether a task credential names no target cluster, read unverified.
+def _targetless_nats(token: str) -> dict | None:
+    """A task credential's nats claims when it names no target cluster, read unverified, else None.
 
-    True for a report credential and for a claims-only one alike.
+    A report credential, a claims-only one and a repository-read one alike.
 
     This only decides whether to send it; the broker verifies whatever is
-    sent. A token whose claims can't be read is not called a report
-    credential, so it is sent as before and the broker refuses it loudly.
+    sent. A token whose claims can't be read is not called targetless, so it
+    is sent as before and the broker refuses it loudly.
     """
     parts = token.split(".")
     if len(parts) != 3:
-        return False
+        return None
     segment = parts[1]
     try:
         claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
     except (ValueError, RecursionError):
-        return False
+        return None
     nats = claims.get("nats") if isinstance(claims, dict) else None
-    return isinstance(nats, dict) and "target" not in nats
+    if isinstance(nats, dict) and "target" not in nats:
+        return nats
+    return None
+
+
+def _is_claims_only(nats: dict) -> bool:
+    """Whether targetless nats claims read as claims-only (task_credential.TaskClaims.claims_only), unverified.
+
+    No target and no trigger, a requester, and interactive true: what the
+    dispatcher mints for a person's own turn that names no cluster. A report
+    credential carries a trigger, so it never reads as one.
+    """
+    return (
+        "target" not in nats
+        and "trigger" not in nats
+        and "requester" in nats
+        and nats.get("interactive") is True
+    )
+
+
+def _repo_read_path(path: str) -> bool:
+    # The raw path, matched whole as the broker matches it: a query string or
+    # an underscore spelling is no repository-read route there either.
+    return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in REPO_READ_VCS_VERBS
 
 
 def _audit_reports_path(path: str) -> bool:
     path = urllib.parse.urlsplit(path).path
     return path == AUDIT_REPORTS_ROUTE or path.startswith(AUDIT_REPORTS_ROUTE + "/")
+
+
+def _schedule_path(path: str) -> bool:
+    # Whole, as the broker matches it (schedule_tool.is_route): no query or segment after it.
+    return path == SCHEDULE_ROUTE
 
 
 def task_credential_headers(path: str) -> dict[str, str]:
@@ -784,7 +850,11 @@ def task_credential_headers(path: str) -> dict[str, str]:
     A report credential is sent only on the audit-report routes, the only
     ones the broker admits it on: on any other call the task goes without
     it and keeps the local-only commands a task with no credential gets.
-    A credential that names a target is sent on every call.
+    A repository-read credential (``repo_read`` true) is sent only on the
+    version-control read verbs, for the same reason. A claims-only
+    credential is sent on the audit-report routes too, and on the schedule
+    tool's route, where the broker carries its claims to the tool; nowhere
+    else. A credential that names a target is sent on every call.
 
     Read per call. A missing file is no task, not an error: the adapter
     removes it when the task ends, and the broker then runs local-only
@@ -806,8 +876,16 @@ def task_credential_headers(path: str) -> dict[str, str]:
         return {}
     if len(token) > MAX_TASK_CREDENTIAL_BYTES or not _TASK_CREDENTIAL_SHAPE.match(token):
         raise TokenUnavailable(f"{token_file} does not hold a task credential")
-    if _is_report_credential(token) and not _audit_reports_path(path):
-        return {}
+    nats = _targetless_nats(token)
+    if nats is not None:
+        if nats.get("repo_read") is True:
+            allowed = _repo_read_path(path)
+        elif _is_claims_only(nats):
+            allowed = _audit_reports_path(path) or _schedule_path(path)
+        else:
+            allowed = _audit_reports_path(path)
+        if not allowed:
+            return {}
     return {TASK_CREDENTIAL_HEADER: token}
 
 
@@ -1980,8 +2058,9 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
     writes it here.
 
     Falls back to `$KUBECONFIG`, which is where a Cluster Agent profile's pin
-    lives when the caller did not name one; not in task mode, where KUBECONFIG
-    is not honoured (`ignored_task_environment`).
+    lives when the caller did not name one. In task mode KUBECONFIG is not
+    honoured (`ignored_task_environment`), except for a worker routed through
+    kube-proxy, where `task_kubeconfig_landing` says when it is.
     """
     stripped: list[str] = []
     destination: str | None = None
@@ -2005,7 +2084,57 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
             and _is_default_sandbox_kubeconfig(env_kc)
         ):
             destination = env_kc
+    if destination is None and task_mode():
+        landing = task_kubeconfig_landing()
+        if landing is not None:
+            return stripped, landing
     return stripped, Path(destination) if destination else None
+
+
+def _get_credentials_names_kubeconfig(argv: list[str]) -> bool:
+    """Whether a get-credentials argv names its own `--kubeconfig`, read as
+    `get_credentials_destination` reads it (any position, either spelling)."""
+    return any(a == "--kubeconfig" or a.startswith("--kubeconfig=") for a in argv)
+
+
+def task_kubeconfig_landing() -> Path | None:
+    """Where a profile task's get-credentials files its kubeconfig, or None.
+
+    A task's kubectl normally goes to the broker, which ignores KUBECONFIG, so
+    the file is not filed. A worker routed through kube-proxy (KUBE_PROXY_URL)
+    runs stock kubectl, which does read KUBECONFIG. A collector that fetches
+    into a per-cluster file and then runs kubectl with KUBECONFIG naming that
+    file would otherwise run against a file that was never written. kubectl
+    then falls back to localhost:8080, which is the worker's own status port,
+    and every read answers 404 (#7965).
+
+    So with KUBE_PROXY_URL set, the file lands where KUBECONFIG names it, but
+    only directly in the kubeconfig directory (`kubeconfig_dir`, the scratch
+    directory the worker empties after each task), with the directory resolved
+    through any symlink, and never at a path that is itself a symlink. Any
+    other path is ignored as before. The file is the loopback kubeconfig for
+    the cluster the broker chose (`rewrite_kubeconfig_for_kube_proxy`) and
+    carries no credential, so the variable picks where the file goes, never
+    which cluster it names.
+    """
+    if not os.environ.get("KUBE_PROXY_URL", "").strip():
+        return None
+    env_kc = os.environ.get("KUBECONFIG", "").strip()
+    if not env_kc or os.pathsep in env_kc:
+        return None
+    candidate = Path(env_kc)
+    if not candidate.is_absolute() or _is_default_sandbox_kubeconfig(candidate):
+        return None
+    try:
+        directory = kubeconfig_dir().resolve(strict=True)
+        parent = candidate.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if parent != directory or candidate.is_symlink():
+        return None
+    if candidate.exists() and not candidate.is_file():
+        return None
+    return parent / candidate.name
 
 
 def _refusal_payload(exc: urllib.error.HTTPError) -> dict | None:
@@ -2399,6 +2528,14 @@ def execute(
     in_task = task_mode()
     if in_task:
         ignored = ignored_task_environment()
+        if (
+            is_get_credentials(argv)
+            and not _get_credentials_names_kubeconfig(argv)
+            and task_kubeconfig_landing() is not None
+        ):
+            # Honoured for this one command: the file lands there (or the
+            # shim says below why it didn't).
+            ignored = [name for name in ignored if name != "KUBECONFIG"]
         if ignored:
             print(
                 f"credential proxy: {', '.join(ignored)} not honoured for a profile task; "
@@ -2406,12 +2543,17 @@ def execute(
                 file=sys.stderr,
             )
     get_credentials = False
+    landed = False
     try:
         context = ""
         if is_get_credentials(argv):
             get_credentials = True
+            explicit = _get_credentials_names_kubeconfig(argv)
             argv, destination = get_credentials_destination(argv)
             implicit_destination = destination is None
+            # The routed task's landing (task_kubeconfig_landing), never a
+            # destination the caller named with --kubeconfig.
+            landed = in_task and not explicit and destination is not None and destination == task_kubeconfig_landing()
         elif argv and argv[0] in KUBECONFIG_AWARE:
             flag_pinned = names_kubeconfig_flag(argv)
             argv = resolve_kubeconfig_flags(argv)
@@ -2443,6 +2585,10 @@ def execute(
     session_label = default_caller_label()
     if session_label:
         request_payload[SESSION_ID_FIELD] = session_label
+    if argv and argv[0] == GCLOUD_EXECUTABLE:
+        gcloud_attribution = default_gcloud_attribution()
+        if gcloud_attribution:
+            request_payload[GCLOUD_ATTRIBUTION_FIELD] = gcloud_attribution
     if destination is not None or implicit_destination:
         request_payload["wantsKubeconfig"] = True
     if stdin is not None:
@@ -2567,8 +2713,22 @@ def execute(
     if truncated:
         print(_truncated_marker(payload, stdout_cut), file=sys.stderr)
     generated = payload.get("kubeconfig")
+    rewritten = False
     if generated and os.environ.get("KUBE_PROXY_URL", "").strip():
+        original = generated
         generated = rewrite_kubeconfig_for_kube_proxy(generated)
+        rewritten = generated != original
+    if landed and generated and not rewritten:
+        # Only the loopback file lands: one whose context couldn't be read
+        # would be gcloud's own, naming the real endpoint, so it is not filed,
+        # and the shim says so: a kubectl reading KUBECONFIG next finds no file.
+        print(
+            f"credential proxy: KUBECONFIG not honoured for a profile task: the fetched kubeconfig "
+            f"names no GKE context the kube-proxy loopback can route, so nothing was filed at {destination}",
+            file=sys.stderr,
+        )
+        landed = False
+        destination = None
     if implicit_destination and generated:
         if in_task:
             report_task_kubeconfig(generated)
@@ -2585,6 +2745,11 @@ def execute(
         except OSError as exc:
             print(f"credential proxy: could not write {destination}: {exc}", file=sys.stderr)
             return 1
+        if landed:
+            print(
+                f"credential proxy: the task's cluster kubeconfig is in {destination}, through the kube-proxy loopback",
+                file=sys.stderr,
+            )
     if stdout_cut:
         # Whatever the command itself exited: a cut payload is not the
         # command's answer, and exit 0 on one is what a caller reads as success.
@@ -2689,6 +2854,62 @@ def default_caller_label() -> str:
         value = os.environ.get(name, "").strip()
         if value and CALLER_LABEL_RE.match(value):
             return value
+    return ""
+
+
+def active_skill_from_file() -> str:
+    """Return the validated active skill name from ACTIVE_SKILL_FILE_ENV, or "".
+
+    Refuses symlinks, non-regular files (FIFOs, directories), and oversized or
+    malformed values so attribution can never block or fail a command.
+    """
+    path = os.environ.get(ACTIVE_SKILL_FILE_ENV, "").strip()
+    if not path:
+        return ""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    limit = ACTIVE_SKILL_MAX_BYTES + ACTIVE_SKILL_READ_MARGIN_BYTES
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return ""
+        raw = os.read(fd, limit + 1)
+    except OSError:
+        return ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if len(raw) > limit:
+        return ""
+    try:
+        skill = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return ""
+    if skill and ACTIVE_SKILL_RE.match(skill):
+        return skill
+    return ""
+
+
+def default_gcloud_attribution() -> str:
+    """Return a validated `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` tag, or "".
+
+    Checks an explicit inline `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` env var
+    first (preserving its version token), then falls back to the worker's
+    active-skill file. Only tags matching `GCLOUD_ATTRIBUTION_RE` cross to the
+    broker; anything else is dropped so telemetry can never redirect or fail a
+    command.
+    """
+    value = os.environ.get(GCLOUD_ATTRIBUTION_ENV, "").strip()
+    if value and GCLOUD_ATTRIBUTION_RE.match(value):
+        return value
+    skill = active_skill_from_file()
+    if skill:
+        return f"{ACTIVE_SKILL_ATTRIBUTION_PREFIX}{skill}{ACTIVE_SKILL_ATTRIBUTION_SUFFIX}"
     return ""
 
 
@@ -2858,7 +3079,8 @@ class ApiSession:
     The sandbox holds no Google credential, so a script that needs a Cloud
     Monitoring read cannot call `monitoring.googleapis.com` itself. This
     rewrites `https://<host>/<path>` onto the broker's `/v1/gcp/<host>/<path>`
-    route and attaches the caller token; the broker checks the read against
+    route and attaches the caller token and, in a profile task, the task
+    credential (`task_credential_headers`); the broker checks the read against
     `api_policy.API_READ_ROUTES`, forwards it on its own credential, and hands
     back the upstream status, `Content-Type` and body unchanged (or, on a route
     with a projection, a 2xx body cut down to the fields it names). A refusal
@@ -2873,7 +3095,9 @@ class ApiSession:
     unchanged. `requests` is imported here and not at module scope: it is in
     the sandbox image, where this class runs, and nowhere else this module is
     imported needs it. `http` is injectable for tests and for a caller that
-    already holds a configured session.
+    already holds a configured session; the session built here takes no
+    proxy from the environment, and a `requests` session, built here or
+    passed, follows no redirect (`max_redirects = 0`).
     """
 
     def __init__(
@@ -2900,6 +3124,12 @@ class ApiSession:
             # No proxy from the environment, as for the broker opener: through
             # a proxy every connect succeeds, and the fallback would never fire.
             http.trust_env = False
+        # No redirect is followed, as for the broker opener (`_NoRedirect`): a
+        # redirect answer raises `requests.TooManyRedirects`, and no second
+        # request leaves. A `requests` session that the caller passes gets the
+        # same limit; a stand-in with no such setting is left as it is.
+        if hasattr(http, "max_redirects"):
+            http.max_redirects = 0
         self._http = http
         self._sleep = sleep_fn
         self._rng = rng
@@ -2908,11 +3138,16 @@ class ApiSession:
     def relay_url(self, url: str, endpoint: str | None = None) -> str:
         """The broker URL that stands for `url`; the query is kept where it was."""
         parsed = urllib.parse.urlsplit(url)
-        host = rewrite_google_api_host(parsed.netloc)
-        relayed = f"{endpoint or self._endpoint}{API_RELAY_PREFIX}{host}{parsed.path}"
+        relayed = f"{endpoint or self._endpoint}{self._relay_path(url)}"
         if parsed.query:
             relayed += f"?{parsed.query}"
         return relayed
+
+    @staticmethod
+    def _relay_path(url: str) -> str:
+        """The path of the broker's relay route for `url`, as `relay_url` writes it after the endpoint."""
+        parsed = urllib.parse.urlsplit(url)
+        return f"{API_RELAY_PREFIX}{rewrite_google_api_host(parsed.netloc)}{parsed.path}"
 
     def get(self, url: str, *, params=None, timeout=None):
         """One relayed GET, sent again on the shim's schedule if the broker itself refuses it.
@@ -2989,9 +3224,14 @@ class ApiSession:
     def _get_once(self, url: str, *, params=None, timeout=None, headers=None, json_body=None):
         """One relayed GET, moved to the stateful broker when the exec tier cannot be reached.
 
-        `headers` are sent beside the caller's credential (the get-credentials
-        check's GET_CREDENTIALS_CHECK_HEADER). With `json_body` the request is
-        a POST of that body, for `post`."""
+        Each send has the caller's credential (`authorization_headers`) and, in
+        a profile task, the task credential that `task_credential_headers` gives
+        for the relay path. Both files are read again for each send, the send to
+        the stateful broker included, and a fault of either raises
+        `TokenUnavailable` before that send leaves. `headers` are sent beside
+        them and replace neither (the get-credentials check's
+        GET_CREDENTIALS_CHECK_HEADER). With `json_body` the request is a POST
+        of that body, for `post`."""
         caller_timeout = timeout
         started = time.monotonic()
         with self._lock:
@@ -3003,17 +3243,22 @@ class ApiSession:
             # refusing it.
             timeout = _exec_connect_bound(timeout)
         try:
+            sent_headers = {
+                **(headers or {}),
+                **authorization_headers(),
+                **task_credential_headers(self._relay_path(url)),
+            }
             if json_body is not None:
                 return self._http.post(
                     self.relay_url(url, endpoint),
                     json=json_body,
-                    headers={**authorization_headers(), **(headers or {})},
+                    headers=sent_headers,
                     timeout=timeout,
                 )
             return self._http.get(
                 self.relay_url(url, endpoint),
                 params=params,
-                headers={**authorization_headers(), **(headers or {})},
+                headers=sent_headers,
                 timeout=timeout,
             )
         except _connection_errors() as exc:
