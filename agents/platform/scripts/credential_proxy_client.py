@@ -794,6 +794,24 @@ REPO_READ_VCS_VERBS = frozenset({
     "proposal-view",
     "branch-view",
 })
+# The version-control verbs of an unattended write, each by name: the three
+# write verbs and the reads that a publish needs
+# (docs/designs/unattended-write-permit.md, row 9). A report credential is sent
+# on them as well. The client decides by this list alone: it reads no permit
+# and cannot see the broker's table, so it sends the credential and the broker
+# decides. Today the broker refuses each of the three writes for such a
+# credential. A verb that joins the profile role later does not join this
+# list. Held identical to credential_proxy.UNATTENDED_WRITE_VCS_VERBS by a test.
+UNATTENDED_WRITE_VCS_VERBS = frozenset({
+    "publish",
+    "proposal-create",
+    "proposal-update",
+    "clone",
+    "branch-view",
+    "proposal-list",
+    "proposal-view",
+    "identity",
+})
 
 
 def _targetless_nats(token: str) -> dict | None:
@@ -840,6 +858,11 @@ def _repo_read_path(path: str) -> bool:
     return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in REPO_READ_VCS_VERBS
 
 
+def _unattended_write_path(path: str) -> bool:
+    # The raw path, matched whole, as _repo_read_path matches it.
+    return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in UNATTENDED_WRITE_VCS_VERBS
+
+
 def _is_report_credential(nats: dict) -> bool:
     # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
     # repository read (a claims-only credential carries no trigger).
@@ -859,11 +882,12 @@ def _schedule_path(path: str) -> bool:
 def task_credential_headers(path: str) -> dict[str, str]:
     """The task credential header for a broker request to `path`, or nothing.
 
-    A report credential is sent only on the audit-report routes and the
-    version-control read verbs, the only ones the broker may admit it on
-    (the read verbs only for a schedule its table lists): on any other call
-    the task goes without it and keeps the local-only commands a task with
-    no credential gets.
+    A report credential is sent only on the audit-report routes, the
+    version-control read verbs and the verbs of an unattended write
+    (UNATTENDED_WRITE_VCS_VERBS), the only ones the broker may admit it on
+    (the read verbs only for a schedule its table lists; the three write
+    verbs not at all today): on any other call the task goes without it and
+    keeps the local-only commands a task with no credential gets.
     A repository-read credential (``repo_read`` true) is sent only on the
     version-control read verbs, for the same reason. A claims-only
     credential is sent on the audit-report routes too, and on the schedule
@@ -897,7 +921,9 @@ def task_credential_headers(path: str) -> dict[str, str]:
         elif _is_claims_only(nats):
             allowed = _audit_reports_path(path) or _schedule_path(path)
         else:
-            allowed = _audit_reports_path(path) or (_is_report_credential(nats) and _repo_read_path(path))
+            allowed = _audit_reports_path(path) or (
+                _is_report_credential(nats) and (_repo_read_path(path) or _unattended_write_path(path))
+            )
         if not allowed:
             return {}
     return {TASK_CREDENTIAL_HEADER: token}

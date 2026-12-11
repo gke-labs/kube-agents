@@ -4317,6 +4317,27 @@ def repo_read_credential_permits(method: str, path: str) -> bool:
     return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
 
 
+# The version-control verbs of an unattended write, each by name: the three
+# write verbs and the reads that a publish needs
+# (docs/designs/unattended-write-permit.md, row 9). No rule of the broker reads
+# this list yet: the gate does not read the unattended permit, and a report
+# credential is refused on each of the three writes (REPORT_CREDENTIAL_ROUTES).
+# The worker's client sends a report credential on these verbs
+# (credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS, held identical by a
+# test), so the list is here first. A verb that joins the profile role later
+# does not join it.
+UNATTENDED_WRITE_VCS_VERBS = frozenset({
+    "publish",
+    "proposal-create",
+    "proposal-update",
+    "clone",
+    "branch-view",
+    "proposal-list",
+    "proposal-view",
+    "identity",
+})
+
+
 # The one MCP server a credential with a namespace target reaches: the
 # documentation relay, which reads public documents only.
 NAMESPACE_CREDENTIAL_MCP_SERVER = "developer_knowledge"

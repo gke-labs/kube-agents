@@ -1869,8 +1869,9 @@ class TestTaskCredential(SubmittedPayloadTestCase):
     def test_a_report_credential_is_sent_on_the_version_control_read_verbs_too(self):
         # I-145: the broker admits a report credential on the seven read verbs
         # for a schedule its table lists, which the client can't see, so it
-        # sends it there and the broker decides. Never on a write, exec, a
-        # relay or another verb.
+        # sends it there and the broker decides. Never on exec, a relay or
+        # another verb. The three write verbs are in the list of an unattended
+        # write (the test below).
         token = self.jwt_shaped({"type": "task", "tier": "unattended", "trigger": {"name": "schedule/s", "origin": "builtin"}})
         self.token_path.write_text(token, encoding="utf-8")
         sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
@@ -1878,8 +1879,7 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             with self.subTest(path=path):
                 self.assertEqual(sent, self.headers_for(path))
         for path in (
-            "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/vcs/publish", "/v1/vcs/proposal-create",
-            "/v1/vcs/proposal-update", "/v1/vcs/proposal-commits", "/v1/vcs/capabilities", "/v1/vcs/",
+            "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/vcs/proposal-commits", "/v1/vcs/capabilities", "/v1/vcs/",
             "/v1/vcs/clone/x", "/v1/vcs/clone?x=1", "/v1/vcs/issue_list", "/",
         ):
             with self.subTest(path=path):
@@ -1895,6 +1895,62 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             with self.subTest(nats=nats):
                 self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
                 self.assertEqual({}, self.headers_for("/v1/vcs/clone"))
+
+    def test_a_report_credential_is_sent_on_the_verbs_of_an_unattended_write(self):
+        # docs/designs/unattended-write-permit.md, row 9: the client decides by
+        # the route list alone. It reads no permit and cannot see the broker's
+        # table, so a report credential goes on each verb of the list, with or
+        # without a permit claim, and the broker decides.
+        trigger = {"name": "schedule/s", "origin": "builtin", "stream": "s"}
+        for nats in (
+            {"type": "task", "tier": "unattended", "trigger": trigger},
+            {"type": "task", "tier": "unattended", "trigger": trigger, "permits": ["vcs:unattended-write"]},
+        ):
+            token = self.jwt_shaped(nats)
+            self.token_path.write_text(token, encoding="utf-8")
+            sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+            for verb in sorted(credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS):
+                with self.subTest(verb=verb, permits=nats.get("permits")):
+                    self.assertEqual(sent, self.headers_for("/v1/vcs/" + verb))
+            # Matched whole, as the read verbs are: no other verb, no segment
+            # or query after a verb, no underscore spelling, no other route.
+            for path in (
+                "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/mcp/schedule", "/v1/vcs/proposal-commits",
+                "/v1/vcs/capabilities", "/v1/vcs/issue-create", "/v1/vcs/proposal-merge", "/v1/vcs/",
+                "/v1/vcs/publish/x", "/v1/vcs/publish?x=1", "/v1/vcs/proposal_create", "/v1/vcspublish",
+                "/v1/vcs/Publish", "/v1/vcs/publish ", "/",
+            ):
+                with self.subTest(path=path, permits=nats.get("permits")):
+                    self.assertEqual({}, self.headers_for(path))
+        # Only a report credential: a trigger at another tier, no trigger, a
+        # claims-only credential and a repository-read credential go on no
+        # write verb, with a permit claim or without one.
+        for nats in (
+            {"type": "task", "tier": "read", "trigger": trigger, "permits": ["vcs:unattended-write"]},
+            {"type": "task", "tier": "unattended", "permits": ["vcs:unattended-write"]},
+            {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
+            self.CLAIMS_ONLY_NATS,
+            {"type": "task", "tier": "read", "repo_read": True},
+            {"type": "task", "tier": "unattended", "trigger": trigger, "repo_read": True},
+        ):
+            self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
+            for verb in ("publish", "proposal-create", "proposal-update"):
+                with self.subTest(nats=nats, verb=verb):
+                    self.assertEqual({}, self.headers_for("/v1/vcs/" + verb))
+
+    def test_the_verbs_of_an_unattended_write_are_the_brokers(self):
+        import credential_proxy
+
+        verbs = credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS
+        self.assertEqual(credential_proxy.UNATTENDED_WRITE_VCS_VERBS, verbs)
+        # The names of row 9, and no other: the three writes that the permit
+        # gate holds, and five of the read verbs.
+        self.assertEqual(
+            {"publish", "proposal-create", "proposal-update", "clone", "branch-view", "proposal-list", "proposal-view", "identity"},
+            set(verbs),
+        )
+        self.assertEqual(credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS, verbs - credential_proxy_client.REPO_READ_VCS_VERBS)
+        self.assertLessEqual(verbs, credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
 
     def test_the_report_tier_is_the_verifiers(self):
         import task_credential
