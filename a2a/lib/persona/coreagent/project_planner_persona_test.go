@@ -152,3 +152,55 @@ func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 		}
 	}
 }
+
+// The answer contract (persona.yaml's answer.opensWith) and the verdict lines
+// the instructions tell the model to open with are the same set, both ways:
+// a verdict line the contract lacks would have every answer that uses it
+// withheld, and an opening the instructions never name would let a reply
+// through that no rule asks for. Each verdict line, written as the
+// instructions show it (bold and quoted), opens as declared. Each answer
+// shape with its own openings has its own lead sentence, counted below, or
+// the both-ways compare fails.
+func TestTheProjectPlannerAnswerContractMatchesItsVerdictLines(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	if p.Manifest.Answer == nil {
+		t.Fatal("persona.yaml declares no answer contract")
+	}
+	// A question's answer, then each other kind of task's: the weekly review
+	// and a record proposal.
+	var lines []string
+	for lead, want := range map[string]int{"Start with one line: ": 1, "Its answer starts with one line: ": 2} {
+		rest := p.Instructions
+		for n := 0; n < want; n++ {
+			i := strings.Index(rest, lead)
+			if i < 0 {
+				t.Fatalf("instructions say %q %d times, want %d", lead, n, want)
+			}
+			var line string
+			line, rest, _ = strings.Cut(rest[i+len(lead):], "\n")
+			lines = append(lines, line)
+		}
+	}
+	line := strings.Join(lines, " ")
+	var verdicts, openings []string
+	for _, part := range strings.Split(line, "**")[1:] {
+		if !strings.HasPrefix(part, "\"") || !strings.HasSuffix(part, "\"") {
+			continue
+		}
+		verdict := strings.Trim(part, "\"")
+		verdicts = append(verdicts, verdict)
+		openings = append(openings, strings.TrimRight(strings.TrimSuffix(verdict, "…"), " ."))
+		if shown := "**\"" + verdict + "\"**"; !persona.OpensAsDeclared(shown, p.Manifest.Answer.OpensWith) {
+			t.Errorf("the verdict line %s doesn't open as the contract declares %q", shown, p.Manifest.Answer.OpensWith)
+		}
+	}
+	if len(verdicts) == 0 {
+		t.Fatalf("found no bold quoted verdict lines in %q", line)
+	}
+	got, want := slices.Clone(p.Manifest.Answer.OpensWith), slices.Clone(openings)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("answer.opensWith = %q, want the instructions' verdict lines %q (from %q)", p.Manifest.Answer.OpensWith, openings, verdicts)
+	}
+}
