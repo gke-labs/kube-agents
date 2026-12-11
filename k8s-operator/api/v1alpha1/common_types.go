@@ -4114,6 +4114,35 @@ type AgentUsageStatus struct {
 	// +optional
 	ClustersMonitored *int64 `json:"clustersMonitored,omitempty"`
 
+	// FleetNodes is the total node count across watched clusters from the event
+	// watcher's latest fleet-shape probe (k8s_event_watcher_fleet_nodes). Absent
+	// until the first probe counts at least one cluster or while the watcher is off.
+	// +optional
+	FleetNodes *int64 `json:"fleetNodes,omitempty"`
+
+	// FleetNodePools is the total node pool count across watched clusters from the
+	// event watcher's latest fleet-shape probe (k8s_event_watcher_fleet_node_pools).
+	// Absent until the first probe counts at least one cluster or while the watcher is off.
+	// +optional
+	FleetNodePools *int64 `json:"fleetNodePools,omitempty"`
+
+	// FleetControllers is the total count of Deployments, StatefulSets, DaemonSets
+	// and CronJobs across watched clusters from the event watcher's latest
+	// fleet-shape probe (k8s_event_watcher_fleet_controllers).
+	// +optional
+	FleetControllers *int64 `json:"fleetControllers,omitempty"`
+
+	// FleetPods is the total pod count across watched clusters from the event
+	// watcher's latest fleet-shape probe (k8s_event_watcher_fleet_pods).
+	// +optional
+	FleetPods *int64 `json:"fleetPods,omitempty"`
+
+	// FleetMaxClusterPods is the pod count of the largest single watched cluster
+	// from the event watcher's latest fleet-shape probe
+	// (k8s_event_watcher_fleet_max_cluster_pods).
+	// +optional
+	FleetMaxClusterPods *int64 `json:"fleetMaxClusterPods,omitempty"`
+
 	// ActiveInterfaces lists the communication channels the spec enables, sorted:
 	// "dashboard" unless spec.harness.hermes.dashboardEnabled is false, and
 	// "googlechat", "slack" and "teams" for each spec.integration entry whose

@@ -3473,7 +3473,7 @@ func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *
 	r.updatePluginStatuses(ctx, agent, agentPlugins, imageVolumeSupported)
 
 	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
-		inferenceKeys: inferenceKeyCallersFrom(ctx)}
+		inferenceKeys: inferenceKeyCallersFrom(ctx), autopilot: r.sizingAutopilot(ctx, agent)}
 	held, err := r.heldGitHubOrg(ctx, agent)
 	if err != nil {
 		return err
@@ -3749,7 +3749,7 @@ func (r *PlatformAgentReconciler) reconcileShellSandbox(ctx context.Context, age
 		rendered = agent.DeepCopy()
 		rendered.Spec.Harness.Experimental.ShellSandbox.Resources = nil
 	}
-	sts := buildShellSandboxStatefulSet(rendered, shellSandboxAuthorizedKeysSecretName(agent), credentialProxySandboxURL(agent), settingsHash)
+	sts := buildShellSandboxStatefulSetFor(rendered, shellSandboxAuthorizedKeysSecretName(agent), credentialProxySandboxURL(agent), settingsHash, r.sizingAutopilot(ctx, agent))
 	objs := []client.Object{
 		buildShellSandboxServiceAccount(agent),
 		buildShellSandboxService(agent),

@@ -45,6 +45,9 @@ const (
 	// usageNewerFieldGauges names the two cluster gauges' shared pruning
 	// record: they arrived in one release and a CRD serves both or neither.
 	usageNewerFieldGauges = "clustersRegistered and clustersMonitored"
+	// usageNewerFieldFleetShape names the five fleet-shape gauges' shared
+	// pruning record.
+	usageNewerFieldFleetShape = "fleetNodes, fleetNodePools, fleetControllers, fleetPods and fleetMaxClusterPods"
 	// usageNewerFieldReadings names the six proposal readings' shared pruning
 	// record: they arrived in one release, the two kept fields changing from
 	// counters to readings, and a CRD serves all six or none of the four new.
@@ -603,6 +606,7 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 				Sample:          reading.Samples[counter],
 				StartTime:       reading.StartTime,
 				Clusters:        reading.Clusters,
+				FleetShape:      reading.FleetShape,
 				Readings:        reading.Readings,
 				ReadingsPresent: reading.ReadingsPresent,
 				// DataVolume rides with Clusters: both come from the
@@ -630,6 +634,7 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	}
 	watcherDown := p.noteGatewayReading(cached, gatewayRead)
 	gauges, gaugesKnown := usageClusterGaugesForPoll(cached, scraped, watcherDown)
+	fleetShape, fleetShapeKnown := usageFleetShapeForPoll(cached, scraped, watcherDown)
 	volume, volumeKnown := usageDataVolumeForPoll(cached, scraped, gatewayRead, watcherDown)
 	dispatcher := usageDispatcherForPoll(scraped)
 	forges := usageForgesForPoll(scraped)
@@ -688,7 +693,7 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	if ctx.Err() == nil {
 		p.recordStandingFailures(cached, failing, nil)
 	}
-	if err := p.projectStatus(ctx, agent, result.Document, gauges, gaugesKnown, readings, readingsKnown, topTools, topToolsKnown); err != nil {
+	if err := p.projectStatus(ctx, agent, result.Document, gauges, gaugesKnown, fleetShape, fleetShapeKnown, readings, readingsKnown, topTools, topToolsKnown); err != nil {
 		return err
 	}
 	if err := p.projectDataVolume(ctx, agent, volume, volumeKnown); err != nil {
@@ -734,6 +739,37 @@ func usageClusterGaugesForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usa
 		reading.Monitored = max(reading.Monitored, s.Clusters.Monitored)
 	}
 	return reading, reading != nil
+}
+
+// usageFleetShapeForPoll is the fleet-shape reading this poll projects, on the
+// same rules as usageClusterGaugesForPoll: clears to nil when the watcher is off
+// or down for the event streak, otherwise takes the largest of each figure
+// across gateway replicas that have completed at least one fleet-shape probe.
+func usageFleetShapeForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod, watcherDown bool) (reading *usageFleetShape, known bool) {
+	if !eventWatcherEnabled(agent) || watcherDown {
+		return nil, true
+	}
+	for _, s := range scraped {
+		if s.FleetShape == nil {
+			continue
+		}
+		if reading == nil {
+			reading = &usageFleetShape{}
+		}
+		reading.Nodes = max(reading.Nodes, s.FleetShape.Nodes)
+		reading.NodePools = max(reading.NodePools, s.FleetShape.NodePools)
+		reading.Controllers = max(reading.Controllers, s.FleetShape.Controllers)
+		reading.Pods = max(reading.Pods, s.FleetShape.Pods)
+		reading.MaxClusterPods = max(reading.MaxClusterPods, s.FleetShape.MaxClusterPods)
+	}
+	return reading, reading != nil
+}
+
+func usageFleetShapeFields(reading *usageFleetShape) (nodes, nodePools, controllers, pods, maxClusterPods *int64) {
+	if reading == nil {
+		return nil, nil, nil, nil, nil
+	}
+	return ptr.To(reading.Nodes), ptr.To(reading.NodePools), ptr.To(reading.Controllers), ptr.To(reading.Pods), ptr.To(reading.MaxClusterPods)
 }
 
 // usageReadingsForPoll is the readings this poll projects, by status field,
@@ -1514,7 +1550,7 @@ func (p *UsageCounterPoller) writeDocument(ctx context.Context, agent *agentv1al
 // are. topTools follows the same rule under its own record: written as
 // topTools holds it, nil included, when topToolsKnown. No reading moves
 // lastActiveTime or lastHumanActiveTime.
-func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, doc *usageDocument, gauges *usageClusterGauges, gaugesKnown bool, readings map[string]*int64, readingsKnown map[usageReadingKind]bool, topTools []agentv1alpha1.ToolUsageSummary, topToolsKnown bool) error {
+func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, doc *usageDocument, gauges *usageClusterGauges, gaugesKnown bool, fleetShape *usageFleetShape, fleetShapeKnown bool, readings map[string]*int64, readingsKnown map[usageReadingKind]bool, topTools []agentv1alpha1.ToolUsageSummary, topToolsKnown bool) error {
 	tool := doc.Totals[usageCounterToolExecutions]
 	events := doc.Totals[usageCounterEventsIngested]
 	proposed := doc.Totals[usageCounterRemediationsProposed]
@@ -1534,6 +1570,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	blocked := doc.Totals[usageCounterToolExecutionsBlocked]
 	usage := &agent.Status.Usage
 	wantRegistered, wantMonitored := usageGaugeFields(gauges)
+	wantFleetNodes, wantFleetNodePools, wantFleetControllers, wantFleetPods, wantFleetMaxClusterPods := usageFleetShapeFields(fleetShape)
 	// The first-schema counters are in every served CRD that has status.usage;
 	// the gauges, the chat counter, the blocked counter, the failures
 	// counter, the errored counter, the background-tasks counter, the four
@@ -1543,6 +1580,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	// a difference in one of them alone waits while that field's record is
 	// fresh rather than re-patching every poll, and the others keep landing.
 	gaugesPruned := p.newerFieldPruned(agent, usageNewerFieldGauges)
+	fleetShapePruned := p.newerFieldPruned(agent, usageNewerFieldFleetShape)
 	readingRecordPruned := map[string]bool{
 		usageNewerFieldReadings:          p.newerFieldPruned(agent, usageNewerFieldReadings),
 		usageNewerFieldPeople:            p.newerFieldPruned(agent, usageNewerFieldPeople),
@@ -1566,6 +1604,12 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	humanBehind := !humanPruned && doc.LastHumanMoved != nil && (usage.LastHumanActiveTime == nil || !usage.LastHumanActiveTime.Equal(doc.LastHumanMoved))
 	gaugesMoved := gaugesKnown && !gaugesPruned &&
 		(!usageGaugeEqual(usage.ClustersRegistered, wantRegistered) || !usageGaugeEqual(usage.ClustersMonitored, wantMonitored))
+	fleetShapeMoved := fleetShapeKnown && !fleetShapePruned &&
+		(!usageGaugeEqual(usage.FleetNodes, wantFleetNodes) ||
+			!usageGaugeEqual(usage.FleetNodePools, wantFleetNodePools) ||
+			!usageGaugeEqual(usage.FleetControllers, wantFleetControllers) ||
+			!usageGaugeEqual(usage.FleetPods, wantFleetPods) ||
+			!usageGaugeEqual(usage.FleetMaxClusterPods, wantFleetMaxClusterPods))
 	readingsMoved := false
 	for _, spec := range usageReadingSpecs {
 		if field := usageReadingStatusField(usage, spec.field); field != nil && readingsKnown[spec.reading] && !readingRecordPruned[usageReadingRecord(spec.reading)] && !usageGaugeEqual(*field, readings[spec.field]) {
@@ -1582,7 +1626,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	// sessionsTotal is in the first schema beside the first three counters
 	// (every CRD with status.usage has carried it), so it has no record of
 	// its own: a served CRD prunes it only with status.usage whole.
-	behind := usage.ToolExecutionsTotal < tool || usage.EventsIngestedTotal < events || usage.RemediationsProposedTotal < proposed || usage.SessionsTotal < sessions || newerBehind || gaugesMoved || humanBehind ||
+	behind := usage.ToolExecutionsTotal < tool || usage.EventsIngestedTotal < events || usage.RemediationsProposedTotal < proposed || usage.SessionsTotal < sessions || newerBehind || gaugesMoved || fleetShapeMoved || humanBehind ||
 		(doc.LastMoved != nil && (usage.LastActiveTime == nil || !usage.LastActiveTime.Equal(doc.LastMoved)))
 	if !behind || p.r.usageStatusPruned(agent) {
 		return nil
@@ -1623,6 +1667,13 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 		usage.ClustersRegistered = wantRegistered
 		usage.ClustersMonitored = wantMonitored
 	}
+	if fleetShapeKnown && !fleetShapePruned {
+		usage.FleetNodes = wantFleetNodes
+		usage.FleetNodePools = wantFleetNodePools
+		usage.FleetControllers = wantFleetControllers
+		usage.FleetPods = wantFleetPods
+		usage.FleetMaxClusterPods = wantFleetMaxClusterPods
+	}
 	// Written only while unpruned, as chatSessionsTotal is, so a patch for
 	// another field does not carry it and refresh a fresh record.
 	if topToolsKnown && !topToolsPruned {
@@ -1662,6 +1713,14 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	}
 	if gauges != nil {
 		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldGauges, usageGaugeEqual(agent.Status.Usage.ClustersRegistered, wantRegistered) && usageGaugeEqual(agent.Status.Usage.ClustersMonitored, wantMonitored))
+	}
+	if fleetShape != nil && !fleetShapePruned {
+		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldFleetShape,
+			usageGaugeEqual(agent.Status.Usage.FleetNodes, wantFleetNodes) &&
+				usageGaugeEqual(agent.Status.Usage.FleetNodePools, wantFleetNodePools) &&
+				usageGaugeEqual(agent.Status.Usage.FleetControllers, wantFleetControllers) &&
+				usageGaugeEqual(agent.Status.Usage.FleetPods, wantFleetPods) &&
+				usageGaugeEqual(agent.Status.Usage.FleetMaxClusterPods, wantFleetMaxClusterPods))
 	}
 	for _, record := range []string{usageNewerFieldReadings, usageNewerFieldPeople, usageNewerFieldOrigins, usageNewerFieldStockoutProposals} {
 		if len(written[record]) == 0 {
