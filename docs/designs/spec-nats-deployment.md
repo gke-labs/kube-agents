@@ -840,6 +840,7 @@ Layout:
   browser by design (the other is `console`, below). Subscribe on `a2a.>` (less `a2a.cap.>`,
   so it cannot join the verifier's queue group; **amended 12/11:** with the memory curator
   on, less `a2a.memory.>` too: the shared memory query, its replies and the project query;
+  and less the curator's outcome topic, `a2a.topics.agent.platform.curator-outcomes`;
   `console` and `console-mcp` share the list) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
   `CONSUMER.CREATE`, `CONSUMER.INFO`, `CONSUMER.MSG.NEXT` **enumerated per stream** over
   the four message streams - plus its own inbox. It rides a websocket listener on 9222
