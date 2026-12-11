@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -56,6 +55,12 @@ const (
 	// ruleDelegationWake refuses a delegation from a wake the gateway didn't
 	// let delegate again (wakeMayDelegate, #6861).
 	ruleDelegationWake = "delegation.wake"
+	// ruleDelegationScriptParent refuses a script child (#8282) asked for by
+	// a task that isn't a script run (TaskRef.TriggerScript).
+	ruleDelegationScriptParent = "delegation.script-parent"
+	// ruleDelegationUnknownScript refuses a script child whose script the
+	// child profile's card doesn't name (cardListsScript).
+	ruleDelegationUnknownScript = "delegation.unknown-script"
 )
 
 // reasonWakeNotStarted is the reason token on a delegation chain's root
@@ -147,7 +152,12 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	session, _, _, _ := lib.ParseTaskSubject(subject)
 	parent, known := rec.TaskRefFor(taskID)
 	var req lib.DelegateRequest
-	parsed := len(parts) == 1 && parts[0].Kind == "data" && json.Unmarshal(parts[0].Data, &req) == nil
+	parsed := len(parts) == 1 && parts[0].Kind == "data"
+	if parsed {
+		var err error
+		req, err = lib.ParseDelegateRequest(parts[0].Data)
+		parsed = err == nil
+	}
 
 	log := g.log.With("task", taskID, "session", session, "conversation", rec.Key)
 	// The addressee is the session's to write and nothing upstream bounds
@@ -379,7 +389,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	// as it always has.
 	if len(req.Tasks) == 1 {
 		e := req.Tasks[0]
-		req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Parameters: e.Parameters}
+		req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}
 	}
 
 	// One live child per conversation, whichever turn asked
@@ -442,6 +452,16 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	}
 	route := routes[0]
 	addressee := strings.TrimSpace(req.Addressee)
+	// A session's one child on platform waits for the cards it files and
+	// answers with theirs (#8909): its answer is the session's wake. Only
+	// the one child: a batch's children share the conversation's executor
+	// session, which runs one turn at a time, so each holding its turn
+	// through its cards would run the batch one child at a time and hold
+	// every platform worker. Not below a profile parent, which never
+	// delegates to platform.
+	if route == nil && !profileParent {
+		authority.Via.WaitCards = true
+	}
 
 	// The child is a fixed-route task: addressed to platform so steers and a
 	// stop reach it, with BusSession left in place for the wake turn.
@@ -470,6 +490,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		ProfileChain:         childProfileChain(parent, profileParent),
 		BatchRound:           mintRound(parent, profileParent),
 		Scheduled:            profileParent && parent.belowSchedule(),
+		ScheduledRun:         parent.ScheduledRun,
 		SteerAuthors:         parent.SteerAuthors,
 		SteerAuthorsOverflow: parent.SteerAuthorsOverflow,
 		RootTaskID:           parent.rootID(),
@@ -524,6 +545,12 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 	var route *profileRoute
 	var err error
 	addressee := strings.TrimSpace(e.Addressee)
+	// A script child (#8282) is asked for only by a script run, its run's
+	// record as the gateway wrote it naming the script its grant's trigger
+	// binds: never a session turn, a wake, a prompt run or a child.
+	if e.Script != "" && (!profileParent || parent.TriggerScript == "") {
+		return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)
+	}
 	// A profile task delegates only to another profile: a platform child is
 	// minted at the install's tier and scope, wider than the parent's.
 	if profileParent && addressee == targetPlatform {
@@ -564,14 +591,29 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 			// under it. A child can read for its parent, never write.
 			tier = capability.TierRead
 		}
+		// A profile parent's child has no author of its own, and is routed
+		// for none.
+		var routed routeAuthors
 		if !profileParent {
-			authors, unknown, _ := delegateAuthors(rec, *parent.Requester)
+			authors, unknown, approximate := delegateAuthors(rec, *parent.Requester)
 			if tier, err = g.tierFor(authors, unknown); err != nil {
 				return nil, refuseEntry(ruleDelegationTarget, refusalNotice(noticeDelegationRefusedFor, err))
 			}
+			routed = routeAuthors{Authors: authors, Unknown: unknown, Approximate: approximate}
 		}
-		if route, err = g.profileRouteWith(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked); err != nil {
+		// The entry's own script, empty for a model child: a scriptsOnly
+		// profile takes a script child alone (profileRouteRunning).
+		if route, err = g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed); err != nil {
 			return nil, refuseEntry(ruleDelegationTarget, refusalNotice(noticeDelegationRefusedFor, err))
+		}
+		// A script child's script is one the profile it resolved to names on
+		// its card, before anything is minted; only then does the route
+		// carry it, to the child's grant and authority block.
+		if e.Script != "" {
+			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsScript(card, e.Script) {
+				return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, route.Profile, e.Script), "child", route.Profile)
+			}
+			route.ChildScript = e.Script
 		}
 		if profileParent && parent.belowSchedule() {
 			// The child runs at read, but for a schedule, with nobody
@@ -585,7 +627,7 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 			// too, as a trigger submitted there directly is held to
 			// (profileRouteFor's checkPinnedTiers at unattended).
 			// resolveProfile already succeeded for this address above.
-			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters)
+			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters, routed)
 			if rerr == nil {
 				rerr = g.checkPinnedTiers(route.Profile, target, capability.TierUnattended)
 			}
@@ -643,6 +685,13 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 		}
 	}
 	return route, nil
+}
+
+// cardListsScript reports whether card names script among its profile's
+// spec.scripts (AgentCard.Scripts). A card from an operator that predates the
+// field names none, so every script child to it is refused.
+func cardListsScript(card lib.AgentCard, script string) bool {
+	return slices.Contains(card.Scripts, script)
 }
 
 // profileDelegates reports whether profile's card says its tasks may
@@ -725,6 +774,7 @@ func (g *Gateway) mintBatch(ctx context.Context, rec *SessionRecord, taskID stri
 			// Below a scheduled run, as a single child is: the mark is what
 			// holds this child's own delegation to the unattended card check.
 			Scheduled:            profileParent && parent.belowSchedule(),
+			ScheduledRun:         parent.ScheduledRun,
 			SteerAuthors:         parent.SteerAuthors,
 			SteerAuthorsOverflow: parent.SteerAuthorsOverflow,
 			RootTaskID:           parent.rootID(),
@@ -1564,7 +1614,8 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 		// A wake continues its parent's chain, so it carries the schedule
 		// mark too (belowSchedule reads the task's own field, not a walk):
 		// a delegation from it is checked as one below a schedule.
-		Scheduled: parent.belowSchedule(),
+		Scheduled:    parent.belowSchedule(),
+		ScheduledRun: parent.ScheduledRun,
 	})
 	if !ok {
 		// startTaskWith has said why. A wake that never reached the bus

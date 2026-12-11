@@ -20,8 +20,14 @@
 #   - templates/agentschedule-builtin-admission-policy.yaml is config/admission/agentschedule-builtin-policy.yaml
 #     under the admission values gate, with the chart's operator identity substituted for the
 #     second of its operator usernames, as for the agent RBAC policy.
+#   - templates/operator-rbac-admission-policy.yaml is config/admission/operator-rbac-policy.yaml,
+#     likewise: the admission values gate on Kubernetes >= 1.30, and the chart's operator identity
+#     for the second of its operator usernames.
 #   - templates/a2a-dispatcher-job-admission-policy.yaml is config/admission/a2a-dispatcher-job-policy.yaml,
 #     likewise, under kube-agents.a2aDispatcherJobPolicyEnabled and A2A_DISPATCHER_JOB_POLICY.
+#   - templates/teambinding-admission-policy.yaml is config/admission/teambinding-policy.yaml
+#     under the admission values gate, with the install's list of principals
+#     (admissionPolicy.teamBindingPrincipals) in place of the source's empty list.
 #   - templates/operator-webhooks.yaml is hand-maintained (the chart adds values gates and
 #     the cert-manager objects), so it is compared rather than rewritten:
 #     hack/check_chart_webhooks.py renders it and diffs the webhooks and Service
@@ -53,6 +59,18 @@ readonly DISPATCHER_JOB_VAP_SRC=k8s-operator/config/admission/a2a-dispatcher-job
 readonly DISPATCHER_JOB_VAP_TPL=charts/kube-agents/templates/a2a-dispatcher-job-admission-policy.yaml
 readonly SCHEDULE_BUILTIN_VAP_SRC=k8s-operator/config/admission/agentschedule-builtin-policy.yaml
 readonly SCHEDULE_BUILTIN_VAP_TPL=charts/kube-agents/templates/agentschedule-builtin-admission-policy.yaml
+readonly OPERATOR_RBAC_VAP_SRC=k8s-operator/config/admission/operator-rbac-policy.yaml
+readonly OPERATOR_RBAC_VAP_TPL=charts/kube-agents/templates/operator-rbac-admission-policy.yaml
+readonly SCHEDULE_CREATOR_VAP_SRC=k8s-operator/config/admission/agentschedule-creator-policy.yaml
+readonly SCHEDULE_CREATOR_VAP_TPL=charts/kube-agents/templates/agentschedule-creator-admission-policy.yaml
+readonly TEAMBINDING_VAP_SRC=k8s-operator/config/admission/teambinding-policy.yaml
+readonly TEAMBINDING_VAP_TPL=charts/kube-agents/templates/teambinding-admission-policy.yaml
+# The first line of the chart's copy: the admission values gate, on Kubernetes >= 1.30.
+readonly TEAMBINDING_VAP_GATE='{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
+# The line of the source that holds its empty list of principals, and the line the chart's copy
+# has in its place: the install's list, as a JSON list of strings in a quoted YAML scalar.
+readonly TEAMBINDING_PRINCIPALS_SRC='      expression: "[]"'
+readonly TEAMBINDING_PRINCIPALS_TPL='      expression: {{ .Values.admissionPolicy.teamBindingPrincipals | default list | toJson | quote }}'
 readonly WEBHOOK_SRC_DIR=k8s-operator/config/webhook
 readonly WEBHOOK_TPL=charts/kube-agents/templates/operator-webhooks.yaml
 readonly WEBHOOK_CHECK=hack/check_chart_webhooks.py
@@ -218,6 +236,83 @@ if $check; then
   rm -f "$tmp"
 else
   mv "$tmp" "$SCHEDULE_BUILTIN_VAP_TPL"
+fi
+
+# The operator RBAC policy: the AgentSchedule builtin policy's gate and substitution, since it
+# selects the operator by name.
+[[ -f "$OPERATOR_RBAC_VAP_SRC" ]] || fail "admission policy source missing: $OPERATOR_RBAC_VAP_SRC"
+tmp=$(mktemp)
+{
+  echo '{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}'
+  echo "# GENERATED from $OPERATOR_RBAC_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,'
+  echo '# where ValidatingAdmissionPolicy is not v1 yet, installable; NOTES.txt says when it is skipped.'
+  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$OPERATOR_RBAC_VAP_SRC"
+  echo '{{- end }}'
+} >"$tmp"
+
+if $check; then
+  diff -u "$OPERATOR_RBAC_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $OPERATOR_RBAC_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$OPERATOR_RBAC_VAP_TPL"
+fi
+
+# The AgentSchedule creator policy: under its helper, because the operator Deployment's
+# A2A_AGENTSCHEDULE_CREATOR_POLICY is rendered from that helper too, and with one substitution:
+# the release's operator in place of the kustomize path's, the one identity it exempts.
+[[ -f "$SCHEDULE_CREATOR_VAP_SRC" ]] || fail "admission policy source missing: $SCHEDULE_CREATOR_VAP_SRC"
+tmp=$(mktemp)
+{
+  echo '{{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}'
+  echo "# GENERATED from $SCHEDULE_CREATOR_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# Rendered where kube-agents.agentScheduleCreatorPolicyEnabled (_helpers.tpl) holds: the'
+  echo '# admissionPolicy values gate, on Kubernetes >= 1.30. The operator'"'"'s A2A_AGENTSCHEDULE_CREATOR_POLICY'
+  echo '# is set from the same helper.'
+  sed "s|'system:serviceaccount:kubeagents-system:kubeagents-controller'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$SCHEDULE_CREATOR_VAP_SRC"
+  echo '{{- end }}'
+} >"$tmp"
+
+if $check; then
+  diff -u "$SCHEDULE_CREATOR_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $SCHEDULE_CREATOR_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$SCHEDULE_CREATOR_VAP_TPL"
+fi
+
+# The TeamBinding policy: the admission values gate, and one substitution of a whole line: the
+# install's list of principals (admissionPolicy.teamBindingPrincipals) in place of the source's
+# empty list. The awk pass fails unless it replaces exactly one line, so a reworded source can't
+# leave the chart with a list that no value reaches.
+[[ -f "$TEAMBINDING_VAP_SRC" ]] || fail "admission policy source missing: $TEAMBINDING_VAP_SRC"
+body=$(mktemp)
+awk -v src="$TEAMBINDING_PRINCIPALS_SRC" -v tpl="$TEAMBINDING_PRINCIPALS_TPL" '
+  $0 == src { print tpl; replaced++; next }
+  { print }
+  END { if (replaced != 1) exit 1 }
+' "$TEAMBINDING_VAP_SRC" >"$body" || {
+  rm -f "$body"
+  echo "ERROR: the empty list of principals is not on exactly one line of $TEAMBINDING_VAP_SRC." >&2
+  echo "       Keep that line as TEAMBINDING_PRINCIPALS_SRC in $0 has it, or change both." >&2
+  exit 1
+}
+tmp=$(mktemp)
+{
+  echo "$TEAMBINDING_VAP_GATE"
+  echo "# GENERATED from $TEAMBINDING_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# See values.yaml (admissionPolicy) for the gate and for the list of principals. The'
+  echo '# semverCompare half keeps a 1.29 cluster, where ValidatingAdmissionPolicy is not v1 yet,'
+  echo '# installable.'
+  cat "$body"
+  echo '{{- end }}'
+} >"$tmp"
+rm -f "$body"
+
+if $check; then
+  diff -u "$TEAMBINDING_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $TEAMBINDING_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$TEAMBINDING_VAP_TPL"
 fi
 
 # The gateway's pod policy: the same shape, under the helper rather than an inline gate,

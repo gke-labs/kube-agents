@@ -19,7 +19,6 @@ package controller
 import (
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,10 +35,10 @@ const transientPodsChartPath = "../../../charts/kube-agents/files/transient-pods
 
 // TestTheChartCountsTheScopePublishersJobPod holds the chart's scopePublisher
 // entry to the operator (#4816): the Job's pod summed over its containers,
-// one pod at a time, and the same scope fields giving it something to
-// resolve, read the same way the operator reads A2A_GATEWAY_POD_POLICY. No
-// golden declares such a scope, so this is what keeps a resize or a new scope
-// field from passing the preflight and then having the Job's pod refused.
+// one pod at a time, and counted whatever the scope declares (#7106), behind
+// A2A_GATEWAY_POD_POLICY read the same way the operator reads it. No golden
+// renders the Job, so this is what keeps a resize from passing the preflight
+// and then having the Job's pod refused.
 func TestTheChartCountsTheScopePublishersJobPod(t *testing.T) {
 	raw, err := os.ReadFile(transientPodsChartPath)
 	if err != nil {
@@ -47,14 +46,13 @@ func TestTheChartCountsTheScopePublishersJobPod(t *testing.T) {
 	}
 	var file struct {
 		ScopePublisher struct {
-			Pods                         int64    `json:"pods"`
-			ScopeMembers                 []string `json:"scopeMembers"`
-			CPUMillisRequest             int64    `json:"cpuMillisRequest"`
-			CPUMillisLimit               int64    `json:"cpuMillisLimit"`
-			MemoryBytesRequest           int64    `json:"memoryBytesRequest"`
-			MemoryBytesLimit             int64    `json:"memoryBytesLimit"`
-			EphemeralStorageBytesRequest int64    `json:"ephemeralStorageBytesRequest"`
-			EphemeralStorageBytesLimit   int64    `json:"ephemeralStorageBytesLimit"`
+			Pods                         int64 `json:"pods"`
+			CPUMillisRequest             int64 `json:"cpuMillisRequest"`
+			CPUMillisLimit               int64 `json:"cpuMillisLimit"`
+			MemoryBytesRequest           int64 `json:"memoryBytesRequest"`
+			MemoryBytesLimit             int64 `json:"memoryBytesLimit"`
+			EphemeralStorageBytesRequest int64 `json:"ephemeralStorageBytesRequest"`
+			EphemeralStorageBytesLimit   int64 `json:"ephemeralStorageBytesLimit"`
 		} `json:"scopePublisher"`
 	}
 	if err := yaml.UnmarshalStrict(raw, &file); err != nil {
@@ -113,20 +111,15 @@ func TestTheChartCountsTheScopePublishersJobPod(t *testing.T) {
 		}
 	}
 
-	// The scope fields: every list in ScopeSpec, of any element type, set
-	// alone to one entry, gives the Job something to resolve exactly when the
-	// chart lists it. A field that is neither a list nor one of the known
-	// non-list settings fails here, so a new kind of field gets classified.
-	notLists := []string{"maxProjects", "exclude"}
+	// The scope: the chart counts the pod whatever platformAgent.scope says,
+	// so the operator must run it for every scope too: none, an empty one,
+	// and each list field of ScopeSpec set alone.
+	t.Setenv(a2aGatewayPodPolicyEnvVar, "true")
+	scopes := map[string]*agentv1alpha1.ScopeSpec{"no scope block": nil, "an empty scope": {}}
 	scopeType := reflect.TypeOf(agentv1alpha1.ScopeSpec{})
-	seen := 0
 	for i := 0; i < scopeType.NumField(); i++ {
 		field := scopeType.Field(i)
-		jsonName := strings.Split(field.Tag.Get("json"), ",")[0]
 		if field.Type.Kind() != reflect.Slice {
-			if !slices.Contains(notLists, jsonName) {
-				t.Errorf("scope.%s is a %s this test doesn't classify: say whether it gives the publisher something to resolve", jsonName, field.Type)
-			}
 			continue
 		}
 		scope := agentv1alpha1.ScopeSpec{}
@@ -135,18 +128,14 @@ func TestTheChartCountsTheScopePublishersJobPod(t *testing.T) {
 			one.Index(0).SetString("x")
 		}
 		reflect.ValueOf(&scope).Elem().Field(i).Set(one)
-		agent := scopePublisherAgent()
-		agent.Spec.Scope = &scope
-		listed := slices.Contains(c.ScopeMembers, jsonName)
-		if got := scopeHasResolvableMembers(agent); got != listed {
-			t.Errorf("scope.%s alone: the operator resolves it = %v, the chart lists it = %v", jsonName, got, listed)
-		}
-		if listed {
-			seen++
-		}
+		scopes["scope."+strings.Split(field.Tag.Get("json"), ",")[0]+" alone"] = &scope
 	}
-	if seen != len(c.ScopeMembers) {
-		t.Errorf("the chart lists %v, of which %d are list fields of ScopeSpec", c.ScopeMembers, seen)
+	for name, scope := range scopes {
+		agent := scopePublisherAgent()
+		agent.Spec.Scope = scope
+		if !scopePublisherMayRun(agent, true) {
+			t.Errorf("%s: the operator runs no Job; the chart counts one", name)
+		}
 	}
 
 	// The policy flag, read as the chart reads a literal: "true" only.

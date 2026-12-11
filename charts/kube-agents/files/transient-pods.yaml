@@ -5,18 +5,16 @@
 #
 # Hand-kept, and held to the operator by
 # TestTheChartCountsTheScopePublishersJobPod (k8s-operator/internal/controller):
-# the pod's summed requests and limits, how many run at once, and which scope
-# fields give it something to resolve. A change to one side alone fails that
-# test.
+# the pod's summed requests and limits and how many run at once. A change to
+# one side alone fails that test.
 #
 # scopePublisher: the Job that resolves the declared folders, organizations,
-# Shared VPC hosts and Metrics Scopes into projects, every 15 minutes, never
-# two at once (#4816). It runs only where the chart renders the gateway pod
-# admission policy (or operator.extraEnv sets A2A_GATEWAY_POD_POLICY) and
-# platformAgent.scope names at least one entry in a scopeMembers list.
+# Shared VPC hosts and Metrics Scopes into projects and lists the clusters in
+# scope, every 15 minutes, never two at once (#4816). It runs wherever the
+# chart renders the gateway pod admission policy (or operator.extraEnv sets
+# A2A_GATEWAY_POD_POLICY), whatever platformAgent.scope declares (#7106).
 scopePublisher:
   pods: 1
-  scopeMembers: [folders, organizations, sharedVpcHosts, metricsScopes]
   cpuMillisRequest: 50
   cpuMillisLimit: 500
   memoryBytesRequest: 201326592

@@ -95,8 +95,9 @@ func VerifySession(token string, trusted SessionKeys, now time.Time, maxLifetime
 }
 
 // sessionAbsentClaims are the nats claims a session credential never carries,
-// in any spelling. permits and requester need no entry: Verify refuses a null
-// permits claim, and a null requester is not claims-only.
+// in any spelling. permits, repo_read and requester need no entry: Verify
+// refuses a null permits or repo_read claim, and a null requester is not
+// claims-only.
 var sessionAbsentClaims = []string{"target", "trigger", "scheduled_run"}
 
 // sessionAbsentClaimsPresent names the first of sessionAbsentClaims the

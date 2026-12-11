@@ -1416,6 +1416,19 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	if st.ChildCount == nil || *st.ChildCount != 2 || plain.ChildCount == nil || *plain.ChildCount != 2 {
 		t.Fatalf("child count = %s / %s, want 2 on both reads", childCountString(st.ChildCount), childCountString(plain.ChildCount))
 	}
+	// Each child as its stream read, from the reads the usage sum made: in
+	// the order delegated, with the result it returned. Only the read that
+	// asked for the chain carries them.
+	if plain.Children != nil {
+		t.Fatalf("a probe that did not ask carries children %+v; want none", plain.Children)
+	}
+	wantKids := []ChildState{
+		{TaskID: child.TaskID, Addressee: "triage", State: lib.StateCompleted, Final: true, Result: "fleet is green", TerminalSource: TerminalFromExecutor},
+		{TaskID: child2.TaskID, Addressee: "triage", State: lib.StateCompleted, Final: true, Result: "fleet is green", TerminalSource: TerminalFromExecutor},
+	}
+	if !slices.Equal(st.Children, wantKids) {
+		t.Fatalf("children = %+v, want %+v", st.Children, wantKids)
+	}
 }
 
 // chainChildAddressees names each child of the read's chain once, in the

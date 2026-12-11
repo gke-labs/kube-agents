@@ -1,6 +1,7 @@
 package workeradapter
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -23,7 +24,8 @@ const turnCredentialMode fs.FileMode = 0o400
 // whose part is refused, runs with no file. A turn whose submission carries a
 // sessionTurnCredential part gets its token written there, mode 0400, and
 // the path named in its harness's environment as
-// CREDENTIAL_PROXY_SESSION_TOKEN_FILE. A turn without it gets no such variable:
+// CREDENTIAL_PROXY_SESSION_TOKEN_FILE. A turn with neither the part nor a
+// fetched credential (below) gets no such variable:
 // the pod's own value is withheld, so the turn's harness environment is what
 // it was before the file existed. The name is its own, not the profile task
 // token's CREDENTIAL_PROXY_TASK_TOKEN_FILE, which the broker client takes to
@@ -34,7 +36,12 @@ const turnCredentialMode fs.FileMode = 0o400
 // error, which never quotes the token, and the turn runs as one without it:
 // the broker gives a call with no credential nothing it would not give the
 // session anyway.
-func (a *adapter) beginTurnCredential(origin *lib.Envelope) func() {
+//
+// A turn without the part whose submission carries the due marker
+// (lib.SessionTurnCredentialDue: its pod started after the submission, #7878)
+// asks the gateway for its credential first (fetchTurnCredential), within a
+// bounded wait, and writes what it gets the same way.
+func (a *adapter) beginTurnCredential(ctx context.Context, origin *lib.Envelope) func() {
 	path := a.cfg.TurnCredentialFile
 	if path == "" {
 		return func() {}
@@ -56,7 +63,17 @@ func (a *adapter) beginTurnCredential(origin *lib.Envelope) func() {
 		log.Warn("the turn's credential part can't be read; the turn runs without a credential", "task", origin.TaskID, "err", err)
 		return func() {}
 	case !ok:
-		return func() {}
+		due, derr := lib.SessionTurnCredentialDueOf(m.Parts)
+		if derr != nil {
+			log.Warn("the turn's due marker can't be read; the turn runs without a credential", "task", origin.TaskID, "err", derr)
+			return func() {}
+		}
+		if !due {
+			return func() {}
+		}
+		if cred.Token = a.fetchTurnCredential(ctx, origin.TaskID); cred.Token == "" {
+			return func() {}
+		}
 	}
 	if err := writeTurnCredential(path, cred.Token); err != nil {
 		log.Error("could not write the turn's credential; the turn runs without it", "task", origin.TaskID, "err", err)

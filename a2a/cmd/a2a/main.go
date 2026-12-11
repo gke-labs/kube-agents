@@ -37,6 +37,7 @@ usage:
   a2a topics read <topic>          print the latest entry on a topic
   a2a topics write <topic> [flags] publish one entry to a topic
   a2a notify --platform <p> [text] post to the chat home channel, or a live conversation, via the gateway
+  a2a session-revocations          serve the broker's session-credential revocation check (broker pod only)
 
 <topic> is a bare name (upgrade-readiness), a scope-qualified name
 (shared.blueprint, agent.platform.upgrade-readiness), or a full subject. A bare
@@ -86,6 +87,8 @@ func run(args []string) error {
 		return runTopics(args[1:])
 	case "notify":
 		return runNotify(args[1:])
+	case "session-revocations":
+		return runSessionRevocations(args[1:])
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 		return nil

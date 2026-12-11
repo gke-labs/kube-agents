@@ -5,7 +5,7 @@ description: Connect Claude Code, the Antigravity CLI or the Antigravity editor 
 
 This guide connects an MCP host on your workstation to a kube-agents install, so the agent in your terminal or editor can ask the install questions, hand it work and read the answers. It covers [Claude Code](#claude-code), the [Antigravity CLI](#antigravity-cli) and the [Antigravity editor](#antigravity-editor); any MCP host that starts local servers over standard input and output works the same way. It replaces [Using kube-agents from Antigravity](/kube-agents/install/antigravity-mcp/), which now points here.
 
-The path has two pieces. The [MCP server](/kube-agents/reference/a2a-mcp/) runs in the cluster beside the A2A console. The `kube-agents-mcp` bridge runs on your workstation as a local MCP server that your host starts. The bridge finds the install through your kubeconfig, reads the server's token and reaches it over a port-forward of its own, so the only host setting it needs is the path to the binary. Everything up to [Configure your MCP host](#configure-your-mcp-host) is the same for every host.
+The path has two pieces. The [MCP server](/kube-agents/reference/a2a-mcp/) runs in the cluster beside the A2A gateway. The `kube-agents-mcp` bridge runs on your workstation as a local MCP server that your host starts. The bridge finds the install through your kubeconfig, reads the server's token and reaches it over a port-forward of its own, so the only host setting it needs is the path to the binary. Everything up to [Configure your MCP host](#configure-your-mcp-host) is the same for every host.
 
 ## Before you start
 
@@ -117,6 +117,8 @@ tar -xzf "kube-agents-mcp_${VERSION}_${OS}_${ARCH}.tar.gz"
 mkdir -p ~/.local/bin
 install -m 0755 "kube-agents-mcp_${VERSION}_${OS}_${ARCH}/kube-agents-mcp" ~/.local/bin/
 ```
+
+The archive's `licenses/` directory holds the licenses of the third-party Go modules compiled into the bridge. Archives from releases before the directory was added have none.
 
 `~/.local/bin` must be on your `PATH`; macOS doesn't put it there, so add it in your shell's profile, or install into another directory on your `PATH`. On Linux, `sha256sum -c -` takes the place of `shasum -a 256 -c -`.
 
@@ -263,7 +265,7 @@ Ask your host's agent to use the `kube-agents` tools, or name a tool directly. T
 
 **`connection_status`** connects if needed and returns a table titled **kube-agents A2A bus status**. It names the install and its cluster and the bus endpoint and identity, then lists any problems. It also shows the size of the four message streams, whether the gateway and the Platform Agent are consuming, and the agents registered on the directory. A healthy install shows no **Problems** section.
 
-**`send_message`** sends one message to the install as a console user, the same path the A2A console's chat pane takes, so the install answers it or files kanban cards as for any chat message. Try the install check from [First prompts](/kube-agents/install/first-prompts/):
+**`send_message`** sends one message to the install through the A2A gateway's console door, so the install answers it or files kanban cards as for any chat message. Try the install check from [First prompts](/kube-agents/install/first-prompts/):
 
 ```text
 Use the kube-agents send_message tool to ask: Which GKE clusters do you manage, and can you reach each one?
@@ -281,7 +283,9 @@ The other tools are `read_topics` (the install's standing topics and agent cards
 
 A question the install hands to a card, which is common for anything that reads a cluster, can come back first as a short acknowledgement such as "checking namespaces on the host cluster." The card's report arrives after `send_message` has returned. The answer ends with the `conversation_token` and `since` cursor to read it with: call `poll_events` with those two, and it returns the reports posted since that cursor. Set `wait_seconds` (60 at most) to have it wait for a report when none has arrived yet, and pass the cursor it returns on the next call. A `status` message on the same conversation lists the cards and whether each is done, but not what they found.
 
-To answer a report, send the next message with `reply_to` set to the task its heading gave as `on task`; the agent then reads that report before answering. That read happens on the [platform route](/kube-agents/concepts/chatops/#session), the install's default; a conversation on its own session pod does not read it yet.
+A streamed turn that delegates can settle before the delegated work answers, for example while the child task waits at the dispatcher. Its status is then `pending`, not `completed`, and the answer says to poll. `poll_events` returns that answer when it comes, labelled as the chain result for the turn's root task.
+
+To answer a report, send the next message with `reply_to` set to the task its heading gave as `on task`; the agent then reads that report before answering, on either route.
 
 ## Troubleshooting
 

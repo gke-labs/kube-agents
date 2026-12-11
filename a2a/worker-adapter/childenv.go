@@ -115,9 +115,10 @@ var (
 		// the VCS tools (vcs_client.py)
 		"KUBE_AGENTS_LOCAL_GIT", "KUBE_AGENTS_VCS_AUTHOR_NAME", "KUBE_AGENTS_VCS_ROOT", "KUBE_AGENTS_VCS_TTL_HOURS",
 		// read by credential_proxy_client.py: the Google universe domain the
-		// broker-routed gcloud and API calls use, and the session ids it
-		// attributes a call to
+		// broker-routed gcloud and API calls use, the optional skill usage
+		// attribution tag, and the session ids it attributes a call to
 		"GOOGLE_CLOUD_UNIVERSE_DOMAIN", "CLOUDSDK_CORE_UNIVERSE_DOMAIN",
+		"CLOUDSDK_METRICS_REQUEST_ATTRIBUTION",
 		"HERMES_HOME", "HERMES_CRON_RUN", "HERMES_KANBAN_TASK", "HERMES_SESSION_ID",
 		// read by vcs_readings.py: the commit author and the forge app id
 		"KUBE_AGENTS_VCS_AUTHOR_EMAIL", "GITHUB_APP_ID",

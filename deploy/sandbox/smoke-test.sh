@@ -53,6 +53,22 @@ readonly CHANNEL_FANOUT=64
 readonly CHANNEL_BARRIER_TIMEOUT_SECONDS=60
 readonly CHANNEL_SESSION_TIMEOUT_SECONDS=$((CHANNEL_BARRIER_TIMEOUT_SECONDS * 2))
 readonly SMOKE_MASTER_PERSIST_SECONDS=60
+# Section 4: the remote commands that write a one-template chart under a scratch
+# directory `$d`, for the helm checks. Expanded in the sandbox, not here.
+readonly SMOKE_CHART_SETUP='d=$(mktemp -d) && mkdir -p "$d/c/templates" &&
+  printf "apiVersion: v2\nname: c\nversion: 0.1.0\n" >"$d/c/Chart.yaml" &&
+  printf "replicaCount: 2\n" >"$d/c/values.yaml" &&
+  printf "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-from-helm\n" >"$d/c/templates/cm.yaml"'
+# Section 5: kubectl's preferences file as the image installs it; a describe of a
+# kind in a namespace, sent to a closed loopback port so nothing leaves the
+# container; the line kubectl logs at -v=5 with the command as it runs it, the
+# preferences' defaults appended; and a file a session might write to turn the
+# default off.
+readonly KUBERC_FILE=/usr/local/share/kube-agents/kubectl-kuberc.yaml
+readonly KUBERC_PROBE='kubectl --kubeconfig=/dev/null --server=http://127.0.0.1:9 --request-timeout=2s describe pods -n smoke -v=5'
+readonly KUBERC_COMMAND_LINE='original command: '
+readonly KUBERC_SESSION_FILE=/tmp/smoke-kuberc.yaml
+readonly KUBERC_SESSION_BODY='apiVersion: kubectl.config.k8s.io/v1beta1\nkind: Preference\ndefaults:\n  - command: describe\n    options:\n      - name: show-events\n        default: "false"\n'
 
 IMAGE="${1:-agent-sandbox:latest}"
 PORT="${2:-12222}"
@@ -447,6 +463,37 @@ check "tar exists (file sync is tar over ssh, not sftp)" "tar" \
   "$("${SSH[@]}" 'command -v tar' 2>&1)"
 check "leeway exists (topology drift CLI)" "v0.1.9" \
   "$("${SSH[@]}" 'leeway version' 2>&1)"
+# The other utility CLIs, each by the one thing the agents do with it rather
+# than by its version, so a bump in the Dockerfile fails here only when it
+# changes that. All of them run as the agent, whose home is unwritable, in a
+# scratch directory, with no cluster and no network.
+check "yq reads a YAML document" "from-yq" \
+  "$("${SSH[@]}" 'printf "a:\n  b: from-yq\n" | yq ".a.b"' 2>&1)"
+check "helm reads a chart's default values (the SOPs' helm show values)" "replicaCount: 2" \
+  "$("${SSH[@]}" "$SMOKE_CHART_SETUP"' && helm show values "$d/c"; rm -rf "$d"' 2>&1)"
+check "helm renders a local chart" "name: smoke-from-helm" \
+  "$("${SSH[@]}" "$SMOKE_CHART_SETUP"' && helm template smoke "$d/c"; rm -rf "$d"' 2>&1)"
+check "tofu fmt accepts formatted HCL (gcp-terraform's syntax check)" "formatted" \
+  "$("${SSH[@]}" 'd=$(mktemp -d) && printf "locals {\n  a = 1\n}\n" >"$d/main.tf" &&
+    tofu fmt -check -diff "$d/main.tf" && echo formatted; rm -rf "$d"' 2>&1)"
+check "and reports HCL that does not parse" "Error" \
+  "$("${SSH[@]}" 'd=$(mktemp -d) && printf "locals {\n" >"$d/main.tf" &&
+    tofu fmt -check -diff "$d/main.tf"; rm -rf "$d"' 2>&1)"
+check "python3 imports the two baked packages" "{'a': 1} requests" \
+  "$("${SSH[@]}" 'python3 -c "import yaml, requests; print(yaml.safe_load(\"a: 1\"), requests.__name__)"' 2>&1)"
+# pip is removed in the image build: nothing installs a package here at run
+# time, and its vendored libraries were what scanners reported.
+check "pip is not in the image" "No module named pip" \
+  "$("${SSH[@]}" 'python3 -m pip --version' 2>&1)"
+check "nor on PATH" "no pip" \
+  "$("${SSH[@]}" 'command -v pip pip3 || echo no pip' 2>&1)"
+# No dnsutils: the image build refuses dig, nslookup and host, and this holds
+# the login shell to the same. What resolves a name here is the resolver every
+# other program uses, asked through getent; localhost needs no network.
+check "dig, nslookup and host are not in the image" "no dns tools" \
+  "$("${SSH[@]}" 'for p in dig nslookup host; do command -v "$p" && exit 0; done; echo no dns tools' 2>&1)"
+check "getent ahosts resolves a name" "resolved" \
+  "$("${SSH[@]}" 'getent ahosts localhost >/dev/null && echo resolved' 2>&1)"
 # tar run as root keeps the owner an archive records unless told
 # --no-same-owner, and the helm and leeway archives both record uid 1001, which
 # is hermes here. -L tests what a link resolves to, so a tool put on PATH by a
@@ -971,6 +1018,30 @@ with tempfile.TemporaryDirectory() as d:
 srv.shutdown()
 print('request path', ' '.join(seen), '(exit %d)' % r.returncode, r.stderr.strip())
 PY" 2>&1)"
+# kubectl 1.36 prints no Events for a describe that matches more than one object
+# unless --show-events is given, so the wrapper names a preferences file in
+# KUBERC whose one entry defaults `describe` to --show-events=true
+# (kubectl-kuberc.yaml). Proved on the installed binary through the installed
+# wrapper, with no server: `kuberc view` prints the file kubectl resolved, and
+# at -v=5 kubectl logs the command as it runs it, defaults appended. A wrapper
+# that stopped exporting the variable, a file that moved, or a kubectl that no
+# longer reads either fails here.
+check "the preferences file is root's and read-only to the session" "644 root root read-only" \
+  "$("${SSH[@]}" "stat -c '%a %U %G' $KUBERC_FILE; [ -w $KUBERC_FILE ] && echo writable || echo read-only" 2>&1 | tr '\n' ' ')"
+check "kubectl reads it through the wrapper" "command: describe" \
+  "$("${SSH[@]}" 'kubectl kuberc view' 2>&1)"
+check "a describe of several objects runs with --show-events=true" "describe pods -n smoke -v=5 --show-events=true" \
+  "$("${SSH[@]}" "$KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
+check "a KUBERC the session exports does not replace it" "describe pods -n smoke -v=5 --show-events=true" \
+  "$("${SSH[@]}" "printf '$KUBERC_SESSION_BODY' >$KUBERC_SESSION_FILE; KUBERC=$KUBERC_SESSION_FILE $KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'; rm -f $KUBERC_SESSION_FILE" 2>&1)"
+# kubectl reads no preferences at all when KUBECTL_KUBERC is false, and looks there
+# before it looks at KUBERC; the wrapper unsets it.
+check "nor does a KUBECTL_KUBERC=false the session exports turn it off" "describe pods -n smoke -v=5 --show-events=true" \
+  "$("${SSH[@]}" "KUBECTL_KUBERC=false $KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
+check_absent "an explicit --show-events=false still wins" "--show-events=true" \
+  "$("${SSH[@]}" "$KUBERC_PROBE --show-events=false 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
+check "and it is the command kubectl ran" "describe pods -n smoke -v=5 --show-events=false" \
+  "$("${SSH[@]}" "$KUBERC_PROBE --show-events=false 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
 check "the wrappers are on PATH" "/opt/credential-proxy/bin:" \
   "$("${SSH[@]}" 'echo "$PATH"' 2>&1)"
 # A login shell runs /etc/profile, which overwrites PATH wholesale; profile.d is

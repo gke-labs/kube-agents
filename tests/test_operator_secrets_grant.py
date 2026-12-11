@@ -14,8 +14,9 @@ two documents of `role.yaml` by what they do:
   (`k8s-operator/internal/controller/platformagent_secret_hash.go`). Which
   Secrets it reads is decided by the rendered pod spec, so a CR- or
   plugin-supplied `SecretKeyRef` is covered. Every read is by name and uncached.
-- `buildMinimalPlatformRole` grants `get`/`list`/`watch` on `secrets` to
-  `kubeagents:minimal:<ns>:<name>` so `<agent>-kube-proxy` can read `Secret`
+- `kubeagents:minimal:<ns>:<name>` carries `get`/`list`/`watch` on `secrets`
+  when `spec.security.disallowSecretsRead` is false or an existing install's
+  role already holds it (new installs omit it), so `<agent>-kube-proxy` can read `Secret`
   objects and serve redacted metadata (`KUBE_PROXY_REDACT_SECRETS=true`).
   Kubernetes RBAC escalation prevention requires the operator to hold
   `get`/`list`/`watch` on `secrets` cluster-wide before it can grant those
@@ -640,8 +641,9 @@ class OperatorSecretsGrantTest(unittest.TestCase):
     def test_the_operator_never_watches_or_lists_secrets_in_controller_code(self):
         # `list` and `watch` are held on the ClusterRole only so the operator
         # passes Kubernetes RBAC escalation prevention when reconciling
-        # `buildMinimalPlatformRole` (which grants `get`/`list`/`watch` on
-        # `secrets` to `<agent>-kube-proxy`, where Secret payloads are stripped).
+        # the minimal ClusterRole (which can carry `get`/`list`/`watch` on
+        # `secrets` for `<agent>-kube-proxy`, where Secret payloads are stripped,
+        # when spec.security.disallowSecretsRead allows).
         # The operator's own Go code must never add a Secret informer watch or
         # call `SecretList`.
         for go_file in sorted(CONTROLLER_DIR.glob("*.go")):

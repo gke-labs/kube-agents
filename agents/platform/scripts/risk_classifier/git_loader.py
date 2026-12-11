@@ -33,6 +33,7 @@ MAX_SIZED_CANDIDATES = 2_000
 MAX_LOCAL_DIR_ENTRIES = 10_000
 DEFAULT_GIT_TIMEOUT_SECONDS = 30.0
 _GIT_ARCHIVE_CHUNK_SIZE = 200
+_HELM_SCRATCH_PREFIX = "risk-classifier-helm-"
 
 _SPECIAL_MODES = frozenset({"120000", "160000"})
 _MANIFEST_SUFFIXES = (".yaml", ".yml", ".json")
@@ -384,6 +385,9 @@ def load_git_changes(
     git: GitRunner | None = None,
     scratch_dir: Path | None = None,
     disable_gitattributes: bool = False,
+    helm_renderer_url: str | None = None,
+    out_referenced_paths: set[str] | None = None,
+    out_helm_referenced_paths: set[str] | None = None,
 ) -> tuple[list[FileChange], list[str]]:
     """Load `FileChange` items and changed paths between `base_rev` and `head_rev`.
 
@@ -645,6 +649,36 @@ def load_git_changes(
                 integrity_error=integrity_err,
             )
         )
+    if changes:
+        from .helm import HELM_RENDERER_URL_ENV, resolve_helm_changes
+
+        if helm_renderer_url is None:
+            eff_url = os.environ.get(HELM_RENDERER_URL_ENV, "") if out_referenced_paths is not None else ""
+        else:
+            eff_url = helm_renderer_url
+        if eff_url.strip():
+            helm_tmp = None
+            helm_scratch = scratch_dir
+            if helm_scratch is None:
+                helm_tmp = tempfile.TemporaryDirectory(prefix=_HELM_SCRATCH_PREFIX)
+                helm_scratch = Path(helm_tmp.name)
+            try:
+                changes = resolve_helm_changes(
+                    repo_dir,
+                    base_rev,
+                    head_rev,
+                    changes,
+                    runner=runner,
+                    scratch_dir=helm_scratch,
+                    remaining_budget=remaining_budget,
+                    renderer_url=eff_url,
+                    disable_gitattributes=disable_gitattributes,
+                    out_referenced_paths=out_referenced_paths,
+                    out_helm_referenced_paths=out_helm_referenced_paths,
+                )
+            finally:
+                if helm_tmp is not None:
+                    helm_tmp.cleanup()
     return changes, all_paths
 
 
@@ -656,7 +690,9 @@ def classify_git_range(
     git: GitRunner | None = None,
     scratch_dir: Path | None = None,
     disable_gitattributes: bool = False,
+    helm_renderer_url: str | None = None,
     out_referenced_paths: set[str] | None = None,
+    out_helm_referenced_paths: set[str] | None = None,
 ) -> tuple[ClassificationResult, list[str]]:
     """Classify all changes between `base_rev` and `head_rev` in a local/bare git repo."""
     from .kustomize import resolve_kustomize_changes
@@ -668,6 +704,9 @@ def classify_git_range(
         git=git,
         scratch_dir=scratch_dir,
         disable_gitattributes=disable_gitattributes,
+        helm_renderer_url=helm_renderer_url,
+        out_referenced_paths=out_referenced_paths,
+        out_helm_referenced_paths=out_helm_referenced_paths,
     )
     if changes:
         runner = git or _default_git_runner

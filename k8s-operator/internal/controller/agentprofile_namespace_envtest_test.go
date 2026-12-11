@@ -526,12 +526,12 @@ func TestAProfileNamespaceRefusalDoesNotStopTheRender(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionQuotaName(agent)}, &q); err != nil {
 		t.Errorf("the session quota, after the fences, was not rendered: %v", err)
 	}
-	// The console renders right after the fences, which the profile
-	// namespace's error used to stop. (The provision Job, later on, waits for
-	// a serving callout, which envtest never runs.)
-	var console appsv1.Deployment
-	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aConsoleName(agent)}, &console); err != nil {
-		t.Errorf("the console, after the fences, was not rendered: %v", err)
+	// The MCP server renders after the fences, which the profile namespace's
+	// error used to stop. (The provision Job, later on, waits for a serving
+	// callout, which envtest never runs.)
+	var mcp appsv1.Deployment
+	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aMCPName(agent)}, &mcp); err != nil {
+		t.Errorf("the MCP server, after the fences, was not rendered: %v", err)
 	}
 }
 
@@ -724,8 +724,9 @@ func TestThePlatformAgentCRDBoundsTheDispatchIntervals(t *testing.T) {
 	}
 }
 
-// spec.harness.sessionWorker.type admits only claude-code (or nothing):
-// antigravity is not selectable until its worker isolation lands.
+// spec.harness.sessionWorker.type admits core-agent and claude-code (or
+// nothing): claude-code stays so an existing install validates on upgrade,
+// and antigravity is not selectable until its worker isolation lands.
 func TestThePlatformAgentCRDAdmitsOnlyKnownSessionHarnesses(t *testing.T) {
 	cfg, scheme := startEnvtestConfig(t)
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
@@ -744,6 +745,7 @@ func TestThePlatformAgentCRDAdmitsOnlyKnownSessionHarnesses(t *testing.T) {
 		{nil, true},
 		{&agentv1alpha1.SessionWorkerSpec{}, true},
 		{&agentv1alpha1.SessionWorkerSpec{Type: "claude-code"}, true},
+		{&agentv1alpha1.SessionWorkerSpec{Type: "core-agent"}, true},
 		{&agentv1alpha1.SessionWorkerSpec{Type: "antigravity"}, false},
 		{&agentv1alpha1.SessionWorkerSpec{Type: "claude"}, false},
 		{&agentv1alpha1.SessionWorkerSpec{Type: "Claude-Code"}, false},

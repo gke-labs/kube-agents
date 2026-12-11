@@ -159,8 +159,14 @@ KUBECTL_TIMEOUT_SECONDS = 120.0
 # grows with the tar: the generic one at least, more at this floor throughput.
 # The lane's seeds have run at several MiB/s per pod (a 38-58k file cache in
 # 25-40 s), so 2 MiB/s leaves room for a slow node or API server without
-# letting a stuck copy hang. The cap keeps a stuck seed inside the lane's time:
-# a 1 GiB tar at the floor needs 512 s.
+# letting a stuck copy hang. The cap keeps a stuck seed inside the lane's time.
+# The lane's fetch bounds the cache at 1.5 GiB of costed disk (1 GiB served plus
+# 512 MiB of stored messages, fetch_cache.py), which at the floor would need
+# 768 s. The tar is never larger than that costed disk, which charges every
+# file a block plus a directory entry, and at the cache's observed file sizes it
+# is about half of it. Even a worst-case 1536 MiB tar fits the cap at about
+# 2.6 MiB/s, well under the rates the lane's seeds show: the slowest pod seed of
+# the 2026-12-03 to 12-08 lanes ran at 12.3 MiB/s.
 SEED_FLOOR_BYTES_PER_SECOND = 2 * 1024 * 1024
 SEED_MAX_TIMEOUT_SECONDS = 600.0
 GCLOUD_TIMEOUT_SECONDS = 180.0
@@ -427,6 +433,12 @@ def default_runner(cmd: Sequence[str], input: Optional[bytes] = None,
     already running. `stdin_path` feeds a file instead of `input`, for a stream
     too large to hold in memory (a seeded cache).
 
+    `input` goes through an unnamed temporary file, never a pipe: the
+    communicate() retry after each slice's timeout writes no more of a pipe's
+    input on Python 3.13 and older and never closes it, so a command that had
+    not read the first pipe buffer within one slice (`gcloud storage cp -I`
+    starting up) waited for EOF until it was killed.
+
     The command runs in a process group of its own, and the kill takes the
     whole group: `gcloud storage cp` copies in worker processes that inherit
     the pipes, so killing the command alone left the read after the kill
@@ -438,10 +450,15 @@ def default_runner(cmd: Sequence[str], input: Optional[bytes] = None,
         with open(stdin_path, "rb") as stdin:
             proc = subprocess.Popen(list(cmd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged,
                                     start_new_session=True)
+    elif input is not None:
+        with tempfile.TemporaryFile() as stdin:
+            stdin.write(input)
+            stdin.seek(0)
+            proc = subprocess.Popen(list(cmd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged,
+                                    start_new_session=True)
     else:
-        proc = subprocess.Popen(list(cmd), stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged, start_new_session=True)
-    pending = input
+        proc = subprocess.Popen(list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=merged, start_new_session=True)
     while True:
         left = remaining()
         if left <= 0:
@@ -459,11 +476,8 @@ def default_runner(cmd: Sequence[str], input: Optional[bytes] = None,
                 proc.wait()
             raise subprocess.TimeoutExpired(list(cmd), 0)
         try:
-            # Input goes on the first call only; Popen refuses it on a retry
-            # and keeps feeding what it has.
-            out, err = proc.communicate(pending, timeout=min(left, SLEEP_SLICE_SECONDS))
+            out, err = proc.communicate(timeout=min(left, SLEEP_SLICE_SECONDS))
         except subprocess.TimeoutExpired:
-            pending = None
             continue
         return subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
 

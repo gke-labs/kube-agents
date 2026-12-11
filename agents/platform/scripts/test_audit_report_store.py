@@ -774,11 +774,16 @@ class HardeningTests(StoreTestCase):
             self.call("PUT", f"{STREAM}/latest", json.dumps({"run": 1}).encode())
         self.assertEqual([store.fcntl.LOCK_EX, store.fcntl.LOCK_UN] * 2, calls)
 
+    # The holder takes the port on loopback only, so the test opens nothing to the
+    # network. On Linux, where the listener runs, that still refuses the listener's
+    # all-interfaces bind. BSD and macOS let a SO_REUSEADDR wildcard bind sit beside
+    # a specific address, so the holder would prove nothing there.
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a loopback holder conflicts with a wildcard bind on Linux")
     def test_a_taken_port_is_a_loud_error(self) -> None:
         import socket
 
         holder = socket.socket()
-        holder.bind(("0.0.0.0", 0))
+        holder.bind(("127.0.0.1", 0))
         holder.listen(1)
         self.addCleanup(holder.close)
         port = holder.getsockname()[1]
@@ -1369,6 +1374,175 @@ class WriterTests(StoreTestCase):
             self.assertEqual(204, self.call("DELETE", f"{STREAM}/latest").status_code)
         self.assertEqual(1, len(held))
 
+
+class DeclaredRecordTests(StoreTestCase):
+    """A run's declared-intent record (#7950): `runs/declared-<run>`, kept outside every stream's store.
+
+    The state and report records (#5619) are kept the same way, each under
+    its own directory, cap and history: the subclasses below run every test
+    here against them.
+    """
+
+    RUN = "task-0123456789abcdef0123456789abcdef"
+    KIND = store.DECLARED_RECORD
+    PREFIX = store.DECLARED_PREFIX
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.records = self.root / self.KIND.dir / "compliance-audit" / "acme" / "gitops"
+
+    def record(self, run_id: str | None = None, **extra) -> bytes:
+        return json.dumps({"run_id": run_id or self.RUN, "searched": ["acme/gitops@0123abc"], **extra}).encode()
+
+    def put(self, run_id: str, body: bytes | None = None, writer: str | None = None):
+        return self.call("PUT", f"{STREAM}/runs/{self.PREFIX}{run_id}", body or self.record(run_id), writer=writer)
+
+    def test_a_record_round_trips_outside_the_stream(self) -> None:
+        body = self.record()
+        # No run has published: the record makes the directories it needs.
+        self.assertEqual(204, self.put(self.RUN, body).status_code)
+        written = self.records / f"{self.RUN}.json"
+        self.assertEqual(body, written.read_bytes())
+        self.assertEqual(0o644, written.stat().st_mode & 0o777)
+        got = self.call("GET", f"{STREAM}/runs/{self.PREFIX}{self.RUN}")
+        self.assertEqual(200, got.status_code)
+        self.assertEqual(body, got.content)
+        self.assertNotIn(store.REPORT_WRITER_HEADER, got.headers)
+        self.assertEqual(404, self.call("GET", f"{STREAM}/runs/{self.PREFIX}task-1").status_code)
+        # No stream's store, so no stream in the list, and no ring entry.
+        self.assertFalse((self.root / "compliance-audit").exists())
+        self.assertEqual([], self.call("GET", "/v1/audit-reports").json())
+
+    def test_a_record_beside_a_published_stream_is_not_a_ring_entry(self) -> None:
+        self.assertEqual(204, self.put_run(STAMP_1).status_code)
+        self.assertEqual(204, self.put(self.RUN).status_code)
+        self.assertEqual([STAMP_1], self.call("GET", f"{STREAM}/runs").json())
+        (row,) = self.call("GET", "/v1/audit-reports").json()
+        self.assertEqual(STAMP_1, row["newest_run"])
+        self.assertNotIn("last_run_start", row)
+
+    def test_a_record_must_be_a_json_object_naming_its_run(self) -> None:
+        for name, body, status in (
+            ("another run's", self.record("task-2"), 400),
+            ("no run id", json.dumps({"searched": []}).encode(), 400),
+            ("a list", b"[]", 400),
+            ("not JSON", b"{", 400),
+            ("too large", json.dumps({"run_id": self.RUN, "pad": "x" * self.KIND.max_bytes}).encode(), 413),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(status, self.put(self.RUN, body).status_code)
+        self.assertFalse((self.records / f"{self.RUN}.json").exists())
+
+    def test_the_newest_records_are_kept(self) -> None:
+        runs = [f"task-{i}" for i in range(self.KIND.history + 3)]
+        for i, run in enumerate(runs):
+            self.assertEqual(204, self.put(run).status_code)
+            os.utime(self.records / f"{run}.json", ns=(i * 10**9, i * 10**9))
+        self.assertEqual(204, self.put("task-last").status_code)
+        kept = sorted(p.name for p in self.records.iterdir())
+        self.assertEqual(self.KIND.history, len(kept))
+        self.assertIn("task-last.json", kept)
+        for run in runs[:4]:
+            self.assertNotIn(f"{run}.json", kept)
+
+    def test_a_record_is_written_once(self) -> None:
+        first = self.record()
+        self.assertEqual(204, self.put(self.RUN, first).status_code)
+        # A retried write of the same bytes is answered as done.
+        self.assertEqual(204, self.put(self.RUN, first).status_code)
+        # Other bytes for the same run are refused, and the first stands.
+        other = self.record(searched=["acme/gitops@fedcba9"])
+        self.assertEqual(409, self.put(self.RUN, other).status_code)
+        self.assertEqual(first, (self.records / f"{self.RUN}.json").read_bytes())
+
+    def test_the_prune_skips_what_it_cannot_remove_and_drops_strays(self) -> None:
+        self.assertEqual(204, self.put("task-0").status_code)
+        (self.records / "a-directory").mkdir()
+        (self.records / "task-link.json").symlink_to(self.records / "task-0.json")
+        (self.records / "stray").write_text("x")
+        stale = self.records / ".task-9.json.0011223344556677.tmp"
+        stale.write_text("x")
+        old = time.time() - store.KEPT_STALE_TEMP_SECONDS - 60
+        os.utime(stale, (old, old))
+        young = self.records / ".task-8.json.8899aabbccddeeff.tmp"
+        young.write_text("x")
+        runs = [f"task-{i}" for i in range(1, self.KIND.history + 3)]
+        for i, run in enumerate(runs):
+            self.assertEqual(204, self.put(run).status_code)
+            os.utime(self.records / f"{run}.json", ns=((i + 1) * 10**9, (i + 1) * 10**9))
+        os.utime(self.records / "task-0.json", ns=(0, 0))
+        self.assertEqual(204, self.put("task-last").status_code)
+        names = {p.name for p in self.records.iterdir()}
+        self.assertIn("a-directory", names)
+        self.assertIn(young.name, names)
+        for gone in ("task-link.json", "stray", stale.name, "task-0.json", "task-1.json"):
+            self.assertNotIn(gone, names)
+        self.assertEqual(self.KIND.history, len([n for n in names if n.endswith(".json") and not n.startswith(".")]))
+
+    def test_an_oversized_stored_record_is_not_served(self) -> None:
+        self.assertEqual(204, self.put(self.RUN).status_code)
+        (self.records / f"{self.RUN}.json").write_bytes(b"{" + b" " * self.KIND.max_bytes + b"}")
+        self.assertEqual(409, self.call("GET", f"{STREAM}/runs/{self.PREFIX}{self.RUN}").status_code)
+
+    def test_a_writer_header_is_checked_and_not_kept(self) -> None:
+        self.assertEqual(400, self.put(self.RUN, writer="nobody:x").status_code)
+        self.assertEqual(204, self.put(self.RUN, writer="shell").status_code)
+        self.assertEqual([f"{self.RUN}.json"], sorted(p.name for p in self.records.iterdir()))
+
+    def test_every_other_method_and_shape_is_refused(self) -> None:
+        self.assertEqual(204, self.put(self.RUN).status_code)
+        for method, path, status in (
+            ("DELETE", f"{STREAM}/runs/{self.PREFIX}{self.RUN}", 405),
+            ("PUT", f"{STREAM}/runs/{self.PREFIX}Task-1", 400),
+            ("PUT", f"{STREAM}/runs/{self.PREFIX}", 400),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(status, self.call(method, path, self.record()).status_code)
+        self.assertTrue((self.records / f"{self.RUN}.json").exists())
+
+
+
+class StateRecordTests(DeclaredRecordTests):
+    """A run's state record (#5619): `runs/state-<run>`, kept as a declared-intent record is."""
+
+    KIND = store.STATE_RECORD
+    PREFIX = store.STATE_PREFIX
+
+
+class ReportRecordTests(DeclaredRecordTests):
+    """A run's report record (#5619): `runs/report-<run>`, kept as a declared-intent record is."""
+
+    KIND = store.REPORT_RECORD
+    PREFIX = store.REPORT_RECORD_PREFIX
+
+    def test_the_seed_is_never_pruned(self) -> None:
+        for kind, prefix in ((store.STATE_RECORD, store.STATE_PREFIX), (store.REPORT_RECORD, store.REPORT_RECORD_PREFIX)):
+            with self.subTest(prefix=prefix):
+                records = self.root / kind.dir / "compliance-audit" / "acme" / "gitops"
+                seed = json.dumps({"run_id": store.SEED_RUN}).encode()
+                self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{prefix}{store.SEED_RUN}", seed).status_code)
+                os.utime(records / f"{store.SEED_RUN}.json", ns=(0, 0))
+                for i in range(kind.history + 3):
+                    body = json.dumps({"run_id": f"task-{i}"}).encode()
+                    self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{prefix}task-{i}", body).status_code)
+                names = sorted(p.name for p in records.iterdir())
+                self.assertIn(f"{store.SEED_RUN}.json", names)
+                self.assertEqual(kind.history + 1, len(names))
+
+    def test_each_kind_keeps_its_own_records(self) -> None:
+        # One run's three records live apart: none is another's, none is a ring entry.
+        for prefix in (store.DECLARED_PREFIX, store.STATE_PREFIX, store.REPORT_RECORD_PREFIX):
+            body = json.dumps({"run_id": self.RUN, "kind": prefix}).encode()
+            self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{prefix}{self.RUN}", body).status_code)
+        for kind, prefix in (
+            (store.DECLARED_RECORD, store.DECLARED_PREFIX),
+            (store.STATE_RECORD, store.STATE_PREFIX),
+            (store.REPORT_RECORD, store.REPORT_RECORD_PREFIX),
+        ):
+            got = self.call("GET", f"{STREAM}/runs/{prefix}{self.RUN}")
+            self.assertEqual(prefix, got.json()["kind"])
+            self.assertTrue((self.root / kind.dir / "compliance-audit" / "acme" / "gitops" / f"{self.RUN}.json").exists())
+        self.assertEqual([], self.call("GET", "/v1/audit-reports").json())
 
 class RunStartTests(StoreTestCase):
     """The run-start record (#6812): `runs/started-<run>` on the run routes alone, kept beside the ring."""

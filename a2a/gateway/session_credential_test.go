@@ -355,7 +355,7 @@ func TestSessionTurnCredential_ExpiresAtTheDeadlineCappedByTheCeiling(t *testing
 			c := startCredRig(t, func(cfg *Config) { cfg.TaskDeadline, cfg.TaskCredentialMaxLifetime = tc.deadline, tc.ceiling })
 			rec := c.liveSessionRecord(t, "discord:g1/t-cred-exp", "chat-otter-0005")
 			now := time.Now()
-			part, ok := c.g.sessionTurnCredential(context.Background(), rec, humanSessionTurn(), "task-exp", rec.Addressee, now)
+			part, _, ok := c.g.sessionTurnCredential(context.Background(), rec, humanSessionTurn(), "task-exp", rec.Addressee, now)
 			if !ok {
 				t.Fatal("no credential")
 			}

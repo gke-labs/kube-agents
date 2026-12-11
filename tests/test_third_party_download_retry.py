@@ -51,6 +51,7 @@ sys.path.insert(0, str(_HERE))
 from _run_make import run_make  # noqa: E402
 
 REPO_ROOT = _HERE.parent
+ROOT_MAKEFILE = REPO_ROOT / "Makefile"
 OPERATOR_DIR = REPO_ROOT / "k8s-operator"
 OPERATOR_MAKEFILE = OPERATOR_DIR / "Makefile"
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
@@ -90,6 +91,7 @@ DOWNLOAD_SOURCES = (
     REPO_ROOT / "deploy" / "docker" / "Dockerfile",
     REPO_ROOT / "deploy" / "sandbox" / "Dockerfile",
     REPO_ROOT / "hack" / "ci-env.sh",
+    REPO_ROOT / "hack" / "install-opentofu.sh",
     WORKFLOWS_DIR / "validate.yml",
 )
 
@@ -107,9 +109,10 @@ COMMAND_SEPARATORS = ("||", "&&", ";", "|")
 #: restarting it, so on `curl ... | consumer` the consumer has already been fed
 #: the bytes of the failed attempt; a piped download has to be rewritten to
 #: fetch to a file before it can retry at all, which is a change of its own.
-#: The guard exempts the shape rather than naming the lines -- the one in
-#: DOWNLOAD_SOURCES today is the Cloud SDK apt key going into `gpg --dearmor`
-#: -- and the cost is that a piped download added later is exempt silently.
+#: The guard exempts the shape rather than naming the lines, and the cost is
+#: that a piped download added later is exempt silently. DOWNLOAD_SOURCES holds
+#: none today: the last, the Cloud SDK apt key going into `gpg --dearmor`, now
+#: fetches to a file, and the count below keeps a new one from arriving unseen.
 PIPE = "|"
 
 #: Quotes the separator scan honours. A `;` inside `-H "Accept: ...;q=0.9"` is
@@ -223,6 +226,8 @@ ENVTEST_VERSION_DECLARATION = re.compile(r"^%s \?= (.+)$" % ENVTEST_VERSION_VAR,
 #: rather than from a second copy of their own.
 RETRY_ATTEMPTS_VAR = "ENVTEST_DOWNLOAD_ATTEMPTS"
 RETRY_DELAY_VAR = "ENVTEST_RETRY_DELAY_SECONDS"
+TERRAFORM_TEST_INIT_ATTEMPTS_VAR = "TERRAFORM_TEST_INIT_ATTEMPTS"
+TERRAFORM_TEST_RETRY_DELAY_VAR = "TERRAFORM_TEST_RETRY_DELAY_SECONDS"
 RETRY_TUNABLE_DECLARATION = r"^%s \?= (\d+)$"
 
 #: Values `test -ge` accepts and `sleep` refuses: a trailing space and a signed
@@ -524,14 +529,17 @@ def _recipe(target):
     return _make_ok(["-n", target])
 
 
-def _declared_retry_schedule():
-    """(attempts, delay) as k8s-operator/Makefile declares the two retry tunables."""
-    text = OPERATOR_MAKEFILE.read_text()
+def _declared_retry_schedule(
+    makefile=OPERATOR_MAKEFILE,
+    tunables=(RETRY_ATTEMPTS_VAR, RETRY_DELAY_VAR),
+):
+    """(attempts, delay) as `makefile` declares the two retry tunables."""
+    text = makefile.read_text()
     values = []
-    for name in (RETRY_ATTEMPTS_VAR, RETRY_DELAY_VAR):
+    for name in tunables:
         declared = re.search(RETRY_TUNABLE_DECLARATION % name, text, re.MULTILINE)
         if not declared:
-            raise AssertionError("k8s-operator/Makefile must declare %s as a whole number" % name)
+            raise AssertionError("%s must declare %s as a whole number" % (makefile.relative_to(REPO_ROOT), name))
         values.append(int(declared.group(1)))
     return tuple(values)
 
@@ -1179,11 +1187,12 @@ class ShippedDownloadsRetryTest(unittest.TestCase):
         )
         exempt = [number for number, _, piped in fetches if piped]
         self.assertEqual(
-            len(exempt),
-            1,
-            "exactly one fetch is exempt as a pipeline today (the Cloud SDK apt key); "
-            "%s are, so either a download needs rewriting to fetch to a file first or "
-            "the separator scan is reading a shape wrong" % (exempt,),
+            exempt,
+            [],
+            "no fetch is exempt as a pipeline today (the Cloud SDK apt key was the "
+            "last, and fetches to a file now); %s are, so either a download needs "
+            "rewriting to fetch to a file first or the separator scan is reading a "
+            "shape wrong" % (exempt,),
         )
 
 
@@ -1636,6 +1645,26 @@ class TerraformFloorInitRetryTest(TerraformInitRetryTest):
 
     STEP = TERRAFORM_FLOOR_STEP
     LEADING = []
+
+
+class TerraformTestInitRetryScheduleTest(unittest.TestCase):
+    """Makefile's `terraform-test` init retry tunables stay aligned with k8s-operator/Makefile's schedule (#9018)."""
+
+    def test_root_makefile_declares_the_same_retry_schedule(self):
+        self.assertEqual(
+            _declared_retry_schedule(
+                ROOT_MAKEFILE,
+                (TERRAFORM_TEST_INIT_ATTEMPTS_VAR, TERRAFORM_TEST_RETRY_DELAY_VAR),
+            ),
+            _declared_retry_schedule(),
+            "Makefile's %s and %s must stay aligned with k8s-operator/Makefile's %s and %s"
+            % (
+                TERRAFORM_TEST_INIT_ATTEMPTS_VAR,
+                TERRAFORM_TEST_RETRY_DELAY_VAR,
+                RETRY_ATTEMPTS_VAR,
+                RETRY_DELAY_VAR,
+            ),
+        )
 
 
 if __name__ == "__main__":

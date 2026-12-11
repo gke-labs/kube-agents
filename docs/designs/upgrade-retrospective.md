@@ -921,7 +921,9 @@ that line, so the record is read rather than overwritten, a route that called `s
 its note with the recovery `finish` above. The remedies, in order: the first is the restore,
 repairing the JSON or moving `<file>.unreadable-<stamp>` back under the file's name (a removed
 `guards.json` is restored from the newest `reports/<stamp>.json`, whose `guards` list is the file
-as that run wrote it). The second is `--reset-ledger`, run by an operator on purpose: it archives
+as that run wrote it). That holds in the shell, which keeps the report JSON beside each report. Profile work has no
+remedy in the tool yet: an unreadable state record stops every later run with nothing written, and
+neither restoring a file nor `--reset-ledger` reaches the store (#8173). The second is `--reset-ledger`, run by an operator on purpose: it archives
 the records and the live ledger and guards files under `archive/<stamp>/` and marks the store, so
 the next full run is a baseline that reviews every cluster as new under the first-run rules of
 §3.2, writes its manifest with `after_reset: true`, and the SOP calls no `finish` for it. The SOP learns
@@ -939,6 +941,22 @@ instead (§3.2). The readiness watch runs on the gateway pod and reads the file 
 Chat receives what `finish` renders, the headline with the fleet's finding and cluster counts and
 the most severe findings by object, so a reader who never opens the file gets the verdict; the
 per-cluster lines are in the report.
+
+On profile work, where a run is a task in a Job pod with no store volume, the state and the report
+are records in the [audit-report store](fleet-audit-report-store.md) instead (#5619). The shell
+sandbox has the same store switch on and no task credential, so its runs keep the files above. A
+full scheduled run writes `state-<task>` (`ledger` and `guards`) and `report-<task>` (the Markdown
+and an index of the report JSON's fields its readers use) under its trigger's stream. A canary's
+stream is its own, so it builds its own baseline. A run without this audit's schedule trigger reads
+the state and writes none, and so does a scoped run. The next run reads the newest published run's
+record, so a run that died before `finish`, or whose save failed, never moves the baseline. The
+schedule's concurrency policy keeps two scheduled runs apart, so no lock is taken. A record the
+store refuses, or one over its 1 MiB cap, is a skipped target in the manifest. So `finish`
+publishes the run as partial, never as clean. `--latest-report` reads the newest full report in either place: the records on profile work, the
+files in the shell. `--export-state`, run once from the shell before its
+volume retires, seeds the live stream's `state-seed` and `report-seed` from the files above, under
+the lock. The seed is never pruned. A stream whose runs published without saving a record, and
+that has no seed, stops with nothing written rather than starting from an empty state.
 
 ### 3.7 What the run may not do
 

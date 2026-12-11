@@ -16,7 +16,7 @@ it was told to open and carries on without it. The failure is a *worse* answer,
 not an error, so it does not page anyone -- it just makes the fleet report
 slightly less true, indefinitely.
 
-Seven checks, all offline and standard library only:
+Eight checks, all offline and standard library only:
 
 ``asset-path``
     Every path reference in an instruction file resolves to a real file.
@@ -24,9 +24,24 @@ Seven checks, all offline and standard library only:
     Every skill named in prose or in a cron job's ``skills`` array is a real
     skill directory with a ``SKILL.md``.
 ``skill-manifest``
-    A ``SKILL.md``'s frontmatter ``name`` matches the directory it lives in --
-    the agent loads skills by directory, so a mismatch means the prose name and
-    the loadable name disagree.
+    A ``SKILL.md``'s YAML frontmatter is valid (no duplicate top-level keys,
+    no tab indentation or non-mapping lines, valid block-scalar and
+    quoted-scalar grammar, no unquoted ``: ``/``:\t`` or reserved YAML
+    indicator prefixes on scalar keys, no lists or non-string YAML literals on
+    scalar keys), its ``name`` matches the directory it lives in, and its
+    ``description`` is non-empty and at most ``MAX_SKILL_DESCRIPTION_BYTES``
+    (1,024 UTF-8 bytes, matching ``a2a/lib/persona/load.go``). It reads every
+    skill tree in ``MANIFEST_TREE_GLOBS``: the shipped trees and
+    ``.agents/skills``.
+``cluster-skill-kubeconfig``
+    Every instruction file under ``agents/cluster/skills/`` relies on the
+    cluster profile's pinned kubeconfig instead of instructing the agent to run
+    ``gcloud container clusters get-credentials`` or
+    ``gcloud container fleet memberships get-credentials`` (joining
+    backslash-continued lines; explicit prohibition phrases sitting directly
+    before ``gcloud`` outside code fences are allowed; pre-existing
+    exceptions are pinned in monotonic ratchet
+    ``LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS``).
 ``cron-asset``
     Every cron prompt sends the worker to an SOP that exists.
 ``cron-deliver``
@@ -83,16 +98,30 @@ Usage::
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import difflib
 import json
 import os
 import re
+import string
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 
 REPO = Path(__file__).resolve().parents[1]
+# skill_documents.py lives in deploy/docker rather than here.
+SKILL_DOCUMENTS_DIR = REPO / "deploy" / "docker"
+sys.path.insert(0, str(SKILL_DOCUMENTS_DIR))
+
+from skill_documents import SKILL_ROOT_GLOBS  # noqa: E402
+
+# The skill trees the skill-manifest rule reads: every shipped tree, plus the
+# repository's own skills, which do not ship but which coding agents choose by
+# the same `name` and `description` frontmatter.
+CONTRIBUTOR_SKILL_TREE = ".agents/skills"
+MANIFEST_TREE_GLOBS = (*SKILL_ROOT_GLOBS, CONTRIBUTOR_SKILL_TREE)
 
 # The profile source trees. `chat` is the Chat Agent (the `default` profile),
 # `cluster` is the per-cluster template the Platform Agent scaffolds at runtime,
@@ -291,6 +320,107 @@ CRON_PROMPT_ABS_PATH = re.compile(
     r"(?=[.,;:!?)\]]*(?:\Z|[\s'\"`]))"
 )
 
+FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
+# Maximum normalized UTF-8 byte length of a skill's frontmatter `description`.
+# Matches the 1,024-byte ceiling enforced by `a2a/lib/persona/load.go` and keeps
+# the session-start skill catalog bounded across profiles with 50+ skills.
+MAX_SKILL_DESCRIPTION_BYTES = 1024
+FRONTMATTER_TOP_KEY = re.compile(r"^([A-Za-z0-9_-]+)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$")
+# YAML 1.2 block scalar header: `|` or `>`, optional indentation indicator
+# (`1`-`9`) and chomping indicator (`-` or `+`) in either order, and optional
+# trailing `# comment` preceded by whitespace.
+YAML_BLOCK_SCALAR = re.compile(
+    r"^[>|](?:(?P<indent_a>[1-9])[-+]?|[-+](?P<indent_b>[1-9])?)?(?:[ \t]+#.*)?$"
+)
+# Characters that cannot begin a plain scalar in YAML 1.2 (flow indicators,
+# anchors/aliases, tags, block-scalar indicators, directives, reserved chars).
+YAML_UNSAFE_PLAIN_LEADING = frozenset(
+    {"{", "}", "[", "]", ",", "*", "&", "!", "|", ">", "%", "@", "`"}
+)
+# Block-structure indicators that cannot open a plain scalar when followed by
+# whitespace or end-of-line (`- item`, `? key`, `: val`).
+YAML_BLOCK_STRUCT_PREFIXES = frozenset({"-", "?", ":"})
+YAML_INLINE_COMMENT = re.compile(r"[ \t]+#.*$")
+# YAML 1.2 single-character double-quoted escapes (Production [42]–[61]).
+YAML_DOUBLE_QUOTE_ESCAPES: dict[str, str] = {
+    "0": "\0",
+    "a": "\a",
+    "b": "\b",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\v",
+    "f": "\f",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+# YAML 1.2 hexadecimal escape widths (`\xHH`, `\uHHHH`, `\UHHHHHHHH`) and valid
+# Unicode scalar bounds (excluding UTF-16 surrogates, which are invalid in YAML
+# 1.2 and UTF-8).
+YAML_HEX_ESCAPE_WIDTHS: Mapping[str, int] = MappingProxyType({"x": 2, "u": 4, "U": 8})
+UNICODE_MAX_CODEPOINT = 0x10FFFF
+UNICODE_SURROGATE_MIN = 0xD800
+UNICODE_SURROGATE_MAX = 0xDFFF
+YAML_NULL_LITERALS = frozenset({"null", "Null", "NULL", "~"})
+YAML_BOOL_LITERALS = frozenset({"true", "True", "TRUE", "false", "False", "FALSE"})
+YAML_NUMBER_LITERAL = re.compile(
+    r"^[+-]?(?:"
+    r"0[xX][0-9a-fA-F]+"
+    r"|0[oO][0-7]+"
+    r"|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    r"|\.[0-9]+(?:[eE][+-]?[0-9]+)?"
+    r"|\.(?:inf|Inf|INF|nan|NaN|NAN)"
+    r")$"
+)
+# Top-level frontmatter keys whose values must be plain/quoted/block strings
+# rather than YAML flow collections (e.g., `tags: [a, b]` or `metadata: {k: v}`).
+SCALAR_FRONTMATTER_KEYS = frozenset({"name", "description"})
+
+# Cluster Agent skills run with a kubeconfig pinned to their single cluster;
+# instructing the agent to fetch credentials contradicts that contract.
+CLUSTER_PROFILE = "cluster"
+# Pre-existing Cluster Agent skills on `main` that still carry runnable
+# `gcloud container ... get-credentials` commands, mapped to their exact current
+# violation counts. Pinned here so offline CI blocks any new or reintroduced
+# command across `agents/cluster/skills/` (including additions to pinned files)
+# while follow-up PRs remove the legacy commands under seeded-fleet eval
+# validation. Two-sided monotonic ratchet: adding a violation above the ceiling
+# fails CI, reducing violations below the ceiling requires lowering the ceiling,
+# and fixing all violations (or removing the file) fails CI until the stale
+# entry is removed.
+LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS: Mapping[str, int] = MappingProxyType(
+    {
+        "agents/cluster/skills/gke-load-bearing-change/SKILL.md": 1,
+        "agents/cluster/skills/gke-rightsizing-checks/SKILL.md": 1,
+        "agents/cluster/skills/gke-stall-detection/SKILL.md": 1,
+    }
+)
+# Match a single `gcloud ... container (clusters|fleet memberships) get-credentials`
+# invocation without crossing another `gcloud` token, inline code backticks, or
+# shell command separators (`;`, `|`, `&`).
+CLUSTER_GET_CREDENTIALS = re.compile(
+    r"\bgcloud\b(?:(?!\bgcloud\b)[^;\n`|&])*?\bcontainer\s+(?:clusters|fleet\s+memberships)\s+get-credentials\b"
+)
+CLUSTER_GET_CREDENTIALS_PROHIBITION = re.compile(
+    r"\b(?:do\s+not|don't|never|must\s+not|should\s+not|shouldn't|avoid)\s+"
+    r"(?:run|running|call|calling|use|using|invoke|invoking|execute|executing)"
+    r"\s+`*$",
+    re.IGNORECASE,
+)
+# Trailing unescaped shell line-continuation backslash with optional trailing
+# horizontal whitespace. Matches an odd run of backslashes at end of line so an
+# escaped literal `\\` does not falsely join the following line.
+SHELL_LINE_CONTINUATION = re.compile(r"(?<!\\)(?:\\\\)*(\\[ \t]*)$")
+MARKDOWN_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+
 
 def cron_prompt_refs(prompt: str) -> set[str]:
     """Every asset path a cron prompt names: profile-relative, or absolute under the platform home."""
@@ -303,23 +433,401 @@ def _cron_ref_resolves(ref: str, roster: Path) -> bool:
         return _resolves_in_home(ref[len(PLATFORM_PROFILE_HOME):], REPO / PLATFORM_HOME_ANCHOR)
     return _resolves_in_home(ref, roster)
 
-FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
-FRONTMATTER_NAME = re.compile(r"^name:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
-# `description:` may carry its value on the same line or as an indented block
-# beneath it -- prettier reflows the long ones into the second form, so a
-# same-line-only pattern reports the tidiest manifests as the broken ones.
-#
-# The block indicators are called out rather than left to `\S.*`, which matched
-# `>-` itself and so accepted `description: >-` with the folded body deleted --
-# the realistic slip, since most bundles here are in that form. An empty
-# description loads a skill the agent will never select.
-FRONTMATTER_DESCRIPTION = re.compile(
-    r"^description:[ \t]*"
-    r"(?:(?![>|][-+]?[ \t]*$)\S.*"
-    r"|[>|][-+]?[ \t]*\n(?:[ \t]+\S.*\n?)+"
-    r"|\n(?:[ \t]+\S.*\n?)+)",
-    re.MULTILINE,
-)
+
+def _parse_quoted_scalar(key: str, text: str) -> tuple[str | None, str | None]:
+    """Parse a YAML single- or double-quoted scalar with optional trailing comments.
+
+    Returns ``(parsed_value, error_message)``. Rejects unterminated quotes,
+    unknown YAML 1.2 escape sequences, and unexpected trailing tokens (such as
+    composite ``"a" "b"`` strings) while accepting valid double-quoted escapes,
+    doubled ``''`` escapes in single-quoted strings, and trailing ``# comment``
+    text.
+    """
+    quote = text[0]
+    chars: list[str] = []
+    idx = 1
+    closing_idx: int | None = None
+    if quote == '"':
+        while idx < len(text):
+            ch = text[idx]
+            if ch == "\\":
+                if idx + 1 >= len(text):
+                    return (
+                        None,
+                        f"frontmatter {key!r} has an unterminated double-quoted string",
+                    )
+                nxt = text[idx + 1]
+                if nxt == "\n":
+                    # YAML 1.2 escaped line break (`\` + newline + leading
+                    # indentation on the continuation line is folded away).
+                    idx += 2
+                    while idx < len(text) and text[idx] in (" ", "\t"):
+                        idx += 1
+                elif nxt in YAML_DOUBLE_QUOTE_ESCAPES:
+                    chars.append(YAML_DOUBLE_QUOTE_ESCAPES[nxt])
+                    idx += 2
+                elif nxt in YAML_HEX_ESCAPE_WIDTHS:
+                    hex_len = YAML_HEX_ESCAPE_WIDTHS[nxt]
+                    hex_digits = text[idx + 2 : idx + 2 + hex_len]
+                    if len(hex_digits) != hex_len or not all(
+                        c in string.hexdigits for c in hex_digits
+                    ):
+                        return (
+                            None,
+                            f"frontmatter {key!r} contains invalid '\\{nxt}' escape sequence",
+                        )
+                    codepoint = int(hex_digits, 16)
+                    if (
+                        codepoint > UNICODE_MAX_CODEPOINT
+                        or UNICODE_SURROGATE_MIN <= codepoint <= UNICODE_SURROGATE_MAX
+                    ):
+                        return (
+                            None,
+                            f"frontmatter {key!r} contains invalid '\\{nxt}' Unicode scalar escape",
+                        )
+                    chars.append(chr(codepoint))
+                    idx += 2 + hex_len
+                else:
+                    return (
+                        None,
+                        f"frontmatter {key!r} contains unknown escape sequence '\\{nxt}'",
+                    )
+            elif ch == '"':
+                closing_idx = idx
+                break
+            elif ch == "\n":
+                chars.append(" ")
+                idx += 1
+            else:
+                chars.append(ch)
+                idx += 1
+    else:
+        while idx < len(text):
+            ch = text[idx]
+            if ch == "'":
+                if idx + 1 < len(text) and text[idx + 1] == "'":
+                    chars.append("'")
+                    idx += 2
+                else:
+                    closing_idx = idx
+                    break
+            elif ch == "\n":
+                chars.append(" ")
+                idx += 1
+            else:
+                chars.append(ch)
+                idx += 1
+
+    if closing_idx is None:
+        kind = "double" if quote == '"' else "single"
+        return None, f"frontmatter {key!r} has an unterminated {kind}-quoted string"
+
+    rest = text[closing_idx + 1 :]
+    if rest:
+        rest_lines = rest.split("\n")
+        same_line = rest_lines[0]
+        if same_line.strip():
+            if not (same_line[0] in (" ", "\t") and same_line.lstrip(" \t").startswith("#")):
+                return (
+                    None,
+                    f"frontmatter {key!r} has unexpected trailing text after closing {quote!r}",
+                )
+        for trailing_line in rest_lines[1:]:
+            stripped = trailing_line.strip()
+            if stripped and not stripped.startswith("#"):
+                return (
+                    None,
+                    f"frontmatter {key!r} has unexpected trailing text after closing {quote!r}",
+                )
+
+    return "".join(chars), None
+
+
+def _check_plain_scalar(key: str, raw_lines: list[str]) -> tuple[str | None, str | None]:
+    """Validate a plain YAML scalar across one or more lines.
+
+    Returns ``(normalized_value, error_message)``.
+    """
+    content_lines: list[str] = []
+    saw_comment = False
+    for raw_line in raw_lines:
+        if raw_line.startswith("#"):
+            if content_lines:
+                saw_comment = True
+            continue
+        if saw_comment:
+            return (
+                None,
+                f"frontmatter {key!r} has continuation text after a '#' comment "
+                "(use a folded '>-' block or quote the value)",
+            )
+        comment_match = YAML_INLINE_COMMENT.search(raw_line)
+        if comment_match:
+            cleaned = raw_line[: comment_match.start()].rstrip(" \t")
+            saw_comment = True
+        else:
+            cleaned = raw_line.rstrip(" \t")
+        if cleaned:
+            content_lines.append(cleaned)
+
+    if not content_lines:
+        return None, None
+
+    first = content_lines[0]
+    if first[0] in YAML_UNSAFE_PLAIN_LEADING:
+        return (
+            None,
+            f"frontmatter {key!r} opens with unquoted {first[0]!r} "
+            "(quote the value or use a folded '>-' block)",
+        )
+    if first[0] in YAML_BLOCK_STRUCT_PREFIXES and (
+        len(first) == 1 or first[1] in (" ", "\t")
+    ):
+        if first[0] == "-":
+            return (
+                None,
+                f"frontmatter {key!r} must be a string, not a YAML list "
+                "(unquoted '- ')",
+            )
+        return (
+            None,
+            f"frontmatter {key!r} opens with unquoted {first[0]!r} "
+            "(quote the value or use a folded '>-' block)",
+        )
+
+    for line in content_lines:
+        if ": " in line:
+            return (
+                None,
+                f"frontmatter {key!r} contains an unquoted ': ' "
+                "(use a folded '>-' block or quote the value)",
+            )
+        if ":\t" in line:
+            return (
+                None,
+                f"frontmatter {key!r} contains an unquoted ':\\t' "
+                "(use a folded '>-' block or quote the value)",
+            )
+        if line.endswith(":"):
+            return (
+                None,
+                f"frontmatter {key!r} ends with an unquoted ':' "
+                "(use a folded '>-' block or quote the value)",
+            )
+
+    normalized = " ".join(content_lines)
+    if normalized in YAML_NULL_LITERALS:
+        return (
+            None,
+            f"frontmatter {key!r} must be a string, not YAML null (quote the value)",
+        )
+    if normalized in YAML_BOOL_LITERALS:
+        return (
+            None,
+            f"frontmatter {key!r} must be a string, not a YAML boolean (quote the value)",
+        )
+    if YAML_NUMBER_LITERAL.match(normalized):
+        return (
+            None,
+            f"frontmatter {key!r} must be a string, not a YAML number (quote the value)",
+        )
+
+    return normalized, None
+
+
+def _validate_frontmatter(
+    frontmatter: str,
+) -> tuple[list[str], str | None, bool, str | None, bool]:
+    """Validate YAML frontmatter with stdlib only.
+
+    Returns ``(errors, name, name_invalid, description, description_invalid)``.
+    Strict YAML parsers (PyYAML, Go yaml.v3) reject duplicate top-level keys,
+    tab indentation, non-mapping top-level lines, malformed quoted scalars,
+    unknown escapes, unquoted ``: ``/``:\t``/trailing ``:`` inside plain
+    scalars, non-string YAML literals (null/bool/number) on string keys,
+    unquoted scalars opening with YAML indicator characters or block-list
+    markers, and explicit block-scalar indentation mismatches. Scalar checks
+    are scoped to string keys (``SCALAR_FRONTMATTER_KEYS``) so valid YAML flow
+    collections such as ``tags: [gke]`` or ``metadata: {category: Containers}``
+    remain valid.
+    """
+    errors: list[str] = []
+    seen_keys: set[str] = set()
+    name_val: str | None = None
+    name_invalid = False
+    description: str | None = None
+    description_invalid = False
+    lines = frontmatter.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if not line.strip():
+            idx += 1
+            continue
+        if line[0] == "\t":
+            errors.append("frontmatter uses tab indentation (YAML requires spaces)")
+            idx += 1
+            continue
+        if line.lstrip(" ").startswith("#"):
+            idx += 1
+            continue
+        if line[0] == " ":
+            errors.append(
+                f"frontmatter has unexpected indented top-level line {line.strip()!r}"
+            )
+            idx += 1
+            continue
+        match = FRONTMATTER_TOP_KEY.match(line)
+        if match is None:
+            errors.append(f"frontmatter has invalid YAML line {line.strip()!r}")
+            idx += 1
+            continue
+        key = match.group(1)
+        raw_val = (match.group(2) or "").strip()
+        if key in seen_keys:
+            errors.append(f"frontmatter has duplicate key {key!r}")
+        seen_keys.add(key)
+
+        # Collect any indented continuation lines belonging to this key (plus
+        # zero-indented block sequence items when the key has an empty or
+        # comment-only inline value, which YAML allows under a mapping key).
+        cont_raw: list[str] = []
+        cont_lines: list[str] = []
+        idx += 1
+        while idx < len(lines) and (
+            not lines[idx].strip()
+            or lines[idx][0] in (" ", "\t")
+            or (
+                (raw_val == "" or raw_val.startswith("#"))
+                and lines[idx].startswith("-")
+                and (len(lines[idx]) == 1 or lines[idx][1] in (" ", "\t"))
+            )
+        ):
+            raw_cont = lines[idx]
+            stripped = raw_cont.strip()
+            if stripped:
+                cont_raw.append(raw_cont)
+                cont_lines.append(stripped)
+            idx += 1
+
+        block_match = (
+            YAML_BLOCK_SCALAR.match(raw_val)
+            if key in SCALAR_FRONTMATTER_KEYS
+            else None
+        )
+        if block_match is not None:
+            # Literal/folded block scalar: `: ` and leading indicators are legal
+            # literal text, and the header itself is not part of the value.
+            if not cont_raw:
+                continue
+            indent_str = block_match.group("indent_a") or block_match.group("indent_b")
+            if indent_str is not None:
+                min_indent = int(indent_str)
+            else:
+                min_indent = len(cont_raw[0]) - len(cont_raw[0].lstrip(" "))
+                if min_indent == 0:
+                    errors.append(
+                        f"frontmatter {key!r} uses tab indentation (YAML requires spaces)"
+                    )
+                    if key == "name":
+                        name_invalid = True
+                    elif key == "description":
+                        description_invalid = True
+                    continue
+            block_lines: list[str] = []
+            ended_by_comment = False
+            block_failed = False
+            for raw_cont in cont_raw:
+                leading_spaces = len(raw_cont) - len(raw_cont.lstrip(" "))
+                if leading_spaces < min_indent:
+                    if raw_cont[leading_spaces] == "\t":
+                        errors.append(
+                            f"frontmatter {key!r} uses tab indentation (YAML requires spaces)"
+                        )
+                        block_failed = True
+                        break
+                    if raw_cont.lstrip(" ").startswith("#"):
+                        ended_by_comment = True
+                        continue
+                    errors.append(
+                        f"frontmatter {key!r} block scalar line has fewer than "
+                        f"{min_indent} leading spaces"
+                    )
+                    block_failed = True
+                    break
+                if ended_by_comment:
+                    if raw_cont.lstrip(" \t").startswith("#"):
+                        continue
+                    errors.append(
+                        f"frontmatter {key!r} block scalar has content after a "
+                        "less-indented '#' comment"
+                    )
+                    block_failed = True
+                    break
+                block_lines.append(raw_cont.strip())
+            if block_failed:
+                if key == "name":
+                    name_invalid = True
+                elif key == "description":
+                    description_invalid = True
+            elif block_lines:
+                if key == "name":
+                    name_val = " ".join(block_lines)
+                elif key == "description":
+                    description = " ".join(block_lines)
+            continue
+
+        saw_tab_indent = any(
+            "\t" in raw_cont[: len(raw_cont) - len(raw_cont.lstrip(" \t"))]
+            and not raw_cont.lstrip(" \t").startswith("#")
+            for raw_cont in cont_raw
+        )
+        if saw_tab_indent:
+            errors.append(
+                f"frontmatter {key!r} uses tab indentation (YAML requires spaces)"
+            )
+            if key == "name":
+                name_invalid = True
+            elif key == "description":
+                description_invalid = True
+            continue
+
+        if key not in SCALAR_FRONTMATTER_KEYS:
+            continue
+
+        raw_lines = [raw_val, *cont_lines] if raw_val != "" else cont_lines
+        while raw_lines and raw_lines[0].startswith("#"):
+            raw_lines = raw_lines[1:]
+        if not raw_lines:
+            continue
+
+        if raw_lines[0][0] in ('"', "'"):
+            parsed, err = _parse_quoted_scalar(key, "\n".join(raw_lines))
+        else:
+            parsed, err = _check_plain_scalar(key, raw_lines)
+
+        if err is not None:
+            errors.append(err)
+            if key == "name":
+                name_invalid = True
+            elif key == "description":
+                description_invalid = True
+            continue
+
+        if key == "name":
+            if parsed is not None and not parsed.strip():
+                errors.append("frontmatter 'name' is empty")
+                name_invalid = True
+            else:
+                name_val = parsed
+        elif key == "description":
+            if parsed is not None and not parsed.strip():
+                errors.append("frontmatter 'description' is empty")
+                description_invalid = True
+            else:
+                description = parsed
+
+    return errors, name_val, name_invalid, description, description_invalid
 
 # The valid risk tiers a cron job can declare (SKILL-002).
 ALLOWED_CRON_RISK = frozenset({"low", "high"})
@@ -702,6 +1210,26 @@ def skill_directories() -> dict[str, dict[str, Path]]:
     return skills
 
 
+def manifest_skill_directories() -> dict[str, dict[str, Path]]:
+    """Every skill bundle the skill-manifest rule reads, grouped by its tree.
+
+    Wider than skill_directories(), which holds only the profile trees the
+    skill-ref rule resolves names in. Each tree is read one level deep, as
+    `a2a/lib/persona/load.go` reads a persona's skills, so a directory without
+    a SKILL.md is reported rather than skipped; that is why it does not use
+    skill_documents.skill_dirs(), which finds a skill at any depth.
+    """
+    skills: dict[str, dict[str, Path]] = {}
+    for pattern in MANIFEST_TREE_GLOBS:
+        for home in sorted(REPO.glob(pattern)):
+            if not home.is_dir():
+                continue
+            skills[home.relative_to(REPO).as_posix()] = {
+                child.name: child for child in sorted(home.iterdir()) if child.is_dir()
+            }
+    return skills
+
+
 def check_asset_paths(files: list[Path]) -> list[Finding]:
     findings = []
     for path in files:
@@ -775,22 +1303,25 @@ def check_skill_refs(
     return findings
 
 
-def check_skill_manifests(skills: dict[str, dict[str, Path]]) -> list[Finding]:
-    """Every bundle in every profile, including same-named siblings.
+def check_skill_manifests(
+    skills: dict[str, dict[str, Path]],
+) -> list[Finding]:
+    """Every bundle in every tree, including same-named siblings.
 
     The pairs matter: agents/platform/skills/gke-storage and
     agents/cluster/skills/gke-storage are different bundles that drift
     independently -- as of writing one carries a one-line description and the
     other a folded block -- so both have to be opened.
     """
-    findings = []
+    findings: list[Finding] = []
     for name, directory in (
         (name, directory)
-        for profile in sorted(skills)
-        for name, directory in sorted(skills[profile].items())
+        for tree in sorted(skills)
+        for name, directory in sorted(skills[tree].items())
     ):
         manifest = directory / "SKILL.md"
         rel = manifest.relative_to(REPO)
+        rel_str = rel.as_posix()
         if not manifest.is_file():
             findings.append(
                 Finding("skill-manifest", str(directory.relative_to(REPO)), "has no SKILL.md")
@@ -798,24 +1329,198 @@ def check_skill_manifests(skills: dict[str, dict[str, Path]]) -> list[Finding]:
             continue
         matter = FRONTMATTER.match(manifest.read_text(encoding="utf-8"))
         if matter is None:
-            findings.append(Finding("skill-manifest", str(rel), "has no YAML frontmatter"))
+            findings.append(Finding("skill-manifest", rel_str, "has no YAML frontmatter"))
             continue
-        declared = FRONTMATTER_NAME.search(matter.group(1))
-        if declared is None:
-            findings.append(Finding("skill-manifest", str(rel), "frontmatter has no 'name'"))
-        elif declared.group(1) != name:
+        (
+            yaml_errors,
+            declared_name,
+            name_invalid,
+            description,
+            description_invalid,
+        ) = _validate_frontmatter(matter.group(1))
+        for error in yaml_errors:
+            findings.append(Finding("skill-manifest", rel_str, error))
+        if declared_name is None and not name_invalid:
+            findings.append(Finding("skill-manifest", rel_str, "frontmatter has no 'name'"))
+        elif declared_name is not None and declared_name != name:
             findings.append(
                 Finding(
                     "skill-manifest",
-                    str(rel),
-                    f"frontmatter name is {declared.group(1)!r} but the "
+                    rel_str,
+                    f"frontmatter name is {declared_name!r} but the "
                     f"directory the agent loads it by is {name!r}",
                 )
             )
-        if FRONTMATTER_DESCRIPTION.search(matter.group(1)) is None:
+        if description is None and not description_invalid:
             findings.append(
-                Finding("skill-manifest", str(rel), "frontmatter has no 'description'")
+                Finding("skill-manifest", rel_str, "frontmatter has no 'description'")
             )
+        elif description is not None:
+            desc_bytes = len(description.encode("utf-8"))
+            if desc_bytes > MAX_SKILL_DESCRIPTION_BYTES:
+                findings.append(
+                    Finding(
+                        "skill-manifest",
+                        rel_str,
+                        f"frontmatter 'description' is {desc_bytes} "
+                        f"UTF-8 bytes (max {MAX_SKILL_DESCRIPTION_BYTES})",
+                    )
+                )
+    return findings
+
+
+def _iter_logical_lines(lines: list[str]) -> list[tuple[int, str, bool]]:
+    """Scan Markdown lines into ``(start_line, text, in_fence)`` logical lines.
+
+    Tracks CommonMark §4.5 fenced code blocks (ignoring inline ````cmd````
+    backtick spans) and joins backslash-continued lines (trailing unescaped
+    ``\\`` with optional horizontal whitespace) while keeping the 1-based line
+    number of the first physical line in each continuation. Pending
+    continuations are flushed before any fence boundary so a trailing ``\\`` at
+    the end of a code block cannot swallow the closing fence.
+    """
+    result: list[tuple[int, str, bool]] = []
+    fence_char: str | None = None
+    fence_len = 0
+    pending_parts: list[str] = []
+    pending_start = 0
+
+    def flush() -> None:
+        nonlocal pending_start
+        if pending_parts:
+            result.append((pending_start, "".join(pending_parts), fence_char is not None))
+            pending_parts.clear()
+            pending_start = 0
+
+    for number, line in enumerate(lines, 1):
+        fence_match = MARKDOWN_FENCE.match(line)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            tail = line[fence_match.end() :]
+            if fence_char is None:
+                # CommonMark §4.5: backtick code fence info strings cannot
+                # contain backticks; a line like ```cmd``` is an inline
+                # code span, not an opening fence.
+                if marker[0] != "`" or "`" not in tail:
+                    flush()
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+            elif (
+                marker[0] == fence_char
+                and len(marker) >= fence_len
+                and not tail.strip()
+            ):
+                flush()
+                fence_char = None
+                fence_len = 0
+                continue
+
+        cont_match = SHELL_LINE_CONTINUATION.search(line)
+        if cont_match is not None:
+            if not pending_parts:
+                pending_start = number
+            pending_parts.append(line[: cont_match.start(1)])
+            continue
+
+        if pending_parts:
+            pending_parts.append(line)
+            flush()
+        else:
+            result.append((number, line, fence_char is not None))
+
+    flush()
+    return result
+
+
+def check_cluster_skill_kubeconfig(
+    files: list[Path],
+    legacy_get_credentials: Mapping[str, int] | None = None,
+) -> list[Finding]:
+    """Every Cluster Agent skill relies on its pinned kubeconfig.
+
+    Cluster Agent skills run inside a profile whose kubeconfig is already pinned
+    to its target cluster. Instructing the agent to run
+    ``gcloud container clusters get-credentials`` or
+    ``gcloud container fleet memberships get-credentials`` contradicts that
+    contract. This checks every instruction file under ``agents/cluster/skills/``
+    -- not only the subset mirrored into ``agents/cluster/persona/skills/`` --
+    joining backslash-continued lines before matching. Explicit prohibition
+    phrases sitting directly before ``gcloud`` outside fenced code blocks are
+    allowed.
+    """
+    if legacy_get_credentials is None:
+        legacy_get_credentials = LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS
+    findings: list[Finding] = []
+    seen_cluster_files: set[str] = set()
+    for path in files:
+        if _profile_of(path) != CLUSTER_PROFILE or _skill_dir_of(path) is None:
+            continue
+        rel_str = path.relative_to(REPO).as_posix()
+        seen_cluster_files.add(rel_str)
+        file_findings: list[Finding] = []
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for number, logical_line, in_fence in _iter_logical_lines(lines):
+            for match in CLUSTER_GET_CREDENTIALS.finditer(logical_line):
+                if not in_fence and CLUSTER_GET_CREDENTIALS_PROHIBITION.search(
+                    logical_line[: match.start()]
+                ):
+                    continue
+                command = " ".join(match.group(0).split())
+                file_findings.append(
+                    Finding(
+                        "cluster-skill-kubeconfig",
+                        f"{rel_str}:{number}",
+                        f"instructs {command!r}; Cluster Agent skills already "
+                        "have a pinned kubeconfig (remove the command or state "
+                        "an explicit 'Do not run' rule)",
+                    )
+                )
+        ceiling = legacy_get_credentials.get(rel_str)
+        if ceiling is not None:
+            count = len(file_findings)
+            if count == 0:
+                findings.append(
+                    Finding(
+                        "cluster-skill-kubeconfig",
+                        rel_str,
+                        "is listed in LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS but "
+                        "has no 'get-credentials' violation; remove it from "
+                        "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS",
+                    )
+                )
+            elif count > ceiling:
+                findings.append(
+                    Finding(
+                        "cluster-skill-kubeconfig",
+                        rel_str,
+                        f"has {count} 'get-credentials' violations "
+                        f"(LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS ceiling {ceiling}); "
+                        "remove the added command(s)",
+                    )
+                )
+            elif count < ceiling:
+                findings.append(
+                    Finding(
+                        "cluster-skill-kubeconfig",
+                        rel_str,
+                        f"has {count} 'get-credentials' violation(s) "
+                        f"(LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS ceiling {ceiling}); "
+                        "lower its ceiling in LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS",
+                    )
+                )
+        else:
+            findings.extend(file_findings)
+    for stale in sorted(set(legacy_get_credentials) - seen_cluster_files):
+        findings.append(
+            Finding(
+                "cluster-skill-kubeconfig",
+                stale,
+                "is listed in LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS but does not "
+                "match any instruction file under agents/cluster/skills/; remove "
+                "it from LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS",
+            )
+        )
     return findings
 
 
@@ -1069,10 +1774,12 @@ def main(argv: list[str] | None = None) -> int:
 
     files = instruction_files()
     skills = skill_directories()
+    manifests = manifest_skill_directories()
     findings = (
         check_asset_paths(files)
         + check_skill_refs(files, skills)
-        + check_skill_manifests(skills)
+        + check_skill_manifests(manifests)
+        + check_cluster_skill_kubeconfig(files)
         + check_cron_assets()
         + check_cron_delivery()
         + check_cron_risk()
@@ -1105,6 +1812,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Prompt assets OK: {len(files)} instruction files, "
         f"{sum(len(b) for b in skills.values())} skill bundles "
         f"({', '.join(f'{p} {len(b)}' for p, b in sorted(skills.items()))}), "
+        f"{sum(len(b) for b in manifests.values())} skill manifests in "
+        f"{len(manifests)} trees, "
         f"{sum(len(jobs) for _, jobs in rosters)} cron jobs in {len(rosters)} "
         "rosters, all references resolve."
     )

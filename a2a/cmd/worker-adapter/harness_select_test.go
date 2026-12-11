@@ -14,8 +14,10 @@ import (
 // TestTheHarnessSelectorReadsOneNameForBothWorkerKinds: A2A_HARNESS picks the
 // harness for a session pod and a profile worker alike. PROFILE_HARNESS, its
 // older name, counts only on a profile worker and only when A2A_HARNESS is
-// unset. Unset is Claude Code. A value the worker can't run is an error that
-// names it, never Claude Code in its place.
+// unset. Unset is core-agent, the harness the worker image carries; claude-
+// code, the prototype harness removed from it (#6707), is refused.
+// A value the worker can't run is an error that names it, never another
+// harness in its place.
 func TestTheHarnessSelectorReadsOneNameForBothWorkerKinds(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -23,12 +25,14 @@ func TestTheHarnessSelectorReadsOneNameForBothWorkerKinds(t *testing.T) {
 		want    persona.Harness
 		wantErr string
 	}{
-		{"unset", nil, persona.ClaudeCode, ""},
-		{"claude on a session pod", map[string]string{lib.EnvHarness: "claude-code"}, persona.ClaudeCode, ""},
-		{"claude on a profile worker", map[string]string{lib.EnvHarness: "claude-code", lib.EnvProfileWorker: "true"}, persona.ClaudeCode, ""},
-		{"the older name on a profile worker", map[string]string{lib.EnvProfileHarness: "claude-code", lib.EnvProfileWorker: "true"}, persona.ClaudeCode, ""},
-		{"the older name on a session pod is not read", map[string]string{lib.EnvProfileHarness: "nonsense"}, persona.ClaudeCode, ""},
-		{"the new name wins over the older", map[string]string{lib.EnvHarness: "claude-code", lib.EnvProfileHarness: "nonsense", lib.EnvProfileWorker: "true"}, persona.ClaudeCode, ""},
+		{"unset is core-agent", nil, persona.CoreAgent, ""},
+		{"claude on a session pod", map[string]string{lib.EnvHarness: "claude-code"}, "", "the claude-code harness was removed"},
+		{"claude on a profile worker", map[string]string{lib.EnvHarness: "claude-code", lib.EnvProfileWorker: "true"}, "", "the claude-code harness was removed"},
+		{"the older name on a profile worker", map[string]string{lib.EnvProfileHarness: "claude-code", lib.EnvProfileWorker: "true"}, "", "the claude-code harness was removed"},
+		{"the older name on a session pod is not read", map[string]string{lib.EnvProfileHarness: "antigravity"}, persona.CoreAgent, ""},
+		{"the new name wins over the older", map[string]string{lib.EnvHarness: "claude-code", lib.EnvProfileHarness: "antigravity", lib.EnvProfileWorker: "true"}, "", "the claude-code harness was removed"},
+		{"a whole-argv override doesn't bring claude back", map[string]string{lib.EnvHarness: "claude-code", "A2A_HARNESS_CMD": "stub"}, "", "the claude-code harness was removed"},
+		{"a whole-argv override doesn't change the harness", map[string]string{"A2A_HARNESS_CMD": "stub"}, persona.CoreAgent, ""},
 		{"antigravity without the isolation waiver", map[string]string{lib.EnvHarness: "antigravity", "A2A_HARNESS_PATH": "/bin/agy"}, "", `harness "antigravity" runs without its isolation until #6710`},
 		{"antigravity through the older name without the waiver", map[string]string{lib.EnvProfileHarness: "antigravity", lib.EnvProfileWorker: "true", "A2A_HARNESS_PATH": "/bin/agy"}, "", `harness "antigravity" runs without its isolation until #6710`},
 		{"the waiver is the literal allow", map[string]string{lib.EnvHarness: "antigravity", lib.EnvHarnessUnisolated: "true", "A2A_HARNESS_PATH": "/bin/agy"}, "", `A2A_HARNESS_UNISOLATED=allow`},
@@ -36,12 +40,12 @@ func TestTheHarnessSelectorReadsOneNameForBothWorkerKinds(t *testing.T) {
 		{"antigravity with the waiver", map[string]string{lib.EnvHarness: "antigravity", lib.EnvHarnessUnisolated: "allow", "A2A_HARNESS_PATH": "/bin/agy"}, persona.Antigravity, ""},
 		{"antigravity with the waiver and a whole-argv override", map[string]string{lib.EnvHarness: "antigravity", lib.EnvHarnessUnisolated: "allow", "A2A_HARNESS_CMD": "stub"}, persona.Antigravity, ""},
 		{"antigravity with no path", map[string]string{lib.EnvHarness: "antigravity", lib.EnvHarnessUnisolated: "allow"}, "", `harness "antigravity" has no default path in this image; set A2A_HARNESS_PATH`},
-		{"core-agent without the isolation waiver", map[string]string{lib.EnvHarness: "core-agent"}, "", `harness "core-agent" runs without its isolation until #6710`},
-		{"core-agent through the older name without the waiver", map[string]string{lib.EnvProfileHarness: "core-agent", lib.EnvProfileWorker: "true"}, "", `harness "core-agent" runs without its isolation until #6710`},
-		{"core-agent's waiver is the literal allow", map[string]string{lib.EnvHarness: "core-agent", lib.EnvHarnessUnisolated: "true"}, "", `A2A_HARNESS_UNISOLATED=allow`},
-		{"core-agent's waiver's case matters", map[string]string{lib.EnvHarness: "core-agent", lib.EnvHarnessUnisolated: "Allow"}, "", `A2A_HARNESS_UNISOLATED=allow`},
-		{"core-agent with the waiver, on the image's path", map[string]string{lib.EnvHarness: "core-agent", lib.EnvHarnessUnisolated: "allow"}, persona.CoreAgent, ""},
-		{"the waiver doesn't change Claude Code", map[string]string{lib.EnvHarnessUnisolated: "allow"}, persona.ClaudeCode, ""},
+		{"core-agent without the waiver: no waiver needed", map[string]string{lib.EnvHarness: "core-agent"}, persona.CoreAgent, ""},
+		{"core-agent through the older name", map[string]string{lib.EnvProfileHarness: "core-agent", lib.EnvProfileWorker: "true"}, persona.CoreAgent, ""},
+		{"core-agent with the waiver empty, as the operator renders it", map[string]string{lib.EnvHarness: "core-agent", lib.EnvHarnessUnisolated: ""}, persona.CoreAgent, ""},
+		{"core-agent with the waiver set", map[string]string{lib.EnvHarness: "core-agent", lib.EnvHarnessUnisolated: "allow"}, persona.CoreAgent, ""},
+		{"no harness named is core-agent", map[string]string{}, persona.CoreAgent, ""},
+		{"the waiver alone is core-agent", map[string]string{lib.EnvHarnessUnisolated: "allow"}, persona.CoreAgent, ""},
 		{"a typo", map[string]string{lib.EnvHarness: "claude"}, "", `unknown harness "claude"`},
 		{"case matters", map[string]string{lib.EnvHarness: "Claude-Code"}, "", `unknown harness "Claude-Code"`},
 		{"no trimming before", map[string]string{lib.EnvHarness: " claude-code"}, "", `unknown harness " claude-code"`},
@@ -64,7 +68,7 @@ func TestTheHarnessSelectorReadsOneNameForBothWorkerKinds(t *testing.T) {
 			if h != c.want || driver.Harness() != c.want {
 				t.Errorf("harness %q, driver %q; want %q", h, driver.Harness(), c.want)
 			}
-			want := harnessBuilder(claudeBuilder{})
+			var want harnessBuilder
 			switch c.want {
 			case persona.Antigravity:
 				want = agyBuilder{}
@@ -93,34 +97,22 @@ func TestAWorkerWhoseHarnessItCantRunRefusesToStart(t *testing.T) {
 		t.Error("configFromEnv accepted an unknown harness")
 	}
 
-	t.Setenv(lib.EnvHarness, "")
-	// configFromEnv installs the builder the rest of main reads.
 	was := activeHarness
 	t.Cleanup(func() { activeHarness = was })
-	activeHarness = nil
-	cfg, ok := configFromEnv(log)
-	if !ok {
-		t.Fatal("configFromEnv refused the default harness")
-	}
-	if cfg.Driver == nil || cfg.Driver.Harness() != persona.ClaudeCode {
-		t.Errorf("driver %v, want Claude Code's", cfg.Driver)
-	}
-	if _, ok := activeHarness.(claudeBuilder); !ok {
-		t.Errorf("activeHarness %T after configFromEnv, want claudeBuilder", activeHarness)
+	t.Setenv(lib.EnvHarness, "claude-code")
+	if _, ok := configFromEnv(log); ok {
+		t.Errorf("configFromEnv started with %s=claude-code; the worker image no longer carries it", lib.EnvHarness)
 	}
 }
 
-// TestAHarnessWithoutABuilderIsRefused: a harness that has a driver but no
-// argv builder is an error, not Claude Code's argv and env. Each harness the
-// worker knows has its own.
+// TestAHarnessWithoutABuilderIsRefused: a harness the worker can't build an
+// argv for is an error, never another harness's argv and env. claude-code has
+// none: its builder is dormant (#6707).
 func TestAHarnessWithoutABuilderIsRefused(t *testing.T) {
-	if b, err := builderFor(persona.ClaudeCode); err != nil || b == nil {
-		t.Fatalf("builderFor(claude-code) = %v, %v", b, err)
-	}
 	if b, err := builderFor(persona.Antigravity); err != nil || b != (agyBuilder{}) {
 		t.Fatalf("builderFor(antigravity) = %v, %v", b, err)
 	}
-	for _, h := range []persona.Harness{"", "nonsense"} {
+	for _, h := range []persona.Harness{"", persona.ClaudeCode, "nonsense"} {
 		if b, err := builderFor(h); err == nil || b != nil {
 			t.Errorf("builderFor(%q) = %v, %v; want an error and no builder", h, b, err)
 		}

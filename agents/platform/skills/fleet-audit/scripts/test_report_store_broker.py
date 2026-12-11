@@ -70,6 +70,15 @@ class FakeBroker:
         # False: a broker from before run-start records (#6812), which
         # answers their route 404 `not_found` as for any route it lacks.
         self.run_starts = True
+        # Declared-intent records by (audit, key), then run id (#7950).
+        self.declared: dict = {}
+        # False: a broker from before the state and report records (#5619),
+        # which answers their routes 404 `not_found`.
+        self.run_records = True
+        # (audit, key) -> the writer stamp GET latest answers in REPORT_WRITER_HEADER.
+        self.latest_writers: dict[tuple[str, str], str] = {}
+        # (audit, key, stamp) -> the writer stamp GET runs/<stamp> answers.
+        self.run_writers: dict[tuple[str, str, str], str] = {}
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -95,6 +104,9 @@ class FakeBroker:
                     return
                 status, payload = broker.answer(self.command, self.path, body)
                 self.send_response(status)
+                writer = broker.latest_writer_for(self.command, self.path) if status == 200 else None
+                if writer:
+                    self.send_header(report_status.REPORT_WRITER_HEADER, writer)
                 data = b"" if payload is None else (payload if isinstance(payload, bytes) else json.dumps(payload).encode())
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -111,6 +123,14 @@ class FakeBroker:
         self.server.shutdown()
         self.server.server_close()
 
+    def latest_writer_for(self, method: str, path: str) -> str | None:
+        parts = path[len(PREFIX) + 1:].split("/")
+        if method == "GET" and len(parts) == 3 and parts[2] == "latest":
+            return self.latest_writers.get((parts[0], parts[1]))
+        if method == "GET" and len(parts) == 4 and parts[2] == "runs":
+            return self.run_writers.get((parts[0], parts[1], parts[3]))
+        return None
+
     def stream(self, audit: str, key: str) -> dict:
         return self.streams.setdefault((audit, key), {"latest": None, "runs": {}})
 
@@ -123,7 +143,8 @@ class FakeBroker:
                  "newest_run": max(s["runs"]) if s["runs"] else None, "latest_finished_at": None,
                  **({"last_run_start": report_status.newest_run_start(
                      [json.loads(b) for b in s["starts"].values()])} if s.get("starts") else {})}
-                for (audit, key), s in sorted(self.streams.items()) if s["runs"] or s["latest"]
+                for (audit, key), s in sorted(self.streams.items())
+                if audit != "_records" and (s["runs"] or s["latest"])
             ]
             return 200, rows
         parts = path[len(PREFIX) + 1:].split("/")
@@ -148,6 +169,34 @@ class FakeBroker:
                 return 204, None
         if rest == ["runs"] and method == "GET":
             return 200, sorted((store or {"runs": {}})["runs"], reverse=True)
+        if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.DECLARED_PREFIX):
+            # As the broker: an empty PUT computes the record once and answers
+            # it (a stored one as it is); a body is refused. No store needed.
+            run_id = rest[1][len(report_status.DECLARED_PREFIX):]
+            kept = self.declared.setdefault((audit, key), {})
+            if method == "GET":
+                data = kept.get(run_id)
+                return (200, data) if data is not None else (404, {"error": "not found"})
+            if method == "PUT":
+                if body:
+                    return 400, {"code": "DECLARED_INTENT_BODY_REFUSED"}
+                if run_id not in kept:
+                    kept[run_id] = {"run_id": run_id, "repo": REPO, "searched": [f"{REPO}@{'a' * 40}"],
+                                    "declarations": [], "computed_by": "broker"}
+                return 200, kept[run_id]
+        if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_RECORD_PREFIXES):
+            if not self.run_records:
+                return 404, {"status": "not_found"}
+            records = self.streams.setdefault(("_records", audit), {}).setdefault(key, {})
+            if method == "GET":
+                data = records.get(rest[1])
+                return (200, data) if data is not None else (404, {"error": "not found"})
+            if method == "PUT":
+                # As the listener: written once, kept outside the stream's store.
+                if rest[1] in records:
+                    return (204, None) if records[rest[1]] == body else (409, {"error": "written already"})
+                records[rest[1]] = body
+                return 204, None
         if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_START_PREFIX):
             if not self.run_starts:
                 return 404, {"status": "not_found"}
@@ -298,6 +347,10 @@ class TestTheHttpStore(BrokerTestCase):
             self.assertIn(report_status.TASK_CREDENTIAL_HEADER, report_status.task_credential_headers(f"{PREFIX}/a/b/latest"))
             task.write_text(targeted)
             self.assertIn(report_status.TASK_CREDENTIAL_HEADER, report_status.task_credential_headers("/v1/exec"))
+            # A repository-read credential reaches the version-control read
+            # verbs alone, so it never goes out from here.
+            task.write_text(_jwt({"nats": {"repo_read": True}}))
+            self.assertEqual({}, report_status.task_credential_headers(f"{PREFIX}/a/b/latest"))
             task.write_text("not a jwt!")
             with self.assertRaises(report_status.ReportStoreUnavailable):
                 report_status.task_credential_headers(f"{PREFIX}/a/b/latest")
@@ -485,6 +538,174 @@ class TestRunStartRecords(BrokerTestCase):
         self.assertEqual("task-new", report_status.unfinished_run_of(self.store(), AUDIT, REPO)["run_id"])
 
 
+class TestDeclaredRecords(BrokerTestCase):
+    """A run's declared-intent record (#7950) through the broker: asked for once with no body, computed there, no store needed."""
+
+    def test_the_run_asks_once_with_no_body_and_reads_the_record_back(self):
+        store = self.store()
+        answer = json.loads(store.request_declared(AUDIT, REPO, "task-1"))
+        self.assertEqual(("task-1", "broker"), (answer["run_id"], answer["computed_by"]))
+        puts = [c for c in self.broker.requests if c["method"] == "PUT"]
+        self.assertEqual([f"{PREFIX}/{AUDIT}/{KEY}/runs/declared-task-1"], [c["path"] for c in puts])
+        self.assertEqual([b""], [c["body"] for c in puts])
+        self.assertEqual(answer, json.loads(store.read_declared(AUDIT, REPO, "task-1")))
+        self.assertIsNone(store.read_declared(AUDIT, REPO, "task-2"))
+        # Asking again answers the stored record; no stream store is made.
+        self.assertEqual(answer, json.loads(store.request_declared(AUDIT, REPO, "task-1")))
+        self.assertNotIn((AUDIT, KEY), self.broker.streams)
+
+    def test_a_run_id_that_is_no_label_is_refused_before_any_request(self):
+        self.broker.requests.clear()
+        for bad in ("Task-1", "../latest", "", "a" * 64):
+            with self.subTest(run_id=bad), self.assertRaises(ValueError):
+                self.store().read_declared(AUDIT, REPO, bad)
+            with self.subTest(run_id=bad, ask=True), self.assertRaises(ValueError):
+                self.store().request_declared(AUDIT, REPO, bad)
+        self.assertEqual([], self.broker.requests)
+
+
+class TestRunRecords(BrokerTestCase):
+    """A run's state and report records (#5619): read, written once, and the current one resolved."""
+
+    STREAM = "upgrade-retrospective"
+
+    def record(self, run: str, **extra) -> bytes:
+        return json.dumps({"version": 1, "run_id": run, **extra}, sort_keys=True).encode()
+
+    def test_a_record_round_trips_and_is_written_once(self):
+        store = self.store()
+        for prefix in report_status.RUN_RECORD_PREFIXES:
+            with self.subTest(prefix=prefix):
+                body = self.record("task-1")
+                self.assertIsNone(store.read_run_record(prefix, self.STREAM, REPO, "task-1"))
+                store.write_run_record(prefix, self.STREAM, REPO, "task-1", body)
+                store.write_run_record(prefix, self.STREAM, REPO, "task-1", body)
+                self.assertEqual(body, store.read_run_record(prefix, self.STREAM, REPO, "task-1"))
+                with self.assertRaises(report_status.ReportStoreError):
+                    store.write_run_record(prefix, self.STREAM, REPO, "task-1", self.record("task-1", other=True))
+        self.assertIn(("PUT", f"{PREFIX}/{self.STREAM}/{KEY}/runs/state-task-1"), self.broker.calls("PUT"))
+
+    def test_a_bad_prefix_or_run_id_is_refused_before_any_request(self):
+        store = self.store()
+        for prefix, run in (("declared-", "task-1"), ("state-", "Task-1"), ("state-", "../x"), ("report-", "")):
+            with self.subTest(prefix=prefix, run=run), self.assertRaises(ValueError):
+                store.read_run_record(prefix, self.STREAM, REPO, run)
+        self.assertEqual([], self.broker.calls())
+
+    def publish(self, minute: int, task: str | None, latest: bool = True) -> None:
+        """A ring entry of this stream, stamped as the broker stamps a profile task's (None: the shell's)."""
+        stamp = stamp_name(NOW + timedelta(minutes=minute))[: -len(".json")]
+        stream = self.broker.stream(self.STREAM, KEY)
+        stream["runs"][stamp] = self.envelope(minute)
+        writer = f"builtin-schedule:{self.STREAM}:{task}" if task else "shell"
+        self.broker.run_writers[(self.STREAM, KEY, stamp)] = writer
+        if latest:
+            stream["latest"] = stream["runs"][stamp]
+            self.broker.latest_writers[(self.STREAM, KEY)] = writer
+
+    def current(self):
+        return report_status.current_run_record(self.store(), report_status.STATE_RECORD_PREFIX, self.STREAM, REPO)
+
+    def save(self, run: str):
+        self.store().write_run_record(report_status.STATE_RECORD_PREFIX, self.STREAM, REPO, run, self.record(run))
+
+    def test_the_current_record_is_the_one_of_the_run_latest_came_from(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        # task-2 saved a state and died before finish: no ring entry, so latest is still task-1's.
+        self.save("task-2")
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+
+    def test_latests_record_answers_without_listing_or_reading_the_ring(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.broker.requests.clear()
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+        self.assertEqual(
+            [("GET", f"{PREFIX}/{self.STREAM}/{KEY}/latest"), ("GET", f"{PREFIX}/{self.STREAM}/{KEY}/runs/state-task-1")],
+            self.broker.calls(),
+        )
+
+    def test_a_published_run_whose_save_failed_is_passed_over_for_the_one_before(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.publish(2, "task-2")  # its save was refused; finish still moved latest
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+
+    def test_the_seed_stands_in_until_a_run_of_this_stream_saves_a_record(self):
+        self.assertIsNone(self.current())
+        self.save(report_status.SEED_RUN)
+        self.assertEqual(("seed", self.record("seed")), self.current())
+        for name, task in (("a shell run", None), ("another stream's stamp is not this stream's", None)):
+            with self.subTest(name):
+                self.publish(1, task)
+                self.assertEqual(("seed", self.record("seed")), self.current())
+        # A run of this stream that saved nothing: the seed still stands in.
+        self.publish(2, "task-9")
+        self.assertEqual(("seed", self.record("seed")), self.current())
+
+    def test_runs_that_published_with_no_record_and_no_seed_fail_closed(self):
+        self.publish(1, "task-1")
+        with self.assertRaises(report_status.ReportStoreError):
+            self.current()
+
+    def test_a_shell_run_alone_is_still_a_first_run(self):
+        self.publish(1, None)
+        self.assertIsNone(self.current())
+
+    def test_a_broker_without_the_routes_fails_closed(self):
+        # A broker older than the records answers their routes 404 `not_found`:
+        # a store that can't be used now, never a first run with no state.
+        self.broker.run_records = False
+        store = self.store()
+        with self.assertRaises(report_status.ReportStoreUnavailable):
+            store.write_run_record(report_status.STATE_RECORD_PREFIX, self.STREAM, REPO, "task-1", self.record("task-1"))
+        with self.assertRaises(report_status.ReportStoreUnavailable):
+            report_status.current_run_record(store, report_status.STATE_RECORD_PREFIX, self.STREAM, REPO)
+
+    def test_the_trigger_stream_is_the_schedules_own(self):
+        token = self.tmp / "task-token"
+        cases = (
+            ("a canary's schedule", {"trigger": {"origin": "builtin", "name": "schedule/upgrade-retrospective-canary"}}, "upgrade-retrospective-canary"),
+            ("the live schedule", {"trigger": {"origin": "builtin", "name": "schedule/upgrade-retrospective"}}, "upgrade-retrospective"),
+            ("a user schedule", {"trigger": {"origin": "user", "name": "schedule/upgrade-retrospective"}}, None),
+            ("not a schedule", {"trigger": {"origin": "builtin", "name": "stall-watch/x"}}, None),
+            ("a malformed stream", {"trigger": {"origin": "builtin", "name": "schedule/Bad_Name"}}, None),
+            ("no trigger", {"profile": "fleet-audit"}, None),
+        )
+        for name, nats, stream in cases:
+            with self.subTest(name), patch.dict(os.environ, {report_status.TASK_TOKEN_FILE_ENV: str(token)}):
+                token.write_text(_jwt({"nats": nats}))
+                self.assertEqual(stream, report_status.task_trigger_stream())
+        with patch.dict(os.environ, {report_status.TASK_TOKEN_FILE_ENV: ""}):
+            self.assertIsNone(report_status.task_trigger_stream())
+
+    def test_the_copies_match_the_listener_and_the_broker(self):
+        import ast
+
+        scripts = Path(__file__).resolve().parents[3] / "scripts"
+        constants = {}
+        for name in ("audit_report_store.py", "credential_proxy.py"):
+            tree = ast.parse((scripts / name).read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    try:
+                        constants[(name, node.targets[0].id)] = ast.literal_eval(node.value)
+                    except ValueError:
+                        continue
+        listener, broker = "audit_report_store.py", "credential_proxy.py"
+        self.assertEqual(constants[(listener, "STATE_PREFIX")], report_status.STATE_RECORD_PREFIX)
+        self.assertEqual(constants[(listener, "REPORT_RECORD_PREFIX")], report_status.REPORT_RECORD_PREFIX)
+        self.assertEqual(constants[(broker, "REPORT_SEED_RUN")], report_status.SEED_RUN)
+        self.assertEqual(constants[(broker, "REPORT_WRITER_HEADER")], report_status.REPORT_WRITER_HEADER)
+        self.assertEqual(constants[(broker, "REPORT_WRITER_BUILTIN")], report_status.REPORT_WRITER_BUILTIN)
+        listener_text = (scripts / listener).read_text(encoding="utf-8")
+        self.assertIn(f"\nSTATE_MAX_BYTES = 1 << 20\n", listener_text)
+        self.assertIn(f"\nREPORT_RECORD_MAX_BYTES = 1 << 20\n", listener_text)
+        self.assertEqual(1 << 20, report_status.STATE_MAX_BYTES)
+        self.assertEqual(1 << 20, report_status.REPORT_RECORD_MAX_BYTES)
+
+
 class TestSelection(BrokerTestCase):
     def test_broker_only_with_the_switch(self):
         store, line = report_status.select_report_store()
@@ -573,6 +794,19 @@ class TestWriteSemantics(BrokerTestCase):
             result = audit_report.write_report(AUDIT, json.loads(self.envelope(n)), NOW + timedelta(minutes=n), **kwargs)
         self.err = err.getvalue()
         return result
+
+    def test_the_shells_audits_still_write_through_the_broker_and_only_the_retrospective_keeps_files(self):
+        # The shell sandbox: FLEET_AUDIT_REPORT_STORE=broker and no task
+        # credential (BrokerTestCase's environment). #7647 sends its audits'
+        # reports to the broker store; the retrospective's state records
+        # (#5619) are profile work's alone, so its state stays in its files.
+        import upgrade_retrospective
+
+        self.assertEqual("", os.environ[report_status.TASK_TOKEN_FILE_ENV])
+        self.assertTrue(self.write())
+        self.assertIn(("PUT", f"{PREFIX}/{AUDIT}/{KEY}/latest"), self.broker.calls("PUT"))
+        self.assertIsInstance(report_status.report_store(None), report_status.BrokerReportStore)
+        self.assertIsNone(upgrade_retrospective.broker_state())
 
     def test_the_ring_entry_then_latest_as_its_byte_copy(self):
         self.assertTrue(self.write())

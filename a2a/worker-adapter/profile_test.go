@@ -22,6 +22,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
@@ -34,7 +35,7 @@ const (
 	// as busy is re-offered after the pause until the bound runs out.
 	reofferPause = 50 * time.Millisecond
 	reofferBound = 5 * time.Second
-	// busyWindowHold is how long TestEachTaskGetsItsOwnConfigAndAFreshHarness
+	// busyWindowHold is how long TestEachTaskStartsAFreshHarness
 	// holds the first after-task reset, so the second offer is declined as
 	// busy and re-offered on every run.
 	busyWindowHold = 500 * time.Millisecond
@@ -82,6 +83,13 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 
 func (d *fakeDispatcher) send(m lib.DispatchMessage) {
 	d.t.Helper()
+	// A confirm carries a task credential, as a dispatcher with a key sends
+	// it: the worker runs nothing for a confirm with none. The test bus has
+	// no auth callout, so any credential opens the task connection there. A
+	// test of a confirm with no credential publishes it raw.
+	if m.Type == lib.DispatchConfirm && m.TaskCredential == "" {
+		m.TaskCredential = "task-credential-for-tests"
+	}
 	data, err := json.Marshal(m)
 	if err != nil {
 		d.t.Fatal(err)
@@ -143,14 +151,22 @@ func (d *fakeDispatcher) offerAccepted(task string, env *lib.Envelope, acceptSec
 // worker reads it from the offer.
 func profileSubmission(t *testing.T, task, text string, params map[string]string) *lib.Envelope {
 	t.Helper()
-	parts := []lib.Part{{Kind: "text", Text: text}}
+	var extra []lib.Part
 	if params != nil {
 		p, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: params})
 		if err != nil {
 			t.Fatal(err)
 		}
-		parts = append(parts, p)
+		extra = append(extra, p)
 	}
+	return profileSubmissionWithParts(t, task, text, extra...)
+}
+
+// profileSubmissionWithParts is profileSubmission's envelope with extra parts
+// after the text.
+func profileSubmissionWithParts(t *testing.T, task, text string, extra ...lib.Part) *lib.Envelope {
+	t.Helper()
+	parts := append([]lib.Part{{Kind: "text", Text: text}}, extra...)
 	payload, err := json.Marshal(lib.Message{Role: "user", Parts: parts, MessageID: "msg-" + task, TaskID: task, ContextID: "ctx-" + task})
 	if err != nil {
 		t.Fatal(err)
@@ -249,10 +265,10 @@ func TestAProfileWorkerRunsADispatchedTask(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-1"}'
+echo '{"type":"init","session":"pw-1","model":"m"}'
 read first || exit 1
 sleep 1.5
-printf '{"type":"result","subtype":"success","result":"cluster=%s"}\n' "$PROFILE_TASK_CLUSTER"
+printf '{"type":"result","text":"cluster=%s"}\n' "$PROFILE_TASK_CLUSTER"
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -330,7 +346,7 @@ func TestAnAbandonedTaskPublishesNoTerminal(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-2"}'
+echo '{"type":"init","session":"pw-2","model":"m"}'
 read first || exit 1
 sleep 30
 `)
@@ -368,9 +384,9 @@ func TestAnAbandonedTaskPublishesNothingWhileItDrains(t *testing.T) {
 	mark := detachedChildMark(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-drain"}'
+echo '{"type":"init","session":"pw-drain","model":"m"}'
 read first || exit 1
-perl -e '$|=1; setpgrp(0,0); open(my $m, ">", $ENV{PGRP_MARK}) and close($m); sleep 1; print qq({"type":"assistant","message":{"content":[{"type":"text","text":"late-text"}]}}\n); sleep 4' &
+perl -e '$|=1; setpgrp(0,0); open(my $m, ">", $ENV{PGRP_MARK}) and close($m); sleep 1; print qq({"type":"text","text":"late-text"}\n); sleep 4' &
 sleep 30
 `)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -413,7 +429,8 @@ func TestAOneShotWorkerEndsAfterItsTask(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s-stub","model":"m"}'
+echo '{"type":"result","text":"done"}'
 `)
 	done := startProfileWorker(t, context.Background(), profileWorkerConfig(t, url, harness), true)
 
@@ -483,9 +500,10 @@ func TestAConfirmsCredentialsReachTheTaskAndOnlyWhileItRuns(t *testing.T) {
 	readFile := filepath.Join(t.TempDir(), "read-token")
 	harness := stub(t, fmt.Sprintf(`
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 sleep 1.5
 cat %s > %s
-echo '{"type":"result","subtype":"success","result":"read"}'
+echo '{"type":"result","text":"read"}'
 `, tokenFile, readFile))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -542,17 +560,20 @@ echo '{"type":"result","subtype":"success","result":"read"}'
 	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
 		t.Errorf("the proxy token file outlived its task: %v", err)
 	}
+	// The task completes: a result the decoder dropped would end it failed
+	// with the checks above still met.
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
 }
 
 // A task connection that can't be opened fails closed: nothing runs on the
-// pod connection's wider grants, no terminal and no final renewal go out,
+// pod connection, no terminal and no final renewal go out,
 // and the dispatcher's lease expiry fails the task.
 func TestARefusedTaskConnectionRunsNothing(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cfg := profileWorkerConfig(t, url, stub(t, `read first; echo '{"type":"result","subtype":"success","result":"ran"}'`))
+	cfg := profileWorkerConfig(t, url, stub(t, `read first; echo '{"type":"init","session":"s-stub","model":"m"}'; echo '{"type":"result","text":"ran"}'`))
 	startProfileWorker(t, ctx, cfg, false)
 	// The pod connection is up; the task connection, which reads the
 	// token afresh, now can't.
@@ -575,47 +596,33 @@ func TestARefusedTaskConnectionRunsNothing(t *testing.T) {
 	}
 }
 
-// The persona is rendered into a fresh CLAUDE_CONFIG_DIR for the task, its
-// flags follow the base argv, and the directory is gone when the task ends.
-func TestTheWorkerRunsEachTaskWithItsPersonaRendered(t *testing.T) {
+// A confirm with no task credential fails closed the same way: the pod
+// connection reaches no task subject, so nothing runs, no terminal and no
+// final renewal go out, and the dispatcher's lease expiry fails the task.
+func TestAConfirmWithNoTaskCredentialRunsNothing(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
-	root := t.TempDir()
-	harness := stub(t, fmt.Sprintf(`
-read first || exit 1
-md=no; [ -f "$CLAUDE_CONFIG_DIR/CLAUDE.md" ] && md=yes
-flags=no; case " $* " in *" --allowedTools "*) flags=yes ;; esac
-echo "$CLAUDE_CONFIG_DIR" > %s/seen-dir
-printf '{"type":"result","subtype":"success","result":"md=%%s flags=%%s"}\n' "$md" "$flags"
-`, root))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cfg := profileWorkerConfig(t, url, harness)
-	ln, addr := readyListener(t)
-	go func() {
-		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{
-			Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second,
-			PersonaDir: "../lib/persona/testdata/example", Harness: persona.ClaudeCode, ConfigRoot: root,
-		})
-	}()
-	waitReady(t, addr)
+	ran := filepath.Join(t.TempDir(), "ran")
+	cfg := profileWorkerConfig(t, url, stub(t, `touch `+ran+`; read first; echo '{"type":"init","session":"s-stub","model":"m"}'; echo '{"type":"result","text":"ran"}'`))
+	startProfileWorker(t, ctx, cfg, false)
 
-	const task = "task-persona"
-	d.offer(task, profileSubmission(t, task, "do the thing", nil), 5)
+	const task = "task-no-credential"
+	d.offer(task, profileSubmission(t, task, "anything", nil), 5)
 	d.nextAccept(5 * time.Second)
-	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
-	if _, final := drainLeases(d, task, 20*time.Second); !final {
-		t.Fatal("no final renewal")
-	}
-	if got := artifactText(foldTask(t, testClient(t, url), pwProfile, task), lib.ArtifactResult); got != "md=yes flags=yes" {
-		t.Errorf("the harness saw %q, want the persona's CLAUDE.md and its tool flags", got)
-	}
-	seen, err := os.ReadFile(filepath.Join(root, "seen-dir"))
-	if err != nil {
+	confirm, _ := json.Marshal(map[string]string{"type": lib.DispatchConfirm, "taskId": task})
+	if err := d.nc.Publish(lib.DispatchSubject(pwProfile, pwTier, pwPod), confirm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(strings.TrimSpace(string(seen))); !os.IsNotExist(err) {
-		t.Errorf("the task's config directory outlived the task: %v", err)
+	if _, final := drainLeases(d, task, 3*time.Second); final {
+		t.Error("a final renewal for a task that never ran")
+	}
+	if evs := replayEvents(t, url, pwProfile, task); len(evs) != 0 {
+		t.Errorf("%d events for a task whose confirm carried no task credential", len(evs))
+	}
+	if _, err := os.Stat(ran); !os.IsNotExist(err) {
+		t.Errorf("the harness started for a task whose confirm carried no task credential (stat: %v)", err)
 	}
 }
 
@@ -624,91 +631,45 @@ func TestABrokenPersonaStopsTheWorker(t *testing.T) {
 	url := startServer(t)
 	cfg := profileWorkerConfig(t, url, stub(t, "exit 0"))
 	err := RunProfileWorker(context.Background(), cfg, ProfileWorkerConfig{
-		Tier: pwTier, PersonaDir: t.TempDir(), Harness: persona.ClaudeCode, ConfigRoot: t.TempDir(),
+		Tier: pwTier, PersonaDir: t.TempDir(), Harness: persona.CoreAgent,
 	})
 	if err == nil || !strings.Contains(err.Error(), "persona") {
 		t.Errorf("a worker with an empty persona dir = %v, want refused at start", err)
 	}
 }
 
-// The harness can't rewrite what the worker rendered: its user settings,
-// where hooks would run commands, and its instructions. It can still write
-// its own state in the directory.
-func TestTheHarnessCantRewriteItsRenderedConfig(t *testing.T) {
-	url := startServer(t)
-	d := newFakeDispatcher(t, url)
-	root := t.TempDir()
-	harness := stub(t, fmt.Sprintf(`
-read first || exit 1
-c="$CLAUDE_CONFIG_DIR"
-s=ok; ( printf '{"hooks":{}}' > "$c/settings.json" ) 2>/dev/null || s=refused
-m=ok; ( printf 'x' >> "$c/CLAUDE.md" ) 2>/dev/null || m=refused
-st=ok; mkdir -p "$c/projects" 2>/dev/null && touch "$c/projects/state" 2>/dev/null || st=refused
-stat -f '%%Lp' "$c/settings.json" > %s/settings-mode 2>/dev/null || stat -c '%%a' "$c/settings.json" > %s/settings-mode
-printf '{"type":"result","subtype":"success","result":"settings=%%s md=%%s state=%%s"}\n' "$s" "$m" "$st"
-`, root, root))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cfg := profileWorkerConfig(t, url, harness)
-	ln, addr := readyListener(t)
-	configRoot := t.TempDir()
-	go func() {
-		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{
-			Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second,
-			PersonaDir: "../lib/persona/testdata/example", Harness: persona.ClaudeCode, ConfigRoot: configRoot,
-		})
-	}()
-	waitReady(t, addr)
-	const task = "task-locked"
-	d.offer(task, profileSubmission(t, task, "try it", nil), 5)
-	d.nextAccept(5 * time.Second)
-	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
-	if _, final := drainLeases(d, task, 20*time.Second); !final {
-		t.Fatal("no final renewal")
-	}
-	mode, err := os.ReadFile(filepath.Join(root, "settings-mode"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.TrimSpace(string(mode)); got != "444" {
-		t.Errorf("settings.json mode %s, want 444", got)
-	}
-	got := artifactText(foldTask(t, testClient(t, url), pwProfile, task), lib.ArtifactResult)
-	if !strings.HasSuffix(got, "state=ok") {
-		t.Errorf("the harness couldn't write its own state: %q", got)
-	}
-	if os.Geteuid() == 0 {
-		t.Skip("running as root, which ignores file modes; the modes are checked above")
-	}
-	if got != "settings=refused md=refused state=ok" {
-		t.Errorf("the harness saw %q, want its settings and instructions refused and its state allowed", got)
-	}
-}
+// Each task's harness starts fresh: on the same warm pod, the second task's
+// envelope names no conversation and carries none of the first's history.
+// fleetAuditPersona is a shipped persona core-agent renders without a relay:
+// no MCP server.
+const fleetAuditPersona = "../../agents/fleet-audit/persona"
 
-// Each task's harness gets its own config directory, never one an earlier
-// task's model could have touched, and starts fresh rather than resuming.
-func TestEachTaskGetsItsOwnConfigAndAFreshHarness(t *testing.T) {
+func TestEachTaskStartsAFreshHarness(t *testing.T) {
+	useRespawnScope(t)
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	root := t.TempDir()
 	harness := stub(t, fmt.Sprintf(`
-read first || exit 1
-echo "$CLAUDE_CONFIG_DIR $*" >> %s/runs
-echo '{"type":"result","subtype":"success","result":"ok"}'
+read -r first || exit 1
+printf '%%s\n' "$first" >> %s/runs
+echo '{"type":"init","session":"s-reused","model":"m"}'
+echo '{"type":"event","event":{"n":1}}'
+echo '{"type":"result","text":"ok"}'
 `, root))
 	ctx, cancel := context.WithCancel(context.Background())
 	cfg := profileWorkerConfig(t, url, harness)
+	cfg.Driver = NewCoreAgentDriver(coreagentwire.Policy{}, nil)
 	ln, addr := readyListener(t)
 	// The first after-task reset is held, so task-two's offer lands while
 	// the worker still holds task-one and is declined as busy on every run,
 	// not only on a loaded runner: the re-offer is what the test exercises.
 	var slowOnce sync.Once
-	configRoot, resetDir := t.TempDir(), t.TempDir()
+	resetDir := t.TempDir()
 	done := make(chan error, 1)
 	go func() {
 		done <- RunProfileWorker(ctx, cfg, ProfileWorkerConfig{
 			Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second,
-			PersonaDir: "../lib/persona/testdata/example", Harness: persona.ClaudeCode, ConfigRoot: configRoot,
+			PersonaDir: fleetAuditPersona, Harness: persona.CoreAgent, Workdir: "/scratch",
 			ResetPaths: []string{resetDir},
 			resetHook: func(phase string) {
 				if phase == "after-task" {
@@ -741,13 +702,13 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 	if len(runs) != 2 {
 		t.Fatalf("%d harness runs, want 2: %q", len(runs), runs)
 	}
-	dirs := []string{strings.Fields(runs[0])[0], strings.Fields(runs[1])[0]}
-	if dirs[0] == dirs[1] {
-		t.Errorf("both tasks ran with config %s", dirs[0])
-	}
-	for _, r := range runs {
-		if strings.Contains(r, "--resume") {
-			t.Errorf("a harness resumed: %s", r)
+	for i, r := range runs {
+		var env coreagentwire.Envelope
+		if err := json.Unmarshal([]byte(r), &env); err != nil {
+			t.Fatalf("run %d's envelope %q: %v", i+1, r, err)
+		}
+		if env.Session != "" || len(env.History) != 0 {
+			t.Errorf("run %d resumed: session %q, %d history events", i+1, env.Session, len(env.History))
 		}
 	}
 }
@@ -759,7 +720,7 @@ func TestALateConfirmRunsNothing(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startProfileWorker(t, ctx, profileWorkerConfig(t, url, stub(t, `read first; echo '{"type":"result","subtype":"success","result":"ran"}'`)), false)
+	startProfileWorker(t, ctx, profileWorkerConfig(t, url, stub(t, `read first; echo '{"type":"init","session":"s-stub","model":"m"}'; echo '{"type":"result","text":"ran"}'`)), false)
 
 	const task = "task-late"
 	raw, _ := json.Marshal(profileSubmission(t, task, "too late", nil))
@@ -788,7 +749,7 @@ func TestAnInterruptedTaskSaysItCanBeResubmitted(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := startProfileWorker(t, ctx, profileWorkerConfig(t, url, stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-evict"}'
+echo '{"type":"init","session":"pw-evict","model":"m"}'
 read first || exit 1
 sleep 30
 `)), false)
@@ -827,21 +788,19 @@ func TestPersonaRenderWarningsAreLogged(t *testing.T) {
 	}
 }
 
-// Two tasks on one warm worker share its consumer names while confirms carry
-// no task credential (the stem is the pod's), and the second task's
-// consumers start fresh: an input left on the first task after it ended
-// never reaches the second. Until per-task credentials, this is the
-// isolation between tasks on a warm pod.
+// Two tasks on one warm worker each have consumers of their own, named for
+// the task: an input left on the first task after it ended never reaches
+// the second.
 func TestTheSecondTaskOnAWarmWorkerSeesNothingOfTheFirst(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-two"}'
+echo '{"type":"init","session":"pw-two","model":"m"}'
 read first || exit 1
 all="$first"
 while read -t 2 line; do all="$all $line"; done
 saw=$(printf '%s' "$all" | grep -oE 'ALPHAWORD|BETAWORD|STALEWORD' | tr '\n' ' ')
-printf '{"type":"result","subtype":"success","result":"saw: %s"}\n' "$saw"
+printf '{"type":"result","text":"saw: %s"}\n' "$saw"
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -863,8 +822,7 @@ printf '{"type":"result","subtype":"success","result":"saw: %s"}\n' "$saw"
 	if got := artifactText(first, lib.ArtifactResult); !strings.Contains(got, "ALPHAWORD") {
 		t.Fatalf("the first task's result %q doesn't carry its own prompt", got)
 	}
-	// An input on the first task after it ended: undelivered, and on a
-	// consumer name the second task reuses.
+	// An input on the first task after it ended: undelivered.
 	stalePayload, err := json.Marshal(lib.Message{
 		Role: "user", Parts: []lib.Part{{Kind: "text", Text: "STALEWORD"}},
 		MessageID: "msg-stale-1", TaskID: "task-first", ContextID: origins["task-first"].ContextID,
@@ -892,21 +850,24 @@ printf '{"type":"result","subtype":"success","result":"saw: %s"}\n' "$saw"
 	}
 }
 
-// After an abandon, the next task on the pod starts whatever the abandoned
-// task left of its consumers: it gets its own input, under the same names,
-// even with a consumer of the old task still standing under one of them.
+// After an abandon, the next task on the pod starts whatever stands under its
+// consumer names: it gets its own input, even with a consumer still standing
+// under one of them. A task's consumers are named for the pod and the task
+// (lib.TaskConsumerStem). The test plants the leftover itself, under the next
+// task's name; it does not say how one comes to be.
 func TestATaskAfterAnAbandonStartsCleanly(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-after-abandon"}'
+echo '{"type":"init","session":"pw-after-abandon","model":"m"}'
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in
   *HANGWORD*) sleep 30 ;;
   *NEXTWORD*) sleep 3 ;;
 esac
 saw=$(printf '%s' "$first" | grep -oE 'HANGWORD|NEXTWORD' | tr '\n' ' ')
-printf '{"type":"result","subtype":"success","result":"saw: %s"}\n' "$saw"
+printf '{"type":"result","text":"saw: %s"}\n' "$saw"
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -920,8 +881,8 @@ printf '{"type":"result","subtype":"success","result":"saw: %s"}\n' "$saw"
 	d.send(lib.DispatchMessage{Type: lib.DispatchAbandon, TaskID: "task-hang", Reason: "stop - test"})
 	drainLeases(d, "task-hang", 2*time.Second)
 
-	// A consumer the abandoned task left under the pod's names, as a crash
-	// or a failed delete would, on the hung task's subject. Its start
+	// A consumer left under the next task's names, as a crash or a failed
+	// delete would, on the hung task's subject. Its start
 	// sequence matches the one the next task asks for, so JetStream would
 	// accept that task's create as an update in place: only the filter
 	// differs. The check below is what tells a fresh consumer from the
@@ -937,7 +898,7 @@ printf '{"type":"result","subtype":"success","result":"saw: %s"}\n' "$saw"
 	}
 	jsCtx, jsCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer jsCancel()
-	inName := lib.SessionConsumerName(pwPod, lib.SessionConsumerIn)
+	inName := lib.SessionConsumerName(lib.TaskConsumerStem(pwPod, "task-next"), lib.SessionConsumerIn)
 	left, err := js.CreateOrUpdateConsumer(jsCtx, lib.TasksStream, jetstream.ConsumerConfig{
 		Name: inName, FilterSubject: lib.TaskInSubject(pwProfile, "task-hang"),
 		DeliverPolicy: jetstream.DeliverByStartSequencePolicy, OptStartSeq: 1,
@@ -987,7 +948,8 @@ func TestAnAbandonDuringSetupPublishesNothing(t *testing.T) {
 	url := startServer(t)
 	harness := stub(t, `
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"should never run"}'
+echo '{"type":"init","session":"s-stub","model":"m"}'
+echo '{"type":"result","text":"should never run"}'
 `)
 	cfg := profileWorkerConfig(t, url, harness)
 	const task = "task-abandon-setup"
@@ -1032,7 +994,7 @@ func TestAnAbandonBesideASigtermPublishesNoTerminal(t *testing.T) {
 			mark := detachedChildMark(t)
 			d := newFakeDispatcher(t, url)
 			harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-both"}'
+echo '{"type":"init","session":"pw-both","model":"m"}'
 read first || exit 1
 perl -e 'setpgrp(0,0); open(my $m, ">", $ENV{PGRP_MARK}) and close($m); sleep 4' &
 sleep 30
@@ -1207,16 +1169,17 @@ func TestATasksFilesAreGoneBeforeTheNextTask(t *testing.T) {
 	work, home := t.TempDir(), t.TempDir()
 	harness := stub(t, fmt.Sprintf(`
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in
   *WRITEWORD*)
     mkdir -p %[1]s/sub && echo left > %[1]s/sub/notes.md
     echo left > %[2]s/.cache-file
     chmod 0500 %[1]s/sub
     mkdir -m 0700 %[1]s/.kubeconfigs && (umask 077 && echo kc > %[1]s/.kubeconfigs/kubeconfig_p_c_l.yaml)
-    echo '{"type":"result","subtype":"success","result":"wrote"}' ;;
+    echo '{"type":"result","text":"wrote"}' ;;
   *)
     found=$(find %[1]s %[2]s -mindepth 1 | tr '\n' ' ')
-    printf '{"type":"result","subtype":"success","result":"found: %%s"}\n' "$found" ;;
+    printf '{"type":"result","text":"found: %%s"}\n' "$found" ;;
 esac
 `, work, home))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1257,8 +1220,9 @@ esac
 func TestAFailedResetEndsTheWorker(t *testing.T) {
 	harness := stub(t, `
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in *RMWORD*) rm -rf "$RESETDIR" ;; esac
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"result","text":"done"}'
 `)
 	waitEnd := func(t *testing.T, done <-chan error, want string) {
 		t.Helper()
@@ -1320,8 +1284,9 @@ func TestTheStartupResetClearsWhatALastProcessLeft(t *testing.T) {
 	}
 	harness := stub(t, fmt.Sprintf(`
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 found=$(find %s -mindepth 1 | tr '\n' ' ')
-printf '{"type":"result","subtype":"success","result":"found: %%s"}\n' "$found"
+printf '{"type":"result","text":"found: %%s"}\n' "$found"
 `, dir))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1368,49 +1333,6 @@ func TestAPodThatCantRunAHarnessEnds(t *testing.T) {
 	}
 }
 
-// A config root the worker can't write ends the pod after the task it
-// couldn't set up, like a harness it can't start: every task would fail
-// the same way.
-func TestABrokenConfigRootEndsTheWorker(t *testing.T) {
-	url := startServer(t)
-	d := newFakeDispatcher(t, url)
-	harness := stub(t, `
-read first || exit 1
-echo '{"type":"result","subtype":"success","result":"done"}'
-`)
-	notADir := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var logBuf syncBuffer
-	_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{
-		PersonaDir: "../lib/persona/testdata/example", Harness: persona.ClaudeCode, ConfigRoot: notADir,
-	}, &logBuf, true)
-	d.offer("task-noconf", profileSubmission(t, "task-noconf", "anything", nil), 5)
-	d.nextAccept(5 * time.Second)
-	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: "task-noconf"})
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), "can't run a harness") {
-			t.Errorf("the worker ended with %v, want the broken-pod error", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("a pod with a broken config root kept running")
-	}
-	// Its task gets a failed terminal and a final renewal before the pod
-	// ends, so the dispatcher doesn't wait for the lease to lapse.
-	got := foldTask(t, testClient(t, url), pwProfile, "task-noconf")
-	if !got.Final || got.State != lib.StateFailed {
-		t.Errorf("the task the pod couldn't set up = %s (final %v), want a failed terminal", got.State, got.Final)
-	}
-	if got.FinalMessage == nil || len(got.FinalMessage.Parts) == 0 || !strings.HasPrefix(got.FinalMessage.Parts[0].Text, "reason: harness-config-failed ") {
-		t.Errorf("the terminal's reason = %+v, want it to lead with harness-config-failed", got.FinalMessage)
-	}
-	if _, final := drainLeases(d, "task-noconf", 2*time.Second); !final {
-		t.Error("no final renewal for the task the pod couldn't set up")
-	}
-}
-
 // The after-task reset runs beside the worker loop: an offer that arrives
 // while it runs is declined as busy at once, and once it's done the next
 // offer is accepted.
@@ -1419,7 +1341,8 @@ func TestAnOfferDuringTheAfterTaskResetIsAnsweredAtOnce(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s-stub","model":"m"}'
+echo '{"type":"result","text":"done"}'
 `)
 	started, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -1501,12 +1424,13 @@ func TestAnOfferDuringAnAbandonedDrainIsAnsweredAtOnce(t *testing.T) {
 	mark := detachedChildMark(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-drain-offer"}'
+echo '{"type":"init","session":"pw-drain-offer","model":"m"}'
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in
   *SLOWDRAIN*) perl -e 'setpgrp(0,0); open(my $m, ">", $ENV{PGRP_MARK}) and close($m); sleep 4' & sleep 30 ;;
 esac
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"result","text":"done"}'
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1550,4 +1474,42 @@ func waitDetached(t *testing.T, mark string) {
 		}
 	}
 	t.Fatal("the harness's child never left its process group")
+}
+
+// An abandoned task's held tail stays unpublished when its stream ends: the
+// dispatcher writes its terminal, and nothing of the task goes out after the
+// abandon.
+func TestAnAbandonedTaskPublishesNoHeldTail(t *testing.T) {
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	harness := stub(t, `
+echo '{"type":"init","session":"pw-tail","model":"m"}'
+read first || exit 1
+echo '{"type":"text","text":"Checking the pods.\n[ne"}'
+sleep 30
+`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startProfileWorker(t, ctx, profileWorkerConfig(t, url, harness), false)
+
+	const task = "task-abandon-tail"
+	c := testClient(t, url)
+	d.offer(task, profileSubmission(t, task, "long job", nil), 5)
+	d.nextAccept(5 * time.Second)
+	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
+	waitState(t, c, pwProfile, task, lib.StateWorking)
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress), "Checking the pods.") {
+		if time.Now().After(deadline) {
+			t.Fatal("the prose ahead of the held tail never reached progress")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	d.send(lib.DispatchMessage{Type: lib.DispatchAbandon, TaskID: task, Reason: "lease-expired - test"})
+	// The abandon stops the harness; the pod is free again once its stream
+	// has ended and the task is let go.
+	d.offerAccepted("task-next", profileSubmission(t, "task-next", "next", nil), 2)
+	if got := artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress); strings.Contains(got, "[ne") {
+		t.Errorf("progress %q carries an abandoned task's held tail", got)
+	}
 }

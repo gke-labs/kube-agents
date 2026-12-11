@@ -35,6 +35,11 @@ const (
 	slackChatActionPrefix = "kage"
 	slackChatChoiceAction = "choice"
 	slackChatLinkAction   = "link"
+	// slackChatGatewayChoiceAction is a gateway-owned choice's
+	// (chatmsg.Choice.Gateway, #8959), <prefix>.gchoice.<n>: its press is
+	// the presser's message alone, with nothing claimed or redrawn
+	// (slack_interactive.go).
+	slackChatGatewayChoiceAction = "gchoice"
 	// slackChatButtonsPerRow is the presenter's BUTTONS_PER_ROW: Slack allows
 	// 25 per actions block, but a row past 5 wraps badly on mobile.
 	slackChatButtonsPerRow = 5
@@ -114,6 +119,9 @@ type slackChatLayout struct {
 // element where the renderer put none (refuseSlackChat) -- and the caller
 // posts the fallback instead.
 func renderSlackChat(m *chatmsg.Message, text string) (slackChatLayout, error) {
+	if _, err := chatmsg.GatewayOwned(m.Choices); err != nil {
+		return slackChatLayout{}, err
+	}
 	var blocks []map[string]any
 	if head := slackChatHead(m); head != nil {
 		blocks = append(blocks, head)
@@ -428,7 +436,11 @@ func slackChatActions(choices []chatmsg.Choice, links []chatmsg.Link) []map[stri
 		if value == "" {
 			value = c.Text
 		}
-		b := slackChatButton(c.Text, slackChatChoiceAction, i, c.Primary)
+		action := slackChatChoiceAction
+		if c.Gateway {
+			action = slackChatGatewayChoiceAction
+		}
+		b := slackChatButton(c.Text, action, i, c.Primary)
 		b["value"] = value
 		buttons = append(buttons, b)
 	}

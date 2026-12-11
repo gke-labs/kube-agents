@@ -211,8 +211,44 @@ locals {
         local.github_org != "" ? { org = local.github_org } : {},
         var.github_repo != "" ? { gitRepo = var.github_repo } : {}
       )
-    } : {}
+    } : {},
+    var.billing_export != null ? { billingExport = local.billing_export_setting } : {}
   )
+
+  # The billing export queries, from the one input: the CR's setting here, and
+  # the tables whose datasets get the read role in module.kube_agents_iam. The
+  # setting's optional keys are left out when unset, so the CRD's own rules
+  # (a view needs both viewSources and partitionColumn) read what was written.
+  billing_export_tables = var.billing_export == null ? [] : concat(
+    [var.billing_export.standard_table],
+    var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table],
+  )
+  billing_export_table_values = [
+    for table in local.billing_export_tables : merge(
+      { table = table.table },
+      length(table.view_sources) > 0 ? { viewSources = table.view_sources } : {},
+      table.partition_column != null ? { partitionColumn = table.partition_column } : {},
+    )
+  ]
+  billing_export_setting = var.billing_export == null ? null : merge(
+    {
+      jobProject             = var.billing_export.job_project
+      location               = var.billing_export.location
+      standardTable          = local.billing_export_table_values[0]
+      maxBytesBilledPerQuery = var.billing_export.max_bytes_billed_per_query
+      maxBytesBilledPerDay   = var.billing_export.max_bytes_billed_per_day
+    },
+    var.billing_export.detailed_table != null ? { detailedTable = local.billing_export_table_values[1] } : {},
+    var.billing_export.acknowledge_whole_account ? { acknowledgeWholeAccount = true } : {},
+  )
+  billing_export_iam = var.billing_export == null ? null : {
+    job_project = var.billing_export.job_project
+    # The tables the setting names, and not a view's sources: the identity is
+    # bound on the view's dataset alone, and BigQuery's authorised views read
+    # the sources.
+    tables                 = distinct([for table in local.billing_export_tables : table.table])
+    manage_iam_in_projects = var.billing_export.manage_iam_in_projects
+  }
 
   required_apis = toset(concat(local.base_apis, local.pubsub_apis, local.chat_apis, local.scope_apis, local.selector_apis))
 
@@ -433,13 +469,13 @@ locals {
 # A warning rather than a precondition: setting image_registry without
 # third_party_image_registry is a valid configuration if the operator only
 # intends to mirror first-party images. But third-party images (cert-manager,
-# LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook)
+# LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight)
 # will remain on upstream public registries. On restricted or air-gapped clusters,
 # operators must be informed so deployments do not fail on ImagePullBackOff.
 check "unmirrored_third_party_images" {
   assert {
     condition     = trimsuffix(var.image_registry, "/") == "" || local.third_party_registry != ""
-    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
+    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
   }
 }
 
@@ -644,7 +680,10 @@ module "kube_agents_iam" {
   # Beside the permission set, not in it: the one-permission calendar-mode
   # advice role, off unless asked for.
   calendar_mode_advice_enabled = var.enable_calendar_mode_advice
-  scope                        = var.scope
+  # Beside the permission set as well: the billing export queries' two custom
+  # roles, none unless the input is set.
+  billing_export = local.billing_export_iam
+  scope          = var.scope
   # The scoped service account pool, derived in the module from the same
   # scope object: armed by the switch alone, never by the scope.
   scoped_pool_enabled      = var.scoped_pool_enabled
@@ -740,6 +779,18 @@ resource "google_project_service" "chat_project" {
   disable_on_destroy = false
 }
 
+# The Chat project's number, which chat-pubsub derives the Workspace Add-ons
+# service agent from for its publish grant. Read here rather than inside the
+# module because the module's depends_on below would defer that read whenever
+# either API set has a planned change, turning the ForceNew grant's member
+# "(known after apply)" and replacing the grant while Google Chat keeps
+# publishing to the topic. No depends_on here for that reason, with the
+# first-install trade-off data.google_project.stockout states.
+data "google_project" "chat_pubsub" {
+  count      = local.manage_chat_project ? 1 : 0
+  project_id = local.chat_project
+}
+
 module "chat_pubsub" {
   source = "../../modules/chat-pubsub"
   count  = var.enable_google_chat ? 1 : 0
@@ -750,6 +801,14 @@ module "chat_pubsub" {
   manage                      = var.chat_manage_project
   topic_name                  = var.chat_topic_name
   subscription_name           = var.chat_subscription_name
+  # The number from the read above, and the module's own read off: that read
+  # sits inside the depends_on below. read_project_number is a literal because
+  # it decides whether the module's read exists: terraform import, which
+  # lifecycle.sh runs to adopt existing resources before an apply, leaves a
+  # data source it has not read unknown, and a count that followed the number
+  # would then fail every import.
+  read_project_number = false
+  project_number      = local.manage_chat_project ? data.google_project.chat_pubsub[0].number : ""
 
   depends_on = [
     google_project_service.required,
@@ -807,6 +866,21 @@ locals {
   drift_pubsub_source_sink_writer_identity_overrides = trimspace(var.drift_pubsub_source_sink_writer_identity_overrides) == "" ? {} : tomap(jsondecode(var.drift_pubsub_source_sink_writer_identity_overrides))
 }
 
+# The numbers drift-pubsub derives each Logging service agent from, the host's
+# and each source project's, read here for the reason data.google_project.chat_pubsub
+# gives: inside the module, its depends_on below deferred them on every plan
+# that changed the API set, and each publish grant was replaced while its sink
+# stayed live. The same first-install trade-off as data.google_project.stockout.
+data "google_project" "drift_pubsub" {
+  count      = var.enable_drift_pubsub ? 1 : 0
+  project_id = var.project_id
+}
+
+data "google_project" "drift_pubsub_source" {
+  for_each   = var.enable_drift_pubsub ? toset(local.drift_pubsub_source_projects) : toset([])
+  project_id = each.key
+}
+
 module "drift_pubsub" {
   source = "../../modules/drift-pubsub"
   count  = var.enable_drift_pubsub ? 1 : 0
@@ -848,13 +922,22 @@ module "drift_pubsub" {
   source_projects                       = local.drift_pubsub_source_projects
   source_sink_writer_identity_overrides = local.drift_pubsub_source_sink_writer_identity_overrides
 
-  # Defers data.google_project.this inside the module to apply time whenever
-  # any member of required_apis has a planned change, which makes the sink's
-  # publish grant "(known after apply)" and -- member being ForceNew -- plans
-  # it for replacement while the sink stays live. See the note on the grant in
-  # the module's main.tf; narrowing this list to the three APIs the module
-  # needs does not help, because Terraform resolves an indexed depends_on
-  # reference to the whole resource.
+  # From outside the depends_on below, which defers every data source in the
+  # module whenever a member of required_apis has a planned change; read in
+  # there, the numbers made each publish grant "(known after apply)" and,
+  # member being ForceNew, replaced it while its sink stayed live. Narrowing
+  # the depends_on to the three APIs the module needs does not help, because
+  # Terraform resolves an indexed depends_on reference to the whole resource.
+  # read_project_numbers is a literal, and source_project_numbers is keyed on
+  # the source_projects list rather than on the data source: terraform import,
+  # which lifecycle.sh runs to adopt existing resources before an apply,
+  # leaves a data source with no instance in state unknown as a whole (with
+  # no source projects, the drift_pubsub_source read has none), so keys taken
+  # from it, or a count that followed a number, would fail every import.
+  read_project_numbers   = false
+  project_number         = data.google_project.drift_pubsub[0].number
+  source_project_numbers = { for project in local.drift_pubsub_source_projects : project => data.google_project.drift_pubsub_source[project].number }
+
   depends_on = [google_project_service.required]
 }
 

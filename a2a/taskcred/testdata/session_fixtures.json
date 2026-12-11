@@ -53,6 +53,13 @@
       "task_ok": false
     },
     {
+      "name": "claims-only with a report run, signed by the session key",
+      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJqdGkiOiJGSVhUVVJFSlRJIiwiaWF0IjoxODkzNDU1OTQwLCJpc3MiOiJDQUw0VzZQM0ZOQVNCNFZSNVJTNklHTU5OWUVMRkRVQkg3VlFEWkZFQUNCWlhCUEJRQ0FNNFVONCIsInN1YiI6ImZpeHR1cmVub25jZSIsImF1ZCI6ImNyZWRlbnRpYWwtcHJveHkiLCJleHAiOjE4OTM0NTY2MDAsIm5hdHMiOnsidHlwZSI6Imt1YmUtYWdlbnRzLXRhc2siLCJ2ZXJzaW9uIjoyLCJ0YXNrIjoidGFzay0xIiwicHJvZmlsZSI6ImNoYXQiLCJ0aWVyIjoicmVhZCIsInBvZCI6ImNoYXQtc2Vzc2lvbi1hYmMxMiIsInBvZF91aWQiOiIwYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAiLCJyZXF1ZXN0ZXIiOnsiYmFja2VuZCI6InNsYWNrIiwic3ViamVjdCI6ImhtYWM6MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYifSwiaW50ZXJhY3RpdmUiOnRydWUsInJlcG9ydF9ydW4iOnsidGFzayI6InRhc2stMSIsInN0cmVhbSI6ImEifX19.qbUaO-5-r8scWVrHO0kGQQw-6i_-_eos5kaY1225kItSFJ8LkCXXbWgit86Og5lnjGU9NnUu2QW8lmyS4P7xBA",
+      "now": 1893456000,
+      "session_ok": false,
+      "task_ok": false
+    },
+    {
       "name": "a report credential, signed by the session key",
       "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJqdGkiOiJGSVhUVVJFSlRJIiwiaWF0IjoxODkzNDU1OTQwLCJpc3MiOiJDQUw0VzZQM0ZOQVNCNFZSNVJTNklHTU5OWUVMRkRVQkg3VlFEWkZFQUNCWlhCUEJRQ0FNNFVONCIsInN1YiI6ImZpeHR1cmVub25jZSIsImF1ZCI6ImNyZWRlbnRpYWwtcHJveHkiLCJleHAiOjE4OTM0NTY2MDAsIm5hdHMiOnsidHlwZSI6Imt1YmUtYWdlbnRzLXRhc2siLCJ2ZXJzaW9uIjoyLCJ0YXNrIjoidGFzay0xIiwicHJvZmlsZSI6ImNoYXQiLCJ0aWVyIjoidW5hdHRlbmRlZCIsInBvZCI6ImNoYXQtc2Vzc2lvbi1hYmMxMiIsInBvZF91aWQiOiIwYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAiLCJ0cmlnZ2VyIjp7Im5hbWUiOiJzY2hlZHVsZS9hIiwib3JpZ2luIjoiYnVpbHRpbiIsInN0cmVhbSI6ImEifX19.wfc6vvi00pXqOTpkF1P-Hl1p8seYs_NPzqL-v7MpDhyOu88Ju7hpIewYqpKOKZTbJAhW7J35tzOs9OjIFWP-AA",
       "now": 1893456000,
@@ -62,6 +69,20 @@
     {
       "name": "a requester without interactive and no target, signed by the session key",
       "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJqdGkiOiJGSVhUVVJFSlRJIiwiaWF0IjoxODkzNDU1OTQwLCJpc3MiOiJDQUw0VzZQM0ZOQVNCNFZSNVJTNklHTU5OWUVMRkRVQkg3VlFEWkZFQUNCWlhCUEJRQ0FNNFVONCIsInN1YiI6ImZpeHR1cmVub25jZSIsImF1ZCI6ImNyZWRlbnRpYWwtcHJveHkiLCJleHAiOjE4OTM0NTY2MDAsIm5hdHMiOnsidHlwZSI6Imt1YmUtYWdlbnRzLXRhc2siLCJ2ZXJzaW9uIjoyLCJ0YXNrIjoidGFzay0xIiwicHJvZmlsZSI6ImNoYXQiLCJ0aWVyIjoicmVhZCIsInBvZCI6ImNoYXQtc2Vzc2lvbi1hYmMxMiIsInBvZF91aWQiOiIwYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAiLCJyZXF1ZXN0ZXIiOnsiYmFja2VuZCI6InNsYWNrIiwic3ViamVjdCI6ImhtYWM6MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYifX19.UhX1fUnQHv_3zmmudgfQHV5huZU3Dp4nvRjS5CkfYN5lOhZdSzBb6hfyAKBPnkhiJQc9k454bJ7dYZi2tJbkDw",
+      "now": 1893456000,
+      "session_ok": false,
+      "task_ok": false
+    },
+    {
+      "name": "a repository-read credential, signed by the session key",
+      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJqdGkiOiJGSVhUVVJFSlRJIiwiaWF0IjoxODkzNDU1OTQwLCJpc3MiOiJDQUw0VzZQM0ZOQVNCNFZSNVJTNklHTU5OWUVMRkRVQkg3VlFEWkZFQUNCWlhCUEJRQ0FNNFVONCIsInN1YiI6ImZpeHR1cmVub25jZSIsImF1ZCI6ImNyZWRlbnRpYWwtcHJveHkiLCJleHAiOjE4OTM0NTY2MDAsIm5hdHMiOnsidHlwZSI6Imt1YmUtYWdlbnRzLXRhc2siLCJ2ZXJzaW9uIjoyLCJ0YXNrIjoidGFzay0xIiwicHJvZmlsZSI6ImNoYXQiLCJ0aWVyIjoicmVhZCIsInBvZCI6ImNoYXQtc2Vzc2lvbi1hYmMxMiIsInBvZF91aWQiOiIwYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAiLCJyZXBvX3JlYWQiOnRydWV9fQ.z-ChkwzHTkVh-uhgn1cs4QUaGU5z4rarzIrIwr2pk0J4xMzLKXEH0SJcBFEj62lmtyjjvoHeEq5hCyqGjXufBA",
+      "now": 1893456000,
+      "session_ok": false,
+      "task_ok": false
+    },
+    {
+      "name": "claims-only claiming repo_read, signed by the session key",
+      "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJqdGkiOiJGSVhUVVJFSlRJIiwiaWF0IjoxODkzNDU1OTQwLCJpc3MiOiJDQUw0VzZQM0ZOQVNCNFZSNVJTNklHTU5OWUVMRkRVQkg3VlFEWkZFQUNCWlhCUEJRQ0FNNFVONCIsInN1YiI6ImZpeHR1cmVub25jZSIsImF1ZCI6ImNyZWRlbnRpYWwtcHJveHkiLCJleHAiOjE4OTM0NTY2MDAsIm5hdHMiOnsidHlwZSI6Imt1YmUtYWdlbnRzLXRhc2siLCJ2ZXJzaW9uIjoyLCJ0YXNrIjoidGFzay0xIiwicHJvZmlsZSI6ImNoYXQiLCJ0aWVyIjoicmVhZCIsInBvZCI6ImNoYXQtc2Vzc2lvbi1hYmMxMiIsInBvZF91aWQiOiIwYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAiLCJyZXF1ZXN0ZXIiOnsiYmFja2VuZCI6InNsYWNrIiwic3ViamVjdCI6ImhtYWM6MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYifSwiaW50ZXJhY3RpdmUiOnRydWUsInJlcG9fcmVhZCI6dHJ1ZX19.aYGDUCR2Wrpj_oQRcpnfmRZ2rO3QMsSI8EwvjlAhqOW_3haeVu2cGqclYu1een7E7EneGZmNH9wY0eED134pCw",
       "now": 1893456000,
       "session_ok": false,
       "task_ok": false

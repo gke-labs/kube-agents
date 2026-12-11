@@ -47,7 +47,6 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer/protobuf"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 )
@@ -228,15 +227,15 @@ func TestSoak_StartupBurst(t *testing.T) {
 	for i := 0; i < clusters; i++ {
 		srv := soakAPIServer(t, jsonBody, protoBody, !forceJSON, &inFlight, &peakInFlight, &wrongWire)
 		cfg := &rest.Config{Host: srv.URL}
-		var client kubernetes.Interface
+		var client clusterClient
 		var err error
 		if forceJSON {
-			// Built directly, with JSON named on the config: newClusterClient
-			// sets the binary's protobuf-first pair on every config it is
-			// given, and client-go's Event client defaults to the same pair
-			// on a config that names nothing, so JSON has to be asked for.
+			// Built via newMinimalKubeClient with JSON named on the config so
+			// SOAK_JSON=1 isolates the wire format cost alone: newClusterClient
+			// pins the binary's protobuf-first pair on every config it is given.
 			cfg.ContentType, cfg.AcceptContentTypes = k8sruntime.ContentTypeJSON, k8sruntime.ContentTypeJSON
-			client, err = kubernetes.NewForConfig(cfg)
+			cfg.UserAgent = rest.DefaultKubernetesUserAgent()
+			client, err = newMinimalKubeClient(cfg)
 		} else {
 			client, err = newClusterClient(cfg)
 		}

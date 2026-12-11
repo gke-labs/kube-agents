@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
+	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
 
 // loadPersona reads the persona once, at the start of the turn, through
@@ -34,6 +36,10 @@ import (
 // persona that finds none fails the turn rather than run without it, as does
 // one that isn't a sealed rendering matching its manifest.
 func loadPersona(ctx context.Context, dir string, required bool) (string, []adktool.Toolset, error) {
+	return loadPersonaWithActiveSkill(ctx, dir, required, os.Getenv(workeradapter.EnvActiveSkillFile))
+}
+
+func loadPersonaWithActiveSkill(ctx context.Context, dir string, required bool, activeSkillFile string) (string, []adktool.Toolset, error) {
 	if dir == "" {
 		return "", nil, nil
 	}
@@ -62,7 +68,12 @@ func loadPersona(ctx context.Context, dir string, required bool) (string, []adkt
 	if err != nil {
 		return "", nil, fmt.Errorf("the persona's skills: %w", err)
 	}
-	src := baseDirSource{Source: skill.NewFileSystemSource(r.Skills), base: filepath.Join(dir, coreagent.SkillsDir), exec: exec}
+	src := baseDirSource{
+		Source:          skill.NewFileSystemSource(r.Skills),
+		base:            filepath.Join(dir, coreagent.SkillsDir),
+		exec:            exec,
+		activeSkillFile: strings.TrimSpace(activeSkillFile),
+	}
 	listed, err := src.ListFrontmatters(ctx)
 	if err != nil {
 		return "", nil, fmt.Errorf("the persona's skills: %w", err)
@@ -82,17 +93,23 @@ func loadPersona(ctx context.Context, dir string, required bool) (string, []adkt
 const skillBaseDirPrefix = "Base directory for this skill: "
 
 // baseDirSource is a skill source whose instructions start with the skill's
-// directory on disk under base.
+// directory on disk under base. On successful LoadInstructions or LoadResource
+// calls, it synchronously records the loaded skill name in activeSkillFile so
+// subsequent outbound mcp-relay and gcloud calls carry skill attribution.
 type baseDirSource struct {
 	skill.Source
-	base string
-	exec map[string][]string
+	base            string
+	exec            map[string][]string
+	activeSkillFile string
 }
 
 func (s baseDirSource) LoadInstructions(ctx context.Context, name string) (string, error) {
 	text, err := s.Source.LoadInstructions(ctx, name)
 	if err != nil {
 		return "", err
+	}
+	if s.activeSkillFile != "" {
+		_ = workeradapter.WriteActiveSkill(s.activeSkillFile, name)
 	}
 	base := filepath.Join(s.base, name)
 	header := skillBaseDirPrefix + base + "\n"
@@ -105,6 +122,17 @@ func (s baseDirSource) LoadInstructions(ctx context.Context, name string) (strin
 		}
 	}
 	return header + "\n" + text, nil
+}
+
+func (s baseDirSource) LoadResource(ctx context.Context, name, resourcePath string) (io.ReadCloser, error) {
+	rc, err := s.Source.LoadResource(ctx, name, resourcePath)
+	if err != nil {
+		return nil, err
+	}
+	if s.activeSkillFile != "" {
+		_ = workeradapter.WriteActiveSkill(s.activeSkillFile, name)
+	}
+	return rc, nil
 }
 
 // skillScriptsNote introduces the list of a skill's scripts. A persona that

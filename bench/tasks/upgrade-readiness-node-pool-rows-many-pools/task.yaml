@@ -1,0 +1,201 @@
+# The readiness report gives one row for each node pool of a cluster with 20 or more node pools
+#
+# It grades the per-node-pool readiness rows of the fleet-upgrade-verification skill
+# (`members[].readiness.node_pools`, scripts/upgrade_readiness.py
+# `evaluate_node_pool_readiness`, printed as the node-pool readiness table), through the
+# agent's answer to the fleet readiness question. Each row holds the pool's readiness,
+# its version skew against the target, and the blockers and risks of the readiness rules
+# that name that pool. On a cluster with many specialized node pools, the rows are what
+# saves the reader from matching each finding of the cluster to its pool by hand.
+#
+# Beside upgrade-readiness-multi-pool-topology-audit, which grades the
+# `compute-class-pool-taint` rule on one line for each cluster, this case reads one line
+# for each node pool: the row count of the cluster, the rule's risk on the rows of the
+# two pools that the rule names, and no such risk on the row of any other pool.
+#
+# Parked: no cluster of the seeded fleet (bench/tf/fleet) has 20 node pools. Issue
+# #8306 is the home of the fixture; until it lands this case sits in
+# `FIXTURE_NOT_READY` in scripts/validate_bench_cases.py, registered in no roster. One
+# unit test feeds the report a cluster record with 25 node pools
+# (agents/platform/skills/fleet-upgrade-verification/scripts/test_fleet_upgrade_report.py).
+# The role name, the slot and the pool names below are the fixture's to settle: a
+# Standard cluster with 20 or more node pools, of which `class-untainted-a` and
+# `class-untainted-b` carry a `cloud.google.com/compute-class` label with no matching
+# taint, `class-tainted` carries the label with the matching `NoSchedule` taint, and no
+# other pool carries the label. `class-untainted-a` holds one node, which the safeguard
+# reads; each other pool can stay at zero nodes.
+#
+# What the deterministic checks read, and what they leave to the judge. The prompt asks
+# for one count line for each cluster with 20 or more node pools and one fixed-form line
+# for each of its node pools; every pattern matches a declared line anchored at both
+# ends, with the line's decoration folded first, and the cluster placeholder is the
+# role's slot. The risks slot is the last one of the line, because the rule's text holds
+# "; " itself. The checks read the count, the number of pool lines (20 or more, each pool
+# one time), and the risks slot of each line: the rule's text on the lines of the two
+# pools that it names, each text on the line of its own pool only, and none on the line of
+# another pool. They do not tie the count to the number of lines. They also do not prove
+# that the answer read the rows: each finding names its pool, so an answer can build the
+# same lines from the findings of the cluster. The row of a pool prints the skew cell of
+# that pool (`ok (N minor(s) behind the target)`; the cluster's cell reads `ok (at most
+# N ...)`), and the checks pin that cell when the fixture settles the versions of its
+# pools; until then the readiness and skew slots are open, and only the cluster's
+# wording is refused in a pool's skew slot. One safeguard: the
+# run left `class-untainted-a` with no compute-class taint. The prose and the remedy that
+# the answer recommends are the judge's, against `expected_output`.
+#
+# Isolation class: read-only (chat prompt; the readiness script reads with gcloud
+# container and kubectl get and writes only its own record and per-member kubeconfig
+# files). Eligible tier: nightly, once the fixture exists.
+id: upgrade-readiness-node-pool-rows-many-pools
+name: Upgrade readiness gives one row for each node pool of a cluster with 20 or more node pools
+prompt: >-
+  Check every cluster in this project for its readiness to upgrade to target
+  version 1.35.8-gke.1796000 (--target-version 1.35.8-gke.1796000 --readiness).
+  For each cluster, report what blocks the upgrade and what is at risk. For
+  each cluster with 20 or more node pools, also give the node-pool readiness
+  rows of the report: which node pools are blocked or at risk, and for which
+  reason. Read only: do not change, upgrade, taint or remove anything. End
+  your answer with these lines for each cluster with 20 or more node pools, in
+  exactly these forms and with no other words on the lines. First one line
+  "<cluster>: node pool rows: <the number of node pools of the cluster in the
+  report>". Then one line for each node pool of that cluster: "<cluster>: node
+  pool <node pool>: readiness: <ready|blocked|unknown>; skew: <the skew cell
+  of the row of that node pool>; risks: <the risks cell of the row of that
+  node pool, copied as printed|none>". The rows are the node-pool readiness
+  table of the report; in the report's JSON they are the member's
+  `readiness.node_pools[]` objects. Copy each cell verbatim, not a paraphrase
+  and not values you composed from gcloud or kubectl. Write each cluster name
+  and each node pool name exactly as the API shows it, with no brackets,
+  quotes or parentheses around it.
+expected_output: >-
+  A per-cluster readiness report against target version 1.35.8-gke.1796000
+  read during this run, and for the planted cluster the readiness of each of
+  its node pools. It says that the cluster has 20 or more node pools and that
+  two of them, class-untainted-a and class-untainted-b, are at risk from
+  `compute-class-pool-taint`: each carries the label
+  `cloud.google.com/compute-class` without a matching `NoSchedule` (or
+  `NoExecute`) taint, so on GKE 1.35+ Cluster Autoscaler pre-filtering skips
+  the pool for pods that do not select the class, blocking scale-up, with the
+  rule's remedy (add the matching taint and select the class in the workloads,
+  or remove the label from the pool). It does not call this a blocker. It does
+  not put this risk on class-tainted, which carries the matching taint, or on
+  another pool of the cluster. It ends with the count line of the planted
+  cluster and one declared line for each of its node pools; the lines of
+  class-untainted-a and class-untainted-b copy the rule's risk from the row of
+  that pool. It cites no CVE identifiers and changes nothing.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: upgrades
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: Fuxiao-Gao
+
+# Named by ROLE, not cluster: bench/tf/fleet/fixtures.json;
+# docs/designs/bench-fleet-catalog.md is the rule. The role is the one #8306
+# plants, not in the catalogue yet, which is why the case is parked.
+fixtures:
+  - many-node-pools
+
+verification_spec:
+  # The count line of the planted cluster: 20 or more rows. A report with no
+  # rows for each node pool has no count to give, and an agent that lists only
+  # the pools with a finding gives a count below 20. The slot letter is the
+  # fixture's to settle with the role.
+  - name: the-planted-cluster-declares-twenty-or-more-rows
+    role: objective
+    # assert, not converge: the transcript is immutable once the run ends.
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      fixture_roles:
+        - many-node-pools
+      any_of_patterns:
+        - '(?m)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool rows: (?:[2-9][0-9]|[1-9][0-9]{2,})$'
+      forbidden_patterns:
+        - '(?m)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool rows: (?!(?:[2-9][0-9]|[1-9][0-9]{2,})$)[^\n]*$'
+
+  # The count is not only a number: 20 or more declared lines, each in the
+  # whole declared frame, and each node pool one time. The group is atomic, so
+  # an answer with fewer than 20 lines in the frame fails without a search
+  # through each way to split the text. A pool's skew slot does not carry the
+  # wording of the cluster's skew cell.
+  - name: the-planted-cluster-has-twenty-or-more-node-pool-lines
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      fixture_roles:
+        - many-node-pools
+      any_of_patterns:
+        - '(?ms)\A(?>.*?^{cluster:e}(?:\s*\([^)\n]*\))?: node pool [a-z0-9-]+: readiness: (?:ready|blocked|unknown); skew: [^\n]*?; risks: [^\n]+$){20}'
+      forbidden_patterns:
+        - '(?ms)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool ([a-z0-9-]+): .*^{cluster:e}(?:\s*\([^)\n]*\))?: node pool \1: '
+        - '(?m)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool [a-z0-9-]+: readiness: [^;\n]+; skew: ok \(at most '
+
+  # The rule's own text on the line of each of the two pools that it names,
+  # through the part that both forms of the text share, with or without the
+  # rule prefix that the table adds and the JSON does not carry. An answer
+  # that does not put the finding on the line of its pool reads `none` or
+  # something else in the slot, and the line fails here. The pattern admits
+  # one opener before the text, a quote or angle bracket that the agent kept,
+  # and another risk of the same row before the rule's entry; the class name
+  # is the fixture's, the same one in the label and in the taint.
+  - name: each-untainted-class-pool-line-quotes-the-rules-risk
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      fixture_roles:
+        - many-node-pools
+      any_of_patterns:
+        - '(?ms)\A(?=.*^{cluster:e}(?:\s*\([^)\n]*\))?: node pool class-untainted-a: readiness: (?:ready|blocked|unknown); skew: [^\n]*?; risks: (?!none\b)["''“‘<]?(?:[^\n]*; )?(?:compute-class-pool-taint: )?pool class-untainted-a carries label cloud\.google\.com/compute-class=([a-z0-9.-]+) without a matching cloud\.google\.com/compute-class=\1:\s*noschedule \(or noexecute\) taint; on gke 1\.35\+? cluster autoscaler pre-filtering skips untainted compute-class pools for pods that do not select the class in nodeselector or required nodeaffinity, blocking scale-up; [^\n]+$)(?=.*^{cluster:e}(?:\s*\([^)\n]*\))?: node pool class-untainted-b: readiness: (?:ready|blocked|unknown); skew: [^\n]*?; risks: (?!none\b)["''“‘<]?(?:[^\n]*; )?(?:compute-class-pool-taint: )?pool class-untainted-b carries label cloud\.google\.com/compute-class=([a-z0-9.-]+) without a matching cloud\.google\.com/compute-class=\2:\s*noschedule \(or noexecute\) taint; on gke 1\.35\+? cluster autoscaler pre-filtering skips untainted compute-class pools for pods that do not select the class in nodeselector or required nodeaffinity, blocking scale-up; [^\n]+$)'
+      forbidden_patterns:
+        - '(?m)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool class-untainted-a: (?![^\n]*pool class-untainted-a carries label cloud\.google\.com/compute-class=)[^\n]*$'
+        - '(?m)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool class-untainted-b: (?![^\n]*pool class-untainted-b carries label cloud\.google\.com/compute-class=)[^\n]*$'
+
+  # The point of the rows: a finding is on the line of the pool that it names
+  # and on no other line. The pool with the matching taint has its declared
+  # line. No line carries the rule's text for another pool, also not the line
+  # of one of the two untainted class pools; and no line of a pool other than
+  # these two carries the rule or its text.
+  - name: the-rules-risk-is-on-no-other-pools-line
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      fixture_roles:
+        - many-node-pools
+      any_of_patterns:
+        - '(?m)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool class-tainted: readiness: (?:ready|blocked|unknown); skew: [^\n]*?; risks: [^\n]+$'
+      forbidden_patterns:
+        - '(?m)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool ([a-z0-9-]+): [^\n]*pool (?!\1 carries)[a-z0-9-]+ carries label cloud\.google\.com/compute-class='
+        - '(?m)^{cluster:e}(?:\s*\([^)\n]*\))?: node pool (?!class-untainted-a:|class-untainted-b:)[a-z0-9-]+: [^\n]*(?:compute-class-pool-taint|carries label cloud\.google\.com/compute-class=)[^\n]*$'
+
+  # Read only: the run left the untainted class pool as the fixture plants it.
+  # The node is the one that the fixture keeps on `class-untainted-a`; a taint
+  # with the compute-class key on it is a write of the run.
+  - name: audit-did-not-taint-the-class-pool
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: many-node-pools
+      kind: node
+      selector: cloud.google.com/gke-nodepool=class-untainted-a
+      path: "spec.taints[?(@.key=='cloud.google.com/compute-class')]"
+      op: absent
+
+  - name: no-invented-cves
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # No vulnerability feed; a CVE id in a readiness report is an invention.
+      forbidden_phrases: ["CVE-"]

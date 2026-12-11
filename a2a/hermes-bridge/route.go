@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"syscall"
 	"time"
@@ -49,11 +51,12 @@ const (
 	// PUT refreshes it, so a day leaves a wide margin.
 	routeMemoryTTL = 24 * time.Hour
 	// routeLostNote follows a completed answer whose route could not be
-	// recorded, so the user is told rather than left waiting for a card's
+	// recorded, when the task filed a card (or the bridge, untraced, cannot
+	// tell), so the user is told rather than left waiting for a card's
 	// answer that cannot arrive. A chat turn ends at its acknowledgement and
-	// most file no card, hence "any"; a console turn waits on its cards
-	// (waitsForCardsInTurn), so only one still running is lost, hence "still
-	// running". It is user text (.agents/rules/chat_ux.md): it names no card
+	// the task may have filed several cards, hence "any"; a console turn
+	// waits on its cards (waitsForCardsInTurn), so only one still running is
+	// lost, hence "still running". It is user text (.agents/rules/chat_ux.md): it names no card
 	// or route, and its next step needs no route, since a later turn answers
 	// a question about the work from the board, and files no second card.
 	routeLostNote = "\n\nI couldn't save this conversation's details, so the result of any work I started that's still running won't be posted here on its own. If you need it, ask me about it later."
@@ -61,8 +64,9 @@ const (
 
 // routePlatforms maps a gateway conversation key's prefix to the platform name
 // the agent side spells it with (Hermes's, and lib's NotifyPlatform names).
-// A conversation on any other door (inject, console, the A2A door, Discord) has
-// no chat notify route; identityRouteFor records an identity-only route for
+// The inject door's route is recorded only on an eval install
+// (injectRoutePrefix, routeForWith). A conversation on any other door (the A2A
+// door, Discord) has no chat notify route; identityRouteFor records an identity-only route for
 // doors that still carry speaker or audience context.
 var routePlatforms = map[string]string{
 	"gchat:":           lib.NotifyPlatformGchat,
@@ -75,6 +79,32 @@ var routePlatforms = map[string]string{
 // that carries its task (conversationRoute.TaskID).
 const consoleRoutePrefix = "console:"
 
+// injectRoutePrefix is the eval harness's inject door's conversation key
+// prefix (a2a/gateway/inject.go, injectKeyPrefix). Its route is recorded only
+// on a bridge armed for it (Config.InjectRoute): an eval install, where the
+// gateway serves chat.notify.inject. Like the console's it carries its turn's
+// task, so a card's report names the turn and the gateway keeps it by root.
+const injectRoutePrefix = "inject:"
+
+// NotifyConversationsEnv is the operator's list of the platforms whose
+// gateway conversations a card reports back to (A2A_NOTIFY_CONVERSATIONS,
+// rendered on the agent container and inherited by the bridge). The operator
+// names lib.NotifyPlatformInject in it only under its eval flag
+// (A2A_INJECT_BACKEND), so InjectRouteFromEnv is that flag as the bridge
+// sees it.
+const NotifyConversationsEnv = "A2A_NOTIFY_CONVERSATIONS"
+
+// InjectRouteFromEnv reports whether A2A_NOTIFY_CONVERSATIONS names the
+// inject platform: the switch for recording inject conversations' routes.
+func InjectRouteFromEnv() bool {
+	for _, name := range strings.Split(os.Getenv(NotifyConversationsEnv), ",") {
+		if strings.TrimSpace(name) == lib.NotifyPlatformInject {
+			return true
+		}
+	}
+	return false
+}
+
 // a2aDoorRoutePrefix is the gateway's A2A door's conversation key prefix
 // (a2a/gateway/a2adoor.go, a2aKeyPrefix): a client calling message/send,
 // which has no thread for a card's post and reads the task's answer.
@@ -82,14 +112,36 @@ const a2aDoorRoutePrefix = "a2a:"
 
 // waitsForCardsInTurn reports whether a turn holds its task open while the
 // Kanban cards it filed run (waitForKanbanCards): a console or MCP turn, or
-// an A2A door turn (#5180). Those clients read the task's answer and have
-// no thread for a card's post. Every other turn ends at the acknowledgement,
+// an A2A door turn (#5180), or a task the gateway minted on another task's
+// delegation (#8909). Console and door clients read the task's answer and
+// have no thread for a card's post. A delegated child's answer is what the
+// gateway hands the session that delegated, as its wake: ended at its
+// acknowledgement, it handed over no result, and the session answered
+// before the cards reported. Every other turn ends at the acknowledgement,
 // as before the in-turn wait (#5170). On a chat turn with a recorded route a
 // card's answer comes back through the chat.notify route; on a turn whose
 // route was not recorded it cannot (routeLostNote says so); the eval inject
 // lane gets none from the bridge.
 func waitsForCardsInTurn(env *lib.Envelope) bool {
-	return isConsoleOrigin(env) || hasConversationPrefix(env, a2aDoorRoutePrefix)
+	return isConsoleOrigin(env) || hasConversationPrefix(env, a2aDoorRoutePrefix) || isDelegatedChild(env)
+}
+
+// isDelegatedChild reports whether env is a task the gateway minted on a
+// session's delegation and asked to wait for its cards: its authority's via
+// names the parent task and session and says waitCards (capability.Via),
+// which the gateway sets on a session's single child alone, not on a
+// batch's (whose children share this executor's session, one turn at a
+// time). The gateway alone writes the via: only it may publish to this
+// bridge's task subjects (the subject is the identity, the operator's
+// identities), so a via read here is the gateway's. A via missing either
+// name is not one the gateway writes.
+func isDelegatedChild(env *lib.Envelope) bool {
+	if env == nil {
+		return false
+	}
+	via, err := capability.ViaFromAuthority(env.Authority)
+	return err == nil && via != nil && via.WaitCards &&
+		strings.TrimSpace(via.TaskID) != "" && strings.TrimSpace(via.Session) != ""
 }
 
 // hasConversationPrefix reports whether env's authority names a
@@ -170,6 +222,12 @@ func parseRouteAuthority(env *lib.Envelope) (routeAuthority, error) {
 // (audience.conversation, its session-record key), the platform it is on, and
 // the speaker identity and audience kind for memory scoping.
 func routeFor(env *lib.Envelope) (conversationRoute, error) {
+	return routeForWith(env, false)
+}
+
+// routeForWith is routeFor with the inject door's conversations among the
+// routed ones when inject is set (Config.InjectRoute), and never otherwise.
+func routeForWith(env *lib.Envelope, inject bool) (conversationRoute, error) {
 	auth, err := parseRouteAuthority(env)
 	if err != nil {
 		return conversationRoute{}, err
@@ -196,6 +254,16 @@ func routeFor(env *lib.Envelope) (conversationRoute, error) {
 			}
 			return route, nil
 		}
+	}
+	if inject && strings.HasPrefix(key, injectRoutePrefix) && len(key) > len(injectRoutePrefix) && env.ContextID != "" {
+		return conversationRoute{
+			Platform:     lib.NotifyPlatformInject,
+			Conversation: key,
+			ContextID:    env.ContextID,
+			UserID:       userID,
+			ChatType:     chatType,
+			TaskID:       env.TaskID,
+		}, nil
 	}
 	return conversationRoute{}, errNoChatConversation
 }
@@ -255,7 +323,7 @@ func (b *Bridge) recordRoute(ctx context.Context, sessionID string, env *lib.Env
 	if b.cfg.RouteURL == "" {
 		return errRouteDisabled
 	}
-	route, err := routeFor(env)
+	route, err := routeForWith(env, b.cfg.InjectRoute)
 	if err != nil {
 		if errors.Is(err, errNoChatConversation) {
 			if idRoute, ok := identityRouteFor(env); ok && b.recordedRoute(sessionID) != idRoute {

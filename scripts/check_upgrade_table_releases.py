@@ -47,6 +47,20 @@ upgrading reads the top of the table. `pending` rows must run in order of their 
 backticks and a `#<number>: ` prefix aside), so concurrent changes add rows at different places (#6286);
 a misplaced row is reported with the row it belongs below.
 
+A change that has not shipped can instead be a fragment, FRAGMENT_DIR/<slug>.yaml, holding the row's
+`change` and `meets` cells (#8356); the site build renders each as a `pending` row on top of the table
+(scripts/render_upgrade_pending.py), and the release job's relabel moves it into the table as a released
+row. A fragment's commit is its `origin`, the commit that added the row it was moved from, or else the
+commit that added the file (fragment_commit). A fragment is held to the rules of a `pending` row: it fails
+once a release contains it (fragment_release: the release's tag contains that commit, or its own tree holds
+the change text, as a fragment or a table row), with the same grace on a push to main and the same warning
+on a change that leaves it alone; a change that removes the text of a fragment a release or an open
+candidate contains fails (removed_fragment_problems). A fragment whose change text is also a table row's or
+another fragment's fails, and so does one that is malformed (fragment_parse_problems): a name that is not
+`<slug>.yaml`, a key other than `change`, `meets` and `origin`, a cell over CELL_WORD_LIMIT words or with a
+`|`, or an `origin` that is not a full commit in this history. With no fragment, the check reads the table
+alone, as it did before fragments.
+
 The check needs the history and the release tags, so it fails on a shallow clone or one with no
 release tag rather than pass with nothing to compare.
 
@@ -101,6 +115,7 @@ CANDIDATE_GLOB = "staging_*"
 # separator. The first line after it that does not start with this ends it, and so does a heading.
 RELEASE_HEADER = ("Release", "Change")
 TABLE_CELL_SEPARATOR = "|"
+CELL_PREFIX = "| "
 TABLE_HEADER_LINES = 2
 HEADING_PREFIX = "#"
 EXIT_OK = 0
@@ -117,7 +132,7 @@ WARNING_PREFIX = "warning: "
 # One entry per line, `<full commit> <change text>`; a line whose first non-blank character is `#` is
 # a comment. Only a full commit is accepted: a tag name or `HEAD~1` would pass any label, and a short
 # hash can turn ambiguous.
-TRACES_FILE = "scripts/upgrade_table_traces.txt"
+TRACES_FILE = "docs/upgrade-table-traces.txt"
 TRACE_COMMENT = "#"
 TRACE_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 PENDING_REWORD_NOTE = (f" To reword a {PENDING} row after its release, label the new text with the release and name "
@@ -135,8 +150,30 @@ GRACE_NOTE = (f"warning: a release tagged under {PENDING_GRACE_HOURS} hours ago 
 WARNING_NOTE = ("warning: this change does not add or relabel these rows, so they do not fail it; "
                 f"main's push run fails until a pull request relabels them ({PENDING} rows once their release "
                 f"is {PENDING_GRACE_HOURS} hours old).")
+FRAGMENT_WARNING_NOTE = ("warning: this change does not edit these fragments, so they do not fail it; main's push "
+                         f"run fails on them ({PENDING} ones once their release is {PENDING_GRACE_HOURS} hours old).")
 UNTAGGED_NOTE = ("note: rows labelled {releases} are not checked: no such tag is here. If a release is out, "
                  "run `git fetch --tags` and check again.")
+# One file per unshipped change, so two pull requests never edit the same lines (#8356). A fragment holds
+# the row's two text cells; its Release cell is `pending` until the relabel moves it into the table.
+FRAGMENT_DIR = "docs/upgrade-pending"
+FRAGMENT_SUFFIX = ".yaml"
+FRAGMENT_README = "README.md"
+FRAGMENT_SLUG = re.compile(r"^[a-z0-9-]+$")
+FRAGMENT_CHANGE = "change"
+FRAGMENT_MEETS = "meets"
+# The commit that added the table row a fragment was moved from, so a release cut from a candidate older
+# than the move still counts as containing it. Only moved rows carry one.
+FRAGMENT_ORIGIN = "origin"
+FRAGMENT_CELLS = (FRAGMENT_CHANGE, FRAGMENT_MEETS)
+FRAGMENT_KEYS = (*FRAGMENT_CELLS, FRAGMENT_ORIGIN)
+try:
+    from check_docs_prose import CELL_WORD_LIMIT, word_count
+except ImportError:  # a copy of this script on its own, as the relabel's tests run it
+    CELL_WORD_LIMIT = 120
+
+    def word_count(text: str) -> int:
+        return len(re.findall(r"[\w][\w'’./:-]*", text))
 
 
 @dataclass(frozen=True)
@@ -144,6 +181,16 @@ class Row:
     line: int
     release: str
     change: str
+
+
+@dataclass(frozen=True)
+class Fragment:
+    """A fragment's cells as written, each with its whitespace collapsed to single spaces so it fits on one
+    table line; compared by text_key()."""
+    path: str
+    change: str
+    meets: str
+    origin: str | None
 
 
 def git(*args: str) -> str:
@@ -237,26 +284,50 @@ def change_key(change: str) -> str:
     return CHANGE_PREFIX.sub("", change.strip())
 
 
+def text_key(change: str) -> str:
+    """change_key() with runs of whitespace as one space: how a fragment's change text is compared with a
+    table row's or another fragment's. A fragment's cells are written with their whitespace collapsed and a
+    row's are not, so only this key matches them either way. For comparison only: rows and fragments are
+    written as they are."""
+    return " ".join(change_key(change).split())
+
+
+def recorded_rewords(base: str, traced: dict[str, str]) -> list[Row]:
+    """The rows this change adds to the table with a TRACES_FILE entry: each is a recorded reword, and excuses
+    one removed `pending` row or fragment of its release (removed_pending_problems,
+    removed_fragment_problems), which share the one list so a reword excuses one removal in all.
+
+    A row whose text a fragment of the base holds is that fragment moved into the table, not a reword,
+    and excuses nothing."""
+    base_texts = {row.change for row in rows(page_at(base))}
+    moved = {text_key(fragment.change) for fragment in fragments(base)[0]}
+    return [row for row in page_rows()
+            if row.change not in base_texts and row.change in traced and text_key(row.change) not in moved]
+
+
 def removed_pending_problems(base: str, tags: set[str], traced: dict[str, str],
-                             base_traced: dict[str, str]) -> list[str]:
+                             base_traced: dict[str, str], recorded: list[Row] | None = None) -> list[str]:
     """The `pending` rows of the base page that a release, or an open release candidate, already contains
     and that this change removes.
 
     A reword of such a row would otherwise trace to the rewording commit and pass. The row is excused when
     this change adds a row labelled with that release with a TRACES_FILE entry, which is how a reword is
     recorded; the release-row check then requires the release to contain the entry's commit. Each such row
-    excuses one removed row, since the check cannot tell which new row an old one became.
+    excuses one removed row, since the check cannot tell which new row an old one became. `recorded`
+    (recorded_rewords) is used up as rows are excused; main() passes the list it then hands to
+    removed_fragment_problems.
     """
     found = []
     current = page_rows()
     texts = {row.change for row in current}
+    # A row moved into a fragment keeps its text, as the migration to fragments does (#8356).
+    fragment_texts = {text_key(fragment.change) for fragment in fragments()[0]}
     base_rows = rows(page_at(base))
-    base_texts = {row.change for row in base_rows}
     # Rows this change adds with a trace entry: a recorded reword, if one is labelled with the release.
-    recorded = [row for row in current if row.change not in base_texts and row.change in traced]
+    recorded = recorded_rewords(base, traced) if recorded is None else recorded
     candidates = None  # read once, and only if a removed row is in no release
     for row in base_rows:
-        if row.release != PENDING or row.change in texts:
+        if row.release != PENDING or row.change in texts or text_key(row.change) in fragment_texts:
             continue
         # As for a `pending` row on the page, the base's trace entry names the row's commit if it has one.
         commit = base_traced.get(row.change.strip()) or row_commit(row.change, base)
@@ -572,6 +643,239 @@ def labelled_row_problem(row: Row, traced: dict[str, str]) -> str | None:
             + TRACE_HINT)
 
 
+def fragment_files(ref: str | None = None) -> dict[str, str]:
+    """The entries of FRAGMENT_DIR (path from the top of the repository -> text), in the working tree, or at
+    `ref`; {} with no such directory. A directory in it reads as empty text."""
+    if ref is None:
+        folder = Path(git("rev-parse", "--show-toplevel").strip()) / FRAGMENT_DIR
+        if not folder.is_dir():
+            return {}
+        return {f"{FRAGMENT_DIR}/{entry.name}": entry.read_text(encoding="utf-8") if entry.is_file() else ""
+                for entry in sorted(folder.iterdir())}
+    listed = git("ls-tree", "--name-only", ref, "--", f"{FRAGMENT_DIR}/").splitlines()
+    return {path: file_at(ref, path) for path in sorted(listed)}
+
+
+def fragment_row(release: str, fragment: Fragment) -> str:
+    """A fragment as a line of the table, labelled `release` (`pending` on the site, a release once moved)."""
+    return f"{CELL_PREFIX}{release} {CELL_PREFIX}{fragment.change} {CELL_PREFIX}{fragment.meets} {TABLE_CELL_SEPARATOR}"
+
+
+def parse_fragment(path: str, text: str) -> tuple[Fragment | None, list[str]]:
+    """The fragment a file holds, or None and what is wrong with it."""
+    name = Path(path).name
+    slug = name[:-len(FRAGMENT_SUFFIX)] if name.endswith(FRAGMENT_SUFFIX) else ""
+    if not FRAGMENT_SLUG.match(slug):
+        return None, [f"{path}: a fragment is named <slug>{FRAGMENT_SUFFIX}, its slug lowercase letters, digits "
+                      f"and hyphens; only fragments and {FRAGMENT_README} belong in {FRAGMENT_DIR}"]
+    import yaml  # only a tree with a fragment needs PyYAML
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        return None, [f"{path}: not valid YAML: {' '.join(str(error).split())}"]
+    keys = ", ".join(FRAGMENT_KEYS)
+    if not isinstance(data, dict):
+        return None, [f"{path}: a fragment is a YAML mapping of the keys {keys}"]
+    found = []
+    unknown = sorted(str(key) for key in data if key not in FRAGMENT_KEYS)
+    if unknown:
+        found.append(f"{path}: unknown key {', '.join(unknown)}; a fragment holds {keys} only")
+    cells = {}
+    for key in FRAGMENT_CELLS:
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
+            found.append(f"{path}: `{key}` is missing or not text; it is the row's {key} cell")
+            continue
+        cells[key] = " ".join(value.split())
+        if TABLE_CELL_SEPARATOR in cells[key]:
+            found.append(f"{path}: `{key}` holds a `{TABLE_CELL_SEPARATOR}`, which would split the table cell; "
+                         "reword it")
+        if (words := word_count(cells[key])) > CELL_WORD_LIMIT:
+            found.append(f"{path}: `{key}` is {words} words; a table cell holds at most {CELL_WORD_LIMIT}")
+    origin = data.get(FRAGMENT_ORIGIN)
+    if origin is not None and not (isinstance(origin, str) and TRACE_COMMIT.match(origin)):
+        found.append(f"{path}: `{FRAGMENT_ORIGIN}` is the full 40-character commit that added the row the "
+                     "fragment was moved from, in quotes")
+    if found:
+        return None, found
+    return Fragment(path, cells[FRAGMENT_CHANGE], cells[FRAGMENT_MEETS], origin), []
+
+
+def fragments(ref: str | None = None) -> tuple[list[Fragment], list[tuple[str, str]]]:
+    """The well-formed fragments of the working tree (or of `ref`), and (path, problem) for each malformed one."""
+    found, malformed = [], []
+    for path, text in fragment_files(ref).items():
+        if Path(path).name == FRAGMENT_README:
+            continue
+        fragment, wrong = parse_fragment(path, text)
+        if fragment is not None:
+            found.append(fragment)
+        malformed.extend((path, problem) for problem in wrong)
+    return found, malformed
+
+
+def adding_commit(path: str, ref: str = "HEAD") -> str | None:
+    """The newest commit in `ref`'s history that added `path`; None when none did.
+
+    The newest, not the oldest: the relabel deletes a fragment it moves, so a later change can use the
+    same slug again, and the commit that added the earlier file is not this one's. Renames are not
+    followed: git guesses them by similarity, and two short fragments look alike, so a new fragment
+    added beside a deleted one would take the deleted one's commit."""
+    commits = git("log", "--format=%H", "--diff-filter=A", "--no-renames", ref, "--", path).split()
+    return commits[0] if commits else None
+
+
+def fragment_commit(fragment: Fragment, ref: str = "HEAD") -> str | None:
+    """The commit a fragment's change shipped in: its `origin` if it has one, else the commit that added it.
+
+    A moved row's origin is the commit that added the row to the table, so a release cut from a candidate
+    older than the move, which holds the row but not the fragment, still counts as containing it."""
+    return fragment.origin or adding_commit(fragment.path, ref)
+
+
+@cache
+def tag_changes(tag: str) -> frozenset[str]:
+    """The change texts a release's own tree holds, its table's rows and its fragments, by text_key()."""
+    return frozenset({text_key(row.change) for row in rows(page_at(tag))}
+                     | {text_key(f.change) for f in fragments(tag)[0]})
+
+
+def fragment_release(fragment: Fragment, tags: set[str], ref: str = "HEAD") -> tuple[str, bool] | None:
+    """The first release, in version order, that contains a fragment, and whether by its commit
+    (fragment_commit); None while no release does.
+
+    A release contains it when its tag contains the fragment's commit, or when its own tree holds the
+    change text, as a fragment or a table row (a change cherry-picked to the release branch). The relabel
+    (relabel_upgrade_table_pending.py) calls this too, so it moves what this check fails on."""
+    commit = fragment_commit(fragment, ref)
+    for tag in sorted(tags, key=version_key):
+        if commit and git_ok("merge-base", "--is-ancestor", commit, f"refs/tags/{tag}"):
+            return tag, True
+        if text_key(fragment.change) in tag_changes(tag):
+            return tag, False
+    return None
+
+
+def fragment_problem(fragment: Fragment, tags: set[str]) -> str | None:
+    """Why a fragment must be moved into the table (fragment_release names the release), or None."""
+    shipping = fragment_release(fragment, tags)
+    if shipping is None:
+        return None
+    tag, by_commit = shipping
+    commit = fragment_commit(fragment) or ""
+    named = f"its {FRAGMENT_ORIGIN}" if fragment.origin else "the commit that added it"
+    shipped = f"{commit[:12]}, {named}" if by_commit else "its change text in its own tree"
+    return (f"{fragment.path}: the fragment \"{fragment.change}\" is still pending, but {tag} contains {shipped}. "
+            f"The release job's relabel pull request moves it into the table as a {tag} row; if that pull "
+            "request is stuck, whoever owns the release workflow re-runs scripts/release/open_upgrade_relabel_pr.sh.")
+
+
+def fragment_in_grace(fragment: Fragment, tags: set[str]) -> bool:
+    """Whether the first release containing a fragment was tagged under PENDING_GRACE_HOURS ago."""
+    shipping = fragment_release(fragment, tags)
+    return shipping is not None and time.time() - tag_time(shipping[0]) < PENDING_GRACE_HOURS * SECONDS_PER_HOUR
+
+
+def duplicate_fragment_problems(found: list[Fragment]) -> list[tuple[tuple[str, ...], str]]:
+    """(paths, problem) for each fragment whose change text a table row or an earlier fragment already has: a
+    change has one row, and the change text is its key. The paths are every fragment in the collision, so
+    a change that edits either one is charged with it."""
+    table = {text_key(row.change) for row in table_rows(working_file(UPGRADE_PAGE))}
+    seen: dict[str, str] = {}
+    problems_ = []
+    for fragment in found:
+        key = text_key(fragment.change)
+        if key in table:
+            problems_.append(((fragment.path,), f"{fragment.path}: the change text \"{fragment.change}\" is also a "
+                                                f"row of the table in {UPGRADE_PAGE}; a change has one row"))
+        elif key in seen:
+            problems_.append(((fragment.path, seen[key]), f"{fragment.path}: the change text \"{fragment.change}\" "
+                                                          f"is also {seen[key]}'s; a change has one row"))
+        else:
+            seen[key] = fragment.path
+    return problems_
+
+
+def fragment_findings(base: str | None, tags: set[str]) -> tuple[list[str], list[str], list[str]]:
+    """The fragment problems that fail this run, those that only warn it, and those a fresh release graces.
+
+    As for a table row, a problem fails only where it can be fixed: on a push to main (no base), and on a
+    change that edits the fragment (or, for a change text the table also has, the page). On a push, a
+    fragment a release tagged under PENDING_GRACE_HOURS ago contains warns while the relabel is in review."""
+    found, malformed = fragments()
+    page_changed = base is None or page_at(base) != working_file(UPGRADE_PAGE)
+    failed: list[str] = []
+    warned: list[str] = []
+    graced: list[str] = []
+
+    def changed(path: str) -> bool:
+        return base is None or file_at(base, path) != working_file(path)
+
+    def sort(path: str, problem: str, touched: bool = False) -> None:
+        (failed if touched or changed(path) else warned).append(problem)
+
+    for path, problem in malformed:
+        sort(path, problem)
+    for paths, problem in duplicate_fragment_problems(found):
+        sort(paths[0], problem, page_changed or any(changed(path) for path in paths))
+    for fragment in found:
+        if fragment.origin and not git_ok("merge-base", "--is-ancestor", fragment.origin, "HEAD"):
+            sort(fragment.path, f"{fragment.path}: its {FRAGMENT_ORIGIN} {fragment.origin} is not a commit in "
+                                "this history")
+            continue
+        if problem := fragment_problem(fragment, tags):
+            if base is None and fragment_in_grace(fragment, tags):
+                graced.append(problem)
+            else:
+                sort(fragment.path, problem)
+    return failed, warned, graced
+
+
+def removed_fragment_problems(base: str, tags: set[str], traced: dict[str, str],
+                              recorded: list[Row] | None = None) -> list[str]:
+    """The fragments of the base that a release, or an open release candidate, already contains and whose
+    change text this change removes, as removed_pending_problems does for a `pending` row.
+
+    The text counts as kept while a fragment or a table row still has it, so the relabel's own move passes.
+    A row this change adds labelled with that release, with a TRACES_FILE entry, excuses one such fragment,
+    which is how a reword is recorded; `recorded` is the list removed_pending_problems used up first."""
+    base_fragments, _ = fragments(base)
+    if not base_fragments:
+        return []
+    current = page_rows()
+    texts = {text_key(fragment.change) for fragment in fragments()[0]} | {text_key(row.change) for row in current}
+    recorded = recorded_rewords(base, traced) if recorded is None else recorded
+    candidates = None  # read once, and only if a removed fragment is in no release
+    found = []
+    for fragment in base_fragments:
+        if text_key(fragment.change) in texts:
+            continue
+        shipping = fragment_release(fragment, tags, base)
+        if shipping is None:
+            candidates = open_candidates(tags) if candidates is None else candidates
+            commit = fragment_commit(fragment, base)
+            candidate = next((tag for tag in candidates
+                              if (commit and git_ok("merge-base", "--is-ancestor", commit, f"refs/tags/{tag}"))
+                              or text_key(fragment.change) in tag_changes(tag)), None)
+            if candidate is not None:
+                found.append(f"{fragment.path}: this change removes the fragment \"{fragment.change}\", which the "
+                             f"release candidate {candidate} already contains, so its release ships the old text. "
+                             "Keep it until that release is tagged and the release job's relabel moves it into "
+                             "the table.")
+            continue
+        tag, _ = shipping
+        match = next((new for new in recorded if new.release == tag), None)
+        if match is not None:
+            recorded.remove(match)
+            continue
+        found.append(f"{fragment.path}: this change removes the fragment \"{fragment.change}\", which {tag} already "
+                     f"contains. Leave it for the release job's relabel, which moves it into the table as a {tag} "
+                     f"row, and reword or drop the row in a later change; or reword it now as a {tag} row of the "
+                     f"table, with its shipped commit for the new text in {TRACES_FILE}.")
+    return found
+
+
 def comparison_base() -> str | None:
     """The commit this run's page is compared with, or None when every wrong label fails the run (a
     `pending` row a release tagged under PENDING_GRACE_HOURS ago contains only warns)."""
@@ -644,10 +948,22 @@ def main() -> int:
     # A change that removes the text of a `pending` row a release or an open candidate already contains
     # fails; a push has no base, so it is not read there.
     base_traced = {change: commit for change, (_, commit) in base_entries.items()}
-    removed = removed_pending_problems(base, release_tags(), traced, base_traced) if base is not None else []
-    for problem in failed + failed_traces + cells + order + removed:
+    # One list of recorded rewords for both removal rules, so a reword excuses one removal in all.
+    recorded = recorded_rewords(base, traced) if base is not None else []
+    removed = removed_pending_problems(base, release_tags(), traced, base_traced, recorded) if base is not None else []
+    # Fragments get the rules of a `pending` row; with no fragment, these are empty and the run is as before.
+    fragment_failed, fragment_warned, fragment_graced = fragment_findings(base, release_tags())
+    removed_fragments = removed_fragment_problems(base, release_tags(), traced, recorded) if base is not None else []
+    for problem in fragment_warned + fragment_graced:
+        print(WARNING_PREFIX + problem, file=sys.stderr)
+    if fragment_warned:
+        print(FRAGMENT_WARNING_NOTE, file=sys.stderr)
+    if fragment_graced:
+        print(GRACE_NOTE, file=sys.stderr)
+    fragment_failed += removed_fragments
+    for problem in failed + failed_traces + cells + order + removed + fragment_failed:
         print(problem, file=sys.stderr)
-    return EXIT_FAILED if failed or failed_traces or cells or order or removed else EXIT_OK
+    return EXIT_FAILED if failed or failed_traces or cells or order or removed or fragment_failed else EXIT_OK
 
 
 if __name__ == "__main__":
