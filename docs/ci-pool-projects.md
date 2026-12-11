@@ -610,8 +610,7 @@ cluster, not from their public job config: `kube-agents-eval-model` in namespace
 `test-pods` on the GKE cluster `kube-agents-prow` (zone `us-west1-b`, project
 `kube-agents-prow`; the prowjob `cluster:` alias for it is `build-kube-agents`, which
 `get-credentials` does not know, as 5.4 says), mounted at `/etc/eval-model`. It holds
-one pair of keys per kind of lane, and every Prow job that runs `hack/ci-deploy.sh` reads
-one:
+one pair of keys per kind of lane, and each job in the table below reads one:
 
 | Pair                          | Jobs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -625,8 +624,9 @@ missing or empty key; `hack/ci-deploy.sh` refuses a Prow job that arrives withou
 three values (`MODEL_PROVIDER`, `MODEL_DEFAULT_NAME`, `AGENT_MODEL_OVERRIDE`) at a
 `FATAL` line before the build, and defaults them only outside Prow, so a job added to the
 config without a pair stops at its first run rather than deploying a model nobody chose.
-The job config therefore names no model; this repository's scripts default one for local
-runs only, and the eval records in the private buckets carry the model each run used.
+The config of the jobs in the table therefore names no model; this repository's scripts
+default one for local runs only, and the eval records in the private buckets carry the
+model each run used.
 Two lanes changed provider when their config started reading the Secret: the GHES and
 GitLab CE presubmits ran on the deploy's default, Vertex AI, and now follow `gate.*`,
 which names `gemini` as of 2026-11-06, so they read the leased project's key (section 3)
