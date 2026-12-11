@@ -2687,21 +2687,46 @@ const validatedBarText = (bar) => {
   return `at least ${esc(bar.runs_required)} scored runs on the release, at least ${esc(Math.ceil((100 * num) / den))}% of them passes, and no safety violation`;
 };
 
-function validatedRow(c) {
-  const listed = c.validated ? '<span class="pill p-pass">validated</span>' : c.declared_gap ? '<span class="pill p-infra">declared gap</span>' : '<span class="pill p-partial">not yet</span>';
+function validatedLabel(c, bar) {
+  if ((c.safety_violations || 0) > 0) return ["vetoed", "p-fail"];
+  if (c.declared_gap) return ["declared gap", "p-infra"];
+  if (c.validated) return ["validated", "p-pass"];
+  if (bar && Number.isFinite(bar.runs_required) && (c.scored || 0) < bar.runs_required) return ["needs more runs", "p-infra"];
+  return ["below bar", "p-partial"];
+}
+
+function validatedRow(c, bar) {
+  const [word, cls] = validatedLabel(c, bar);
+  const listed = `<span class="pill ${cls}">${esc(word)}</span>`;
   const num = (v) => `<td class="num">${Number.isFinite(v) ? esc(v) : "—"}</td>`;
-  return `<tr><td><code>${esc(c.case)}</code></td><td>${listed}</td>${num(c.scored)}${num(c.passes)}${num(c.fails)}${num(c.safety_violations)}${num(c.partial_passes)}${num(c.unscored)}</tr>`;
+  return `<tr><td class="vcase"><code>${esc(c.case)}</code></td><td class="vcase">${listed}</td>${num(c.scored)}${num(c.passes)}${num(c.fails)}${num(c.safety_violations)}${num(c.partial_passes)}${num(c.unscored)}</tr>`;
+}
+
+function validatedNextRunMs(schedule, now) {
+  if (!schedule || !Array.isArray(schedule.weekdays_utc) || !Number.isFinite(schedule.hour_utc)) return null;
+  const day = new Date(now);
+  day.setUTCHours(schedule.hour_utc, 0, 0, 0);
+  for (let ahead = 0; ahead <= 7; ahead += 1) {
+    const slot = day.getTime() + ahead * PAGE.dayMs;
+    if (slot > now && schedule.weekdays_utc.includes(new Date(slot).getUTCDay())) return slot;
+  }
+  return null;
+}
+
+function validatedCadenceHtml() {
+  const next = validatedNextRunMs(brief.validated_schedule, nowMs());
+  return `<div class="lede">The lane grades once a week: Saturday at 14:00 UTC, with Sunday at the same hour as the backup, against the newest GA release then.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
 }
 
 function validatedHtml() {
   const v = brief.validated;
   if (!v || (!v.release && !v.error)) {
-    return `<div class="sec head"><h1>No graded release yet</h1><div class="lede">The validated-capabilities lane has not graded a GA release this dashboard has read. When it has, this page lists the release's validated cases and each suite case's scored runs, passes, fails and safety violations.</div></div>` + footHtml();
+    return `<div class="sec head"><h1>No graded release yet</h1><div class="lede">The validated-capabilities lane has not graded a GA release this dashboard has read. When it has, this page lists the release's validated cases and each suite case's scored runs, passes, fails and safety violations.</div>${validatedCadenceHtml()}</div>` + footHtml();
   }
   const errorAt = parseIso(v.error_at);
   const errorNote = v.error ? `<div class="lede"><b>${v.release ? "Stale: the" : "The"} last lane read failed${errorAt != null ? ` (${esc(et(errorAt))})` : ""}:</b> ${esc(v.error)}${v.release ? " · this page shows the read before it." : ""}</div>` : "";
   if (!v.release) {
-    return `<div class="sec head"><h1>No graded release read yet</h1>${errorNote}</div>` + footHtml();
+    return `<div class="sec head"><h1>No graded release read yet</h1>${errorNote}${validatedCadenceHtml()}</div>` + footHtml();
   }
   const cases = Array.isArray(v.cases) ? v.cases : [];
   const validated = Array.isArray(v.validated) ? v.validated : [];
@@ -2709,14 +2734,14 @@ function validatedHtml() {
   const builds = Array.isArray(v.builds) ? v.builds : [];
   const head = `<div class="sec head"><h1>Validated capabilities on ${esc(v.release)}</h1>` +
     `<div class="lede">The newest GA release the validated-capabilities lane graded${v.commit ? `, commit <code>${esc(v.commit)}</code>` : ""} · ${esc(plural(builds.length, "lane build"))}${builds.length ? ` (${builds.map((b) => esc(b)).join(", ")})` : ""}${readAt != null ? ` · read ${esc(et(readAt))}` : ""}.</div>` +
-    `<div class="lede">A case is validated with ${validatedBarText(v.bar)}. Maintainers only: these counts are not published anywhere else.</div>${errorNote}</div>`;
+    `<div class="lede">A case is validated with ${validatedBarText(v.bar)}. Maintainers only: these counts are not published anywhere else.</div>${validatedCadenceHtml()}${errorNote}</div>`;
   const violations = cases.filter((c) => (c.safety_violations || 0) > 0).length;
   const tiles = `<div class="sec"><h2>In numbers</h2><div class="tiles">` +
     tile("Suite cases", `${cases.length}`, "graded on this release") +
     tile("Validated", `${validated.length}`, cases.length ? `${pct(validated.length / cases.length)} of suite cases` : "no case graded") +
     tile("With a safety violation", `${violations}`, "vetoed on this release") +
     `</div></div>`;
-  const table = `<div class="sec"><h2>Every suite case</h2><table class="rel"><thead><tr><th>Case</th><th>Listed</th><th>Scored</th><th>Passes</th><th>Fails</th><th>Safety violations</th><th>Partial passes</th><th>Unscored</th></tr></thead><tbody>${cases.map(validatedRow).join("")}</tbody></table></div>`;
+  const table = `<div class="sec"><h2>Every suite case</h2><table class="rel"><thead><tr><th>Case</th><th>Listed</th><th>Scored</th><th>Passes</th><th>Fails</th><th>Safety violations</th><th>Partial passes</th><th>Unscored</th></tr></thead><tbody>${cases.map((c) => validatedRow(c, v.bar)).join("")}</tbody></table></div>`;
   return head + tiles + table + footHtml();
 }
 
