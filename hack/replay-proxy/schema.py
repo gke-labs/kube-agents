@@ -89,6 +89,8 @@ LOG_FILE = "log_file"
 LOG_FILE_ERROR = "log_file_error"
 LOG_SEGMENTS_RECOVERED = "log_segments_recovered"
 DATA_MAX_BYTES = "data_max_bytes"
+# The cases replay mode serves (REPLAY_SERVE_CASES), sorted; empty serves all.
+SERVE_CASES = "serve_cases"
 
 # Fields of `job`.
 JOB_KIND = "kind"
@@ -245,3 +247,6 @@ GUARD_NAMES_DROPPED_FILE = "names_dropped_similar_file"
 MISS_ROLE_SETTINGS = "settings"
 MISS_ROLE_NONE = "none"
 MISS_ROLE_NO_CACHE = "no_saved_request"
+# REPLAY_SERVE_CASES is set and the request's eval run tag names no listed
+# case (or is absent or malformed): the cache was not read.
+MISS_ROLE_CASE_NOT_SERVED = "case_not_served"

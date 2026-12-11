@@ -300,17 +300,40 @@ class ChoicesTest(unittest.TestCase):
         chat = cm.report_message("x", after_rows="\n".join(f"line {i}" for i in range(7)))
         self.assertEqual(chat["after"], [f"line {i}" for i in range(5)])
 
-    def test_a_triage_reply_starts_with_its_label(self):
+    def test_a_triage_reply_names_its_option_and_holds_no_title(self):
         triage = {"headline": "Down.", "fold_title": "why", "links": [],
-                  "choices": [("Roll back (recommended)", "apply Option A: Roll back", True),
-                              ("Scale", "apply Option B: Scale", False)]}
+                  "choices": [("Roll back (recommended)", "apply Option A", True),
+                              ("Scale", "apply Option B", False)]}
         chat = cm.triage_message(triage, "report")
         self.assertEqual(chat["choices"], [
-            {"text": "Roll back", "reply": "Roll back — apply Option A", "primary": True},
-            {"text": "Scale", "reply": "Scale — apply Option B"},
+            {"text": "Roll back", "reply": "apply Option A", "primary": True},
+            {"text": "Scale", "reply": "apply Option B"},
         ])
         self.assertIsNone(cm.triage_message(triage, "x" * (cm.FOLD_TEXT_MAX + 1)))
-        self.assertTrue(cm.triage_text(triage, "report").startswith("Down.\nRoll back — apply Option A\n"))
+        # The fallback names each option beside the reply that asks for it.
+        self.assertTrue(cm.triage_text(triage, "report").startswith("Down.\nRoll back — apply Option A\nScale — apply Option B\n"))
+        single = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", "apply", True)]}
+        self.assertEqual(cm.triage_message(single, "report")["choices"], [{"text": "Roll back", "reply": "apply", "primary": True}])
+
+    def test_a_triage_reply_that_is_not_a_fixed_option_reply_makes_no_message(self):
+        # A triage choice whose reply is not a fixed option reply makes no message: the alert keeps the threaded reply.
+        for reply in (
+            "apply Option A: Roll back", "apply: Roll back", "Roll back — apply Option A", "Roll back",
+            "apply option a", "apply Option AB", "apply Option A\nScale", "apply Option A ", "",
+            "apply:", "apply Option b",
+        ):
+            with self.subTest(reply=reply):
+                triage = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", reply, True)]}
+                self.assertIsNone(cm.triage_message(triage, "report"))
+
+    def test_only_a_fixed_option_reply_may_leave_its_label_out(self):
+        for reply in ("apply", "apply Option A", "apply Option Z"):
+            self.assertEqual(cm._choice("Roll back", reply), {"text": "Roll back", "reply": reply})
+        for reply in (
+            "apply Option A: Scale", "apply the second one", "apply Option a", "apply Option A\nnow", "Apply",
+            "apply:", "apply Option b",
+        ):
+            self.assertIsNone(cm._choice("Roll back", reply), reply)
 
     def test_a_link_whose_label_names_another_host_is_dropped(self):
         # The validator refuses the whole message for it; the composer drops the one link.

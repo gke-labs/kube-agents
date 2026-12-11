@@ -1024,7 +1024,7 @@ func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
 		return
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, "", text)
+		keeper.KeepReport(conversation, "", r.MessageID, text)
 	}
 }
 

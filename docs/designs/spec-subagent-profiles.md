@@ -462,7 +462,12 @@ What the operator renders per profile, as built (amended 10/6):
     when every one passes that same test (a full or truncated list is refused, and `advance`
     still needs one open proposal); `proposal-create` only from a bare `platform-agent/` branch
     of this repository, with no field beyond `repository`, `title`, `body`, `source`, `target`
-    and `draft`, so `owner:branch` and any source-repository field are refused. A
+    and `draft`, so `owner:branch` and any source-repository field are refused. None of the
+    three reaches `platform-agent/schedule` or a branch below it, a schedule's branches
+    (`docs/designs/unattended-write-permit.md`, row 7): the `branch` of a `publish`, the
+    `source` and the `target` of a `proposal-create`, and the head branch of a
+    `proposal-update` are refused there with code `SCHEDULE_BRANCH_RESERVED` under rule
+    `caller.vcs-schedule-branch`. A
     `proposal-update` carries only `repository`, `number`, `title` and `body`: a label edit
     (`labelsAdd`, `labelsRemove`, or any key naming labels) is refused even on the install's
     own proposal, with code `PROFILE_LABELS_FORBIDDEN` under rule `caller.vcs-labels`, since a

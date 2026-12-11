@@ -26,3 +26,8 @@ obtainability-prestop-outlives-grace-period
 # Added with the case (#3476), priced at the 900s drift band: the shortest
 # chain then.
 gitops-drift-client-side-apply-triage
+# security-unbound-sa-broad-group-set-aside (#8482): the compliance audit after
+# a RoleBinding plant on the host, priced at the audit band (900s) like
+# security-wildcard-rbac-baseline. main-e, which held the fewest stack cases
+# (12) at d3c919042, after #8776 added a case to main-c.
+security-unbound-sa-broad-group-set-aside
