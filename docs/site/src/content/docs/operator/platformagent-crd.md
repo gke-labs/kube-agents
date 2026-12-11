@@ -2591,7 +2591,7 @@ the reconcile a declaration the agent authored. Its readers are `agents/platform
 - the front door's roster (`agents/chat/scripts/agent_roster.py`), which reads the declared scope when it lists the agents;
 - the platform MCP server's `fleet_scope` tool;
 - the Platform Agent's `upgrade-readiness-watch` and `upgrade-readiness-weekly-review` jobs, which learn from it whether the install declares a scope before handing the readiness report script the resolved scope beside each project it reads;
-- the `sa-role-watch` job, which reads the IAM policy of each project in the resolved scope;
+- the `sa-role-watch` job, which reads the IAM policy of each project in the resolved scope for the install's Google service accounts;
 - the onboarding inventory scan (`agents/chat/scripts/bootstrap_scan_gate.py`), which leaves the declaration's excluded clusters out of the sweep it files.
 
 The fifth is `RECONCILE_PROJECT=`, pinned empty. The reconcile reads that variable as the management
