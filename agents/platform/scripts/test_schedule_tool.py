@@ -516,3 +516,114 @@ class RouteSourceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _StubRelay:
+    """The revocation process's POST /schedule on a unix socket: records each request, answers as told."""
+
+    def __init__(self, test, status=200, body=b'{"code":"ok","text":"done","result":{"name":"daily"}}'):
+        import socketserver
+        import tempfile
+        from http.server import BaseHTTPRequestHandler
+
+        directory = tempfile.mkdtemp(dir=__import__("os").environ.get("TMPDIR") or None)
+        self.path = directory + "/relay.sock"
+        self.requests = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                stub.requests.append((self.path, json.loads(self.rfile.read(length))))
+                self.send_response(stub.status)
+                self.send_header("Content-Length", str(len(stub.body)))
+                self.end_headers()
+                self.wfile.write(stub.body)
+
+            def log_message(self, *args):
+                pass
+
+            def address_string(self):
+                return "relay"
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        self.status, self.body = status, body
+        self.server = Server(self.path, Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+
+
+class RelayedScheduleRouteTest(ProfileScheduleRouteTest):
+    """A person's own turn's call is relayed to the gateway; anything else is not."""
+
+    ATTRIBUTES = _ScheduleRouteBase.ATTRIBUTES + ("schedule_relay_socket",)
+
+    def relay(self, **kwargs):
+        stub = _StubRelay(self, **kwargs)
+        CredentialProxyHandler.schedule_relay_socket = stub.path
+        return stub
+
+    def test_a_claims_only_call_is_relayed_with_the_pod_and_the_credential(self):
+        stub = self.relay()
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"), token=CLAIMS_ONLY["token"])
+        self.assertEqual(200, status, body)
+        self.assertFalse(body["result"]["isError"], body)
+        self.assertEqual("done", body["result"]["content"][0]["text"])
+        self.assertIn('"daily"', body["result"]["content"][1]["text"])
+        self.assertEqual(1, len(stub.requests))
+        path, request = stub.requests[0]
+        self.assertEqual("/schedule", path)
+        self.assertEqual(POD, request["pod"])
+        self.assertEqual(CLAIMS_ONLY["token"], request["ask"]["credential"])
+        self.assertEqual("run", request["ask"]["action"])
+        self.assertEqual("daily", request["ask"]["arguments"]["name"])
+        self.assert_no_call_left_the_broker()
+
+    def test_a_refusal_is_an_error_result_naming_its_code(self):
+        self.relay(body=b'{"code":"confirm_not_available","text":"needs your confirm"}')
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "create", name="daily"), token=CLAIMS_ONLY["token"])
+        self.assertEqual(200, status, body)
+        self.assertTrue(body["result"]["isError"])
+        self.assertEqual("confirm_not_available: needs your confirm", body["result"]["content"][0]["text"])
+
+    def test_no_answer_from_the_relay_is_not_available(self):
+        for kwargs in ({"status": 503, "body": b'{"ok":false}'}, {"body": b"not json"}, {"body": b'{"code":1}'}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                self.relay(**kwargs)
+                self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), token=CLAIMS_ONLY["token"]))
+
+    def test_only_a_persons_own_turn_is_relayed(self):
+        stub = self.relay()
+        for token in (None, REQUESTER_ALONE["token"]):
+            with self.subTest(token=token is not None):
+                self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"), token=token))
+        # An action that isn't one of the verbs, or a call of another shape.
+        self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "explode", name="daily"), token=CLAIMS_ONLY["token"]))
+        self.assertEqual([], stub.requests)
+
+
+class ScheduleAnswerShapeTest(unittest.TestCase):
+    def test_call_arguments_reads_only_a_call_of_the_tool_with_a_verb(self):
+        self.assertEqual(("run", {"action": "run", "name": "x"}), schedule_tool.call_arguments(tools_call("schedule", "run", name="x")))
+        self.assertEqual("list", schedule_tool.call_arguments(tools_call("cronjob", "list"))[0])
+        for message in (
+            tools_call("schedule", "nope"),
+            tools_call("other", "run"),
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "schedule", "arguments": {"action": "run"}}},
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "schedule", "arguments": "run"}},
+            None,
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(schedule_tool.call_arguments(message))
+
+    def test_answer_is_an_error_unless_ok(self):
+        ok = schedule_tool.answer(7, {"code": "ok", "text": "fine", "result": [1]})
+        self.assertEqual(7, ok["id"])
+        self.assertFalse(ok["result"]["isError"])
+        refused = schedule_tool.answer(7, {"code": "refused", "text": "no", "result": [1]})
+        self.assertTrue(refused["result"]["isError"])
+        self.assertEqual([{"type": "text", "text": "refused: no"}], refused["result"]["content"])

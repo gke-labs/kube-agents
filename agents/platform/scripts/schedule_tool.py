@@ -32,6 +32,7 @@ Standard library only, like `mcp_policy`, whose reply shapes this reuses.
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 import credential_proxy_client
@@ -207,3 +208,51 @@ def reply(message: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
         message="The schedule MCP server answers only initialize, ping, tools/list and tools/call.",
     )
     return decision.rule_id, mcp_policy.refusal(message, decision)
+
+
+# The audit rule for a call the broker relayed to the gateway (cron epic #4685,
+# piece 4), whose answer the gateway gave.
+RULE_RELAYED = "schedule.relayed"
+# The answer code the gateway gives for success (lib.ScheduleCodeOK).
+ANSWER_OK = "ok"
+# The most of the gateway's text and result carried into the tool result.
+MAX_ANSWER_TEXT_CHARS = 2000
+MAX_ANSWER_RESULT_CHARS = 60000
+
+
+def call_arguments(message: dict[str, Any] | None) -> tuple[str, dict[str, Any]] | None:
+    """The action and arguments of a `tools/call` of the tool or its alias, or None.
+
+    None for any other message, and for a call whose arguments aren't an
+    object naming one of VERBS as its action: such a call is answered
+    SCHEDULE_NOT_AVAILABLE and never relayed.
+    """
+    if not isinstance(message, dict) or message.get("method") != mcp_policy.METHOD_TOOLS_CALL:
+        return None
+    if message.get("id") is None:
+        return None
+    params = message.get("params")
+    if not isinstance(params, dict) or params.get("name") not in TOOL_NAMES:
+        return None
+    arguments = params.get("arguments")
+    if not isinstance(arguments, dict):
+        return None
+    action = arguments.get("action")
+    if not isinstance(action, str) or action not in VERBS:
+        return None
+    return action, arguments
+
+
+def answer(request_id: Any, gateway_answer: dict[str, Any]) -> dict[str, Any]:
+    """The tool result for the gateway's answer: an error result unless its code is ANSWER_OK."""
+    code = str(gateway_answer.get("code", ""))[:64]
+    text = str(gateway_answer.get("text", ""))[:MAX_ANSWER_TEXT_CHARS]
+    content = [{"type": "text", "text": f"{code}: {text}" if code != ANSWER_OK else text}]
+    result = gateway_answer.get("result")
+    if code == ANSWER_OK and result is not None:
+        content.append({"type": "text", "text": json.dumps(result, sort_keys=True)[:MAX_ANSWER_RESULT_CHARS]})
+    return {
+        "jsonrpc": mcp_policy.JSONRPC_VERSION,
+        "id": request_id,
+        "result": {"isError": code != ANSWER_OK, "content": content},
+    }

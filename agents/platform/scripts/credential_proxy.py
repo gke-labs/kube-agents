@@ -8624,6 +8624,49 @@ def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float
         raise TaskCredentialRefused(f"the session credential is revoked or cannot be checked{detail} (jti {jti})")
 
 
+# The schedule tool's relay (cron epic #4685, piece 4): the revocation
+# process serves POST /schedule on the same socket, and asks the gateway over
+# the bus (a2a/sessionrevoke/relay.go). Its own ask waits up to 15 seconds, so
+# the broker waits a little longer.
+SCHEDULE_RELAY_TIMEOUT_SECONDS = 20.0
+# The most of the relay's answer read.
+SCHEDULE_RELAY_MAX_ANSWER_BYTES = 256 * 1024
+
+
+def relay_schedule_call(
+    path: str, pod: str, credential: str, action: str, arguments: dict[str, Any], timeout: float
+) -> dict[str, Any] | None:
+    """The gateway's answer to one relayed schedule tool call, or None.
+
+    None for every way there is no answer: no socket, a timeout, a status other
+    than 200, or a body that isn't an answer (an object with a string code and
+    text). The caller answers None as the tool not being available.
+    """
+    body = json.dumps(
+        {"pod": pod, "ask": {"credential": credential, "action": action, "arguments": arguments}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    connection = _UnixHTTPConnection(path, timeout)
+    try:
+        connection.request("POST", "/schedule", body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        status = response.status
+        data = response.read(SCHEDULE_RELAY_MAX_ANSWER_BYTES + 1)
+    except Exception:  # noqa: BLE001 - any failure is no answer
+        return None
+    finally:
+        connection.close()
+    if status != HTTPStatus.OK or len(data) > SCHEDULE_RELAY_MAX_ANSWER_BYTES:
+        return None
+    try:
+        parsed = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("code"), str) or not isinstance(parsed.get("text"), str):
+        return None
+    return parsed
+
+
 class SessionTurnGate:
     """Verify a session caller's credential and bind it to the caller.
 
@@ -19958,6 +20001,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # its route answers with the MCP relay's refusal for a server it doesn't
     # know (_handle_schedule_tool).
     schedule_tool_enabled: bool = False
+    # The schedule relay's socket (relay_schedule_call): the revocation
+    # process's.
+    schedule_relay_socket: str = SESSION_REVOCATIONS_SOCKET
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -22664,6 +22710,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         rule, reply = schedule_tool.reply(message)
+        relayed = self._relay_schedule_call(principal, message)
+        if relayed is not None:
+            rule, reply = schedule_tool.RULE_RELAYED, relayed
         LOGGER.info(
             "schedule request_id=%s principal=%s rule=%s",
             request_id,
@@ -22684,6 +22733,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         self._json(HTTPStatus.OK, reply)
+
+    def _relay_schedule_call(self, principal: Principal | None, message: Any) -> dict[str, Any] | None:
+        """The tool result for a call relayed to the gateway, or None to answer as before.
+
+        A call is relayed only when it's a `tools/call` of the tool with a
+        valid action, and the caller's credential verified on this route as a
+        person's own turn: schedule claims with interactive true and a
+        requester. Then the credential, as the caller sent it, the calling
+        pod and the call go to the gateway through the relay, and the gateway
+        verifies the credential again and decides. No answer from the relay
+        (none running, a timeout, a refusal) is SCHEDULE_NOT_AVAILABLE, as
+        before: the route fails closed.
+        """
+        call = schedule_tool.call_arguments(message)
+        if call is None or principal is None:
+            return None
+        claims = principal.schedule_claims
+        if claims is None or claims.interactive is not True or claims.requester is None or not principal.pod:
+            return None
+        values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
+        if len(values) != 1:
+            return None
+        action, arguments = call
+        answer = relay_schedule_call(
+            self.schedule_relay_socket, principal.pod, values[0], action, arguments, SCHEDULE_RELAY_TIMEOUT_SECONDS
+        )
+        if answer is None:
+            return schedule_tool.not_available(message.get("id"))
+        return schedule_tool.answer(message.get("id"), answer)
 
     def _handle_mcp_relay(self) -> None:
         """`POST /v1/mcp/<server>`: one JSON-RPC message to a remote MCP server.
