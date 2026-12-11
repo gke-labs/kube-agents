@@ -72,6 +72,37 @@ func TestTheInjectNotifierPostsTheReportOnTheTranscriptAndKeepsIt(t *testing.T) 
 	}
 }
 
+// A report is kept before the notify request is answered, so a caller or
+// follow-up turn acting as soon as the reply arrives finds the kept report.
+func TestTheInjectNotifierKeepsTheReportBeforeAnswering(t *testing.T) {
+	n, _, conv := newTestInjectNotifier(t)
+	const report = "card report: np-quartz-7 is at 92%"
+	var keptAtAnswer []string
+	var answered lib.NotifyReply
+	n.post(notifyJob{
+		req: lib.NotifyRequest{
+			Text:         report,
+			Conversation: testInjectConversation,
+			ContextID:    testInjectContext,
+			ReplyTo:      "task-7",
+			Report:       true,
+		},
+		answer: func(r lib.NotifyReply) {
+			answered = r
+			conv.mu.Lock()
+			keptAtAnswer = append([]string(nil), conv.kept...)
+			conv.mu.Unlock()
+		},
+	})
+	if answered.Error != "" || answered.MessageID == "" {
+		t.Fatalf("reply = %+v, want a post", answered)
+	}
+	want := []string{testInjectConversation + " task-7 " + report}
+	if !reflect.DeepEqual(keptAtAnswer, want) {
+		t.Fatalf("kept inside answer = %q, want %q", keptAtAnswer, want)
+	}
+}
+
 // A progress note is on the transcript too, but only the report is kept;
 // a keyed post edits the entry its key posted.
 func TestTheInjectNotifierKeepsReportsOnlyAndEditsByKey(t *testing.T) {

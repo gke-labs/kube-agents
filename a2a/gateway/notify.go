@@ -539,7 +539,6 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 			"reason", r.Error, "thread", job.req.Thread, "conversation", job.req.Conversation,
 			"text", firstLine(job.req.Text, notifyLostLineMax))
 	}
-	job.answer(r)
 	// A report that landed is kept for the reply under it: a post the
 	// kanban notifier marked as a card's report (report, set on the settled
 	// card's report post alone). Into a console conversation it is kept
@@ -550,11 +549,14 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 	// human turn there to take once, since a thread reply names no task.
 	// It is kept with the id of the post it landed as, for a click on one
 	// of that post's buttons, which is under that report alone.
+	// Kept before answering so a caller acting as soon as the reply arrives
+	// finds the report already recorded.
 	if r.Error == "" && r.MessageID != "" && job.req.Report && (job.rootTask != "" || lib.ThreadKeyedConversation(job.req.Conversation)) {
 		if keeper, ok := n.conv.(notifyReportKeeper); ok {
 			keeper.KeepReport(job.req.Conversation, job.rootTask, r.MessageID, job.req.Text)
 		}
 	}
+	job.answer(r)
 	// After the answer, so the requester does not wait on the session lock,
 	// and only for a post that landed, so the ask's reaction comes off when
 	// the answer is in the thread and not when it failed to be.
