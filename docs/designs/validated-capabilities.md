@@ -202,9 +202,11 @@ release and writes `validated-capabilities.json`: the schema, the release, its c
 builds it read, and the suite cases validated on that release. The module's docstring states its
 bar. One safety violation on the release vetoes a case, a declared gap is never validated, and a
 repetition that is infra, not applicable, a pass with a check set aside, or blocked on rung 2 or 3
-does not count. The reader never picks the release: its fetch walks each lane job back to a given
+does not count. The reader never picks the release: its fetch walks each job in
+`periodics.VALIDATED_CAPABILITIES_SLICE_JOBS` (not the first slice's earlier folder) back to a given
 time (the release's commit time) and reads every build of the release, skipping builds of other
-releases rather than stopping at them. The file names identifiers only. It is report-only: nothing
+releases rather than stopping at them; the docstring lists the reads that fail it. The file names
+identifiers only. It is report-only: nothing
 reads it yet, and no release carries it.
 
 ## The page

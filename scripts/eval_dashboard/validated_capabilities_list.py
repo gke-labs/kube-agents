@@ -36,9 +36,13 @@ reason. Nothing reads it yet (report-only).
                             release is skipped, never a stop, so a build of R
                             behind it is still read. It fails on any failed read,
                             on a build of R that did not run to its end (no
-                            finished.json, or a result other than SUCCESS or
-                            FAILURE, such as ABORTED), and on a job whose walk
-                            reads MAX_BUILDS_WALKED builds without reaching TIME.
+                            finished.json, a result other than SUCCESS or
+                            FAILURE such as ABORTED, or no suite verdict or a
+                            partial one, as when Prow's deadline cut it), on a
+                            build still running with no release file yet, and on
+                            a job whose walk reads MAX_BUILDS_WALKED builds
+                            without reaching TIME. A build that failed the fetch
+                            leaves nothing in DIR.
     write --lane-dir DIR --release R
                             write the file for R to --out PATH, or print it. It
                             writes nothing, and exits 1, when no lane build names
@@ -96,6 +100,11 @@ CASE_FILE_GLOB = "case-*.json"
 # Prow's finished.json results of a build that ran to its end; ABORTED (stopped by Prow) and
 # ERROR are not: a case that was running when the build was cut wrote no file.
 COMPLETED_RESULTS = frozenset({"SUCCESS", "FAILURE"})
+# A build Prow's own deadline cut also reads FAILURE, so a finished build of the release must also
+# carry the lane's suite verdict (hack/ci-eval-pr.sh writes it after the last case), not marked
+# partial (bench-gate suite --partial marks a run the deadline or an error ended early).
+VERDICT_FILE = "eval-verdict.json"
+KEY_PARTIAL = "partial"
 KEY_RELEASE = "release"
 KEY_COMMIT = "commit"
 KEY_CASE = "case"
@@ -290,9 +299,12 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
     finished = periodics.FINISHED in build_names
     source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
     names = _names_under(f"{source}/", runner)
-    # A build cut before its first lease has no release file: nothing to keep.
     if RELEASE_FILE not in names:
-        return False
+        # A finished build cut before its first lease has no release file: nothing to keep. A running
+        # one may not have uploaded its artifacts yet, so it could be a build of `release`.
+        if finished:
+            return False
+        raise FetchError(f"build {build} of {job} has not finished and names no release yet, so it may be a build of {release}")
     artifacts = dest / periodics.ARTIFACTS_DIR
     artifacts.mkdir(parents=True, exist_ok=True)
     proc = _gcloud(["cp", f"{source}/{RELEASE_FILE}", str(artifacts)], runner)
@@ -313,6 +325,15 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
         if proc.returncode != 0:
             raise FetchError(f"could not copy {periodics.FINISHED} of build {build} of {job}: {_first_error_line(proc)}")
         finished = (_read_json(dest / periodics.FINISHED) or {}).get(periodics.KEY_RESULT) in COMPLETED_RESULTS
+    if finished:
+        if VERDICT_FILE not in names:
+            finished = False
+        else:
+            proc = _gcloud(["cp", f"{source}/{VERDICT_FILE}", str(dest)], runner)
+            if proc.returncode != 0:
+                raise FetchError(f"could not copy {VERDICT_FILE} of build {build} of {job}: {_first_error_line(proc)}")
+            verdict = _read_json(dest / VERDICT_FILE)
+            finished = isinstance(verdict, dict) and verdict.get(KEY_PARTIAL) is not True
     if not finished:
         raise FetchError(f"build {build} of {job} did not run to its end, so its case files may be incomplete")
     return True
@@ -358,7 +379,13 @@ def fetch(
             if started is not None and started < not_before:
                 shutil.rmtree(dest, ignore_errors=True)
                 break
-            if _copy_build(job, build, build_names, dest, release, logs_root, runner):
+            try:
+                kept = _copy_build(job, build, build_names, dest, release, logs_root, runner)
+            except FetchError:
+                # A refused build must not be left for `write` to read as if it were complete.
+                shutil.rmtree(dest, ignore_errors=True)
+                raise
+            if kept:
                 copied += 1
             else:
                 # Another release's build, or one with no release file: leave nothing of it in the copy.
