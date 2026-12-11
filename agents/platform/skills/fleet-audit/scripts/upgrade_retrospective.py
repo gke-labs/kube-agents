@@ -8269,8 +8269,11 @@ def open_private_dir(path: str, create: bool) -> int:
     """A descriptor on path, a clean absolute directory, reached without
     following a symlink at any component; the last is made 0700 when absent
     and create is set. It must be this user's and grant nothing to group or
-    others. The worker adapter's openPrivateDir, in Python."""
-    if not os.path.isabs(path) or os.path.normpath(path) != path or path == "/":
+    others. The worker adapter's openPrivateDir, in Python, refusing what its
+    filepath.Clean and unicode.IsControl checks refuse: POSIX normpath keeps a
+    leading "//", which Clean doesn't, and a control character is refused."""
+    if (not os.path.isabs(path) or os.path.normpath(path) != path or path == "/"
+            or path.startswith("//") or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in path)):
         raise OSError(errno.EINVAL, f"{path!r} is not a clean absolute path")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open("/", flags)

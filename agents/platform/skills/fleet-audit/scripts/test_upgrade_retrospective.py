@@ -8259,6 +8259,23 @@ class TaskFilesTest(unittest.TestCase):
                         shutil.rmtree(p)
                 (self.home / "scratch").mkdir(mode=0o700, exist_ok=True)
 
+    def test_a_task_directory_name_the_adapter_wouldnt_read_is_refused(self):
+        # The adapter reads only a clean path (filepath.Clean, no control
+        # character), so a name it would refuse writes no file and prints
+        # no line to delegate from, rather than paths every call then fails on.
+        self.saved_runs(1)
+        for name, value in {
+            "leading //": "/" + str(self.task_dir),
+            "newline": str(self.task_dir) + "\nx",
+            "DEL": str(self.task_dir) + "\x7f",
+        }.items():
+            with self.subTest(name), mock.patch.dict(os.environ, {ur.DELEGATE_TASK_DIR_ENV: value}):
+                code, lines = self.run_slices(SEEDED)
+                self.assertEqual(code, ur.EXIT_USAGE)
+                self.assertEqual(lines, [])
+                self.assertFalse(self.task_dir.exists())
+                self.assertIn("can't be used", self.err.getvalue())
+
     def test_an_existing_name_is_never_replaced_or_followed(self):
         self.saved_runs(1)
         self.task_dir.mkdir(mode=0o700, parents=True)
