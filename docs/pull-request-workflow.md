@@ -282,7 +282,9 @@ example fluent-bit tags in `INSTALL.md`, the commented example in
 `k8s-operator/config/manager/manager.yaml`, and the cert-manager example in the header comment of
 `scripts/mirror_images.sh` are prose. So: bump the pin in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
-version before opening the pull request.
+version before opening the pull request. An Envoy bump that changes its `LICENSE` or `NOTICE` fails
+the `credential-proxy` build until `ENVOY_LICENSE_SHA256` or `ENVOY_NOTICE_SHA256` in
+`deploy/docker/Dockerfile` moves.
 
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
@@ -315,10 +317,11 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-Each pin is a version and the sha256 of the download for amd64 and for arm64. yq is different: the
-image build compiles it from source, so its pin is a version and one sha256, that of the source
-archive of the tag (`YQ_SOURCE_SHA256`). The image ships the license text of that
-same archive.
+Each pin is a version and the sha256 of the download for amd64 and for arm64. gh also pins the
+sha256 of the license text that the image ships (`GH_LICENSE_SHA256`). The build reads that text
+from the source repository at the tag of the version. yq is different: the image build compiles it
+from source, so its pin is a version and one sha256, that of the source archive of the tag
+(`YQ_SOURCE_SHA256`). The image ships the license text of that same archive.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
 pin and opens no pull request: its report is the job summary, with one row for each tool. A pin
 moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
