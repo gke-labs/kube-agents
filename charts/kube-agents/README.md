@@ -733,8 +733,9 @@ selects the LiteLLM pods so the console can read each replica's token and spend
 counters. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
 agent's Google Cloud identity for the console's About panel; the Terraform
 composition fills them from the IAM module, and the console never reads IAM
-itself. With `webConsole.environment.enabled` (the default) the chart also
-renders the console's ServiceAccount, a ClusterRole that lists nodes,
+itself. The console runs as its own ServiceAccount, `<platformAgent.name>-web-console`,
+which also carries its bus identity. With `webConsole.environment.enabled` (the default) the chart also
+binds it to a ClusterRole that lists nodes,
 namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets and
 gets/patches the `PlatformAgent` resource (for repository topology, preferred
 model annotations, applied PR annotations, and the `status.usage` block behind

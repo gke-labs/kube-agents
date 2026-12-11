@@ -3349,7 +3349,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "1cf9e2810b6eb91a",
+      "version": "f80756fd206ca0e6",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3501,6 +3501,21 @@ data:
           }
         },
         {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-web-console",
+          "user": "web-console",
+          "account": "CONSOLE",
+          "grants": {
+            "publish": [
+              "chat.console.*.in",
+              "a2a.console.read.>",
+              "_INBOX.web-console.>"
+            ],
+            "subscribe": [
+              "_INBOX.web-console.>"
+            ]
+          }
+        },
+        {
           "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-a2a-gateway",
           "user": "gateway",
           "account": "TRUSTED",
@@ -3632,7 +3647,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 1cf9e2810b6eb91a
+    kubeagents.x-k8s.io/a2a-authmap-version: f80756fd206ca0e6
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3813,7 +3828,7 @@ spec:
   template:
     metadata:
       annotations:
-        a2a.kubeagents.x-k8s.io/identity-map-schema: "9"
+        a2a.kubeagents.x-k8s.io/identity-map-schema: "10"
       labels:
         app: platformagent-a2a-callout
         app.kubernetes.io/instance: kubeagents-system-platformagent
@@ -4472,7 +4487,8 @@ stringData:
                 deny = [
                   "a2a.cap.>",
                   "a2a.dispatch.>",
-                  "a2a.stop.>"
+                  "a2a.stop.>",
+                  "a2a.console.read.>"
                 ]
               }
             }
@@ -4635,7 +4651,8 @@ stringData:
                 deny = [
                   "a2a.cap.>",
                   "a2a.dispatch.>",
-                  "a2a.stop.>"
+                  "a2a.stop.>",
+                  "a2a.console.read.>"
                 ]
               }
             }

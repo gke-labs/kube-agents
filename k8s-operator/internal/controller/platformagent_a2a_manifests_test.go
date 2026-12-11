@@ -269,11 +269,14 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		// The broker's revocation process: one core subscription and no
 		// JetStream at all.
 		a2aSessionRevocationsUser: nil,
-		"seed":                    nil,
-		"web":                     nil,
-		"console":                 nil,
-		a2aConsoleMCPUser:         nil,
-		"sys":                     nil,
+		// The web console server: core publishes and its own inbox, no
+		// JetStream at all (#9208).
+		a2aWebConsoleBusUser: nil,
+		"seed":               nil,
+		"web":                nil,
+		"console":            nil,
+		a2aConsoleMCPUser:    nil,
+		"sys":                nil,
 	}
 
 	for _, id := range a2aIdentities(agent) {

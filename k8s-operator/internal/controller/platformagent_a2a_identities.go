@@ -317,7 +317,8 @@ const (
 	// the container above.
 	a2aBridgeUser = "bridge"
 
-	// a2aConsoleConfUser is the static user the console server logs in as.
+	// a2aConsoleConfUser is the retired static user the console server logged
+	// in as (#8701); the name stays reserved.
 	// The operator renders it into the server's env too, and
 	// TestTheConsoleServerLogsInAsTheConsoleIdentity holds the two together.
 	// It lives in this file because tests/conformance resolves each
@@ -1732,8 +1733,9 @@ func webConsoleServiceAccountName(agent *agentv1alpha1.PlatformAgent) string {
 // the console reads conversations through the gateway, which bounds each read
 // by the asker's tier, never off the bus itself.
 //
-// Inert until the console dials the bus (#9208 step 4): nothing mounts the
-// token yet, and the gateway does not serve the read route yet (step 2).
+// Inert until the console dials the bus (#9208 step 4): the chart mounts the
+// token, but nothing reads it yet, and the gateway does not serve the read
+// route yet (step 2).
 func webConsoleBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	return a2aIdentity{
 		user:    a2aWebConsoleBusUser,

@@ -460,6 +460,7 @@ var a2aIdentityMapSchemaKeys = map[string][]string{
 	"7": {"account", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 	"8": {"account", "denyPublish", "denySubscribe", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 	"9": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"10": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 }
 
 // The schema constant is the newest version the table records, and each
@@ -467,6 +468,13 @@ var a2aIdentityMapSchemaKeys = map[string][]string{
 // ever extended. Two pull requests that each claim the next number for
 // different fields meet here (or as a duplicate map key) rather than in a
 // callout that refuses the merged map.
+// a2aIdentityMapValueOnlySchemas are the versions that add no key but a value
+// an older callout refuses, which must still roll the callout (the schema
+// annotation on its pod template is what does).
+var a2aIdentityMapValueOnlySchemas = map[string]string{
+	"10": "the account value CONSOLE (#9208)",
+}
+
 func TestTheIdentityMapSchemaTableOnlyGrows(t *testing.T) {
 	var versions []int
 	for v := range a2aIdentityMapSchemaKeys {
@@ -486,6 +494,12 @@ func TestTheIdentityMapSchemaTableOnlyGrows(t *testing.T) {
 			if !slices.Contains(cur, k) {
 				t.Errorf("schema %d drops %q, which %d had", versions[i], k, versions[i-1])
 			}
+		}
+		if _, valueOnly := a2aIdentityMapValueOnlySchemas[strconv.Itoa(versions[i])]; valueOnly {
+			if len(cur) != len(prev) {
+				t.Errorf("schema %d is recorded as a value-only change but changes the key set", versions[i])
+			}
+			continue
 		}
 		if len(cur) <= len(prev) {
 			t.Errorf("schema %d adds no key over %d", versions[i], versions[i-1])
