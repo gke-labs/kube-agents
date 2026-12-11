@@ -366,8 +366,9 @@ locals {
   # The cert-manager pins of images.json (tag@sha256:<digest>), by entry name.
   # The file is read by its path inside this repository or a release bundle,
   # as the chart is below.
-  images_inventory_repo_path = "images.json"
-  cert_manager_name_prefix   = "cert-manager-"
+  images_inventory_repo_path  = "images.json"
+  cert_manager_name_prefix    = "cert-manager-"
+  cert_manager_version_prefix = "v"
   cert_manager_pins = {
     for image in jsondecode(file("${path.module}/../../../${local.images_inventory_repo_path}")).images :
     trimprefix(image.name, local.cert_manager_name_prefix) => image.tag
@@ -382,10 +383,14 @@ locals {
   #     a mirror by tag alone: a copy made with `docker` has another digest;
   #   - when cert_manager_version names another version than the pins do. The
   #     digests are those of one version's images, and no other version has
-  #     pins in images.json.
+  #     pins in images.json. Helm fetches the same chart for 1.2.3 as for
+  #     v1.2.3, so the two are compared without that prefix.
   cert_manager_pin_values = (
     local.third_party_registry != "" ||
-    anytrue([for pin in values(local.cert_manager_pins) : split("@", pin)[0] != var.cert_manager_version])
+    anytrue([
+      for pin in values(local.cert_manager_pins) :
+      trimprefix(split("@", pin)[0], local.cert_manager_version_prefix) != trimprefix(var.cert_manager_version, local.cert_manager_version_prefix)
+    ])
     ) ? [] : [yamlencode({
       image           = { tag = local.cert_manager_pins["controller"] }
       webhook         = { image = { tag = local.cert_manager_pins["webhook"] } }

@@ -59,9 +59,9 @@ readonly CERT_MANAGER_NAME_PREFIX=cert-manager-
 # an install runs with no change in this repository.
 readonly DIGEST_PINNED_ORIGINS="third-party"
 readonly DIGEST_PIN_RE='^[^@:]+@sha256:[0-9a-f]{64}$'
-# What the jq program of check 0b prints for a field the entry does not have:
-# `read` folds two tabs in a row into one, so an empty field would shift the
-# fields after it.
+# What the jq program of check 0b prints for a field the entry does not have,
+# an empty name included: `read` folds two tabs in a row into one and drops a
+# leading one, so an empty field would shift the fields after it.
 readonly NO_FIELD=-
 
 # githubMinter.org and githubMinter.repo are required when the minter is
@@ -212,7 +212,10 @@ unknown_origins="$(jq -r '.images[].origin | select(. != "first-party" and . != 
 check_digest_pins() {
   local name origin pin file key
   while IFS=$'\t' read -r name origin pin file key; do
-    [ -n "$name" ] || continue
+    [ "$name" != "$NO_FIELD" ] || {
+      fail "$INVENTORY: an entry of origin '$origin' has no name (its pin is '$pin'), so no check can name it and 'make mirror-images' has no destination for it."
+      continue
+    }
     case " $DIGEST_PINNED_ORIGINS " in
     *" $origin "*) ;;
     *) continue ;;
@@ -222,7 +225,7 @@ check_digest_pins() {
     fi
     [[ "$pin" =~ $DIGEST_PIN_RE ]] ||
       fail "$INVENTORY: '$name' ($origin) is pinned at '$pin', which is not tag@sha256:<digest>. Read the digest of the tag (crane digest <repository>:<tag>; for a multi-platform image that is the digest of the index) and pin both, so the tag cannot move under the install."
-  done < <(jq -r --arg none "$NO_FIELD" '.images[] | [.name, .origin, (.tag // $none), (.tagFrom.file // $none), (.tagFrom.key // $none)] | @tsv' "$INVENTORY")
+  done < <(jq -r --arg none "$NO_FIELD" '.images[] | [((.name // "") | if . == "" then $none else . end), .origin, (.tag // $none), (.tagFrom.file // $none), (.tagFrom.key // $none)] | @tsv' "$INVENTORY")
 }
 check_digest_pins
 

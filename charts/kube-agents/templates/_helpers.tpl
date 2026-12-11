@@ -67,10 +67,11 @@ imagePullSecrets:
 {{/* doc: docs/helpers.md#kube-agentsthirdpartyimage */}}
 {{- define "kube-agents.thirdPartyImage" -}}
 {{- $registry := include "kube-agents.thirdPartyImageRegistry" .root -}}
+{{- $tag := ternary (.tag | int64 | toString) (toString .tag) (kindIs "float64" .tag) -}}
 {{- if $registry -}}
-{{- printf "%s/%s:%s" $registry (.name | default (.repository | splitList "/" | last)) (.tag | splitList "@" | first) -}}
+{{- printf "%s/%s:%s" $registry (.name | default (.repository | splitList "/" | last)) ($tag | splitList "@" | first) -}}
 {{- else -}}
-{{- printf "%s:%s" .repository .tag -}}
+{{- printf "%s:%s" .repository $tag -}}
 {{- end -}}
 {{- end }}
 

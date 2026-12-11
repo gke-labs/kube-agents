@@ -85,6 +85,23 @@ run "a_default_install_pulls_each_cert_manager_image_by_tag_and_digest" {
   }
 }
 
+# Helm fetches the same chart for 1.21.3 as for v1.21.3, so the version
+# written without the v gets the pins too.
+run "the_pinned_version_without_its_v_gets_the_pins" {
+  command = apply
+  variables {
+    cert_manager_version = trimprefix(run.a_default_install_pulls_each_cert_manager_image_by_tag_and_digest.cert_manager_helm_release.version, "v")
+  }
+  assert {
+    condition     = !startswith(var.cert_manager_version, "v")
+    error_message = "this run must give the version without its v: ${var.cert_manager_version}"
+  }
+  assert {
+    condition     = jsonencode(helm_release.cert_manager[0].values) == jsonencode(run.a_default_install_pulls_each_cert_manager_image_by_tag_and_digest.cert_manager_helm_release.values)
+    error_message = "the version without its v must get the values the default gets: ${jsonencode(helm_release.cert_manager[0].values)}"
+  }
+}
+
 run "a_mirrored_install_pulls_cert_manager_by_tag_alone" {
   command = apply
   variables {

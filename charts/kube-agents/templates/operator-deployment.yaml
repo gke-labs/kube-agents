@@ -189,8 +189,8 @@ spec:
             {{- /* The A2A NATS bus's four third-party images, which the
                    operator renders for every install and which, like
                    FLUENT_BIT_IMAGE, follow global.thirdPartyImageRegistry.
-                   Rendered through kube-agents.thirdPartyImage rather than
-                   imageRepository because all four are pinned by digest
+                   Rendered through kube-agents.thirdPartyImage, as
+                   FLUENT_BIT_IMAGE is, because each is pinned by digest
                    as well as tag: unmirrored, the operator pulls the full pin;
                    mirrored, it pulls <prefix>/<name>:<tag>, the copy `make
                    mirror-images` writes. Always set, so the operator never falls

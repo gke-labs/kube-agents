@@ -107,6 +107,22 @@ class CheckDigestPinsTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("'a'", result.stderr)
 
+    def test_an_entry_with_no_name_fails(self):
+        """An empty first field would shift the fields `read` splits, and the
+        entry would pass as one of another origin."""
+        for label, name in {"an empty name": "", "no name": None}.items():
+            with self.subTest(entry=label):
+                entry = _entry("unnamed", "1.2.3", self.origin)
+                if name is None:
+                    del entry["name"]
+                else:
+                    entry["name"] = name
+                result = _run_check([_entry("a", _PINNED, self.origin), entry])
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("has no name", result.stderr)
+                self.assertIn("'1.2.3'", result.stderr)
+                self.assertNotIn("'a'", result.stderr)
+
     def test_an_origin_that_is_not_held_passes_without_a_digest(self):
         images = [_entry("mine", None, "first-party") | {"tagPolicy": "release"}]
         result = _run_check(images)

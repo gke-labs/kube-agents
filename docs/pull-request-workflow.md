@@ -285,7 +285,10 @@ example fluent-bit tags in `INSTALL.md`, the commented example in
 `k8s-operator/config/manager/manager.yaml`, and the cert-manager example in the header comment of
 `scripts/mirror_images.sh` are prose. So: bump the pin in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
-version before opening the pull request. An Envoy bump that changes its `LICENSE` or `NOTICE` fails
+version before opening the pull request. A bump of a tag reads its digest again with
+`crane digest <repository>:<tag>`: `make images-check` holds the form of a pin and does not compare
+the digest with the tag, so a new tag beside the old digest passes it. The weekly pin report
+(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. An Envoy bump that changes its `LICENSE` or `NOTICE` fails
 the `credential-proxy` build until `ENVOY_LICENSE_SHA256` or `ENVOY_NOTICE_SHA256` in
 `deploy/docker/Dockerfile` moves.
 
