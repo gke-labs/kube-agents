@@ -333,13 +333,6 @@ KNOWN_UNREGISTERED = {
     "project-review-names-no-candidate-past-the-cap": (
         "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
     ),
-    # A record a person asks for (#8281): the planner's record-proposal reply,
-    # which the answer contract holds to its declared opening. It needs the
-    # project-planner profile on the eval install, like the slice-1 cases
-    # below; it goes when the review's cases enter a roster.
-    "planner-proposes-a-decision": (
-        "#8281: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
-    ),
     # The project planner's slice-1 cases (#8280). They need the
     # project-planner profile enabled on the eval install (the chart's profile
     # entry, off by default) and a profile task that names no cluster able to

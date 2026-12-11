@@ -1969,7 +1969,7 @@ fi
 # its turns; shipped leaves the cap at the install default, what a customer
 # install gets, and an eviction, a wait or a refusal there is a finding about
 # that default.
-EVAL_FRONT_DOOR="${EVAL_FRONT_DOOR:-platform}"
+EVAL_FRONT_DOOR="session" # evidence twin (#8281)
 EVAL_FRONT_DOOR_SESSIONS="${EVAL_FRONT_DOOR_SESSIONS:-fair}"
 case "${EVAL_FRONT_DOOR}" in
 platform | session) ;;
@@ -2835,6 +2835,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].name=POST_MERGE_READS_PER_TICK" \
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
+    --set "profiles.projectPlanner.enabled=true" \
     --set "profiles.tse.enabled=true" \
     ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \
