@@ -413,6 +413,7 @@ type summaryCache struct {
 	mu       sync.Mutex
 	entries  map[string]summaryEntry
 	inflight map[string]chan struct{}
+	sem      chan struct{}
 }
 
 // attachSummaries fills Summary on the sessions whose kind summaryKinds
@@ -453,9 +454,12 @@ func (s *server) attachSummaries(parent context.Context, sessions []recentSessio
 			}
 		}
 	}
+	if s.summaries.sem == nil {
+		s.summaries.sem = make(chan struct{}, summaryConcurrency)
+	}
+	sem := s.summaries.sem
 	s.summaries.mu.Unlock()
 
-	sem := make(chan struct{}, summaryConcurrency)
 	var wg sync.WaitGroup
 	for _, j := range jobs {
 		wg.Add(1)

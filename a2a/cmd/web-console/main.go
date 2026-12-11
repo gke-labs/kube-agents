@@ -154,9 +154,9 @@ const (
 	shutdownTimeout      = 5 * time.Second
 	probeTimeout         = 3 * time.Second
 	sessionCreateTimeout = 15 * time.Second
-	sessionListTimeout   = 10 * time.Second
-	messagesTimeout      = 10 * time.Second
-	sessionLookupTimeout = 10 * time.Second
+	sessionListTimeout   = 20 * time.Second
+	messagesTimeout      = 30 * time.Second
+	sessionLookupTimeout = 20 * time.Second
 
 	// defaultDelegationPollInterval is how often runTurn polls session
 	// messages while waiting for a kanban_create card filed during the turn
