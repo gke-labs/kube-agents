@@ -225,8 +225,10 @@ The counter is `kubeagents_a2a_dispatcher_task_ends_total` by `profile`, `tier`,
 `failed_deadline`, `failed_lease`, `failed_no_worker`, `failed_queue_timeout` (no slot or ready worker
 took it before its queue timeout), `failed_other`, `canceled` and `rejected`.
 The health rule, `KubeAgentsProfileTasksFailing`, reads the `failed_` ends over every end, for each
-profile. The split of `finished` by the worker's state field is a later change; the rule does not
-read it.
+profile. The split of `finished` is `kubeagents_a2a_dispatcher_task_worker_states_total`, by
+`worker_state`: the state field (`state`) the worker sets on its final renewal, the worker's own
+word. The field is optional in both directions, a final renewal without it counts as `unstated`, and
+no alert, gate or breaker reads it.
 
 ## The open fact
 

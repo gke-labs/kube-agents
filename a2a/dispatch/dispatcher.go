@@ -181,6 +181,9 @@ type holding struct {
 	// renewal): settle counts it. The goroutine that holds the task writes
 	// it and settles it.
 	end string
+	// workerState is the state the worker's final renewal named, "" when it
+	// named none: counted under its own label and read by nothing else.
+	workerState lib.TaskState
 
 	renewals chan renewal
 	done     chan struct{}
@@ -198,10 +201,12 @@ type answerBudget struct {
 	dropped int
 }
 
-// renewal is a renewal from the pod the subject names.
+// renewal is a renewal from the pod the subject names, with the state a
+// final one carries (LeaseRenewal.State), "" when it names none.
 type renewal struct {
 	pod   string
 	final bool
+	state lib.TaskState
 }
 
 type offerKey struct{ profile, tier, pod, taskID string }
@@ -1731,7 +1736,8 @@ func (d *Dispatcher) hold(ctx context.Context, log *slog.Logger, del lib.Deliver
 				continue
 			}
 			if r.final {
-				log.Info("task finished", "pod", rec.Pod)
+				log.Info("task finished", "pod", rec.Pod, "workerState", r.state)
+				h.workerState = r.state
 				if !d.stopRequestedOn(h) && !h.permitJob {
 					d.breakers.finished(h.profile, h.tier, h.probe)
 				}
@@ -2137,7 +2143,7 @@ func (d *Dispatcher) onRenewal(msg *nats.Msg) {
 	elsewhere := h == nil && d.heldAnywhereLocked(profile, tier, r.TaskID)
 	d.mu.Unlock()
 	if h != nil {
-		deliverRenewal(h, renewal{pod: pod, final: r.Final})
+		deliverRenewal(h, renewal{pod: pod, final: r.Final, state: r.State})
 		return
 	}
 	allowed, logIt := d.allowUnknown(profile, tier, pod)

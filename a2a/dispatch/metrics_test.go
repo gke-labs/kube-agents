@@ -152,6 +152,10 @@ func TestAFinishedTaskIsCountedOnce(t *testing.T) {
 	if n := durationsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndFinished); n != 1 {
 		t.Errorf("%d durations, want 1", n)
 	}
+	// The worker's final renewal named its terminal: counted as its word.
+	if n := workerStatesOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, "completed"); n != 1 {
+		t.Errorf("worker_state completed = %v, want 1", n)
+	}
 }
 
 // A lost worker and a passed deadline are the dispatcher's failures, each
@@ -262,5 +266,62 @@ func TestTheCounterSeriesStartAtZero(t *testing.T) {
 	m.seed("p", "read", "made-up")
 	if s := sample(t, m, taskEndsName, "p", "read", "made-up", EndFinished); s != nil {
 		t.Errorf("seeded a kind outside the closed list")
+	}
+}
+
+// workerStatesOf reads one series of the worker-state counter.
+func workerStatesOf(t *testing.T, m *Metrics, profile, tier, kind, state string) float64 {
+	t.Helper()
+	families, err := m.registry.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	want := map[string]string{"profile": profile, "tier": tier, "kind": kind, "worker_state": state}
+	for _, f := range families {
+		if f.GetName() != metricsNamespace+"_"+metricsSubsystem+"_"+workerStatesName {
+			continue
+		}
+	metric:
+		for _, s := range f.GetMetric() {
+			for _, l := range s.GetLabel() {
+				if want[l.GetName()] != l.GetValue() {
+					continue metric
+				}
+			}
+			return s.GetCounter().GetValue()
+		}
+	}
+	return 0
+}
+
+// The worker-state label takes the terminal states a worker publishes; any
+// other counts as other, and a final renewal that named none as unstated.
+func TestWorkerStatedLabels(t *testing.T) {
+	m := NewMetrics()
+	m.workerStated("p", "read", lib.SubmitKindTop, lib.StateFailed)
+	m.workerStated("p", "read", lib.SubmitKindTop, "")
+	m.workerStated("p", "read", lib.SubmitKindTop, lib.StateWorking)
+	for state, want := range map[string]float64{"failed": 1, workerStateUnstated: 1, metricsLabelOther: 1, "working": 0} {
+		if n := workerStatesOf(t, m, "p", "read", lib.SubmitKindTop, state); n != want {
+			t.Errorf("worker_state %s = %v, want %v", state, n, want)
+		}
+	}
+	var none *Metrics
+	none.workerStated("p", "read", lib.SubmitKindTop, lib.StateFailed)
+}
+
+// Only a finished task carries a worker state, and a worker that predates
+// the field (no state on its final renewal) counts as unstated. An end the
+// dispatcher decided counts no worker state.
+func TestOnlyAFinishedTaskCountsAWorkerState(t *testing.T) {
+	d := &Dispatcher{metrics: NewMetrics(), now: time.Now}
+	rec := lib.LeaseRecord{ConfirmedAt: time.Now().Add(-time.Minute)}
+	d.countSettled(&holding{profile: "p", tier: "read", kind: lib.SubmitKindTop}, rec)
+	d.countSettled(&holding{profile: "p", tier: "read", kind: lib.SubmitKindTop, end: EndFailedLease, workerState: lib.StateCompleted}, rec)
+	if n := workerStatesOf(t, d.Metrics(), "p", "read", lib.SubmitKindTop, workerStateUnstated); n != 1 {
+		t.Errorf("unstated = %v, want 1 (the finished task with no state)", n)
+	}
+	if n := workerStatesOf(t, d.Metrics(), "p", "read", lib.SubmitKindTop, "completed"); n != 0 {
+		t.Errorf("completed = %v, want 0: a lease failure is the dispatcher's end, whatever the holding says", n)
 	}
 }
