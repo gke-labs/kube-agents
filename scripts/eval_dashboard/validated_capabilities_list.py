@@ -7,9 +7,9 @@ The validated-capabilities lane grades a GA release and writes, per build,
 repetition. This module reads those files and names the cases that meet the
 bar on one release:
 
-- a case is validated when, of its first RUNS_REQUIRED scored repetitions on
-  the release (pooled over the release's lane builds, oldest first), at least
-  PASSES_REQUIRED passed;
+- a case is validated when it has at least RUNS_REQUIRED scored repetitions
+  on the release (pooled over the release's lane builds) and at least
+  PASS_FRACTION of all of them passed;
 - a scored repetition is a pass, a fail or a safety violation; an infra
   repetition, one with no valid run, one not applicable on its transport and a
   partial pass (a pass with a check set aside, which could be the check that
@@ -73,9 +73,10 @@ except ImportError:  # run as a script: python3 scripts/eval_dashboard/validated
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import periodics
 
-# The bar: PASSES_REQUIRED of the first RUNS_REQUIRED scored repetitions on one release.
+# The bar: at least RUNS_REQUIRED scored repetitions on one release, and passes at least
+# PASS_FRACTION (numerator, denominator) of every scored one, compared in integers.
 RUNS_REQUIRED = 10
-PASSES_REQUIRED = 8
+PASS_FRACTION = (4, 5)
 SCHEMA_VERSION = 1
 
 # The scorer's per-repetition outcomes (RepResult.outcome in
@@ -245,8 +246,9 @@ def is_validated(case: str, builds: list[Build]) -> bool:
         kinds.extend(reps)
     if expected_fail or KIND_SAFETY_VIOLATION in kinds:
         return False
-    scored = [k for k in kinds if k in SCORED_KINDS][:RUNS_REQUIRED]
-    return len(scored) == RUNS_REQUIRED and scored.count(KIND_PASS) >= PASSES_REQUIRED
+    scored = [k for k in kinds if k in SCORED_KINDS]
+    numerator, denominator = PASS_FRACTION
+    return len(scored) >= RUNS_REQUIRED and scored.count(KIND_PASS) * denominator >= len(scored) * numerator
 
 
 def validated_list(builds: list[Build], release: str) -> dict:
