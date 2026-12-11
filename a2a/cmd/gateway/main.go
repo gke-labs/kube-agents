@@ -96,6 +96,13 @@ func buildAdapters(cfg *gateway.Config, backends map[string]gateway.Adapter, nat
 	if err != nil {
 		return nil, err
 	}
+	// The login token a console frame carries (#9208), checked when the
+	// install sets A2A_CONSOLE_IDENTITY_TOKEN.
+	identity, err := gateway.NewConsoleIdentityVerifier(cfg, log)
+	if err != nil {
+		return nil, err
+	}
+	console.SetIdentityVerifier(identity)
 	return buildAdaptersWith(backends, console, log)
 }
 
@@ -198,6 +205,13 @@ func composeAdapters(cfg *gateway.Config, backends map[string]gateway.Adapter, d
 	if err != nil {
 		return nil, err
 	}
+	// The login token a console frame carries (#9208), checked when the
+	// install sets A2A_CONSOLE_IDENTITY_TOKEN.
+	identity, err := gateway.NewConsoleIdentityVerifier(cfg, log)
+	if err != nil {
+		return nil, err
+	}
+	console.SetIdentityVerifier(identity)
 	return composeAdaptersWith(backends, console, doors, log)
 }
 
@@ -304,6 +318,12 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		log.Error("console adapter", "err", err)
 		return err
 	}
+	identity, err := gateway.NewConsoleIdentityVerifier(cfg, log)
+	if err != nil {
+		log.Error("console identity", "err", err)
+		return err
+	}
+	console.SetIdentityVerifier(identity)
 	adapter, err := composeAdaptersWith(backendAdapters, console, doors, log)
 	if err != nil {
 		log.Error("console adapter", "err", err)

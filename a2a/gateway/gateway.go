@@ -22,6 +22,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
+	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 	"github.com/gke-labs/kube-agents/a2a/memory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -513,8 +514,11 @@ type Gateway struct {
 	adapter       Adapter
 	pm            *PrincipalMap
 	ps            *Pseudonymizer
-	log           *slog.Logger
-	spawner       spawner // nil until SpawnSessions arms (W4)
+	// consoleIdentity checks the login token a console read ask carries
+	// (#9208); nil refuses every ask.
+	consoleIdentity *identitytoken.Verifier
+	log             *slog.Logger
+	spawner         spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
@@ -906,6 +910,10 @@ func New(o Options) (*Gateway, error) {
 	if err != nil {
 		return nil, fmt.Errorf("people keyer: %w", err)
 	}
+	consoleIdentity, err := newConsoleIdentityVerifier(o.Config.ConsoleIdentity, log)
+	if err != nil {
+		return nil, fmt.Errorf("console identity: %w", err)
+	}
 	targetAllowed := buildTargetAllowed(o.Config, ps)
 	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
 	if len(tierMembers) > 0 {
@@ -976,6 +984,7 @@ func New(o Options) (*Gateway, error) {
 		adapter:          o.Adapter,
 		pm:               pm,
 		ps:               ps,
+		consoleIdentity:  consoleIdentity,
 		peopleKeyer:      peopleKeys,
 		peoplePurgeRetry: peopleRetryInterval,
 		feedbackRetry:    feedbackRetryInterval,
@@ -1359,6 +1368,10 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
+	if g.cfg.ConsoleRead {
+		g.startConsoleReads(ctx)
+	}
 	go g.reapLoop(ctx)
 	if g.reports.durable != nil {
 		go g.reportPruneLoop(ctx)
@@ -1884,6 +1897,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			} else {
 				g.log.Error("session mint failed", "conversation", msg.Conversation, "err", err)
 			}
+			return
+		}
+	}
+	if backend == consoleBackend {
+		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
+			g.post(rec.Key, notice)
 			return
 		}
 	}
@@ -5243,4 +5262,34 @@ func randHex(n int) string {
 		panic(fmt.Sprintf("crypto/rand: %v", err)) // process entropy failure; nothing sane to do
 	}
 	return hex.EncodeToString(b)
+}
+
+// consoleOwnerNotice is what a console turn on someone else's conversation is
+// told. It names no one.
+const consoleOwnerNotice = "⚠️ this conversation belongs to someone else, so this message was not sent; start a new conversation"
+
+// consoleOwnerCheck holds a console turn to its conversation's owner (#9208),
+// and writes the owner on a conversation's first turn. A conversation with an
+// owner takes turns from that verified person alone: another person, or a
+// frame with no verified login, is refused and nothing is appended, so the
+// owner's transcript never carries someone else's turns. A conversation with
+// no owner gets one only from a verified first turn; one that already has
+// turns stays unowned (listed to nobody) and takes turns as before.
+func (g *Gateway) consoleOwnerCheck(rec *SessionRecord, msg InboundMessage) (string, bool) {
+	var person *TaskRequester
+	if msg.ConsolePerson != "" {
+		person = &TaskRequester{Backend: consoleBackend, Subject: requesterSubject(g.ps, consoleBackend, msg.AuthorID)}
+	}
+	if rec.Owner != nil {
+		if person == nil || *person != *rec.Owner {
+			g.log.Warn("console turn refused: not the conversation's owner", "conversation", rec.Key, "verified", person != nil)
+			return consoleOwnerNotice, false
+		}
+		return "", true
+	}
+	if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil {
+		owner := *person
+		rec.Owner = &owner
+	}
+	return "", true
 }
