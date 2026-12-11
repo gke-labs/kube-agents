@@ -6831,7 +6831,12 @@ func storageDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
 			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageCollidesWhy))
 		}
 	}
-	return append(entries, volumeMountDroppedEntries(agent, storageDroppedVolumeNames(agent))...)
+	// A mount the managed-claim part already names is not named again.
+	mounts := storageDroppedVolumeNames(agent)
+	for name := range managedClaimVolumeNames(agent) {
+		delete(mounts, name)
+	}
+	return append(entries, volumeMountDroppedEntries(agent, mounts)...)
 }
 
 // caBundleDroppedEntries names, field and index, each user entry the render

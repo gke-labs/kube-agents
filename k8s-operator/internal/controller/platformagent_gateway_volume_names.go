@@ -204,13 +204,23 @@ func StorageDropped(agent *agentv1alpha1.PlatformAgent, storageName string) bool
 // the storage, since no volume of that name is rendered. A storage whose
 // volume lands on an operator volume is not in it: a CR mount of that name
 // gets the operator's volume, as any other mount of an operator volume does.
+// Nor is a name a volume on the CR's own lists carries: a mount of it gets
+// that volume.
 func storageDroppedVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]bool {
 	if agent.Spec.Deployment == nil {
 		return nil
 	}
+	crVolume := func(name string) bool {
+		for _, list := range [][]corev1.Volume{agent.Spec.Deployment.ExtraVolumes, agent.Spec.Deployment.SidecarVolumes} {
+			if slices.ContainsFunc(list, func(v corev1.Volume) bool { return v.Name == name }) {
+				return true
+			}
+		}
+		return false
+	}
 	var names map[string]bool
 	for _, st := range agent.Spec.Deployment.Storages {
-		if StorageNameInvalid(st.Name) {
+		if StorageNameInvalid(st.Name) && !crVolume(StorageVolumeName(st.Name)) {
 			if names == nil {
 				names = map[string]bool{}
 			}

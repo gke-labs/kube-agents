@@ -90,9 +90,9 @@ func attachedPluginVolumesFrom(ctx context.Context) pluginVolumes {
 
 // pluginVolumeCollisions is the set of names on the CR's two volume lists,
 // and of the volumes of the storages the render keeps, that an attached
-// plugin's volume also carries. A storage <s> renders the volume <s>-vol, so a
-// storage named plugin-<p> minus the suffix lands on plugin <p>'s volume when
-// <p> ends in -vol, and a storage named "plugin" lands on plugin "vol"'s.
+// plugin's volume also carries. A storage <s> renders the volume <s>-vol and a
+// plugin <p> the volume plugin-<p>; plugin names carry no '-', so the one pair
+// that meets is a storage named "plugin" and a plugin named "vol".
 func pluginVolumeCollisions(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) map[string]bool {
 	if agent.Spec.Deployment == nil || len(pv.byVolume) == 0 {
 		return nil

@@ -184,3 +184,36 @@ func TestTheSpecsMountsOfAnInvalidStoragesVolumeAreDropped(t *testing.T) {
 		t.Errorf("entries name the kept mount of an operator volume: %v", got)
 	}
 }
+
+// A mount naming a left-out storage's volume stays when a volume on the CR's
+// own lists carries that name: the mount gets that volume. A mount the
+// managed-claim part names is not named again under the storage part.
+func TestADroppedStoragesMountStripKeepsCRVolumesAndIsNamedOnce(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Storages:          []agentv1alpha1.StorageSpec{{Name: "foo-"}},
+		ExtraVolumes:      []corev1.Volume{{Name: "foo--vol", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		ExtraVolumeMounts: []corev1.VolumeMount{{Name: "foo--vol", MountPath: "/cr/foo"}},
+	}
+	pod := renderGatewayPod(agent)
+	agentContainer := gatewayTestContainer(pod.Containers, a2aAgentContainerName)
+	if agentContainer == nil {
+		t.Fatal("the platform-agent container is not in the pod")
+	}
+	if mountPaths(agentContainer)["/cr/foo"] != "foo--vol" {
+		t.Error("the mount of the CR's own volume was dropped with the storage")
+	}
+	if got := storageDroppedEntries(agent); slices.Contains(got, `spec.deployment.extraVolumeMounts[0] "foo--vol"`) {
+		t.Errorf("entries name the kept mount: %v", got)
+	}
+
+	managed := a2aTestAgent()
+	managed.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Storages:          []agentv1alpha1.StorageSpec{{Name: "x-bus-stage-y-"}},
+		ExtraVolumeMounts: []corev1.VolumeMount{{Name: "x-bus-stage-y--vol", MountPath: "/cr/x"}},
+	}
+	msg := hostPathDroppedMessage(managed, rolloutNotKnownIncomplete, noPluginVolumes)
+	if n := strings.Count(msg, `spec.deployment.extraVolumeMounts[0] "x-bus-stage-y--vol"`); n != 1 {
+		t.Errorf("the mount is named %d times, want once: %q", n, msg)
+	}
+}
