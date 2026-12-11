@@ -339,7 +339,9 @@ func TestScrubKeepsTheNextFieldAfterAMarkerInATable(t *testing.T) {
 // space, the marker is keyed in its cell or by the cell before it, or has
 // text glued onto it, the
 // header holds a token-shaped word or a marker or is in lower case, a
-// second listing's header starts its own block, the row's indent is not
+// second listing's header starts its own block (a header-ish line with a
+// token-shaped cell, a marker or a cell with no letter in it does not),
+// the row's indent is not
 // the header's, a key cell keys the marker across a wide gap, a field
 // earlier in the run was masked outside a credential column, the next
 // column's header
@@ -389,6 +391,9 @@ func TestScrubStillReadsAfterAMarkerOutsideATable(t *testing.T) {
 		"NAME    TOKEN        POD\napp-a   [REDACTED]   web-7f9c8d6b5a1b2-x2k4q":                                                       "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
 		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + strings.Repeat("a1b2c3d4e5f6-", 20) + "x9z":                                "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
 		"NAME    TOKEN         POD\napp-a   [REDACTED],   " + pod:                                                                      "NAME    TOKEN         POD\napp-a   [REDACTED],   " + r,
+		"NAME    DATA         ROLE\napp-a   x-1          y-1\nA1B2C3D4E5F6G7H8   PASSWORD     POD\nadmin   [REDACTED]   " + pod:        "NAME    DATA         ROLE\napp-a   x-1          y-1\nA1B2C3D4E5F6G7H8   PASSWORD     POD\nadmin   [REDACTED]   " + r,
+		"NAME    DATA         ROLE\napp-a   x-1          y-1\nUSER    [REDACTED]   POD\nadmin   [REDACTED]   " + pod:                   "NAME    DATA         ROLE\napp-a   x-1          y-1\nUSER    [REDACTED]   POD\nadmin   [REDACTED]   " + r,
+		"NAME    DATA         ROLE\napp-a   x-1          y-1\n1.      PASSWORD     POD\nadmin   [REDACTED]   " + pod:                   "NAME    DATA         ROLE\napp-a   x-1          y-1\n1.      PASSWORD     POD\nadmin   [REDACTED]   " + r,
 		"The password is [REDACTED] " + pod + " restarted.":                                                                            "The password is [REDACTED] " + r + " restarted.",
 	}
 	checkMarkerRows(t, rows)

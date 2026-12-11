@@ -925,9 +925,12 @@ type markerTable struct {
 // or neutral columns between, and reads as a resource's name
 // (markerTableResourceName), or nil.
 // It is not nil only when the marker is a whole cell of a row under a
-// header, its own column's header names a credential (tableSecretKeyClass),
-// and the cell before it does not key it (markerTableKeyed; a word kept
-// there, afterKept, does not either). A cell under a
+// header, at the header's indent, its own column's header names a
+// credential (tableSecretKeyClass), and neither its own cell nor the cell
+// before it, however far before, keys it (markerTableKeyed,
+// markerTableCellKeys; a word kept there, afterKept, does not). Once the
+// run redacts a word that is not a whole cell under a credential header,
+// the test keeps nothing more. A cell under a
 // neutral header is one of the row's other fields, not the value's rest;
 // every other word is read as before.
 func (t *markerTable) keptFields(start int, afterKept bool) func(lo, hi int) bool {
@@ -1048,12 +1051,12 @@ func markerTableCells(s string, lo, hi int) [][2]int {
 }
 
 // markerTableHeader says whether a line's cells are a header: each one an
-// upper-case label (markerTableLabelPattern), none of them nor any
+// upper-case label (markerTableLabelPattern) with at least one letter, none of them nor any
 // of their words token-shaped, and no marker among them.
 func markerTableHeader(s string, cells [][2]int) bool {
 	for _, c := range cells {
 		cell := s[c[0]:c[1]]
-		if !markerTableLabelPattern.MatchString(cell) || valueTokenShaped(cell) {
+		if !markerTableLabelPattern.MatchString(cell) || !strings.ContainsAny(cell, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") || valueTokenShaped(cell) {
 			return false
 		}
 		for _, w := range strings.Fields(cell) {
