@@ -240,9 +240,10 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 	}
 }
 
-// With the curator on, the curator's outcome topic, published in TRUSTED,
-// crosses to APP and CONSOLE on the a2a.topics.> stream export like every
-// agent topic. On the nats-server the bus ships (or A2A_BUS_NATS_SERVER_BIN),
+// With the curator on, the curator's outcome topic reaches APP and CONSOLE.
+// The agent publishes it in APP; here it is published in TRUSTED, so it
+// reaches both accounts on the a2a.topics.> stream export, and the deny,
+// which applies to every delivery, is seen in each. On the nats-server the bus ships (or A2A_BUS_NATS_SERVER_BIN),
 // the three browser identities, each with its rendered grants, subscribe
 // `a2a.>` and receive no outcome, while a plain subscriber in each account
 // receives it and each browser receives another agent topic published the

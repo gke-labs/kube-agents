@@ -457,8 +457,18 @@ func TestNoBrowserReadsAMemorySubject(t *testing.T) {
 // With the curator on, none of the three browser identities may read the
 // curator's outcome topic, while every other agent topic stays readable;
 // with it off their deny list is the base list (TestNoBrowserReadsAMemorySubject).
+// No stream the bus provisions captures the topic, by name or by wildcard:
+// the browsers hold the JetStream read verbs on the topic streams, which a
+// subscribe deny doesn't reach.
 func TestNoBrowserReadsTheCuratorOutcomes(t *testing.T) {
 	t.Setenv(a2aCuratorEnvVar, "true")
+	for _, policy := range a2aStreamPolicies(a2aTestAgent(), 1) {
+		for _, subj := range policy.Subjects {
+			if subjectMatches(subj, a2aCuratorOutcomesSubject) {
+				t.Errorf("stream %s captures %s with %q: a browser reads it through JetStream", policy.Name, a2aCuratorOutcomesSubject, subj)
+			}
+		}
+	}
 	if a2aCuratorOutcomesSubject != "a2a.topics.agent.platform.curator-outcomes" {
 		t.Fatalf("the outcome topic is %q; the curator subscribes a2a.topics.agent.platform.curator-outcomes (a2a/memory/types.go)", a2aCuratorOutcomesSubject)
 	}

@@ -6146,23 +6146,26 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
 
     def test_A3_no_browser_reads_the_curator_outcomes(self) -> None:
         # With the curator on, the browsers' shared deny list also names the
-        # curator's outcome topic, which crosses from TRUSTED to APP and
-        # CONSOLE on the a2a.topics.> stream export. No JetStream stream
-        # captures it, so the subscribe deny is the browsers' one read path.
-        # The Go tests check the grants for all three, and the real-server
-        # test publishes it in TRUSTED to browsers subscribed on `a2a.>`.
+        # curator's outcome topic, which the agent publishes in APP and
+        # TRUSTED's a2a.topics.> stream export carries to CONSOLE. No stream
+        # the bus provisions captures it (the Go test checks every stream's
+        # subjects, wildcards included), so the subscribe deny is the
+        # browsers' one read path. The Go tests check the grants for all
+        # three, and the real-server test publishes it in TRUSTED, reaching
+        # both accounts, to browsers subscribed on `a2a.>`.
         identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
         self.assertRegex(identities, r'(?m)^\ta2aCuratorOutcomesSubject\s+= "a2a\.topics\.agent\.platform\.curator-outcomes"$')
         types_go = (h.REPO_ROOT / "a2a/memory/types.go").read_text()
         self.assertIn('SubjectCuratorOutcomes = "a2a.topics.agent.platform.curator-outcomes"', types_go)
         deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
         self.assertIn("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n\t}", deny)
-        manifests = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_manifests.go").read_text()
-        self.assertNotIn("curator-outcomes", manifests, "a stream that captures the outcome topic is a read path the subscribe deny doesn't close")
         curator_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator_test.go").read_text()
         grants = self._go_body(curator_test, "func TestNoBrowserReadsTheCuratorOutcomes(")
         self.assertIn("[]a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()}", grants)
         self.assertIn('t.Errorf("%s may read %s", id.user, a2aCuratorOutcomesSubject)', grants)
+        # No provisioned stream captures it, by name or wildcard.
+        self.assertIn("for _, policy := range a2aStreamPolicies(a2aTestAgent(), 1) {", grants)
+        self.assertIn("if subjectMatches(subj, a2aCuratorOutcomesSubject) {", grants)
         nats_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_project_nats_test.go").read_text()
         server = self._go_body(nats_test, "func TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer(")
         self.assertIn("conf = a2aWithAccountTestUser(t, conf, a2aAccountControl,", server)
