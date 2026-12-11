@@ -406,6 +406,9 @@ What the operator renders per profile, as built (amended 10/6):
   `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, both newly reserved. The profile
   ServiceAccounts are no longer on the broker's callers: the profile audience admits the map's
   keys.
+  **Amended 12/10 (#8155):** the map's hash is rendered only on a proxy in rollout fallback,
+  one the operator can't confirm from its replicas' reports. Elsewhere a binding changes no
+  pod template, and each replica reloads the mounted file.
   **Amended 11/5 (#4471):** the operator renders the max lifetime, one value for the callout,
   the broker and the dispatcher. The broker's fence admits the profile namespace and
   the profile namespace's fence lets it out to the broker's credentialed port.

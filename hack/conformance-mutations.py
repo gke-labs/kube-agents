@@ -65,6 +65,34 @@ class Mutation:
 MUTATIONS: list[Mutation] = [
     # ---- A. Authority ---------------------------------------------------
     Mutation(
+        "A3-schedule-runners-wildcard-in-a-chart-role",
+        "charts/kube-agents/templates/platform-agent-cr-cleanup.yaml",
+        ('    resources: ["platformagents", "agentprofiles"]\n', '    resources: ["*"]\n'),
+        "test_A3_only_the_operator_may_write_a_namespaces_schedule_runners",
+        "let the uninstall hook delete every kube-agents kind it finds, rather "
+        "than list each one -- the wildcard also hands it writes on the "
+        "run-now exemption list",
+    ),
+    Mutation(
+        "A3-schedule-runners-name-the-model-pods-account",
+        "k8s-operator/internal/controller/schedule_runners.go",
+        ("agent.Namespace, a2aGatewayName(agent))", "agent.Namespace, gatewayServiceAccountName(agent))"),
+        "test_A3_the_list_names_the_a2a_gateways_account_never_the_model_pods",
+        "list the agent's gateway account by the helper with gateway in its "
+        "name -- the main agent pod's, where the model runs, rather than the "
+        "A2A gateway's",
+    ),
+    Mutation(
+        "A3-schedule-runners-written-by-the-gateway",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  name: platformagent-a2a-gateway\n  namespace: kubeagents-system\n  ownerReferences:\n    - apiVersion: kubeagents.x-k8s.io/v1alpha1\n      blockOwnerDeletion: true\n      controller: true\n      kind: PlatformAgent\n      name: platformagent\n      uid: \"\"\nrules:\n",
+         "  name: platformagent-a2a-gateway\n  namespace: kubeagents-system\n  ownerReferences:\n    - apiVersion: kubeagents.x-k8s.io/v1alpha1\n      blockOwnerDeletion: true\n      controller: true\n      kind: PlatformAgent\n      name: platformagent\n      uid: \"\"\nrules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - schedulerunners\n    verbs:\n      - update\n"),
+        "test_A3_only_the_operator_may_write_a_namespaces_schedule_runners",
+        "let the gateway keep its own runner list current, since it is the "
+        "identity the list names -- it could then name any identity as a "
+        "runner of a creator's schedule",
+    ),
+    Mutation(
         "A3-a2a-chat-any-caller",
         "agents/platform/scripts/credential_proxy.py",
         ("        if role == CALLER_ROLE_A2A_CHAT and self.a2a_chat_callers and username not in self.a2a_chat_callers:\n",
@@ -1085,6 +1113,59 @@ MUTATIONS: list[Mutation] = [
         "test_A3_project_memory_lives_in_its_own_bank",
         "trust Hindsight's answer not to carry source or repo keys -- a shared "
         "hit then passes as a project one",
+    ),
+    Mutation(
+        "A3-app-exports-second-service",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }',
+         'a2aMemoryProjectExportLines() + `      { service: "a2a.memory.query", accounts: [ TRUSTED ] }\n'
+         '      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }'),
+        "test_A3_app_exports_one_service_the_project_query",
+        "export a second service from APP -- its requesters' replies land under "
+        "_R_. too, where the curator's grant reaches them",
+    ),
+    Mutation(
+        "A3-curator-publishes-a-chat-subject",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects)",
+         "publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects, a2aNotifySubjectSlack)"),
+        "test_A3_a_steered_project_reply_is_refused_by_the_server",
+        "let the curator publish a chat subject -- a request naming it as the "
+        "reply steers the curator's answer into a chat",
+    ),
+    Mutation(
+        "A3-project-reply-any-subject",
+        "a2a/memory/project_query.go",
+        (" || !strings.HasPrefix(msg.Reply, serviceImportReplyPrefix) {", " {"),
+        "test_A3_a_steered_project_reply_is_refused_by_the_server",
+        "answer the project query onto any reply -- only the server then keeps "
+        "it out of the curator's memory reply namespace",
+    ),
+    Mutation(
+        "A3-shared-reply-any-subject",
+        "a2a/memory/curator.go",
+        ("if msg == nil || !strings.HasPrefix(msg.Reply, SubjectMemoryReplyPrefix) || len(msg.Reply) == len(SubjectMemoryReplyPrefix) {",
+         "if msg == nil {"),
+        "test_A3_a_steered_project_reply_is_refused_by_the_server",
+        "answer a shared query onto any reply -- the curator's answer then goes "
+        "wherever the asker names, up to what the server allows",
+    ),
+    Mutation(
+        "A3-app-principal-hears-service-replies",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\t\t\ta2aNotifyReplySubjects,\n\t\t\t"_INBOX." + a2aAgentBusUser + ".>",\n',
+         '\t\t\ta2aNotifyReplySubjects,\n\t\t\ta2aServiceReplySubjects,\n\t\t\t"_INBOX." + a2aAgentBusUser + ".>",\n'),
+        "test_A3_a_forged_service_reply_reaches_no_one",
+        "let the agent subscribe the service replies -- it then hears every "
+        "project answer the curator sends, the gateway's included",
+    ),
+    Mutation(
+        "A3-browser-reads-the-project-query",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tdeny = append(deny, a2aMemoryProjectSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
+        "test_A3_no_browser_reads_the_project_query",
+        "drop the project query from the browsers' deny list -- web's static "
+        "password then reads every planner query that crosses into APP",
     ),
     Mutation(
         "A3-project-list-in-worker-copy",
@@ -5543,6 +5624,54 @@ Mutation(
         "admit every pod in the namespace to the report store, since the "
         "listener checks the broker's token anyway -- the sandbox and every "
         "session pod then reach the fleet-audit memory on the pod network",
+    ),
+    Mutation(
+        "C1-agent-api-door-admits-every-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("    - from:\n        - podSelector:\n            matchLabels:\n"
+         "              app.kubernetes.io/name: web-console\n"
+         "      ports:\n        - port: 8643\n",
+         "    - from:\n        - podSelector: {}\n"
+         "      ports:\n        - port: 8643\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "admit every pod in the namespace to the agent API, since the door "
+        "checks the shared key anyway -- every pod beside the gateway then "
+        "reaches an all-routes door guarded by one key",
+    ),
+    Mutation(
+        "C1-agent-api-door-admitted-by-port-name",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      ports:\n        - port: 8643\n          protocol: TCP\n",
+         "      ports:\n        - port: 8643\n          protocol: TCP\n"
+         "    - ports:\n        - port: proxy-api\n          protocol: TCP\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "add a second rule naming the door's port by its name, with no peers -- "
+        "NetworkPolicies are additive, so it opens the door to every source "
+        "while the numbered rule still reads narrow",
+    ),
+    Mutation(
+        "C1-agent-api-door-port-renamed",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("            - containerPort: 8643\n              name: proxy-api\n",
+         "            - containerPort: 8643\n              name: agent-api\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "rename the door's port, since nothing refers to it by name -- a rule "
+        "admitting the new name then reaches the door while the check still "
+        "looks for the old one",
+    ),
+    Mutation(
+        "C1-agent-api-door-opened-by-a-policy-without-policy-types",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n",
+         "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n"
+         "  name: platformagent-extra\n  namespace: kubeagents-system\nspec:\n  podSelector:\n"
+         "    matchLabels:\n      app: platformagent-gateway\n  ingress:\n"
+         "    - ports:\n        - port: 8643\n          protocol: TCP\n"
+         "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "add a policy over the gateway pod that leaves policyTypes out, since "
+        "it reads as egress-only at a glance -- Kubernetes treats it as "
+        "ingress, so its peerless rule opens the door to every source",
     ),
     Mutation(
         "C1-report-store-range-takes-in-8700",

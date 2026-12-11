@@ -19,6 +19,18 @@ metadata:
       name: platformagent
       uid: ""
 ---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: ScheduleRunners
+metadata:
+  name: kube-agents-schedule-runners
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+spec: {}
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -3064,13 +3076,11 @@ spec:
               kubeagents.x-k8s.io/a2a-component: nats
   ingress:
     - from:
-        - podSelector: {}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
       ports:
-        - port: 8642
-          protocol: TCP
         - port: 8643
-          protocol: TCP
-        - port: 9119
           protocol: TCP
     - from:
         - podSelector:
@@ -3113,6 +3123,11 @@ spec:
               app.kubernetes.io/name: kube-agents-operator
       ports:
         - port: 9097
+          protocol: TCP
+    - from:
+        - podSelector: {}
+      ports:
+        - port: 9119
           protocol: TCP
   podSelector:
     matchLabels:
@@ -3314,7 +3329,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "96e1f7fba3f69c43",
+      "version": "eb8d2c6e93b1afd3",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3345,6 +3360,7 @@ data:
               "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
+              "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3359,6 +3375,7 @@ data:
               "$JS.API.STREAM.INFO.DISPATCH_STOPS",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3476,6 +3493,7 @@ data:
               "$KV.people.>",
               "$KV.SCHEDULED_REPORTS.>",
               "$KV.SCHEDULE_THREADS.>",
+              "$KV.SCHEDULE_PROPOSALS.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3506,6 +3524,8 @@ data:
               "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+              "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3587,7 +3607,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 96e1f7fba3f69c43
+    kubeagents.x-k8s.io/a2a-authmap-version: eb8d2c6e93b1afd3
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4168,7 +4188,8 @@ stringData:
           # KV_session-state, its own registry, on KV_feedback, the kept
           # answer ratings, and on KV_people, one hashed key per chat person;
           # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,
-          # and on KV_SCHEDULE_THREADS, a schedule's thread for the day.
+          # on KV_SCHEDULE_THREADS, a schedule's thread for the day, and on
+          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4190,6 +4211,7 @@ stringData:
                   "$KV.people.>",
                   "$KV.SCHEDULED_REPORTS.>",
                   "$KV.SCHEDULE_THREADS.>",
+                  "$KV.SCHEDULE_PROPOSALS.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4220,6 +4242,8 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+                  "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4327,6 +4351,8 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
                   "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+                  "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "_INBOX.seed.>"
                 ]
               }

@@ -12,7 +12,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
@@ -104,6 +106,30 @@ func TestTheAgentProfileCRDHoldsTheHelperProfilesToScriptsOnlyForUnattended(t *t
 	q.Spec.AllowedTiers = []string{read, unattended}
 	if err := c.Update(ctx, q); err == nil || !strings.Contains(err.Error(), helpersUnattendedRefusal) {
 		t.Errorf("helpers taking on unattended without scriptsOnly = %v, want refused", err)
+	}
+
+	// scriptsOnly present and false is no more enough than absent. The
+	// typed client omits a false scriptsOnly, so these send it as raw JSON.
+	// Its own namespace, as one already holds an admitted helpers-cluster.
+	const rawNS = "agentprofile-helpers-unattended-raw"
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: rawNS}}); err != nil {
+		t.Fatal(err)
+	}
+	raw := helpersProfile(rawNS, "helpers-cluster", false, read, unattended)
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &unstructured.Unstructured{Object: obj}
+	u.SetGroupVersionKind(agentv1alpha1.GroupVersion.WithKind("AgentProfile"))
+	if err := unstructured.SetNestedField(u.Object, false, "spec", "scriptsOnly"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, u); err == nil || !strings.Contains(err.Error(), helpersUnattendedRefusal) {
+		t.Errorf("helpers-cluster with unattended and scriptsOnly: false sent as JSON = %v, want refused", err)
+	}
+	if err := c.Patch(ctx, p, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"scriptsOnly":false}}`))); err == nil || !strings.Contains(err.Error(), helpersUnattendedRefusal) {
+		t.Errorf("a merge patch setting scriptsOnly: false on helpers-cluster with unattended = %v, want refused", err)
 	}
 }
 
