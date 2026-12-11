@@ -1059,14 +1059,16 @@ func (rec *SessionRecord) handOffEnd(taskID string, state lib.TaskState) (lib.Ta
 }
 
 // handOffOnly reports whether a completed turn's result is only its hand-off
-// line, already said elsewhere in the room: the turn minted children, none
-// of them Lineless, so each has its own status line (which names the delegation, "(delegated to
-// platform)"), and the turn's text is what the worker writes when a turn ends
-// on a delegation ("delegated to <addressee>", or "delegated N tasks to …"
-// for a batch). The room doesn't get that line as an answer (#8908). A turn
-// that wrote anything else keeps its post, and so does one with a child that
-// has no line (a backend that shows task status itself gives a child none),
-// where the hand-off line is the room's only sign of the delegation.
+// line, already said elsewhere in the room: the turn minted children, each
+// child has a status line in the room (which names the delegation, "(delegated
+// to platform)"), and the turn's text is what the worker writes when a turn
+// ends on a delegation ("delegated to <addressee>", or "delegated N tasks to
+// …" for a batch). The room doesn't get that line as an answer (#8908). A
+// turn that wrote anything else keeps its post, and so does one with a child
+// that has no line: a Lineless child (a backend that shows task status itself
+// gives it none) is minted with no line id, and so is one whose placeholder
+// post failed; there the hand-off line is the room's only sign of the
+// delegation.
 func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok || ref.Tier != "" || len(ref.Children) == 0 || !handOffLine.MatchString(strings.TrimSpace(result)) {
@@ -1074,7 +1076,7 @@ func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
 	}
 	for _, id := range ref.Children {
 		child, ok := rec.TaskRefFor(id)
-		if !ok || child.Lineless {
+		if !ok {
 			return false
 		}
 		// The child's line id: the active task's for a single child, the

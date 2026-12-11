@@ -3723,6 +3723,8 @@ func TestOnlyABareHandOffLineIsHeldBack(t *testing.T) {
 		{"batch", "delegated 2 tasks to cluster, tse", true},
 		{"turn", "delegated to platform; here is what I found so far", false},
 		{"turn", "The fleet is fine.", false},
+		// Only the whole result: an answer ending on the words isn't one.
+		{"turn", "I delegated to platform", false},
 		{"lineless-turn", "delegated to platform", false},
 		{"no-child", "delegated to platform", false},
 		{"profile", "delegated to platform", false},
