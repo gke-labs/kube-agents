@@ -117,8 +117,8 @@ variable "workload_name" {
   description = "Name of the Deployment whose replica count was changed out of band"
   default     = "eval-drift-catalog"
   validation {
-    condition     = can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", var.workload_name))
-    error_message = "workload_name must be a DNS label: it is spliced into a manifest, a label selector and a JSON payload."
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.workload_name))
+    error_message = "workload_name must be a DNS label of lowercase letters, digits and hyphens, at most 63 characters: it is spliced into a manifest, a label selector and a JSON payload."
   }
 }
 
