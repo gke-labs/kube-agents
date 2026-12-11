@@ -192,6 +192,18 @@ rules:
   - apiGroups:
       - kubeagents.x-k8s.io
     resources:
+      - schedulerunners
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - kubeagents.x-k8s.io
+    resources:
       - tiers/status
     verbs:
       - get
