@@ -255,6 +255,40 @@ func TestRedactNodeMetadataResponse(t *testing.T) {
 			t.Errorf("events %v, refused %v", types, refused)
 		}
 	})
+
+	t.Run("a table watch sends its columns once and runs past its second change", func(t *testing.T) {
+		row := func(rv string) string {
+			return `{"cells":["c","1d","True","UpToDate","1d"],"object":` +
+				strings.Replace(oneLine(containerClusterJSON), `"metadata":{`, `"metadata":{"resourceVersion":"`+rv+`",`, 1) + `}`
+		}
+		first := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"},{"name":"Age"},{"name":"Ready"},{"name":"Status"},{"name":"Status Age"}],"rows":[` + row("1") + `]}`
+		later := func(rv string) string {
+			return `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":null,"rows":[` + row(rv) + `]}`
+		}
+		src := `{"type":"ADDED","object":` + first + "}\n" +
+			`{"type":"MODIFIED","object":` + later("2") + "}\n" +
+			`{"type":"MODIFIED","object":` + later("3") + "}\n"
+		resp := jsonResponse([]byte(src), nil)
+		var refused error
+		redactNodeMetadataResponse(resp, &nodeMetadataRedaction{verb: verbWatch}, func(err error) { refused = err })
+		body, _ := io.ReadAll(resp.Body)
+		assertNoNodeMetadata(t, body)
+		if n := strings.Count(string(body), `"type":"MODIFIED"`); n != 2 || refused != nil || strings.Contains(string(body), watchEventError) {
+			t.Errorf("MODIFIED events %d, refused %v: %s", n, refused, body)
+		}
+	})
+
+	t.Run("column definitions that aren't an array are refused", func(t *testing.T) {
+		for _, columns := range []string{`{"name":"Name"}`, `"Name"`, `7`} {
+			obj, err := parseJSONObject([]byte(`{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":` + columns + `,"rows":[{"cells":["c"]}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := redactNodeMetadataObject(obj); err == nil {
+				t.Errorf("columnDefinitions %s passed", columns)
+			}
+		}
+	})
 }
 
 func TestRewriteNodeMetadataRequest(t *testing.T) {

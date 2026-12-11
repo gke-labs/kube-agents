@@ -6369,6 +6369,11 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
             "kind == asTable:\n\t\tif err := checkTableColumns(obj); err != nil {\n\t\t\treturn err\n",
             h.go_function_body(source, "redactNodeMetadataObject"),
         )
+        # Column definitions that aren't an array are refused; none at all is a later watch
+        # event, whose rows follow the columns the first event sent and had judged.
+        check = h.go_function_body(source, "checkTableColumns")
+        self.assertIn("\tif raw == nil {\n\t\treturn nil\n\t}\n\tcolumns, ok := raw.([]any)\n\tif !ok {\n\t\treturn errors.New(", check)
+        self.assertIn("\t\tif !kccTableColumns.Has(name) {\n\t\t\treturn fmt.Errorf(", check)
         # A metadata-only view of these kinds takes the same steps.
         self.assertRegex(
             h.go_function_body(source, "redactNodeMetadataObject"),

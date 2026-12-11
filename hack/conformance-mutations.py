@@ -6561,6 +6561,14 @@ Mutation(
         "returns a node metadata value in a cell",
     ),
     Mutation(
+        "A3-kcc-table-columns-any-shape",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\tif !ok {\n\t\treturn errors.New(\"table column definitions are not an array\")\n",
+         "\tif false && !ok {\n\t\treturn errors.New(\"table column definitions are not an array\")\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a Table whose column definitions aren't an array, so none of its columns is judged",
+    ),
+    Mutation(
         "A3-kcc-bookmark-marker-any-value",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
         ('\t\tif key == initialEventsEndAnnotation && value == "true" {\n',

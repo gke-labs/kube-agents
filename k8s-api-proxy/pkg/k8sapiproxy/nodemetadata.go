@@ -137,9 +137,15 @@ func redactKCCObject(obj map[string]any) error {
 // a printer column added to the CRD later can't carry a value out in a cell.
 var kccTableColumns = sets.New("Name", "Age", "Ready", "Status", "Status Age")
 
-// checkTableColumns refuses a Table whose columns aren't all kccTableColumns.
+// checkTableColumns refuses a Table whose columns aren't all kccTableColumns. A Table with no
+// column definitions passes: in a watch the API server sends them on the first event alone, and
+// that event's are judged; rows follow the columns already sent.
 func checkTableColumns(table map[string]any) error {
-	columns, ok := table[fieldColumnDefinitions].([]any)
+	raw := table[fieldColumnDefinitions]
+	if raw == nil {
+		return nil
+	}
+	columns, ok := raw.([]any)
 	if !ok {
 		return errors.New("table column definitions are not an array")
 	}
