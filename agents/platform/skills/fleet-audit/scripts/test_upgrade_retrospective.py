@@ -2226,6 +2226,17 @@ class ShapeTest(unittest.TestCase):
                 [shape] = ur.webhook_shapes([path_gate], READS["seeded-a"]["endpointslices"])
                 self.assertEqual(shape["confidence"], ur.HIGH)
                 self.assertTrue(shape["evidence"].endswith(f"; its rules match {operation} {resource}"), shape["evidence"])
+        # Among lesser hooks, one with a blocking write still files before one without: pod creation
+        # behind a namespaceSelector beats a configmaps write listed first.
+        configmaps_first = copy.deepcopy(gate["webhooks"][0])
+        configmaps_first["name"] = "configmaps.example.io"
+        configmaps_first["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
+        pods_behind_selector = {**copy.deepcopy(configmaps_first), "name": "pods.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}}
+        pods_behind_selector["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"], "operations": ["CREATE"]}]
+        lesser = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "lesser"}, "webhooks": [configmaps_first, pods_behind_selector]}
+        [shape] = ur.webhook_shapes([lesser], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["confidence"], shape["detail"]), (ur.MEDIUM, "webhook pods.example.io"))
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE pods"), shape["evidence"])
         # One shape per configuration, on a hook with a blocking write when one qualifies,
         # whatever the hook order.
         on_pods = copy.deepcopy(gate["webhooks"][0])
@@ -2301,6 +2312,17 @@ class ShapeTest(unittest.TestCase):
                 [shape] = ur.webhook_shapes([{**config, "webhooks": [gke]}], slices, "1.35.8-gke.1975000")
                 self.assertEqual(shape["confidence"], confidence)
                 self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])
+        # A CRD write is cluster-scoped whatever scope the rule names: a rule with scope "*", or with
+        # none, matches it too, and the selector exempts nothing there.
+        for scope in ("*", None):
+            with self.subTest(crd_scope=scope):
+                rule = {**crd_rule[0], "operations": ["CREATE"]}
+                if scope is None:
+                    rule.pop("scope")
+                else:
+                    rule["scope"] = scope
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.HIGH)
         # The seeded crd gate's shape: capacitybuffers, no selector, a 2-second timeout. On the path
         # at 1.35, and the lesser shape for its timeout.
         buffers = {**copy.deepcopy(hook), "timeoutSeconds": 2, "rules": [{"apiGroups": ["autoscaling.x-k8s.io"], "apiVersions": ["*"], "resources": ["capacitybuffers"], "operations": ["CREATE", "UPDATE"], "scope": "Namespaced"}]}
@@ -6440,6 +6462,15 @@ class ManifestTest(unittest.TestCase):
         self.assertFalse(manifest["partial"])
         self.assertIn(line, ur.render_report(result))
         self.audit_report.cross_check_manifest(self.document_from(manifest), manifest)
+
+    def test_an_empty_webhooks_read_needs_no_readiness_module(self):
+        # A webhooks read that returned no configuration leaves entry 7 nothing to grade, so a
+        # readiness module that does not import does not make it a failed read. The same module
+        # failure on a read that returned a configuration does.
+        missing = ImportError("No module named 'upgrade_readiness'")
+        with mock.patch("collect._upgrade_readiness", side_effect=missing):
+            self.assertIsNone(ur._webhook_read_error(ur.WEBHOOKS_READ, []))
+            self.assertEqual(ur._webhook_read_error(ur.WEBHOOKS_READ, [{"kind": "ValidatingWebhookConfiguration"}]), ur.READINESS_IMPORT_FAILED_TEXT.format(error=missing))
 
     def test_an_operation_inside_the_settle_floor_holds_its_cluster_on_every_route(self):
         # The settle floor applies on every route: a cluster whose operation reached DONE less than
