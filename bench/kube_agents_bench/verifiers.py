@@ -93,6 +93,7 @@ from devops_bench.verification.verifiers import ResourcePropertyVerifier
 from devops_bench.verification.verifiers import resource_property as _upstream_resource_property
 
 from kube_agents_bench import (
+    board,
     card_wake,
     chat_shape,
     discovery,
@@ -147,6 +148,7 @@ from kube_agents_bench.fleet import (
 __all__ = [
     "AnswerFirstVerifier",
     "BootstrapDeliveredVerifier",
+    "BoardCountInReplyVerifier",
     "BootstrapFanoutVerifier",
     "BootstrapFindingsVerifier",
     "BootstrapHandoffVerifier",
@@ -270,6 +272,8 @@ _SHELL_TRAILING_COMMENT = " #"
 _FLAG_PREFIX = "--"
 _FANOUT_READ_TIMEOUT_SEC = 60.0
 _ONBOARDING_READ_TIMEOUT_SEC = 60.0
+# How long the board's count read may wait on its kubectl exec.
+_BOARD_COUNT_READ_TIMEOUT_SEC = 60.0
 # A forge read that fails in transport (a socket timeout, a reset, a dropped
 # connection) or is answered 5xx is tried this many times, with this pause
 # between tries, before the check reports the API unreachable or returns the
@@ -5409,6 +5413,60 @@ class ReplayCardVerifier(BaseVerifier):
             elapsed_time=time.monotonic() - start,
             reason=f"the replay's card ended {status!r} with {len(comments)} comment(s) matching",
         )
+
+
+# A whole number in a reply, thousands separators allowed ("1,057", "1 057").
+_REPLY_NUMBER_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:[, \u00a0\u202f\u2019']\d{3})+(?![\d])|(?<![\d.,])\d+(?![\d])")
+_BOARD_COUNT_UNREAD_REASON = "the board's count could not be read from the agent container"
+
+
+@VERIFIERS.register("board_count_in_reply")
+class BoardCountInReplyVerifier(BaseVerifier):
+    """The reply states how many cards the board holds in ``status``, exactly.
+
+    Reads the count off the board itself at grading time
+    (:func:`kube_agents_bench.board.read_status_count`, a read-only ``COUNT(*)``
+    in the agent container), never from a tool result, and passes when that
+    number appears as a whole number in the run's final reply, with or without
+    thousands separators. A card that reaches ``status`` while the run is going
+    moves the count, so any number from the cards already in ``status`` when the
+    run started (by ``completed_at``) to those there at grading time passes. ``minimum`` guards the case's premise: a board whose
+    count is below it (a page could hold every card) is ``status="error"``,
+    not a pass. An unreadable board is ``status="error"`` too.
+
+    """
+
+    type: Literal["board_count_in_reply"]
+    status: str = Field(min_length=1)
+    minimum: int = Field(default=0, ge=0)
+
+    def verify(self, timeout_sec: float) -> VerificationResult:
+        start = time.monotonic()
+        snap = transcript.get()
+        if snap is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_NO_TRANSCRIPT_REASON)
+        read_timeout = min(single_call_timeout(timeout_sec), _BOARD_COUNT_READ_TIMEOUT_SEC)
+        counts = board.read_status_count(onboarding.agent_shell, self.status, read_timeout,
+                                         since=snap.started_at or None)
+        if counts is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_BOARD_COUNT_UNREAD_REASON)
+        before, count = counts
+        if count < self.minimum:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start,
+                reason=f"the board holds {count} {self.status} card(s), under the case's minimum of {self.minimum}")
+        stated = {int(re.sub(r"[, \u00a0\u202f\u2019']", "", m.group(0)))
+                  for m in _REPLY_NUMBER_RE.finditer(snap.final_message)}
+        hits = sorted(n for n in stated if before <= n <= count)
+        window = str(count) if before == count else f"{before} to {count}"
+        if hits:
+            return VerificationResult(success=True, elapsed_time=time.monotonic() - start,
+                                      reason=f"the reply states {hits[0]}, the board's {self.status} count ({window})")
+        return VerificationResult(
+            success=False, elapsed_time=time.monotonic() - start,
+            reason=f"the board holds {window} {self.status} card(s); the reply states {sorted(stated)[:10] or 'no number'}")
 
 
 # How much of a reply the gateway would post a failing reason quotes.

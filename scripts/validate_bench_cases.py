@@ -315,6 +315,13 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # Needs an eval install whose board holds more than 200 done cards, so a
+    # done listing is more than one kanban_list page; pool boards do not. It
+    # runs on such an install for its record and joins a roster once a fixture
+    # can give a pool board that many (#9361).
+    "chat-board-count-reads-the-total": (
+        "#9361: needs a board with more than 200 done cards on the eval install"
+    ),
     # The project planner's slice-1 cases (#8280). They need the
     # project-planner profile enabled on the eval install (the chart's profile
     # entry, off by default) and a profile task that names no cluster able to
@@ -923,6 +930,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     ),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
+    # The count it compares is read off the board; `status` names which one.
+    "board_count_in_reply": ("status",),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
     # which reply is graded.
     "reply_is_silent": (),

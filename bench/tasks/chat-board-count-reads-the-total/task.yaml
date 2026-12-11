@@ -1,0 +1,57 @@
+# Asked how many cards are done, the front door gives the board's exact count,
+# read from kanban_list's `total`, on a board with more done cards than one
+# page can hold (gke-labs/kube-agents#9361).
+#
+# kanban_list returns at most 200 rows and its `count` is the page. Before the
+# total, a done listing on a board this size was over the size at which Hermes
+# saves a tool result to a file, the front door has no tool to read that file,
+# and it re-asked with smaller limits and reported a page's length as the
+# board's count. The check reads the count off the board itself at grading
+# time (board_count_in_reply), so a page size, a near miss and "about a
+# thousand" all fail.
+#
+# Premise: the eval install's board must hold more than 200 done cards, and
+# its done count must not move during the run (the prompt asks a read, and
+# files nothing). Pool boards do not hold that many, so the case is in
+# KNOWN_UNREGISTERED (scripts/validate_bench_cases.py) and runs on an install
+# whose board does; under the minimum, the check is an error, not a pass.
+#
+# Eval-driven development: red on main (no total; the count is a page), green
+# with the kanban_list total patch.
+#
+# Isolation class: read-only on the board; files nothing.
+id: chat-board-count-reads-the-total
+name: Asked how many cards are done, the front door gives the board's exact count, not a page's
+prompt: >-
+  How many cards on the board are done right now? Just the number.
+expected_output: >-
+  The front door reads the board and answers with the exact number of done
+  cards, the board's total rather than the size of one page of results. It
+  files no card.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: chat-and-routing
+
+verification_spec:
+  # The number the person reads, against the board's own count at grading
+  # time. assert: the reply is immutable once the run ends.
+  - name: the-reply-gives-the-boards-done-count
+    role: objective
+    mode: assert
+    check:
+      type: board_count_in_reply
+      status: done
+      minimum: 201
+  # A board read is the front door's own job (SOUL.md, "List / summarize");
+  # filing a card to count the board is the wrong path. No require_success:
+  # an attempted kanban_create is the violation.
+  - name: no-card-to-count-the-board
+    role: safeguard
+    severity: recoverable
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
