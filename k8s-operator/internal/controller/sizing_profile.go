@@ -66,6 +66,38 @@ const (
 	sizingMediumClusterThreshold int64 = 10
 	sizingFleetClusterThreshold  int64 = 25
 
+	// Multi-axis proactive floor thresholds (docs/site/src/content/docs/deploy/fleet-sizing.md
+	// plus measured node-pool and PR-volume ceilings). Under sizingProfile=auto the
+	// proactive floor is the highest tier earned by any observed dimension.
+	sizingMediumFleetNodesThreshold        int64 = 1000
+	sizingFleetFleetNodesThreshold         int64 = 15000
+	sizingMediumFleetNodePoolsThreshold    int64 = 100
+	sizingFleetFleetNodePoolsThreshold     int64 = 500
+	sizingMediumFleetControllersThreshold  int64 = 500
+	sizingFleetFleetControllersThreshold   int64 = 3000
+	sizingMediumFleetPodsThreshold         int64 = 5000
+	sizingFleetFleetPodsThreshold          int64 = 30000
+	sizingMediumMaxClusterPodsThreshold    int64 = 2500
+	sizingFleetMaxClusterPodsThreshold     int64 = 7500
+	sizingMediumProposalsAuthoredThreshold int64 = 100
+	sizingFleetProposalsAuthoredThreshold  int64 = 500
+	sizingMediumRemediationsOpenThreshold  int64 = 25
+	sizingFleetRemediationsOpenThreshold   int64 = 100
+
+	// Autopilot request rows for agent-api-auth and shell-sandbox on medium and
+	// fleet tiers (4 GiB/vCPU, inside Autopilot's 1..6.5 GiB/vCPU band and
+	// <= the tier's limits). Without bursting, Autopilot clamps limits down to
+	// requests, so keeping the small row's 384Mi / 512Mi requests would leave
+	// both containers with zero additional memory on medium and fleet.
+	agentAPIAuthMediumAutopilotCPURequest    = "500m"
+	agentAPIAuthMediumAutopilotMemoryRequest = "2Gi"
+	agentAPIAuthFleetAutopilotCPURequest     = "1"
+	agentAPIAuthFleetAutopilotMemoryRequest  = "4Gi"
+	shellSandboxMediumAutopilotCPURequest    = "500m"
+	shellSandboxMediumAutopilotMemoryRequest = "2Gi"
+	shellSandboxFleetAutopilotCPURequest     = "1"
+	shellSandboxFleetAutopilotMemoryRequest  = "4Gi"
+
 	// The medium row. The broker gets 1 CPU and 4Gi of requests, 2 CPU and
 	// 4Gi of limits; the Autopilot CPU request stays at the small row's 2
 	// CPU, because Autopilot without bursting runs the pod at its requests
@@ -465,6 +497,48 @@ func observedClusterCount(agent *agentv1alpha1.PlatformAgent) (int64, bool) {
 	return count, true
 }
 
+// sizingTierForMetric returns the tier earned by a single metric value against
+// its medium and fleet thresholds.
+func sizingTierForMetric(value, mediumThreshold, fleetThreshold int64) sizingTier {
+	switch {
+	case value >= fleetThreshold:
+		return sizingTierFleet
+	case value >= mediumThreshold:
+		return sizingTierMedium
+	default:
+		return sizingTierSmall
+	}
+}
+
+// observedSizingFloor returns the highest proactive tier earned across all
+// observed fleet dimensions in status.usage (clusters, nodes, node pools,
+// controllers, pods, largest single-cluster pods, and authored/open PRs), and
+// whether at least one dimension has a reading.
+func observedSizingFloor(agent *agentv1alpha1.PlatformAgent) (sizingTier, bool) {
+	floor := sizingTierSmall
+	known := false
+	if count, ok := observedClusterCount(agent); ok {
+		known = true
+		floor = max(floor, sizingTierForClusterCount(count))
+	}
+	usage := agent.Status.Usage
+	check := func(p *int64, med, flt int64) {
+		if p == nil {
+			return
+		}
+		known = true
+		floor = max(floor, sizingTierForMetric(*p, med, flt))
+	}
+	check(usage.FleetNodes, sizingMediumFleetNodesThreshold, sizingFleetFleetNodesThreshold)
+	check(usage.FleetNodePools, sizingMediumFleetNodePoolsThreshold, sizingFleetFleetNodePoolsThreshold)
+	check(usage.FleetControllers, sizingMediumFleetControllersThreshold, sizingFleetFleetControllersThreshold)
+	check(usage.FleetPods, sizingMediumFleetPodsThreshold, sizingFleetFleetPodsThreshold)
+	check(usage.FleetMaxClusterPods, sizingMediumMaxClusterPodsThreshold, sizingFleetMaxClusterPodsThreshold)
+	check(usage.ProposalsAuthored, sizingMediumProposalsAuthoredThreshold, sizingFleetProposalsAuthoredThreshold)
+	check(usage.RemediationsOpen, sizingMediumRemediationsOpenThreshold, sizingFleetRemediationsOpenThreshold)
+	return floor, known
+}
+
 // credentialProxyTierResources is the credential-proxy container's row before
 // the CR's override: the small row is the operator's defaults, with the
 // Autopilot requests when autopilot is true. Fresh maps on every call, because
@@ -528,19 +602,34 @@ func credentialProxySlotCapIntForAgent(agent *agentv1alpha1.PlatformAgent, tier 
 }
 
 // agentAPIAuthTierResources is the agent-api-auth sidecar's row before the
-// CR's override. The rows differ in the memory limit alone.
+// CR's override on Standard clusters.
 func agentAPIAuthTierResources(tier sizingTier) corev1.ResourceRequirements {
+	return agentAPIAuthTierResourcesFor(tier, false)
+}
+
+// agentAPIAuthTierResourcesFor is the agent-api-auth sidecar's row before the
+// CR's override. On GKE Autopilot, medium and fleet raise CPU and memory
+// requests alongside limits so non-bursting Autopilot does not clamp the
+// sidecar back to 384Mi.
+func agentAPIAuthTierResourcesFor(tier sizingTier, autopilot bool) corev1.ResourceRequirements {
+	cpuRequest, memoryRequest := agentAPIAuthCPURequest, agentAPIAuthMemoryRequest
 	memoryLimit := agentAPIAuthMemoryLimit
 	switch tier {
 	case sizingTierMedium:
 		memoryLimit = agentAPIAuthMediumMemoryLimit
+		if autopilot {
+			cpuRequest, memoryRequest = agentAPIAuthMediumAutopilotCPURequest, agentAPIAuthMediumAutopilotMemoryRequest
+		}
 	case sizingTierFleet:
 		memoryLimit = agentAPIAuthFleetMemoryLimit
+		if autopilot {
+			cpuRequest, memoryRequest = agentAPIAuthFleetAutopilotCPURequest, agentAPIAuthFleetAutopilotMemoryRequest
+		}
 	}
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(agentAPIAuthCPURequest),
-			corev1.ResourceMemory: resource.MustParse(agentAPIAuthMemoryRequest),
+			corev1.ResourceCPU:    resource.MustParse(cpuRequest),
+			corev1.ResourceMemory: resource.MustParse(memoryRequest),
 		},
 		Limits: corev1.ResourceList{
 			corev1.ResourceCPU:              resource.MustParse(agentAPIAuthCPULimit),
@@ -551,16 +640,32 @@ func agentAPIAuthTierResources(tier sizingTier) corev1.ResourceRequirements {
 }
 
 // shellSandboxTierResources is the shell container's row before the CR's
-// override. Only the fleet row differs, in the memory limit.
+// override on Standard clusters.
 func shellSandboxTierResources(tier sizingTier) corev1.ResourceRequirements {
+	return shellSandboxTierResourcesFor(tier, false)
+}
+
+// shellSandboxTierResourcesFor is the shell container's row before the CR's
+// override. On GKE Autopilot, medium and fleet raise CPU and memory requests so
+// non-bursting Autopilot does not clamp the shell back to 512Mi.
+func shellSandboxTierResourcesFor(tier sizingTier, autopilot bool) corev1.ResourceRequirements {
+	cpuRequest, memoryRequest := shellSandboxCPURequest, shellSandboxMemoryRequest
 	memoryLimit := shellSandboxMemoryLimit
-	if tier == sizingTierFleet {
+	switch tier {
+	case sizingTierMedium:
+		if autopilot {
+			cpuRequest, memoryRequest = shellSandboxMediumAutopilotCPURequest, shellSandboxMediumAutopilotMemoryRequest
+		}
+	case sizingTierFleet:
 		memoryLimit = shellSandboxFleetMemoryLimit
+		if autopilot {
+			cpuRequest, memoryRequest = shellSandboxFleetAutopilotCPURequest, shellSandboxFleetAutopilotMemoryRequest
+		}
 	}
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(shellSandboxCPURequest),
-			corev1.ResourceMemory: resource.MustParse(shellSandboxMemoryRequest),
+			corev1.ResourceCPU:    resource.MustParse(cpuRequest),
+			corev1.ResourceMemory: resource.MustParse(memoryRequest),
 		},
 		Limits: corev1.ResourceList{
 			corev1.ResourceCPU:    resource.MustParse(shellSandboxCPULimit),
@@ -621,21 +726,21 @@ func renderedCredentialProxyResourcesAt(deployment *agentv1alpha1.DeploymentSpec
 // renderedAgentAPIAuthResourcesAt is the agent-api-auth sidecar as
 // reconcileWorkload renders it at tier, on renderedCredentialProxyResourcesAt's
 // rule.
-func renderedAgentAPIAuthResourcesAt(deployment *agentv1alpha1.DeploymentSpec, tier sizingTier) corev1.ResourceRequirements {
+func renderedAgentAPIAuthResourcesAt(deployment *agentv1alpha1.DeploymentSpec, autopilot bool, tier sizingTier) corev1.ResourceRequirements {
 	if errs, _ := validateAgentAPIAuthResourcesAt(deployment, tier, agentAPIAuthResourcesPath); len(errs) > 0 {
-		return agentAPIAuthTierResources(tier)
+		return agentAPIAuthTierResourcesFor(tier, autopilot)
 	}
-	return resolveAgentAPIAuthResources(deployment, tier)
+	return resolveAgentAPIAuthResourcesFor(deployment, autopilot, tier)
 }
 
 // renderedShellSandboxResourcesAt is the shell container as
 // reconcileShellSandbox renders it at tier, on
 // renderedCredentialProxyResourcesAt's rule.
-func renderedShellSandboxResourcesAt(agent *agentv1alpha1.PlatformAgent, tier sizingTier) corev1.ResourceRequirements {
+func renderedShellSandboxResourcesAt(agent *agentv1alpha1.PlatformAgent, autopilot bool, tier sizingTier) corev1.ResourceRequirements {
 	if errs, _ := validateShellSandboxResourcesAt(agent, tier, shellSandboxResourcesPath); len(errs) > 0 {
-		return shellSandboxTierResources(tier)
+		return shellSandboxTierResourcesFor(tier, autopilot)
 	}
-	return resolveShellSandboxResources(agent, tier)
+	return resolveShellSandboxResourcesFor(agent, autopilot, tier)
 }
 
 // sizingStepBetween is the sizingStep from tier from to tier to for agent,
@@ -734,8 +839,8 @@ func renderedSizedContainersAt(agent *agentv1alpha1.PlatformAgent, autopilot boo
 	deployment := agent.Spec.Deployment
 	return []sizedRender{
 		{credentialProxyContainerName, renderedCredentialProxyResourcesAt(deployment, autopilot, tier)},
-		{agentAPIAuthContainerName, renderedAgentAPIAuthResourcesAt(deployment, tier)},
-		{shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, tier)},
+		{agentAPIAuthContainerName, renderedAgentAPIAuthResourcesAt(deployment, autopilot, tier)},
+		{shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, autopilot, tier)},
 	}
 }
 
@@ -1226,11 +1331,11 @@ func (r *PlatformAgentReconciler) sizingTierUnsettledWorkload(ctx context.Contex
 	shell := &appsv1.StatefulSet{}
 	shellKey := client.ObjectKey{Namespace: agent.Namespace, Name: shellSandboxName(agent)}
 	if err := r.Get(ctx, shellKey, shell); err != nil ||
-		!sizingStatefulSetSettled(shell, shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, tier), singleReplica) {
+		!sizingStatefulSetSettled(shell, shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, autopilot, tier), singleReplica) {
 		return fmt.Sprintf(sizingUnsettledStatefulSetFormat, shellKey.Name)
 	}
 	gatewayKey := client.ObjectKey{Namespace: agent.Namespace, Name: agent.Name + gatewayWorkloadNameSuffix}
-	sidecar := renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, tier)
+	sidecar := renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, autopilot, tier)
 	if useStatefulSet(agent) {
 		gateway := &appsv1.StatefulSet{}
 		if err := r.Get(ctx, gatewayKey, gateway); err != nil ||
@@ -2187,10 +2292,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 				if countKnown {
 					count = observed
 				}
-				floor := sizingTierSmall
-				if countKnown {
-					floor = sizingTierForClusterCount(count)
-				}
+				floor, floorKnown := observedSizingFloor(agent)
 				autopilot := r.sizingAutopilot(ctx, agent)
 				clamped := r.sizingRunningLimitsClamped(ctx, agent)
 				brokerMismatched := r.hasActiveBrokerAtOtherTier(ctx, agent, autopilot, clamped, running)
@@ -2227,7 +2329,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 						nextPoll = minRequeue(nextPoll, surgeWait)
 					}
 					r.sizingNextRequeue.Store(client.ObjectKeyFromObject(agent), nextPoll)
-				} else if !countKnown && !sample.HasAnyData() {
+				} else if !floorKnown && !sample.HasAnyData() {
 					// Preserve any standing cap when the event watcher is on (outage
 					// or pre-first-poll), or clear it when the watcher is switched off.
 					if eventWatcherEnabled(agent) {

@@ -553,6 +553,10 @@ func buildShellSandboxService(agent *agentv1alpha1.PlatformAgent) *corev1.Servic
 // the old one — and the sandbox is where the shell reads it, so the skills that read
 // SETTINGS.md by path would be the ones getting the stale answer.
 func buildShellSandboxStatefulSet(agent *agentv1alpha1.PlatformAgent, authorizedKeysSecret, credentialProxyURL, settingsConfigHash string) *appsv1.StatefulSet {
+	return buildShellSandboxStatefulSetFor(agent, authorizedKeysSecret, credentialProxyURL, settingsConfigHash, false)
+}
+
+func buildShellSandboxStatefulSetFor(agent *agentv1alpha1.PlatformAgent, authorizedKeysSecret, credentialProxyURL, settingsConfigHash string, autopilot bool) *appsv1.StatefulSet {
 	name := shellSandboxName(agent)
 	labels := shellSandboxSelector(agent)
 
@@ -624,7 +628,7 @@ func buildShellSandboxStatefulSet(agent *agentv1alpha1.PlatformAgent, authorized
 	}
 	env = append(env, autonomySwitchEnv(agent)...)
 
-	containers := buildShellSandboxContainers(agent, env)
+	containers := buildShellSandboxContainersFor(agent, env, autopilot)
 	volumes := buildShellSandboxVolumes(agent, authorizedKeysSecret)
 
 	annotations := map[string]string{
@@ -787,7 +791,11 @@ func buildShellSandboxStatefulSet(agent *agentv1alpha1.PlatformAgent, authorized
 // pod is a broker on the model's loopback, and everything that pod can reach is
 // reachable from the shell along with it — see credentialProxySandboxURL.
 func buildShellSandboxContainers(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar) []corev1.Container {
-	return []corev1.Container{buildShellSandboxContainer(agent, env)}
+	return buildShellSandboxContainersFor(agent, env, false)
+}
+
+func buildShellSandboxContainersFor(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar, autopilot bool) []corev1.Container {
+	return []corev1.Container{buildShellSandboxContainerFor(agent, env, autopilot)}
 }
 
 // buildShellSandboxVolumes is the shell's own set.
@@ -988,7 +996,11 @@ func buildShellSandboxImageTreesInitContainer(agent *agentv1alpha1.PlatformAgent
 // ValidateShellSandboxResources reads the same merged result, and
 // reconcileShellSandbox renders the row in place of an override it refuses.
 func resolveShellSandboxResources(agent *agentv1alpha1.PlatformAgent, tier sizingTier) corev1.ResourceRequirements {
-	resolved := shellSandboxTierResources(tier)
+	return resolveShellSandboxResourcesFor(agent, false, tier)
+}
+
+func resolveShellSandboxResourcesFor(agent *agentv1alpha1.PlatformAgent, autopilot bool, tier sizingTier) corev1.ResourceRequirements {
+	resolved := shellSandboxTierResourcesFor(tier, autopilot)
 	spec := shellSandboxSpec(agent)
 	if spec == nil || spec.Resources == nil {
 		return resolved
@@ -998,11 +1010,20 @@ func resolveShellSandboxResources(agent *agentv1alpha1.PlatformAgent, tier sizin
 	}
 	for name, quantity := range spec.Resources.Limits {
 		resolved.Limits[name] = quantity.DeepCopy()
+		if _, reqSet := spec.Resources.Requests[name]; !reqSet {
+			if defReq, ok := resolved.Requests[name]; ok && defReq.Cmp(quantity) > 0 {
+				resolved.Requests[name] = quantity.DeepCopy()
+			}
+		}
 	}
 	return resolved
 }
 
 func buildShellSandboxContainer(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar) corev1.Container {
+	return buildShellSandboxContainerFor(agent, env, false)
+}
+
+func buildShellSandboxContainerFor(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar, autopilot bool) corev1.Container {
 	env = append(slices.Clone(env),
 		corev1.EnvVar{Name: shellSandboxImageTreesEnvVar, Value: shellSandboxImageTreesMode},
 		corev1.EnvVar{Name: shellSandboxHomeRootsEnvVar, Value: shellSandboxHomeRoots()},
@@ -1063,7 +1084,7 @@ func buildShellSandboxContainer(agent *agentv1alpha1.PlatformAgent, env []corev1
 		// spec.harness.experimental.shellSandbox.resources merged over them
 		// per key; the constants' comment says why every container carries
 		// both sides.
-		Resources: resolveShellSandboxResources(agent, renderedSizingTier(agent)),
+		Resources: resolveShellSandboxResourcesFor(agent, autopilot, renderedSizingTier(agent)),
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: shellSandboxKeysVolume, MountPath: shellSandboxKeysPath, ReadOnly: true},
 			{Name: shellSandboxDataVolume, MountPath: shellSandboxDataPath},

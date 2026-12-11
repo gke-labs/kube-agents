@@ -104,7 +104,7 @@ func sizedWorkloadsOn(agent *agentv1alpha1.PlatformAgent, tier sizingTier, autop
 	gateway := &appsv1.Deployment{
 		ObjectMeta: meta(agent.Name + gatewayWorkloadNameSuffix),
 		Spec: appsv1.DeploymentSpec{Replicas: ptr.To[int32](1), Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-			InitContainers: []corev1.Container{{Name: agentAPIAuthContainerName, Resources: renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, tier), RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways)}},
+			InitContainers: []corev1.Container{{Name: agentAPIAuthContainerName, Resources: renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, autopilot, tier), RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways)}},
 			Containers:     []corev1.Container{{Name: platformAgentContainerName}},
 		}}},
 		Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1},
@@ -112,7 +112,7 @@ func sizedWorkloadsOn(agent *agentv1alpha1.PlatformAgent, tier sizingTier, autop
 	shell := &appsv1.StatefulSet{
 		ObjectMeta: meta(shellSandboxName(agent)),
 		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To[int32](1), Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{
-			{Name: shellSandboxContainerName, Resources: renderedShellSandboxResourcesAt(agent, tier)},
+			{Name: shellSandboxContainerName, Resources: renderedShellSandboxResourcesAt(agent, autopilot, tier)},
 		}}}},
 		Status: appsv1.StatefulSetStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
 	}
@@ -651,22 +651,28 @@ func TestSizingStepBetweenSumsTheThreeContainers(t *testing.T) {
 	if step.surgePods != 1 {
 		t.Errorf("surgePods = %d, want 1", step.surgePods)
 	}
-	// On Autopilot the medium broker surge still needs full medium pod (2 CPU, 4Gi).
+	// On Autopilot the medium broker surge needs full medium pod (2 CPU, 4Gi)
+	// plus the Autopilot request deltas on sidecar (+350m CPU, +1664Mi mem) and
+	// shell (+300m CPU, +1536Mi mem): total 2650m CPU, 7296Mi memory.
 	autopilot := sizingStepBetween(agent, true, false, sizingTierSmall, sizingTierMedium)
-	assertQuantity(t, autopilot.requests, corev1.ResourceCPU, "2")
-	assertQuantity(t, autopilot.requests, corev1.ResourceMemory, "4Gi")
+	assertQuantity(t, autopilot.requests, corev1.ResourceCPU, "2650m")
+	assertQuantity(t, autopilot.requests, corev1.ResourceMemory, "7296Mi")
 	// Autopilot without bursting (clamped): admission lowers every limit to
-	// its request, so the surge charges the clamped fleet broker (4 CPU, 8Gi).
+	// its request, so the step charges full fleet broker (4 CPU, 8Gi) plus
+	// sidecar (+850m CPU, +3712Mi mem) and shell (+800m CPU, +3584Mi mem):
+	// total 5650m CPU, 15488Mi memory.
 	fleet := sizingStepBetween(agent, true, true, sizingTierSmall, sizingTierFleet)
-	assertQuantity(t, fleet.requests, corev1.ResourceCPU, "4")
-	assertQuantity(t, fleet.requests, corev1.ResourceMemory, "8Gi")
-	assertQuantity(t, fleet.limits, corev1.ResourceCPU, "4")
-	assertQuantity(t, fleet.limits, corev1.ResourceMemory, "8Gi")
+	assertQuantity(t, fleet.requests, corev1.ResourceCPU, "5650m")
+	assertQuantity(t, fleet.requests, corev1.ResourceMemory, "15488Mi")
+	assertQuantity(t, fleet.limits, corev1.ResourceCPU, "5650m")
+	assertQuantity(t, fleet.limits, corev1.ResourceMemory, "15488Mi")
 	asWritten := sizingStepBetween(agent, true, false, sizingTierSmall, sizingTierFleet)
 	assertQuantity(t, asWritten.limits, corev1.ResourceCPU, "8")
 	assertQuantity(t, asWritten.limits, corev1.ResourceMemory, "16Gi")
+	// Medium -> fleet on clamped Autopilot: full fleet broker (4 CPU) + sidecar
+	// (+500m CPU) + shell (+500m CPU) = 5 CPU.
 	clampedFromMedium := sizingStepBetween(agent, true, true, sizingTierMedium, sizingTierFleet)
-	assertQuantity(t, clampedFromMedium.limits, corev1.ResourceCPU, "4")
+	assertQuantity(t, clampedFromMedium.limits, corev1.ResourceCPU, "5")
 	burstingFromMedium := sizingStepBetween(agent, true, false, sizingTierMedium, sizingTierFleet)
 	assertQuantity(t, burstingFromMedium.limits, corev1.ResourceCPU, "8")
 }
@@ -691,9 +697,9 @@ func TestSizingStepReadsEachSideAsRendered(t *testing.T) {
 	assertQuantity(t, small.Requests, corev1.ResourceCPU, credentialProxyCPURequest)
 	fleet := renderedCredentialProxyResourcesAt(agent.Spec.Deployment, false, sizingTierFleet)
 	assertQuantity(t, fleet.Requests, corev1.ResourceCPU, "3")
-	shellSmall := renderedShellSandboxResourcesAt(agent, sizingTierSmall)
+	shellSmall := renderedShellSandboxResourcesAt(agent, false, sizingTierSmall)
 	assertQuantity(t, shellSmall.Requests, corev1.ResourceMemory, shellSandboxMemoryRequest)
-	shellFleet := renderedShellSandboxResourcesAt(agent, sizingTierFleet)
+	shellFleet := renderedShellSandboxResourcesAt(agent, false, sizingTierFleet)
 	assertQuantity(t, shellFleet.Requests, corev1.ResourceMemory, "3Gi")
 	// The step: full fleet surge broker (3 CPU, 8Gi) + shell delta (512Mi -> 3Gi).
 	step := sizingStepBetween(agent, false, false, sizingTierSmall, sizingTierFleet)
@@ -1446,16 +1452,12 @@ func TestSizingReadsTheProxyAtItsRenderedTypeWhileDiscoveryFails(t *testing.T) {
 	})
 	t.Run("the step is measured at the Autopilot rows", func(t *testing.T) {
 		t.Parallel()
-		// Latched small with a requests.memory quota 4Gi free (full medium
-		// surge): Standard small->medium also surges 4Gi, while Autopilot
-		// differs on CPU (2 CPU vs 1 CPU). Check with 1 CPU free: Standard
-		// fits, whereas Autopilot needs 2 CPU for the medium surge; wait — with
-		// 4Gi memory free on requests.memory, medium fits here when quota
-		// admits the full 4Gi surge.
+		// Latched small with a requests.memory quota 8Gi free (covers Autopilot
+		// medium broker surge 4Gi + sidecar +1664Mi + shell +1536Mi = 7296Mi).
 		agent := sizingAgent(sizingProfileAuto, sizingProfileSmall, ptr.To[int64](12), nil)
 		objs := sizedWorkloadsOn(agent, sizingTierSmall, true)
 		objs[0].(*appsv1.Deployment).Annotations = map[string]string{credentialProxyClusterTypeAnnotation: credentialProxyClusterTypeAutopilot}
-		quota := sizingQuotaOn("platform-baseline-quota", corev1.ResourceRequestsMemory, "20Gi", "16Gi")
+		quota := sizingQuotaOn("platform-baseline-quota", corev1.ResourceRequestsMemory, "24Gi", "16Gi")
 		scheme := setupScheme()
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{agent, quota}, objs...)...).WithStatusSubresource(agent).Build()
 		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(8), DiscoveryClient: failing()}
@@ -1469,15 +1471,15 @@ func TestSizingReadsTheProxyAtItsRenderedTypeWhileDiscoveryFails(t *testing.T) {
 	})
 	t.Run("a refusal on a figure the Autopilot step does not move is not the step's", func(t *testing.T) {
 		t.Parallel()
-		// Latched medium, the gateway (agent-api-auth) refused on requests.cpu.
-		// Neither Standard nor Autopilot moves agent-api-auth's requests.cpu across
-		// tiers, so stepping back does not relieve the gateway's CPU request.
+		// Latched medium, the gateway (agent-api-auth) refused on requests.ephemeral-storage.
+		// Neither Standard nor Autopilot moves agent-api-auth's ephemeral-storage
+		// across tiers, so stepping back does not relieve it.
 		agent := sizingAgent(sizingProfileAuto, sizingProfileMedium, ptr.To[int64](25), nil)
 		objs := sizedWorkloadsOn(agent, sizingTierMedium, true)
 		objs[0].(*appsv1.Deployment).Annotations = map[string]string{credentialProxyClusterTypeAnnotation: credentialProxyClusterTypeAutopilot}
 		gateway := objs[1].(*appsv1.Deployment)
-		refusedByQuotaOn(gateway, agent.Name+"-gateway-7d9f8b6c4", "platform-baseline-quota", corev1.ResourceRequestsCPU, "150m")
-		quota := sizingQuotaOn("platform-baseline-quota", corev1.ResourceRequestsCPU, "100", "1")
+		refusedByQuotaOn(gateway, agent.Name+"-gateway-7d9f8b6c4", "platform-baseline-quota", corev1.ResourceRequestsEphemeralStorage, "1Gi")
+		quota := sizingQuotaOn("platform-baseline-quota", corev1.ResourceRequestsEphemeralStorage, "100Gi", "1Gi")
 		scheme := setupScheme()
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{agent, quota}, objs...)...).WithStatusSubresource(agent).Build()
 		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(8), DiscoveryClient: failing()}
@@ -1786,7 +1788,7 @@ func TestResolveSizingTierMeasuresNoStepUntilTheLatchedTierSettles(t *testing.T)
 		t.Fatal(err)
 	}
 	gateway.Generation = 2
-	gateway.Spec.Template.Spec.InitContainers[0].Resources = renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, sizingTierMedium)
+	gateway.Spec.Template.Spec.InitContainers[0].Resources = renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, false, sizingTierMedium)
 	if err := cl.Update(ctx, gateway); err != nil {
 		t.Fatal(err)
 	}
@@ -1975,12 +1977,11 @@ func TestSizingTierSettled(t *testing.T) {
 			t.Fatalf("sizingTierUnsettledWorkload = %q for a small template clamped at the medium latch, want the proxy Deployment", got)
 		}
 	})
-	t.Run("rows that differ in a limit alone clamp to one template", func(t *testing.T) {
+	t.Run("a small sidecar and shell clamped on Autopilot have not settled medium", func(t *testing.T) {
 		t.Parallel()
-		// The sidecar's small and medium rows differ in the memory limit
-		// alone, and the shell has no medium row: clamped, the gateway and
-		// the shell at the small render are what medium runs there, and
-		// the proxy at the medium render settles the tier with them.
+		// On Autopilot medium raises both sidecar (384Mi -> 2Gi) and shell
+		// (512Mi -> 2Gi) memory requests, so clamped small templates have not
+		// settled the medium tier even when the proxy has rolled.
 		agent := sizingAgent(sizingProfileAuto, sizingProfileMedium, ptr.To[int64](12), nil)
 		medium := autopilotClamped(sizedWorkloadsOn(agent, sizingTierMedium, true))
 		small := autopilotClamped(sizedWorkloadsOn(agent, sizingTierSmall, true))
@@ -1988,8 +1989,8 @@ func TestSizingTierSettled(t *testing.T) {
 		scheme := setupScheme()
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, autopilot: true, autopilotResolved: true}
-		if got := r.sizingTierUnsettledWorkload(context.Background(), agent, sizingTierMedium); got != "" {
-			t.Fatalf("sizingTierUnsettledWorkload = %q, want settled: the clamped small sidecar and shell are the medium ones", got)
+		if got := r.sizingTierUnsettledWorkload(context.Background(), agent, sizingTierMedium); got != "StatefulSet/"+shellSandboxName(agent) {
+			t.Fatalf("sizingTierUnsettledWorkload = %q, want unsettled shell StatefulSet until Autopilot medium requests roll", got)
 		}
 	})
 	t.Run("an override's equal pair is not a clamp", func(t *testing.T) {
