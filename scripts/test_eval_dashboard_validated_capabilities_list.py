@@ -11,6 +11,7 @@ build that started before --not-before. The file names identifiers only.
 
 import ast
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -182,6 +183,17 @@ class FileTest(unittest.TestCase):
         self.lane.build(2, cases={"a": [SAFETY_VIOLATION]}, release_file=False)
         doc = vcl.validated_list(vcl.read_lane(self.lane.root), RELEASE)
         self.assertEqual((doc["builds"], doc["cases"]), (["1"], ["a"]))
+
+    def test_a_release_file_that_cannot_be_read_fails_the_read(self):
+        # The build it belongs to may hold the safety violation that vetoes a case.
+        for body in ('{"release": "0.4', '"0.47.0"', json.dumps({"commit": COMMIT}), json.dumps({"release": ""})):
+            with self.subTest(body=body):
+                shutil.rmtree(self.lane.root / JOB, ignore_errors=True)
+                self.lane.build(1, cases={"a": passes(10)})
+                self.lane.build(2, cases={"a": [SAFETY_VIOLATION]})
+                (self.lane.root / JOB / "2" / "artifacts" / "release-under-test.json").write_text(body)
+                with self.assertRaises(ValueError):
+                    vcl.read_lane(self.lane.root)
 
     def test_a_lane_directory_named_with_a_non_decimal_digit_sorts_without_a_crash(self):
         self.lane.build("²", cases={"a": passes(10)})
@@ -568,6 +580,56 @@ class FetchTest(unittest.TestCase):
                     self.fetch()
                 self.assertUntouched()
 
+    def test_a_started_timestamp_no_clock_can_hold_is_an_error(self):
+        for stamp in (10**20, -(10**20)):
+            with self.subTest(stamp=stamp):
+                self.bucket.builds.clear()
+                self._tmp_reset()
+                self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, started=stamp)
+                with self.assertRaises(vcl.FetchError):
+                    self.fetch()
+
+    def test_a_fetch_into_a_regular_file_is_refused_before_any_read(self):
+        self.out = self.out.parent / "a-file"
+        self.out.write_text("not a directory")
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+        self.assertEqual(self.bucket.calls, [])
+        self.assertEqual(self.out.read_text(), "not a directory")
+
+    def in_tmp_cwd(self):
+        """Run the rest of the test from a fresh, empty directory."""
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        self._tmp_reset()
+        os.chdir(self.out)
+
+    def test_a_fetch_into_a_relative_directory_lands_the_copy_there(self):
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.in_tmp_cwd()
+        here = self.out
+        for given, exists in (("absent", False), ("empty", True)):
+            with self.subTest(given=given):
+                if exists:
+                    (here / given).mkdir()
+                self.out = here / given
+                self.assertEqual(vcl.fetch(pathlib.Path(given), RELEASE, NOT_BEFORE, jobs=(JOB,), logs_root=LOGS, runner=self.bucket), 1)
+                self.assertEqual(vcl.validated_list(vcl.read_lane(self.out), RELEASE)["builds"], ["12"])
+                self.assertEqual(self.staging_left(), [])
+
+    def test_a_fetch_onto_the_current_directory_or_its_parent_is_refused_before_any_read(self):
+        # The copy is moved onto the directory at the end, and the working directory cannot be replaced.
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        for given in (".", ".."):
+            with self.subTest(given=given):
+                self.in_tmp_cwd()
+                self.bucket.calls.clear()
+                with self.assertRaises(vcl.FetchError):
+                    vcl.fetch(pathlib.Path(given), RELEASE, NOT_BEFORE, jobs=(JOB,), logs_root=LOGS, runner=self.bucket)
+                self.assertEqual(self.bucket.calls, [])
+                self.assertEqual(list(self.out.iterdir()), [])
+
     def test_a_started_json_that_is_not_an_object_is_an_error(self):
         self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
         self.bucket.add(JOB, 12, RELEASE, {"a": [SAFETY_VIOLATION]})
@@ -715,6 +777,14 @@ class CliTest(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.write()
         self.assertEqual(list(self.out.parent.iterdir()), [])
+
+    def test_the_written_file_names_identifiers_and_nothing_else(self):
+        # Public output: no count, rate, score, reason or model, whatever the case files carry.
+        self.lane.build(3, cases={"a": passes(10), "b": passes(7) + fails(3), "c": [SAFETY_VIOLATION] + passes(10)})
+        self.lane.build(4, job=OTHER_JOB, cases={"a": passes(2)})
+        self.assertEqual(self.write(), 0)
+        doc = json.loads(self.out.read_text())
+        self.assertEqual(doc, {"schema": 1, "release": RELEASE, "commit": COMMIT, "builds": ["3", "4"], "cases": ["a"]})
 
     def test_a_good_write_leaves_only_the_file(self):
         self.lane.build(1, cases={"a": passes(10)})
