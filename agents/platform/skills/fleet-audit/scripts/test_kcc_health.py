@@ -1026,7 +1026,7 @@ class BrokerAdmitsTheReadTest(unittest.TestCase):
     """Every collector kubectl call goes through the credential broker's
     command policy. A list it refuses makes the read `kcc_unread`, and the
     compliance audit's `kcc-object-wedged` check undetermined on every cluster
-    with Config Connector (#6989)."""
+    with Config Connector."""
 
     # Kinds the seeded fleet's Config Connector serves, across groups and
     # alpha and beta versions.
