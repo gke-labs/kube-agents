@@ -78,7 +78,13 @@ func (g *Gateway) promptFresh(rec *SessionRecord, asker TaskRequester) {
 		}
 		g.editLine(rec.Key, p.MessageID, noticeFreshExpired, "")
 	}
-	id, err := g.adapter.PostMessage(rec.Key, freshPromptMessage())
+	m := freshPromptMessage()
+	id, err := g.adapter.PostMessage(rec.Key, m)
+	if err != nil {
+		// A backend that draws no buttons, or refused these, gets the
+		// prompt as its text, which names the two typed answers.
+		id, err = g.adapter.Post(rec.Key, m.Text)
+	}
 	if err != nil {
 		g.log.Error("fresh conversation: prompt post failed", "conversation", rec.Key, "err", err)
 		return
@@ -87,13 +93,20 @@ func (g *Gateway) promptFresh(rec *SessionRecord, asker TaskRequester) {
 }
 
 // freshPromptMessage is the "/new" prompt: one line naming the two answers,
-// with no buttons. A chat adapter takes a message with buttons for a question
-// it settles itself (a bystander's press strips them and marks the line
-// answered), so the prompt stays plain text that only the gateway reads, the
-// asker's typed yes or no (answerFresh). Buttons wait on the adapters
-// passing a gateway-owned press through unclaimed (#8959).
+// and the same two as buttons the gateway owns (chatmsg.Choice.Gateway on
+// each, #8959). A press reaches the gateway as the presser's yes or no, and
+// no chat adapter settles the message: the gateway's own checks decide
+// (answerFresh), and the gateway edits the prompt to the outcome, which
+// also takes the buttons off. A typed yes or no answers it the same way.
 func freshPromptMessage() OutMessage {
-	return OutMessage{Text: noticeFreshPrompt}
+	return OutMessage{Text: noticeFreshPrompt, Chat: &chatmsg.Message{
+		Schema:   chatmsg.Schema,
+		Headline: noticeFreshPromptButtons,
+		Choices: []chatmsg.Choice{
+			{Text: "Start fresh", Reply: freshYes, Gateway: true},
+			{Text: "Keep this conversation", Reply: freshNo, Gateway: true},
+		},
+	}}
 }
 
 // freshYes and freshNo answer a "/new" prompt, typed or sent by its buttons.
@@ -119,7 +132,7 @@ func freshAnswer(text string) int {
 // and leaves the prompt open; the asker's no keeps the conversation, and
 // their yes starts fresh (startFresh). The prompt is edited to the outcome.
 // It reports whether the record is gone.
-func (g *Gateway) answerFresh(ctx context.Context, rec *SessionRecord, author TaskRequester, yes bool) bool {
+func (g *Gateway) answerFresh(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend string, author TaskRequester, yes bool) bool {
 	p := rec.FreshPrompt
 	if time.Since(p.At) >= freshPromptTTL {
 		rec.FreshPrompt = nil
@@ -127,7 +140,7 @@ func (g *Gateway) answerFresh(ctx context.Context, rec *SessionRecord, author Ta
 		return false
 	}
 	if author != p.Requester {
-		g.post(rec.Key, noticeFreshNotYours)
+		g.refuseFreshAnswer(rec.Key, msg, backend)
 		return false
 	}
 	rec.FreshPrompt = nil
@@ -136,6 +149,25 @@ func (g *Gateway) answerFresh(ctx context.Context, rec *SessionRecord, author Ta
 		return false
 	}
 	return g.startFresh(ctx, rec, p.MessageID)
+}
+
+// refuseFreshAnswer tells someone other than the asker that the "/new"
+// prompt isn't theirs to answer, leaving the prompt as it is. A press on
+// Google Chat, whose click names its presser, is told to the presser alone
+// (tellsRefusedPresser, PrivatePoster), as a refused Stop press is; anything
+// else, a typed answer or a press on a backend with no private post, is told
+// in the thread.
+func (g *Gateway) refuseFreshAnswer(conversation string, msg InboundMessage, backend string) {
+	if msg.Click && tellsRefusedPresser(msg, backend) {
+		if poster, ok := g.adapter.(PrivatePoster); ok {
+			err := poster.PostPrivate(conversation, msg.Viewer, noticeFreshNotYours)
+			if err == nil {
+				return
+			}
+			g.log.Warn("fresh conversation: the refused presser's notice was not posted privately; posting it in the thread", "conversation", conversation, "err", err)
+		}
+	}
+	g.post(conversation, noticeFreshNotYours)
 }
 
 // setAsideFresh closes an open "/new" prompt when a message starts a task
@@ -251,12 +283,15 @@ const (
 	noticeFreshWhileRunning = "⚠️ a task is still running — `stop` it first, then `/new`"
 	noticeFreshFailed       = "⚠️ couldn't start a fresh conversation; nothing changed — send `/new` again in a moment"
 	// The prompt "/new" posts first, and what it is edited to.
-	noticeFreshPrompt       = "🆕 start a fresh conversation? reply yes to start fresh with no history here, or no to keep this one"
-	noticeFreshKept         = "↩️ kept this conversation; nothing changed"
-	noticeFreshExpired      = "⌛ `/new` wasn't confirmed within 5 minutes; nothing changed"
-	noticeFreshNotYours     = "ℹ️ only the person who sent `/new` can answer this one"
-	noticeFreshAlreadyAsked = "ℹ️ the `/new` above is still waiting for an answer"
-	noticeFreshSetAside     = "↩️ `/new` set aside: a new message started a task; nothing changed"
+	noticeFreshPrompt   = "🆕 start a fresh conversation? reply yes to start fresh with no history here, or no to keep this one"
+	noticeFreshKept     = "↩️ kept this conversation; nothing changed"
+	noticeFreshExpired  = "⌛ `/new` wasn't confirmed within 5 minutes; nothing changed"
+	noticeFreshNotYours = "ℹ️ only the person who sent `/new` can answer this one — ask them to answer it"
+	// The prompt's headline where its two answers are buttons; the text
+	// fallback (noticeFreshPrompt) names the typed answers instead.
+	noticeFreshPromptButtons = "🆕 start a fresh conversation here? it ends this conversation's session and its history"
+	noticeFreshAlreadyAsked  = "ℹ️ the `/new` above is still waiting for an answer"
+	noticeFreshSetAside      = "↩️ `/new` set aside: a new message started a task; nothing changed"
 )
 
 // freshPromptTTL is how long a "/new" prompt waits for its asker's answer
@@ -1856,6 +1891,18 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		g.log.Error("session lookup failed", "conversation", msg.Conversation, "err", err)
 		return
 	}
+	// A press on a choice the gateway owns answers the prompt it was drawn
+	// on: a confirm card's (confirm.go), which routeTurn's proposal branch
+	// takes below whatever the record holds, or the "/new" prompt. A press
+	// that is no confirm card's, with no "/new" prompt open (it was answered,
+	// lapsed, set aside, or its record went with a fresh start), is dropped:
+	// nobody typed it, so it is no turn, and a double click or a late press
+	// must not start a task reading "yes".
+	_, _, pressesProposal := parseProposalAnswer(msg.Text)
+	if msg.GatewayPressOn != "" && !pressesProposal && (rec == nil || rec.FreshPrompt == nil) {
+		g.log.Info("dropping a press on a gateway prompt that is no longer open", "conversation", msg.Conversation, "backend", backend)
+		return
+	}
 	if rec == nil {
 		rec, err = g.mintSession(ctx, msg)
 		if err != nil {
@@ -2027,7 +2074,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	case msg.Intent == "" && newCmd && rec.SessionRouted:
 		g.promptFresh(rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
 	case msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted && (active == nil || active.Detached) && freshAnswer(msg.Text) != 0:
-		if g.answerFresh(ctx, rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}, freshAnswer(msg.Text) > 0) {
+		if g.answerFresh(ctx, rec, msg, backend, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}, freshAnswer(msg.Text) > 0) {
 			// The record is gone; writing it below would bring it back.
 			return
 		}

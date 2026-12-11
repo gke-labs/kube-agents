@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,7 +32,9 @@ func startConfirmRig(t *testing.T) *confirmRig {
 	c := &confirmRig{}
 	now := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
 	c.clock.Store(&now)
+	logs := &lockedBuffer{}
 	c.rig = startRigOn(t, startServer(t).ClientURL(), nil, nil, func(g *Gateway) {
+		g.log = slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil))
 		g.proposalClock = func() time.Time { return *c.clock.Load() }
 		g.RegisterProposalKind(ProposalSchedule, func(_ context.Context, p Proposal) CommitOutcome {
 			c.mu.Lock()
@@ -40,6 +45,7 @@ func startConfirmRig(t *testing.T) *confirmRig {
 			return ProposalLabels{Headline: "Create this schedule?", Keys: confirmLabels}
 		})
 	})
+	c.rig.logs = logs
 	return c
 }
 
@@ -634,4 +640,22 @@ func TestATypedCodeConfirmsOnlyTheCardItWasPrintedOn(t *testing.T) {
 	if got != second {
 		t.Errorf("committed %s, want the newer card's %s", got, second)
 	}
+}
+
+// A press on a confirm card is a gateway-owned press with no "/new" prompt
+// open, the shape routeTurn drops as a late press on a settled prompt. The
+// card's press must still reach the proposal branch and commit; a press on
+// some other gateway-owned message in the same state is still dropped.
+func TestACardPressIsNotDroppedAsALatePressOnTheNewPrompt(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	c.adapter.mu.Lock()
+	c.adapter.rendersChat = true
+	c.adapter.mu.Unlock()
+	id := c.propose(t, confirmSchedule)
+
+	c.pressOn(confirmAsker, "p-late", "Start fresh", "some-settled-prompt")
+	c.pressCard(t, confirmAsker, "p-1", proposalConfirmPrefix+id)
+	waitFor(t, "the other press dropped", loggedContaining(c.rig, "dropping a press on a gateway prompt that is no longer open"))
+	waitFor(t, "the card's press committed", func() bool { return c.commitCount() == 1 })
 }

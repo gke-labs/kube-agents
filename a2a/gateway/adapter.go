@@ -115,7 +115,10 @@ type InboundMessage struct {
 	// id PostMessage returned for it); "" for any other message. Set by an
 	// adapter only on its gateway-owned press path, so a confirm can be
 	// held to a press on the gateway's own card (confirm.go), never to a
-	// look-alike button on another message.
+	// look-alike button on another message. Non-empty marks a gateway-owned
+	// press (#8959): the gateway, not the adapter, settles the message it
+	// was pressed on, and a press it finds no open prompt for is dropped
+	// rather than read as a turn, since nobody typed it. Never authority.
 	GatewayPressOn string
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
