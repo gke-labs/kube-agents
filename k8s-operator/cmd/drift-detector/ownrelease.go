@@ -213,8 +213,9 @@ func (o ownRelease) ownsNamespace(namespace string) bool {
 }
 
 // isOwnNamespace reports whether ref is the Namespace object of one of the
-// install's two namespaces. Matched by name so a late record, whose lookup is
-// skipped, is marked as a live one is by its annotations.
+// install's two namespaces, live or late. Matched by name: a late record skips
+// the lookup, and the release namespace, which Helm creates at install and the
+// chart does not render, carries no release annotations to read.
 func (o ownRelease) isOwnNamespace(ref ResourceRef) bool {
 	return ref.Group == "" && ref.Resource == namespacesResource && ref.Namespace == "" && o.ownsNamespace(ref.Name)
 }
