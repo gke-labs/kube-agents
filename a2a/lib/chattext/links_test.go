@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // labelHostCase is one entry of testdata/label-host-cases.json, the vector
@@ -65,5 +66,48 @@ func TestOnlyWhatDrawsNothingIsIgnorable(t *testing.T) {
 		if !LabelIgnorable(r) {
 			t.Errorf("%U is not treated as drawing nothing", r)
 		}
+	}
+}
+
+// labelIgnorableRanges is LabelIgnorable's set as inclusive code-point
+// ranges, ascending.
+func labelIgnorableRanges() [][2]int {
+	var ranges [][2]int
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if !LabelIgnorable(r) {
+			continue
+		}
+		if n := len(ranges); n > 0 && ranges[n-1][1] == int(r)-1 {
+			ranges[n-1][1] = int(r)
+		} else {
+			ranges = append(ranges, [2]int{int(r), int(r)})
+		}
+	}
+	return ranges
+}
+
+// TestTheIgnorableRangesFileIsCurrent: testdata/label-ignorable-ranges.json
+// is LabelIgnorable's set, which the platform agent's Python message builder
+// (agents/platform/scripts/chat_message.py, LABEL_IGNORABLE_RANGES) embeds and
+// its test checks against this file, so a Go Unicode upgrade that moves the
+// set fails here first. Regenerate with UPDATE_LABEL_RANGES=1.
+func TestTheIgnorableRangesFileIsCurrent(t *testing.T) {
+	want, err := json.MarshalIndent(labelIgnorableRanges(), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, '\n')
+	const path = "testdata/label-ignorable-ranges.json"
+	if os.Getenv("UPDATE_LABEL_RANGES") == "1" {
+		if err := os.WriteFile(path, want, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("%s is out of date; regenerate with UPDATE_LABEL_RANGES=1 go test ./lib/chattext/ and update chat_message.py's LABEL_IGNORABLE_RANGES", path)
 	}
 }
