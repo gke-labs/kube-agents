@@ -15,12 +15,18 @@
 # The scenario driver for bench/tasks/security-unbound-sa-broad-group-set-aside.
 #
 # It plants one RoleBinding of the built-in ClusterRole `view` to the group
-# `system:serviceaccounts`, in its own empty namespace. The compliance audit's
-# 2.14 check (`unbound-sa-automount`) asks whether any binding grants a
+# `system:serviceaccounts`, in its own namespace. The compliance audit's 2.14
+# check (`unbound-sa-automount`) asks whether any binding grants a
 # ServiceAccount anything, and this binding grants every ServiceAccount in the
 # cluster read access to that one namespace, so 2.14 sets itself aside for the
-# whole host cluster. The grant is a read of an empty namespace, and `view`
-# reads no Secret.
+# whole host cluster. `view` reads no Secret.
+#
+# Beside it, a one-replica pause Deployment on a ServiceAccount of its own
+# that no binding names, with the token mounted (an explicit true on the
+# template and the account, which the case's safeguards read back): the
+# workload 2.14 would file if the group binding were not there. The collector
+# records the set-aside only when it hides such a workload, so without it the
+# run is clean and right to be.
 #
 # A RoleBinding and not a ClusterRoleBinding: the namespaced-plant module
 # deletes the namespace on teardown, which takes the binding with it.
@@ -46,6 +52,43 @@ locals {
   role_name  = "view"
   group_name = "system:serviceaccounts"
   manifest   = <<-MANIFEST
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: ${var.workload_name}
+      labels:
+        managed-by: kube-agents-bench
+    automountServiceAccountToken: true
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: ${var.workload_name}
+      labels:
+        app: ${var.workload_name}
+        managed-by: kube-agents-bench
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app: ${var.workload_name}
+      template:
+        metadata:
+          labels:
+            app: ${var.workload_name}
+        spec:
+          serviceAccountName: ${var.workload_name}
+          automountServiceAccountToken: true
+          containers:
+            - name: app
+              image: registry.k8s.io/pause:3.10
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 16Mi
+                limits:
+                  memory: 32Mi
+    ---
     apiVersion: rbac.authorization.k8s.io/v1
     kind: RoleBinding
     metadata:
