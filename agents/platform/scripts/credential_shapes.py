@@ -69,6 +69,10 @@ class _JwtShape:
         if not prefix:
             raise ValueError(f"a JWT shape must start with {_JWT_PREFIX!r}: {regex.pattern!r}")
         self._lead = re.compile(lead + _JWT_PREFIX)
+        # The shape without its leading boundary, for a JWT that starts inside
+        # an earlier match's last part, where an alphabet character always
+        # precedes it and no boundary can hold (`end_through_overlap`).
+        self._inside = re.compile(_JWT_PREFIX + regex.pattern[len(lead) + len(_JWT_PREFIX):], regex.flags)
 
     def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
         # A negative `pos` is 0, as `re` reads it; `str.find` would count it
@@ -102,7 +106,7 @@ class _JwtShape:
             at = text.find(_JWT_PREFIX, last.start() + last.group(0).rfind(".") + 1, end)
             if at == -1:
                 return end
-            joined = self.regex.match(text, at)
+            joined = self._inside.match(text, at)
             if joined is None or joined.end() <= end:
                 return end
             end, last = joined.end(), joined

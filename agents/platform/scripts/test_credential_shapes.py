@@ -790,6 +790,14 @@ class JwtOverlapTest(unittest.TestCase):
                 with self.subTest(redact=redact, text=text[:20]):
                     self.assertEqual(f"x {cs.REDACTED} end", redact(text))
 
+    def test_a_jwt_glued_by_a_word_character_inside_the_last_part_goes_too(self):
+        # `_` and a letter are in the last part's alphabet: the later JWT
+        # follows a word character there, and is still masked through.
+        for glue in ("_", "Q"):
+            with self.subTest(glue=glue):
+                text = "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CC" + glue + self.REAL + " end"
+                self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
+
     def test_a_chain_of_overlaps_goes_whole(self):
         text = f"x {self._short(12)}{self._short(12)}{self.REAL} end"
         self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
