@@ -297,7 +297,7 @@ func markerGluedEnd(s string) int {
 		// The joiners and punctuation before the key ("|", "/", "\\") stay
 		// with the key.
 		end = n + k
-		for end > n && !isASCIIAlnum(s[end-1]) {
+		for end > n && !isWordByte(s[end-1]) {
 			end--
 		}
 	}
@@ -368,7 +368,7 @@ func markerGlueKeyStart(run string) int {
 
 // markerGlueWordByte says whether c is a letter, digit or "_".
 func markerGlueWordByte(c byte) bool {
-	return isASCIIAlnum(c) || c == '_'
+	return isWordByte(c) || c == '_'
 }
 
 // markerGlueKeyByte says whether c can be part of a key in glued text.
@@ -758,7 +758,7 @@ func scrubMarkerTails(s string) string {
 		if g := start + markerGluedEnd(s[start:]); g > at {
 			run := s[at:g]
 			own := strings.HasPrefix(s[start:], Redacted)
-			if (own && !isASCIIAlnum(run[0])) || !valueTokenShaped(trimValueEdges(run)) {
+			if (own && !isWordByte(run[0])) || !valueTokenShaped(trimValueEdges(run)) {
 				i = g
 				continue
 			}
@@ -865,7 +865,7 @@ func markerIsKeyedValue(s string, start int) bool {
 		return j-len(Redacted) >= 0 && markerPrefix(s[j-len(Redacted):])
 	}
 	k := j
-	for k > lo && (isASCIIAlnum(s[k-1]) || s[k-1] == '-' || s[k-1] == '_' || s[k-1] == '.') {
+	for k > lo && (isWordByte(s[k-1]) || s[k-1] == '-' || s[k-1] == '_' || s[k-1] == '.') {
 		k--
 	}
 	w := s[k:j]
@@ -876,7 +876,7 @@ func markerIsKeyedValue(s string, start int) bool {
 		return inlineSecretKey(strings.TrimLeft(w, "-"))
 	case w[0] == '-':
 		f := strings.TrimLeft(w, "-")
-		return f != "" && isASCIIAlnum(f[0])
+		return f != "" && isWordByte(f[0])
 	case w == "token":
 		return false // a sentence's "the token [redacted]"; a header writes "Token"
 	}
@@ -899,11 +899,6 @@ var markerTailPairPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\-]*[=:]`)
 
 // emailShapedPattern is an email address, as a word after a marker may be.
 var emailShapedPattern = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+$`)
-
-// isASCIIAlnum says whether c is an ASCII letter or digit.
-func isASCIIAlnum(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
-}
 
 // wrappedTokenPattern is a token-shaped value, a line break, the next line's
 // indent, and the run that starts that line (#8092): a value an answer
