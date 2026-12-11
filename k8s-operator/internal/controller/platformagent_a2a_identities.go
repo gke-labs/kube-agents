@@ -678,8 +678,8 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// Each schedule's thread for a UTC day (a2a/gateway/schedule_threads.go),
 		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
 		"$KV.SCHEDULE_THREADS.>",
-		// Each conversation's open schedule proposal (I-453), the bucket's
-		// data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
+		// A schedule change awaiting its asker's confirm, the bucket's data
+		// plane; its JetStream grants are a2aGatewayJetStreamGrants'.
 		"$KV.SCHEDULE_PROPOSALS.>",
 		// The console adapter's notices (spec-chatops-gateway.md, "The
 		// console adapter"): core NATS, one subject per conversation.

@@ -97,7 +97,7 @@ func TestTheScheduleThreadsBucketIsTheGatewaysAlone(t *testing.T) {
 }
 
 // TestTheScheduleProposalsBucketIsTheGatewaysAlone is the same measurement
-// for SCHEDULE_PROPOSALS (I-453): a principal that could write a proposal
+// for SCHEDULE_PROPOSALS: a principal that could write a proposal
 // could change the schedule a person is about to confirm, or mark it used
 // so the confirm fails, and one that could read it would see another
 // conversation's pending schedule.
