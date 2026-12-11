@@ -10958,6 +10958,104 @@ spec:
                           rule:
                             quantity(self.maxBytesBilledPerDay).compareTo(quantity(self.maxBytesBilledPerQuery))
                             >= 0
+                    console:
+                      description:
+                        Console configures the gateway's side of the web
+                        console (#9208).
+                      properties:
+                        identityToken:
+                          description: |-
+                            IdentityToken is how the A2A gateway checks the ingress gateway's
+                            signed login token, which the web console forwards with a console turn
+                            and a read of a person's conversations: the web console's own setting
+                            (webConsole.gateway.identityToken) less its header. Set, the gateway
+                            serves the console read route and attributes a verified console turn
+                            to its person; unset, it does neither and the console reads no
+                            conversations.
+                          properties:
+                            audiences:
+                              description: |-
+                                Audiences are the aud values the gateway accepts. Prefer an audience
+                                minted for the gateway alone, where the issuer can mint one, so a
+                                token the console reads can't be replayed to the gateway.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 16
+                              minItems: 1
+                              type: array
+                            issuer:
+                              description: Issuer is the token's iss, an https address.
+                              maxLength: 512
+                              pattern: ^https://[^\s]+$
+                              type: string
+                            jwks:
+                              description:
+                                JWKS is the issuer's key set document, as
+                                JSON text.
+                              maxLength: 65536
+                              type: string
+                            jwksUri:
+                              description: |-
+                                JWKSURI is where the issuer publishes its keys. It must be reachable
+                                from the gateway's egress policy: a public https address, or one in
+                                the custom egress CIDRs. Otherwise write the keys in with jwks.
+                              maxLength: 512
+                              pattern: ^https://[^\s]+$
+                              type: string
+                            maxLifetimeSeconds:
+                              description: |-
+                                MaxLifetimeSeconds refuses a token its issuer gave a longer life,
+                                since the console can replay a person's token to the gateway until it
+                                expires. Unset is an hour.
+                              format: int32
+                              maximum: 86400
+                              minimum: 60
+                              type: integer
+                            requiredClaims:
+                              description: |-
+                                RequiredClaims names claims the token must carry, each equal to one
+                                of the listed values: what marks the install's own people where the
+                                issuer is a general login system.
+                              items:
+                                description: |-
+                                  ConsoleRequiredClaim is one claim a login token must carry, and the values
+                                  it may hold.
+                                properties:
+                                  name:
+                                    description: Name is the claim, e.g. hd.
+                                    maxLength: 128
+                                    minLength: 1
+                                    type: string
+                                  values:
+                                    description:
+                                      Values are the accepted values, compared
+                                      as exact text.
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 32
+                                    minItems: 1
+                                    type: array
+                                required:
+                                  - name
+                                  - values
+                                type: object
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-map-keys:
+                                - name
+                              x-kubernetes-list-type: map
+                          required:
+                            - audiences
+                            - issuer
+                          type: object
+                          x-kubernetes-validations:
+                            - message: set exactly one of jwksUri and jwks
+                              rule: has(self.jwksUri) != has(self.jwks)
+                      type: object
                     forges:
                       description: |-
                         Forges declares the forges this agent works with: which provider each
