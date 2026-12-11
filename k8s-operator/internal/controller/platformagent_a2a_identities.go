@@ -350,6 +350,9 @@ const (
 	// request's reply subject in APP under a2aServiceReplySubjects, and the
 	// curator answers there.
 	a2aMemoryProjectSubject = "a2a.memory.project"
+	// a2aMemorySubjects is every memory subject: the shared query, its
+	// replies and the project query.
+	a2aMemorySubjects = "a2a.memory.>"
 	// a2aServiceReplySubjects is where the server mints the reply subject of
 	// a request imported into APP as a service. The curator may publish here
 	// to answer the project query; APP exports one service (the project
@@ -1552,16 +1555,15 @@ func webIdentity() a2aIdentity {
 
 // a2aBrowserSubscribeDeny is what web, console and console-mcp may not read
 // under their `a2a.>`: the verifier's subjects (see webIdentity), the
-// dispatcher's hand-off, the stop records, and, with the curator on, the
-// project memory query. A project query crosses APP's service export into
-// APP, where every APP subscriber on its subject receives it: the planner's
-// query text, its task id and the reply the server minted. Only the curator
-// may read it. With the curator off nothing sends it, and the list is as
-// before, so those installs' bus config doesn't change.
+// dispatcher's hand-off, the stop records, and, with the curator on, every
+// memory subject (a2aMemorySubjects): the shared query, its replies and the
+// project query. No browser asks or answers on them. With the curator off
+// nothing publishes there, and the list is unchanged, so those installs' bus
+// config doesn't change.
 func a2aBrowserSubscribeDeny() []string {
 	deny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">"}
 	if a2aCuratorEnabled() {
-		deny = append(deny, a2aMemoryProjectSubject)
+		deny = append(deny, a2aMemorySubjects)
 	}
 	return deny
 }

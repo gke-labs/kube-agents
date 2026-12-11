@@ -1219,10 +1219,35 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-browser-reads-the-project-query",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ("\t\tdeny = append(deny, a2aMemoryProjectSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
+        ("\t\tdeny = append(deny, a2aMemorySubjects)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
         "test_A3_no_browser_reads_the_project_query",
         "drop the project query from the browsers' deny list -- web's static "
         "password then reads every planner query that crosses into APP",
+    ),
+    Mutation(
+        "A3-browser-memory-deny-narrowed",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tdeny = append(deny, a2aMemorySubjects)\n", "\t\tdeny = append(deny, a2aMemoryProjectSubject)\n"),
+        "test_A3_no_browser_reads_a_memory_subject",
+        "deny the project query alone, since it is the one that crosses into "
+        "APP -- so the browsers' a2a.> still reaches the shared query and its replies",
+    ),
+    Mutation(
+        "A3-browser-memory-deny-unswitched",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects)\n\t}\n",
+         "\tdeny = append(deny, a2aMemorySubjects)\n"),
+        "test_A3_no_browser_reads_a_memory_subject",
+        "deny the memory subjects on every install, since nothing publishes there "
+        "without the curator -- so every curator-off install's bus rolls for nothing",
+    ),
+    Mutation(
+        "A3-browser-memory-subjects-narrowed",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\ta2aMemorySubjects = "a2a.memory.>"\n', '\ta2aMemorySubjects = "a2a.memory.*"\n'),
+        "test_A3_no_browser_reads_a_memory_subject",
+        "match one token under a2a.memory, which looks the same -- so the "
+        "replies under a2a.memory.reply.> stay readable",
     ),
     Mutation(
         "A3-project-switch-spelled-apart",
