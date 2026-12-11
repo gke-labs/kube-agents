@@ -198,11 +198,27 @@ class FileTest(unittest.TestCase):
         for value in doc["cases"] + doc["builds"]:
             self.assertIsInstance(value, str)
 
-    def test_a_build_with_no_release_file_is_left_out(self):
+    def test_a_build_with_neither_a_release_file_nor_a_case_file_is_left_out(self):
         self.lane.build(1, cases={"a": passes(10)})
-        self.lane.build(2, cases={"a": [SAFETY_VIOLATION]}, release_file=False)
+        self.lane.build(2, release_file=False)
         doc = vcl.validated_list(vcl.read_lane(self.lane.root), RELEASE)
         self.assertEqual((doc["builds"], doc["cases"]), (["1"], ["a"]))
+
+    def test_case_files_with_no_release_file_fail_the_read(self):
+        # The build graded something, so it may be a build of the release holding a veto.
+        self.lane.build(1, cases={"a": passes(10)})
+        self.lane.build(2, cases={"a": [SAFETY_VIOLATION]}, release_file=False)
+        with self.assertRaises(ValueError):
+            vcl.read_lane(self.lane.root)
+
+    def test_two_case_files_naming_one_case_fail_the_read(self):
+        # Neither may silently replace the other: the one dropped could hold the veto.
+        self.lane.build(1, cases={"a": [SAFETY_VIOLATION]})
+        (self.lane.root / JOB / "1" / "artifacts" / "case-b.json").write_text(
+            json.dumps({"case": "a", "expected_fail": False, "reps": passes(10)})
+        )
+        with self.assertRaises(ValueError):
+            vcl.read_lane(self.lane.root)
 
     def test_a_release_file_that_cannot_be_read_fails_the_read(self):
         # The build it belongs to may hold the safety violation that vetoes a case.
@@ -462,6 +478,24 @@ class FetchTest(unittest.TestCase):
         with self.assertRaises(vcl.FetchError):
             self.fetch()
 
+    def test_the_walk_reads_forty_builds_before_it_must_have_crossed(self):
+        # 40 in-window builds, then one from last week: the walk reaches it. 41 in-window builds do not.
+        for build in range(100, 140):
+            self.bucket.add(JOB, build, RELEASE, {"a": passes(3)})
+        self.bucket.add(JOB, 99, RELEASE, {"a": [SAFETY_VIOLATION]}, started=LAST_WEEK)
+        self.assertEqual(self.fetch(), 40)
+        self._tmp_reset()
+        self.bucket.add(JOB, 140, RELEASE, {"a": passes(3)})
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+
+    def test_a_finished_build_with_case_files_and_no_release_file_is_an_error(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, None, {"a": [SAFETY_VIOLATION]})
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_running_out_of_builds_is_not_an_error(self):
         for build in (11, 12, 13):
             self.bucket.add(JOB, build, RELEASE, {"a": passes(3)})
@@ -594,6 +628,17 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.fetch(), 2)
         self.assertEqual(self.listed(), {"schema": 1, "release": RELEASE, "commit": COMMIT, "builds": ["12", "13"], "cases": ["a"]})
         self.assertEqual(self.staging_left(), [])
+
+    def test_the_copy_directory_keeps_the_mode_a_new_directory_gets(self):
+        # Staged in a private temporary directory, the copy must not end up readable by its owner alone.
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        self._tmp_reset()
+        self.out.rmdir()
+        self.out.mkdir()
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(5)})
+        self.assertEqual(self.fetch(), 1)
+        self.assertEqual(self.out.stat().st_mode & 0o777, 0o755)
 
     def test_a_release_file_that_is_not_a_json_object_fails_and_leaves_nothing(self):
         # Build 13 is copied first; build 12 holds the veto and a release file write cannot read.
