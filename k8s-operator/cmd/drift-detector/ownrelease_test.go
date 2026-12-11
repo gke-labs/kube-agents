@@ -195,7 +195,7 @@ func TestOwnReleaseRule(t *testing.T) {
 			got, j := handleOwnRelease(t, tt.getter, tt.record)
 			// A late record other than a kubectl write takes the backlog
 			// digest whatever its kind.
-			lateDigest := tt.record.Backlog && tt.record.UserAgent != kubectlUserAgent
+			lateDigest := digestible(tt.record)
 			if got.OwnRelease != tt.want || got.Digest != (tt.want != ownReleaseNone || lateDigest) {
 				t.Errorf("own_release=%q digest=%t, want %q and the digest route only with a kind or a late record", got.OwnRelease, got.Digest, tt.want)
 			}
