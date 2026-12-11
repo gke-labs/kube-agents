@@ -3350,7 +3350,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "eb8d2c6e93b1afd3",
+      "version": "1cf9e2810b6eb91a",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3381,6 +3381,7 @@ data:
               "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
+              "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
@@ -3396,6 +3397,7 @@ data:
               "$JS.API.STREAM.INFO.DISPATCH_STOPS",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+              "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
@@ -3514,6 +3516,7 @@ data:
               "$KV.people.>",
               "$KV.SCHEDULED_REPORTS.>",
               "$KV.SCHEDULE_THREADS.>",
+              "$KV.NOTIFY_THREADS.>",
               "$KV.SCHEDULE_PROPOSALS.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
@@ -3545,6 +3548,8 @@ data:
               "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
+              "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+              "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
@@ -3628,7 +3633,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: eb8d2c6e93b1afd3
+    kubeagents.x-k8s.io/a2a-authmap-version: 1cf9e2810b6eb91a
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4210,6 +4215,7 @@ stringData:
           # answer ratings, and on KV_people, one hashed key per chat person;
           # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,
           # on KV_SCHEDULE_THREADS, a schedule's thread for the day, and on
+          # KV_NOTIFY_THREADS, the threads its keyed notify posts opened.
           # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
@@ -4232,6 +4238,7 @@ stringData:
                   "$KV.people.>",
                   "$KV.SCHEDULED_REPORTS.>",
                   "$KV.SCHEDULE_THREADS.>",
+                  "$KV.NOTIFY_THREADS.>",
                   "$KV.SCHEDULE_PROPOSALS.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
@@ -4263,6 +4270,8 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
+                  "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+                  "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
@@ -4372,6 +4381,8 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
                   "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+                  "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
+                  "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
                   "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "_INBOX.seed.>"

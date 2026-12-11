@@ -1406,11 +1406,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// observeEnded below and by the read route).
 	g.settleHandOff(rec, taskID, evidence)
 
-	// A schedule trigger's run, recorded before anything else of its end:
-	// nothing else is posted to the trigger's conversation (unpostableTrigger).
-	// A run the gateway canceled (a stop) delivers no report, as a canceled
-	// task posts nothing anywhere; its stop is its record.
-	if isScheduleConversation(rec.Key) && ref.Role != taskRoleChild && !muted {
+	// A schedule trigger's run, or an event trigger's thread delivery,
+	// recorded before anything else of its end: nothing else is posted to
+	// the trigger's conversation (unpostableTrigger). A run the gateway
+	// canceled (a stop) delivers no report, as a canceled task posts nothing
+	// anywhere; its stop is its record.
+	if deliversRunReport(rec, ref) && ref.Role != taskRoleChild && !muted {
 		if g.deliverScheduledReport(ctx, rec, ref, taskID, s, result, try) {
 			return true
 		}
