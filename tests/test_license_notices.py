@@ -13,7 +13,10 @@ ARG, and each module's LICENSE is the root LICENSE byte for byte.
 The release archives (scripts/release/build_release_binaries.sh) run
 notices.sh too, for platforms other than linux and with a README of their own.
 NoticesScriptTest runs the script with a mock go-licenses and holds what an
-image build gets from it unchanged.
+image build gets from it unchanged, and that the script saves each license and
+notice file beside a license file that go-licenses saved. The images built from
+a module root run go-licenses alone, so they have the one license file and the
+NOTICE that go-licenses saves.
 """
 import pathlib
 import re
@@ -22,7 +25,21 @@ import tempfile
 import unittest
 
 from tests.testing.common import create_minimal_tools_bin, get_isolated_test_env
-from tests.testing.release import GO_LICENSES_PACKAGE, MOCK_DEPENDENCY_MODULE, MOCK_GO_LICENSES_LOG, create_mock_go_binary
+from tests.testing.release import (
+    GO_LICENSES_PACKAGE,
+    MOCK_DEPENDENCY_LICENSE_FILES,
+    MOCK_DEPENDENCY_MODULE,
+    MOCK_DEPENDENCY_OTHER_FILES,
+    MOCK_DEPENDENCY_SOURCE,
+    MOCK_GO_LICENSES_LOG,
+    MOCK_GO_LIST_ENV,
+    MOCK_LIBRARY_ENV,
+    MOCK_NESTED_LICENSE_TEXT,
+    MOCK_NESTED_MODULE,
+    MOCK_NESTED_PATENTS_TEXT,
+    MOCK_SOURCE_LICENSE_ENV,
+    create_mock_go_binary,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _TOOL_DIR = REPO_ROOT / "hack" / "licenses"
@@ -91,6 +108,16 @@ _STAGE = re.compile(r"^FROM\s+.*\s+AS\s+(\S+)\s*$", re.MULTILINE)
 #: What notices.sh exits with on a call it cannot read.
 _USAGE_EXIT = 2
 _OS_PACKAGES_LINE = "Operating system packages"
+#: What notices.sh exits with when it cannot save the notices.
+_FAILURE_EXIT = 1
+#: The name go-licenses gives a library whose one package is below the license file.
+_PACKAGE_LIBRARY = f"{MOCK_DEPENDENCY_MODULE}/internal/pkg"
+#: A library name that starts like the mock module's path and is not under it.
+_OTHER_MODULE_LIBRARY = f"{MOCK_DEPENDENCY_MODULE}-two"
+#: A library name that a package path of the mock module starts with, and is not under.
+_PART_OF_A_PATH_LIBRARY = f"{MOCK_DEPENDENCY_MODULE}/nest"
+#: A library whose saved directory has the name of a license file of the module.
+_LIBRARY_NAMED_AS_A_FILE = f"{MOCK_DEPENDENCY_MODULE}/AUTHORS"
 
 
 def _module_context_dockerfiles() -> list[str]:
@@ -319,6 +346,129 @@ class NoticesScriptTest(unittest.TestCase):
         self.assertIn("NOTICES_FOR is 'tarball'", proc.stderr)
         self.assertFalse(self.out.exists())
         self.assertFalse((self.bin_dir / MOCK_GO_LICENSES_LOG).exists())
+
+    def _saved(self, library=MOCK_DEPENDENCY_MODULE):
+        directory = self.out / "third_party" / library
+        return {path.name: path.read_text() for path in directory.iterdir() if path.is_file()}
+
+    def test_each_license_and_notice_file_beside_a_saved_license_is_saved(self):
+        proc = self._save()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._saved(), {"LICENSE": "license of a linux/ dependency\n", **MOCK_DEPENDENCY_LICENSE_FILES})
+        self.assertIn("LICENSE.libyaml", self._saved())
+
+    def test_a_file_that_is_code_or_data_or_has_another_name_is_not_saved(self):
+        source = self.bin_dir / MOCK_DEPENDENCY_SOURCE
+        (source / "licenses").mkdir()
+        (source / "licenses" / "LICENSE-other").write_text("in a directory\n")
+        proc = self._save()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for name in (*MOCK_DEPENDENCY_OTHER_FILES, "licenses"):
+            with self.subTest(name=name):
+                self.assertTrue((source / name).exists(), "the mock module's source does not have it")
+                self.assertFalse((self.out / "third_party" / MOCK_DEPENDENCY_MODULE / name).exists())
+
+    def test_a_license_name_in_lower_case_is_saved(self):
+        (self.bin_dir / MOCK_DEPENDENCY_SOURCE / "license-mit.txt").write_text("lower case\n")
+        proc = self._save()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._saved()["license-mit.txt"], "lower case\n")
+
+    def test_a_license_saved_for_a_package_gets_the_files_of_the_directory_it_came_from(self):
+        proc = self._save(env={MOCK_LIBRARY_ENV: _PACKAGE_LIBRARY})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._saved(_PACKAGE_LIBRARY), {"LICENSE": "license of a linux/ dependency\n", **MOCK_DEPENDENCY_LICENSE_FILES})
+
+    def test_a_license_file_of_the_package_directory_is_saved_and_not_the_one_above(self):
+        package = self.bin_dir / MOCK_DEPENDENCY_SOURCE / "internal" / "pkg"
+        package.mkdir(parents=True)
+        (package / "LICENSE").write_text("license of a linux/ dependency\n")
+        (package / "PATENTS").write_text("of the package\n")
+        proc = self._save(env={MOCK_LIBRARY_ENV: _PACKAGE_LIBRARY})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._saved(_PACKAGE_LIBRARY), {"LICENSE": "license of a linux/ dependency\n", "PATENTS": "of the package\n"})
+
+    def test_a_license_of_a_nested_module_gets_the_files_of_that_module(self):
+        # A package of the mock module is under the nested module's path too:
+        # its directory holds another LICENSE, so it is not where the file came from.
+        proc = self._save(env={MOCK_LIBRARY_ENV: f"{MOCK_DEPENDENCY_MODULE} {MOCK_NESTED_MODULE}"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._saved(MOCK_NESTED_MODULE), {"LICENSE": MOCK_NESTED_LICENSE_TEXT, "PATENTS": MOCK_NESTED_PATENTS_TEXT})
+        self.assertEqual(self._saved(), {"LICENSE": "license of a linux/ dependency\n", **MOCK_DEPENDENCY_LICENSE_FILES})
+
+    def test_an_error_of_grep_in_the_name_filter_stops_the_save(self):
+        real = (self.bin_dir / "grep").resolve()
+        # The two calls of the name filter have -i; the second has -v too.
+        for label, pattern in (("names", '*" -v "*) ;; *" -i "*) exit 2 ;;'), ("extensions", '*" -v -i "*) exit 2 ;;')):
+            with self.subTest(grep=label):
+                (self.bin_dir / "grep").unlink()
+                (self.bin_dir / "grep").write_text(f'#!/bin/sh\ncase " $* " in {pattern} esac\nexec "{real}" "$@"\n')
+                (self.bin_dir / "grep").chmod(0o755)
+                self.out = self.base / label
+                proc = self._save()
+                self.assertEqual(proc.returncode, _FAILURE_EXIT, proc.stderr)
+                self.assertTrue((self.out / "third_party" / MOCK_DEPENDENCY_MODULE / "LICENSE").is_file(), "the failure is before the name filter")
+                self.assertFalse((self.out / "README").exists())
+
+    def test_two_runs_save_the_same_files(self):
+        self.assertEqual(self._save().returncode, 0)
+        first = sorted((path.relative_to(self.out).as_posix(), path.read_bytes()) for path in self.out.rglob("*") if path.is_file())
+        self.out = self.base / "again"
+        self.assertEqual(self._save().returncode, 0)
+        again = sorted((path.relative_to(self.out).as_posix(), path.read_bytes()) for path in self.out.rglob("*") if path.is_file())
+        self.assertEqual(first, again)
+
+    def test_a_binary_without_a_dependency_gets_the_notices_of_go_and_the_readme(self):
+        # A blank value: the mock go-licenses saves no library and makes no directory.
+        proc = self._save(env={MOCK_LIBRARY_ENV: " "})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(sorted(path.name for path in (self.out / "third_party").iterdir()), ["go"])
+        self.assertTrue((self.out / "README").is_file())
+
+    def _assert_not_saved(self, proc, message):
+        self.assertEqual(proc.returncode, _FAILURE_EXIT, proc.stderr)
+        self.assertIn(message, proc.stderr)
+        # The README is written last: a tree without it is not a complete set.
+        self.assertFalse((self.out / "README").exists())
+
+    def test_a_saved_license_of_no_module_of_the_build_fails(self):
+        for library in ("example.org/other", _OTHER_MODULE_LIBRARY, _PART_OF_A_PATH_LIBRARY):
+            with self.subTest(library=library):
+                self.out = self.base / library.replace("/", "-")
+                proc = self._save(env={MOCK_LIBRARY_ENV: library})
+                self._assert_not_saved(proc, f"no package of the build has the directory of {library} in its module")
+
+    def test_a_directory_outside_the_module_of_the_package_is_not_the_source(self):
+        # The one package under the library's name is the root of a module in
+        # elsewhere/b. The directory above it holds the saved LICENSE and is no
+        # part of that module.
+        library = "example.org/outer"
+        outside = self.base / "elsewhere"
+        (outside / "b").mkdir(parents=True)
+        (outside / "LICENSE").write_text("license of a linux/ dependency\n")
+        (outside / "PATENTS").write_text("outside the module\n")
+        listed = f"{library}/b\t{outside / 'b'}\t{outside / 'b'}"
+        proc = self._save(env={MOCK_LIBRARY_ENV: library, MOCK_GO_LIST_ENV: listed})
+        self._assert_not_saved(proc, f"no package of the build has the directory of {library} in its module")
+        self.assertFalse((self.out / "third_party" / library / "PATENTS").exists())
+
+    def test_a_saved_license_that_the_module_source_does_not_hold_fails(self):
+        proc = self._save(env={MOCK_SOURCE_LICENSE_ENV: "another text"})
+        self._assert_not_saved(proc, f"not found in the source of a package at or under {MOCK_DEPENDENCY_MODULE},")
+
+    def test_a_license_file_with_the_name_of_a_saved_directory_fails(self):
+        proc = self._save(env={MOCK_LIBRARY_ENV: f"{MOCK_DEPENDENCY_MODULE} {_LIBRARY_NAMED_AS_A_FILE}"})
+        self._assert_not_saved(proc, "is the directory of other notices")
+
+    def test_a_go_list_that_fails_stops_the_save(self):
+        go = self.bin_dir / "go"
+        go.write_text(go.read_text().replace('if [ "$1" = "list" ]; then', 'if [ "$1" = "list" ]; then\n  exit 1'))
+        proc = self._save()
+        self.assertEqual(proc.returncode, _FAILURE_EXIT, proc.stderr)
+        # The failure is the one of go list, not one that an empty list causes later.
+        self.assertNotIn("no package of the build", proc.stderr)
+        self.assertFalse((self.out / "third_party" / MOCK_DEPENDENCY_MODULE / "LICENSE.libyaml").exists())
+        self.assertFalse((self.out / "README").exists())
 
 
 if __name__ == "__main__":
