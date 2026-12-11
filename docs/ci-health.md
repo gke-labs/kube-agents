@@ -1432,18 +1432,20 @@ build yet. The collect reads it with `--validated-capabilities`
 (`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
 `validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
 and the render and publish ship it with the other pages. The release and its
-commit come from the lane's newest `release-under-test.json`, and its builds
+commit come from the highest GA release that each lane job's newest
+`release-under-test.json` names, and its builds
 are copied with `validated_capabilities_list`'s fetch, bounded below by the
 commit's time in the checkout. Per suite case, the page shows whether it is
 validated, whether it is a declared gap, and its scored runs, passes, fails,
 safety violations, partial passes and unscored runs on the release, and it
-states the bar from `validated_capabilities_list`'s constants. The counts stay
+states the bar from `validated_capabilities_list`'s constants. That bar is the list module's interim one; the rating rule in
+[`validated-capabilities.md`](designs/validated-capabilities.md) is for the
+customer page that design describes, which this page is not. The counts stay
 in the private dashboard bucket; nothing public carries them, and the record
 holds no model, latency, token or cost field.
 
-A full lane read takes about a minute (26 storage calls on 2026-12-11), so a
-tick lists each lane job's newest build (about 3 seconds) and reads the lane
-in full only when one changed. The fetch refuses a release whose builds have
+A full lane read copies every build of the release, so a tick lists each lane
+job's newest build and reads the lane in full only when one changed. The fetch refuses a release whose builds have
 not all run to their end (`validated_capabilities_list` reads a cut or running
 build as one that may hide a safety violation). A refused or failed read keeps
 the last good release on the page with the error above it, and is retried an

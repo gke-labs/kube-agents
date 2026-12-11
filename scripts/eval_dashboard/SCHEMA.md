@@ -492,7 +492,7 @@ Additive, optional, and safe to omit — consumers must default them.
   lane graded, read with `--validated-capabilities`
   (`validated_capabilities.py`) and carried forward from `--merge-with`
   without it:
-  `{release, commit, builds[], newest_builds{}, read_at, bar{runs_required, pass_fraction[n, d]}, validated[], cases[], error, error_at}`.
+  `{release, commit, builds[], newest_builds{}|null, read_at, bar{runs_required, pass_fraction[n, d]}, validated[], cases[], error, error_at}`.
   `cases[]` holds one entry per suite case on the release, sorted by id:
   `{case, validated, declared_gap, scored, passes, fails, safety_violations, partial_passes, unscored}`,
   with `validated` from `validated_capabilities_list.is_validated` and
