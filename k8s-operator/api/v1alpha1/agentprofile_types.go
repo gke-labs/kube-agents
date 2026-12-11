@@ -214,9 +214,9 @@ type AgentProfileSpec struct {
 	// a model child or a schedule run with a prompt, and the dispatcher
 	// refuses one that reaches it anyway. A scheduled script run's child
 	// for a script spec.scripts lists is the one child it takes, and only
-	// while allowedTiers lists both unattended and read. It is an opt-in, never inferred
-	// from spec.scripts, so a profile with no scripts listed yet can still
-	// refuse model turns. Absent or false, the profile takes both.
+	// while allowedTiers lists both unattended and read. It is an opt-in,
+	// never inferred from spec.scripts, so a profile with no scripts listed
+	// yet can still refuse model turns. Absent or false, the profile takes both.
 	// +optional
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 
@@ -552,7 +552,8 @@ type AgentProfileStatus struct {
 // +kubebuilder:validation:XValidation:rule="(!has(self.spec.allowedTiers) ? self.metadata.name.size() <= 50 : (self.metadata.name.size() + self.spec.allowedTiers[0].size() <= 54 && (size(self.spec.allowedTiers) < 2 || self.metadata.name.size() + self.spec.allowedTiers[1].size() <= 54) && (size(self.spec.allowedTiers) < 3 || self.metadata.name.size() + self.spec.allowedTiers[2].size() <= 54) && (size(self.spec.allowedTiers) < 4 || self.metadata.name.size() + self.spec.allowedTiers[3].size() <= 54))) || (oldSelf.hasValue() && !(!has(oldSelf.value().spec.allowedTiers) ? oldSelf.value().metadata.name.size() <= 50 : (oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[0].size() <= 54 && (size(oldSelf.value().spec.allowedTiers) < 2 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[1].size() <= 54) && (size(oldSelf.value().spec.allowedTiers) < 3 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[2].size() <= 54) && (size(oldSelf.value().spec.allowedTiers) < 4 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[3].size() <= 54))))",optionalOldSelf=true,message="AgentProfile name is too long for its tiers: each tier's bus identity is profile-<name>-<tier>, which must fit one 63-character label, so the name plus its longest allowed tier is at most 54 characters (50 with read alone, 44 with a 10-character tier such as unattended)"
 // The chart's helper profiles, helpers and helpers-cluster, take the
 // unattended tier only with spec.scriptsOnly set: a scheduled run may hand
-// them a script child, never a prompt. scriptsOnly is no chart value on
+// them a script, never a prompt (a script child only while allowedTiers also
+// lists read). scriptsOnly is no chart value on
 // either, so the rule holds a hand-applied or hand-edited profile, and the
 // chart itself against a regression. The rule ratchets like the name bound,
 // so a helpers profile an earlier chart created with unattended and no
