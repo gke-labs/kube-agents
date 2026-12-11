@@ -10,5 +10,12 @@ model: model-default
 tools:
   - read_file
   - shell
+parameters:
+  - name: dry_run
+    description: >-
+      "true" for the weekly review's shadow run (its built-in canary): the
+      review keeps its state and digest in its own report-store stream, marked
+      as a shadow stream, and posts nothing.
+    required: false
 requires:
   commands: [python3, git]

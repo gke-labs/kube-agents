@@ -1946,7 +1946,8 @@ Its persona is the `persona-project-planner` image, built from
 `profiles.projectPlanner.{description,persona.image,harness,allowedTiers,repositoryReads,lifecycle,concurrency,resources}`
 control its spec. Its default tiers are `read`, so it is a delegate target of
 chat sessions, and `unattended`, which the weekly project review's schedule
-needs. `repositoryReads: true` gives its `read` tasks a credential for the
+needs. It takes one optional parameter, `dry_run`, which that schedule's
+canary sets. `repositoryReads: true` gives its `read` tasks a credential for the
 version-control read verbs alone, and never a write. Set to `false`, the
 planner can read no repository and says so, as it does on a task at any
 other tier. The rendered field needs the

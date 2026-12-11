@@ -959,13 +959,24 @@ class HelmProjectPlannerProfileTest(unittest.TestCase):
         self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
         self.assertIs(spec["repositoryReads"], True)
         # Nothing that would aim it at a cluster or let it hand work on.
-        for absent in ("clusterRef", "yieldToPinned", "delegates", "parameters", "scripts", "scriptsOnly"):
+        for absent in ("clusterRef", "yieldToPinned", "delegates", "scripts", "scriptsOnly"):
             self.assertNotIn(absent, spec)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_repository_reads_off_renders_false(self):
         proc = self._render("--set", "profiles.projectPlanner.enabled=true", "--set", "profiles.projectPlanner.repositoryReads=false")
         self.assertIs(self._profile(proc.stdout)["spec"]["repositoryReads"], False)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_its_parameters_are_the_personas(self):
+        # The review's canary sets dry_run, and the gateway refuses a parameter
+        # the card doesn't declare, so the chart's list is the persona's own.
+        persona = yaml.safe_load((_REPO_ROOT / "agents" / "project-planner" / "persona" / "persona.yaml").read_text(encoding="utf-8"))
+        want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
+        self.assertEqual(want, [("dry_run", False)])
+        spec = self._profile(self._render("--set", "profiles.projectPlanner.enabled=true").stdout)["spec"]
+        got = [(p["name"], bool(p.get("required", False))) for p in spec["parameters"]]
+        self.assertEqual(got, want)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_a_custom_profile_cannot_take_its_name(self):
