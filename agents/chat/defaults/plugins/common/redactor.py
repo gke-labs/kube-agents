@@ -1395,6 +1395,11 @@ class AuditRedactor:
         # rules after this one read there.
         if glued is None or glued.group("bare") is None:
             return None
+        # A glued value the key/value rule leaves (an env reference, `true`,
+        # `none`) would stay in the clear after a split, where the whole value
+        # was masked: no split then.
+        if not cls._is_credential_value(glued.group("bare")):
+            return None
         for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, glued.start("bare"), glued.end("bare")):
             if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
                 return None

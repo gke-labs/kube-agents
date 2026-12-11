@@ -1050,6 +1050,27 @@ class TestValueGluedToTheNextKey(unittest.TestCase):
                 if first_under_a_key:
                     self.assertNotIn(self.V1, out)
 
+    def test_no_split_where_the_glued_keys_unquoted_value_takes_in_a_later_key(self):
+        # A separator with a quote before it (`token"=`) starts an unquoted
+        # glued value that runs on to a later key: no split, as on main.
+        text = 'password=abctoken"=xyzsecret="foo bar" next'
+        out = AuditRedactor.redact_text(text)
+        self.assertNotIn("foo bar", out)
+        self.assertNotIn("abc", out)
+
+    def test_no_split_where_the_glued_value_is_one_the_rule_leaves(self):
+        # The glued value would stay in the clear after a split (an env
+        # reference, `true`, `none`), where the whole value was masked.
+        for text in (
+            f"password={self.V1}token=$(AbC9xYzQ7Lm2)",
+            f"DB_PASSWORD={self.V1}Token=true",
+            f"password={self.V1}secret=none",
+        ):
+            with self.subTest(text=text):
+                out = AuditRedactor.redact_text(text)
+                self.assertTrue(out.endswith("=[REDACTED_SECRET]"), out)
+                self.assertNotIn(self.V1, out)
+
     def test_the_first_part_is_masked_whenever_the_whole_value_was(self):
         # Alone, `none` is no credential; the whole value was one, so it stays masked.
         text = f"password: nonetoken: {self.V2}"
