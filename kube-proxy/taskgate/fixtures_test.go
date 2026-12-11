@@ -2,6 +2,7 @@ package taskgate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
+	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
 )
 
 // fixturesPath is the file a2a/taskcred and the broker's Python verifier are both held to:
@@ -37,9 +39,11 @@ type fixture struct {
 // fixtures were written for, so its verdict on each is Verify's: a credential Verify
 // refuses is refused here, and one it accepts is admitted when it names a cluster and the
 // caller is the pod, profile and tier it was minted for. One that names a project alone
-// (#6667) is refused for every cluster. Where the Python verifier is
+// (#6667) is refused for every cluster, and one whose target has a namespace is admitted
+// in that namespace alone. Where the Python verifier is
 // stricter than Verify (proxy_ok false beside go_ok true: a non-canonical encoding, a
-// JSON null, an extra header key), the gate follows Verify.
+// JSON null, an extra header key, and a target with a namespace, which that verifier
+// does not read yet), the gate follows Verify.
 func TestSharedFixtures(t *testing.T) {
 	raw, err := os.ReadFile(fixturesPath)
 	if err != nil {
@@ -100,6 +104,24 @@ func TestSharedFixtures(t *testing.T) {
 				if !strings.Contains(err.Error(), "whose target names no cluster") {
 					t.Fatalf("a project target was refused for another reason: %v", err)
 				}
+				return
+			}
+			if verr == nil && claims.Target != nil && claims.Target.HasNamespace() {
+				// A namespace target (docs/designs/profile-namespace-bound.md): the
+				// request rule refuses the read of the default namespace above, and
+				// the gate admits the same read in the namespace of the target, on
+				// the cluster of the target alone.
+				admitted++
+				var authz *k8sapiproxy.AuthorizeError
+				if !errors.As(err, &authz) || authz == nil || authz.Reason != ReasonTaskNamespace {
+					t.Fatalf("a read outside the namespace of the target: err = %v, want the request rule's refusal", err)
+				}
+				assertNoCredentialText(t, err.Error(), tc.Token)
+				own := "/api/v1/namespaces/" + claims.Target.Namespace + "/pods"
+				if err := hook(testAttrsFor(own, testWorker, clusterID, extra, tc.Token)); err != nil {
+					t.Fatalf("refused a read in the namespace of the target: %v", err)
+				}
+				assertRefused(t, hook(testAttrsFor(own, testWorker, testOtherID, extra, tc.Token)), ReasonTaskTarget, tc.Token)
 				return
 			}
 			if verr == nil && claims.Target != nil {

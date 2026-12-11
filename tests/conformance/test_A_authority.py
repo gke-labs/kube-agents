@@ -6627,6 +6627,47 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             "the exec tier keeps a Secret volume beyond the outbound CA and the profile identity map",
         )
 
+    def test_A3_kube_proxy_holds_a_namespace_target_to_the_request_rule(self) -> None:
+        # A task credential whose target has a namespace
+        # (docs/designs/profile-namespace-bound.md) meets the request rule of
+        # a namespace target in kube-proxy's task credential gate. The gate is
+        # Go and this suite runs no Go: kube-proxy/taskgate/namespacerule_test.go
+        # holds the rule's behaviour and namespacegate_test.go the gate's, and
+        # they go red too when the gate drops the call. This row holds the
+        # wiring across the two modules: the gate's call to the rule is the
+        # first statement after its target check, for each target that has the
+        # key, with the namespace of the credential; the rule refuses under
+        # its own rule id; the verifier says that a target has the key for
+        # each value that is not empty; and Mint refuses the key, so no
+        # credential has it before the release that mints it.
+        authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
+        self.assertRegex(
+            authorize,
+            r"\tif target != attrs\.ClusterID \{\n\t\treturn refuseTarget\([^\n]*\)\n\t\}\n"
+            r"\tif claims\.Target\.HasNamespace\(\) \{\n"
+            r"(?:\t\t//[^\n]*\n)*"
+            r"\t\tif err := checkNamespaceRequest\(attrs, claims\.Target\.Namespace\); err != nil \{\n\t\t\treturn err\n\t\t\}\n"
+            r"\t\}\n",
+        )
+        # The gate passes a request at two places only: a caller that the
+        # identity map does not name, and its last statement. So no statement
+        # in front of the rule admits a request of a worker.
+        self.assertEqual(authorize.count("return nil\n"), 2, "the gate has another statement that passes a request")
+
+        self.assertIn(
+            'ReasonTaskNamespace k8sapiproxy.RejectionReason = "caller.task-namespace"',
+            h.text("kube_proxy_namespacerule_go"),
+        )
+        verifier = h.text("a2a_taskcred_go")
+        self.assertRegex(
+            h.go_function_body(verifier, "HasNamespace"),
+            r'\) HasNamespace\(\) bool \{\n\treturn t\.Namespace != ""\n\}',
+        )
+        self.assertRegex(
+            h.go_function_body(verifier, "Mint"),
+            r'\tif c\.Target != nil && c\.Target\.HasNamespace\(\) \{\n\t\treturn "", fmt\.Errorf\(',
+        )
+
     def test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule(self) -> None:
         # A worker whose kubectl goes through kube-proxy meets the log read
         # rule in kube-proxy's task credential gate. The gate is Go and this
@@ -6636,13 +6677,16 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
         # namespaces), and it goes red too when the gate drops the call. This
         # row holds the wiring across the three modules: the gate's call to
         # the rule is the one statement between its target check and its
-        # admission log; the rule refuses under the broker's rule id; and the
-        # operator renders the platform namespace on kube-proxy from the
-        # agent's namespace, under the name the gate and the broker read.
+        # admission log, but for one block in front of it, which the row for
+        # the request rule of a namespace target holds; the rule refuses
+        # under the broker's rule id; and the operator renders the platform
+        # namespace on kube-proxy from the agent's namespace, under the name
+        # the gate and the broker read.
         authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
         self.assertRegex(
             authorize,
             r"\tif target != attrs\.ClusterID \{\n\t\treturn refuseTarget\([^\n]*\)\n\t\}\n"
+            r"(?:\tif [^\n]+ \{\n(?:\t\t[^\n]*\n)+\t\}\n)?"
             r"\tif err := checkLogRead\(attrs, g\.cfg\.PlatformNamespace\); err != nil \{\n\t\treturn err\n\t\}\n"
             r"\n\tg\.logger\.Info\(admittedMessage",
         )

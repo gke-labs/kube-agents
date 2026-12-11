@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -531,6 +532,43 @@ func TestNamespaceRuleRefusesAPathThatLeavesTheTaskNamespace(t *testing.T) {
 			t.Fatalf("the classifier gives the namespace %q for %s, want %q", attrs.RequestInfo.Namespace, path, testTaskNamespace)
 		}
 		assertNamespaceRefused(t, checkNamespaceRequest(attrs, testTaskNamespace), testTaskNamespaceMessage, detailPathPart)
+	}
+}
+
+// The rule gives the decoded path of a request to the proxy's path check and refuses what
+// that check refuses. The proxy's handler makes the same check before the gate, and the
+// rule does not depend on that.
+func TestNamespaceRuleRefusesAPathThatTheProxysPathCheckRefuses(t *testing.T) {
+	for name, path := range map[string]string{
+		"an empty API group":            "/apis//v1/namespaces/team-a/pods",
+		"a dot segment as the group":    "/apis/./v1/namespaces/team-a/pods",
+		"two dots as the group":         "/apis/../v1/namespaces/team-a/pods",
+		"an empty version":              "/apis/apps//namespaces/team-a/deployments",
+		"a dot segment as the version":  "/apis/apps/./namespaces/team-a/deployments",
+		"two dots as the version":       "/apis/apps/../namespaces/team-a/deployments",
+		"an empty core version":         "/api//namespaces/team-a/pods",
+		"a dot segment as core version": "/api/./namespaces/team-a/pods",
+		"two dots as the core version":  "/api/../namespaces/team-a/pods",
+		"an empty first segment":        "//api/v1/namespaces/team-a/pods",
+	} {
+		t.Run(name, func(t *testing.T) {
+			attrs := namespaceRuleAttrs(t, http.MethodGet, path)
+			info := attrs.RequestInfo
+			if !info.IsResourceRequest || info.Namespace != testTaskNamespace || info.Resource == "" || slices.ContainsFunc(info.Parts, leavesItsPath) {
+				t.Fatalf("the classifier gives resource=%v namespace=%q resource=%q parts=%q for %s; want a resource of the task's namespace with clean parts",
+					info.IsResourceRequest, info.Namespace, info.Resource, info.Parts, path)
+			}
+			if k8sapiproxy.ValidateURLPath(info.Path, "") == nil {
+				t.Fatalf("the proxy's path check admits %s, so the row tests nothing", path)
+			}
+			assertNamespaceRefused(t, checkNamespaceRequest(attrs, testTaskNamespace), testTaskNamespaceMessage, detailPathPart)
+		})
+	}
+	// The control: the path check admits each read that the first row of the table admits.
+	for _, path := range []string{testTeamPods, testTeamPod, "/apis/apps/v1/namespaces/team-a/deployments/web", "/api/v1/watch/namespaces/team-a/pods"} {
+		if err := checkNamespaceRequest(namespaceRuleAttrs(t, http.MethodGet, path), testTaskNamespace); err != nil {
+			t.Errorf("GET %s is refused: %v", path, err)
+		}
 	}
 }
 

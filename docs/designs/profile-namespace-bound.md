@@ -414,14 +414,16 @@ classifier, before the gate runs.
 | A resource request for the `exec`, `attach`, `portforward` or `proxy` subresource        | Proposed: refused by the rule, compared without case. The classifier gives the verb `get` for a `GET` of one. The proxy's policy refuses these four in its read-only modes and admits them in its read-write mode with one setting. The other way: the rule leaves them to that policy            |
 | A resource request with a method that is not `GET` or `HEAD`, or with no request         | Proposed: refused, also with the verb `get`, `list` or `watch`. The classifier gives the verb `watch` for a `DELETE` of a path with the watch prefix. The proxy's policy has the same line for a read verb. The other way: the rule leaves the method to that policy                              |
 | A resource request with no resource, or with an empty or dot part after its namespace    | Proposed: refused: no resource, or an empty part or a dot segment after its namespace. For `/api/v1/namespaces/<namespace>/pods/../../<other>/secrets` the classifier gives the first namespace. The proxy refuses such a path before the gate. The other way: leave it to the proxy              |
+| A resource request with a path that the proxy's path check refuses                       | Proposed: refused: the function gives the decoded path to `ValidateURLPath` and refuses what that check refuses. The proxy makes the same check before the gate. The other way: leave it to the proxy                                                                                             |
 | A request with no classification, or a task whose namespace is no namespace name         | Proposed: refused, each request. A namespace name is a DNS label of 1 to 63 bytes, the form that [Names for the build](#names-for-the-build) gives the `namespace` key                                                                                                                            |
 | A credential with a cluster target, of a profile that is not bound                       | The rule of today. This rule does not apply                                                                                                                                                                                                                                                       |
 
 The rows that start with "Proposed" are lines of the build, and the table did not have them:
 `checkNamespaceRequest` in `kube-proxy/taskgate/namespacerule.go` refuses each of these requests.
-No gate calls the function yet. The function makes these checks for each resource request and
-passes a request only after the last of them, so today it refuses a request of the first row that
-is also a request of a proposed row. What these rows say of the proxy is in
+The gate calls the function for a credential whose target has the `namespace` key. The function
+makes these checks for each resource request and passes a request only after the last of them, so
+it refuses a request of the first row that is also a request of a proposed row. What these rows
+say of the proxy is in
 `k8s-api-proxy/pkg/k8sapiproxy/policy.go`: `permitsUpgrade` admits the four subresources only in
 the read-write mode, with `AllowUpgradeSubresources` and with no `DenyStreaming`; `Evaluate` admits
 a read verb only with a read method; `ValidateURLPath` refuses an empty segment and a dot segment.

@@ -479,9 +479,15 @@ class ProjectTargetTest(unittest.TestCase):
                     )
 
 
-# The fixtures of a namespace target (#3009,
-# docs/designs/profile-namespace-bound.md) by name: both verifiers refuse each,
-# this one with the refusal named here.
+# Seven fixtures of a namespace target (#3009,
+# docs/designs/profile-namespace-bound.md) by name: this verifier refuses
+# each of them, with the refusal named here. The Go verifier reads the
+# four-key target, so of these seven it accepts the cases in
+# NAMESPACE_TARGET_GO_ACCEPTS and refuses the others. The file has more
+# namespace fixtures; the verdict test above checks each case of the file.
+NAMESPACE_TARGET_GO_ACCEPTS = frozenset(
+    {"a namespace target", "a namespace target, a builtin schedule trigger naming a script"}
+)
 NAMESPACE_TARGET_REFUSED = (
     ("a namespace target", "unknown key 'namespace'"),
     ("a namespace target with no location and no cluster", "unknown key 'namespace'"),
@@ -509,7 +515,8 @@ class NamespaceTargetTest(unittest.TestCase):
         for name, message in NAMESPACE_TARGET_REFUSED:
             with self.subTest(case=name):
                 case = self.cases[name]
-                self.assertFalse(case["go_ok"])
+                self.assertEqual(name in NAMESPACE_TARGET_GO_ACCEPTS, case["go_ok"])
+                self.assertFalse(case["proxy_ok"])
                 with self.assertRaisesRegex(TaskCredentialError, message):
                     task_credential.verify(
                         case["token"], tuple(self.doc["trusted"]), now=case["now"],

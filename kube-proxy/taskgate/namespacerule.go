@@ -30,7 +30,7 @@ const (
 	detailVerb               = "a resource request with a verb that is not get, list or watch"
 	detailMethod             = "a resource request with a method that is not GET or HEAD"
 	detailNamespace          = "a resource request with another namespace than the task's, or with no namespace"
-	detailPathPart           = "a resource request with no resource, or with an empty part or a dot segment in its path"
+	detailPathPart           = "a resource request with no resource, or with a path that the path check refuses, such as an empty part or a dot segment"
 	detailNamespaceObject    = "a request for the namespace object itself, or for a resource with the name namespaces"
 	detailUpgradeSubresource = "a request for the exec, attach, portforward or proxy subresource"
 
@@ -108,8 +108,8 @@ func refuseNamespaceRequest(message, detail string) error {
 
 // checkNamespaceRequest holds a request to the request rule of a namespace target: row 4
 // of docs/designs/profile-namespace-bound.md, section "The request rule". namespace is the
-// namespace of the task. The function has no caller yet; the gate calls it in a later
-// change.
+// namespace of the task. The gate calls it for a credential whose target has a namespace,
+// after the checks of the credential and of the cluster.
 //
 // A resource request passes only with the verb get, list or watch and with exactly the
 // namespace of the task. So a request with another namespace or with no namespace is
@@ -122,6 +122,8 @@ func refuseNamespaceRequest(message, detail string) error {
 //     namespace. The classifier gives the namespace of the first segments for a path
 //     such as /api/v1/namespaces/<namespace>/pods/../../<other>/secrets. The proxy's
 //     handler refuses such a path before the gate; the rule does not depend on that.
+//     For the same reason the rule gives the decoded path of the request to the
+//     proxy's path check (k8sapiproxy.ValidateURLPath) and refuses what it refuses.
 //   - A request with no API classification, and each request when namespace is empty or
 //     not a namespace name.
 //   - A request with a method that is not GET or HEAD, or with no request. The classifier
@@ -160,7 +162,7 @@ func checkNamespaceRequest(attrs k8sapiproxy.AuthorizeAttributes, namespace stri
 	if info.Namespace != namespace {
 		return refuseNamespaceRequest(message, detailNamespace)
 	}
-	if info.Resource == "" || slices.ContainsFunc(info.Parts, leavesItsPath) {
+	if info.Resource == "" || slices.ContainsFunc(info.Parts, leavesItsPath) || k8sapiproxy.ValidateURLPath(info.Path, "") != nil {
 		return refuseNamespaceRequest(message, detailPathPart)
 	}
 	if strings.EqualFold(info.Resource, namespacesResource) {

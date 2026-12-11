@@ -254,6 +254,10 @@ func verifyScriptCredential(token string, keys []string, now time.Time, task, po
 	switch {
 	case c.Task != task || c.Pod != pod:
 		return fmt.Errorf("the task credential is for task %s on pod %s, not %s on %s", c.Task, c.Pod, task, pod)
+	case c.Target != nil && c.Target.HasNamespace():
+		// docs/designs/profile-namespace-bound.md: a profile with a namespace target
+		// has no scripts, and a script's requests are not held to the namespace.
+		return errors.New("the task credential has a namespace target, and a task with one runs no script")
 	case named == "":
 		return errors.New("the task credential names no script")
 	case named != script:

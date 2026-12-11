@@ -131,6 +131,12 @@ const (
 	maxPodUID      = 64
 	maxTargetField = 128
 
+	// The keys of the target claim that checkTargetKeys reads by name.
+	targetProjectKey   = "project"
+	targetLocationKey  = "location"
+	targetClusterKey   = "cluster"
+	targetNamespaceKey = "namespace"
+
 	// jwtClaimsVersion is the nats.version jwt/v2 writes into every claim it
 	// encodes (its unexported libVersion, 2 for the v2 library). A credential
 	// minted by Mint always carries it; one without it, or with another
@@ -304,28 +310,41 @@ func ValidPublicKey(pub string) bool {
 
 // Target is what a credential-proxy credential confines a task to, the one
 // the dispatcher checked the grant against: a cluster with its project and
-// location, or a project alone (#6667). Those are the only two shapes. A
-// project target is written {"project": ...} with no location or cluster key,
-// and Verify refuses a credential that writes either key empty. Mint refuses
-// a project target for now (row 19: the readers ship a release first).
+// location, a project alone (#6667), or a cluster with one namespace of it
+// (docs/designs/profile-namespace-bound.md). Those are the only three shapes.
+// A project target is written {"project": ...} with no location or cluster
+// key, and Verify refuses a credential that writes either key empty. A
+// namespace target has the three keys of a cluster target and the key
+// namespace, whose value is a DNS label. Mint refuses a project target for
+// now (row 19: the readers ship a release first), and a namespace target
+// for the same reason.
 type Target struct {
-	Project  string `json:"project"`
-	Location string `json:"location,omitempty"`
-	Cluster  string `json:"cluster,omitempty"`
+	Project   string `json:"project"`
+	Location  string `json:"location,omitempty"`
+	Cluster   string `json:"cluster,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // IsCluster reports whether t names a cluster: a location and a cluster
 // beside its project. A consumer that routes to a cluster asks this rather
 // than reading a non-nil Target as one, so a project target reaches no
-// cluster there.
+// cluster there. A namespace target names a cluster too: a consumer that
+// admits a request to that cluster also asks HasNamespace, and holds the
+// request to the namespace.
 func (t Target) IsCluster() bool {
 	return t.Location != "" && t.Cluster != ""
 }
 
 // IsProject reports whether t names a project and no cluster (#6667): no
-// location and no cluster beside its project.
+// location, no cluster and no namespace beside its project.
 func (t Target) IsProject() bool {
-	return t.Project != "" && t.Location == "" && t.Cluster == ""
+	return t.Project != "" && t.Location == "" && t.Cluster == "" && t.Namespace == ""
+}
+
+// HasNamespace reports whether t confines its task to one namespace of its
+// cluster. Verify accepts the key only beside a location and a cluster.
+func (t Target) HasNamespace() bool {
+	return t.Namespace != ""
 }
 
 // Trigger is the unattended trigger that started a task, as the grant the
@@ -398,7 +417,8 @@ type Claims struct {
 	// Target is for AudienceCredentialProxy only, and required there except
 	// on a report credential (ReportOnly), a claims-only one (ClaimsOnly) and
 	// a repository-read one (RepoReadOnly).
-	// It names a cluster or a project alone (#6667); see Target.
+	// It names a cluster, a project alone (#6667), or a cluster with one
+	// namespace of it; see Target.
 	Target *Target
 
 	// Permits is for AudienceCredentialProxy only: each a known Permit, none
@@ -501,6 +521,12 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	// removes this with the gateway's resolution of the shape.
 	if c.Target != nil && c.Target.IsProject() {
 		return "", fmt.Errorf("a project target is not minted yet: the verifiers read it one release before the minter writes it")
+	}
+	// The same for a namespace target (docs/designs/profile-namespace-bound.md,
+	// "Release order and rollback"): the readers come one release before the
+	// dispatcher mints the key.
+	if c.Target != nil && c.Target.HasNamespace() {
+		return "", fmt.Errorf("a namespace target is not minted yet: the verifiers read it one release before the minter writes it")
 	}
 	if c.Expires.IsZero() {
 		return "", fmt.Errorf("a task credential needs an expiry")
@@ -731,9 +757,9 @@ func (c Claims) validate() error {
 		if c.Audience != AudienceCredentialProxy {
 			return fmt.Errorf("a %q task credential may not carry a target; only %q confines one", c.Audience, AudienceCredentialProxy)
 		}
-		// Two shapes (#6667): {project, location, cluster} or {project}. A
-		// target with only one of location and cluster is neither, so both
-		// are checked unless both are empty.
+		// {project} (#6667) has no location and no cluster. Each other shape
+		// has both, so a target with only one of location and cluster is no
+		// shape: both are checked unless the target is a project target.
 		fields := []struct{ name, value string }{{"project", c.Target.Project}}
 		if !c.Target.IsProject() {
 			fields = append(fields, struct{ name, value string }{"location", c.Target.Location}, struct{ name, value string }{"cluster", c.Target.Cluster})
@@ -742,6 +768,13 @@ func (c Claims) validate() error {
 			if !validTargetField(f.value) {
 				return fmt.Errorf("task credential target %s %q is empty, too long or not printable", f.name, f.value)
 			}
+		}
+		// A namespace is one more key of a cluster target, with the label
+		// rule of task, profile, tier and pod. A target with a namespace and
+		// no cluster is not a project target (IsProject), so the loop above
+		// refused its empty location.
+		if c.Target.HasNamespace() && !lib.ValidSubjectToken(c.Target.Namespace) {
+			return fmt.Errorf("task credential target namespace %q is not a DNS-1123 label", c.Target.Namespace)
 		}
 		// A permit is a write grant, and a project task writes nothing but
 		// its report stream, which needs no permit (#7260 row 2). The rule
@@ -972,7 +1005,7 @@ var (
 	topLevelClaims = map[string]bool{"jti": true, "iat": true, "iss": true, "name": true, "sub": true, "aud": true, "exp": true, "nbf": true, "nats": true}
 	natsClaims     = map[string]bool{"type": true, "version": true, "task": true, "profile": true, "tier": true, "pod": true, "pod_uid": true, "target": true, "permits": true, "trigger": true,
 		"requester": true, "interactive": true, "scheduled_run": true, "child_script": true, "repo_read": true}
-	targetClaims       = map[string]bool{"project": true, "location": true, "cluster": true}
+	targetClaims       = map[string]bool{targetProjectKey: true, targetLocationKey: true, targetClusterKey: true, targetNamespaceKey: true}
 	triggerClaims      = map[string]bool{"name": true, "origin": true, "stream": true, "script": true}
 	requesterClaims    = map[string]bool{"backend": true, "subject": true}
 	scheduledRunClaims = map[string]bool{"origin": true, "schedule": true}
@@ -1057,11 +1090,13 @@ func strictValue(dec *json.Decoder, path string) error {
 	return nil
 }
 
-// checkTargetKeys holds the raw target claim to one of its two key sets
-// (#6667): {project, location, cluster} or {project}. Decoding reads an
-// absent key and an empty one alike, so without this a target written
-// {"project": "p", "location": "", "cluster": ""} would read as a project
-// target. Mint writes neither key empty, so one credential has one spelling.
+// checkTargetKeys holds the raw target claim to one of its three key sets:
+// {project, location, cluster}, {project} (#6667), or {project, location,
+// cluster, namespace} (docs/designs/profile-namespace-bound.md). Decoding
+// reads an absent key and an empty one alike, so without this a target
+// written {"project": "p", "location": "", "cluster": ""} would read as a
+// project target, and one with an empty or a null namespace as a cluster
+// target. Mint writes no key empty, so one credential has one spelling.
 // The value checks are validate's.
 func checkTargetKeys(nats map[string]interface{}) error {
 	raw, present := nats["target"]
@@ -1074,16 +1109,23 @@ func checkTargetKeys(nats map[string]interface{}) error {
 		// decodes as no target, as before.
 		return nil
 	}
-	_, hasLocation := t["location"]
-	_, hasCluster := t["cluster"]
-	_, hasProject := t["project"]
+	_, hasLocation := t[targetLocationKey]
+	_, hasCluster := t[targetClusterKey]
+	_, hasNamespace := t[targetNamespaceKey]
+	_, hasProject := t[targetProjectKey]
 	switch {
 	case !hasProject:
 		return fmt.Errorf("task credential target names no project")
 	case hasLocation != hasCluster:
 		return fmt.Errorf("task credential target carries one of location and cluster; a target names both or neither")
+	case hasNamespace && !hasLocation:
+		return fmt.Errorf("task credential target carries a namespace and no cluster; a namespace is a key of a cluster target")
 	case hasLocation:
-		for _, k := range []string{"location", "cluster"} {
+		keys := []string{targetLocationKey, targetClusterKey}
+		if hasNamespace {
+			keys = append(keys, targetNamespaceKey)
+		}
+		for _, k := range keys {
 			if v, _ := t[k].(string); v == "" {
 				return fmt.Errorf("task credential target %s is present but empty", k)
 			}

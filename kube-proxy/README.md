@@ -38,6 +38,10 @@ For a caller the identity map names as a worker, a request is forwarded only whe
 - it names a target cluster, and that target, written `gke_<project>_<location>_<cluster>`, equals
   the cluster the request addresses. A request path with no `/clusters/<id>` prefix is refused: with
   a default cluster it never matches a task's target, without one it is an invalid route;
+- when its target has a namespace, the request is a `get`, `list` or `watch` of a namespaced
+  resource in that namespace, or a `GET` or `HEAD` of an API discovery path (the request rule of a
+  namespace target:
+  [`profile-namespace-bound.md`](../docs/designs/profile-namespace-bound.md#the-request-rule));
 - it is not a read of a pod's `log` subresource in the profile namespace or the platform namespace
   (the log read rule, under Configuration).
 
@@ -227,13 +231,14 @@ above. It lets the map change without restarting the proxy. When it is set:
 
 ## Refusals
 
-A refused request gets `403 Forbidden` with a fixed message. The audit record carries one of three
+A refused request gets `403 Forbidden` with a fixed message. The audit record carries one of four
 reasons in `rejection_reason`, and the cause in `error`:
 
 | Reason                    | Cause                                                                                                                                                                                             |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `caller.task-credential`  | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster; or a former worker a reload of the identity file took out of the map. |
 | `caller.task-target`      | A valid credential for this caller that names a different cluster from the one the request addresses.                                                                                             |
+| `caller.task-namespace`   | A request of a credential with a namespace target that the request rule refuses. Its message names the task's namespace.                                                                          |
 | `caller.profile-log-read` | A read of a pod's `log` subresource in the profile namespace or the platform namespace, or one the gate cannot place.                                                                             |
 
 The credential is never logged. An admitted request logs `task credential admitted` at `INFO` with
