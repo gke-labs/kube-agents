@@ -1262,6 +1262,15 @@ func TestDelegateTargetsCarryTheScriptChildren(t *testing.T) {
 	for i := range many {
 		many[i] = fmt.Sprintf("s%d", i)
 	}
+	// At the cap exactly, the scripts ride and read back.
+	full := DelegateTargets{ScriptChildren: true, Targets: []DelegateTarget{{Name: "helpers", Scripts: many[:DelegateTargetScriptsMax]}}}
+	fullPart, err := DelegateTargetsPart(full)
+	if err != nil {
+		t.Fatalf("%d scripts, the cap: %v", DelegateTargetScriptsMax, err)
+	}
+	if got, ok, err := DelegateTargetsOf([]Part{fullPart}); err != nil || !ok || !reflect.DeepEqual(got, full) {
+		t.Fatalf("%d scripts, the cap, read back %+v ok=%v err=%v", DelegateTargetScriptsMax, got, ok, err)
+	}
 	for name, bad := range map[string]DelegateTargets{
 		"scripts without the advertisement":      {Targets: []DelegateTarget{{Name: "helpers", Scripts: []string{"stall-scan"}}}},
 		"scripts only without the advertisement": {Targets: []DelegateTarget{{Name: "helpers", Scripts: []string{"stall-scan"}, ScriptsOnly: true}}},
