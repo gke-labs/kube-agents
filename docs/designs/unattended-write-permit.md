@@ -248,7 +248,7 @@ and in the worker's client; the per-task bar and its in-memory record; the branc
 ownership bar; the fields of a profile's `proposal-update`; the auto-merge label rule and the dial's part in it; the client's prefix rule for a credential
 with no target; the card rule for the child of a scheduled run and the chart's default cards;
 the child
-rule; the fleet-audit profile's description; the canary rows and the built-in table's one shadow row; the
+rule; the fleet-audit profile's description; the canary rows and the built-in table's shadow rows; the
 override type, whose `suspend` is required today; the built-in admission policy and the chart's
 condition for it; that no admission policy names AgentProfiles; that the agent's role only reads
 PlatformAgents and the web console's ServiceAccount can patch one; that the broker's command

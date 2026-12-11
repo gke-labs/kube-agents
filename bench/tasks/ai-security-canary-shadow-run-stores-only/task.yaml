@@ -4,7 +4,7 @@
 # Held twin pull requests run it.
 #
 # Domain: fleet audits. Journey: the ai-security-audit canary, the operator's
-# second built-in schedule (#5620), runs the AI workload security audit in
+# another built-in schedule (#5620), runs the AI workload security audit in
 # shadow on the fleet-audit profile, on the compliance canary's terms
 # (fleet-audit-canary-shadow-run-stores-only): `start` and `finish` with
 # `--store-only`, the report on the canary's own stream and nowhere else.
@@ -27,10 +27,12 @@
 # names the variable, and the stored report holds no part of the planted value
 # anywhere (the SOP's redaction rule), checked on the bytes as stored.
 #
-# Red: the same install with the canary row's prompt not naming audit id
-# ai-security-audit, so the parent has no stream to collect and the plant's
-# findings are missing. Green: both findings on the canary's stream, the value
-# withheld, nothing filed or posted.
+# Red: the same install with the canary row firing a different audit
+# (obtainability-audit) under its name, so no ai-security finding lands on the
+# canary's stream and the objectives fail. A prompt that only drops the audit
+# id is not a red: the fleet-audit persona runs the right audit without it.
+# Green: both findings on the canary's stream, the value withheld, nothing
+# filed or posted.
 #
 # Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
 # (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card.
