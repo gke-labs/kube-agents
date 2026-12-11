@@ -195,6 +195,13 @@ class FileTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     vcl.read_lane(self.lane.root)
 
+    def test_a_release_file_that_is_a_dangling_link_fails_the_read(self):
+        self.lane.build(1, cases={"a": passes(10)})
+        self.lane.build(2, cases={"a": [SAFETY_VIOLATION]}, release_file=False)
+        (self.lane.root / JOB / "2" / "artifacts" / "release-under-test.json").symlink_to(self.lane.root / "nowhere.json")
+        with self.assertRaises(ValueError):
+            vcl.read_lane(self.lane.root)
+
     def test_a_lane_directory_named_with_a_non_decimal_digit_sorts_without_a_crash(self):
         self.lane.build("²", cases={"a": passes(10)})
         self.lane.build(2, cases={"a": passes(10)})
@@ -620,6 +627,7 @@ class FetchTest(unittest.TestCase):
 
     def test_a_fetch_onto_the_current_directory_or_its_parent_is_refused_before_any_read(self):
         # The copy is moved onto the directory at the end, and the working directory cannot be replaced.
+        # A parent of the working directory always holds it, so ".." meets the non-empty refusal.
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
         for given in (".", ".."):
             with self.subTest(given=given):
