@@ -73,6 +73,9 @@ spec:
         app.kubernetes.io/component: api
         {{- include "kube-agents.labels" . | nindent 8 }}
     spec:
+      {{- with (include "kube-agents.podScheduling" .Values.hindsight.api) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       serviceAccountName: hindsight
       {{- with (include "kube-agents.imagePullSecrets" .) }}
       {{- . | nindent 6 }}
@@ -232,6 +235,9 @@ spec:
         app.kubernetes.io/component: postgresql
         {{- include "kube-agents.labels" . | nindent 8 }}
     spec:
+      {{- with (include "kube-agents.podScheduling" .Values.hindsight.postgresql) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with (include "kube-agents.imagePullSecrets" .) }}
       {{- . | nindent 6 }}
       {{- end }}
