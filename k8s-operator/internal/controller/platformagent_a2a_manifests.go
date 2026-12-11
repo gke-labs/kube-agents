@@ -3115,10 +3115,12 @@ accounts {
       { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console.>", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console-mcp.>", accounts: [ CONSOLE ] }
+      { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
     ]
     imports [
       { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
       { stream: { account: CONSOLE, subject: "chat.console.*.confirm" } }
+      { stream: { account: CONSOLE, subject: "a2a.console.read.>" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
       { stream: { account: APP, subject: "a2a.cap.verify.*" } }
@@ -3139,6 +3141,7 @@ accounts {
     exports [
       { stream: "chat.console.*.in", accounts: [ TRUSTED ] }
       { stream: "chat.console.*.confirm", accounts: [ TRUSTED ] }
+      { stream: "a2a.console.read.>", accounts: [ TRUSTED ] }
     ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -3152,6 +3155,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "chat.console.*.out" } }
       { stream: { account: TRUSTED, subject: "_INBOX.console.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
+      { stream: { account: TRUSTED, subject: "a2a.console.reply.>" } }
     ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountConsole, profiles) + `    ]
