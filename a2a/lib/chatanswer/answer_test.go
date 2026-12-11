@@ -279,10 +279,9 @@ func TestHeldStepTailBoundsAHeldWholeStepLine(t *testing.T) {
 	}
 }
 
-// Both of heldStepTail's caps hold a tail of exactly heldStepTailMax bytes
-// and refuse one byte more: a whole step line, and a step line above a held
-// line that the walk takes into the tail (stepLinesAbove). The open line's
-// cap has its own rows in TestHeldStepTailReleasesALongOpenLine.
+// The whole-step-line cap in heldStepTail and the cap in stepLinesAbove each
+// hold a tail of exactly heldStepTailMax bytes and refuse one byte more. The
+// open line's cap has its own rows in TestHeldStepTailReleasesALongOpenLine.
 func TestHeldStepTailHoldsExactlyTheCap(t *testing.T) {
 	// A whole step line of exactly the cap is held; one byte longer, it is
 	// released.
