@@ -708,6 +708,44 @@ class EveryAgentIdentity(WatchTest):
         self.assertEqual(1, len(drift), drift)
         self.assertIn("`roles/aiplatform.user`", drift[0])
 
+    def test_a_declaration_repointed_while_the_live_annotation_disagrees_is_said(self):
+        policies = {MANAGEMENT: {"bindings": [*read_only_policy()["bindings"], *read_only_policy(OTHER_GSA)["bindings"]]}}
+        self.tick(FakeSandbox(agents=[platform_agent(declared=AGENT_GSA)], annotation=None, policies=policies))
+        lines = self.tick(FakeSandbox(agents=[platform_agent(declared=OTHER_GSA)], annotation=None, policies=policies))
+        self.assertIn(sa_role_watch.ANNOTATION_MISMATCH_NOTE.format(
+            account=f"{NAMESPACE}/{KSA}", live="no account", cr=OTHER_GSA.lower()), lines)
+
+    def test_an_annotation_restored_by_way_of_the_platform_agent_is_said(self):
+        wif = {"audience": "aud", "serviceAccountEmail": FEDERATED_GSA}
+        policies = {MANAGEMENT: {"bindings": [*read_only_policy()["bindings"], *read_only_policy(FEDERATED_GSA)["bindings"]]}}
+        self.tick(FakeSandbox(agents=[platform_agent(wif=wif)], annotation=None, policies=policies))
+        lines = self.tick(FakeSandbox(agents=[platform_agent(wif=wif, declared=AGENT_GSA)], policies=policies))
+        self.assertEqual([sa_role_watch.ANNOTATION_RESTORED_NOTE.format(account=f"{NAMESPACE}/{KSA}", email=AGENT_GSA)], lines)
+
+    def test_a_moved_pool_project_is_said_even_while_the_scope_is_read_in_part(self):
+        team = {"bindings": [binding("roles/container.viewer", POOL_GSA)]}
+        self.scoped(unread=[(fleet_scope_targets.UNRESOLVED_SCOPE_ROW, "unresolved")])
+        self.tick(FakeSandbox(agents=[platform_agent(pool=[(SCOPED, POOL_GSA)])],
+                              policies={MANAGEMENT: read_only_policy(), SCOPED: team, "other-team": {"bindings": []}}))
+        lines = self.tick(FakeSandbox(agents=[platform_agent(pool=[("other-team", POOL_GSA)])],
+                                      policies={MANAGEMENT: read_only_policy(), SCOPED: team, "other-team": {"bindings": []}}))
+        unwatched = [line for line in lines if line.startswith(sa_role_watch.UNWATCHED_PREFIX)]
+        self.assertEqual(1, len(unwatched), lines)
+        self.assertIn(f"`{POOL_GSA}` in project `{SCOPED}`", unwatched[0])
+
+    def test_a_pool_accounts_drift_line_says_it_should_hold_no_role(self):
+        mgmt = read_only_policy()
+        mgmt["bindings"].append(binding("roles/owner", AGENT_GSA))
+        team = {"bindings": [binding("roles/container.viewer", POOL_GSA)]}
+        drift = self.drift(self.tick(FakeSandbox(agents=[platform_agent(pool=[(SCOPED, POOL_GSA)])],
+                                                 policies={MANAGEMENT: mgmt, SCOPED: team})))
+        pool = [line for line in drift if POOL_GSA in line]
+        agent = [line for line in drift if AGENT_GSA in line]
+        self.assertEqual(1, len(pool), drift)
+        self.assertTrue(pool[0].endswith(sa_role_watch.NO_ROLE_DRIFT_ADVICE), pool[0])
+        self.assertNotIn("read-only set", pool[0])
+        self.assertTrue(agent[0].endswith(sa_role_watch.DRIFT_ADVICE), agent[0])
+
 
 class TheBrokerAllowsWhatTheWatchRuns(unittest.TestCase):
     """Every argv the watch sends, put through the broker's own policy: a

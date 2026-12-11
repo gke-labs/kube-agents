@@ -193,6 +193,12 @@ DRIFT_ADVICE = (
     "These are outside the read-only set: anything running on this account can use them without "
     "a pull request. Remove them unless they were granted on purpose."
 )
+# A scoped pool account may hold no project role at all, a read-only one
+# included, so DRIFT_ADVICE's "outside the read-only set" would be false.
+NO_ROLE_DRIFT_ADVICE = (
+    "This account should hold no project role of its own: anything running on it can use these "
+    "without a pull request. Remove them unless they were granted on purpose."
+)
 NO_ANNOTATION_NOTE = (
     f"ℹ️ **{WATCH_NAME}:** the agent's ServiceAccount `{{account}}` carries no "
     f"`{WORKLOAD_IDENTITY_ANNOTATION}` annotation, so the agent container has no Google credential "
@@ -689,13 +695,19 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
     before_mismatch = state.get("annotation_mismatch")
     if declared:
         live = ANNOTATION_INVALID if invalid_live else (annotated or "").lower()
-        mismatch = None if live == declared else (live or ANNOTATION_ABSENT)
+        # Both sides, so a declaration repointed while the live annotation
+        # still disagrees is said too.
+        mismatch = None if live == declared else f"{live or ANNOTATION_ABSENT}{LEDGER_KEY_SEPARATOR}{declared}"
         if mismatch is not None and mismatch != before_mismatch:
             # The invalid value itself stays out of chat: a namespace admin wrote it.
             shown = f"`{annotated}`" if annotated else (ANNOTATION_INVALID_SHOWN if invalid_live else "no account")
             lines.append(ANNOTATION_MISMATCH_NOTE.format(account=account, live=shown, cr=declared))
         elif mismatch is None and before_mismatch is not None:
             lines.append(ANNOTATION_AGREES_NOTE.format(account=account, cr=declared))
+        elif mismatch is None and previous_annotation == ANNOTATION_ABSENT:
+            # The annotation is back, by way of the PlatformAgent, after an
+            # earlier tick said it was absent.
+            lines.append(ANNOTATION_RESTORED_NOTE.format(account=account, email=annotated))
         state["annotation_mismatch"] = mismatch
     else:
         state["annotation_mismatch"] = None
@@ -734,9 +746,10 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
             if email in agent_emails:
                 gone = {role for role in gone if not billing_jobs_role_expected(role, project, billing_job_project)}
             via = " and ".join(watch[email].sources)
+            advice = DRIFT_ADVICE if watch[email].allowed else NO_ROLE_DRIFT_ADVICE
             if added:
                 lines.append(
-                    f"{DRIFT_PREFIX} `{email}` ({via}) holds {code_list(added)} in project `{project}`. {DRIFT_ADVICE}"
+                    f"{DRIFT_PREFIX} `{email}` ({via}) holds {code_list(added)} in project `{project}`. {advice}"
                 )
             if gone:
                 lines.append(f"{CLEARED_PREFIX} `{email}` ({via}) no longer holds {code_list(gone)} in project `{project}`.")
@@ -745,7 +758,7 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
             elif now_held and remind and said_on.get(key) != today:
                 lines.append(
                     f"{DRIFT_PREFIX} `{email}` ({via}) still holds {code_list(now_held)} in project `{project}`. "
-                    f"{DRIFT_ADVICE}"
+                    f"{advice}"
                 )
                 said_on[key] = today
             if now_held:
@@ -760,7 +773,9 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
         email, _, project = key.partition(LEDGER_KEY_SEPARATOR)
         if key in roles or (project in futures and email in emails_for(project)):
             continue
-        if email in emails and not scope_complete:
+        # Only an account checked across the scope can lose a project to a
+        # partial read of it; a pool or Chat account's projects are its own.
+        if email in watch and watch[email].every_base and not scope_complete:
             roles[key] = last
             continue
         lines.append(
