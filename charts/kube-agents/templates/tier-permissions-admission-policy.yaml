@@ -17,9 +17,10 @@
 # could have rules rendered that they couldn't grant themselves. This policy asks for the same
 # thing Kubernetes would: escalate on clusterroles.
 #
-# WHAT IT CHECKS, for a CREATE of a Tier that sets spec.permissions, or an UPDATE that adds, changes
-# or removes them (a tier without permissions keeps the install's default read policy, which can be
-# wider than an explicit set, so a removal can widen what the tier gets):
+# WHAT IT CHECKS, for a CREATE of a Tier that sets spec.permissions, an UPDATE that adds, changes
+# or removes them, or a DELETE of a Tier that has them. A tier without permissions keeps the
+# install's default read policy, which can be wider than an explicit set, so a removal can widen
+# what the tier gets, and deleting a tier then creating it again without them is a removal too:
 #
 #   1. The requester may escalate clusterroles (rbac.authorization.k8s.io), as the API server's
 #      authorizer answers for them. In practice that is a cluster administrator.
@@ -28,7 +29,8 @@
 # the chart's own read and unattended tiers carry none.
 #
 # WHAT IT DOES NOT CHECK. The limits on the rules themselves (read verbs only, no wildcards, no
-# Secrets) are in the Tier CRD's own validation, so they hold with this policy off too. Who may
+# Secrets, no proxy, exec, attach or portforward subresource) are in the Tier CRD's own validation,
+# so they hold with this policy off too. Who may
 # write a Tier at all is RBAC's: no agent role holds a verb on tiers.
 #
 # tier_permissions_policy_envtest_test.go runs this file in a real API server.
@@ -47,18 +49,21 @@ spec:
     resourceRules:
       - apiGroups: ["kubeagents.x-k8s.io"]
         apiVersions: ["*"]
-        operations: ["CREATE", "UPDATE"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["tiers"]
   matchConditions:
-    # Only a write that sets, changes or removes the permissions.
+    # Only a write that sets, changes or removes the permissions. A DELETE of a tier that has them
+    # counts as a removal: deleting it and creating it again without them would otherwise do what
+    # an update may not.
     - name: touches-permissions
       expression: >-
+        request.operation == 'DELETE' ? has(oldObject.spec.permissions) :
         request.operation == 'CREATE' ? has(object.spec.permissions) :
         has(object.spec.permissions) != has(oldObject.spec.permissions) ||
         (has(object.spec.permissions) && oldObject.spec.permissions != object.spec.permissions)
   validations:
     - expression: "authorizer.group('rbac.authorization.k8s.io').resource('clusterroles').check('escalate').allowed()"
-      message: "setting, changing or removing a tier's permissions needs the escalate verb on clusterroles, as writing the role it renders into would"
+      message: "setting, changing or removing a tier's permissions, or deleting a tier that has them, needs the escalate verb on clusterroles, as writing the role it renders into would"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

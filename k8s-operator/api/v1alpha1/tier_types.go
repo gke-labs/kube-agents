@@ -40,7 +40,7 @@ const (
 
 // TierSpec is what a tier lets the tasks that run at it do
 // (docs/designs/spec-profiles-dispatch.md, "Tiers and identity"). A tier's
-// verb set follows from its mode, so a tier can't name a verb of its own and
+// capability verb set follows from its mode, so a tier can't name a capability verb of its own and
 // the vocabulary stays closed.
 //
 // The operator renders the Tiers in the install's namespace into a file the
