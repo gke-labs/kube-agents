@@ -15,6 +15,9 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chat_message as cm
+
+#: The shared label-check fixtures, beside the Go rule (a2a/lib/chattext).
+CHATTEXT_TESTDATA = Path(__file__).resolve().parents[3] / "a2a" / "lib" / "chattext" / "testdata"
 import slack_presenter as sp
 
 #: The Go port's shared cases (a2a/lib/chatanswer), whose expected values are this module's.
@@ -43,7 +46,7 @@ class StandaloneTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 roots.add(node.module.split(".")[0])
         self.assertEqual(
-            roots - {"__future__", "re", "unicodedata", "urllib", "collections", "typing", "chat_notify", "slack_moments", "slack_presenter",
+            roots - {"__future__", "bisect", "re", "unicodedata", "urllib", "collections", "typing", "chat_notify", "slack_moments", "slack_presenter",
                      "slack_status"},
             set(),
         )
@@ -113,6 +116,19 @@ class ButtonTextTest(unittest.TestCase):
         links = cm._links([("\U0001f9d1\u200d\U0001f4bb On-call runbook", "https://example.com/runbook"),
                            ("Pro\u00adcedure", "https://example.com/p")])
         self.assertEqual([l["text"] for l in links], ["\U0001f9d1\U0001f4bb On-call runbook", "Procedure"])
+
+    def test_the_label_host_check_answers_as_the_validator_does(self):
+        # The vector the Go rule and the console page are held to (#9316).
+        cases = json.loads((CHATTEXT_TESTDATA / "label-host-cases.json").read_text())
+        self.assertGreaterEqual(len(cases), 10)
+        for c in cases:
+            with self.subTest(case=c["name"]):
+                self.assertEqual(cm._label_misnames_host(c["label"], c["dest"]), c["misnames"])
+
+    def test_the_ignorable_ranges_are_the_go_rules(self):
+        # chattext.LabelIgnorable's set, which a Go test keeps current in this file.
+        want = json.loads((CHATTEXT_TESTDATA / "label-ignorable-ranges.json").read_text())
+        self.assertEqual([list(r) for r in cm.LABEL_IGNORABLE_RANGES], want)
 
     def test_letters_emoji_and_punctuation_are_kept(self):
         for label in ("Région · Zürich", "🚀 Canary first", "a – b"):
