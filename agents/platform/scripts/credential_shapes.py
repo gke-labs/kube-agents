@@ -87,6 +87,26 @@ class _JwtShape:
     def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
         return self.regex.match(text, pos)
 
+    def end_through_overlap(self, text: str, match: re.Match[str]) -> int:
+        """Where a match's mask ends: past any JWT that starts inside its last part and runs on past it.
+
+        The last part's alphabet takes in an `eyJ` and what follows it up to
+        the next `.`, so a JWT that starts there would otherwise end at the
+        match and keep its later parts. Only the first `eyJ` in the last part
+        is tried: a later one has a shorter first part and the same parts
+        after it, so it fails too. Each step moves the end forward, so this
+        is linear in what it takes.
+        """
+        end, last = match.end(), match
+        while True:
+            at = text.find(_JWT_PREFIX, last.start() + last.group(0).rfind(".") + 1, end)
+            if at == -1:
+                return end
+            joined = self.regex.match(text, at)
+            if joined is None or joined.end() <= end:
+                return end
+            end, last = joined.end(), joined
+
     def subn(self, replacement: Any, text: str) -> tuple[str, int]:
         pieces: list[str] = []
         kept_from = count = 0
@@ -95,8 +115,8 @@ class _JwtShape:
             pieces.append(text[kept_from:match.start()])
             pieces.append(replacement(match) if callable(replacement) else match.expand(replacement))
             count += 1
-            kept_from = match.end()
-            match = self.search(text, max(match.end(), match.start() + 1))
+            kept_from = self.end_through_overlap(text, match)
+            match = self.search(text, max(kept_from, match.start() + 1))
         if not count:
             return text, 0
         pieces.append(text[kept_from:])

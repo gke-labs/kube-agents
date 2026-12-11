@@ -860,6 +860,30 @@ class TestLinearJwt(unittest.TestCase):
                 self.assertTrue(finishes_within(4.0, AuditRedactor._mask_jwts, text), "not linear")
 
 
+class TestJwtOverlap(unittest.TestCase):
+    """A JWT that starts inside an earlier match's last part and runs on past it is masked through to its end."""
+
+    REAL = "eyJ" + "R" * 20 + "." + "P" * 20 + "." + "S" * 20
+    SHORT = "eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-"
+
+    def test_the_later_parts_go_with_the_mask(self):
+        for text in (f"x {self.SHORT}{self.REAL} end", f"x {self.SHORT}{self.SHORT}{self.REAL} end"):
+            with self.subTest(text=text[:20]):
+                self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
+
+    def test_an_eyj_in_the_last_part_that_starts_no_longer_jwt_changes_nothing(self):
+        for text in (f"x {self.SHORT}eyJtail end", "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CCeyJ" + "D" * 12 + " end"):
+            with self.subTest(text=text[:30]):
+                self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
+
+    def test_overlaps_are_read_in_linear_time(self):
+        for text in ((self.SHORT * 200_000) + "end", ("eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ") * 200_000):
+            with self.subTest(text=text[:20]):
+                start = time.perf_counter()
+                AuditRedactor._mask_jwts(text)
+                self.assertLess(time.perf_counter() - start, 8.0)
+
+
 class TestLinearSecretKv(unittest.TestCase):
     """#8467: credential-named key/value pairs are masked as
     `SECRET_KV_PATTERN.sub(_mask_kv_value)` masks them, in time near one scan

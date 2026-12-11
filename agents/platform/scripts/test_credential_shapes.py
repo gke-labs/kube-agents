@@ -776,5 +776,40 @@ class LinearJwtShapeTest(unittest.TestCase):
                 self.assertTrue(finishes_within(8.0, redact, text), "not linear")
 
 
+class JwtOverlapTest(unittest.TestCase):
+    """A JWT that starts inside an earlier match's last part and runs on past it is masked through to its end."""
+
+    REAL = "eyJ" + "R" * 20 + "." + "P" * 20 + "." + "S" * 20
+
+    def _short(self, n):
+        return "eyJ" + "A" * n + "." + "B" * n + ".CC-"
+
+    def test_the_later_parts_go_with_the_mask(self):
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            for text in (f"x {self._short(12)}{self.REAL} end", f"x {self._short(8)}{self.REAL} end"):
+                with self.subTest(redact=redact, text=text[:20]):
+                    self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_chain_of_overlaps_goes_whole(self):
+        text = f"x {self._short(12)}{self._short(12)}{self.REAL} end"
+        self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
+
+    def test_an_eyj_in_the_last_part_that_starts_no_longer_jwt_changes_nothing(self):
+        # The last part holds an `eyJ` that ends where the match does, or
+        # starts no JWT: the match is masked as before.
+        for text in (f"x {self._short(12)}eyJtail end", "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CCeyJ" + "D" * 12 + " end"):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(f"x {cs.REDACTED} end", cs.redact_tool_output_counted(text)[0])
+
+    def test_overlaps_are_read_in_linear_time(self):
+        shape = dict(cs.CREDENTIAL_SHAPES)["a signed JWT"]
+        for text in (
+            ("eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-") * 200_000 + "end",
+            ("eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ") * 200_000,
+        ):
+            with self.subTest(text=text[:20]):
+                self.assertTrue(finishes_within(8.0, shape.subn, cs.REDACTED, text), "not linear")
+
+
 if __name__ == "__main__":
     unittest.main()
