@@ -330,24 +330,36 @@ func childLineFrame(msgID, taskID, text string) ConsoleOutFrame {
 	return ConsoleOutFrame{MessageID: msgID, Text: text, TaskID: taskID, Addressee: "cluster"}
 }
 
-// A delegated child's line, in the shape the gateway sends it, is learned
-// and shown on the turn's step named by its agent (#9238).
-func TestADelegatedChildsLineShowsNamedByItsAgent(t *testing.T) {
+// A delegated child's line, in the shape the gateway sends it (#9238), is
+// learned under the child and readable by its task id, though no turn
+// follows the child.
+func TestADelegatedChildsLineIsLearnedAndReadableByID(t *testing.T) {
 	e := statusEvents(t, "tok")
-	b := &NATSBus{events: e}
-	st := &taskStepState{token: "tok", followedRefs: []TaskRef{{Addressee: "cluster", TaskID: "task-child"}}}
-	root := TaskRef{Addressee: "chat", TaskID: "task-root"}
 	put(e, "tok", childLineFrame("line-c", "task-child", "⏳ submitted…"))
 	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **waiting** — the cluster agent hasn't started on this yet", Edit: true})
-	got := b.statusNoticesLocked(st, root)
-	if len(got) != 1 || got[0] != "cluster: ⏳ **waiting** — the cluster agent hasn't started on this yet" {
-		t.Fatalf("step notices = %q, want the child's line named by its agent", got)
+	if line, _, _ := e.taskStatusAnywhere("task-child"); line != "⏳ **waiting** — the cluster agent hasn't started on this yet" {
+		t.Fatalf("the child's line read by id = %q", line)
 	}
-	// The turn's own task isn't prefixed.
-	st2 := &taskStepState{token: "tok"}
-	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **queued** — again", Edit: true})
-	if got := b.statusNoticesLocked(st2, TaskRef{Addressee: "cluster", TaskID: "task-child"}); len(got) != 1 || got[0] != "⏳ **queued** — again" {
-		t.Fatalf("root notices = %q, want the line unprefixed", got)
+}
+
+// A full log drops a delegated child's line before a turn's own, however
+// recently the turn's was written.
+func TestAChildsLineIsDroppedBeforeATurnsOwn(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-root", Text: "⏳ queued root", Edit: true})
+	for i := range maxStatusLines {
+		id := fmt.Sprintf("task-c%02d", i)
+		put(e, "tok", childLineFrame("line-"+id, id, "⏳ submitted…"))
+	}
+	if line, _, _ := e.taskStatus("tok", "task-root"); line != "⏳ queued root" {
+		t.Fatalf("children's lines pushed out the turn's own: %q", line)
+	}
+	e.mu.Lock()
+	n := len(e.logs["tok"].lines)
+	e.mu.Unlock()
+	if n != maxStatusLines {
+		t.Fatalf("kept %d lines, want %d", n, maxStatusLines)
 	}
 }
 
