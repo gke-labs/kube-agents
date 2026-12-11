@@ -279,6 +279,7 @@ var (
 			{"You cannot read the repository, so read", "Unless the task names the managed repository (then the `version-control` skill reads it), read", 1},
 			{"**You have no GitOps repository to read, and you are not meant to find one.** You hold a read-only view of one cluster — no checkout, no clone, no forge access. Do not go looking for one.", "**You have no GitOps checkout, and you are not meant to go looking for one.** You hold a read-only view of one cluster; the only way to the repository is the `version-control` skill, and only for the repository the task names, or, when it names none, the one managed repository `identity` lists.", 1},
 			{"You work under a strict read-only boundary: no patches applied, no Pull Requests opened, nothing written to the cluster. The fix ships as a Pull Request against the GitOps repository and somebody else opens it —", "You work under a strict read-only boundary on the cluster: no patches applied, nothing written to it. The fix ships as a pull request against the GitOps repository, and somebody else opens it unless the task asks you for that change (`instructions.md` §2) —", 1},
+			{reportingLink, reportingRef, 1},
 		},
 		"gke-stall-detection": {
 			{"`/opt/data/scripts/stall_report.py`", "`scripts/stall_report.py`, in this skill's directory (the base directory the harness gives when it loads the skill),", 1},
@@ -288,30 +289,43 @@ var (
 		},
 		"gke-workload-troubleshooting": {
 			{noGetCredentialsRule, "", 1},
+			{"[`workload-triage-scan`](../workload-triage-scan/SKILL.md)", "the `workload-triage-scan` skill", 1},
+			{reportingLink, reportingRef, 1},
 		},
 		"pod-container-creating": {
 			{noGetCredentialsRule, "", 1},
 			{"you have no GitOps repository, so don't look for one)", "you have no GitOps checkout, so don't look for one unless the task names the repository)", 1},
+			{reportingLink, reportingRef, 1},
 		},
 		"pod-crashloop-oom": {
 			{"search `mcp-developer_knowledge` before a web search", "search the `developer_knowledge` MCP server's tools before a web search", 1},
 			{noGetCredentialsRule, "", 1},
+			{reportingLink, reportingRef, 1},
 		},
 		"pod-pending-scheduling": {
 			{noGetCredentialsRule, "", 1},
+			{reportingLink, reportingRef, 1},
 		},
 		"service-connectivity": {
 			{"block the card as `needs_input`", "stop and report", 1},
 			{noGetCredentialsRule, "", 1},
+			{reportingLink, reportingRef, 2},
 		},
 		"workload-triage-scan": {
 			{"1. Run the scan once.", "1. Run the scan once, from this skill's directory (the base directory the harness gives when it loads the skill), where `scripts/workload_triage.py` is.", 1},
 			{"python3 /opt/data/scripts/workload_triage.py", "python3 scripts/workload_triage.py", 1},
 			{"block the card as `needs_input`", "stop and report", 1},
 			{noGetCredentialsScanRule, "", 1},
+			// Named for load_skill_resource, as reportingRef is (#9029).
+			{"[`references/reporting.md`](references/reporting.md)", "the skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`)", 2},
 		},
 		"workload-triage-scan/references/reporting.md": {
 			{" Read it with `skill_view(name=\"workload-triage-scan\", file_path=\"references/reporting.md\")`.", "", 1},
+		},
+		"gke-workload-scaling": {
+			// Named for load_skill_resource, as reportingRef is (#9029).
+			{"[assets/hpa-example.yaml](assets/hpa-example.yaml)", "`assets/hpa-example.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-scaling`)", 1},
+			{"[assets/vpa-example.yaml](assets/vpa-example.yaml)", "`assets/vpa-example.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-scaling`)", 1},
 		},
 		"gke-workload-security": {
 			{"/opt/data/scripts/audit_cluster.sh", "bash scripts/audit_cluster.sh", 1},
@@ -319,8 +333,17 @@ var (
 			// Written this way while the persona loader read a word-initial @
 			// as an import, a rule since dropped (#8198); the persona keeps it.
 			{"<gsa-name>@<project-id>", "GSA_NAME@PROJECT_ID", 2},
+			// Named for load_skill_resource, as reportingRef is (#9029).
+			{"[assets/default-deny-netpol.yaml](assets/default-deny-netpol.yaml)", "`assets/default-deny-netpol.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-security`)", 1},
+			{"`assets/workload-identity-pod.yaml`.", "`assets/workload-identity-pod.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-security`).", 1},
 		},
 	}
+	// A profile worker reads a relative path against its own directory, not
+	// the skill's (#9029), so a persona skill names each file it links to for
+	// load_skill_resource, the other skill's by its name
+	// (TestTheClusterPersonasFileReferencesResolveOnTheWorker).
+	reportingLink            = "[`workload-triage-scan/references/reporting.md`](../workload-triage-scan/references/reporting.md)"
+	reportingRef             = "the `workload-triage-scan` skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`)"
 	noGetCredentialsRule     = "\n- Do not run `gcloud container clusters get-credentials`. Preflight has pinned the kubeconfig."
 	noGetCredentialsScanRule = "\n- Do not run `gcloud container clusters get-credentials`. Preflight has already pinned the kubeconfig to this cluster."
 	allowedSkillRewrites     = map[string][]skillRewrite{
@@ -406,7 +429,7 @@ If an input is missing or the scope is ambiguous, say what you need in your fina
 You work under a strict read-only boundary on the cluster: no patches applied, and no pull request unless the task asks for that change (` + "`" + `instructions.md` + "`" + ` §2). Report in your final answer.
 
 - A request that gives a report format wins: format the answer exactly as it says. A stall alert raised through the Session KV server's ` + "`" + `controller-stall` + "`" + ` inject arrives as such a request, with the ` + "`" + `What's wrong` + "`" + ` / ` + "`" + `Why` + "`" + ` / ` + "`" + `What to do` + "`" + ` template and, when there is a fix, a ` + "`" + `To authorize:` + "`" + ` line; that shape is what gets the report saved so a reply of "apply" can act on it. Quote the scan's ` + "`" + `stalled resources: <count>` + "`" + ` line in ` + "`" + `Why` + "`" + `.
-- Otherwise, follow the shape in [` + "`" + `workload-triage-scan/references/reporting.md` + "`" + `](../workload-triage-scan/references/reporting.md): which objects are stalled, for how long, on which heuristic, and what each is waiting for (the missing Secret, the unmet condition), grounded in the report rows and the confirming kubectl reads; or the statement that the namespace has no stalled resources. Add YAML creating or correcting the missing reference when one is identifiable.
+- Otherwise, follow the shape in the ` + "`" + `workload-triage-scan` + "`" + ` skill's reporting reference (` + "`" + `load_skill_resource` + "`" + ` with ` + "`" + `skill_name` + "`" + ` ` + "`" + `workload-triage-scan` + "`" + `, ` + "`" + `resource_path` + "`" + ` ` + "`" + `references/reporting.md` + "`" + `): which objects are stalled, for how long, on which heuristic, and what each is waiting for (the missing Secret, the unmet condition), grounded in the report rows and the confirming kubectl reads; or the statement that the namespace has no stalled resources. Add YAML creating or correcting the missing reference when one is identifiable.
 
 `
 )

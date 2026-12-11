@@ -354,6 +354,16 @@ readonly PLATFORM_AGENT_A2A_GATEWAY_CONTAINER="gateway"
 readonly PLATFORM_AGENT_MODE_IGNORED_NOTICE="still sets PLATFORM_AGENT_MODE, which is no longer read: every install runs the A2A stack (the NATS bus and the A2A gateway in front of the agent). You may remove the key."
 # Whether note_ignored_platform_agent_mode_key has spoken this run.
 PLATFORM_AGENT_MODE_IGNORED_NOTED="false"
+# The spec.mode an operator before 0.32.0 reads an absent field as, and the
+# merge patch that stores it (pin_unset_platform_agent_mode).
+readonly PLATFORM_AGENT_MODE_TODAY="today"
+readonly PLATFORM_AGENT_MODE_TODAY_PATCH="{\"spec\":{\"mode\":\"${PLATFORM_AGENT_MODE_TODAY}\"}}"
+# One "<namespace> <name> <spec.mode>" line per PlatformAgent; kubectl prints
+# an absent field as nothing.
+readonly PLATFORM_AGENT_MODE_LIST_JSONPATH='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.spec.mode}{"\n"}{end}'
+# Whether pin_unset_platform_agent_mode has finished this run. upgrade.sh runs
+# it before its apply gate, and apply_crd_upgrades then does not read again.
+PLATFORM_AGENT_MODE_PINNED="false"
 # The Slack app setup page's allowlist section, which says how to find a
 # member ID; refuse_slack_gateway_settings points at it.
 readonly SLACK_ALLOWLIST_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#allowed-users"
@@ -522,8 +532,12 @@ readonly SCOPE_PROBE_DENIED=1
 readonly SCOPE_PROBE_UNDECIDED=2
 # kubectl's answers for a cluster that serves no PlatformAgent type at all, and
 # helm's for a release that does not exist: on a first adoption both mean there
-# is nothing live to protect, not that the read failed.
-readonly KUBECTL_NO_RESOURCE_TYPE_PATTERN="the server doesn't have a resource type|could not find the requested resource"
+# is nothing live to protect, not that the read failed. kubectl's are anchored
+# to the start of its own failure line: when client-go's discovery meets
+# another API group that answers 404, it logs "couldn't get resource list for
+# <group>: the server could not find the requested resource" to the same
+# stderr, whatever became of the read.
+readonly KUBECTL_NO_RESOURCE_TYPE_PATTERN="^(error: the server doesn't have a resource type|Error from server \\(NotFound\\): .*the server could not find the requested resource)"
 readonly HELM_RELEASE_NOT_FOUND_PATTERN="release: not found"
 # gcloud's answer for a cluster that does not exist. Any other describe failure
 # (auth expiry, a 403, a network blip) is a cluster that could not be read.
@@ -3850,6 +3864,57 @@ _scope_check_failed() {
   return 1
 }
 
+# Stores spec.mode "today" on each PlatformAgent that has no spec.mode, before
+# apply_crd_upgrades applies the chart's CRDs. An operator before 0.32.0 reads
+# an absent spec.mode as "today"; the CRD from 0.32.0 on defaults it to "next",
+# and the API server applies a default on every read of a stored object. The
+# new CRD would therefore move that operator onto the A2A stack at its own
+# image tag before this run replaces it, and keep it there if a step after the
+# CRDs fails. The operator from 0.32.0 on moves a stored "today" to "next" on
+# its first pass (k8s-operator mode_migration.go), so a run that completes ends
+# as before. Every namespace, because the CRD is cluster-wide. A stored value is
+# left alone, and under a CRD that defaults the field none reads as empty. No
+# PlatformAgent type served is a first install: nothing to store. A read or a
+# patch that fails returns 1, and apply_crd_upgrades then applies no CRD. Once
+# per run: upgrade.sh calls it before its apply gate, because a failure here
+# has applied none of the new release, and the call in apply_crd_upgrades then
+# returns at once. It answers the chart CRD's default on spec.mode, and goes
+# when that default goes (CrdApplyPinsAnUnsetModeTest checks the pair).
+pin_unset_platform_agent_mode() {
+  local ctx err_file agent_modes namespace name mode
+  [ "$PLATFORM_AGENT_MODE_PINNED" != "true" ] || return 0
+  ctx="$(gke_context_name)"
+  err_file="$(trap - ERR; mktemp)" || return 1
+  # `trap - ERR` for the bash 3.2 reason write_tfvars_from_state gives: a type
+  # that is not served is an answer, not an abort.
+  if ! agent_modes="$(trap - ERR; kubectl --context "$ctx" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
+    get "$PLATFORM_AGENT_CRD_NAME" --all-namespaces -o "jsonpath=${PLATFORM_AGENT_MODE_LIST_JSONPATH}" 2>"$err_file")"; then
+    if grep -qiE "$KUBECTL_NO_RESOURCE_TYPE_PATTERN" "$err_file"; then
+      rm -f "$err_file"
+      PLATFORM_AGENT_MODE_PINNED="true"
+      return 0
+    fi
+    print_error "Could not read spec.mode from the cluster's PlatformAgents, so no CRD was applied: $(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//')"
+    print_info "Fix the read (kubectl --context ${ctx} get ${PLATFORM_AGENT_CRD_NAME} --all-namespaces) and re-run the same command."
+    rm -f "$err_file"
+    return 1
+  fi
+  rm -f "$err_file"
+  while read -r namespace name mode; do
+    if [ -z "$name" ] || [ -n "$mode" ]; then
+      continue
+    fi
+    if ! kubectl --context "$ctx" patch "$PLATFORM_AGENT_CRD_NAME" "$name" -n "$namespace" \
+      --type=merge -p "$PLATFORM_AGENT_MODE_TODAY_PATCH" >/dev/null </dev/null; then
+      print_error "Could not set spec.mode to ${PLATFORM_AGENT_MODE_TODAY} on PlatformAgent ${namespace}/${name}, so no CRD was applied: the new CRD would default the absent field to next, which the operator running now would act on."
+      print_info "Set it, then re-run the same command: kubectl --context ${ctx} patch ${PLATFORM_AGENT_CRD_NAME} ${name} -n ${namespace} --type=merge -p '${PLATFORM_AGENT_MODE_TODAY_PATCH}'"
+      return 1
+    fi
+    print_info "Set spec.mode to ${PLATFORM_AGENT_MODE_TODAY} on PlatformAgent ${namespace}/${name}: it had none, which the operator running now reads as ${PLATFORM_AGENT_MODE_TODAY} and the new CRD would default to next. The operator this run installs moves it to next."
+  done <<<"$agent_modes"
+  PLATFORM_AGENT_MODE_PINNED="true"
+}
+
 # Helm never touches the crds/ directory on upgrade -- that is Helm's own
 # documented behaviour, and the Terraform helm provider inherits it -- so CRD
 # schema changes are applied here first, by every front door that re-applies
@@ -3863,6 +3928,7 @@ _scope_check_failed() {
 # install's own context by name, never the current one. $1 is the checkout.
 apply_crd_upgrades() {
   local repo_dir="${1:?repository directory}"
+  pin_unset_platform_agent_mode || return 1
   print_info "Applying CRD updates from charts/kube-agents/crds..."
   kubectl --context "$(gke_context_name)" apply --server-side --force-conflicts \
     -f "${repo_dir}/charts/kube-agents/crds/" >/dev/null

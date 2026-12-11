@@ -410,3 +410,40 @@ func TestAStorageEntryTakesTheReasonFromAPluginEntry(t *testing.T) {
 		}
 	}
 }
+
+// ManagedClaimEntryDropped ranks above PluginVolumeEntryDropped. A CR volume
+// under a plugin's volume name that also names a managed claim is left out
+// once and reported under both.
+func TestAManagedClaimEntryTakesTheReasonFromAPluginEntry(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{
+		{Name: "plugin-x", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-other-shell-0"}}},
+	}}
+	plugins := []*agentv1alpha1.AgentPlugin{pluginVolumeTestPlugin("x", agent.Name)}
+	pv := attachedPluginVolumes(plugins)
+	if r := volumesDroppedReason(agent, pv); r != managedClaimDroppedReason {
+		t.Errorf("reason = %q, want %q", r, managedClaimDroppedReason)
+	}
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, pv)
+	for _, e := range []string{
+		`spec.deployment.extraVolumes[0] "plugin-x" (claim "data-other-shell-0")`,
+		`spec.deployment.extraVolumes[0] "plugin-x" (volume of AgentPlugin "x")`,
+	} {
+		if !strings.Contains(msg, e) {
+			t.Errorf("message does not name %s: %q", e, msg)
+		}
+	}
+	pod := buildPodTemplateSpec(agent, "h", "h", "h", "h", plugins, renderOptions{imageVolumeSupported: true}).Spec
+	n := 0
+	for _, v := range pod.Volumes {
+		if v.Name == "plugin-x" {
+			n++
+			if v.PersistentVolumeClaim != nil {
+				t.Error("the Pod renders the CR's plugin-x claim volume")
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("the Pod has %d volumes named plugin-x, want the plugin's alone", n)
+	}
+}

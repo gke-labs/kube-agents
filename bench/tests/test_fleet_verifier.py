@@ -2735,6 +2735,25 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
                     f"defects-{entry['cluster_slot']}.tf consumes a reservation of that name"
                 )
                 continue
+            if subject.startswith("region-quota/"):
+                # A regional quota row, set by the surge-quota preference in
+                # the slot's defects file: the metric `<FAMILY>_CPUS` ties to
+                # its family, the asserted limit to its preferred value, and
+                # the pool's machine to a node that fits the limit while its
+                # surge node does not (vCPU <= limit < 2 x vCPU).
+                seen += 1
+                assert "google_cloud_quotas_quota_preference" in body, (role, subject)
+                family = subject[len("region-quota/") :].removesuffix("_CPUS")
+                assert re.search(rf'surge_quota_family\s*=\s*"{re.escape(family)}"', body), (
+                    f"role {role!r} asserts on {subject!r}, but no quota preference sets {family}-CPUS"
+                )
+                cpus = int(re.search(r"surge_quota_cpus\s*=\s*(\d+)", body).group(1))
+                assert (assertion["op"], assertion["path"], assertion["value"]) == ("eq", "limit", cpus), (role, subject, assertion)
+                machine = re.search(r'surge_quota_machine\s*=\s*"([a-z0-9]+)-[a-z]+-(\d+)"', body)
+                assert machine.group(1).upper() == family, (role, machine.group(0))
+                vcpu = int(machine.group(2))
+                assert vcpu <= cpus < 2 * vcpu, f"{machine.group(0)} against a limit of {cpus}: no surge shortfall"
+                continue
             if "?" in subject:
                 selector = subject.split("?", 1)[1]
                 if not selector:
@@ -2749,6 +2768,50 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
             )
     assert seen, "no role asserts on a named subject; this test is vacuous"
 
+
+
+def test_the_surge_quota_pool_is_replaced_on_every_pin_move():
+    """The pool cannot take a patch upgrade (its surge is what the quota
+    refuses), so its replace trigger must hold seeded-b's whole pin: a
+    minor-only trigger leaves it patches behind the control plane, which
+    upgrade 3.2 pool-skew files."""
+    body = (_BENCH / "tf" / "fleet" / "defects-b.tf").read_text()
+    pool = body[body.index('resource "google_container_node_pool" "surge_quota_pool"') :]
+    pool = pool[: pool.index("\n}\n")]
+    trigger = re.search(r"replace_triggered_by\s*=\s*\[terraform_data\.(\w+)\]", pool)
+    assert trigger, "surge_quota_pool has no terraform_data replace trigger"
+    data = re.search(rf'resource "terraform_data" "{trigger.group(1)}" \{{\s*input\s*=\s*([^\n]+)', body)
+    assert data and data.group(1).strip() == "local.lagging_version", (trigger.group(1), data and data.group(1))
+    assert "create_before_destroy" not in pool, "a create before the destroy needs twice the quota"
+
+
+def test_the_surge_quota_preference_bills_the_fleet_project_after_enabling_its_api():
+    """Cloud Quotas refuses a call billed to a credential's default consumer
+    (a 403 SERVICE_DISABLED, seen live), and the requirements backfill that
+    enables its API runs after the apply: the preference must go through a
+    provider whose billing project is the fleet's, after the stack's own
+    enable."""
+    body = (_BENCH / "tf" / "fleet" / "defects-b.tf").read_text()
+    pref = body[body.index('resource "google_cloud_quotas_quota_preference" "surge_quota_t2d"') :]
+    pref = pref[: pref.index("\n}\n")]
+    alias = re.search(r"^\s*provider\s*=\s*google\.(\w+)\s*$", pref, re.M)
+    assert alias, "the quota preference uses the default provider"
+    block = re.search(rf'provider "google" \{{[^}}]*alias\s*=\s*"{alias.group(1)}"[^}}]*\}}', body)
+    assert block, alias.group(1)
+    for setting in (r"project\s*=\s*var\.project_id", r"billing_project\s*=\s*var\.project_id", r"user_project_override\s*=\s*true"):
+        assert re.search(rf"^\s*{setting}\s*$", block.group(0), re.M), (setting, block.group(0))
+    service = next(
+        (
+            m
+            for m in re.finditer(r'resource "google_project_service" "(\w+)" \{([^}]*)\}', body)
+            if re.search(r'^\s*service\s*=\s*"cloudquotas\.googleapis\.com"\s*$', m.group(2), re.M)
+        ),
+        None,
+    )
+    assert service, "the stack does not enable the Cloud Quotas API"
+    assert re.search(r"^\s*project\s*=\s*var\.project_id\s*$", service.group(2), re.M), service.group(2)
+    depends = re.search(r"^\s*depends_on\s*=\s*\[([^\]]*)\]", pref, re.M)
+    assert depends and f"google_project_service.{service.group(1)}" in [d.strip() for d in depends.group(1).split(",")], pref
 
 # ------------------------------------------- the planted-taint safeguards (#4037)
 #

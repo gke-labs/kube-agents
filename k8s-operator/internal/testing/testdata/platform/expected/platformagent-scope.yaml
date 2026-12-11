@@ -3335,7 +3335,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "09d387defd404a16",
+      "version": "96e1f7fba3f69c43",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3473,13 +3473,12 @@ data:
           "account": "TRUSTED",
           "grants": {
             "publish": [
+              "credential.schedule.ask.*",
               "_INBOX.session-revocations.>"
             ],
             "subscribe": [
-              "credential.session.turnend"
-            ],
-            "denyPublish": [
-              ">"
+              "credential.session.turnend",
+              "credential.schedule.reply.>"
             ]
           }
         },
@@ -3506,6 +3505,7 @@ data:
               "chat.incident",
               "credential.session.turnend",
               "credential.session.turnreply.>",
+              "credential.schedule.reply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3554,6 +3554,7 @@ data:
               "a2a.trigger.*.stop",
               "chat.incident.reply.gateway.>",
               "credential.session.turn.*",
+              "credential.schedule.ask.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3607,7 +3608,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 09d387defd404a16
+    kubeagents.x-k8s.io/a2a-authmap-version: 96e1f7fba3f69c43
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4218,6 +4219,7 @@ stringData:
                   "chat.incident",
                   "credential.session.turnend",
                   "credential.session.turnreply.>",
+                  "credential.schedule.reply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4282,6 +4284,7 @@ stringData:
                   "a2a.trigger.*.stop",
                   "chat.incident.reply.gateway.>",
                   "credential.session.turn.*",
+                  "credential.schedule.ask.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
