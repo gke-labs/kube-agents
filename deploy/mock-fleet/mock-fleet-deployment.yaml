@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-fleet
+  namespace: mock-fleet
+  labels:
+    app.kubernetes.io/name: mock-fleet
+    app.kubernetes.io/part-of: kube-agents-mock-fleet
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mock-fleet
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mock-fleet
+        app.kubernetes.io/part-of: kube-agents-mock-fleet
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mock-fleet
+          image: mock-fleet:local
+          imagePullPolicy: IfNotPresent
+          args:
+            - --proxy-addr=:3128
+            - --admin-addr=:8090
+            - --ca-cert-out=/tmp/mock-fleet-ca/ca.crt
+          ports:
+            - name: proxy
+              containerPort: 3128
+              protocol: TCP
+            - name: admin
+              containerPort: 8090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+              ephemeral-storage: 512Mi
+          volumeMounts:
+            - name: ca-out
+              mountPath: /tmp/mock-fleet-ca
+      volumes:
+        - name: ca-out
+          emptyDir:
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-fleet
+  namespace: mock-fleet
+  labels:
+    app.kubernetes.io/name: mock-fleet
+    app.kubernetes.io/part-of: kube-agents-mock-fleet
+spec:
+  selector:
+    app.kubernetes.io/name: mock-fleet
+  ports:
+    - name: proxy
+      port: 3128
+      targetPort: proxy
+    - name: admin
+      port: 8090
+      targetPort: admin

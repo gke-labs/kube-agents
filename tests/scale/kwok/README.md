@@ -2,7 +2,7 @@
 
 A pinned [KWOK](https://kwok.sigs.k8s.io/) cluster of the shape of a large multi-tenant GKE cluster
 (2,000 nodes, 60,000 pods, 500 namespaces, 4,000 Services), seeded with the object shapes of the fake
-API server generator in `k8s-operator/internal/testing/fakeapiserver`, and a baseline of the two stock
+API server generator in `k8s-operator/pkg/fakeapiserver` (re-exported via `k8s-operator/internal/testing/fakeapiserver`), and a baseline of the two stock
 binaries that read a cluster at scale: `k8s-event-watcher` and `k8s-api-proxy`. It is the first step
 of sizing the install for such clusters: measure before anything is sized. The lane measures and
 records; it does not grade. The only gates are "it ran": a seeder request that fails or a Running

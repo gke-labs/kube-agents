@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Unit tests for hack/mock_fleet.py."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import re
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mock_fleet  # noqa: E402
+
+
+class _FakeAdminHandler(http.server.BaseHTTPRequestHandler):
+    state: dict = {}
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def _send(self, code: int, body: dict) -> None:
+        raw = json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        if self.path == "/admin/config":
+            self._send(200, self.state.get("config", {"clusters": 1}))
+            return
+        if self.path == "/admin/stats":
+            self._send(200, {"unmocked_refusals": self.state.get("unmocked_refusals", 0)})
+            return
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        if self.path == "/admin/config":
+            self.state["config"] = body
+            self._send(200, body)
+            return
+        if self.path == "/admin/expire":
+            self.state["expired"] = True
+            self._send(200, {"expired_clusters": 1})
+            return
+        if self.path == "/admin/inject-events":
+            self.state["injected"] = body
+            self._send(200, {"events_injected": body.get("per_cluster", 1)})
+            return
+        self._send(404, {"error": "not found"})
+
+
+class MockFleetRunnerTest(unittest.TestCase):
+    def test_shipped_profiles_load_and_match_fleet_config_schema(self) -> None:
+        config_go = (mock_fleet.REPO_ROOT / "mocks" / "fleet" / "config.go").read_text(
+            encoding="utf-8"
+        )
+        known_json_fields = set(re.findall(r'`json:"([^",]+)', config_go))
+        self.assertIn("pubsub_node_lease_ratio", known_json_fields)
+
+        for name, expected_clusters in [("small", 10), ("medium-250", 250), ("large-2500", 2500)]:
+            prof = mock_fleet.load_profile(name)
+            self.assertEqual(prof.name, name)
+            self.assertEqual(prof.fleet["clusters"], expected_clusters)
+            runtime_cfg = mock_fleet.build_runtime_config(prof, chaos=True)
+            unknown = set(runtime_cfg.keys()) - known_json_fields
+            self.assertEqual(unknown, set(), f"profile {name} has keys unknown to FleetConfig")
+
+    def test_chaos_overlay_sets_throttle_and_pubsub_bytes(self) -> None:
+        prof = mock_fleet.load_profile("small")
+        normal = mock_fleet.build_runtime_config(prof, chaos=False)
+        chaotic = mock_fleet.build_runtime_config(prof, chaos=True)
+        self.assertEqual(normal["throttle_every_n"], 0)
+        self.assertEqual(chaotic["throttle_every_n"], mock_fleet.CHAOS_THROTTLE_EVERY_N)
+        self.assertGreaterEqual(chaotic["pubsub_batch_bytes"], mock_fleet.CHAOS_PUBSUB_BATCH_BYTES)
+
+    def test_two_tier_verdict_enforces_tier1_warns_tier2_and_flags_unmeasured(self) -> None:
+        prof = mock_fleet.load_profile("small")
+        ok = mock_fleet.evaluate_verdict(
+            prof,
+            {
+                "restarts": 0,
+                "unmocked_egress": 0,
+                "watcher_rss_mib": 120.0,
+                "kube_proxy_rss_mib": 90.0,
+                "watcher_sync_seconds": 4.0,
+                "paged_pod_walk_seconds": 1.2,
+            },
+        )
+        self.assertEqual(ok["overall"], "PASS")
+        self.assertEqual(ok["tier2_latency"]["status"], "PASS")
+
+        partial = mock_fleet.evaluate_verdict(prof, {"unmocked_egress": 0})
+        self.assertEqual(partial["overall"], "UNMEASURED")
+        self.assertIn("restarts", partial["tier1_stability"]["unmeasured"])
+        self.assertEqual(partial["tier2_latency"]["status"], "UNMEASURED")
+
+        slow = mock_fleet.evaluate_verdict(
+            prof,
+            {
+                "restarts": 0,
+                "unmocked_egress": 0,
+                "watcher_rss_mib": 120.0,
+                "kube_proxy_rss_mib": 90.0,
+                "watcher_sync_seconds": 30.0,
+                "paged_pod_walk_seconds": 1.0,
+            },
+        )
+        self.assertEqual(slow["overall"], "PASS")
+        self.assertEqual(slow["tier2_latency"]["status"], "WARN")
+
+        broken = mock_fleet.evaluate_verdict(
+            prof,
+            {
+                "restarts": 1,
+                "unmocked_egress": 2,
+                "watcher_rss_mib": 512.0,
+                "kube_proxy_rss_mib": 90.0,
+            },
+        )
+        self.assertEqual(broken["overall"], "FAIL")
+        self.assertEqual(len(broken["tier1_stability"]["failures"]), 3)
+
+        null_metrics = mock_fleet.evaluate_verdict(
+            prof,
+            {
+                "restarts": None,
+                "unmocked_egress": None,
+                "watcher_rss_mib": None,
+                "kube_proxy_rss_mib": None,
+                "watcher_sync_seconds": None,
+                "paged_pod_walk_seconds": None,
+            },
+        )
+        self.assertEqual(null_metrics["overall"], "UNMEASURED")
+        self.assertEqual(null_metrics["tier2_latency"]["status"], "UNMEASURED")
+
+        nan_metrics = mock_fleet.evaluate_verdict(
+            prof,
+            {
+                "restarts": 0,
+                "unmocked_egress": 0,
+                "watcher_rss_mib": float("nan"),
+                "kube_proxy_rss_mib": 90.0,
+                "watcher_sync_seconds": "NaN",
+                "paged_pod_walk_seconds": 1.0,
+            },
+        )
+        self.assertEqual(nan_metrics["overall"], "FAIL")
+        self.assertEqual(nan_metrics["tier2_latency"]["status"], "WARN")
+
+    def test_apply_profile_and_trigger_runtime_chaos(self) -> None:
+        _FakeAdminHandler.state = {"config": {"clusters": 1}, "unmocked_refusals": 0}
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            prof = mock_fleet.load_profile("small")
+            res = mock_fleet.apply_profile_to_admin(url, prof, chaos=True)
+            self.assertEqual(res["applied_config"]["clusters"], 10)
+            self.assertEqual(res["applied_config"]["throttle_every_n"], mock_fleet.CHAOS_THROTTLE_EVERY_N)
+
+            chaos_res = mock_fleet.trigger_runtime_chaos(url, per_cluster=5)
+            self.assertTrue(_FakeAdminHandler.state.get("expired"))
+            self.assertEqual(_FakeAdminHandler.state["injected"]["per_cluster"], 5)
+            self.assertEqual(chaos_res["injected"]["events_injected"], 5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

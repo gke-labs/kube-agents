@@ -248,7 +248,9 @@ PYTHON_TEST_FILES := $(sort \
 	$(wildcard deploy/docker/plugins/*/test_*.py) \
 	$(wildcard deploy/sandbox/test_*.py) \
 	$(wildcard hack/replay-proxy/test_*.py) \
+	$(wildcard hack/test_*.py) \
 	$(wildcard k8s-operator/internal/controller/test_*.py) \
+	$(wildcard mocks/*/test_*.py) \
 	$(wildcard scripts/test_*.py) \
 	$(wildcard tests/integration/test_*.py) \
 	$(wildcard tests/test_*.py) \
@@ -588,7 +590,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy
+GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy mocks/fleet
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
@@ -623,6 +625,8 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 	@echo "==> go test (ghes-proxy)"; cd hack/ghes-proxy && go test ./...
 	@echo "==> go vet (chart-release-size)";  cd hack/chart-release-size && go vet ./...
 	@echo "==> go test (chart-release-size)"; cd hack/chart-release-size && go test ./...
+	@echo "==> go vet (mock-fleet)";  cd mocks/fleet && go vet ./...
+	@echo "==> go test (mock-fleet)"; cd mocks/fleet && go test ./...
 	@echo "==> python (k8s-operator)"; $(MAKE) --no-print-directory -C k8s-operator test-python
 	@echo "==> python (everything else)"; $(MAKE) --no-print-directory test-python
 	@echo "==> conformance"; $(MAKE) --no-print-directory conformance

@@ -219,11 +219,25 @@ var eventShapes = []eventShape{
 	{reason: "SuccessfulCreate", eventType: corev1.EventTypeNormal, component: "replicaset-controller", involvesOwner: true, message: "Created pod: %s", args: argsPod},
 }
 
-// Sizes is how many of each kind a fake cluster holds.
+// Sizes is how many of each kind a fake cluster holds. Zero values for
+// NodePools and Namespaces keep the original defaults (4 pools, 25 namespaces)
+// so callers that only set Nodes, Pods and Events keep byte-identical output.
 type Sizes struct {
-	Nodes  int
-	Pods   int
-	Events int
+	Nodes          int
+	Pods           int
+	Events         int
+	NodePools      int
+	Namespaces     int
+	Services       int
+	Deployments    int
+	ReplicaSets    int
+	StatefulSets   int
+	DaemonSets     int
+	Jobs           int
+	CronJobs       int
+	HPAs           int
+	PDBs           int
+	ResourceQuotas int
 }
 
 // Generator derives a cluster's objects from a seed and an index, so a fake
@@ -304,8 +318,22 @@ func (g *Generator) zone(i int) string {
 	return fmt.Sprintf(zoneFormat, zoneFirstSuffix+rune(i%zoneCount))
 }
 
+func (g *Generator) effectiveNodePoolCount() int {
+	if g.sizes.NodePools > 0 {
+		return g.sizes.NodePools
+	}
+	return nodePoolCount
+}
+
+func (g *Generator) effectiveNamespaceCount() int {
+	if g.sizes.Namespaces > 0 {
+		return g.sizes.Namespaces
+	}
+	return namespaceCount
+}
+
 func (g *Generator) nodePool(i int) string {
-	return fmt.Sprintf(nodePoolFormat, i%nodePoolCount)
+	return fmt.Sprintf(nodePoolFormat, i%g.effectiveNodePoolCount())
 }
 
 // salt is a per-cluster constant for kind, folded into the per-object part
@@ -317,19 +345,22 @@ func (g *Generator) salt(kind string) uint64 { return g.hash(kind, 0, hashFieldS
 // hash, and the index folded with the cluster's salt, distinct for every
 // Node of a cluster under 65,536.
 func (g *Generator) NodeName(i int) string {
-	return fmt.Sprintf(nodeNameFormat, g.nodePool(i), low32(g.hash(hashKindNode, i%nodePoolCount, hashFieldName)), low16(index(i))^low16(g.salt(hashKindNode)))
+	pools := g.effectiveNodePoolCount()
+	return fmt.Sprintf(nodeNameFormat, g.nodePool(i), low32(g.hash(hashKindNode, i%pools, hashFieldName)), low16(index(i))^low16(g.salt(hashKindNode)))
 }
 
 func (g *Generator) namespace(i int) string {
-	return fmt.Sprintf(namespaceFormat, i%namespaceCount)
+	return fmt.Sprintf(namespaceFormat, i%g.effectiveNamespaceCount())
 }
 
 func (g *Generator) workload(i int) string {
-	return fmt.Sprintf(workloadFormat, workloadPrefix, (i/namespaceCount)%workloadsPerNamespace)
+	nsCount := g.effectiveNamespaceCount()
+	return fmt.Sprintf(workloadFormat, workloadPrefix, (i/nsCount)%workloadsPerNamespace)
 }
 
 func (g *Generator) replicaSet(i int) (name string, uid types.UID) {
-	index := i % (namespaceCount * workloadsPerNamespace)
+	nsCount := g.effectiveNamespaceCount()
+	index := i % (nsCount * workloadsPerNamespace)
 	hash := strconv.FormatUint(g.hash(hashKindReplicaSet, index, hashFieldTemplate), hashBase)
 	if len(hash) > podTemplateHashLength {
 		hash = hash[:podTemplateHashLength]
