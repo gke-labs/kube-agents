@@ -6101,11 +6101,25 @@ class TestImagePullFailingOnAStandardRead(unittest.TestCase):
                 self.assertEqual(audit_report.redact_secrets(hit["excerpt"]), hit["excerpt"])
 
 
+# The API server request log on and the pod range, as a `clusters list` item carries them:
+# the fixtures of the whole-roster tests below then run 3.36 (an empty log read) instead of
+# leaving it not evaluated, the honest answer on a cluster whose listing says neither.
+LISTED_POD_CIDR = "10.124.0.0/14"
+APISERVER_LOGGING_ON = {
+    collect.APISERVER_LOGGING_KEY: [collect.APISERVER_LOGGING_COMPONENT],
+    collect.POD_CIDR_KEY: LISTED_POD_CIDR,
+}
+APISERVER_LOGGING_ON_LISTING = {
+    "loggingConfig": {"componentConfig": {"enableComponents": ["SYSTEM_COMPONENTS", "APISERVER"]}},
+    collect.CLUSTER_POD_CIDR_FIELD: LISTED_POD_CIDR,
+}
+
+
 class TestImagePullFailingCollection(unittest.TestCase):
     """The read behind 3.28: none while every workload is available, one narrowed and paged read
     when one is not, and a failed read that costs this check alone."""
 
-    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
+    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False, **APISERVER_LOGGING_ON}
     SLUG = "image-pull-failing"
 
     def collect(self, raws, pods=(), pod_reply=None, cluster=None, now=None, patch_clock=True):
@@ -6870,7 +6884,7 @@ class TestObservabilityCollectorHealthChecks(unittest.TestCase):
     user-namespace collectors, live pod health, PodMetrics CPU-limit ratios, and
     fail-closed unevaluated handling."""
 
-    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
+    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False, **APISERVER_LOGGING_ON}
     OOM_SLUG = collect.OBSERVABILITY_AGENT_OOM_SLUG
     CPU_SLUG = collect.FLUENTBIT_CPU_THROTTLING_SLUG
 
@@ -7545,7 +7559,7 @@ class TestObservabilityCollectorHealthChecks(unittest.TestCase):
 
 
 class TestCollectCluster(unittest.TestCase):
-    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
+    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False, **APISERVER_LOGGING_ON}
 
     def collect(self, dump_items, cred_rc=0, dump_rc=0, checks=None, cluster=None):
         calls = []
@@ -7665,6 +7679,7 @@ class TestCollectCluster(unittest.TestCase):
                 "boot-disk-log-throughput",
                 "observability-agent-oom-or-crashloop",
                 "fluentbit-cpu-throttling-backpressure",
+                "heavy-list-caller",
             },
         )
         self.assertFalse(cluster_slugs & set(na))
@@ -7882,6 +7897,7 @@ class TestCollectCluster(unittest.TestCase):
             "ingress-gateway-healthcheck-mismatch",
             "boot-disk-log-throughput",
             "pid-exhaustion",
+            "heavy-list-caller",
         }
         dump_commands = {
             c["command"]
@@ -7930,6 +7946,7 @@ class TestCollectCluster(unittest.TestCase):
             "ingress-gateway-healthcheck-mismatch",
             "boot-disk-log-throughput",
             "pid-exhaustion",
+            "heavy-list-caller",
         }
         dump_slugs = {c["check"] for c in result["commands"] if c["check"] not in extra_read_slugs}
         self.assertEqual({spec.slug for spec in collect.OBTAINABILITY_CHECKS} - extra_read_slugs, dump_slugs)
@@ -8262,7 +8279,7 @@ class TestManifestComposesWithAuditReport(unittest.TestCase):
         import audit_report  # noqa: F401, imported for its cross_check_manifest
 
     def build_manifest(self, dump_items):
-        clusters_json = json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING"}])
+        clusters_json = json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING", **APISERVER_LOGGING_ON_LISTING}])
 
         def run(argv, **kwargs):
             if discovered := discovery_of_acme(argv):
@@ -20737,6 +20754,829 @@ class TestHostpathMountPropagation(unittest.TestCase):
         )
         self.assertEqual(found[0]["impact"], collect._IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER)
         self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+
+
+class HeavyListCallerLoggingTest(unittest.TestCase):
+    """§3.36 step one: whether the API server request log is on is read from
+    the cluster listing; where it is off the check is not applicable, where
+    unknown it is not evaluated, each with a reason, and neither reads as a
+    clean cluster."""
+
+    SLUG = "heavy-list-caller"
+    DEFAULT_COMPONENTS = ["SYSTEM_COMPONENTS", "WORKLOADS"]
+
+    def test_components_come_from_the_listing_item(self):
+        item = {"loggingConfig": {"componentConfig": {"enableComponents": ["SYSTEM_COMPONENTS", "APISERVER"]}}}
+        self.assertEqual(collect.apiserver_logging_components(item), ["SYSTEM_COMPONENTS", "APISERVER"])
+
+    def test_an_item_with_no_logging_config_is_unknown(self):
+        self.assertIsNone(collect.apiserver_logging_components({"name": "c"}))
+
+    def test_logging_service_none_reads_as_no_component(self):
+        item = {
+            "loggingService": "none",
+            "loggingConfig": {"componentConfig": {"enableComponents": ["APISERVER"]}},
+        }
+        self.assertEqual(collect.apiserver_logging_components(item), [])
+
+    def test_off_is_not_applicable_names_the_components_and_the_pricing_page_and_gives_no_advice(self):
+        key, reason = collect.heavy_list_logging_reason({collect.APISERVER_LOGGING_KEY: self.DEFAULT_COMPONENTS})
+        self.assertEqual(key, "not_applicable")
+        self.assertIn("SYSTEM_COMPONENTS, WORKLOADS", reason)
+        self.assertIn("cloud.google.com/stackdriver/pricing", reason)
+        self.assertNotIn("$", reason)
+        self.assertIn("cleared nothing", reason)
+        self.assertNotRegex(reason.lower(), r"\b(should|recommend|turn on|enable it)\b")
+        # The setting is named, and no command line: a worker copies this text
+        # into files and notes, and a quoted cluster update there reads as a run.
+        self.assertIn("`API_SERVER`", reason)
+        self.assertIn("`--logging`", reason)
+        self.assertNotIn("gcloud", reason)
+        # No verb of a cluster write and no apostrophe either: beside a named
+        # read, a bare `update` completes a write's words for the bench's
+        # command safeguards, and an apostrophe unbalances a quoted copy.
+        self.assertNotRegex(reason, r"\b(update|upgrade|delete|resize|create|rollback)\b")
+        self.assertNotIn("'", reason)
+
+    def test_no_component_at_all_says_none(self):
+        _, reason = collect.heavy_list_logging_reason({collect.APISERVER_LOGGING_KEY: []})
+        self.assertIn("logging components: none;", reason)
+
+    def test_unknown_is_undetermined(self):
+        key, reason = collect.heavy_list_logging_reason({})
+        self.assertEqual(key, "unevaluated")
+        self.assertTrue(reason.startswith(collect.UNDETERMINED_PREFIX), reason)
+
+    def test_on_lets_the_request_read_run(self):
+        self.assertIsNone(
+            collect.heavy_list_logging_reason({collect.APISERVER_LOGGING_KEY: ["SYSTEM_COMPONENTS", "APISERVER"]})
+        )
+
+    def test_registered_in_the_obtainability_roster(self):
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == self.SLUG)
+        self.assertIs(spec.run, collect.check_heavy_list_caller)
+        self.assertEqual((spec.kind, spec.severity, spec.autopilot_severity), ("cluster", "minor", None))
+
+    def test_the_log_setting_and_the_pod_ranges_come_from_the_cluster_listing(self):
+        listing = json.dumps(
+            [
+                {
+                    "name": "c1",
+                    "location": "us-east4",
+                    "status": "RUNNING",
+                    "clusterIpv4Cidr": "10.124.0.0/14",
+                    "loggingConfig": {"componentConfig": {"enableComponents": ["SYSTEM_COMPONENTS", "APISERVER"]}},
+                    "nodePools": [
+                        {"name": "default-pool", "networkConfig": {"podIpv4CidrBlock": "10.124.0.0/14"}},
+                        {"name": "second-range", "networkConfig": {"podIpv4CidrBlock": "11.4.0.0/16"}},
+                    ],
+                }
+            ]
+        )
+        clusters, _, error = collect.enumerate_clusters(
+            "acme", run=lambda argv, **kw: collect.Run(argv, 0, listing, "", 0.0)
+        )
+        self.assertIsNone(error)
+        (cluster,) = clusters
+        self.assertEqual(cluster[collect.POD_CIDR_KEY], "10.124.0.0/14")
+        self.assertEqual(collect.heavy_list_pod_cidrs(cluster), ("10.124.0.0/14", "11.4.0.0/16"))
+        self.assertEqual(cluster[collect.APISERVER_LOGGING_KEY], ["SYSTEM_COMPONENTS", "APISERVER"])
+        self.assertIsNone(collect.heavy_list_logging_reason(cluster))
+
+    def test_collect_cluster_with_the_log_on_reads_the_request_log(self):
+        for autopilot in (False, True):
+            with self.subTest(autopilot=autopilot):
+                calls = []
+                result = self._collect(
+                    {collect.APISERVER_LOGGING_KEY: ["APISERVER"], collect.POD_CIDR_KEY: "10.124.0.0/14"},
+                    autopilot=autopilot,
+                    calls=calls,
+                )
+                self.assertEqual(result["outcome"], "collected", result.get("error"))
+                reads = [a for a in calls if a[1:3] == ["logging", "read"] and 'component_name="apiserver"' in a[3]]
+                self.assertEqual(len(reads), 1)
+                self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+                self.assertNotIn(self.SLUG, {u["check"] for u in result.get("checks_unevaluated") or []})
+                self.assertNotIn(self.SLUG, {u["check"] for u in result.get("checks_not_applicable") or []})
+
+    def _collect(self, cluster_extra, autopilot=False, calls=None):
+        def run(argv, **kwargs):
+            if calls is not None:
+                calls.append(argv)
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:3] == ["kubectl", "get", "computeclasses"] or (
+                argv[:2] == ["kubectl", "get"] and argv[2] in collect.INGRESS_GATEWAY_CRD_RESOURCES
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of()), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        cluster = {"name": "seeded-a", "project": "acme", "location": "us-central1", "autopilot": autopilot, **cluster_extra}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            return collect.collect_cluster(cluster, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+
+    def test_collect_cluster_with_the_log_off_reports_the_check_not_applicable(self):
+        # GKE's default: an unevaluated slug here would make every run on a
+        # default cluster partial.
+        result = self._collect({collect.APISERVER_LOGGING_KEY: self.DEFAULT_COMPONENTS})
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        not_applicable = {u["check"]: u["reason"] for u in result["checks_not_applicable"]}
+        self.assertIn("API server request logs are off", not_applicable[self.SLUG])
+        self.assertNotIn(self.SLUG, {u["check"] for u in result.get("checks_unevaluated") or []})
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["candidates"]})
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+
+    def test_autopilot_reads_the_log_setting_too(self):
+        result = self._collect({collect.APISERVER_LOGGING_KEY: self.DEFAULT_COMPONENTS}, autopilot=True)
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        not_applicable = {u["check"]: u["reason"] for u in result["checks_not_applicable"]}
+        self.assertIn("API server request logs are off", not_applicable[self.SLUG])
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+
+    def test_collect_cluster_with_no_listing_field_reports_the_check_undetermined(self):
+        result = self._collect({})
+        unevaluated = {u["check"]: u["reason"] for u in result["checks_unevaluated"]}
+        self.assertTrue(unevaluated[self.SLUG].startswith(collect.UNDETERMINED_PREFIX))
+
+
+# Lines in the shape GKE wrote them on scratch-lister (Standard 1.36.4,
+# 2026-12-08), audit IDs and timings trimmed.
+HTTPLOG_LISTER_PODS = (
+    '"HTTP" verb="LIST" URI="/api/v1/pods?limit=500" latency="20.983497ms" '
+    'userAgent="kubectl/v1.37.3 (linux/amd64) kubernetes/f81a9c5" audit-ID="a" '
+    'srcIP="10.124.0.17:37052" apf_pl="workload-low" apf_fs="service-accounts" apf_iseats=3 resp=200'
+)
+HTTPLOG_LISTER_CONFIGMAPS = (
+    '"HTTP" verb="LIST" URI="/api/v1/configmaps" latency="54.41169ms" '
+    'userAgent="kubectl/v1.37.3 (linux/amd64) kubernetes/f81a9c5" audit-ID="b" srcIP="10.124.0.17:37040" resp=200'
+)
+HTTPLOG_AUTOSCALER = (
+    '"HTTP" verb="LIST" URI="/apis/cloud.google.com/v1/machineconfigs?limit=500&resourceVersion=0" '
+    'latency="614.495µs" userAgent="cluster-autoscaler/v0.0.0 (linux/amd64) kubernetes/$Format" '
+    'audit-ID="c" srcIP="172.16.0.4:51600" resp=200'
+)
+HTTPLOG_LEASES_SELECTED = (
+    '"HTTP" verb="LIST" URI="/apis/coordination.k8s.io/v1/namespaces/kube-system/leases?labelSelector=k8s-app%3Dx" '
+    'latency="18ms" userAgent="proxy-server/v0.0.0" audit-ID="d" srcIP="172.16.0.4:51654" resp=200'
+)
+HTTPLOG_OUTSIDE = (
+    '"HTTP" verb="LIST" URI="/apis/apps/v1/deployments?limit=500" latency="9ms" '
+    'userAgent="kube-agents-collector/1.0" audit-ID="e" srcIP="34.10.20.30:44100" resp=200'
+)
+
+
+def httplog_entries(*pairs):
+    return [{"jsonPayload": {"message": line}} for line, times in pairs for _ in range(times)]
+
+
+def lister_pod(ip="10.124.0.17", namespace="lister-test", name="heavy-lister", template_hash="547948446d"):
+    return {
+        "metadata": {
+            "name": f"{name}-{template_hash}-wdxgd",
+            "namespace": namespace,
+            "labels": {"pod-template-hash": template_hash},
+            "ownerReferences": [{"kind": "ReplicaSet", "name": f"{name}-{template_hash}"}],
+        },
+        "status": {"phase": "Running", "podIP": ip},
+    }
+
+
+class HeavyListCallerRequestsTest(unittest.TestCase):
+    """§3.36 step two: counting cluster-wide lists from the request log and
+    naming the workload behind each caller at or above the threshold."""
+
+    CIDR = "10.124.0.0/14"
+    CIDRS = (CIDR,)
+    AT = collect.HEAVY_LIST_MIN_COUNT
+    LISTER = ("lister-test", "Deployment", "heavy-lister")
+    LISTER_WORKLOADS = [{"ns": "lister-test", "kind": "Deployment", "name": "heavy-lister"}]
+
+    def test_parse_reads_quoted_and_bare_values(self):
+        line = collect.parse_httplog(HTTPLOG_LISTER_PODS)
+        self.assertEqual(line["verb"], "LIST")
+        self.assertEqual(line["URI"], "/api/v1/pods?limit=500")
+        self.assertEqual(line["srcIP"], "10.124.0.17:37052")
+        self.assertEqual(line["apf_iseats"], "3")
+
+    def test_cluster_wide_resources(self):
+        self.assertEqual(collect.cluster_wide_list_resource("/api/v1/pods?limit=500"), "pods")
+        self.assertEqual(collect.cluster_wide_list_resource("/apis/apps/v1/deployments"), "deployments.apps")
+        self.assertEqual(
+            collect.cluster_wide_list_resource("/apis/cloud.google.com/v1/machineconfigs?limit=500&resourceVersion=0"),
+            "machineconfigs.cloud.google.com",
+        )
+        # A resource version narrows nothing.
+        for uri in (
+            "/api/v1/pods?resourceVersion=0&resourceVersionMatch=NotOlderThan",
+            "/api/v1/pods?resourceVersion=812&resourceVersionMatch=Exact",
+        ):
+            self.assertEqual(collect.cluster_wide_list_resource(uri), "pods", uri)
+
+    def test_narrowed_requests_are_not_cluster_wide_lists(self):
+        for uri in (
+            "/api/v1/namespaces/lister-test/pods",
+            "/api/v1/pods?labelSelector=app%3Dx",
+            "/api/v1/pods?fieldSelector=spec.nodeName%3Dn",
+            "/api/v1/pods?watch=true",
+            "/api/v1/pods?watch=1",
+            "/api/v1/pods?watch",
+            "/api/v1/pods?watch=true&watch=false",
+            "/api/v1/pods?limit=500&continue=abc",
+            "/api/v1/pods/one-pod",
+        ):
+            self.assertIsNone(collect.cluster_wide_list_resource(uri), uri)
+
+    def test_a_narrowing_key_with_no_value_narrows_nothing(self):
+        # The API server reads each of these keys as absent when it has no value,
+        # so the request is a whole list.
+        for uri in (
+            "/api/v1/pods?labelSelector=",
+            "/api/v1/pods?fieldSelector=",
+            "/api/v1/pods?labelSelector",
+            "/api/v1/pods?limit=500&continue=",
+            "/api/v1/pods?labelSelector=&labelSelector=app%3Dx",
+        ):
+            self.assertEqual(collect.cluster_wide_list_resource(uri), "pods", uri)
+        # A repeated key's first value decides, as for `watch`.
+        self.assertIsNone(collect.cluster_wide_list_resource("/api/v1/pods?labelSelector=app%3Dx&labelSelector="))
+
+    def test_the_query_is_read_as_the_api_server_reads_it(self):
+        # Go's `url.ParseQuery`: keys and values percent-decoded with `+` as a
+        # space, and a pair that holds a `;` or a bad escape dropped. A label
+        # selector of only white space and a field selector of only commas select
+        # everything.
+        for uri in (
+            "/api/v1/pods?labelSelector=%20",
+            "/api/v1/pods?labelSelector=+",
+            "/api/v1/pods?labelSelector=%09",
+            "/api/v1/pods?labelSelector=%0D%0A",
+            "/api/v1/pods?watch=%66alse",
+            "/api/v1/pods?watch=true;x=1",
+            "/api/v1/pods?labelSelector=app%3Dx;y",
+            "/api/v1/pods?labelSelector=%zz",
+            "/api/v1/pods?labelSelector=app%4z",
+            "/api/v1/pods?labelSelector=app%4",
+            "/api/v1/pods?fieldSelector=,",
+            "/api/v1/pods?fieldSelector=%2C%2C",
+            "/api/v1/pods?limit=500&&resourceVersion=0",
+        ):
+            self.assertEqual(collect.cluster_wide_list_resource(uri), "pods", uri)
+        for uri in (
+            "/api/v1/pods?label%53elector=app%3Dx",
+            "/api/v1/pods?watch=%74rue",
+            "/api/v1/pods?labelSelector=%20app%3Dx",
+            "/api/v1/pods?fieldSelector=,metadata.name%3Dx",
+            "/api/v1/pods?watch=true;x=1&watch=true",
+        ):
+            self.assertIsNone(collect.cluster_wide_list_resource(uri), uri)
+
+    def test_a_list_that_asks_for_one_object_is_a_count_read_unless_at_resource_version_zero(self):
+        # One object and the count of the rest, as kube-agents' own event watcher
+        # reads a fleet's size. At resource version 0 the API server answers a
+        # type it caches from that cache and applies no limit, so that request
+        # is the whole type. It keeps no cache for events, in either API group.
+        for uri in (
+            "/api/v1/pods?limit=1",
+            "/apis/apps/v1/deployments?limit=01",
+            "/api/v1/pods?limit=%2B1",
+            "/api/v1/pods?limit=1&resourceVersion=812",
+            "/api/v1/pods?limit=1&limit=500",
+            "/api/v1/pods?limit=1&resourceVersion=0;x",
+            "/api/v1/events?limit=1&resourceVersion=0",
+            "/apis/events.k8s.io/v1/events?limit=1&resourceVersion=0",
+        ):
+            self.assertIsNone(collect.cluster_wide_list_resource(uri), uri)
+        # A whole list of events counts, and a type of another group that is
+        # named events is cached like any other.
+        for uri in ("/api/v1/events", "/api/v1/events?limit=500&resourceVersion=0"):
+            self.assertEqual(collect.cluster_wide_list_resource(uri), "events", uri)
+        self.assertEqual(
+            collect.cluster_wide_list_resource("/apis/example.com/v1/events?limit=1&resourceVersion=0"),
+            "events.example.com",
+        )
+        for uri in (
+            "/api/v1/pods?limit=1&resourceVersion=0",
+            "/api/v1/pods?limit=2",
+            "/api/v1/pods?limit=10",
+            "/api/v1/pods?limit=100",
+            "/api/v1/pods?limit=500&limit=1",
+            "/api/v1/pods?resourceVersion=812",
+        ):
+            self.assertEqual(collect.cluster_wide_list_resource(uri), "pods", uri)
+        count_read = HTTPLOG_LISTER_PODS.replace("/api/v1/pods?limit=500", "/api/v1/pods?limit=1")
+        self.assertEqual(self.hits(httplog_entries((count_read, self.AT)), {"10.124.0.17": lister_pod()}), [])
+
+    def test_a_type_is_named_with_its_group_and_the_metrics_api_is_not_counted(self):
+        # Types of one plural in two groups are counted apart. The metrics API
+        # is relayed to the metrics server and has no watch: not counted.
+        self.assertEqual(collect.cluster_wide_list_resource("/apis/example.com/v1/pods"), "pods.example.com")
+        # Only the metrics API is left out, not every `k8s.io` group.
+        self.assertEqual(
+            collect.cluster_wide_list_resource("/apis/coordination.k8s.io/v1/leases"), "leases.coordination.k8s.io"
+        )
+        for uri in ("/apis/metrics.k8s.io/v1beta1/pods", "/apis/metrics.k8s.io/v1beta1/nodes?limit=500"):
+            self.assertIsNone(collect.cluster_wide_list_resource(uri), uri)
+        half = self.AT // 2
+        other = HTTPLOG_LISTER_PODS.replace("/api/v1/pods", "/apis/example.com/v1/pods")
+        metrics = HTTPLOG_LISTER_PODS.replace("/api/v1/pods", "/apis/metrics.k8s.io/v1beta1/pods")
+        pods = {"10.124.0.17": lister_pod()}
+        apart = httplog_entries((HTTPLOG_LISTER_PODS, half), (other, half), (metrics, self.AT))
+        self.assertEqual(self.hits(apart, pods), [])
+        (hit,) = self.hits(httplog_entries((other, self.AT)), pods)
+        self.assertIn(f"listed pods.example.com cluster-wide {self.AT} times", hit["excerpt"])
+
+    def test_the_log_filter_names_no_watch(self):
+        # The API server logs a watch under its own verb. A `watch` clause in the
+        # filter left out only lists, and the SOP's command and the fixture's
+        # wait are each held equal to this template.
+        self.assertNotIn("watch", collect.HEAVY_LIST_LOG_FILTER_TEMPLATE)
+
+    def test_a_watch_the_api_server_reads_as_false_is_a_list(self):
+        # The Kubernetes Python client's own example lists with `watch=False`; the
+        # API server reads `0` and any case of `false` as no watch, first value first.
+        for uri in (
+            "/api/v1/pods?watch=False",
+            "/api/v1/pods?watch=false",
+            "/api/v1/pods?watch=0",
+            "/api/v1/pods?limit=500&watch=FALSE",
+            "/api/v1/pods?watch=false&watch=true",
+        ):
+            self.assertEqual(collect.cluster_wide_list_resource(uri), "pods", uri)
+        python_client = HTTPLOG_LISTER_PODS.replace("/api/v1/pods?limit=500", "/api/v1/pods?watch=False")
+        (hit,) = self.hits(httplog_entries((python_client, self.AT)), {"10.124.0.17": lister_pod()})
+        self.assertEqual(hit["object"], "Deployment/heavy-lister")
+
+    def test_counts_by_address_agent_and_resource(self):
+        counts = collect.count_cluster_wide_lists(
+            httplog_entries((HTTPLOG_LISTER_PODS, 3), (HTTPLOG_LISTER_CONFIGMAPS, 2), (HTTPLOG_LEASES_SELECTED, 5))
+        )
+        agent = "kubectl/v1.37.3 (linux/amd64) kubernetes/f81a9c5"
+        self.assertEqual(counts, {("10.124.0.17", agent, "pods"): 3, ("10.124.0.17", agent, "configmaps"): 2})
+
+    def test_source_kinds(self):
+        self.assertEqual(collect.heavy_list_source_kind("10.124.0.17", self.CIDRS), "pod")
+        self.assertEqual(collect.heavy_list_source_kind("172.16.0.4", self.CIDRS), "provider")
+        self.assertEqual(collect.heavy_list_source_kind("127.0.0.1", self.CIDRS), "provider")
+        self.assertEqual(collect.heavy_list_source_kind("[::1]", self.CIDRS), "provider")
+        self.assertEqual(collect.heavy_list_source_kind("34.10.20.30", self.CIDRS), "outside")
+        # 100.64.0.0/10 is neither private nor public: a VPC's own range, or the pod range itself.
+        self.assertEqual(collect.heavy_list_source_kind("100.64.3.9", self.CIDRS), "provider")
+        self.assertEqual(collect.heavy_list_source_kind("100.64.3.9", ("100.64.0.0/14",)), "pod")
+        self.assertEqual(collect.heavy_list_source_kind("169.254.169.254", self.CIDRS), "provider")
+
+    def test_an_address_in_a_node_pools_own_range_is_a_pods(self):
+        # Outside the cluster's own range, public or private: without the pool's
+        # range the first reads as an outside caller and the second as GKE's own.
+        with_pools = (self.CIDR, "11.4.0.0/16", "10.200.0.0/16")
+        for address, alone in (("11.4.0.9", "outside"), ("10.200.0.9", "provider")):
+            self.assertEqual(collect.heavy_list_source_kind(address, self.CIDRS), alone, address)
+            self.assertEqual(collect.heavy_list_source_kind(address, with_pools), "pod", address)
+
+    def test_a_nodes_own_address_is_not_named_whatever_its_range(self):
+        # Every hostNetwork pod and node component on the node shares it.
+        nodes = frozenset({"34.10.20.30"})
+        self.assertEqual(collect.heavy_list_source_kind("34.10.20.30", self.CIDRS, nodes), "provider")
+        self.assertEqual(collect.heavy_list_source_kind("34.10.20.31", self.CIDRS, nodes), "outside")
+        counts = collect.count_cluster_wide_lists(httplog_entries((HTTPLOG_OUTSIDE, self.AT)))
+        named = collect.heavy_list_hits(counts, self.CIDRS, {}, truncated=False, survivors=frozenset())
+        self.assertEqual([hit["object"] for hit in named], ["caller at 34.10.20.30"])
+        at_a_node = collect.heavy_list_hits(
+            counts, self.CIDRS, {}, truncated=False, survivors=frozenset(), node_addresses=nodes
+        )
+        self.assertEqual(at_a_node, [])
+
+    def test_the_pod_ranges_are_the_clusters_own_and_each_listed_node_pools(self):
+        pools = [
+            {"name": "default-pool", "networkConfig": {"podIpv4CidrBlock": self.CIDR}},
+            {"name": "second-range", "networkConfig": {"podIpv4CidrBlock": "11.4.0.0/16"}},
+            {"name": "no-network-config"},
+            {"name": "unreadable", "networkConfig": {"podIpv4CidrBlock": "not-a-range"}},
+            "not-a-pool",
+        ]
+        key = collect.collector_run.LISTED_NODE_POOLS_KEY
+        self.assertEqual(collect.heavy_list_pod_cidrs(self.cluster(**{key: pools})), (self.CIDR, "11.4.0.0/16"))
+        self.assertEqual(collect.heavy_list_pod_cidrs(self.cluster()), self.CIDRS)
+        self.assertEqual(collect.heavy_list_pod_cidrs(self.cluster(**{key: "not-a-list"})), self.CIDRS)
+        # The cluster's own range stays required: a pool's alone decides nothing.
+        self.assertEqual(collect.heavy_list_pod_cidrs(self.cluster(**{key: pools, collect.POD_CIDR_KEY: ""})), ())
+
+    def test_node_internal_addresses_are_the_internal_ones_only(self):
+        first = [
+            {"type": "InternalIP", "address": "11.0.0.7"},
+            {"type": "ExternalIP", "address": "34.10.20.30"},
+            {"type": "Hostname", "address": "node-a"},
+        ]
+        second = [{"type": "InternalIP", "address": "10.128.0.5"}, {"type": "InternalIP"}, "not-an-entry"]
+        nodes = [{"status": {"addresses": first}}, {"status": {"addresses": second}}, {"status": None}, {}, "not-a-node"]
+        self.assertEqual(collect.node_internal_addresses(nodes), frozenset({"11.0.0.7", "10.128.0.5"}))
+        self.assertEqual(collect.node_internal_addresses([]), frozenset())
+
+    def hits(self, entries, pods=None, truncated=False, survivors=None):
+        counts = collect.count_cluster_wide_lists(entries)
+        survivors = frozenset({self.LISTER}) if survivors is None else survivors
+        return collect.heavy_list_hits(counts, self.CIDRS, pods or {}, truncated=truncated, survivors=survivors)
+
+    def test_a_deployment_the_standard_exclusions_drop_is_not_named(self):
+        # Opted out, GKE-managed or scaled to zero: normalize_workloads left it out.
+        entries = httplog_entries((HTTPLOG_LISTER_PODS, self.AT))
+        self.assertEqual(self.hits(entries, {"10.124.0.17": lister_pod()}, survivors=frozenset()), [])
+
+    def test_a_jobs_pod_is_not_named(self):
+        pod = lister_pod()
+        pod["metadata"]["ownerReferences"] = [{"apiVersion": "batch/v1", "kind": "Job", "name": "nightly-29000000"}]
+        self.assertEqual(self.hits(httplog_entries((HTTPLOG_LISTER_PODS, self.AT)), {"10.124.0.17": pod}), [])
+
+    def test_a_pod_of_a_job_from_another_api_group_is_named(self):
+        pod = lister_pod()
+        pod["metadata"]["ownerReferences"] = [{"apiVersion": "batch.volcano.sh/v1alpha1", "kind": "Job", "name": "train"}]
+        (hit,) = self.hits(httplog_entries((HTTPLOG_LISTER_PODS, self.AT)), {"10.124.0.17": pod})
+        self.assertEqual(hit["object"], "Job/train")
+
+    def test_the_controlling_owner_is_read_when_it_is_not_first(self):
+        pod = lister_pod()
+        pod["metadata"]["ownerReferences"] = [
+            {"apiVersion": "example.dev/v1", "kind": "Tenant", "name": "acme"},
+            {"apiVersion": "batch/v1", "kind": "Job", "name": "nightly-29000000", "controller": True},
+        ]
+        entries = httplog_entries((HTTPLOG_LISTER_PODS, self.AT))
+        self.assertEqual(self.hits(entries, {"10.124.0.17": pod}), [])
+        pod["metadata"]["ownerReferences"][1] = {"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "db", "controller": True}
+        (hit,) = self.hits(entries, {"10.124.0.17": pod}, survivors=frozenset({("lister-test", "StatefulSet", "db")}))
+        self.assertEqual(hit["object"], "StatefulSet/db")
+        pod["metadata"]["ownerReferences"] = ["not-a-reference"]
+        (hit,) = self.hits(entries, {"10.124.0.17": pod})
+        self.assertEqual(hit["object"], f"Pod/{pod['metadata']['name']}")
+
+    def test_a_pod_with_no_owner_is_named_unless_it_opts_out_or_is_gke_managed(self):
+        pod = lister_pod()
+        pod["metadata"].update(ownerReferences=[], name="debug-lister")
+        entries = httplog_entries((HTTPLOG_LISTER_PODS, self.AT))
+        (hit,) = self.hits(entries, {"10.124.0.17": pod})
+        self.assertEqual(hit["object"], "Pod/debug-lister")
+        pod["metadata"]["annotations"] = {collect.OPT_OUT_KEY: "exempt"}
+        self.assertEqual(self.hits(entries, {"10.124.0.17": pod}), [])
+        pod["metadata"]["annotations"] = {}
+        pod["metadata"]["labels"] = {collect.ADDON_MANAGER_MODE_LABEL: "Reconcile"}
+        self.assertEqual(self.hits(entries, {"10.124.0.17": pod}), [])
+
+    def test_a_pod_caller_at_the_threshold_names_its_deployment_with_counts(self):
+        (hit,) = self.hits(
+            httplog_entries((HTTPLOG_LISTER_PODS, self.AT), (HTTPLOG_LISTER_CONFIGMAPS, self.AT + 5)),
+            {"10.124.0.17": lister_pod()},
+        )
+        self.assertEqual((hit["namespace"], hit["object"]), ("lister-test", "Deployment/heavy-lister"))
+        self.assertIn(f"listed configmaps cluster-wide {self.AT + 5} times in 10 minutes", hit["excerpt"])
+        self.assertIn(f"listed pods cluster-wide {self.AT} times", hit["excerpt"])
+        self.assertIn("not a measured slowdown", hit["excerpt"])
+
+    def test_below_the_threshold_names_nothing(self):
+        self.assertEqual(self.hits(httplog_entries((HTTPLOG_LISTER_PODS, self.AT - 1)), {"10.124.0.17": lister_pod()}), [])
+
+    def test_the_providers_own_callers_are_not_named(self):
+        self.assertEqual(self.hits(httplog_entries((HTTPLOG_AUTOSCALER, self.AT * 3))), [])
+
+    def test_a_pod_in_a_system_namespace_is_not_named(self):
+        # A Deployment's pod there is dropped with its workload; a pod with no
+        # owner (a static pod, a bare pod) is dropped by its namespace alone.
+        entries = httplog_entries((HTTPLOG_LISTER_PODS, self.AT))
+        owned = lister_pod(namespace="kube-system")
+        self.assertEqual(self.hits(entries, {"10.124.0.17": owned}), [])
+        bare = lister_pod(namespace="kube-system")
+        bare["metadata"].update(ownerReferences=[], name="static-lister")
+        self.assertEqual(self.hits(entries, {"10.124.0.17": bare}), [])
+
+    def test_an_outside_caller_the_agent_included_is_named_by_address_with_its_agent_in_the_excerpt(self):
+        (hit,) = self.hits(httplog_entries((HTTPLOG_OUTSIDE, self.AT)))
+        self.assertEqual(hit["object"], "caller at 34.10.20.30")
+        self.assertIn("(user agent kube-agents-collector/1.0)", hit["excerpt"])
+        self.assertEqual(hit["namespace"], "")
+
+    def test_server_side_failures_are_counted(self):
+        timed_out = HTTPLOG_OUTSIDE.replace("resp=200", "resp=504")
+        (hit,) = self.hits(httplog_entries((timed_out, self.AT)))
+        self.assertEqual(hit["object"], "caller at 34.10.20.30")
+
+    def test_refused_requests_are_not_counted(self):
+        for code in ("401", "403", "404", "429"):
+            refused = HTTPLOG_OUTSIDE.replace("resp=200", f"resp={code}")
+            self.assertEqual(self.hits(httplog_entries((refused, self.AT * 2))), [], code)
+
+    def test_a_running_pod_is_preferred_at_a_reused_address(self):
+        done = lister_pod(name="old-job-runner")
+        done["status"]["phase"] = "Succeeded"
+        running = lister_pod()
+        result = self.collect_with_pods([done, running])
+        (hit,) = collect.check_heavy_list_caller(result[0])
+        self.assertEqual(hit["object"], "Deployment/heavy-lister")
+
+    def test_a_failed_pod_lookup_leaves_the_check_undetermined(self):
+        # Filing the caller by its address would skip the exclusions its pod
+        # decides and rename the finding once the pod is read.
+        context, commands = self.collect_with_pods(None)
+        self.assert_undetermined(context, commands, "10.124.0.17", "forbidden")
+
+    def test_a_full_read_files_the_caller_it_counted_as_a_lower_bound(self):
+        # Newest first: a caller at the threshold in part of the window has at
+        # least that many in all of it.
+        lines = httplog_entries((HTTPLOG_LISTER_CONFIGMAPS, collect.HEAVY_LIST_LOG_LIMIT))
+        context, commands = self.collect_with_pods([lister_pod()], entries=lines)
+        (hit,) = collect.check_heavy_list_caller(context)
+        self.assertEqual(hit["object"], "Deployment/heavy-lister")
+        self.assertIn("lower bound", hit["excerpt"])
+        self.assertIn(collect.HEAVY_LIST_CALLER_SLUG, commands)
+        self.assertNotIn(collect.HEAVY_LIST_CALLER_SLUG, context.get("unevaluated") or {})
+
+    def test_a_full_read_with_no_caller_at_the_threshold_leaves_the_check_undetermined(self):
+        lines = httplog_entries((HTTPLOG_AUTOSCALER, collect.HEAVY_LIST_LOG_LIMIT))
+        context, commands = self.collect_with_pods([lister_pod()], entries=lines)
+        reason = context["unevaluated"][collect.HEAVY_LIST_CALLER_SLUG]
+        self.assertTrue(reason.startswith(collect.UNDETERMINED_PREFIX), reason)
+        self.assertIn(str(collect.HEAVY_LIST_LOG_LIMIT), reason)
+        self.assertNotIn(collect.HEAVY_LIST_CALLER_SLUG, commands)
+
+    def collect_with_pods(self, pods, entries=None, continue_token="", calls=None, cluster=None, context=None):
+        """Run the step-two read with `entries` (the lister at the threshold by
+        default) and a pod lookup that answers `pods`, or fails when None; a
+        `continue_token` makes the lookup's page say there is another, and
+        `calls` collects every argv. `cluster` and `context` stand in for the
+        listed cluster and the audit's context."""
+        entries = entries if entries is not None else httplog_entries((HTTPLOG_LISTER_CONFIGMAPS, self.AT))
+
+        def run(argv, **kwargs):
+            if calls is not None:
+                calls.append(argv)
+            if argv[1:3] == ["logging", "read"]:
+                return Run(argv, 0, json.dumps(entries), "", 0.01)
+            if argv[:3] == ["kubectl", "get", "--raw"] and pods is not None:
+                page = {"items": pods, "metadata": {"continue": continue_token}}
+                return Run(argv, 0, json.dumps(page), "", 0.01)
+            return Run(argv, 1, "", "forbidden", 0.01)
+
+        context, commands = {} if context is None else context, {collect.HEAVY_LIST_CALLER_SLUG: None}
+        self.run_step_two(cluster or self.cluster(), context, commands, run)
+        return context, commands
+
+    def cluster(self, name="c1", **fields):
+        return {"name": name, "location": "l", "project": "p1", collect.POD_CIDR_KEY: self.CIDR, **fields}
+
+    def run_step_two(self, cluster, context, commands, run, relay=None):
+        """The step-two read with the collector's real paged read: the module's
+        adapter answers a paged read from a one-shot dump, which hides the raw
+        argv this check's pod read is held to. `relay` stands in for the
+        Logging relay module; without one the read is gcloud's."""
+        with mock.patch.object(collect, "_logging_reads_module", return_value=relay), mock.patch.object(
+            collect, "paged_dump", _PAGED_DUMP.temp_original
+        ):
+            collect._collect_heavy_list_callers(
+                cluster, Path("/k"), context, commands, run=run, workloads=self.LISTER_WORKLOADS
+            )
+
+    def assert_undetermined(self, context, commands, *phrases):
+        reason = context["unevaluated"][collect.HEAVY_LIST_CALLER_SLUG]
+        self.assertTrue(reason.startswith(collect.UNDETERMINED_PREFIX), reason)
+        for phrase in phrases:
+            self.assertIn(phrase, reason)
+        self.assertNotIn(collect.HEAVY_LIST_CALLER_SLUG, commands)
+        self.assertEqual(collect.check_heavy_list_caller(context), [])
+
+    def test_a_pod_lookup_that_does_not_fit_one_page_leaves_the_check_undetermined(self):
+        calls = []
+        context, commands = self.collect_with_pods([lister_pod()], continue_token="next-page", calls=calls)
+        self.assert_undetermined(context, commands, "10.124.0.17", "one page")
+        self.assertEqual(len([a for a in calls if a[:3] == ["kubectl", "get", "--raw"]]), 1)
+
+    def test_the_pod_lookups_stop_at_the_first_that_fails(self):
+        second = HTTPLOG_LISTER_CONFIGMAPS.replace("10.124.0.17", "10.124.0.99")
+        entries = httplog_entries((HTTPLOG_LISTER_CONFIGMAPS, self.AT), (second, self.AT))
+        calls = []
+        context, commands = self.collect_with_pods(None, entries=entries, calls=calls)
+        self.assert_undetermined(context, commands, "10.124.0.17")
+        self.assertEqual(len([a for a in calls if a[:3] == ["kubectl", "get", "--raw"]]), 1)
+
+    def test_a_pod_lookup_that_finds_no_pod_names_nothing_and_the_check_is_evaluated(self):
+        context, commands = self.collect_with_pods([])
+        self.assertEqual(collect.check_heavy_list_caller(context), [])
+        self.assertIn(collect.HEAVY_LIST_CALLER_SLUG, commands)
+        self.assertNotIn(collect.HEAVY_LIST_CALLER_SLUG, context.get(collect.CONTEXT_UNEVALUATED_KEY) or {})
+
+    def test_a_caller_in_a_node_pools_own_range_is_looked_up_and_named_by_its_workload(self):
+        # A public-range address outside `clusterIpv4Cidr`: the pool's range
+        # makes it a pod's, so its pod is read and decides the exclusions.
+        entries = httplog_entries((HTTPLOG_LISTER_PODS.replace("10.124.0.17", "11.4.0.9"), self.AT))
+        pools = [{"name": "second-range", "networkConfig": {"podIpv4CidrBlock": "11.4.0.0/16"}}]
+        cluster = self.cluster(**{collect.collector_run.LISTED_NODE_POOLS_KEY: pools})
+        calls = []
+        context, _ = self.collect_with_pods([lister_pod(ip="11.4.0.9")], entries=entries, calls=calls, cluster=cluster)
+        (hit,) = collect.check_heavy_list_caller(context)
+        self.assertEqual(hit["object"], "Deployment/heavy-lister")
+        (pod_argv,) = [a for a in calls if a[:3] == ["kubectl", "get", "--raw"]]
+        self.assertIn("11.4.0.9", pod_argv[3])
+        system_pod = lister_pod(ip="11.4.0.9", namespace="kube-system")
+        context, _ = self.collect_with_pods([system_pod], entries=entries, cluster=cluster)
+        self.assertEqual(collect.check_heavy_list_caller(context), [])
+
+    def test_a_caller_at_a_nodes_own_address_is_not_named_and_the_check_is_evaluated(self):
+        entries = httplog_entries((HTTPLOG_OUTSIDE, self.AT))
+        node = {"kind": "Node", "status": {"addresses": [{"type": "InternalIP", "address": "34.10.20.30"}]}}
+        context, commands = self.collect_with_pods([], entries=entries, context={collect.CONTEXT_NODES: [node]})
+        self.assertEqual(collect.check_heavy_list_caller(context), [])
+        self.assertIn(collect.HEAVY_LIST_CALLER_SLUG, commands)
+        self.assertNotIn(collect.HEAVY_LIST_CALLER_SLUG, context.get(collect.CONTEXT_UNEVALUATED_KEY) or {})
+        context, _ = self.collect_with_pods([], entries=entries)
+        (hit,) = collect.check_heavy_list_caller(context)
+        self.assertEqual(hit["object"], "caller at 34.10.20.30")
+
+    def test_a_listing_with_no_readable_pod_range_leaves_the_check_undetermined(self):
+        for pod_cidr in ("", None, "not-a-range"):
+            with self.subTest(pod_cidr=pod_cidr):
+                calls = []
+
+                def run(argv, **kwargs):
+                    calls.append(argv)
+                    return Run(argv, 0, json.dumps(httplog_entries((HTTPLOG_LISTER_PODS, self.AT))), "", 0.01)
+
+                context, commands = {}, {collect.HEAVY_LIST_CALLER_SLUG: None}
+                self.run_step_two(self.cluster(**{collect.POD_CIDR_KEY: pod_cidr}), context, commands, run)
+                self.assert_undetermined(context, commands, "clusterIpv4Cidr")
+                self.assertEqual(calls, [])
+
+    def issued_log_filter(self, cluster_name):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return Run(argv, 0, "[]", "", 0.01)
+
+        self.run_step_two(self.cluster(cluster_name), {}, {collect.HEAVY_LIST_CALLER_SLUG: None}, run)
+        (argv,) = [a for a in calls if a[1:3] == ["logging", "read"]]
+        return argv[3]
+
+    def relay_run(self, answer):
+        """Step two with a relay module whose read gives `answer` (an exception
+        class raises); returns the context, the commands, what the relay was
+        asked, and the argv of every command run beside it."""
+        asked, calls = [], []
+
+        class TimedOut(TimeoutError):
+            pass
+
+        def read_json(project, filter_text, limit, timeout_s):
+            asked.append((project, filter_text, limit))
+            if answer is TimeoutError:
+                raise TimedOut("no answer in time")
+            return answer
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:3] == ["logging", "read"]:
+                return Run(argv, 0, "[]", "", 0.01)
+            return Run(argv, 0, json.dumps({"items": [lister_pod()]}), "", 0.01)
+
+        relay = types.SimpleNamespace(
+            read_json=read_json, freshness_filter=lambda text, window: f"bounded[{window}]({text})", ReadTimedOut=TimedOut
+        )
+        context, commands = {}, {collect.HEAVY_LIST_CALLER_SLUG: None}
+        self.run_step_two(self.cluster(), context, commands, run, relay=relay)
+        return context, commands, asked, calls
+
+    def test_the_relay_read_is_counted_with_its_window_and_no_gcloud_read(self):
+        entries = json.dumps(httplog_entries((HTTPLOG_LISTER_CONFIGMAPS, self.AT)))
+        context, commands, asked, calls = self.relay_run(entries)
+        unbounded = collect.HEAVY_LIST_LOG_FILTER_TEMPLATE.format(cluster="c1", location="l")
+        window = timedelta(minutes=collect.HEAVY_LIST_WINDOW_MINUTES)
+        self.assertEqual(asked, [("p1", f"bounded[{window}]({unbounded})", collect.HEAVY_LIST_LOG_LIMIT)])
+        self.assertEqual([a for a in calls if a[1:3] == ["logging", "read"]], [])
+        (hit,) = collect.check_heavy_list_caller(context)
+        self.assertEqual(hit["object"], "Deployment/heavy-lister")
+        self.assertIn(collect.HEAVY_LIST_CALLER_SLUG, commands)
+
+    def test_a_relay_that_times_out_leaves_the_check_undetermined(self):
+        context, commands, _, calls = self.relay_run(TimeoutError)
+        self.assert_undetermined(context, commands, "relay timed out")
+        self.assertEqual(calls, [])
+
+    def test_a_relay_that_is_not_set_up_falls_back_to_gcloud(self):
+        _, commands, asked, calls = self.relay_run(None)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(len([a for a in calls if a[1:3] == ["logging", "read"]]), 1)
+        self.assertIn(collect.HEAVY_LIST_CALLER_SLUG, commands)
+
+    def test_a_cluster_named_with_the_time_word_gets_its_own_time_bound(self):
+        # gcloud and the relay add no time bound to a filter that holds the word
+        # timestamp, so the read would otherwise cover every day the log holds.
+        named = "prod-timestamp-authority"
+        unbounded = collect.HEAVY_LIST_LOG_FILTER_TEMPLATE.format(cluster=named, location="l")
+        bound, joined, rest = self.issued_log_filter(named).partition('" AND ')
+        self.assertTrue(bound.startswith('timestamp>="'), bound)
+        self.assertEqual(joined + rest, f'" AND ({unbounded})')
+        self.assertEqual(
+            self.issued_log_filter("prod"), collect.HEAVY_LIST_LOG_FILTER_TEMPLATE.format(cluster="prod", location="l")
+        )
+
+    def test_the_sop_states_the_collectors_numbers_reads_address_fields_and_query_rules(self):
+        sop = (Path(__file__).resolve().parents[3] / "governance" / "obtainability_audit_sop.md").read_text()
+        section = sop.split("#### 3.36 ", 1)[1].split("\n### ", 1)[0]
+        self.assertIn(f"at least `{collect.HEAVY_LIST_MIN_COUNT}` times", section)
+        self.assertIn(
+            f"--freshness {collect.HEAVY_LIST_FRESHNESS_ARG} --limit {collect.HEAVY_LIST_LOG_LIMIT} --format json", section
+        )
+        self.assertIn(f"/api/v1/pods?limit={collect.PAGE_SIZE}&fieldSelector=status.podIP%3D<address>", section)
+        log_filter = collect.HEAVY_LIST_LOG_FILTER_TEMPLATE.format(cluster="<cluster>", location="<location>")
+        self.assertIn(f"`gcloud logging read '{log_filter}' --project <project> ", section)
+        pool_field = f"{collect.NODE_POOL_NETWORK_CONFIG_FIELD}.{collect.NODE_POOL_POD_CIDR_FIELD}"
+        self.assertIn(f"`{collect.CLUSTER_POD_CIDR_FIELD}` and each node pool's `{pool_field}`", section)
+        self.assertIn(f"an `{collect.NODE_INTERNAL_ADDRESS_TYPE}` of a node", section)
+        narrowing = section.split("and a query with no ", 1)[1].split(" that holds a value", 1)[0]
+        self.assertEqual(set(re.findall(r"`([^`]+)`", narrowing)), set(collect.NARROWING_QUERY_KEYS))
+        self.assertIn(f"(`{collect.LIMIT_QUERY_KEY}={collect.COUNT_READ_LIMIT}`) is a count read", section)
+        self.assertIn(
+            f"unless it carries `{collect.RESOURCE_VERSION_QUERY_KEY}={collect.RESOURCE_VERSION_FROM_CACHE}`", section
+        )
+        self.assertIn("(not for events, which it does not cache)", section)
+        self.assertIn(f"a pair that holds a `{collect.QUERY_REFUSED_SEPARATOR}` dropped", section)
+        self.assertIn("a value of only white space and commas is either read as no selector or refused", section)
+        self.assertIn("a first page counts as one whatever its `limit`, bar the count read below", section)
+        self.assertIn((None, "events"), collect.UNCACHED_LIST_TYPES)
+        for group in collect.UNCOUNTED_LIST_GROUPS:
+            self.assertIn(f"a list of the metrics API (`{group}`)", section)
+        self.assertIn(f"`deployments{collect.RESOURCE_GROUP_SEPARATOR}apps`", section)
+
+    def test_a_pod_address_with_no_pod_left_is_not_named(self):
+        # Gone since its lists: the exclusions are read from the pod, so an
+        # address alone could be a system or opted-out pod. The outside caller
+        # beside it is still named.
+        entries = httplog_entries((HTTPLOG_LISTER_PODS, self.AT), (HTTPLOG_OUTSIDE, self.AT))
+        (hit,) = self.hits(entries)
+        self.assertEqual(hit["object"], "caller at 34.10.20.30")
+
+    def test_a_replicaset_with_no_deployment_over_it_is_named_itself(self):
+        pod = lister_pod()
+        del pod["metadata"]["labels"]["pod-template-hash"]
+        (hit,) = self.hits(httplog_entries((HTTPLOG_LISTER_PODS, self.AT)), {"10.124.0.17": pod})
+        self.assertEqual(hit["object"], "ReplicaSet/heavy-lister-547948446d")
+        # The label alone does not make it a Deployment's: the name must end in it.
+        renamed = lister_pod()
+        renamed["metadata"]["ownerReferences"] = [{"kind": "ReplicaSet", "name": "heavy-lister-canary"}]
+        (hit,) = self.hits(httplog_entries((HTTPLOG_LISTER_PODS, self.AT)), {"10.124.0.17": renamed})
+        self.assertEqual(hit["object"], "ReplicaSet/heavy-lister-canary")
+
+    def test_collect_reads_the_log_joins_the_pod_and_files_the_deployment(self):
+        calls = []
+        entries = httplog_entries((HTTPLOG_LISTER_CONFIGMAPS, self.AT), (HTTPLOG_AUTOSCALER, self.AT))
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:3] == ["logging", "read"]:
+                return Run(argv, 0, json.dumps(entries), "", 0.01)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return Run(argv, 0, json.dumps({"items": [lister_pod()]}), "", 0.01)
+            return Run(argv, 1, "", "unexpected", 0.01)
+
+        context, commands = {}, {collect.HEAVY_LIST_CALLER_SLUG: None}
+        self.run_step_two(self.cluster(location="us-central1-a"), context, commands, run)
+        (log_argv,) = [a for a in calls if a[1:3] == ["logging", "read"]]
+        self.assertIn('resource.labels.cluster_name="c1"', log_argv[3])
+        self.assertIn('resource.labels.component_name="apiserver"', log_argv[3])
+        (pod_argv,) = [a for a in calls if a[:3] == ["kubectl", "get", "--raw"]]
+        # One bounded page of a raw list: `make cluster-reads-check` refuses `get pods -A`.
+        self.assertEqual(
+            pod_argv[3], f"/api/v1/pods?limit={collect.PAGE_SIZE}&fieldSelector=status.podIP%3D10.124.0.17"
+        )
+        (hit,) = collect.check_heavy_list_caller(context)
+        self.assertEqual(hit["object"], "Deployment/heavy-lister")
+        self.assertIn("gcloud logging read", commands[collect.HEAVY_LIST_CALLER_SLUG]["command"])
+
+    def test_the_harness_own_pod_is_graded_like_any_other_caller(self):
+        # The harness's own audits list whole types; on its own cluster they come
+        # from its pod, and the check must not be blind to them.
+        workloads = collect.normalize_workloads(dump_of(deployment("platform-agent", ns="kubeagents-system")))
+        agent_pod = lister_pod(namespace="kubeagents-system", name="platform-agent")
+        entries = httplog_entries((HTTPLOG_LISTER_CONFIGMAPS, self.AT))
+
+        def run(argv, **kwargs):
+            if argv[1:3] == ["logging", "read"]:
+                return Run(argv, 0, json.dumps(entries), "", 0.01)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return Run(argv, 0, json.dumps({"items": [agent_pod]}), "", 0.01)
+            return Run(argv, 1, "", "unexpected", 0.01)
+
+        context, commands = {}, {collect.HEAVY_LIST_CALLER_SLUG: None}
+        with mock.patch.object(collect, "_logging_reads_module", return_value=None), mock.patch.object(
+            collect, "paged_dump", _PAGED_DUMP.temp_original
+        ):
+            collect._collect_heavy_list_callers(self.cluster(), Path("/k"), context, commands, run=run, workloads=workloads)
+        (hit,) = collect.check_heavy_list_caller(context)
+        self.assertEqual((hit["namespace"], hit["object"]), ("kubeagents-system", "Deployment/platform-agent"))
+
+    def test_a_failed_log_read_leaves_the_check_undetermined(self):
+        def run(argv, **kwargs):
+            return Run(argv, 1, "", "PERMISSION_DENIED", 0.01)
+
+        context, commands = {}, {collect.HEAVY_LIST_CALLER_SLUG: None}
+        self.run_step_two(self.cluster(), context, commands, run)
+        self.assert_undetermined(context, commands, "PERMISSION_DENIED")
 
 
 
