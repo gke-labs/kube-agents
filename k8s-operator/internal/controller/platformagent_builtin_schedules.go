@@ -71,6 +71,11 @@ type builtinSchedule struct {
 	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
 	// none as failed (#7966).
 	StoredReport bool
+	// RepositoryReads marks a row whose runs read the managed repositories through the broker's
+	// schedule table (REPORT_VCS_READ_SCHEDULES). It renders only where its profile also sets
+	// spec.repositoryReads, so turning that off stops the scheduled reads with the profile's own:
+	// the row is deleted like any other that leaves the table.
+	RepositoryReads bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -167,8 +172,9 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, {
-		Name:   projectReviewCanaryName,
-		Canary: true,
+		Name:            projectReviewCanaryName,
+		RepositoryReads: true,
+		Canary:          true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:              projectReviewCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: projectPlannerProfileName},
@@ -176,7 +182,8 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			ActiveDeadlineSeconds: ptrInt64(1800),
 		},
 	}, {
-		Name: projectReviewName,
+		Name:            projectReviewName,
+		RepositoryReads: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:              projectReviewSchedule,
 			Suspend:               true,
@@ -634,8 +641,9 @@ const builtinSchedulesPendingRequeue = 5 * time.Second
 // namespace: a built-in renders only where the AgentProfile it runs on exists, so an install
 // that doesn't enable that profile (the fleet-audit profile is off by default) gets no schedule
 // at all, and one that turns the profile off has the schedule removed with it (a row that leaves
-// the table is deleted). A role that can't read AgentProfiles reads as none installed; any other
-// read error is an error, and nothing is written.
+// the table is deleted). A row marked RepositoryReads also needs the profile's spec.repositoryReads,
+// and leaves the table the same way when it's turned off. A role that can't read AgentProfiles reads
+// as none installed; any other read error is an error, and nothing is written.
 func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) ([]builtinSchedule, error) {
 	if len(rows) == 0 || r.agentProfilesUnreadable {
 		// A role that can't read AgentProfiles: the controller skipped that watch, and a cached
@@ -645,6 +653,7 @@ func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agen
 	}
 	var kept []builtinSchedule
 	present := map[string]bool{}
+	reads := map[string]bool{}
 	for _, row := range rows {
 		name := row.Spec.ProfileRef.Name
 		ok, seen := present[name]
@@ -654,6 +663,7 @@ func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agen
 			switch {
 			case err == nil:
 				ok = profile.DeletionTimestamp == nil
+				reads[name] = profile.Spec.RepositoryReads
 			case apierrors.IsNotFound(err), apierrors.IsForbidden(err), meta.IsNoMatchError(err):
 				// Forbidden, or no AgentProfile CRD: no profile workers
 				// render either, so nothing would run the schedule.
@@ -663,7 +673,8 @@ func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agen
 			}
 			present[name] = ok
 		}
-		if ok {
+		// A row that reads the repositories needs its profile's spec.repositoryReads too.
+		if ok && (!row.RepositoryReads || reads[name]) {
 			kept = append(kept, row)
 		}
 	}

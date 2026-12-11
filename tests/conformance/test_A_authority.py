@@ -2417,6 +2417,40 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(cp.RULE_PROJECT_NOT_PLANNER, cp.project_read_refusal(role, "fleet-audit", "project-planner", "clone"))
         self.assertEqual(cp.RULE_PROJECT_NO_PLANNER, cp.project_read_refusal(role, "project-planner", "", "clone"))
 
+    def test_A3_the_project_reviews_render_only_with_the_profiles_repository_reads(self) -> None:
+        # #8281: the schedules REPORT_VCS_READ_SCHEDULES lists read the
+        # managed repositories on a report credential, which never looks at
+        # the profile's spec.repositoryReads. So the operator renders those
+        # rows only where the profile sets it: turning the profile's reads
+        # off stops the scheduled reads too, and rows already rendered leave
+        # the table and are deleted.
+        operator = h.text("operator_builtin_schedules")
+        table = operator[operator.index("func builtinSchedules("):]
+        for row in ("projectReviewName", "projectReviewCanaryName"):
+            with self.subTest(row=row):
+                self.assertRegex(
+                    table,
+                    r"Name:\s+" + row + r",\s+RepositoryReads:\s+true,",
+                    f"the {row} row marks its repository reads",
+                )
+        self.assertEqual(
+            set(h.credential_proxy.REPORT_VCS_READ_SCHEDULES),
+            {"project-review", "project-review-canary"},
+            "every schedule the broker's table lists is a row marked here",
+        )
+        renderer = operator[operator.index("func (r *PlatformAgentReconciler) installedProfileRows("):]
+        renderer = renderer[: renderer.index("\n}\n") + 3]
+        self.assertIn("reads[name] = profile.Spec.RepositoryReads", renderer)
+        self.assertRegex(
+            renderer,
+            r"if ok && \(!row\.RepositoryReads \|\| reads\[name\]\) \{\n\s+kept = append\(kept, row\)",
+            "a marked row is kept only where its profile sets spec.repositoryReads",
+        )
+        self.assertIn(
+            "func TestTheProjectReviewsRenderOnlyWithTheProfilesRepositoryReads(",
+            h.text("operator_builtin_schedules_test"),
+        )
+
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
         # (docs/designs/profile-namespace-bound.md, "Each other route"): no

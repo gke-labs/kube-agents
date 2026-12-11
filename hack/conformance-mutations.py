@@ -677,6 +677,25 @@ MUTATIONS: list[Mutation] = [
         "managed repository though nothing decided it should",
     ),
     Mutation(
+        "A3-project-review-renders-without-repository-reads",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        ("\t\tif ok && (!row.RepositoryReads || reads[name]) {\n",
+         "\t\tif ok {\n"),
+        "test_A3_the_project_reviews_render_only_with_the_profiles_repository_reads",
+        "keep every row whose profile is installed, since the broker decides the "
+        "reads anyway -- so a profile with repositoryReads off still reads every "
+        "managed repository each week through its schedules",
+    ),
+    Mutation(
+        "A3-project-review-canary-unmarked",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        ("\t\tName:            projectReviewCanaryName,\n\t\tRepositoryReads: true,\n",
+         "\t\tName:            projectReviewCanaryName,\n"),
+        "test_A3_the_project_reviews_render_only_with_the_profiles_repository_reads",
+        "leave the canary unmarked, since it posts nothing -- so it keeps reading "
+        "the repositories after the profile's reads are turned off",
+    ),
+    Mutation(
         "A3-report-vcs-read-table-drops-the-profile-pin",
         "agents/platform/scripts/credential_proxy.py",
         ("    \"project-review\": \"project-planner\",\n",

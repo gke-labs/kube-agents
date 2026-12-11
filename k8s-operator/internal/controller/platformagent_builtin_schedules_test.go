@@ -879,7 +879,10 @@ func TestTheProjectReviewCanaryRendersOnlyWhereThePlannerIsInstalled(t *testing.
 	if err := c.Get(context.Background(), key, &sched); !apierrors.IsNotFound(err) {
 		t.Fatalf("with no project-planner profile, %s reads %v, want not found", projectReviewCanaryName, err)
 	}
-	planner := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace}}
+	planner := &agentv1alpha1.AgentProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace},
+		Spec:       agentv1alpha1.AgentProfileSpec{RepositoryReads: true},
+	}
 	if err := c.Create(context.Background(), planner); err != nil {
 		t.Fatal(err)
 	}
@@ -916,7 +919,10 @@ func TestTheLiveProjectReviewShipsSuspended(t *testing.T) {
 		t.Errorf("row %+v, want a suspended live row on %s at 0 7 * * 1", *row, projectPlannerProfileName)
 	}
 	agent := builtinTestAgent()
-	planner := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace}}
+	planner := &agentv1alpha1.AgentProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace},
+		Spec:       agentv1alpha1.AgentProfileSpec{RepositoryReads: true},
+	}
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, planner).Build()
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
 	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
@@ -1104,4 +1110,47 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 	if updates != 0 {
 		t.Fatalf("a schedule matching its row was rewritten %d times", updates)
 	}
+}
+
+// The two project reviews read the managed repositories through the broker's schedule table, so
+// they render only where the planner profile also sets spec.repositoryReads: an install that turns
+// the profile's reads off has no scheduled reads either. Turning it off deletes rows already
+// rendered, and turning it back on renders them again.
+func TestTheProjectReviewsRenderOnlyWithTheProfilesRepositoryReads(t *testing.T) {
+	agent := builtinTestAgent()
+	planner := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace}}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, planner).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	reviews := []string{projectReviewName, projectReviewCanaryName}
+	rendered := func(when string, want bool) {
+		t.Helper()
+		if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range reviews {
+			var sched agentv1alpha1.AgentSchedule
+			err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched)
+			switch {
+			case want && err != nil:
+				t.Fatalf("%s: %s wasn't rendered: %v", when, name, err)
+			case !want && !apierrors.IsNotFound(err):
+				t.Fatalf("%s: %s reads %v, want not found", when, name, err)
+			}
+		}
+	}
+	setReads := func(on bool) {
+		t.Helper()
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(planner), planner); err != nil {
+			t.Fatal(err)
+		}
+		planner.Spec.RepositoryReads = on
+		if err := c.Update(context.Background(), planner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rendered("repositoryReads false", false)
+	setReads(true)
+	rendered("repositoryReads true", true)
+	setReads(false)
+	rendered("repositoryReads turned off", false)
 }
