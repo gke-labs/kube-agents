@@ -938,6 +938,16 @@ func (in *AgentUsageStatus) DeepCopyInto(out *AgentUsageStatus) {
 		*out = new(int64)
 		**out = **in
 	}
+	if in.RemediationsVerifiedDeployedTotal != nil {
+		in, out := &in.RemediationsVerifiedDeployedTotal, &out.RemediationsVerifiedDeployedTotal
+		*out = new(int64)
+		**out = **in
+	}
+	if in.RemediationsDeployFailedTotal != nil {
+		in, out := &in.RemediationsDeployFailedTotal, &out.RemediationsDeployFailedTotal
+		*out = new(int64)
+		**out = **in
+	}
 	if in.RemediationsOpen != nil {
 		in, out := &in.RemediationsOpen, &out.RemediationsOpen
 		*out = new(int64)

@@ -1954,3 +1954,34 @@ func TestPodUsageSource_StockoutProposalsRequireDetailsAgeAndAllThreeStates(t *t
 		})
 	}
 }
+
+func TestUsageScrape_PostMergeOutcomes(t *testing.T) {
+	fresh := strings.Join([]string{
+		`kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"} 7`,
+		`kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"} 2`,
+		`kubeagents_remediations_post_merge_outcomes_read_age_seconds 0.000`,
+	}, "\n") + "\n"
+	reading, err := foldUsageBody(strings.NewReader(fresh), usageChatCounters, []usageReadingKind{usageReadingPostMergeOutcomes})
+	if err != nil {
+		t.Fatalf("foldUsageBody fresh: %v", err)
+	}
+	if !reading.ReadingsPresent[usageReadingPostMergeOutcomes] {
+		t.Fatalf("expected postMergeOutcomes present, got %v", reading.ReadingsPresent)
+	}
+	if reading.Readings[usageExportRemediationsVerifiedDeployed] != 7 || reading.Readings[usageExportRemediationsDeployFailed] != 2 {
+		t.Fatalf("unexpected readings: %v", reading.Readings)
+	}
+
+	stale := strings.Join([]string{
+		`kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"} 7`,
+		`kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"} 2`,
+		fmt.Sprintf(`kubeagents_remediations_post_merge_outcomes_read_age_seconds %.1f`, proposalsReadAgeLimit.Seconds()+60),
+	}, "\n") + "\n"
+	reading, err = foldUsageBody(strings.NewReader(stale), usageChatCounters, []usageReadingKind{usageReadingPostMergeOutcomes})
+	if err != nil {
+		t.Fatalf("foldUsageBody stale: %v", err)
+	}
+	if reading.ReadingsPresent[usageReadingPostMergeOutcomes] || len(reading.Readings) != 0 {
+		t.Fatalf("expected stale postMergeOutcomes absent, got present=%v readings=%v", reading.ReadingsPresent, reading.Readings)
+	}
+}
