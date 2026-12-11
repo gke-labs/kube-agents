@@ -1076,6 +1076,13 @@ Layout:
   console's read surface and `chat.console.*.in`, without the console's confirmation subject.
   **Amended:** the MCP server now runs by default unless `A2A_MCP_DOOR` is `false` (set by
   the chart's `operator.mcpServer.enabled: false`).
+  **Amended 12/11 (#9208):** the web console server gains a callout principal of its own,
+  `web-console`, in `CONSOLE`, keyed on the console pod's ServiceAccount
+  (`<agent>-web-console`) with a projected `a2a-bus` token: no password. It publishes
+  `chat.console.*.in` and `a2a.console.read.>` (the gateway's console read route) and its own
+  inbox, and subscribes only to its inbox. The callout now mints into `CONSOLE` for
+  non-narrowed entries. Every principal that reads `a2a.>` is denied `a2a.console.read.>`,
+  because a read request carries the asking person's login token.
 
 - **The notify route.** The agent's proactive posts to the chat home channel, and a
   kanban card's report back to the gateway conversation it was filed in

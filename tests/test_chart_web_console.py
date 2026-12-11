@@ -485,7 +485,7 @@ class WebConsoleRenderTest(unittest.TestCase):
         binding = next(d for d in docs if d["kind"] == "RoleBinding" and d["metadata"]["name"] == "t-web-console-environment")
         self.assertEqual(
             [(s["kind"], s["name"]) for s in binding.get("subjects") or []],
-            [("ServiceAccount", "t-web-console")],
+            [("ServiceAccount", "platform-agent-web-console")],
             "the console's namespace Role binds nobody",
         )
         for b in docs:
@@ -499,15 +499,49 @@ class WebConsoleRenderTest(unittest.TestCase):
         )
         deployment = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "t-web-console")
         pod_spec = deployment["spec"]["template"]["spec"]
-        self.assertEqual(
-            pod_spec.get("serviceAccountName"),
-            "default",
-            "web-console must explicitly set serviceAccountName to 'default' when environment is disabled (#3878)",
-        )
+        # With the environment page off the console has no Kubernetes API
+        # access (#3878): its own ServiceAccount (which carries its bus
+        # principal, #9208), no default token, and no binding names it.
+        self.assertEqual(pod_spec.get("serviceAccountName"), "platform-agent-web-console")
         self.assertFalse(pod_spec.get("automountServiceAccountToken"))
-        sa_names = [d["metadata"]["name"] for d in docs if d["kind"] == "ServiceAccount"]
-        self.assertNotIn("t-web-console", sa_names)
+        sa = next(d for d in docs if d["kind"] == "ServiceAccount" and d["metadata"]["name"] == "platform-agent-web-console")
+        self.assertFalse(sa.get("automountServiceAccountToken"))
+        for b in docs:
+            if b["kind"] in ("RoleBinding", "ClusterRoleBinding"):
+                for subject in b.get("subjects") or []:
+                    self.assertNotEqual(subject.get("name"), "platform-agent-web-console", b["metadata"]["name"])
 
+
+
+class WebConsoleBusTokenTest(unittest.TestCase):
+    """The console pod presents a bus token for its own ServiceAccount (#9208).
+
+    The operator keys the console's bus principal (webConsoleBusIdentity) on
+    <agent>-web-console, and the callout accepts a token only for the bus's
+    audience; these pin the chart's half against the operator's constants.
+    """
+
+    def test_the_bus_token_matches_the_operators_projection(self) -> None:
+        callout = (REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_a2a_callout.go").read_text(encoding="utf-8")
+        audience = (REPO_ROOT / "k8s-operator" / "api" / "v1alpha1" / "common_types.go").read_text(encoding="utf-8")
+        identities = (REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_a2a_identities.go").read_text(encoding="utf-8")
+        want_audience = re.search(r'A2ABusTokenAudience\s*=\s*"([^"]+)"', audience).group(1)
+        want_expiry = int(re.search(r"a2aBusTokenExpirySec\s*=\s*(\d+)", callout).group(1))
+        want_path = re.search(r'a2aBusTokenPath\s*=\s*"([^"]+)"', callout).group(1)
+        want_file = re.search(r'a2aBusTokenFile\s*=\s*"([^"]+)"', callout).group(1)
+        self.assertIn('return agent.Name + "-web-console"', identities)
+
+        docs = WebConsoleRenderTest()._render("--set", "webConsole.enabled=true")
+        deployment = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "t-web-console")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "platform-agent-web-console")
+        volume = next(v for v in pod["volumes"] if v["name"] == "a2a-bus-token")
+        self.assertEqual(
+            volume["projected"]["sources"],
+            [{"serviceAccountToken": {"audience": want_audience, "expirationSeconds": want_expiry, "path": want_file}}],
+        )
+        mount = next(m for c in pod["containers"] for m in c.get("volumeMounts") or [] if m["name"] == "a2a-bus-token")
+        self.assertEqual(mount, {"name": "a2a-bus-token", "mountPath": want_path, "readOnly": True})
 
 
 GATEWAY_HOST = "console.agents.internal.example"

@@ -372,8 +372,12 @@ func TestTheRenderTimeMapCheckRefusesWhatTheCalloutWouldRefuse(t *testing.T) {
 			ids[1].Account = a2aAccountControl
 			return ids
 		},
-		"an entry in the console account": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {
-			ids[0].Account = a2aAccountConsole
+		"a narrowed entry in the console account": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {
+			for i := range ids {
+				if ids[i].Narrowing == a2aNarrowingPod {
+					ids[i].Account = a2aAccountConsole
+				}
+			}
 			return ids
 		},
 		"a narrowing the callout does not implement": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {

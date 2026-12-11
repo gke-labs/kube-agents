@@ -565,8 +565,8 @@ func validateA2AAuthMapIdentities(identities []a2aAuthMapIdentity, principals ..
 		if !isDNS1123LabelToken(id.User) {
 			return fmt.Errorf("identity %d: user %q must be a single lowercase DNS-1123 label, because it becomes the _INBOX.<user>.> prefix", i, id.User)
 		}
-		if id.Account != a2aAccountApp && id.Account != a2aAccountControl {
-			return fmt.Errorf("identity %d: user %q names account %q, which the callout will not mint into (allowed: [%s %s])", i, id.User, id.Account, a2aAccountControl, a2aAccountApp)
+		if id.Account != a2aAccountApp && id.Account != a2aAccountControl && id.Account != a2aAccountConsole {
+			return fmt.Errorf("identity %d: user %q names account %q, which the callout will not mint into (allowed: [%s %s %s])", i, id.User, id.Account, a2aAccountControl, a2aAccountApp, a2aAccountConsole)
 		}
 		if id.Narrowing == a2aNarrowingDispatcher {
 			if id.Account != a2aAccountControl {

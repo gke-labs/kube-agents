@@ -4807,6 +4807,13 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			callout:   true,
 			noReplies: true,
 		},
+		a2aWebConsoleBusUser: {
+			// The web console server (#9208): core publishes only, a console
+			// turn and a read request, and its own inbox for the replies. No
+			// stream verb and no account-level JetStream subject: it reads
+			// conversations through the gateway, never off the bus.
+			callout: true,
+		},
 	}
 	var staticRows, calloutRows []string
 	for user, row := range rows {
@@ -5200,7 +5207,11 @@ func consoleDoorViolations(ids []a2aIdentity) []string {
 		owners        []string
 		grants        func(a2aIdentity) []string
 	}{
-		{"publish", consoleInbound, []string{"console", a2aConsoleMCPUser}, func(id a2aIdentity) []string { return id.publish }},
+		{"publish", consoleInbound, []string{"console", a2aConsoleMCPUser, a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.publish }},
+		// The console read route (#9208): only the web console asks; the
+		// gateway answers on the asker's inbox (served from step 2).
+		{"publish", a2aConsoleReadSubjects, []string{a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.publish }},
+		{"subscribe", a2aConsoleReadSubjects, []string{"gateway"}, func(id a2aIdentity) []string { return id.subscribe }},
 		{"publish", consoleConfirm, []string{"console"}, func(id a2aIdentity) []string { return id.publish }},
 		{"publish", consoleOutbound, []string{"gateway"}, func(id a2aIdentity) []string { return id.publish }},
 		{"subscribe", consoleInbound, []string{"gateway"}, func(id a2aIdentity) []string { return id.subscribe }},
@@ -5211,6 +5222,12 @@ func consoleDoorViolations(ids []a2aIdentity) []string {
 	for _, id := range ids {
 		for _, r := range rules {
 			if slices.Contains(r.owners, id.user) {
+				continue
+			}
+			// A subscribe the identity's own deny list removes for the whole
+			// pattern reaches nothing there (a2aBrowserSubscribeDeny keeps
+			// the console read route's tokens off every a2a.> reader).
+			if r.verb == "subscribe" && slices.Contains(id.denySubscribe, r.pattern) {
 				continue
 			}
 			for _, g := range r.grants(id) {
