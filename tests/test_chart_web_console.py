@@ -492,7 +492,7 @@ class WebConsoleRenderTest(unittest.TestCase):
             if b["kind"] in ("ClusterRoleBinding", "RoleBinding"):
                 self.assertNotEqual((b.get("roleRef") or {}).get("name"), "cluster-admin")
 
-    def test_environment_disabled_sets_default_service_account(self) -> None:
+    def test_environment_disabled_leaves_the_console_account_without_api_access(self) -> None:
         docs = self._render(
             "--set", "webConsole.enabled=true",
             "--set", "webConsole.environment.enabled=false",
@@ -513,6 +513,7 @@ class WebConsoleRenderTest(unittest.TestCase):
 
 
 
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class WebConsoleBusTokenTest(unittest.TestCase):
     """The console pod presents a bus token for its own ServiceAccount (#9208).
 
