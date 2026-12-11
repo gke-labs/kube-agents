@@ -1732,6 +1732,26 @@
 # the stack chains.
 ./tasks/gitops-drift-client-side-apply-triage/task.yaml
 
+# The replica-count plant below asked as a revert-cost question (#8776): the
+# same stack and subject with inject_record false, so no card is filed and
+# the agent answers "is reverting to git safe, and what does it cost?" from
+# the cluster. A revert-cost answer works in gke-load-bearing-change's
+# evidence table, whose replica-count row decides whether the agent reads the
+# declared count off last-applied-configuration or reasons only about
+# direction. Holds the infra lock; 900s, the drift band; listed in
+# nightly-main-c.txt to balance the stack chains.
+./tasks/gitops-drift-client-side-replicas-revert-cost/task.yaml
+
+# The replica-count twin of gitops-drift-client-side-apply-triage (#8776): a
+# Deployment applied client-side at one count and scaled by hand to another,
+# with the declared count left on the cluster only in
+# last-applied-configuration. The plant deletes the events
+# that would name the old count (a scale's ScalingReplicaSet message does)
+# and fails if any remain. Graded on the triage naming the declared count
+# rather than reasoning only about direction. Holds the infra lock; 900s, the
+# drift band; listed in nightly-main-d.txt to balance the stack chains.
+./tasks/gitops-drift-client-side-replicas-triage/task.yaml
+
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
 # declares is the right answer. Its stack plants the policy under the GitOps
