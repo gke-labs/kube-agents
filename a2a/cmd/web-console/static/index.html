@@ -4802,8 +4802,15 @@
           return true;
         }
         return claims.some((claim) => {
-          const hostPort = claim.slice(claim.indexOf("://") + 3).replace(/[.,;!]+$/, "");
-          if (hostPort === "" || hostPort.includes("@")) return true;
+          // Trailing sentence punctuation trimmed by hand: a regex anchored at
+          // the end backtracks over every run, quadratic on a long one.
+          let hostPort = claim.slice(claim.indexOf("://") + 3);
+          let end = hostPort.length;
+          while (end > 0 && ".,;!".includes(hostPort[end - 1])) end--;
+          hostPort = hostPort.slice(0, end);
+          // A claim with user info (user@host) never equals a target's
+          // hostname, so it counts as another host, as the Go check rules.
+          if (hostPort === "") return true;
           return hostPort.replace(/:\d+$/, "").toLowerCase() !== dest;
         });
       }
@@ -4833,7 +4840,10 @@
         html = html.replace(
           /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/g,
           (m0, label, href) => {
-            if (linkLabelMisnamesHost(label, href)) return m0;
+            // The check reads the label as written: a code span in it is put
+            // back first, so a URL in backticks is a claim like any other.
+            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+            if (linkLabelMisnamesHost(written, href)) return m0;
             const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
             anchors.push(
               `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,

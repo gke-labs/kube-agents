@@ -1507,10 +1507,18 @@ const cases = {
   parenURL: "[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))",
   misnamedHost: "[https://console.cloud.google.com/x](https://evil.example/y)",
   sameHost: "[https://example.com/a](https://example.com/b)",
+  backtickLabel: "[` + "`https://good.example/x`" + `](https://evil.example/y)",
+  userInfoLabel: "[https://user@example.com/a](https://example.com/b)",
+  unreadableTarget: "[https://example.com/a](https://[bad/x)",
+  caseAndPort: "[https://Example.COM:8443/a](https://example.com/b)",
   forgedPlaceholder: "\u00000\u0000 and \u00010\u0001 and ` + "`c`" + ` and [d](https://example.com/d)",
 };
 const out = {};
 for (const [k, v] of Object.entries(cases)) out[k] = renderInline(v);
+const dots = "[https://" + ".".repeat(40000) + "x](https://example.com/)";
+const t0 = Date.now();
+renderInline(dots);
+out.dotsMs = String(Date.now() - t0);
 console.log(JSON.stringify(out));`
 	var got map[string]string
 	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
@@ -1535,6 +1543,7 @@ console.log(JSON.stringify(out));`
 		"outerBracket":      {"[see " + anchor("https://example.com/a", "seeded-a") + "]"},
 		"parenURL":          {anchor("https://console.cloud.google.com/logs/query;query=severity%3D(ERROR)", "logs") + "</p>"},
 		"sameHost":          {anchor("https://example.com/b", "https://example.com/a")},
+		"caseAndPort":       {anchor("https://example.com/b", "https://Example.COM:8443/a")},
 		"forgedPlaceholder": {"<p>0 and 0 and <code>c</code> and " + anchor("https://example.com/d", "d") + "</p>"},
 	} {
 		for _, w := range want {
@@ -1551,8 +1560,16 @@ console.log(JSON.stringify(out));`
 	}
 	// A label naming another host than its target stays text, as the chat
 	// renderers leave it (chattext.LinkLabelMisnamesHost).
-	if strings.Contains(got["misnamedHost"], "<a ") {
-		t.Errorf("a label naming another host became a link: %s", got["misnamedHost"])
+	// So do a URL in backticks, user info, and a target whose host can't be
+	// read; a host differing only in case or by a port is the same host.
+	for _, k := range []string{"misnamedHost", "backtickLabel", "userInfoLabel", "unreadableTarget"} {
+		if strings.Contains(got[k], "<a ") {
+			t.Errorf("%s: a label naming another host became a link: %s", k, got[k])
+		}
+	}
+	// A long run of punctuation in a label's URL renders in linear time.
+	if ms, err := strconv.Atoi(got["dotsMs"]); err != nil || ms > 250 {
+		t.Errorf("a label of 40,000 dots took %s ms to render, want under 250", got["dotsMs"])
 	}
 	if strings.Contains(got["codeInUrl"], "<a ") {
 		t.Errorf("a link whose URL holds a code span became an anchor: %s", got["codeInUrl"])
