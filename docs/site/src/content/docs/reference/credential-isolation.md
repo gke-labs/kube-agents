@@ -469,7 +469,7 @@ The broker's log shows the queueing (`request waited … for a slot`, `… for m
 
 The broker CLI wrappers (`gcloud`, plus `kubectl` on an `AgentProfile` worker not routed through `<name>-kube-proxy`) retry a refusal at the slot cap, the memory budget, a class share or the profile share by themselves, up to four more times. Each retry follows a jittered wait of about 2, 4, 8 and 16 seconds at most (or a `Retry-After` the reply carries, held between 2 and 30 seconds) and prints one stderr line. A refusal at the slot cap, the memory budget or a class share comes after a 60-second queue, so the wrappers stop after about two minutes rather than outlive the terminal tool's 180-second limit.
 
-The version-control skill's broker calls retry on the same schedule, but only a refusal the broker marks as given before it admitted the request, when nothing has run. A refusal from the forge itself, its rate limit among them, is never retried.
+The version-control skill's broker calls retry on the same schedule, but only a refusal the broker marks as given before it admitted the request, when nothing has run. A refusal from the forge itself, its rate limit among them, is never retried. A call the broker holds to keep the forge's request quota is answered the same way, with the time to try again, and is not retried either.
 
 A command still refused when the retries run out fails with `credential proxy throttled: gave up after … attempts`; run it again later. The per-role caps (`the session role is limited to …`, and the scope publisher's) are not retried, because they are the caller's own limit; wait for one of its commands to finish.
 
