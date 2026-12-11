@@ -223,8 +223,10 @@ class PublishTest(unittest.TestCase):
     def alternate(self, n, answer, version=VERSION, pod_dir=None, root=None):
         entry = {"fingerprint": fp(n), "answer": {"content": f"answer {answer[0]}"}, "normalizer_version": version}
         if root is not None:
-            # (settings hash, first message hash), as replay_proxy.py saves them.
-            entry.update(diag_settings_hash=root[0], message_hashes=[root[1], "e" * 16])
+            # (settings hash, first message's diagnosis hash), as replay_proxy.py
+            # saves them; the key's message hash drifts, so it differs.
+            entry.update(diag_settings_hash=root[0], diag_message_hashes=[root[1], "e" * 16],
+                         message_hashes=["f" * 16, "e" * 16])
         self.cache_file(f"alts/{fp(n)}/{answer}.json", json.dumps(entry), pod_dir)
 
     def test_each_reps_answer_goes_up_whether_its_run_passed_or_failed(self):
@@ -572,13 +574,22 @@ class PublishTest(unittest.TestCase):
                          "the newest record holds the fullest count, as produced_counts does")
 
     def test_an_entry_root_needs_both_hashes_in_their_shape(self):
-        good = {"diag_settings_hash": "1" * 64, "message_hashes": ["2" * 16, "3" * 16]}
+        good = {"diag_settings_hash": "1" * 64, "diag_message_hashes": ["2" * 16, "3" * 16]}
         self.assertEqual(P.entry_root(good), "1" * 64 + "-" + "2" * 16)
-        for broken in ({}, {"diag_settings_hash": "1" * 64}, {"message_hashes": ["2" * 16]},
-                       dict(good, message_hashes=[]), dict(good, diag_settings_hash="not hex"),
-                       dict(good, message_hashes=[None])):
+        for broken in ({}, {"diag_settings_hash": "1" * 64}, {"diag_message_hashes": ["2" * 16]},
+                       dict(good, diag_message_hashes=[]), dict(good, diag_settings_hash="not hex"),
+                       dict(good, diag_message_hashes=[None])):
             with self.subTest(entry=broken):
                 self.assertEqual(P.entry_root(broken), "")
+
+    def test_an_entry_root_takes_the_diagnosis_hash_of_the_first_message(self):
+        # The key's message hash shares a placeholder mapping with the rest of
+        # the request, so it drifts; the diagnosis hash does not.
+        entry = {"diag_settings_hash": "1" * 64, "diag_message_hashes": ["2" * 16], "message_hashes": ["9" * 16]}
+        self.assertEqual(P.entry_root(entry), "1" * 64 + "-" + "2" * 16)
+        older = {"diag_settings_hash": "1" * 64, "message_hashes": ["9" * 16]}
+        self.assertEqual(P.entry_root(older), "1" * 64 + "-" + "9" * 16,
+                         "an entry saved before diag_message_hashes falls back to the key's")
 
     def test_the_first_night_to_record_a_key_keeps_it(self):
         earlier = self.bucket.path(f"gs://{BUCKET}/replay-cache/{VERSION}/answers/{fp(1)}.json")

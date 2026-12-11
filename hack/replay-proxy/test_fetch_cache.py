@@ -1298,6 +1298,28 @@ class AncestorOfTest(unittest.TestCase):
             self.assertEqual(json.load(handle), {"builds": ["100"], "commit_builds": {self.base: ["100"]}})
         self.assertEqual(result.downloaded, 3, "what is fetched does not change: only the night does")
 
+    def test_the_fetch_anchors_on_the_ancestor_night_when_nights_differ(self):
+        # Last night on base, tonight on side with a changed worker prompt.
+        # The lane on head (--print-commit chose base) anchors on base, as
+        # without the option it would anchor on tonight.
+        names = {7: f"alts/{fp(1)}-{fp(7)}.json", 8: f"alts/{fp(1)}-{fp(8)}.json", 11: f"alts/{fp(1)}-{fp(11)}.json"}
+        self.objects(VERSION, *names.values())
+        for build, created, commit, counts, root in (
+                ("100", NOW - 26 * HOUR, self.base, {7: 3, 8: 5}, WORKER_ROOT),
+                ("200", NOW - 1 * HOUR, self.side, {7: 4, 11: 2}, CHANGED_WORKER_ROOT)):
+            self.record(build, 1, {VERSION: [names[a] for a in counts]}, created=created, job=self.job(commit),
+                        produced={VERSION: {fp(1): sorted(fp(a) for a in counts)}},
+                        counts={VERSION: {fp(1): {fp(a): c for a, c in counts.items()}}},
+                        roots={VERSION: {root: MANY}})
+        for ancestry, anchor, arrived in ((None, ["200"], [7, 11]), (self.ancestry(), ["100"], [7, 8])):
+            with self.subTest(ancestry=ancestry is not None):
+                shutil.rmtree(self.dest, ignore_errors=True)
+                result = self.fetcher(max_age_hours=30, ancestry=ancestry).fetch(self.dest)
+                self.assertEqual(result.night_builds, anchor)
+                self.assertEqual(result.skipped, {FC.ANCHOR_PREFERRED: 1})
+                self.assertEqual(sorted(int(n[:-len(".json")], 16)
+                                        for n in os.listdir(os.path.join(self.dest, "alts", fp(1)))), arrived)
+
     def test_the_night_out_is_empty_with_no_ancestor_night(self):
         self.objects(VERSION, *(f"answers/{fp(i)}.json" for i in (2, 3)))
         self.record("200", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 2 * HOUR, job=self.job(self.side))
@@ -1409,15 +1431,15 @@ class PreferAnchorTest(unittest.TestCase):
 
     def test_a_root_below_the_threshold_does_not_split_two_nights(self):
         rare = FC.ROOT_MIN_COUNT - 1
-        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {WORKER_ROOT: MANY, CHANGED_WORKER_ROOT: rare})
-        self.night(ANCHOR, NOW, self.NEWEST, {WORKER_ROOT: MANY})
+        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, self.NEWEST, {WORKER_ROOT: MANY, CHANGED_WORKER_ROOT: rare})
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(self.rules(result), {(OLDER,): FC.NIGHT_POOLED})
         self.assertEqual(self.arrived(1), [7, 8])
 
     def test_a_root_at_the_threshold_splits_two_nights(self):
-        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {WORKER_ROOT: MANY, CHANGED_WORKER_ROOT: FC.ROOT_MIN_COUNT})
-        self.night(ANCHOR, NOW, self.NEWEST, {WORKER_ROOT: MANY})
+        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, self.NEWEST, {WORKER_ROOT: MANY, CHANGED_WORKER_ROOT: FC.ROOT_MIN_COUNT})
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(self.rules(result), {(OLDER,): FC.NIGHT_ANCHOR_PREFERRED})
 
@@ -1429,14 +1451,69 @@ class PreferAnchorTest(unittest.TestCase):
         self.assertEqual(self.rules(result), {(OLDER,): FC.NIGHT_POOLED})
 
     def test_a_night_counts_its_builds_roots_together(self):
-        # Two shards of the older night each saw the old worker root under the
-        # threshold; together they reach it, and the anchor never saw it.
+        # Two shards of the anchor night each saw the changed worker root under
+        # the threshold; together they reach it, and the older night never saw it.
         half = -(-FC.ROOT_MIN_COUNT // 2)
-        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {FRONT_ROOT: MANY, WORKER_ROOT: half})
-        self.night("102", NOW - 24 * HOUR + 60, {3: {12: 1}}, {WORKER_ROOT: half})
+        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {FRONT_ROOT: MANY})
+        self.night(ANCHOR, NOW, self.NEWEST, {FRONT_ROOT: MANY, CHANGED_WORKER_ROOT: half})
+        self.night("102", NOW + 60, {3: {12: 1}}, {CHANGED_WORKER_ROOT: half})
+        result = self.fetcher(clock=lambda: NOW + 120).fetch(self.dest)
+        self.assertEqual(result.night_builds, [ANCHOR, "102"])
+        self.assertEqual(self.rules(result), {(OLDER,): FC.NIGHT_ANCHOR_PREFERRED})
+
+    def test_a_partial_anchor_missing_a_root_the_older_night_has_pools_fully(self):
+        # Tonight's shards have not reached the cluster an older full night ran
+        # (a Cluster Agent's root names its cluster): the same prompts, so no difference.
+        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {FRONT_ROOT: MANY, WORKER_ROOT: MANY})
         self.night(ANCHOR, NOW, self.NEWEST, {FRONT_ROOT: MANY})
         result = self.fetcher().fetch(self.dest)
-        self.assertEqual(self.rules(result), {(OLDER, "102"): FC.NIGHT_ANCHOR_PREFERRED})
+        self.assertEqual(self.rules(result), {(OLDER,): FC.NIGHT_POOLED})
+        self.assertEqual(self.arrived(1), [7, 8])
+        self.assertEqual(result.skipped, {})
+        rule = result.night_rules[0]
+        self.assertEqual((rule.roots_only_anchor, rule.roots_only_night), (0, 1), "reported, not decisive")
+
+    def test_a_key_whose_anchor_answer_never_arrives_gets_the_differing_nights_back(self):
+        # The anchor's only answer at key 1 is gone from the bucket (lifecycle,
+        # a failed copy): the alternates the rule left out there are restored
+        # and weighed by the older night's counts, as pooling would.
+        self.night(OLDER, NOW - 24 * HOUR, {1: {7: 3, 8: 5, 12: 2}, 2: {9: 2}}, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, {1: {7: 4}, 2: {9: 1}}, {CHANGED_WORKER_ROOT: MANY})
+        os.remove(os.path.join(self.bucket.root, "replay-cache", VERSION, f"alts/{fp(1)}-{fp(7)}.json"))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.rules(result), {(OLDER,): FC.NIGHT_ANCHOR_PREFERRED})
+        self.assertEqual(self.arrived(1), [8, 12])
+        self.assertEqual(self.weights(fp(1)), {fp(8): 5, fp(12): 2})
+        self.assertEqual(self.arrived(2), [9], "a key whose anchor answer arrived keeps the rule")
+        self.assertEqual((result.restored, result.skipped, result.night_rules[0].left_out), (2, {}, 0))
+
+    def test_a_key_with_a_pooling_nights_answer_restores_nothing(self):
+        # The anchor's answer is gone, but a night that pools with it gave 8: the key has an answer.
+        self.night("99", NOW - 28 * HOUR, {1: {8: 2}}, {CHANGED_WORKER_ROOT: MANY})
+        self.night(OLDER, NOW - 16 * HOUR, {1: {7: 3, 8: 5, 12: 2}}, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, self.NEWEST, {CHANGED_WORKER_ROOT: MANY})
+        os.remove(os.path.join(self.bucket.root, "replay-cache", VERSION, f"alts/{fp(1)}-{fp(7)}.json"))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.arrived(1), [8])
+        self.assertEqual((result.restored, result.skipped), (0, {FC.ANCHOR_PREFERRED: 1}))
+
+    def test_an_alternate_a_kept_build_counts_zero_times_is_left_out_by_the_rule(self):
+        # The anchor lists 8 with a count of 0; only the older, differing night
+        # vouched for it, so the rule left it out, not a zero count.
+        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, {1: {7: 4, 8: 0}}, {CHANGED_WORKER_ROOT: MANY})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.arrived(1), [7])
+        self.assertEqual(result.skipped, {FC.ANCHOR_PREFERRED: 1})
+        self.assertEqual(result.night_rules[0].left_out, 1)
+
+    def test_an_alternate_no_build_vouches_for_stays_a_zero_count(self):
+        # The differing night counts 12 0 times itself: refused for that, whatever the rule.
+        self.night(OLDER, NOW - 24 * HOUR, {1: {7: 3, 12: 0}}, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, self.NEWEST, {CHANGED_WORKER_ROOT: MANY})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.skipped, {FC.ZERO_COUNT: 1})
+        self.assertEqual(result.night_rules[0].left_out, 0)
 
     def test_a_night_without_root_counts_pools_as_before(self):
         for older_roots, anchor_roots in (({WORKER_ROOT: MANY}, None), (None, {CHANGED_WORKER_ROOT: MANY})):
@@ -1477,6 +1554,16 @@ class PreferAnchorTest(unittest.TestCase):
                 with self.assertRaises(FC.Refused):
                     self.fetcher().fetch(self.dest)
 
+    def test_a_root_count_outside_its_shape_refuses_on_any_record(self):
+        # A record of another job is checked too, as --print-commit checks it.
+        self.night(ANCHOR, NOW, self.NEWEST, {FRONT_ROOT: MANY})
+        self.record("103", 1, {VERSION: []}, job={"name": "x", "mode": "today", "forge": "github"},
+                    roots="not a map")
+        with self.assertRaises(FC.Refused):
+            self.fetcher().fetch(self.dest)
+        with self.assertRaises(FC.Refused):
+            self.fetcher().night_commit()
+
     def test_the_summary_names_the_nights_by_rule(self):
         self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {WORKER_ROOT: MANY})
         self.night(ANCHOR, NOW, self.NEWEST, {CHANGED_WORKER_ROOT: MANY})
@@ -1498,6 +1585,7 @@ class PreferAnchorTest(unittest.TestCase):
             FC.NIGHT_UNCOMPARED: [],
         })
         self.assertEqual(summary["skipped"], {FC.ANCHOR_PREFERRED: 1})
+        self.assertEqual(summary[FC.SUMMARY_ANCHOR_MISSING_RESTORED], 0)
 
 
 if __name__ == "__main__":

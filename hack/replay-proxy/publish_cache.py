@@ -53,9 +53,10 @@ the build has confirmed so far, how many of its producing requests were
 attributed to graded runs (run_attribution.Attribution.graded_count); and
 under `root_counts`, the same counts summed by conversation root: the root of
 an alternate's key is its recorded request's settings hash and first message
-(the saved entry's `diag_settings_hash` and `message_hashes[0]`), so a change
-to an agent's system prompt or tool schemas between two nights shows as a
-root one night has and the other lacks. The replay lane reads these to fetch
+(the saved entry's `diag_settings_hash` and `diag_message_hashes[0]`, or
+`message_hashes[0]` in an entry saved before the diagnosis hashes), so a
+change to an agent's system prompt, tool schemas or request settings between
+two nights shows as a root one night has and the other lacks. The replay lane reads these to fetch
 exactly the answers recent nightlies produced, to weigh them, and to decide
 whether two nights may pool (fetch_cache.py), and to compare verdicts
 (lane_report.py).
@@ -145,8 +146,13 @@ RECORD_PRODUCED_COUNTS = "produced_counts"
 # to decide whether they pool (fetch_cache.py); a record written before it
 # has none, and the lane then pools as it did before.
 RECORD_ROOT_COUNTS = "root_counts"
-# A root is `<diag_settings_hash>-<message_hashes[0]>` of the saved entry: the
-# tool schemas and the first (system) message, as the key normalized them.
+# A root is `<diag_settings_hash>-<diag_message_hashes[0]>` of the saved entry:
+# the request settings (tools, model, LiteLLM setup) and the first (system)
+# message, each normalized on its own (diagnosis.py), so neither drifts with
+# the rest of the conversation. The key's `message_hashes[0]` shares one
+# placeholder mapping with the tools and later messages, so the same system
+# prompt can hash differently from one request to the next; it stands in only
+# for an entry saved before `diag_message_hashes`.
 ROOT_SEPARATOR = "-"
 ROOT_RE = re.compile(rf"^{HEX}{re.escape(ROOT_SEPARATOR)}{HEX}\Z")
 # The recording job: its Prow job name, the install mode it graded (next; a
@@ -235,9 +241,15 @@ def produced(names: Iterable[str]) -> Dict[str, List[str]]:
 
 
 def entry_root(entry: Dict[str, object]) -> str:
-    """A saved entry's conversation root (RECORD_ROOT_COUNTS), or empty when the entry lacks either hash."""
+    """A saved entry's conversation root (RECORD_ROOT_COUNTS), or empty when the entry lacks either hash.
+
+    The first message's hash is `diag_message_hashes[0]`; `message_hashes[0]`
+    only when the entry has no `diag_message_hashes` (saved before them).
+    """
     settings = entry.get(replay_cache.ENTRY_DIAG_SETTINGS_HASH)
-    hashes = entry.get(replay_cache.ENTRY_MESSAGE_HASHES)
+    hashes = entry.get(replay_cache.ENTRY_DIAG_MESSAGE_HASHES)
+    if hashes is None:
+        hashes = entry.get(replay_cache.ENTRY_MESSAGE_HASHES)
     first = hashes[0] if isinstance(hashes, list) and hashes else None
     root = f"{settings}{ROOT_SEPARATOR}{first}" if isinstance(settings, str) and isinstance(first, str) else ""
     return root if ROOT_RE.match(root) else ""
