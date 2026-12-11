@@ -110,7 +110,16 @@ def _argvs(text: str) -> list[list[str]]:
 
 
 def _subcommand_after(argv: list[str], at: int) -> str | None:
-    """The subcommand the script at ``argv[at]`` runs, past its top-level flags."""
+    """The subcommand the script at ``argv[at]`` runs, past its top-level flags.
+
+    None when a usage flag is among its words anywhere, before the subcommand or
+    after it: argparse prints the help and runs nothing, as ``verifiers`` reads
+    any run (``_USAGE_FLAGS``).
+    """
+    from kube_agents_bench.verifiers import _USAGE_FLAGS  # lazy: verifiers is heavy
+
+    if any(word in _USAGE_FLAGS for word in argv[at + 1 :]):
+        return None
     i = at + 1
     while i < len(argv):
         word = argv[i]

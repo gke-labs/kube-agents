@@ -195,6 +195,10 @@ def test_the_call_is_read_as_the_shell_reads_it(command: str, sub: str) -> None:
         "cat decision_memory.py why.txt",
         "python3 decision_memory.py --repo x why.txt",
         "python3 decision_memory.py --help",
+        "python3 decision_memory.py --help recall",
+        "python3 decision_memory.py -h why",
+        "python3 decision_memory.py --repo /work why --help",
+        "python3 decision_memory.py --repo /work check -h --base origin/main",
     ],
 )
 def test_a_call_that_does_not_run_a_subcommand_is_not_recorded(command: str) -> None:
