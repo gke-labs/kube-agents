@@ -4390,7 +4390,7 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         # the printer columns; the header goes when the caller asked.
         ran, drop = ccm.kubectl_argv(["kubectl", "get", "containerclusters", "--no-headers"])
         self.assertEqual((["kubectl", "get", "containerclusters", "--show-kind"], True), (ran, drop))
-        table = "NAME                                                  AGE   READY   STATUS     STATUS AGE\n" \
+        table = "NAME                                                 AGE   READY   STATUS     STATUS AGE\n" \
                 "containercluster.container.cnrm.cloud.google.com/x   5m    True    UpToDate   5m\n"
         self.assertEqual((table.split("\n", 1)[1], "kept"), ccm.kubectl_redact_output(ran, table, False, drop))
         # Under all namespaces, a section of another kind passes as it came.

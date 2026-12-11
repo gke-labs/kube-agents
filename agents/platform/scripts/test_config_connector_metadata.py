@@ -352,7 +352,7 @@ def kubectl(*words):
 
 
 TABLE = (
-    "NAME                                                  AGE   READY   STATUS     STATUS AGE\n"
+    "NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
     "containercluster.container.cnrm.cloud.google.com/c   5d    True    UpToDate   5d\n"
 )
 
@@ -478,9 +478,11 @@ class KubectlRedactTest(unittest.TestCase):
         ran, drop = ccm.kubectl_argv(kubectl("get", "containerclusters", "--no-headers"))
         out, outcome = ccm.kubectl_redact_output(ran, TABLE, False, drop)
         self.assertEqual((out, outcome), (TABLE.split("\n", 1)[1], "kept"))
-        two = TABLE + "\n" + TABLE.replace("containercluster.", "containernodepool.")
+        # The pool's name is a character longer, so its NAME column is too.
+        pools = TABLE.replace("containercluster.", "containernodepool.").replace("NAME ", "NAME  ", 1)
+        two = TABLE + "\n" + pools
         out, _ = ccm.kubectl_redact_output(ran, two, False, True)
-        self.assertEqual(out, TABLE.split("\n", 1)[1] + "\n" + TABLE.replace("containercluster.", "containernodepool.").split("\n", 1)[1])
+        self.assertEqual(out, TABLE.split("\n", 1)[1] + "\n" + pools.split("\n", 1)[1])
 
     def test_output_it_cant_read_is_withheld(self):
         withheld = (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld")
@@ -625,7 +627,7 @@ class KubectlReviewFixesTest(unittest.TestCase):
 
     def test_an_all_namespaces_listing_judges_only_the_two_kinds_sections(self):
         pods = "NAMESPACE   NAME      READY   STATUS    RESTARTS   AGE\ninfra       pod/web   1/1     Running   0          5m\n"
-        clusters = ("NAMESPACE   NAME                                                  AGE   READY   STATUS     STATUS AGE\n"
+        clusters = ("NAMESPACE   NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
                     "infra       containercluster.container.cnrm.cloud.google.com/c   5d    True    UpToDate   5d\n")
         argv = kubectl("get", "all,containerclusters", "--all-namespaces", "--show-kind")
         out = pods + "\n" + clusters
@@ -649,6 +651,30 @@ class KubectlReviewFixesTest(unittest.TestCase):
         for key in ("metadata.name", "{metadata.name}", ".metadata.creationTimestamp"):
             self.assertIsNone(ccm.kubectl_refusal(kubectl("get", "containerclusters", "--sort-by", key)), key)
 
+
+
+# Tables printed by kubectl's own table printer (k8s.io/cli-runtime v0.37.2 printers.NewTablePrinter,
+# with --show-kind as the broker runs it) from the ContainerCluster CRD's columns, with invented values:
+# empty READY and STATUS cells, labels, <none>, and the padding kubectl leaves at the end of a row.
+KUBECTL_PRINTER_TABLES = {
+    'default': (kubectl("get", "containerclusters"), "NAME                                                             AGE   READY   STATUS               STATUS AGE\ncontainercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d\ncontainercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m\ncontainercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                \n"),
+    'all-namespaces': (kubectl("get", "containerclusters", "-A"), "NAMESPACE   NAME                                                             AGE   READY   STATUS               STATUS AGE\ninfra       containercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d\ninfra       containercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m\napps        containercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                \n"),
+    'label-column': (kubectl("get", "containerclusters", "-L", "team", "-L", "example.com/owner"), "NAME                                                             AGE   READY   STATUS               STATUS AGE   TEAM   OWNER\ncontainercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d           sre    \ncontainercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m                  \ncontainercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                                    \n"),
+    'show-labels': (kubectl("get", "containerclusters", "--show-labels"), "NAME                                                             AGE   READY   STATUS               STATUS AGE   LABELS\ncontainercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d           team=sre\ncontainercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m           <none>\ncontainercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                             <none>\n"),
+    'wide': (kubectl("get", "containerclusters", "-o", "wide"), "NAME                                                             AGE   READY   STATUS               STATUS AGE\ncontainercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d\ncontainercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m\ncontainercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                \n"),
+}
+
+
+class KubectlPrinterTablesTest(unittest.TestCase):
+    def test_tables_kubectls_printer_writes_pass_as_they_came(self):
+        for name, (argv, table) in KUBECTL_PRINTER_TABLES.items():
+            with self.subTest(name=name):
+                self.assertEqual(ccm.kubectl_redact_output(argv, table, False), (table, "kept"))
+
+    def test_a_second_word_in_a_printed_cell_is_withheld(self):
+        argv, table = KUBECTL_PRINTER_TABLES["default"]
+        bad = table.replace("DependencyNotReady   3m", "DependencyNotReady   3m x", 1)
+        self.assertEqual(ccm.kubectl_redact_output(argv, bad, False), (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -924,7 +924,7 @@ class ExecConfigConnectorTest(unittest.TestCase):
         f"spec:\n  nodeConfig:\n    metadata:\n      startup-script: {VALUE}\n"
     )
     TABLE = (
-        "NAME                                                  AGE   READY   STATUS     STATUS AGE\n"
+        "NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
         "containercluster.container.cnrm.cloud.google.com/c   5d    True    UpToDate   5d\n"
     )
     ROLES = (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION)
