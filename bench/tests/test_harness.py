@@ -2373,6 +2373,83 @@ def test_a_timing_file_that_will_not_write_leaves_the_run_alone(
     assert not target.is_file()
 
 
+# --- the worker memory calls file (#1730) -------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_WORKER_MEMORY_FILE per repetition and
+# copies the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_worker_memory_calls_even_when_there_were_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "worker_memory_calls.json"
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "complete": True, "gaps": [], "calls": []}
+
+
+def test_write_worker_memory_records_the_workers_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "worker_memory_calls.json"
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(target))
+    trajectory = [
+        {"agent": "platform", "task": "t_1", "name": "session_search", "args": {"query": "mercury"}, "result": "x" * 40, "status": "completed"},
+        {"name": "memory", "args": {"action": "read"}, "result": "front door", "status": "completed"},
+    ]
+
+    harness._write_worker_memory(AgentResult(output="", trajectory=trajectory))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "complete": True,
+        "gaps": [],
+        "calls": [
+            {
+                "agent": "platform",
+                "task": "t_1",
+                "tool": "session_search",
+                "status": "completed",
+                "args": '{"query": "mercury"}',
+                "result_chars": 40,
+            }
+        ],
+    }
+
+
+def test_write_worker_memory_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_WORKER_MEMORY_FILE", raising=False)
+    harness._write_worker_memory(AgentResult(output="", trajectory=[]))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_worker_memory_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(tmp_path / "worker_memory_calls.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the reader blew up")
+
+    monkeypatch.setattr(harness.worker_memory, "record", _raises)
+    (tmp_path / "worker_memory_calls.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's worker memory calls were not written" in caplog.text and "the reader blew up" in caplog.text
+    assert not (tmp_path / "worker_memory_calls.json").exists()
+
+
 # --- the delivered reply's shape file -----------------------------------------
 #
 # hack/ci-eval-pr.sh sets KUBE_AGENTS_SHAPE_FILE per repetition and copies the
