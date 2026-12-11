@@ -723,13 +723,25 @@ class RuntimeRoleWatchTest(unittest.TestCase):
 
     def test_a_scoped_pool_account_is_given_no_project_role(self):
         # scoped_pool.tf provisions the accounts with no grant of their own,
-        # which is why the watch allows them none.
-        pool = (REPO_ROOT / "terraform" / "modules" / "kube-agents-iam" / "scoped_pool.tf").read_text(encoding="utf-8")
-        self.assertNotRegex(pool, r'(?m)^resource "google_(project|folder|organization)_iam_(member|binding)"')
+        # which is why the watch allows them none: no project, folder or
+        # organisation IAM resource in the module, or in the full install that
+        # consumes its output, names a pool account.
         module = REPO_ROOT / "terraform" / "modules" / "kube-agents-iam"
-        for tf in sorted(module.glob("*.tf")):
-            with self.subTest(file=tf.name):
-                self.assertNotRegex(tf.read_text(encoding="utf-8"), r'member\s*=\s*"serviceAccount:\$\{google_service_account\.scoped')
+        files = [*sorted(module.glob("*.tf")), REPO_ROOT / "terraform" / "examples" / "full-install" / "main.tf"]
+        start = re.compile(r'(?m)^resource "google_(project|folder|organization)_iam_(member|binding|policy)" "[^"]*"\s*\{')
+        pool_ref = re.compile(r"google_service_account\.scoped\b|scoped_service_accounts\b")
+        blocks = 0
+        for tf in files:
+            text = tf.read_text(encoding="utf-8")
+            for match in start.finditer(text):
+                depth, end = 1, match.end()
+                while depth and end < len(text):
+                    depth += {"{": 1, "}": -1}.get(text[end], 0)
+                    end += 1
+                blocks += 1
+                with self.subTest(file=tf.name, at=match.start()):
+                    self.assertNotRegex(text[match.start():end], pool_ref)
+        self.assertGreater(blocks, 0, "no IAM resource found; the pattern no longer matches the Terraform")
         self.assertEqual((), tuple(self.watch.SCOPED_POOL_ALLOWED_ROLES))
 
     def test_the_profiles_namespace_suffix_is_the_operators(self):

@@ -433,11 +433,12 @@ container's own credentials resolve to; the CR's
 `spec.security.workloadIdentityFederation`, when both its fields are set, is the
 one the broker impersonates instead, and both are checked. With federation
 armed, an absent annotation is said once, since the agent container then has no
-Google credential of its own; with neither, there is no account to check and the
-job reports a check failure, once. The account the CR itself declares in
-`spec.security.serviceAccountAnnotations` stays checked whatever the live
-ServiceAccount says, since a namespace admin can edit that annotation, and a live
-annotation that is absent or names another account is said once.
+Google credential of its own; with no annotation, declaration or federation,
+there is no account to check and the job reports a check failure, once. The
+account the CR itself declares in `spec.security.serviceAccountAnnotations` stays
+checked whatever the live ServiceAccount says, since a namespace admin can edit
+that annotation. A live annotation that is absent, names another account or is
+not an email is said once, and so is its return to agreeing with the CR.
 
 The install's other Google identities are checked beside those two:
 
@@ -448,9 +449,11 @@ The install's other Google identities are checked beside those two:
   (`spec.integration.googleChat.serviceAccountEmail`), in the Chat project;
 - every ServiceAccount in the agent's namespace and its profiles namespace whose
   `iam.gke.io/gcp-service-account` annotation names a Google service account, such
-  as the LiteLLM gateway's, checked like the agent's own. A helper may also hold
-  the roles Terraform grants it (`HELPER_BASELINES`: `roles/aiplatform.user` for
-  LiteLLM).
+  as the LiteLLM gateway's, checked like the agent's own. A helper in the agent's
+  namespace may also hold the roles Terraform grants it (`HELPER_BASELINES`:
+  `roles/aiplatform.user` for LiteLLM). LiteLLM's grant goes to the Vertex AI
+  serving project, which the chart's values name and the CR does not; that
+  project is checked only when it is the management project or in the scope.
 
 An account named in two places is checked by the stricter rule. A role bound to a
 ServiceAccount's own Workload Identity principal is not checked (#3450). Then
@@ -459,7 +462,7 @@ each project in the resolved `spec.scope` (`fleet_scope_targets`), four at a
 time, and every role bound to one of those accounts that is not in the script's
 `READ_ONLY_ROLES` (or the account's own allowance above) is a finding, with one exception: on an install that sets
 `spec.integration.billingExport`, the custom role `kubeAgentsBillingExportJobs` is
-expected on that setting's `jobProject`, matched by its name, whether the project or an
+expected of the agent's own accounts on that setting's `jobProject`, matched by its name, whether the project or an
 organisation owns the role. `tests/test_agent_iam_ceiling.py` holds that
 list equal to `read_only_roles` in the full-install composition, and each helper
 baseline and the scoped pool's empty one to what Terraform grants.
@@ -472,7 +475,7 @@ with no line. A role still held is said again once a day, on the first tick from
 stuck card weekly: a grant said once in a busy channel can be missed, and nothing else would raise it
 again. Any other tick on an unchanged account prints nothing. That is why it can run
 hourly: a fresh install or a new grant is named within the hour, and a quiet
-hour costs one `kubectl` pair and one policy read per project, no model turn. A
+hour costs four `kubectl` reads and one policy read per project, no model turn. A
 project whose policy cannot be read keeps its last answer and its failure is
 said once. So does a project missing from a scope the tick could read only in part (the
 render unreadable, or members the reconcile has not resolved), and the partial
