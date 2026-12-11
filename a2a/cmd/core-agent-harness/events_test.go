@@ -137,3 +137,34 @@ func TestOnlyTextFromAWholeEventIsMarkedWhole(t *testing.T) {
 		}
 	}
 }
+
+// A whole event's run of text parts goes out as one whole line, so a step
+// line split across two parts arrives in one piece; a tool call between two
+// runs keeps them apart and in order, and a thinking run is its own line.
+func TestAWholeEventsTextPartsGoOutAsOneLine(t *testing.T) {
+	var got []coreagentwire.Event
+	m := newMapper(func(e coreagentwire.Event) { got = append(got, e) })
+	call := &genai.Part{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "bash", Args: map[string]any{"command": "echo hi"}}}
+	m.observe(ev(false,
+		&genai.Part{Text: "thinking ", Thought: true},
+		&genai.Part{Text: "more", Thought: true},
+		&genai.Part{Text: "Up.\n\n[next: raise its"},
+		&genai.Part{Text: " memory limit]"},
+		call,
+		&genai.Part{Text: "After."},
+	))
+	want := []coreagentwire.Event{
+		{Type: coreagentwire.TypeThinking, Text: "thinking more", Whole: true},
+		{Type: coreagentwire.TypeText, Text: "Up.\n\n[next: raise its memory limit]", Whole: true},
+		{Type: coreagentwire.TypeToolCall, ID: "c1", Tool: "bash"},
+		{Type: coreagentwire.TypeText, Text: "After.", Whole: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("events %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].Type != want[i].Type || got[i].Text != want[i].Text || got[i].Whole != want[i].Whole || got[i].ID != want[i].ID {
+			t.Errorf("event %d: %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

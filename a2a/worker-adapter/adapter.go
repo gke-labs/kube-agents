@@ -1699,9 +1699,13 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						// A streamed piece can end partway into a step line
 						// that the next piece finishes, so an open one at its end
 						// waits for it.
+						// A whole block publishes a tail an earlier piece held
+						// first, so the two go out in order.
 						piece := ev.Text
 						if ev.Delta {
 							piece, a.progressTail = chatanswer.HeldStepTail(a.progressTail + piece)
+						} else {
+							a.flushProgressTail(ctx)
 						}
 						a.publishProgress(ctx, piece)
 					case EventActivity:
