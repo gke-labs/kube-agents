@@ -3887,6 +3887,50 @@ Mutation(
         "gateway's pod create to every identity in its namespace",
     ),
     Mutation(
+        "C3-helpers-rule-names-helpers-alone",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+         "((self.metadata.name != 'helpers')"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "hold only the helpers profile, since helpers-cluster is newer -- and it "
+        "is the one the chart lists unattended on",
+    ),
+    Mutation(
+        "C3-helpers-rule-skips-the-second-tier",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("(size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[1] ==",
+         "(size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[0] =="),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "read the first tier twice, an index slip in the unrolled read -- "
+        "helpers-cluster lists unattended second",
+    ),
+    Mutation(
+        "C3-helpers-rule-drops-scripts-only",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("== 'unattended')) || (has(self.spec.scriptsOnly) && self.spec.scriptsOnly))",
+         "== 'unattended')) || true)"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "drop the scriptsOnly requirement, since the chart always sets it -- a "
+        "values edit or a hand-applied profile then takes prompt children",
+    ),
+    Mutation(
+        "C3-helpers-rule-ratchets-every-update",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("|| (oldSelf.hasValue() && !((oldSelf.value().metadata.name != 'helpers'",
+         "|| (oldSelf.hasValue() || !((oldSelf.value().metadata.name != 'helpers'"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "let every update through, not only one to a profile that already broke "
+        "the rule -- an admitted helpers-cluster can then drop scriptsOnly",
+    ),
+    Mutation(
+        "C3-helpers-rule-chart-copy-names-helpers-alone",
+        "charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+         "((self.metadata.name != 'helpers')"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "edit the chart's CRD copy by hand -- the copy is what an install applies",
+    ),
+    Mutation(
         "C1-broker-colocation-flag-restored",
         "k8s-operator/internal/controller/platformagent_manifests.go",
         ("// buildPodTemplateSpec generates the shared PodTemplateSpec for Deployment and StatefulSet\n",

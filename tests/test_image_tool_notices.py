@@ -26,26 +26,52 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS_PAGE = REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "reference" / "third-party-software.md"
 LICENSES_ROOT = "/usr/share/licenses"
+#: The notices root and each directory above it: a recursive chmod of one changes every file under the root.
+ROOT_AND_PARENTS = frozenset({LICENSES_ROOT, *(str(parent) for parent in pathlib.PurePosixPath(LICENSES_ROOT).parents)})
+#: Where one command of a RUN ends and the next starts.
+COMMAND_END = re.compile(r"&&|\|\||[;|&]")
+#: What follows a command whose failure fails the RUN: `&&`, or the end of the RUN. After `||` or `;` the RUN goes on.
+THEN_OR_END = re.compile(r"\s*(?:&&|$)")
+#: A chmod option that makes it recursive: `--recursive`, or an `R` in a cluster of short options (`-R`, `-Rf`, `-fR`). No mode has an `R`.
+RECURSIVE_OPTION = re.compile(r"--recursive|-[A-Za-z]*R[A-Za-z]*")
+#: The actions of `find` that run a command for each file found.
+FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+#: The download both kubectl notices steps make, and its removal in the same RUN after the tree is unpacked: an `rm` with that file among its operands.
+KUBERNETES_TAR_FILE = "/tmp/kubernetes.tar.gz"
+KUBERNETES_TAR_UNPACK = f"tar -xzf {KUBERNETES_TAR_FILE} --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES"
+KUBERNETES_TAR_REMOVAL = re.compile(rf"\brm(?: [^\s&|;]+)* {re.escape(KUBERNETES_TAR_FILE)}(?= |$)")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+VERSION_IN_URL = re.compile(r"v?\$\{\w+_VERSION\}")
 SANDBOX = "deploy/sandbox/Dockerfile"
+AGENT = "deploy/docker/Dockerfile"
+WORKER = "a2a/Dockerfile.worker"
+KUBERNETES_TAR_ARG = "KUBERNETES_TAR_SHA256"
+NODE_LICENSE = f"{LICENSES_ROOT}/node/LICENSE"
+#: The license files of the agent image that an earlier step put in place, which its notices RUN proves are there.
+STAY_IN_PLACE = (NODE_LICENSE, "/opt/hermes/LICENSE", "/opt/mcp-remote/LICENSE", "/opt/defaults/plugins/hermes_otel/LICENSE")
+
+
+class Download(typing.NamedTuple):
+    """A license that is its own download: the URL as the Dockerfile writes it, the file it writes, the ARG of its digest."""
+
+    url: str
+    file: str
+    digest_arg: str
 
 
 class Tool(typing.NamedTuple):
     name: str
-    #: Text of the RUN that installs the tool's program, or, for a program a
-    #: COPY brings from a build stage, of the RUN that proves it runs.
+    #: Text of the RUN that puts the tool's license in the image: the install of
+    #: its program, or its license download for a program a COPY brings.
     installed_by: str
-    #: The license file the build proves is there, under /usr/share/licenses/<name>/.
-    license_file: str = "LICENSE"
-    #: For a license that is its own download: the URL as the Dockerfile
-    #: writes it, the file the download writes, and the ARG of its digest.
-    url: str | None = None
-    download: str | None = None
-    digest_arg: str | None = None
+    downloads: tuple[Download, ...] = ()
+    #: The files the build proves are there, under /usr/share/licenses/<name>/.
+    license_files: tuple[str, ...] = ("LICENSE",)
     #: For a license that a COPY brings from a build stage: that instruction.
     copy: str | None = None
 
 
+KUBERNETES_TAR = Download("https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz", "/tmp/kubernetes.tar.gz", KUBERNETES_TAR_ARG)
 SANDBOX_TOOLS = (
     # yq is compiled from its source archive (tests/test_sandbox_yq_from_source.py
     # holds that archive's digest), and its LICENSE is the file of that archive.
@@ -54,16 +80,28 @@ SANDBOX_TOOLS = (
         "yq --version ",
         copy="COPY --from=yq-source --chmod=0644 /src/yq/LICENSE /usr/share/licenses/yq/LICENSE",
     ),
-    Tool(
-        "kubectl",
-        "-o /usr/local/libexec/kubectl ",
-        url="https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz",
-        download="/tmp/kubernetes.tar.gz",
-        digest_arg="KUBERNETES_TAR_SHA256",
-    ),
+    Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),
     Tool("helm", "/usr/local/bin/helm "),
     Tool("leeway", "-C /usr/local/bin leeway "),
     Tool("tofu", "-C /usr/local/bin tofu "),
+)
+WORKER_TOOLS = (Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),)
+CREDENTIAL_PROXY_TOOLS = (
+    Tool("kubectl", "-o /usr/local/bin/kubectl ", (KUBERNETES_TAR,)),
+    Tool(
+        "gh",
+        "dpkg -i /tmp/gh.deb ",
+        (Download("https://raw.githubusercontent.com/cli/cli/v${GH_VERSION}/LICENSE", "/usr/share/licenses/gh/LICENSE", "GH_LICENSE_SHA256"),),
+    ),
+    Tool(
+        "envoy",
+        "-o /usr/share/licenses/envoy/LICENSE ",
+        (
+            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/LICENSE", "/usr/share/licenses/envoy/LICENSE", "ENVOY_LICENSE_SHA256"),
+            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/NOTICE", "/usr/share/licenses/envoy/NOTICE", "ENVOY_NOTICE_SHA256"),
+        ),
+        license_files=("LICENSE", "NOTICE"),
+    ),
 )
 
 
@@ -84,6 +122,50 @@ def instructions(text: str) -> list[str]:
     return found
 
 
+def stops_the_run(run: str, command: str) -> bool:
+    """`command` is in the RUN, and each time what follows it is `&&` or the end of the RUN, so its failure fails the build."""
+    ends = [match.end() for match in re.finditer(re.escape(command), run)]
+    return bool(ends) and all(THEN_OR_END.match(run, end) for end in ends)
+
+
+def whole_root_chmods(text: str) -> list[str]:
+    """Each command that changes modes under the whole notices root: a recursive chmod, or a `find … -exec chmod`, of the root or a directory above it."""
+    found = []
+    for instruction in instructions(text):
+        for command in COMMAND_END.split(instruction):
+            words = command.split()
+            programs = [pathlib.PurePosixPath(word).name for word in words]
+            if "chmod" not in programs:
+                continue
+            at = programs.index("chmod")
+            if "find" in programs[:at]:
+                # `find <paths> <expression>`: the paths end at the first word of the expression.
+                paths = words[programs.index("find") + 1 : at]
+                first = next((index for index, word in enumerate(paths) if word.startswith(("-", "(", "!", "\\"))), len(paths))
+                operands, recursive = paths[:first], bool(FIND_ACTIONS.intersection(paths))
+            else:
+                operands = [word for word in words[at + 1 :] if not word.startswith("-")]
+                recursive = any(RECURSIVE_OPTION.fullmatch(word) for word in words[at + 1 :])
+            if recursive and any((operand.strip("\"'").rstrip("/") or "/") in ROOT_AND_PARENTS for operand in operands):
+                found.append(command.strip())
+    return found
+
+
+def kubernetes_tar_faults(text: str) -> list[str]:
+    """What is wrong with the RUN that takes kubectl's notices from kubernetes.tar.gz."""
+    runs = [line for line in instructions(text) if line.startswith("RUN ") and f"-o {KUBERNETES_TAR_FILE} " in line]
+    if len(runs) != 1:
+        return [f"{len(runs)} RUN instructions download {KUBERNETES_TAR_FILE}, expected 1"]
+    run, found = runs[0], []
+    if not stops_the_run(run, KUBERNETES_TAR_UNPACK):
+        return [f"the RUN does not unpack kubernetes/LICENSES from {KUBERNETES_TAR_FILE}"]
+    if not KUBERNETES_TAR_REMOVAL.search(run, run.index(KUBERNETES_TAR_UNPACK)):
+        found.append(f"the RUN leaves {KUBERNETES_TAR_FILE} in its layer")
+    if not stops_the_run(run, "test -d /usr/share/licenses/kubectl/vendor"):
+        found.append("the RUN does not prove the tree of the vendored modules is there")
+    return found
+
+
 def faults(text: str, tool: Tool) -> list[str]:
     found = instructions(text)
     runs = [instruction for instruction in found if instruction.startswith("RUN ") and tool.installed_by in instruction + " "]
@@ -92,61 +174,198 @@ def faults(text: str, tool: Tool) -> list[str]:
     run = runs[0] + " "
     directory = f"{LICENSES_ROOT}/{tool.name}"
     wrong = []
-    if f"test -s {directory}/{tool.license_file} " not in run:
-        wrong.append(f"the RUN that installs {tool.name} does not prove {directory}/{tool.license_file} is there")
+    for license_file in tool.license_files:
+        if f"test -s {directory}/{license_file} " not in run:
+            wrong.append(f"the RUN that installs {tool.name} does not prove {directory}/{license_file} is there")
     if tool.copy is not None and tool.copy not in found:
         wrong.append(f"{tool.name}'s license is not copied by: {tool.copy}")
-    if tool.url is None:
-        return wrong
-    if f'-o {tool.download} "{tool.url}" ' not in run:
-        wrong.append(f"{tool.name}'s license is not downloaded from {tool.url}")
-    # One space, where the Dockerfile has sha256sum's two: the reader folds runs of white space.
-    if f'echo "${{{tool.digest_arg}}} {tool.download}" | sha256sum -c - ' not in run:
-        wrong.append(f"{tool.name}'s license download is not checked against {tool.digest_arg}")
-    defaults = [line.split("=", 1)[1] for line in found if line.startswith(f"ARG {tool.digest_arg}=")]
-    if len(defaults) != 1 or not SHA256_HEX.fullmatch(defaults[0]):
-        wrong.append(f"ARG {tool.digest_arg} is not one SHA-256 digest")
+    for download in tool.downloads:
+        if f'-o {download.file} "{download.url}" ' not in run:
+            wrong.append(f"{tool.name}'s license is not downloaded from {download.url}")
+        # One space, where the Dockerfile has sha256sum's two: the reader folds runs of white space.
+        if not stops_the_run(run, f'echo "${{{download.digest_arg}}} {download.file}" | sha256sum -c -'):
+            wrong.append(f"{tool.name}'s license download is not checked against {download.digest_arg}")
+        if digest(found, download.digest_arg) is None:
+            wrong.append(f"ARG {download.digest_arg} is not one SHA-256 digest")
     return wrong
 
 
+def digest(found: list[str], arg: str) -> str | None:
+    defaults = [line.split("=", 1)[1] for line in found if line.startswith(f"ARG {arg}=")]
+    return defaults[0] if len(defaults) == 1 and SHA256_HEX.fullmatch(defaults[0]) else None
+
+
 class ImageToolNoticesTest(unittest.TestCase):
-    def test_sandbox_tools(self):
-        text = (REPO_ROOT / SANDBOX).read_text()
-        for tool in SANDBOX_TOOLS:
+    def check_tools(self, dockerfile: str, tools: tuple[Tool, ...]) -> None:
+        text = (REPO_ROOT / dockerfile).read_text()
+        for tool in tools:
             with self.subTest(tool=tool.name):
                 self.assertEqual(faults(text, tool), [])
-                self.assertNotEqual(faults(text.replace(f"test -s {LICENSES_ROOT}/{tool.name}/LICENSE", "true"), tool), [])
+                for license_file in tool.license_files:
+                    self.assertNotEqual(faults(text.replace(f"test -s {LICENSES_ROOT}/{tool.name}/{license_file}", "true"), tool), [])
                 if tool.copy is not None:
                     self.assertNotEqual(faults(text.replace(tool.copy, "RUN true"), tool), [])
                     self.assertNotEqual(faults(text.replace("--from=yq-source ", "--from=base "), tool), [])
-                if tool.url is None:
-                    continue
-                version_arg = re.search(r"\$\{\w+_VERSION\}", tool.url).group(0)
+                for download in tool.downloads:
+                    self.assertRegex(download.url, VERSION_IN_URL)
+                    check = f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c -'
+                    broken = {
+                        "a digest check whose failure passes": text.replace(check, check + " || true"),
+                        "a digest check in a group whose failure passes": text.replace(check, "{ " + check + " || true; }"),
+                        "a digest check that the RUN does not wait for": text.replace(check, check + " ; true"),
+                        "a branch, not the release": text.replace(download.url, VERSION_IN_URL.sub("master", download.url)),
+                        "no digest check": text.replace(f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c -', "true"),
+                        "no pinned digest": re.sub(rf"(?m)^ARG {download.digest_arg}=.*$", f"ARG {download.digest_arg}", text),
+                    }
+                    for name, changed in broken.items():
+                        with self.subTest(name, download=download.file):
+                            self.assertNotEqual(changed, text)
+                            self.assertNotEqual(faults(changed, tool), [])
+
+    def test_no_step_changes_the_mode_of_the_whole_notices_directory(self):
+        # A recursive chmod of the root rewrites the notices of every earlier layer into its own layer.
+        for dockerfile in (SANDBOX, AGENT, WORKER):
+            text = (REPO_ROOT / dockerfile).read_text()
+            self.assertEqual(whole_root_chmods(text), [], dockerfile)
+        for changed in (
+            f"RUN chmod -R go=rX {LICENSES_ROOT} && true\n",
+            f"RUN chmod -R go=rX {LICENSES_ROOT}/\n",
+            f"RUN chmod --recursive 0644 /opt {LICENSES_ROOT}\n",
+            f"RUN chmod -Rf go=rX {LICENSES_ROOT}\n",
+            f"RUN chmod -fR go=rX {LICENSES_ROOT}\n",
+            f"RUN chmod u=rwX,go=rX -R {LICENSES_ROOT}\n",
+            f"RUN chmod go=rX {LICENSES_ROOT} --recursive\n",
+            f'RUN true && /bin/chmod -R go=rX "{LICENSES_ROOT}"\n',
+            "RUN chmod -R go=rX /usr/share\n",
+            "RUN chmod -R go=rX /usr/share/ /opt\n",
+            "RUN chmod -R go=rX /usr\n",
+            "RUN chmod -R go=rX /\n",
+            f"RUN find {LICENSES_ROOT} -exec chmod go=rX {{}} +\n",
+            f"RUN find {LICENSES_ROOT}/ -type f -exec chmod 0644 {{}} \\;\n",
+            "RUN find /opt /usr/share -type d -execdir chmod 0755 {} +\n",
+        ):
+            with self.subTest(changed):
+                self.assertTrue(whole_root_chmods(changed))
+        for kept in (
+            f"RUN chmod -R go=rX {LICENSES_ROOT}/uv && chmod 0755 {LICENSES_ROOT}\n",
+            f"RUN chmod -f 0755 {LICENSES_ROOT}\n",
+            f"RUN chmod -R go=rX /usr/share/doc {LICENSES_ROOT}/kubectl\n",
+            f"RUN find {LICENSES_ROOT}/kubectl -type f -exec chmod 0644 {{}} +\n",
+            f"RUN find {LICENSES_ROOT} -name chmod\n",
+            f'RUN find "$d" -type d -exec chmod 755 {{}} + && test -d {LICENSES_ROOT}\n',
+        ):
+            with self.subTest(kept):
+                self.assertEqual(whole_root_chmods(kept), [])
+
+    def test_sandbox_tools(self):
+        self.check_tools(SANDBOX, SANDBOX_TOOLS)
+
+    def test_credential_proxy_tools(self):
+        self.check_tools(AGENT, CREDENTIAL_PROXY_TOOLS)
+
+    def test_worker_tools(self):
+        self.check_tools(WORKER, WORKER_TOOLS)
+        # The README beside the Go notices says where kubectl's are.
+        self.assertIn(f"in {LICENSES_ROOT}/kubectl;", (REPO_ROOT / WORKER).read_text())
+        self.assertRegex(DOCS_PAGE.read_text(), rf"(?m)^\| `kubectl` +\| [^|]*`a2a-worker`[^|]*\| `{LICENSES_ROOT}/kubectl/`", "the docs row of kubectl does not name a2a-worker")
+
+    def test_the_kubectl_notices_are_the_release_license_tree(self):
+        digests = set()
+        for dockerfile in (SANDBOX, AGENT, WORKER):
+            with self.subTest(dockerfile=dockerfile):
+                text = (REPO_ROOT / dockerfile).read_text()
+                self.assertEqual(kubernetes_tar_faults(text), [])
+                removal = f"rm -f {KUBERNETES_TAR_FILE} /usr/share/licenses/kubectl/OWNERS"
                 broken = {
-                    "a branch, not the release": text.replace(tool.url, tool.url.replace("v" + version_arg, "master")),
-                    "no digest check": text.replace(f'echo "${{{tool.digest_arg}}}  {tool.download}" | sha256sum -c - && ', ""),
-                    "no pinned digest": re.sub(rf"(?m)^ARG {tool.digest_arg}=.*$", f"ARG {tool.digest_arg}", text),
+                    "the archive stays in the layer": text.replace(removal, "rm -f /usr/share/licenses/kubectl/OWNERS"),
+                    "another file is removed": text.replace(removal, f"rm -f {KUBERNETES_TAR_FILE}.sha256 /usr/share/licenses/kubectl/OWNERS"),
+                    "the archive is removed before it is unpacked": text.replace(removal, "true").replace(KUBERNETES_TAR_UNPACK, f"rm -f {KUBERNETES_TAR_FILE} && {KUBERNETES_TAR_UNPACK}"),
+                    "no tree": text.replace(KUBERNETES_TAR_UNPACK, "true"),
+                    "no proof of the vendored modules": text.replace("test -d /usr/share/licenses/kubectl/vendor", "true"),
                 }
                 for name, changed in broken.items():
                     with self.subTest(name):
                         self.assertNotEqual(changed, text)
-                        self.assertNotEqual(faults(changed, tool), [])
+                        self.assertNotEqual(kubernetes_tar_faults(changed), [])
+                digests.add(digest(instructions(text), KUBERNETES_TAR_ARG))
+        self.assertEqual(len(digests), 1, f"the images pin one kubectl and more than one {KUBERNETES_TAR_ARG}")
+        self.assertNotIn(None, digests)
 
-    def test_the_kubectl_notices_are_the_release_license_tree(self):
-        text = (REPO_ROOT / SANDBOX).read_text()
-        self.assertIn(
-            "tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES",
-            text,
-        )
-        self.assertIn("test -d /usr/share/licenses/kubectl/vendor", text)
+    def test_the_envoy_version_reaches_the_stage_that_downloads_its_license(self):
+        found = instructions((REPO_ROOT / AGENT).read_text())
+        stage = found.index("FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS proxy-tools")
+        download = next(index for index, line in enumerate(found) if "-o /usr/share/licenses/envoy/LICENSE " in line)
+        self.assertIn("ARG ENVOY_VERSION", found[stage:download])
+        self.assertFalse([line for line in found[stage:download] if line.startswith("FROM ") and line != found[stage]])
+
+    def test_uv_in_the_agent_image(self):
+        """uv's pin is a floor, so its license comes from the tag of the uv that ships, not from an ARG."""
+        text = (REPO_ROOT / AGENT).read_text()
+
+        def wrong(changed: str) -> list[str]:
+            found = instructions(changed)
+            runs = [line + " " for line in found if line.startswith("RUN ") and "/usr/share/licenses/uv/" in line]
+            if len(runs) != 1:
+                return [f"{len(runs)} RUN instructions write uv's license, expected 1"]
+            run, faults_found = runs[0], []
+            if 'uv_version="$(/usr/local/bin/uv --version | cut -d\' \' -f2)" && ' not in run:
+                faults_found.append("the tag is not the version of the uv in the image")
+            for name, arg in (("LICENSE-APACHE", "UV_LICENSE_APACHE_SHA256"), ("LICENSE-MIT", "UV_LICENSE_MIT_SHA256")):
+                file = f"{LICENSES_ROOT}/uv/{name}"
+                if f'-o {file} "https://raw.githubusercontent.com/astral-sh/uv/${{uv_version}}/{name}" ' not in run:
+                    faults_found.append(f"{name} is not downloaded from the release tag")
+                if not stops_the_run(run, f'echo "${{{arg}}} {file}" | sha256sum -c -') or digest(found, arg) is None:
+                    faults_found.append(f"{name} is not checked against a pinned {arg}")
+                if f"test -s {file} " not in run:
+                    faults_found.append(f"the RUN does not prove {file} is there")
+            return faults_found
+
+        self.assertEqual(wrong(text), [])
+        broken = {
+            "a branch": text.replace("astral-sh/uv/${uv_version}/LICENSE-MIT", "astral-sh/uv/main/LICENSE-MIT"),
+            "the pinned version, not the one that ships": text.replace("/usr/local/bin/uv --version | cut -d' ' -f2", "echo 0.0.0"),
+            "no digest check": text.replace('echo "${UV_LICENSE_APACHE_SHA256}  /usr/share/licenses/uv/LICENSE-APACHE" | sha256sum -c - && ', ""),
+            "a digest check whose failure passes": text.replace('LICENSE-MIT" | sha256sum -c - && ', 'LICENSE-MIT" | sha256sum -c - || true && '),
+            "a digest check in a group whose failure passes": text.replace(
+                'echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - && ',
+                '{ echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - || true; } && ',
+            ),
+            "no pinned digest": re.sub(r"(?m)^ARG UV_LICENSE_MIT_SHA256=.*$", "ARG UV_LICENSE_MIT_SHA256", text),
+            "no proof": text.replace("test -s /usr/share/licenses/uv/LICENSE-APACHE", "true"),
+        }
+        for name, changed in broken.items():
+            with self.subTest(name):
+                self.assertNotEqual(changed, text)
+                self.assertNotEqual(wrong(changed), [])
+
+    def test_the_agent_image_proves_the_licenses_that_stay_in_place(self):
+        """Node's is there only when hermes-cleaned replaced Hermes' binary: this check is what fails the build when it did not."""
+        text = (REPO_ROOT / AGENT).read_text()
+
+        def unproved(changed: str) -> list[str]:
+            run = next(line for line in instructions(changed) if "/usr/share/licenses/uv/" in line)
+            return [path for path in STAY_IN_PLACE if not stops_the_run(run, f"test -s {path}")]
+
+        self.assertEqual(unproved(text), [])
+        for path in STAY_IN_PLACE:
+            with self.subTest(path=path):
+                self.assertIn(f"`{path}`", DOCS_PAGE.read_text())
+                check = f"test -s {path}"
+                self.assertEqual(text.count(check), 2 if path == NODE_LICENSE else 1)
+                # The last one of the file: the one of the notices RUN.
+                before, _, after = text.rpartition(check)
+                for name, changed in {"no check": before + "true" + after, "a check whose failure passes": before + check + " || true" + after}.items():
+                    with self.subTest(name):
+                        self.assertEqual(unproved(changed), [path])
 
     def test_the_docs_name_each_directory(self):
         docs = DOCS_PAGE.read_text()
         self.assertIn(f"`{LICENSES_ROOT}/kubectl/`", docs)
         self.assertIn(f"`{LICENSES_ROOT}/<tool>/LICENSE`", docs)
-        for tool in SANDBOX_TOOLS:
+        self.assertIn(f"`{LICENSES_ROOT}/uv/`", docs)
+        for tool in (*SANDBOX_TOOLS, *CREDENTIAL_PROXY_TOOLS):
             with self.subTest(tool=tool.name):
-                self.assertIn(f"`{tool.name}`", docs)
+                self.assertTrue(f"`{tool.name}`" in docs or f"`{LICENSES_ROOT}/{tool.name}/`" in docs, f"the docs page does not name {tool.name}")
 
 
 if __name__ == "__main__":

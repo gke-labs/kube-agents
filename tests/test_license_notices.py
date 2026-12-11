@@ -66,6 +66,26 @@ _ROOT_CONTEXT = ("a2a/Dockerfile.worker",)
 _LICENSE_COPIES = ("a2a/LICENSE", "k8s-operator/LICENSE")
 #: Images built from a module root outside a2a/, which the glob doesn't reach.
 _OTHER_MODULE_CONTEXT = ("k8s-operator/Dockerfile",)
+#: The agent and credential-proxy images: each stage that takes a binary from a
+#: Go build stage of this file takes that stage's notices to this directory too.
+_AGENT_DOCKERFILE = "deploy/docker/Dockerfile"
+_AGENT_GO_BUILDERS = {"watcher-builder": "k8s-operator", "a2a-builder": "a2a"}
+#: For each shipped stage and builder: the notices directory of the builder that
+#: the stage takes, and the packages that directory is collected for. They are
+#: the binaries the stage takes from the builder, so the README beside the
+#: notices names what the image has.
+_AGENT_SHIPPED_STAGES = {
+    "agent-base": {
+        "watcher-builder": ("/workspace/licenses", ("./cmd/k8s-event-watcher", "./cmd/drift-detector")),
+        "a2a-builder": ("/workspace/licenses", ("./cmd/a2a", "./cmd/curator")),
+    },
+    "proxy-tools": {
+        "watcher-builder": ("/workspace/licenses", ("./cmd/k8s-event-watcher", "./cmd/drift-detector")),
+        "a2a-builder": ("/workspace/licenses-a2a", ("./cmd/a2a",)),
+    },
+}
+_BINARY_COPY = re.compile(r"(?m)^COPY --from=(\S+) --chmod=0755 ((?:/workspace/\S+ )+)\S+$")
+_STAGE = re.compile(r"^FROM\s+.*\s+AS\s+(\S+)\s*$", re.MULTILINE)
 
 
 #: What notices.sh exits with on a call it cannot read.
@@ -130,6 +150,27 @@ class LicenseNoticesTest(unittest.TestCase):
                 for name, pattern in (("check", _CHECKED), ("save", _SAVED)):
                     named = {pkg for match in pattern.findall(text) for pkg in match.split()}
                     self.assertEqual(named, built, f"go-licenses {name} names other packages than the image builds")
+
+    def test_each_stage_that_ships_a_binary_of_a_builder_ships_its_notices(self):
+        text = (REPO_ROOT / _AGENT_DOCKERFILE).read_text()
+        bounds = [(match.group(1), match.end()) for match in _STAGE.finditer(text)]
+        stages = {name: text[start : bounds[index + 1][1] if index + 1 < len(bounds) else len(text)] for index, (name, start) in enumerate(bounds)}
+        for stage, builders in _AGENT_SHIPPED_STAGES.items():
+            for builder, (source, packages) in builders.items():
+                with self.subTest(stage=stage, builder=builder):
+                    body = stages[stage]
+                    binaries = {
+                        pathlib.PurePosixPath(path).name
+                        for match in _BINARY_COPY.finditer(body)
+                        if match.group(1) == builder
+                        for path in match.group(2).split()
+                    }
+                    self.assertEqual(binaries, {pathlib.PurePosixPath(package).name for package in packages}, "the notices are not for the binaries the stage takes")
+                    notices = f"COPY --from={builder} {source}/ /usr/share/licenses/kube-agents/{_AGENT_GO_BUILDERS[builder]}/\n"
+                    self.assertEqual(body.count(notices), 1, f"{stage} ships a binary of {builder} without its license notices")
+                    self.assertEqual(body.count(f"COPY --from={builder} /workspace/licenses"), 1, f"{stage} takes a second set of notices from {builder}")
+                    save = f"/licenses/notices.sh save . {source} {' '.join(packages)}"
+                    self.assertRegex(stages[builder], rf"{re.escape(save)}(?: && \\)?\n", f"{builder} does not collect {source} for these binaries")
 
     def test_the_shared_script_points_at_the_source_page(self):
         text = (_TOOL_DIR / "notices.sh").read_text()

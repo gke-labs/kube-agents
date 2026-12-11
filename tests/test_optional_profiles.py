@@ -848,9 +848,11 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         spec = found[0]["spec"]
         self.assertEqual(spec["persona"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/persona-helpers-cluster:v2026.12.04")
         self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
-        # The read tier alone, and script runs alone: the gateway refuses a
+        # Read and unattended, and script runs alone: the gateway refuses a
         # prompt task on it, and no chat session sees it as a delegate target.
-        self.assertEqual(spec["allowedTiers"], ["read"])
+        # Unattended lets a scheduled run hand it a child; the CRD refuses
+        # that tier on it without scriptsOnly.
+        self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
         self.assertIs(spec["scriptsOnly"], True)
         # It ships with an empty allowlist.
         self.assertNotIn("scripts", spec)

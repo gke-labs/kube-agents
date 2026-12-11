@@ -160,11 +160,15 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
 # The binaries' third-party license notices, Go's own and this repository's
 # LICENSE (hack/licenses/notices.sh); the build fails on a dependency whose
-# license is not on hack/licenses/allowed-licenses.txt.
+# license is not on hack/licenses/allowed-licenses.txt. Two sets: the agent
+# image ships both binaries, and credential-proxy ships a2a alone, so its set
+# names a2a alone and holds no module that only curator links.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE
 RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
-    /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator
+    /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator && \
+    GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /workspace/licenses-a2a ./cmd/a2a
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
 # files instead, because the copy leaves things out: three packages for their
@@ -639,8 +643,25 @@ RUN mkdir /hermes-config && \
 # as `node dist/proxy.js`, and node reads none of them. test/ and the
 # *.test.ts files beside the sources are the fork's tests, and the bundle in
 # dist/ holds no test. A package under node_modules keeps what it ships.
+#
+# The stage also writes /out/npm-notices, which agent-base copies to
+# /usr/share/licenses/npm-packages: the license files of each npm package
+# whose code ships with mcp-remote (hack/licenses/npm_notices.py). That is two
+# sets, so the script runs twice. tsup bundles the development dependencies
+# the sources import into dist/ (the MCP SDK and what it needs), and
+# `npm prune` then removes those packages, so the first run reads the bundle's
+# module comments while they are still on disk. The second run, after the
+# prune, takes every package left in node_modules, which is what `node` loads
+# at run time. The build fails on a package with no license text. For a
+# package of node_modules, a line of hack/licenses/npm-notice-exceptions.txt
+# names the file to ship instead; `--strict` also fails the build on a line of
+# that list for a package or a version that node_modules no longer has. Each
+# bundled package carries its own text today, so the first run takes no list;
+# one that carries none needs a list of its own, because `--strict` would
+# refuse its line in the second run.
 FROM hermes-cleaned AS mcp-remote-builder
 RUN --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_forward_errors.py,target=/tmp/apply_mcp_remote_forward_errors.py \
+    --mount=type=bind,source=hack/licenses,target=/tmp/licenses \
     --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_bearer_file.py,target=/tmp/apply_mcp_remote_bearer_file.py \
     --mount=type=bind,source=deploy/docker/patches/patchlib.py,target=/tmp/patchlib.py \
     apt-get update && apt-get install -y --no-install-recommends git && \
@@ -654,7 +675,9 @@ RUN --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_forward_erro
     npm run build && \
     grep -q 'Failed to forward message to remote server' dist/*.js && \
     grep -q 'MCP_REMOTE_BEARER_FILE' dist/*.js && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/licenses/npm_notices.py save /out/npm-notices $(printf ' --bundle %s' dist/*.js) && \
     npm prune --production && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/licenses/npm_notices.py save /out/npm-notices --exceptions /tmp/licenses/npm-notice-exceptions.txt --strict --tree node_modules && \
     rm -rf .git test package-lock.json pnpm-lock.yaml node_modules/.package-lock.json && \
     find src -type f -name '*.test.*' -delete && \
     test -z "$(find /opt/mcp-remote \( -name uv.lock -o -name package-lock.json -o -name .package-lock.json -o -name npm-shrinkwrap.json -o -name pnpm-lock.yaml -o -name yarn.lock \) -print -quit)" && \
@@ -2666,6 +2689,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
 # fails the build rather than shipping a child that would try ADC. Both greps
 # run in mcp-remote-builder.
 COPY --from=mcp-remote-builder /opt/mcp-remote /opt/mcp-remote
+COPY --from=mcp-remote-builder /out/npm-notices/ /usr/share/licenses/npm-packages/
 
 # 5. Create base defaults directory and copy shared defaults
 RUN apt-get update && apt-get install -y --no-install-recommends git && \
@@ -2845,6 +2869,54 @@ COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents
 # safe).
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /workspace/bin/curator /usr/local/bin/
 COPY --from=a2a-builder /workspace/licenses/ /usr/share/licenses/kube-agents/a2a/
+
+# The license files of the software from outside Debian that is not built from
+# this repository. Node's are in /usr/share/licenses/node (hermes-cleaned) and
+# mcp-remote's npm packages' in /usr/share/licenses/npm-packages (above).
+# hermes-cleaned writes Node's only when it replaces Hermes' binary, so the
+# check here fails the build on a Hermes whose own Node meets the NODE_VERSION
+# floor: that binary would ship with no license file. Move NODE_VERSION and
+# its digests past it.
+#
+# The Python packages of the Hermes venv go to
+# /usr/share/licenses/python-packages (hack/licenses/python_notices.py): the
+# files each installed distribution carries, or, for the few that carry none,
+# the text hack/licenses/python-notice-exceptions.txt names. The build fails on
+# a distribution with neither, and (`--strict`) on a line of that list for a
+# distribution or a version the venv no longer has. It runs here, after this stage's last install
+# into the venv; `platform` installs nothing, which
+# tests/test_image_python_notices.py holds.
+#
+# uv's two license files are the files at the release tag of its repository,
+# each checked against a digest here. The tag is the version of the uv that
+# ships, read from the binary: UV_VERSION in hermes-cleaned is a floor, and a
+# Hermes with a newer uv keeps its own. A release that changes either text
+# fails the check until the digest moves. uv publishes no license files for
+# the Rust crates it links.
+#
+# Three more are where their projects put them, and the checks hold them
+# there: Hermes' own license, mcp-remote's, and the hermes-otel plugin's.
+#
+# The script comes from a mount on /mnt, a directory the image already has, so
+# nothing of it is in the layer. The `chmod` names uv's directory only: the
+# script sets the modes of what it writes, and a `chmod` of the whole of
+# /usr/share/licenses would copy the notices of the earlier layers into this
+# one.
+ARG UV_LICENSE_APACHE_SHA256=c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+ARG UV_LICENSE_MIT_SHA256=1cc45f0d9906624c92d834f7890c75f1f6fc6e5216743a8a26cb089dd0ca72b3
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    /opt/hermes/.venv/bin/python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages --exceptions /mnt/python-notice-exceptions.txt --strict && \
+    uv_version="$(/usr/local/bin/uv --version | cut -d' ' -f2)" && \
+    mkdir -p /usr/share/licenses/uv && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/uv/LICENSE-APACHE "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/LICENSE-APACHE" && \
+    echo "${UV_LICENSE_APACHE_SHA256}  /usr/share/licenses/uv/LICENSE-APACHE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/uv/LICENSE-MIT "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/LICENSE-MIT" && \
+    echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/uv && \
+    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \
+    test -s /usr/share/licenses/node/LICENSE && \
+    test -s /usr/share/licenses/npm-packages/README && test -s /usr/share/licenses/python-packages/README && \
+    test -s /opt/hermes/LICENSE && test -s /opt/mcp-remote/LICENSE && test -s /opt/defaults/plugins/hermes_otel/LICENSE
 
 # 6. Expose ports shared by all agent gateways
 EXPOSE 8642
@@ -3545,6 +3617,26 @@ ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c30
 ARG GH_VERSION=2.106.1
 ARG GH_SHA256_AMD64=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8
 ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a
+# The license files of the software here that no Debian package brings, under
+# /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
+# kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in
+# the shell sandbox (tests/test_image_tool_notices.py holds the images' digests
+# equal). gh's .deb has no copyright file and the envoy image has no license
+# file, so each is the file at the release's tag in the project's repository:
+# gh's LICENSE, and Envoy's LICENSE and NOTICE. Each download is checked
+# against a digest here; none differs by architecture. KUBERNETES_TAR_SHA256
+# moves with every kubectl version. The digests of gh and Envoy move only when
+# a release changes the text, and a bump that does so fails the build until
+# the digest moves. Neither project publishes the license files of what its binary
+# links (gh's Go modules, Envoy's C++ libraries), so the image has the
+# project's own only. google-cloud-cli is a Debian package with its own
+# copyright file, and carries the license files of what it bundles inside
+# /usr/lib/google-cloud-sdk.
+ARG ENVOY_VERSION
+ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG GH_LICENSE_SHA256=6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f
+ARG ENVOY_LICENSE_SHA256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+ARG ENVOY_NOTICE_SHA256=329d90738f1ee3633da8e7439ea6f9624ec6274a9cbd72437aafa0e8df9de32e
 # `apt-get upgrade` because `install` leaves a package the python base already
 # holds at the base's version, even when Debian has published a security
 # update for it (openssl, for one). It runs on the same `apt-get update` as the
@@ -3600,6 +3692,21 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     dpkg -i /tmp/gh.deb && \
     rm -f /tmp/gh.deb && \
     gh api --help | grep -q -- --allow-escape-sequences && \
+    install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy && \
+    curl -fsSL --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
+    echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
+    tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES && \
+    rm -f /tmp/kubernetes.tar.gz /usr/share/licenses/kubectl/OWNERS && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/gh/LICENSE "https://raw.githubusercontent.com/cli/cli/v${GH_VERSION}/LICENSE" && \
+    echo "${GH_LICENSE_SHA256}  /usr/share/licenses/gh/LICENSE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/LICENSE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/LICENSE" && \
+    echo "${ENVOY_LICENSE_SHA256}  /usr/share/licenses/envoy/LICENSE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/NOTICE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/NOTICE" && \
+    echo "${ENVOY_NOTICE_SHA256}  /usr/share/licenses/envoy/NOTICE" | sha256sum -c - && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy && \
+    test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor && \
+    test -s /usr/share/licenses/gh/LICENSE && \
+    test -s /usr/share/licenses/envoy/LICENSE && test -s /usr/share/licenses/envoy/NOTICE && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /etc/envoy
 
@@ -3636,8 +3743,15 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
 #
 # Last, the package the Hermes copy leaves out for its licence (see the
 # no-telegram block in agent-base) is not here either.
+#
+# Between the two, the license files of each distribution the lock installed
+# go to /usr/share/licenses/python-packages (hack/licenses/python_notices.py),
+# and the build fails on a distribution that carries none. It runs once pip is
+# gone, so the directory lists what ships. The script comes from a mount on
+# /mnt, a directory the base image has, so nothing of it is in the layer.
 COPY deploy/docker/credential-proxy-requirements.txt /tmp/credential-proxy-requirements.txt
-RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
       -r /tmp/credential-proxy-requirements.txt && \
     rm -f /tmp/credential-proxy-requirements.txt && \
     python3 -m pip check && \
@@ -3646,6 +3760,7 @@ RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --require-
     test -z "$(find /usr/local -xdev -iname 'pip-*.whl' -print -quit)" && \
     ! python3 -c "import pip" 2>/dev/null && \
     ! python3 -m ensurepip >/dev/null 2>&1 && \
+    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages && \
     python3 -c "import httplib2; \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
 assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'" && \
@@ -3689,12 +3804,17 @@ COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy
 # the gateway pod's agent-api-auth container. Static binaries; the agent image
 # carries the same two from the same builder stage.
 COPY --from=watcher-builder --chmod=0755 /workspace/k8s-event-watcher /workspace/drift-detector /usr/local/bin/
+COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents/k8s-operator/
 # The a2a CLI, from the stage that builds it for the agent image: the broker's
 # side of the A2A bus runs it from start-services. A static binary. Not
 # curator, which nothing here runs.
 # tests/test_credential_proxy_requirements.py holds every /usr/local/bin
 # program start-services runs to an instruction in these stages.
+# Each builder's license notices come with its binaries, to the paths the agent
+# image has them at. The a2a stage collects a set for a2a alone, which is the
+# one here: its README names the one binary this image has.
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /usr/local/bin/a2a
+COPY --from=a2a-builder /workspace/licenses-a2a/ /usr/share/licenses/kube-agents/a2a/
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
 COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services
 # The kubectl cost gate's classifier and table: the shell sandbox's own

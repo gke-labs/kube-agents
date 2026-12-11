@@ -300,6 +300,17 @@ SOURCES: dict[str, Source] = {
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
     ),
+    # C3 reads the AgentProfile CRD's rule holding the chart's helper
+    # profiles to scriptsOnly when they list unattended, in the generated CRD
+    # and the chart's copy.
+    "agentprofile_crd": Source(
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
+    ),
+    "chart_agentprofile_crd": Source(
+        "charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
+    ),
     # C1 reads the guard on the hindsight-postgresql NetworkPolicy, the only
     # thing between a passwordless Postgres and the namespace. The template
     # carries multi-line Helm comments, which helm_documents() cannot read, so
