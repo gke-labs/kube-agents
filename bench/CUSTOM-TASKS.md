@@ -96,7 +96,10 @@ in `tf/modules/` and reference it with `source = "../../modules/<module-name>"` 
 paths resolve whether the stack is applied in place (the default) or from the per-run copy of the
 whole `tf/` tree that `--parallel` makes. A stack that reads a tree outside `tf/` (a case's
 `fixture/` directory) takes that path as a variable with a relative default, because the copy
-carries `tf/` alone; `prebuilt/context-repository-owns-the-fix` is the shape.
+carries `tf/` alone; `prebuilt/context-repository-owns-the-fix` is the shape. A stack may also call a
+whole prebuilt stack as a module, `source = "../<stack-name>"`, when a scenario is two existing ones in
+order: `prebuilt/ai-security-canary-run-now` plants with `../ai-model-defects`, then fires a schedule
+with `../builtin-schedule-run-now`, under `depends_on` so its teardown runs in reverse.
 
 What several stacks share is often a shell or python helper rather than Terraform, because the work
 happens inside one `local-exec`. A module directory may hold those instead, run from the same
