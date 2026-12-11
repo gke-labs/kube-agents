@@ -144,3 +144,64 @@ func TestInstallCopiesTheRunningExecutableReadAndExecuteOnly(t *testing.T) {
 		t.Fatalf("size %d, want the executable's %d", fi.Size(), si.Size())
 	}
 }
+
+// Hard links stay hard links, as cp -a keeps them: a tools image that links
+// many names to one binary stages one copy, not one per name.
+func TestHardLinksStayLinkedToOneCopy(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	stagecopytest.Build(t, src, []entry{{Path: "libexec/git-core/git", Body: "elf", Mode: 0o755}})
+	for _, name := range []string{"git-add", "git-commit"} {
+		if err := os.Link(filepath.Join(src, "libexec/git-core/git"), filepath.Join(src, "libexec/git-core", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stagecopy.Payload(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	ino := func(p string) uint64 {
+		fi, err := os.Lstat(filepath.Join(dst, "libexec/git-core", p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Sys().(*syscall.Stat_t).Ino
+	}
+	if a, b, c := ino("git"), ino("git-add"), ino("git-commit"); a != b || a != c {
+		t.Fatalf("inodes %d %d %d, want one shared copy", a, b, c)
+	}
+	// A file with one link is still copied, not linked to its source.
+	single := filepath.Join(src, "solo")
+	if err := os.WriteFile(single, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst2 := t.TempDir()
+	if err := stagecopy.Payload(src, dst2); err != nil {
+		t.Fatal(err)
+	}
+	s1, _ := os.Lstat(single)
+	s2, _ := os.Lstat(filepath.Join(dst2, "solo"))
+	if os.SameFile(s1, s2) {
+		t.Fatal("a single-link file was linked to its source, want a copy")
+	}
+}
+
+// A symbolic link is copied as a link with its target unchanged, never
+// followed (a link out of the image would otherwise copy the target's tree).
+func TestASymlinkIsCopiedAsALink(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	stagecopytest.Build(t, src, []entry{{Path: "bin/tool", Body: "elf", Mode: 0o755}})
+	if err := os.Symlink("../bin/tool", filepath.Join(src, "bin", "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc", filepath.Join(src, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stagecopy.Payload(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"bin/alias": "../bin/tool", "outside": "/etc"} {
+		got, err := os.Readlink(filepath.Join(dst, name))
+		if err != nil || got != want {
+			t.Errorf("%s: link %q (%v), want %q", name, got, err, want)
+		}
+	}
+}

@@ -24,7 +24,8 @@
 // It copies the way `cp -a` does as a non-root user: directories, regular
 // files and symbolic links, with each entry's permission bits and
 // modification time; ownership is kept where the kernel allows and otherwise
-// left as the copying user's, as cp leaves it. It differs from the scripts on
+// left as the copying user's, as cp leaves it. Hard links between copied files stay
+// hard links, as cp -a keeps them. It differs from the scripts on
 // purpose in three ways. It never copies a directory onto the destination
 // itself, only its entries, so the kubelet-owned mount root keeps its own mode
 // and times (the plugin script's `cp -a /files/.` re-applied /files's, which
@@ -154,6 +155,21 @@ func requireNonEmpty(dst, why string) error {
 // copyEntries copies each entry of src that keep accepts into dst, in name
 // order.
 func copyEntries(src, dst string, keep func(string) bool) error {
+	return (&copier{links: map[fileID]string{}}).entries(src, dst, keep)
+}
+
+// fileID names a file by device and inode, to find its other hard links.
+type fileID struct{ dev, ino uint64 }
+
+// copier is one copy's state: the first copy of each multiply-linked regular
+// file, so its other links are linked to it as cp -a links them, rather
+// than each copied in full (a git tools image links dozens of git-* names to
+// one binary, which copied out could overrun the staging emptyDir's limit).
+type copier struct {
+	links map[fileID]string
+}
+
+func (c *copier) entries(src, dst string, keep func(string) bool) error {
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		return err
@@ -163,7 +179,7 @@ func copyEntries(src, dst string, keep func(string) bool) error {
 		if !keep(e.Name()) {
 			continue
 		}
-		if err := copyEntry(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+		if err := c.entry(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
 			return err
 		}
 	}
@@ -173,7 +189,7 @@ func copyEntries(src, dst string, keep func(string) bool) error {
 // copyEntry copies one entry, recursing into a directory. A directory's mode
 // and time are applied after its entries, so a read-only directory is still
 // filled and its time is not moved by the writes into it.
-func copyEntry(src, dst string) error {
+func (c *copier) entry(src, dst string) error {
 	fi, err := os.Lstat(src)
 	if err != nil {
 		return err
@@ -206,7 +222,7 @@ func copyEntry(src, dst string) error {
 		if err := os.Chmod(dst, 0o700); err != nil {
 			return err
 		}
-		if err := copyEntries(src, dst, func(string) bool { return true }); err != nil {
+		if err := c.entries(src, dst, func(string) bool { return true }); err != nil {
 			return err
 		}
 		keepOwner(dst, fi, false)
@@ -215,6 +231,16 @@ func copyEntry(src, dst string) error {
 		}
 		return os.Chtimes(dst, time.Now(), fi.ModTime())
 	case mode.IsRegular():
+		id, linked := hardLinkID(fi)
+		if linked {
+			if first, ok := c.links[id]; ok {
+				if err := removeIfPresent(dst); err != nil {
+					return err
+				}
+				return os.Link(first, dst)
+			}
+			c.links[id] = dst
+		}
 		if err := copyFile(src, dst); err != nil {
 			return err
 		}
@@ -226,6 +252,15 @@ func copyEntry(src, dst string) error {
 	default:
 		return fmt.Errorf("%s: unsupported file type %s", src, mode.Type())
 	}
+}
+
+// hardLinkID is fi's device and inode when it has more than one link.
+func hardLinkID(fi fs.FileInfo) (fileID, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Nlink < 2 {
+		return fileID{}, false
+	}
+	return fileID{dev: uint64(st.Dev), ino: st.Ino}, true //nolint:unconvert // Dev's type differs by platform
 }
 
 func copyFile(src, dst string) error {
