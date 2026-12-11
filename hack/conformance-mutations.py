@@ -136,7 +136,8 @@ MUTATIONS: list[Mutation] = [
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName {",
          "v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName && "
-         "!strings.HasPrefix(v.Name, forgeCredentialsVolumePrefix) {"),
+         "!(len(v.Name) >= len(forgeCredentialsVolumePrefix) && "
+         "v.Name[:len(forgeCredentialsVolumePrefix)] == forgeCredentialsVolumePrefix) {"),
         "test_A3_the_exec_tier_keeps_only_two_secret_volumes",
         "keep the forge credentials' Secret volumes on the exec tier too, for "
         "brokered git -- every exec pod then mounts every forge credential",
