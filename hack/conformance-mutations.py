@@ -1225,6 +1225,40 @@ MUTATIONS: list[Mutation] = [
         "password then reads every planner query that crosses into APP",
     ),
     Mutation(
+        "A3-project-switch-spelled-apart",
+        "k8s-operator/internal/controller/platformagent_a2a_curator.go",
+        ('a2aCuratorProjectQueryEnvVar = "CURATOR_PROJECT_QUERY"', 'a2aCuratorProjectQueryEnvVar = "CURATOR_PROJECT_QUERIES"'),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "render the switch under another name -- the pinned spellings differ; "
+        "the curator would never read it and never answer",
+    ),
+    Mutation(
+        "A3-project-switch-forced-on",
+        "a2a/memory/project_query.go",
+        ('\treturn os.Getenv(ProjectQueryEnvVar) == "true"\n', '\treturn os.Getenv(ProjectQueryEnvVar) == "true" || true\n'),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "force the switch on -- the pinned return line changes; a curator on a "
+        "bus with no service reply grant would take requests it can't answer",
+    ),
+    Mutation(
+        "A3-project-subscribe-unswitched",
+        "a2a/memory/curator.go",
+        ("\tif projectQueryEnabled() {\n", "\tif true {\n"),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "subscribe the project query without the switch -- the pinned guard is "
+        "gone; a curator on a bus with no service reply grant would take "
+        "requests it can't answer (the Go switch test fails on it too)",
+    ),
+    Mutation(
+        "A3-curator-project-subscribe-dropped",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\t\ta2aMemoryQuerySubject,\n\t\t\ta2aMemoryProjectSubject,\n", "\t\t\ta2aMemoryQuerySubject,\n"),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "drop the curator's subscribe grant on the project subject -- the pinned "
+        "grant is gone; the server would refuse its subscription (the Go "
+        "real-server test fails on it too)",
+    ),
+    Mutation(
         "A3-project-list-in-worker-copy",
         "k8s-operator/internal/controller/agentprofile_pool.go",
         ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",
