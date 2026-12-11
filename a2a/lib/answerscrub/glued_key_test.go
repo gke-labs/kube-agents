@@ -215,3 +215,34 @@ func TestGluedKeyMarkerTailStable(t *testing.T) {
 		t.Errorf("scrubMarkerTails(%q) = %q, want it unchanged", got, tail)
 	}
 }
+
+// A compound key glued on, which runs past the end of a token whose
+// alphabet stops short of "_" (npm_, AKIA, xox), is read whole to its
+// separator: the token is masked up to the key's first letter.
+func TestGluedCompoundKeyRunsPastTheTokensEnd(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"x npm_ObUe7AVGY1cmyzxc0ObqEkND9WYaukaccess_key =VsynthAAAA1", "x [redacted]access_key =[redacted]"},
+		{"export xoxb-G6unxklFK9YGJhV7jVwDuvGoyZoOI2private_key:VsynthBBBB2", "export [redacted]private_key:[redacted]"},
+		{"AKIAABCDEFGHIJKLMNOPsecret_key=VsynthCCCC3", "[redacted]secret_key=[redacted]"},
+		{"x npm_ObUe7AVGY1cmyzxc0ObqEkND9WYauk_note here", "x [redacted]_note here"},
+	} {
+		if got := Scrub(tc.in, nil); got != tc.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// Only a strong key (one the key-value rule masks the value under, whatever
+// the value is) splits the token: under any other accepted key the value may
+// stay, so the token is masked whole, as before, and none of its bytes show.
+func TestGluedKeyOnlyAStrongKeySplitsTheToken(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"ghp_SYNTHFAKE0123456789TokenQ7x9ZZZZZZZZZZZZZZZZZZZZ=v1SYNTH", "[redacted]=v1SYNTH"},
+		{"ghp_SYNTHFAKE0123456789_secret_RESTOFBODY123456=v1SYNTH", "[redacted]=v1SYNTH"},
+		{"ghp_" + strings.Repeat("a", 36) + "pwd: rotate later", "[redacted]: rotate later"},
+	} {
+		if got := Scrub(tc.in, nil); got != tc.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+		}
+	}
+}

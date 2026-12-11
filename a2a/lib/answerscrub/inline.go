@@ -1231,17 +1231,58 @@ func scrubPrefixedTokens(s string, sink secretSink) string {
 // token before the start is still a whole token by its own shape. The
 // rightmost such start is taken. At most markerGlueKeyWindow starts are
 // read, so a match costs time in proportion to its length.
+// gluedKeyStems are the stems every strong key (strongSecretKey) holds, in
+// lower case: hasGluedKeyStem gates gluedKeyStart's key tests on them.
+var gluedKeyStems = []string{"token", "secret", "pass", "authorization", "cookie", "key", "credential", "cred", "id_rsa", "id_ed25519", "id_ecdsa", "dockercfg", "dockerconfigjson", "certificate", "pem", "crt", "p12", "pfx", "dsn", "private"}
+
+// hasGluedKeyStem says whether s holds one of gluedKeyStems, ignoring case.
+func hasGluedKeyStem(s string) bool {
+	l := strings.ToLower(s)
+	for _, w := range gluedKeyStems {
+		if strings.Contains(l, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// gluedKeyMaxLen bounds how long a key glued onto a token may be: the
+// credential keys text writes are well under it, and it bounds the key tests
+// run per token.
+const gluedKeyMaxLen = 40
+
 func gluedKeyStart(s string, lo, hi int) int {
-	if !gluedKeySeparatorAt(s, hi) {
+	// The key may run past the token's end when the token's alphabet stops
+	// short of a key byte ("_" after an npm_ or AKIA body): read it on to the
+	// separator.
+	e := hi
+	for e < len(s) && e-hi < gluedKeyMaxLen && (markerGlueWordByte(s[e]) || s[e] == '.' || s[e] == '-') {
+		e++
+	}
+	if !gluedKeySeparatorAt(s, e) {
 		return -1
 	}
-	for k := hi - 1; k > lo && k >= hi-markerGlueKeyWindow; k-- {
-		c := s[k]
-		if !(markerGlueWordByte(c) || c == '.' || c == '-') {
-			return -1
+	// A cheap gate before the key tests: a strong key holds one of these
+	// stems, so a tail without one is no glued key.
+	if !hasGluedKeyStem(s[max(lo, e-gluedKeyMaxLen):e]) {
+		return -1
+	}
+	for k := hi; k > lo && k >= e-gluedKeyMaxLen; k-- {
+		if k < hi {
+			if c := s[k]; !(markerGlueWordByte(c) || c == '.' || c == '-') {
+				return -1
+			}
 		}
-		key := strings.TrimRight(s[k:hi], "_")
-		if key == "" || !inlineSecretKey(key) {
+		// A key starts with a letter, where the key-value rule reads one:
+		// "_key" inside "access_key" is no key of its own.
+		if k >= len(s) || !isASCIILetter(s[k]) {
+			continue
+		}
+		// Only a strong key (secretKeyClassOf): the key-value rule then masks
+		// its value whatever it is, so the cut never shows token bytes beside
+		// a value that stays.
+		key := strings.TrimRight(s[k:e], "_")
+		if key == "" || !inlineSecretKey(key) || secretKeyClassOf(key) != strongSecretKeyClass {
 			continue
 		}
 		if tok := s[lo:k]; inlineTokenValuePattern.FindString(tok) == tok {
@@ -3198,3 +3239,6 @@ func findUnescapedEscapedQuote(s string, q byte) int {
 	}
 	return -1
 }
+
+// isASCIILetter says whether c is an ASCII letter.
+func isASCIILetter(c byte) bool { return c|0x20 >= 'a' && c|0x20 <= 'z' }
