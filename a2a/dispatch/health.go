@@ -91,7 +91,8 @@ const (
 
 // overCapReport is, for the over-cap stalled durables, the cap each one's
 // oldest waiting submission was last refused by (reserve's names: profile
-// concurrency, install ceiling, or the free slots reserved for other kinds),
+// concurrency, the script share, install ceiling, or the free slots reserved
+// for other kinds),
 // and the tasks holding slots, counted by kind and side.
 func (d *Dispatcher) overCapReport(durables []string) (map[string]string, map[string]int) {
 	stalled := make(map[string]bool, len(durables))

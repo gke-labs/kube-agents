@@ -116,9 +116,9 @@ type holding struct {
 	unattendedChain bool
 	// inScriptShare is a top-level script run reserve placed in the script
 	// share (#9351): it counts against its profile's concurrency and the
-	// share, never the ceiling. A task re-adopted after a restart is never
-	// placed there, its submission not being read again: it counts against
-	// the ceiling, which only ever leaves fewer slots free.
+	// share, never the ceiling. A task re-adopted after a restart is placed
+	// there again when its lease record says it was (LeaseRecord.ScriptShare)
+	// and the config still has a share; otherwise it counts on the ceiling.
 	inScriptShare bool
 	// onJob is a task run on a Job of its own (job.go), whose Job endJob
 	// deletes; a pool task has none.
@@ -1109,6 +1109,14 @@ func takesScriptShare(kind string, script *lib.DispatchScript) bool {
 	return kind == lib.SubmitKindTop && script != nil
 }
 
+// adoptedInScriptShare says a task re-adopted after a restart goes back into
+// the script share (#9351): its record says it held a slot there, it is a
+// top-level task, and the config still has a share. Anything else counts on
+// the ceiling, as a record from an older dispatcher does.
+func adoptedInScriptShare(rec lib.LeaseRecord, kind string, snap lib.DispatchConfig) bool {
+	return rec.ScriptShare && kind == lib.SubmitKindTop && snap.ScriptReserve > 0
+}
+
 // capHeld is reserve's answer for a submission this process already holds.
 const capHeld = "already held here"
 
@@ -1416,7 +1424,7 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 		rec := lib.LeaseRecord{TaskID: h.taskID, Pod: pod, Kind: h.kind,
 			ConfirmedAt: now, RenewedAt: now, ExpiresAt: now.Add(h.lease),
 			Deadline: deadline, LeaseSeconds: snap.LeaseSeconds, RenewSeconds: snap.RenewSeconds,
-			OnJob: h.onJob}
+			OnJob: h.onJob, ScriptShare: h.inScriptShare}
 		if err := d.putLease(ctx, key, rec); err != nil {
 			// Unrecorded, the task can't be confirmed: a restart
 			// would not know it had started.
@@ -1667,6 +1675,10 @@ func (d *Dispatcher) adopt(ctx context.Context, log *slog.Logger, del lib.Delive
 		// child counts as an unattended chain's (#8864), keeping off the
 		// interactive reserve until it ends.
 		unattendedChain: hk.kind == lib.SubmitKindChild,
+		// The record says it held the script share (#9351): it counts there
+		// again while the config still has one, and on the ceiling
+		// otherwise.
+		inScriptShare: adoptedInScriptShare(rec, hk.kind, snap),
 		// The record says (#5646); one from an older dispatcher doesn't, and
 		// its task ran on a Job only at an unattended tier. A delete of a Job
 		// never made is no error.

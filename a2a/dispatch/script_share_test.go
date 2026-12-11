@@ -184,3 +184,38 @@ func TestTheScriptShareConfigIsSafeAcrossVersions(t *testing.T) {
 		}
 	}
 }
+
+// A script run re-adopted after a restart goes back into the share when its
+// lease record says it held a slot there and the config still has one, so
+// a rollout doesn't move the share's runs onto the shared slots. A record
+// from an older dispatcher has no bit, and its task counts on the ceiling.
+func TestAReadoptedScriptRunGoesBackIntoTheShare(t *testing.T) {
+	withShare, noShare := scriptSnapshot(6, 2, 10), scriptSnapshot(6, 0, 10)
+	for _, tc := range []struct {
+		name string
+		rec  lib.LeaseRecord
+		kind string
+		snap lib.DispatchConfig
+		want bool
+	}{
+		{"its record says so", lib.LeaseRecord{ScriptShare: true}, lib.SubmitKindTop, withShare, true},
+		{"an older record", lib.LeaseRecord{}, lib.SubmitKindTop, withShare, false},
+		{"no share now", lib.LeaseRecord{ScriptShare: true}, lib.SubmitKindTop, noShare, false},
+		{"a child", lib.LeaseRecord{ScriptShare: true}, lib.SubmitKindChild, withShare, false},
+	} {
+		if got := adoptedInScriptShare(tc.rec, tc.kind, tc.snap); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	raw, err := json.Marshal(lib.LeaseRecord{TaskID: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "scriptShare") {
+		t.Fatalf("a record outside the share writes the key: %s", raw)
+	}
+	var back lib.LeaseRecord
+	if err := json.Unmarshal([]byte(`{"taskId":"t","scriptShare":true}`), &back); err != nil || !back.ScriptShare {
+		t.Fatalf("the bit doesn't read back: %v %+v", err, back)
+	}
+}

@@ -1654,7 +1654,7 @@ platformAgent:
       #   queueBoundSeconds: 600
       #   failClosed: true
       # profiles sizes AgentProfile work: ceiling is the most
-      # profile tasks running at once across every profile (default: maxInProgress,
+      # profile tasks running at once across every profile, script share aside (default: maxInProgress,
       # 6 unless set), childReserve the share of it kept for child tasks (default
       # max(1, ceil(ceiling/3)); with the interactive reserve, trimmed to leave a
       # free slot, so ceilings 1, 2 and 4 warn), and warmReplicas the warm workers kept per

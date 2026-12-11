@@ -101,13 +101,16 @@ class ProfilesNamespaceRenderTest(unittest.TestCase):
     def test_profile_tuning_reaches_the_cr(self):
         cr = _docs(_CR_TEMPLATE,
                    "platformAgent.harness.tuning.profiles.ceiling=5",
-                   "platformAgent.harness.tuning.profiles.warmReplicas=0")[0]
-        self.assertEqual(cr["spec"]["harness"]["tuning"]["profiles"], {"ceiling": 5, "warmReplicas": 0})
+                   "platformAgent.harness.tuning.profiles.warmReplicas=0",
+                   "platformAgent.harness.tuning.profiles.scriptReserve=0")[0]
+        self.assertEqual(cr["spec"]["harness"]["tuning"]["profiles"], {"ceiling": 5, "warmReplicas": 0, "scriptReserve": 0})
 
     def test_the_values_schema_holds_profile_tuning_to_the_crd_bounds(self):
         for override in ("platformAgent.harness.tuning.profiles.ceiling=0",
                          "platformAgent.harness.tuning.profiles.ceiling=1001",
                          "platformAgent.harness.tuning.profiles.warmReplicas=101",
+                         "platformAgent.harness.tuning.profiles.scriptReserve=-1",
+                         "platformAgent.harness.tuning.profiles.scriptReserve=101",
                          "platformAgent.harness.tuning.profiles.other=1"):
             result = _helm(_CR_TEMPLATE, override)
             self.assertNotEqual(result.returncode, 0, f"{override} rendered")

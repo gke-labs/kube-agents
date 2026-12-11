@@ -1854,6 +1854,11 @@
                       "minimum": 1,
                       "maximum": 999
                     },
+                    "scriptReserve": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 100
+                    },
                     "leaseSeconds": {
                       "type": "integer",
                       "minimum": 15,

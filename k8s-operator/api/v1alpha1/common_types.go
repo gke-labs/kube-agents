@@ -1392,7 +1392,8 @@ type TuningSpec struct {
 // +kubebuilder:validation:XValidation:rule="(has(self.restartGraceSeconds) ? self.restartGraceSeconds : 60) >= 2 * (has(self.renewSeconds) ? self.renewSeconds : 20)",message="restartGraceSeconds must be at least two renewSeconds (defaults 60 and 20), so a live worker renews at least twice inside a restarted dispatcher's grace"
 type ProfileTuning struct {
 	// Ceiling is the most profile tasks running at once across every profile
-	// on the install, of every kind. The dispatcher keeps two disjoint
+	// on the install, of every kind but the script share's runs
+	// (ScriptReserve), which sit outside it. The dispatcher keeps two disjoint
 	// reserves in it, ChildReserve for child tasks (so waiting parents can't
 	// hold every slot) and max(1, ceil(Ceiling/3)) for interactive tiers (so
 	// unattended work can't starve people), trimmed child first to leave at

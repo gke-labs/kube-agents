@@ -321,6 +321,11 @@ type LeaseRecord struct {
 	// ends (#5646). A record from a dispatcher that predates the field
 	// leaves it unset; such a task ran on a Job only at an unattended tier.
 	OnJob bool `json:"onJob,omitempty"`
+	// ScriptShare says the task held a slot of the script share (#9351), so
+	// a restarted dispatcher that re-adopts it counts it there again, not on
+	// the ceiling. A record from a dispatcher that predates the field leaves
+	// it unset, and its task counts on the ceiling, as before.
+	ScriptShare bool `json:"scriptShare,omitempty"`
 }
 
 // Finished reports whether the record is a tombstone.
