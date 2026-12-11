@@ -161,8 +161,9 @@ MAX_TITLE_CHARS = 300
 ZONE_ARM_CHECK = "single-zone-nodepool"
 
 
-# A stockout check filed on `NodePool/<pool>`: a pool is its own object, in no namespace.
+# Stockout checks filed on `NodePool/<pool>`: a pool is its own object, in no namespace.
 GPU_POOL_TAINT_CHECK = "gpu-pool-missing-taint"
+GPU_ZONAL_SKEW_CHECK = "gpu-zonal-capacity-skew"
 
 
 # A roll-up names the scope it covers, not an object: the cost SOP's §5
@@ -268,14 +269,14 @@ DECLARABLE_OBJECT_KINDS: dict[str, frozenset[str]] = {
 # stockout pool check (`ZONE_ARM_CHECK`) joins the five for the same reason:
 # its collector files `NodePool/<pool>` with no namespace, and a worker's
 # namespace on the finding would give the pool an identity no declaration and
-# no candidate matches. The stockout GPU pool check (`GPU_POOL_TAINT_CHECK`)
-# joins them too: its excerpt names workloads by namespace, which invites
-# one. So does the compute snapshot check
+# no candidate matches. The stockout GPU pool checks (`GPU_POOL_TAINT_CHECK`
+# and `GPU_ZONAL_SKEW_CHECK`) join them too: both file on `NodePool/<pool>`.
+# So does the compute snapshot check
 # (`ORPHANED_SNAPSHOT_CHECK`), filed on a `project/<id>` target with no
 # namespace, and so does the networking peering check (`MTU_PEERING_CHECK`),
 # filed the same way. Every slug here belongs to one stream, so no stream
 # test is needed where it is consulted.
-UNNAMESPACED_CHECKS = frozenset({"idle-namespace", "idle-nodepool", "unattached-disk", "idle-address", "registry-no-cleanup", ZONE_ARM_CHECK, GPU_POOL_TAINT_CHECK, ORPHANED_SNAPSHOT_CHECK, MTU_PEERING_CHECK})
+UNNAMESPACED_CHECKS = frozenset({"idle-namespace", "idle-nodepool", "unattached-disk", "idle-address", "registry-no-cleanup", ZONE_ARM_CHECK, GPU_POOL_TAINT_CHECK, GPU_ZONAL_SKEW_CHECK, ORPHANED_SNAPSHOT_CHECK, MTU_PEERING_CHECK})
 
 
 # What `redact_secrets` writes in place of a credential. The route notes

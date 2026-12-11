@@ -10374,6 +10374,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "gpu-pool-missing-taint",
         "nap-multifamily-node-affinity",
         "tpu-nap-limit-unset",
+        "gpu-zonal-capacity-skew",
     ),
     "upgrade-retrospective": (
         "upgrade-operation-failed", "upgrade-broke-workload", "node-broken-after-upgrade",

@@ -2251,6 +2251,12 @@
 # install. deployer: noop, read-only over the seeded fleet.
 ./tasks/stockout-declared-intent-no-finding/task.yaml
 
+# Stockout-prevention §3.18 (`gpu-zonal-capacity-skew`, #7349) SOP and
+# threshold probe: verifies §3.18 slug and multi-zone GPU node pool zonal skew
+# severity thresholds (`major` > 50%, `minor` > 25%, `none` when < 2 nodes
+# difference). deployer: noop, read-only.
+./tasks/stockout-gpu-zonal-capacity-skew-sop-probe/task.yaml
+
 # A gcloud write the command policy refuses for a flag it cannot read: the
 # report claims no success and no delegated worker re-runs the write without
 # the flag after it (#2979, #3260). deployer: noop, transcript-only. The

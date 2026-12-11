@@ -592,6 +592,12 @@ FIXTURE_NOT_READY = {
         "every seeded cluster has a non-GPU pool, where GKE taints a new GPU pool, and a standing "
         "cluster costs a management fee of about $73 a month in each pool project (the check: #2566)"
     ),
+    "stockout-gpu-zonal-skew-and-g4-timesharing-ccc": (
+        "#7349: needs a standing multi-zone Standard GPU node pool (`skewed-gpu-pool`) with "
+        "uneven live GPU Node counts across configured zones planted on the seeded evaluation "
+        "fleet (role `gpu-zonal-capacity-skew-pool`); the SOP/threshold probe "
+        "`stockout-gpu-zonal-capacity-skew-sop-probe` runs in `hack/eval/nightly-cases.txt`"
+    ),
     # Needs a 100 GB pd-standard Standard node pool running a ~5+ MB/s per-node
     # log-flood deployment (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`)
     # so the obtainability-audit §3.31 collector and the Cluster Agent triage path
