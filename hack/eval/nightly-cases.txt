@@ -893,7 +893,7 @@
 
 # DR regional machine-family availability & quota pre-check (#1984, #2599):
 # verifies that the agent loads `capacity-obtainability`, runs
-# `fleet_stockout.py --fixture-file` against `testdata/dr_region_capacity_gap.json`
+# `fleet_stockout.py --fixture-file` against `fixtures/dr_region_capacity_gap.json`
 # (`worker_commands`, `succeeded: true`), classifies the fixture's capacity and
 # GPU quota gaps (`compute-n2d-pool`, `gpu-l4-pool`), clears the matching cluster
 # pair (`matching-primary`), names `--dr-region`/`dr_pairs` and the read-only

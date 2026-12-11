@@ -215,7 +215,7 @@ _IGNORE_LINES = {
 # has the agent read from the image.
 _FIXTURE_PATTERN = "agents/**/testdata"
 _FIXTURE = (
-    "agents/platform/skills/fleet-audit/scripts/testdata/dr_region_capacity_gap.json"
+    "agents/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json"
 )
 
 # Where a name is looked for: the files under agents/ that an image holds, and
