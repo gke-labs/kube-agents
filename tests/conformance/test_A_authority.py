@@ -7047,9 +7047,12 @@ class A3TheExecTierMountsNoSecretBeyondTwo(unittest.TestCase):
         # A text pin, not a render check: it reads the filter's condition and
         # the names it keeps, so a change that keeps the same text but drops
         # nothing (`dropped[v.Name] = false`, or a second loop that adds a
-        # volume back) passes it. TestTheExecTierMountsNoForgeCredentials and
-        # TestTheExecTierDropsEverySecretBackedVolume in
-        # credential_proxy_exec_tier_test.go hold the rendered volumes.
+        # volume back) passes it. The rendered volumes are held in Go:
+        # TestTheExecTierMountsNoForgeCredentials and
+        # TestTheExecTierDropsEverySecretBackedVolume
+        # (credential_proxy_exec_tier_test.go), and
+        # TestTheExecTierKeepsTheBundleAndNoOtherSecretVolume
+        # (platformagent_outbound_ca_test.go) for the outbound CA it keeps.
         #
         # The exec tier runs N copies of the broker with no credential: it
         # drops every Secret-backed volume by source, keeping by name only the
