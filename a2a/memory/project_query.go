@@ -250,12 +250,12 @@ type projectRepoRecall struct {
 func recallProjectRepos(ctx context.Context, hs *HindsightClient, query string, repos []string) ([]projectRepoRecall, string) {
 	out := make([]projectRepoRecall, len(repos))
 	reasons := make([]string, len(repos))
-	g, gctx := errgroup.WithContext(ctx)
+	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(projectRecallConcurrency)
 	for i, repo := range repos {
 		g.Go(func() error {
 			repoTag := ProjectTagPrefix + repo
-			hits, err := hs.RecallScoped(gctx, ProjectBankID, RecallQuery{
+			hits, err := hs.RecallScoped(ctx, ProjectBankID, RecallQuery{
 				Query: query, Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,
 			})
 			if err != nil {
@@ -265,7 +265,7 @@ func recallProjectRepos(ctx context.Context, hs *HindsightClient, query string, 
 			if len(hits) == 0 {
 				return nil
 			}
-			sources, err := projectDocumentSources(gctx, hs, repoTag)
+			sources, err := projectDocumentSources(ctx, hs, repoTag)
 			if err != nil {
 				reasons[i] = "document list"
 				return err
