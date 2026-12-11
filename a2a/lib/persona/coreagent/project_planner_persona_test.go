@@ -158,20 +158,25 @@ func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 // a verdict line the contract lacks would have every answer that uses it
 // withheld, and an opening the instructions never name would let a reply
 // through that no rule asks for. Each verdict line, written as the
-// instructions show it (bold and quoted), opens as declared. A second answer
-// shape with its own openings (a scheduled review's, say) adds its opening
-// line here as well, or the both-ways compare fails.
+// instructions show it (bold and quoted), opens as declared. Each answer
+// shape with its own openings has its own lead sentence below (the weekly
+// review's is the second), or the both-ways compare fails.
 func TestTheProjectPlannerAnswerContractMatchesItsVerdictLines(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	if p.Manifest.Answer == nil {
 		t.Fatal("persona.yaml declares no answer contract")
 	}
-	const lead = "Start with one line: "
-	i := strings.Index(p.Instructions, lead)
-	if i < 0 {
-		t.Fatalf("instructions no longer say %q", lead)
+	// A question's answer, and the weekly review's.
+	var lines []string
+	for _, lead := range []string{"Start with one line: ", "Its answer starts with one line: "} {
+		i := strings.Index(p.Instructions, lead)
+		if i < 0 {
+			t.Fatalf("instructions no longer say %q", lead)
+		}
+		line, _, _ := strings.Cut(p.Instructions[i+len(lead):], "\n")
+		lines = append(lines, line)
 	}
-	line, _, _ := strings.Cut(p.Instructions[i+len(lead):], "\n")
+	line := strings.Join(lines, " ")
 	var verdicts, openings []string
 	for _, part := range strings.Split(line, "**")[1:] {
 		if !strings.HasPrefix(part, "\"") || !strings.HasSuffix(part, "\"") {
