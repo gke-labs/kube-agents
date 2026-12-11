@@ -1616,6 +1616,17 @@ start_replay_shadow_collector() {
     echo "WARNING: the shadow proxy's collector is not started (the setting above); this run's proxy lines stay in the cluster and are lost with it." >&2
     return 0
   fi
+  # resolve_replay_shadow put a presubmit back in shadow mode; the base's case
+  # list, as prepare_replay_presubmit_cache read it, decides. Its lines were
+  # printed there, so only a failed re-read says anything here.
+  if [ "${REPLAY_PRESUBMIT_ACTIVE}" = "true" ]; then
+    local presubmit_repo
+    presubmit_repo="$(git -C "${REPLAY_CHECKOUT_DIR:-}" rev-parse --show-toplevel 2>/dev/null)" || presubmit_repo=""
+    if [ -z "${REPLAY_CHECKOUT_DIR:-}" ] || [ -z "${presubmit_repo}" ] \
+      || ! resolve_replay_presubmit_cases "${presubmit_repo}" >/dev/null 2>&1; then
+      echo "WARNING: replay in presubmits: could not re-read ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA; the collector starts from shadow mode." >&2
+    fi
+  fi
   [ "${REPLAY_SHADOW_ACTIVE}" = "true" ] || return 0
   local tool
   for tool in python3 gcloud kubectl; do

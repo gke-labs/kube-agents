@@ -807,7 +807,7 @@ class _LifecycleBase(unittest.TestCase):
                                    _constants(text, "REPLAY_"), flags=re.MULTILINE)
         assert count == 1, f"expected one REPLAY_SHADOW_COLLECTOR_STOP_WAIT_SECONDS in {_CI_ENV}, replaced {count}"
         functions = "".join(lift_function(n, text, _CI_ENV) for n in (
-            *_RESOLVE, "_replay_shadow_deployed_env", "_replay_shadow_deployed_mode", "_replay_shadow_deployed_kind",
+            *_RESOLVE, *_PRESUBMIT_CASES, "_replay_shadow_deployed_env", "_replay_shadow_deployed_mode", "_replay_shadow_deployed_kind",
             "_replay_checkout_commit", "_replay_lane_commit_source",
             "start_replay_shadow_collector", "signal_replay_shadow_collector", "wait_replay_shadow_collector"))
         return ("set -euo pipefail\n" + constants + f"REPLAY_SHADOW_COLLECTOR_SCRIPT={str(self.fake)!r}\n"
@@ -1840,6 +1840,45 @@ class PresubmitCollectorTest(_LifecycleBase):
                          ("replay", "presubmit", "/k", "/s", "4700", str(self.artifacts), "240"))
         self.assertEqual((pairs["--nightly-runs"], pairs["--newest-night"]), ("", ""))
         self.assertNotIn("--publish-bucket", argv)
+
+    def _collect_from_checkout(self, **overrides):
+        # As hack/ci-eval-pr.sh runs it: after prepare_replay_presubmit_cache read
+        # a non-empty list at PULL_BASE_SHA and filled the directories.
+        repo, base = _presubmit_repo(self.tmp, "case-a\n")
+        keep, seed = self.tmp / "keep", self.tmp / "seed"
+        body = (f"REPLAY_CHECKOUT_DIR={str(repo / 'hack')!r}\nREPLAY_KEEP_DIR={str(keep)!r}\n"
+                f"REPLAY_LANE_SEED_DIR={str(seed)!r}\n"
+                'start_replay_shadow_collector\n' + _AWAIT_ARGV + 'wait_replay_shadow_collector\n')
+        self._fake_collector()
+        proc = self._run(body, stop_wait=1, ARGV=str(self.argv), GIT_CONFIG_GLOBAL=os.devnull,
+                         GIT_CONFIG_NOSYSTEM="1", **_presubmit_env(PULL_BASE_SHA=base, **overrides))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv, pairs = self._argv_pairs()
+        self.assertEqual((pairs["--mode"], pairs["--keep-dir"], pairs["--seed-dir"], pairs["--verdicts-dir"]),
+                         ("replay", str(keep), str(seed), str(self.artifacts)))
+        return proc
+
+    def test_a_listed_presubmit_collects_in_replay_mode_with_no_false_mode_warning(self):
+        proc = self._collect_from_checkout(FAKE_DEPLOYED="replay")
+        self.assertNotIn("not shadow from this shell's own check", proc.stderr,
+                         "the collector keeps the base list's replay mode, so the deploy agrees with it")
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_listed_presubmit_collects_in_replay_mode_when_the_deployment_is_unreadable(self):
+        proc = self._collect_from_checkout(FAKE_KUBECTL_FAIL="1")
+        self.assertIn("runs in replay mode from this shell's own check", proc.stderr)
+
+    def test_a_presubmit_whose_list_cannot_be_reread_warns_and_starts_from_shadow(self):
+        repo, base = _presubmit_repo(self.tmp, "case-a\n")
+        body = (f"REPLAY_CHECKOUT_DIR={str(repo / 'hack')!r}\nREPLAY_KEEP_DIR=/k\nREPLAY_LANE_SEED_DIR=/s\n"
+                'start_replay_shadow_collector\n' + _AWAIT_ARGV + 'wait_replay_shadow_collector\n')
+        self._fake_collector()
+        proc = self._run(body, stop_wait=1, ARGV=str(self.argv), FAKE_KUBECTL_FAIL="1", GIT_CONFIG_GLOBAL=os.devnull,
+                         GIT_CONFIG_NOSYSTEM="1", **_presubmit_env(PULL_BASE_SHA="0" * 40))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv, _ = self._argv_pairs()
+        self.assertNotIn("--mode", argv)
+        self.assertEqual(proc.stderr.count("could not re-read"), 1, proc.stderr)
 
     def test_a_presubmit_with_no_cache_directory_collects_in_shadow_mode(self):
         proc = self._start(FAKE_DEPLOYED="replay", **_presubmit_env())
