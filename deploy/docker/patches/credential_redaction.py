@@ -491,25 +491,48 @@ PUMP_SETUP_FAILURE_PREFIX = "kube-agents: could not start output masking for "
 #: The head and tail of a PEM private key. Upstream's ``_PRIVATE_KEY_RE`` masks
 #: a block only when it sees both in one text, and this pump sees one line at
 #: a time, so it drops the block's lines itself.
-_PEM_BEGIN_RE = re.compile(r"-----BEGIN[A-Z ]*PRIVATE KEY-----")
-_PEM_END_RE = re.compile(r"-----END[A-Z ]*PRIVATE KEY-----")
+#: The key type between BEGIN and PRIVATE KEY is bounded (``RSA``, ``EC``,
+#: ``ENCRYPTED``, ``OPENSSH`` are all short), so a marker always fits inside
+#: :data:`_PEM_MARKER_HOLD` and the line cap can be kept from splitting one.
+_PEM_KEY_TYPE_MAX = 40
+_PEM_BEGIN_HEAD = "-----BEGIN"
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN[A-Z ]{0,%d}PRIVATE KEY-----" % _PEM_KEY_TYPE_MAX)
+_PEM_END_RE = re.compile(r"-----END[A-Z ]{0,%d}PRIVATE KEY-----" % _PEM_KEY_TYPE_MAX)
 PEM_REDACTED = "[REDACTED PRIVATE KEY]"
 #: A BEGIN line with no END within this many lines stops dropping, so a stray
 #: BEGIN cannot silence the rest of the log.
 PEM_MAX_LINES = 200
 
 #: How far back from the cap a piece's end may move so that it doesn't cut a
-#: ``-----BEGIN ... PRIVATE KEY-----`` marker in two.
-_PEM_MARKER_HOLD = 64
+#: ``-----BEGIN ... PRIVATE KEY-----`` marker in two: longer than the longest
+#: marker the pattern above admits.
+_PEM_MARKER_HOLD = len("-----BEGIN") + _PEM_KEY_TYPE_MAX + len("PRIVATE KEY-----") + 8
 
 
 def _piece_end(pending: str) -> int:
     """Where to cut a held line that passed the cap: at the cap, or earlier, at
-    the first ``-`` of its last :data:`_PEM_MARKER_HOLD` characters, so a key
-    marker the cap would split goes whole into the next piece."""
-    dash = pending.find("-", MAX_PENDING_CHARS - _PEM_MARKER_HOLD, MAX_PENDING_CHARS)
-    return dash if dash > 0 else MAX_PENDING_CHARS
-
+    the start of a ``-----BEGIN ... PRIVATE KEY-----`` marker the cap would
+    split or that may still be arriving, so the marker goes whole into the next
+    piece. A marker is shorter than :data:`_PEM_MARKER_HOLD`, so one that
+    crosses the cap starts inside the last that many characters before it."""
+    k = MAX_PENDING_CHARS - _PEM_MARKER_HOLD
+    while True:
+        k = pending.find("-", k, MAX_PENDING_CHARS)
+        if k < 0:
+            return MAX_PENDING_CHARS
+        head = pending[k : k + len(_PEM_BEGIN_HEAD)]
+        if not _PEM_BEGIN_HEAD.startswith(head):
+            k += 1
+            continue
+        match = _PEM_BEGIN_RE.match(pending, k)
+        if match is not None:
+            if match.end() > MAX_PENDING_CHARS:
+                return k
+            k = match.end()
+            continue
+        if len(pending) - k < _PEM_MARKER_HOLD:
+            return k  # a marker's start, its end not here yet
+        k += 1
 
 class MaskingLineWriter:
     """Masks text fed in arbitrary pieces, a line at a time, onto ``sink``.

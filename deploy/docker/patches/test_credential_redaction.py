@@ -1495,16 +1495,32 @@ class MaskingLineWriterTest(unittest.TestCase):
 
     def test_the_cap_never_cuts_a_begin_marker(self):
         marker = "-----BEGIN PRIVATE KEY-----"
-        for offset in range(1, len(marker)):
+        # The longest key type the pattern admits, spaces included.
+        long_marker = "-----BEGIN " + "A" * (cr._PEM_KEY_TYPE_MAX - 2) + " PRIVATE KEY-----"
+        self.assertRegex(long_marker, cr._PEM_BEGIN_RE)
+        cases = [(marker, offset) for offset in range(1, cr._PEM_MARKER_HOLD + 8)]
+        cases += [(long_marker, offset) for offset in range(1, len(long_marker) + 8)]
+        for marker, offset in cases:
             sink = FakeStream()
             writer = cr.MaskingLineWriter(sink, stub_redact)
             # No newline yet: the held line passes the cap with the marker
             # across it, as a writer that never sends one would leave it.
-            writer.feed("x" * (cr.MAX_PENDING_CHARS - offset) + marker)
+            # Text after the marker on the same line, so the held line passes
+            # the cap however far before it the marker starts.
+            writer.feed("x" * (cr.MAX_PENDING_CHARS - offset) + marker + "y" * 200)
             writer.feed("\n" + "MIIB" + "Q" * 60 + "\n")
             writer.feed("-----END PRIVATE KEY-----\n")
-            with self.subTest(offset=offset):
-                self.assertNotIn("MIIB", sink.getvalue())
+            with self.subTest(marker=len(marker), offset=offset):
+                self.assertFalse("MIIB" in sink.getvalue(), "the key body was written")
+
+    def test_a_line_of_dashes_past_the_cap_still_drains(self):
+        # Dashes at the end may yet be a marker's start, so a few are held;
+        # what matters is that it drains and the held line stays bounded.
+        self.writer.feed("-" * (cr.MAX_PENDING_CHARS * 2 + 3))
+        self.assertGreaterEqual(len(self.sink.getvalue()), cr.MAX_PENDING_CHARS * 2 - cr._PEM_MARKER_HOLD)
+        self.assertLessEqual(len(self.writer._pending), cr.MAX_PENDING_CHARS)
+        self.writer.close()
+        self.assertEqual(len(self.sink.getvalue()), cr.MAX_PENDING_CHARS * 2 + 3)
 
     def test_a_whole_block_in_one_line_is_replaced(self):
         self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
