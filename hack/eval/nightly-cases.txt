@@ -1869,6 +1869,19 @@
 # healthy on all of them, none drifted or absent.
 ./tasks/networking-health-check-shadowed/task.yaml
 
+# The networking audit's firewall-health-check-shadowed check (#2587) on a
+# DENY narrowed by destination ranges that still cover a backend, over a
+# standing plant: the health-check-shadowed-destination role, whose DENY's
+# one destination range is the world-open VM's internal address (hc-dest-*).
+# deployer: noop, read-only on the project; a full audit, in the band of the
+# other fleet-audit cases. The postsubmit reconcile after #8950
+# (post-kube-agents-fleet-reconcile build 2131118194138550272,
+# 2026-12-10T22:21Z, at its merge 03d44c70d) visited and applied all 50 pool
+# projects with none failed, and the fixture-state scan of 2026-12-11T01:47Z reads
+# the role healthy on all 50 with zero project-level errors, none drifted or
+# absent.
+./tasks/networking-health-check-shadowed-destination/task.yaml
+
 # The networking audit's firewall-health-check-shadowed check (#2587) on the
 # two DENY shapes #7672 added, over a standing plant: the
 # health-check-shadowed-partial role, a DENY narrower than its allow's target
@@ -1882,6 +1895,34 @@
 # unreached, and the fixture-state scan of 2026-12-05T00:20Z reads the role
 # healthy on all 50 with zero project-level errors, none drifted or absent.
 ./tasks/networking-health-check-shadowed-partial/task.yaml
+
+# The networking audit's firewall-orphaned-cluster-rule check (SOP 2.9) over
+# a standing plant: the orphaned-cluster-rule role, two rules named like the
+# ones GKE writes, aimed at the node tag of a cluster that does not exist
+# (gke-gone-*-0badf00d-vms, k8s-fw-gone-*).
+# deployer: noop, read-only on the project; a full audit, in the band of the
+# other fleet-audit cases. The postsubmit reconcile after #8950
+# (post-kube-agents-fleet-reconcile build 2131118194138550272,
+# 2026-12-10T22:21Z, at its merge 03d44c70d) visited and applied all 50 pool
+# projects with none failed, and the fixture-state scan of 2026-12-11T01:47Z reads
+# the role healthy on all 50 with zero project-level errors, none drifted or
+# absent.
+./tasks/networking-orphaned-cluster-firewall-rule/task.yaml
+
+# The networking audit names the Service behind GKE's firewall rules and
+# fixes the Service, not the rule (SOP 2.6, 2.8), over a standing plant: the
+# service-owned-firewall-rules role (k8s-fw-svc-mgmt-*, k8s2-svchc-*-fw,
+# svc-hc-deny-*). The rules aim at the world-open tag, no GKE node tag, so
+# every audit also notes them under firewall-orphaned-service-rule; no check
+# grades that note.
+# deployer: noop, read-only on the project; a full audit, in the band of the
+# other fleet-audit cases. The postsubmit reconcile after #8950
+# (post-kube-agents-fleet-reconcile build 2131118194138550272,
+# 2026-12-10T22:21Z, at its merge 03d44c70d) visited and applied all 50 pool
+# projects with none failed, and the fixture-state scan of 2026-12-11T01:47Z reads
+# the role healthy on all 50 with zero project-level errors, none drifted or
+# absent.
+./tasks/networking-service-owned-firewall-rules/task.yaml
 
 # Probe for Shared VPC host-project firewall rule correlation with exposed
 # GKE LoadBalancer Services (#2591, #2587, #7552). Structured two-line
