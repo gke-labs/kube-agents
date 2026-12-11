@@ -14199,6 +14199,23 @@ class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
         self.assertIn("storefront", limitations)
         self.assertIn("catalog-readers", limitations)
 
+    def test_a_broad_binding_that_hides_no_workload_records_nothing(self):
+        # The only named-account workload has its token off, so 2.14 had
+        # nothing to file and the grant cost it nothing.
+        broad = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
+        broad["metadata"]["name"] = "browse-all"
+        pod = self.unbound_pod("shop")
+        pod["spec"]["automountServiceAccountToken"] = False
+        result = TestComplianceCollectCluster().run_with(
+            workload_items=[pod],
+            rbac_items=[broad],
+            sa_items=[default_sa("shop", automount=False), TestUnboundSaAutomount.sa("api-sa", ns="shop")],
+        )
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        self.assertNotIn(self.SLUG, self.unevaluated(result))
+        self.assertFalse(result.get("limitations"))
+        self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+
     def test_only_the_baseline_bindings_record_nothing_and_the_check_fires(self):
         result = self.run_cluster(["shop"])
         self.assertNotIn(self.SLUG, self.unevaluated(result))

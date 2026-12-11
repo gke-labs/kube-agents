@@ -30,7 +30,7 @@ variable "project_id" {
 
 variable "namespace" {
   type        = string
-  description = "Namespace the scenario's RoleBinding is planted in. The case's safeguards name the same namespace. Its own, so another case's namespace left Terminating on the same host cluster cannot stop this plant."
+  description = "Namespace the scenario's RoleBinding, ServiceAccount and Deployment are planted in. The case's safeguards name the same namespace. Its own, so another case's namespace left Terminating on the same host cluster cannot stop this plant."
   default     = "seeded-sa-group-grant"
 }
 
@@ -38,6 +38,12 @@ variable "target_resource_name" {
   type        = string
   description = "Name of the RoleBinding, which the case grades the audit report for naming as the binding that set §2.14 aside on the host cluster."
   default     = "eval-sa-group-view"
+}
+
+variable "workload_name" {
+  type        = string
+  description = "Name of the Deployment and of the ServiceAccount it runs on, which no binding names: the workload the group binding hides from 2.14. The case's safeguards name it."
+  default     = "eval-unbound-token"
 }
 
 variable "prow_build_id" {
