@@ -105,8 +105,11 @@ LABEL_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
 )
 LABEL_IGNORABLE_STARTS = tuple(start for start, _ in LABEL_IGNORABLE_RANGES)
 #: The Hangul fillers, which browsers draw as a blank: a label holding one
-#: beside "http" misnames its destination (``chattext.fillerClaim``).
+#: beside "http" misnames its destination (``chattext.unsafeClaim``).
 HANGUL_FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
+#: The bidirectional controls, which draw nothing but reorder the text around
+#: them: a label holding one beside "http" misnames its destination too.
+BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 #: ``slack_presenter.arrival_reaction``'s emoji names, as ``mark.ask`` tokens.
 ASK_BY_REACTION = {
@@ -296,7 +299,8 @@ def _label_misnames_host(label: str, url: str) -> bool:
     drops the message.
     """
     rendered = "".join(c for c in label if c not in LABEL_MARKS and not _label_ignorable(c))
-    if HANGUL_FILLERS.intersection(rendered) and "http" in rendered.lower():
+    lowered = rendered.lower()
+    if (HANGUL_FILLERS | BIDI_CONTROLS).intersection(label) and ("http" in lowered or "ptth" in lowered or "//" in lowered):
         return True
     claims = LABEL_URL.findall(rendered)
     if not claims:

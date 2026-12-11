@@ -41,7 +41,7 @@ func asRendered(label string) string {
 // (hangulFillers): Unicode counts them ignorable, but browsers draw them as
 // a blank of normal width, so dropping one would join two words the reader
 // sees apart into one host (`docs.google.com<filler>.evil.example`); a label
-// that holds one beside "http" misnames its destination (fillerClaim). A few Cf
+// that holds one beside "http" misnames its destination (unsafeClaim). A few Cf
 // characters do draw something (the prepended concatenation marks such as
 // U+0600); \p{Cf} dropped them before #9316 too, and still does. The web
 // console page uses the same set (linkLabelMisnamesHost):
@@ -60,6 +60,17 @@ func LabelIgnorable(r rune) bool {
 // blank (HarfBuzz shapes them with regular spacing glyphs), which the label
 // check keeps (LabelIgnorable).
 var hangulFillers = map[rune]bool{'\u115F': true, '\u1160': true, '\u3164': true, '\uFFA0': true}
+
+// bidiControls are the characters that set or override text direction
+// (UAX #9): the Arabic letter mark, the left-to-right and right-to-left marks,
+// the embeddings and overrides, and the isolates. They draw nothing, so
+// LabelIgnorable drops them, but they reorder what's around them, so a label
+// holding one beside "http" misnames its destination (unsafeClaim).
+var bidiControls = map[rune]bool{
+	'\u061C': true, '\u200E': true, '\u200F': true,
+	'\u202A': true, '\u202B': true, '\u202C': true, '\u202D': true, '\u202E': true,
+	'\u2066': true, '\u2067': true, '\u2068': true, '\u2069': true,
+}
 
 // hostTrailingPunct is the sentence punctuation a label's URL may end on
 // (`Read https://x.example.`); Go's URL parser admits it into the host, so
@@ -92,7 +103,7 @@ func LinkLabelMisnamesHost(label, dest string) bool {
 // rules: the chat message validator reads a url as the today presenter
 // does, and must not refuse one for a second reader's parse.
 func LabelMisnamesHost(label, destHost string) bool {
-	if fillerClaim(label) {
+	if unsafeClaim(label) {
 		return true
 	}
 	for _, claim := range urlLabelRE.FindAllString(asRendered(label), -1) {
@@ -106,17 +117,25 @@ func LabelMisnamesHost(label, destHost string) bool {
 
 // labelClaims reports whether label, read as it renders, carries a URL.
 func labelClaims(label string) bool {
-	return urlLabelRE.MatchString(asRendered(label)) || fillerClaim(label)
+	return urlLabelRE.MatchString(asRendered(label)) || unsafeClaim(label)
 }
 
-// fillerClaim reports whether label carries a Hangul filler and the letters
-// "http": a URL with a filler in it renders as a URL with a blank in it, and
-// neither dropping the filler (which joins two hosts) nor keeping it (which
-// hides the URL from urlLabelRE) reads it safely, so such a label is a claim
-// the check can't vouch for and misnames its destination. An honest label
-// almost never holds both.
-func fillerClaim(label string) bool {
-	shown := asRendered(label)
-	return strings.ContainsFunc(shown, func(r rune) bool { return hangulFillers[r] }) &&
-		strings.Contains(strings.ToLower(shown), "http")
+// unsafeClaim reports whether label carries a URL's marks -- "http", its
+// reversal "ptth", or "//", read as it renders -- beside a character the check
+// can't read safely either way:
+//   - a Hangul filler (hangulFillers): a URL with one in it renders with a
+//     blank, and dropping the filler joins two hosts while keeping it hides
+//     the URL from urlLabelRE;
+//   - a bidirectional control (bidiControls): it draws nothing but reorders
+//     the text around it, so `<U+202E>moc.elgoog//:sptth` renders as
+//     https://google.com while, the control dropped, the check finds no URL.
+//
+// Such a label is a claim the check can't vouch for, and misnames its
+// destination; an honest label almost never holds both.
+func unsafeClaim(label string) bool {
+	if !strings.ContainsFunc(label, func(r rune) bool { return hangulFillers[r] || bidiControls[r] }) {
+		return false
+	}
+	shown := strings.ToLower(asRendered(label))
+	return strings.Contains(shown, "http") || strings.Contains(shown, "ptth") || strings.Contains(shown, "//")
 }

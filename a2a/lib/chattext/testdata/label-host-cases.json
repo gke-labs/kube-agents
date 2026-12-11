@@ -106,5 +106,23 @@
     "label": "\u3164report for good.example",
     "dest": "https://evil.example/y",
     "misnames": false
+  },
+  {
+    "name": "right-to-left override reversing a URL",
+    "label": "\u202emoc.elgoog.sccod//:sptth",
+    "dest": "https://evil.example/x",
+    "misnames": true
+  },
+  {
+    "name": "right-to-left isolate reversing a URL",
+    "label": "\u2067moc.elgoog//:sptth\u2069",
+    "dest": "https://evil.example/x",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark in prose",
+    "label": "\u200freport for good.example",
+    "dest": "https://evil.example/y",
+    "misnames": false
   }
 ]
