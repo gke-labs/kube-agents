@@ -24,21 +24,31 @@ const (
 	activeModelAnnotation    = "kubeagents.x-k8s.io/active-model"
 	activeTargetAnnotation   = "kubeagents.x-k8s.io/active-model-target"
 	reasoningLevelAnnotation = "kubeagents.x-k8s.io/reasoning-level"
-	modelsTimeout            = 15 * time.Second
+	modelsTimeout            = 30 * time.Second
+	defaultReasoningLevel    = "dynamic"
 
 	// liteLLMModelInfoPath lists the models the inference gateway names.
 	liteLLMModelInfoPath = "/model/info"
+	// liteLLMVertexModelsPath discovers Vertex AI publisher models through the
+	// inference gateway's own credentials.
+	liteLLMVertexModelsPath = "/v1/vertex/models"
 	// ModelsResponse.ModelsSource: where the selector's list came from.
 	modelsSourceGateway = "gateway"
 	modelsSourcePresets = "presets"
 	// servedModelDescription describes a served model the preset catalog
 	// does not know.
 	servedModelDescription = "Served by the inference gateway"
+	// discoveredModelDescription describes a dynamically discovered Vertex AI
+	// model verified against the gateway.
+	discoveredModelDescription = "Verified Vertex AI model"
 	// modelTestFailedCode is the error code of a pick the gateway did not
 	// answer for.
 	modelTestFailedCode = "model_test_failed"
 	// liteLLMWildcard marks a gateway route that matches models by pattern.
 	liteLLMWildcard = "*"
+	// vertexProvider and vertexProviderPrefix identify Vertex AI routes.
+	vertexProvider       = "vertex_ai"
+	vertexProviderPrefix = vertexProvider + "/"
 	// geminiModelMarker is in the name of every Gemini model, which all
 	// take a reasoning level.
 	geminiModelMarker = "gemini"
@@ -47,6 +57,16 @@ const (
 	// hosted_vllm where the chart's value is openai_compatible.
 	chartOpenAICompatibleProvider = "openai_compatible"
 	liteLLMHostedVLLMProvider     = "hosted_vllm"
+
+	// Model probe and discovery bounds.
+	modelTestAttempts         = 3
+	modelTestRetryDelay       = 400 * time.Millisecond
+	modelProbeTTL             = 5 * time.Minute
+	modelProbeTimeout         = 3500 * time.Millisecond
+	modelProbeConcurrency     = 6
+	vertexDiscoveryTimeout    = 10 * time.Second
+	vertexDiscoveryTTL        = 5 * time.Minute
+	maxDiscoveredVertexModels = 30
 )
 
 var errNoServedModels = errors.New("LiteLLM reported no models")
@@ -102,6 +122,9 @@ type servedModels struct {
 	// patterns is true when the gateway also routes models by pattern: it
 	// then serves models names does not hold.
 	patterns bool
+	// vertexWildcard is true when the gateway routes vertex_ai/* by pattern,
+	// enabling dynamic Vertex AI model discovery and verification.
+	vertexWildcard bool
 	// inUse is the model the default alias routes to; its ID is empty when
 	// the gateway lists no default alias.
 	inUse ModelOption
@@ -130,33 +153,6 @@ var allowedReasoningLevels = map[string]bool{
 
 var candidateModelCatalog = []ModelOption{
 	{
-		ID:                "gemini-3.5-flash",
-		Name:              "Gemini 3.5 Flash",
-		Provider:          "vertex_ai",
-		ModelTarget:       "vertex_ai/gemini-3.5-flash",
-		SupportsReasoning: true,
-		ReasoningLevel:    "dynamic",
-		Description:       "Frontier multimodal model with adaptive thinking",
-	},
-	{
-		ID:                "gemini-3.5-pro",
-		Name:              "Gemini 3.5 Pro",
-		Provider:          "vertex_ai",
-		ModelTarget:       "vertex_ai/gemini-3.5-pro",
-		SupportsReasoning: true,
-		ReasoningLevel:    "dynamic",
-		Description:       "Frontier reasoning model for deep architectural investigations",
-	},
-	{
-		ID:                "gemini-3.5-ultra",
-		Name:              "Gemini 3.5 Ultra",
-		Provider:          "vertex_ai",
-		ModelTarget:       "vertex_ai/gemini-3.5-ultra",
-		SupportsReasoning: true,
-		ReasoningLevel:    "high",
-		Description:       "Maximum capability frontier reasoning model",
-	},
-	{
 		ID:                "gemini-3.8-flash",
 		Name:              "Gemini 3.8 Flash",
 		Provider:          "vertex_ai",
@@ -166,31 +162,49 @@ var candidateModelCatalog = []ModelOption{
 		Description:       "Next-generation high-speed multimodal reasoning model (Recommended)",
 	},
 	{
-		ID:                "gemini-3.8-pro",
-		Name:              "Gemini 3.8 Pro",
+		ID:                "gemini-3.5-flash",
+		Name:              "Gemini 3.5 Flash",
 		Provider:          "vertex_ai",
-		ModelTarget:       "vertex_ai/gemini-3.8-pro",
+		ModelTarget:       "vertex_ai/gemini-3.5-flash",
 		SupportsReasoning: true,
 		ReasoningLevel:    "dynamic",
-		Description:       "Advanced high-throughput frontier reasoning model",
+		Description:       "Multimodal model with adaptive thinking",
 	},
 	{
-		ID:                "gemini-4.0-argon",
-		Name:              "Gemini 4.0 Argon",
+		ID:                "gemini-3.5-pro",
+		Name:              "Gemini 3.5 Pro",
 		Provider:          "vertex_ai",
-		ModelTarget:       "vertex_ai/gemini-4.0-argon",
+		ModelTarget:       "vertex_ai/gemini-3.5-pro",
 		SupportsReasoning: true,
-		ReasoningLevel:    "high",
-		Description:       "Frontier Argon architecture with extreme cognitive reasoning",
+		ReasoningLevel:    "dynamic",
+		Description:       "Reasoning model for deep architectural investigations",
 	},
 	{
-		ID:                "gemini-4.0-argon-pro",
-		Name:              "Gemini 4.0 Argon Pro",
+		ID:                "gemini-2.5-pro",
+		Name:              "Gemini 2.5 Pro",
 		Provider:          "vertex_ai",
-		ModelTarget:       "vertex_ai/gemini-4.0-argon-pro",
+		ModelTarget:       "vertex_ai/gemini-2.5-pro",
 		SupportsReasoning: true,
-		ReasoningLevel:    "high",
-		Description:       "High-capacity Argon architecture for autonomous engineering tasks",
+		ReasoningLevel:    "dynamic",
+		Description:       "Vertex AI Gemini 2.5 Pro reasoning model",
+	},
+	{
+		ID:                "gemini-2.5-flash",
+		Name:              "Gemini 2.5 Flash",
+		Provider:          "vertex_ai",
+		ModelTarget:       "vertex_ai/gemini-2.5-flash",
+		SupportsReasoning: true,
+		ReasoningLevel:    "dynamic",
+		Description:       "Vertex AI Gemini 2.5 Flash low-latency model",
+	},
+	{
+		ID:                "gemini-2.5-flash-lite",
+		Name:              "Gemini 2.5 Flash-Lite",
+		Provider:          "vertex_ai",
+		ModelTarget:       "vertex_ai/gemini-2.5-flash-lite",
+		SupportsReasoning: true,
+		ReasoningLevel:    "dynamic",
+		Description:       "Vertex AI Gemini 2.5 Flash-Lite lightweight model",
 	},
 	{
 		ID:                "claude-opus-5",
@@ -198,15 +212,7 @@ var candidateModelCatalog = []ModelOption{
 		Provider:          "vertex_ai",
 		ModelTarget:       "vertex_ai/claude-opus-5",
 		SupportsReasoning: false,
-		Description:       "Anthropic frontier flagship model on Vertex AI Model Garden",
-	},
-	{
-		ID:                "claude-3-5-sonnet",
-		Name:              "Claude 3.5 Sonnet",
-		Provider:          "vertex_ai",
-		ModelTarget:       "vertex_ai/claude-3-5-sonnet",
-		SupportsReasoning: false,
-		Description:       "Anthropic Claude on Vertex AI Model Garden",
+		Description:       "Anthropic flagship model on Vertex AI Model Garden",
 	},
 	{
 		ID:                "gpt-5.4",
@@ -214,7 +220,7 @@ var candidateModelCatalog = []ModelOption{
 		Provider:          "openai",
 		ModelTarget:       "openai/gpt-5.4",
 		SupportsReasoning: false,
-		Description:       "OpenAI frontier flagship model",
+		Description:       "OpenAI flagship model",
 	},
 	{
 		ID:                "gpt-5-mini",
@@ -226,14 +232,23 @@ var candidateModelCatalog = []ModelOption{
 	},
 }
 
-type modelProbeCache struct {
-	mu      sync.RWMutex
-	tested  map[string]bool
-	lastRun time.Time
+type probeEntry struct {
+	ok       bool
+	probedAt time.Time
 }
 
-var probeCache = modelProbeCache{
-	tested: make(map[string]bool),
+type modelProbeCache struct {
+	refresh sync.Mutex
+	mu      sync.RWMutex
+	entries map[string]probeEntry
+}
+
+type vertexDiscoveryCache struct {
+	refresh sync.Mutex
+	mu      sync.RWMutex
+	models  []ModelOption
+	lastRun time.Time
+	loaded  bool
 }
 
 // testModel tests whether an LLM model target responds to chat completions
@@ -263,12 +278,12 @@ func (s *server) testModel(ctx context.Context, modelID, target string) error {
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < modelTestAttempts; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(400 * time.Millisecond):
+			case <-time.After(modelTestRetryDelay):
 			}
 		}
 
@@ -291,6 +306,9 @@ func (s *server) testModel(ctx context.Context, modelID, target string) error {
 		if statusCode == http.StatusOK {
 			return nil
 		}
+		if statusCode == http.StatusForbidden || statusCode == http.StatusUnauthorized {
+			return fmt.Errorf("HTTP %d: %s", statusCode, detail)
+		}
 		// If explicit target was not mapped directly in LiteLLM, try the modelID alias
 		if fallback != "" {
 			payload["model"] = fallback
@@ -306,7 +324,9 @@ func (s *server) testModel(ctx context.Context, modelID, target string) error {
 					if status2 == http.StatusOK {
 						return nil
 					}
-					detail = detail2
+					if detail == "" {
+						detail = detail2
+					}
 				}
 			}
 			payload["model"] = primary
@@ -319,53 +339,242 @@ func (s *server) testModel(ctx context.Context, modelID, target string) error {
 	return lastErr
 }
 
-// catalogModelsWithStatus returns the candidates, probing all of them only
-// when probeAll is true. Without probeAll, candidates carry Verified from
-// prior probes (or when matching the active model on a cluster with LiteLLM
-// configured), avoiding a request per candidate on cold GETs.
-func (s *server) catalogModelsWithStatus(ctx context.Context, candidates []ModelOption, activeModel, activeTarget string, probeAll bool) []ModelOption {
-	if probeAll && s.cfg.LiteLLMURL != "" {
-		probeCache.mu.RLock()
-		cacheValid := time.Since(probeCache.lastRun) < 5*time.Minute && len(probeCache.tested) > 0
-		probeCache.mu.RUnlock()
+// discoverVertexModels queries LiteLLM's Vertex AI discovery endpoint so the
+// console discovers accessible Vertex AI models through the gateway's own
+// Workload Identity without holding any GCP credentials itself. Results are
+// cached for vertexDiscoveryTTL.
+func (s *server) discoverVertexModels(ctx context.Context) ([]ModelOption, bool) {
+	if s.cfg.LiteLLMURL == "" {
+		return nil, false
+	}
+	s.vertexDiscovery.mu.RLock()
+	if s.vertexDiscovery.loaded && time.Since(s.vertexDiscovery.lastRun) < vertexDiscoveryTTL {
+		cached := make([]ModelOption, len(s.vertexDiscovery.models))
+		copy(cached, s.vertexDiscovery.models)
+		s.vertexDiscovery.mu.RUnlock()
+		return cached, true
+	}
+	s.vertexDiscovery.mu.RUnlock()
 
-		if !cacheValid {
-			var wg sync.WaitGroup
-			results := make(map[string]bool)
-			var resultsMu sync.Mutex
+	s.vertexDiscovery.refresh.Lock()
+	defer s.vertexDiscovery.refresh.Unlock()
 
-			for _, opt := range candidates {
-				wg.Add(1)
-				go func(m ModelOption) {
-					defer wg.Done()
-					probeCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-					defer cancel()
-					err := s.testModel(probeCtx, m.ID, m.ModelTarget)
-					resultsMu.Lock()
-					results[m.ModelTarget] = (err == nil)
-					if err != nil {
-						log.Printf(logPrefix+"model probe failed for %s (%s): %v", m.ID, m.ModelTarget, err)
-					} else {
-						log.Printf(logPrefix+"model probe succeeded for %s (%s)", m.ID, m.ModelTarget)
+	s.vertexDiscovery.mu.RLock()
+	if s.vertexDiscovery.loaded && time.Since(s.vertexDiscovery.lastRun) < vertexDiscoveryTTL {
+		cached := make([]ModelOption, len(s.vertexDiscovery.models))
+		copy(cached, s.vertexDiscovery.models)
+		s.vertexDiscovery.mu.RUnlock()
+		return cached, true
+	}
+	s.vertexDiscovery.mu.RUnlock()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, vertexDiscoveryTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, s.cfg.LiteLLMURL+liteLLMVertexModelsPath, nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetricsBodyBytes))
+	if err != nil {
+		return nil, false
+	}
+
+	var payload struct {
+		Models []struct {
+			ID                string `json:"id"`
+			Name              string `json:"name"`
+			Provider          string `json:"provider"`
+			ModelTarget       string `json:"model_target"`
+			SupportsReasoning *bool  `json:"supports_reasoning"`
+			Description       string `json:"description"`
+			Verified          bool   `json:"verified"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Models) == 0 {
+		return nil, false
+	}
+
+	seen := map[string]bool{}
+	discovered := make([]ModelOption, 0, len(payload.Models))
+	for _, item := range payload.Models {
+		id := strings.TrimSpace(item.ID)
+		if id == "" || strings.Contains(id, liteLLMWildcard) || !validModelTokenPattern.MatchString(id) {
+			continue
+		}
+		provider := strings.TrimSpace(item.Provider)
+		if provider == "" {
+			provider = vertexProvider
+		}
+		target := strings.TrimSpace(item.ModelTarget)
+		if target == "" {
+			target = provider + "/" + id
+		}
+		if strings.Contains(target, liteLLMWildcard) || !validModelTokenPattern.MatchString(target) || seen[target] {
+			continue
+		}
+		seen[target] = true
+
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			name = id
+		}
+		desc := strings.TrimSpace(item.Description)
+		if desc == "" {
+			desc = discoveredModelDescription
+		}
+		supports := strings.Contains(strings.ToLower(id), geminiModelMarker)
+		if item.SupportsReasoning != nil {
+			supports = *item.SupportsReasoning
+		}
+		reasoning := ""
+		if catOpt, found := findCatalogOption(id, target); found {
+			name = catOpt.Name
+			desc = catOpt.Description
+			supports = catOpt.SupportsReasoning
+			reasoning = catOpt.ReasoningLevel
+		}
+		if reasoning == "" && supports {
+			reasoning = defaultReasoningLevel
+		}
+		discovered = append(discovered, ModelOption{
+			ID:                id,
+			Name:              name,
+			Provider:          s.chartProvider(provider),
+			ModelTarget:       target,
+			SupportsReasoning: supports,
+			ReasoningLevel:    reasoning,
+			Description:       desc,
+			Verified:          item.Verified,
+		})
+		if len(discovered) >= maxDiscoveredVertexModels {
+			break
+		}
+	}
+	if len(discovered) == 0 {
+		return nil, false
+	}
+
+	s.vertexDiscovery.mu.Lock()
+	s.vertexDiscovery.models = make([]ModelOption, len(discovered))
+	copy(s.vertexDiscovery.models, discovered)
+	s.vertexDiscovery.lastRun = time.Now()
+	s.vertexDiscovery.loaded = true
+	s.vertexDiscovery.mu.Unlock()
+	return discovered, true
+}
+
+func (s *server) setProbeResult(target string, ok bool) {
+	s.probeCache.mu.Lock()
+	if s.probeCache.entries == nil {
+		s.probeCache.entries = make(map[string]probeEntry)
+	}
+	s.probeCache.entries[target] = probeEntry{ok: ok, probedAt: time.Now()}
+	s.probeCache.mu.Unlock()
+}
+
+func (s *server) uncachedProbeTargets(candidates []ModelOption, probeAll bool, discoveredTargets map[string]bool) []ModelOption {
+	now := time.Now()
+	s.probeCache.mu.RLock()
+	defer s.probeCache.mu.RUnlock()
+	var toProbe []ModelOption
+	for _, opt := range candidates {
+		needsCheck := probeAll || discoveredTargets[opt.ModelTarget]
+		if !needsCheck {
+			continue
+		}
+		entry, seen := s.probeCache.entries[opt.ModelTarget]
+		if !seen || now.Sub(entry.probedAt) >= modelProbeTTL {
+			toProbe = append(toProbe, opt)
+		}
+	}
+	return toProbe
+}
+
+// catalogModelsWithStatus returns the candidates, probing them when probeAll is
+// true or when dynamically discovered Vertex AI models need live endpoint
+// verification. Probe results are cached per server and per target for
+// modelProbeTTL to avoid cold-GET fan-out, and inaccessible discovered models
+// are excluded.
+func (s *server) catalogModelsWithStatus(ctx context.Context, candidates []ModelOption, activeModel, activeTarget string, probeAll bool, discoveredTargets map[string]bool) []ModelOption {
+	hasDiscovered := len(discoveredTargets) > 0
+	if (probeAll || hasDiscovered) && s.cfg.LiteLLMURL != "" {
+		if len(s.uncachedProbeTargets(candidates, probeAll, discoveredTargets)) > 0 {
+			s.probeCache.refresh.Lock()
+			toProbe := s.uncachedProbeTargets(candidates, probeAll, discoveredTargets)
+			if len(toProbe) > 0 {
+				probeTimeout := s.probeTimeout
+				if probeTimeout <= 0 {
+					probeTimeout = modelProbeTimeout
+				}
+				var wg sync.WaitGroup
+				sem := make(chan struct{}, modelProbeConcurrency)
+				results := make(map[string]bool, len(toProbe))
+				var resultsMu sync.Mutex
+
+				for _, opt := range toProbe {
+					wg.Add(1)
+					go func(m ModelOption) {
+						defer wg.Done()
+						select {
+						case sem <- struct{}{}:
+						case <-ctx.Done():
+							return
+						}
+						defer func() { <-sem }()
+						probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+						defer cancel()
+						err := s.testModel(probeCtx, m.ID, m.ModelTarget)
+						if err != nil {
+							log.Printf(logPrefix+"model probe failed for %s (%s): %v", m.ID, m.ModelTarget, err)
+							// Do not poison the cache with 5-minute false negatives when either
+							// the caller's context or the per-model probe timeout expired.
+							if ctx.Err() != nil || probeCtx.Err() != nil ||
+								errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+								return
+							}
+						} else {
+							log.Printf(logPrefix+"model probe succeeded for %s (%s)", m.ID, m.ModelTarget)
+						}
+						resultsMu.Lock()
+						results[m.ModelTarget] = (err == nil)
+						resultsMu.Unlock()
+					}(opt)
+				}
+				wg.Wait()
+
+				if len(results) > 0 {
+					stamped := time.Now()
+					s.probeCache.mu.Lock()
+					if s.probeCache.entries == nil {
+						s.probeCache.entries = make(map[string]probeEntry, len(results))
 					}
-					resultsMu.Unlock()
-				}(opt)
+					for k, v := range results {
+						s.probeCache.entries[k] = probeEntry{ok: v, probedAt: stamped}
+					}
+					s.probeCache.mu.Unlock()
+				}
 			}
-			wg.Wait()
-
-			probeCache.mu.Lock()
-			probeCache.tested = results
-			probeCache.lastRun = time.Now()
-			probeCache.mu.Unlock()
+			s.probeCache.refresh.Unlock()
 		}
 	}
 
-	probeCache.mu.RLock()
-	cachedResults := make(map[string]bool, len(probeCache.tested))
-	for k, v := range probeCache.tested {
-		cachedResults[k] = v
+	now := time.Now()
+	s.probeCache.mu.RLock()
+	cachedResults := make(map[string]bool, len(s.probeCache.entries))
+	for k, entry := range s.probeCache.entries {
+		if now.Sub(entry.probedAt) < modelProbeTTL {
+			cachedResults[k] = entry.ok
+		}
 	}
-	probeCache.mu.RUnlock()
+	s.probeCache.mu.RUnlock()
 
 	out := make([]ModelOption, 0, len(candidates))
 	for _, opt := range candidates {
@@ -373,7 +582,8 @@ func (s *server) catalogModelsWithStatus(ctx context.Context, candidates []Model
 		if cachedResults[opt.ModelTarget] || (s.cfg.LiteLLMURL != "" && isActive) {
 			opt.Verified = true
 		}
-		if probeAll && s.cfg.LiteLLMURL != "" && !opt.Verified && !isActive {
+		mustVerify := probeAll || discoveredTargets[opt.ModelTarget]
+		if mustVerify && s.cfg.LiteLLMURL != "" && !opt.Verified && !isActive {
 			continue
 		}
 		out = append(out, opt)
@@ -449,6 +659,9 @@ func parseServedModels(body []byte) (servedModels, error) {
 		}
 		if strings.Contains(alias, liteLLMWildcard) || strings.Contains(raw, liteLLMWildcard) {
 			out.patterns = true
+			if strings.HasPrefix(alias, vertexProviderPrefix) || strings.HasPrefix(raw, vertexProviderPrefix) {
+				out.vertexWildcard = true
+			}
 			continue
 		}
 		// The provider is the start of the route, which is what the chart
@@ -619,11 +832,39 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	modelInUse := s.cfg.ModelName
 	candidates := candidateModelCatalog
 	modelsSource := modelsSourcePresets
+	var discoveredTargets map[string]bool
 	if servedOK {
-		candidates = served.options
+		candidates = append([]ModelOption(nil), served.options...)
 		modelsSource = modelsSourceGateway
 		if served.inUse.ID != "" {
 			modelInUse = served.inUse.ID
+		}
+		isVertexGateway := served.vertexWildcard || served.inUse.Provider == vertexProvider || s.cfg.ModelProvider == vertexProvider
+		if isVertexGateway {
+			if discovered, ok := s.discoverVertexModels(ctx); ok && len(discovered) > 0 {
+				existing := make(map[string]bool, len(candidates))
+				for _, c := range candidates {
+					existing[c.ModelTarget] = true
+				}
+				discoveredTargets = make(map[string]bool, len(discovered))
+				for _, d := range discovered {
+					if existing[d.ModelTarget] {
+						continue
+					}
+					// If the gateway hook already verified live Vertex AI access,
+					// include the model directly without requiring a vertex_ai/*
+					// wildcard route. Otherwise, only include when the gateway
+					// advertises vertex_ai/* so catalogModelsWithStatus can probe it.
+					if !d.Verified && !served.vertexWildcard {
+						continue
+					}
+					existing[d.ModelTarget] = true
+					if !d.Verified {
+						discoveredTargets[d.ModelTarget] = true
+					}
+					candidates = append(candidates, d)
+				}
+			}
 		}
 	}
 
@@ -699,7 +940,7 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	}
 
 	shouldProbe := len(probeAll) > 0 && probeAll[0]
-	verifiedModels := s.catalogModelsWithStatus(ctx, candidates, activeModel, activeTarget, shouldProbe)
+	verifiedModels := s.catalogModelsWithStatus(ctx, candidates, activeModel, activeTarget, shouldProbe, discoveredTargets)
 
 	models := make([]ModelOption, len(verifiedModels))
 	copy(models, verifiedModels)
@@ -744,9 +985,10 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 		if catReasoning == "" && supports {
 			catReasoning = "dynamic"
 		}
-		probeCache.mu.RLock()
-		customVerified := probeCache.tested[activeTarget] || s.cfg.LiteLLMURL != ""
-		probeCache.mu.RUnlock()
+		s.probeCache.mu.RLock()
+		entry, ok := s.probeCache.entries[activeTarget]
+		customVerified := (ok && entry.ok && time.Since(entry.probedAt) < modelProbeTTL) || s.cfg.LiteLLMURL != ""
+		s.probeCache.mu.RUnlock()
 		customOpt := ModelOption{
 			ID:                activeModel,
 			Name:              name,
@@ -824,9 +1066,7 @@ func (s *server) handleModelsTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target != "" {
-		probeCache.mu.Lock()
-		probeCache.tested[target] = true
-		probeCache.mu.Unlock()
+		s.setProbeResult(target, true)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"model":    modelID,
@@ -983,9 +1223,7 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		probeCache.mu.Lock()
-		probeCache.tested[target] = true
-		probeCache.mu.Unlock()
+		s.setProbeResult(target, true)
 	}
 
 	// Record model selection on PlatformAgent annotations

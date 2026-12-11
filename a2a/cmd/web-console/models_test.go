@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestGenerateModelHelmValuesYAML(t *testing.T) {
@@ -942,5 +944,307 @@ func TestPageShowsTheHelmValuesOfAPick(t *testing.T) {
 		if !strings.Contains(page, want) {
 			t.Errorf("index.html is missing %q", want)
 		}
+	}
+}
+
+// When the gateway advertises vertex_ai/* wildcard routing and exposes
+// /v1/vertex/models, the console discovers accessible Vertex AI models,
+// verifies each with a live probe, caches both discovery and probe results,
+// excludes 403/404 inaccessible models, preserves explicitly configured
+// non-Vertex models, and allows selecting any verified discovered model.
+func TestDynamicVertexModelDiscoveryAndFiltering(t *testing.T) {
+	var mu sync.Mutex
+	var discoveryCalls int
+	probeCalls := map[string]int{}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/model/info":
+			_, _ = w.Write([]byte(`{"data":[
+				{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"},"model_info":{"litellm_provider":"vertex_ai"}},
+				{"model_name":"gpt","litellm_params":{"model":"openai/gpt-5.4"},"model_info":{"litellm_provider":"openai"}},
+				{"model_name":"vertex_ai/*","litellm_params":{"model":"vertex_ai/*"},"model_info":{}}
+			]}`))
+		case "/v1/vertex/models":
+			mu.Lock()
+			discoveryCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"source":"vertex_ai_api","models":[
+				{"id":"gemini-3.8-flash","provider":"vertex_ai","model_target":"vertex_ai/gemini-3.8-flash","supports_reasoning":true},
+				{"id":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro","supports_reasoning":true},
+				{"id":"gemini-2.0-flash","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.0-flash","supports_reasoning":false},
+				{"id":"claude-opus-5","provider":"vertex_ai","model_target":"vertex_ai/claude-opus-5","supports_reasoning":false},
+				{"id":"gemini-3.1-pro-preview","provider":"vertex_ai","model_target":"vertex_ai/gemini-3.1-pro-preview","supports_reasoning":true}
+			]}`))
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			m, _ := body["model"].(string)
+			mu.Lock()
+			probeCalls[m]++
+			mu.Unlock()
+			switch m {
+			case "vertex_ai/gemini-3.8-flash", "vertex_ai/gemini-2.5-pro", "vertex_ai/gemini-2.0-flash":
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"pong"}}]}`))
+			case "vertex_ai/claude-opus-5":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"message":"Permission denied for claude-opus-5"}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"message":"Model not found"}}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	kube, writes := recordedAgent(t, nil)
+	s := modelsServer(gw.URL, kube)
+
+	// 1. First GET discovers Vertex models and probes each discovered candidate.
+	first := getModels(t, s)
+	if first.ModelsSource != "gateway" {
+		t.Errorf("models_source: got %q, want gateway", first.ModelsSource)
+	}
+	if got := strings.Join(modelIDs(first.Models), ","); got != "gemini-3.8-flash,gpt-5.4,gemini-2.5-pro,gemini-2.0-flash" {
+		t.Errorf("discovered models: got %q, want gemini-3.8-flash,gpt-5.4,gemini-2.5-pro,gemini-2.0-flash", got)
+	}
+	for _, m := range first.Models {
+		if m.ID == "gemini-2.5-pro" || m.ID == "gemini-2.0-flash" {
+			if !m.Verified {
+				t.Errorf("discovered model %q: Verified=false, want true", m.ID)
+			}
+		}
+		if m.ID == "gemini-2.0-flash" && m.SupportsReasoning {
+			t.Errorf("legacy gemini-2.0-flash should keep supports_reasoning=false from discovery")
+		}
+	}
+	mu.Lock()
+	claudeCalls := probeCalls["vertex_ai/claude-opus-5"]
+	claudeFallbackCalls := probeCalls["claude-opus-5"]
+	disc1 := discoveryCalls
+	probedBeforeSecond := probeCalls["vertex_ai/gemini-2.5-pro"]
+	mu.Unlock()
+	if claudeCalls != 1 {
+		t.Errorf("403 model probed %d times, want 1 (no retries)", claudeCalls)
+	}
+	if claudeFallbackCalls != 0 {
+		t.Errorf("403 model should not trigger alias fallback; got %d calls", claudeFallbackCalls)
+	}
+	if disc1 != 1 {
+		t.Errorf("discovery calls after first GET: got %d, want 1", disc1)
+	}
+
+	// 2. Second GET within TTL hits both discovery and probe caches (no fan-out).
+	second := getModels(t, s)
+	mu.Lock()
+	disc2 := discoveryCalls
+	probedAfterSecond := probeCalls["vertex_ai/gemini-2.5-pro"]
+	mu.Unlock()
+	if disc2 != 1 {
+		t.Errorf("discovery calls after second GET: got %d, want 1 (cached)", disc2)
+	}
+	if probedAfterSecond != probedBeforeSecond {
+		t.Errorf("second GET re-probed cached model: got %d, want %d", probedAfterSecond, probedBeforeSecond)
+	}
+	if got := strings.Join(modelIDs(second.Models), ","); got != "gemini-3.8-flash,gpt-5.4,gemini-2.5-pro,gemini-2.0-flash" {
+		t.Errorf("cached models: got %q, want gemini-3.8-flash,gpt-5.4,gemini-2.5-pro,gemini-2.0-flash", got)
+	}
+
+	// 3. Selecting a discovered verified Vertex model succeeds end-to-end.
+	rec := httptest.NewRecorder()
+	s.handleModelsPost(rec, httptest.NewRequest(http.MethodPost, "/api/models",
+		strings.NewReader(`{"model":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/models for discovered model code %d: %s", rec.Code, rec.Body.String())
+	}
+	var picked ModelsResponse
+	if err := json.NewDecoder(rec.Body).Decode(&picked); err != nil {
+		t.Fatal(err)
+	}
+	if picked.ActiveModel != "gemini-2.5-pro" || picked.ActiveTarget != "vertex_ai/gemini-2.5-pro" {
+		t.Errorf("picked: got %q (%q), want gemini-2.5-pro (vertex_ai/gemini-2.5-pro)", picked.ActiveModel, picked.ActiveTarget)
+	}
+	if *writes != 1 {
+		t.Errorf("PlatformAgent writes: got %d, want 1", *writes)
+	}
+}
+
+// When a gateway advertises vertex_ai/* but does not expose /v1/vertex/models,
+// the selector still lists the explicitly served models cleanly.
+func TestDynamicVertexDiscoveryFallbackWhenEndpointUnavailable(t *testing.T) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/model/info" {
+			_, _ = w.Write([]byte(`{"data":[
+				{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"},"model_info":{"litellm_provider":"vertex_ai"}},
+				{"model_name":"vertex_ai/*","litellm_params":{"model":"vertex_ai/*"},"model_info":{}}
+			]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer gw.Close()
+
+	res := getModels(t, modelsServer(gw.URL, nil))
+	if res.ModelsSource != "gateway" {
+		t.Errorf("models_source: got %q, want gateway", res.ModelsSource)
+	}
+	if got := strings.Join(modelIDs(res.Models), ","); got != "gemini-3.8-flash" {
+		t.Errorf("models: got %q, want gemini-3.8-flash", got)
+	}
+}
+
+// Overlapping cold-cache GET /api/models requests share one discovery fetch
+// and one probe wave via single-flight refresh locks.
+func TestDynamicVertexDiscoveryAndProbingSingleFlight(t *testing.T) {
+	var mu sync.Mutex
+	discoveryCalls := 0
+	probeCalls := 0
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/model/info":
+			_, _ = w.Write([]byte(`{"data":[
+				{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"},"model_info":{"litellm_provider":"vertex_ai"}},
+				{"model_name":"vertex_ai/*","litellm_params":{"model":"vertex_ai/*"},"model_info":{}}
+			]}`))
+		case "/v1/vertex/models":
+			time.Sleep(40 * time.Millisecond)
+			mu.Lock()
+			discoveryCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"source":"vertex_ai_api","models":[
+				{"id":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro","supports_reasoning":true}
+			]}`))
+		case "/v1/chat/completions":
+			time.Sleep(40 * time.Millisecond)
+			mu.Lock()
+			probeCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"pong"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	s := modelsServer(gw.URL, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := getModels(t, s)
+			if got := strings.Join(modelIDs(res.Models), ","); got != "gemini-3.8-flash,gemini-2.5-pro" {
+				t.Errorf("concurrent models: got %q, want gemini-3.8-flash,gemini-2.5-pro", got)
+			}
+		}()
+	}
+	wg.Wait()
+
+	mu.Lock()
+	dCalls, pCalls := discoveryCalls, probeCalls
+	mu.Unlock()
+	if dCalls != 1 {
+		t.Errorf("concurrent cold GETs triggered %d discovery calls, want 1", dCalls)
+	}
+	if pCalls != 1 {
+		t.Errorf("concurrent cold GETs triggered %d probe calls, want 1", pCalls)
+	}
+}
+
+// A per-model probe timeout (context.DeadlineExceeded) is not cached as a
+// 5-minute negative entry, so a subsequent GET re-probes and includes the model
+// once it responds within the deadline.
+func TestPerModelProbeTimeoutDoesNotPoisonCache(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/model/info":
+			_, _ = w.Write([]byte(`{"data":[
+				{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"},"model_info":{"litellm_provider":"vertex_ai"}},
+				{"model_name":"vertex_ai/*","litellm_params":{"model":"vertex_ai/*"},"model_info":{}}
+			]}`))
+		case "/v1/vertex/models":
+			_, _ = w.Write([]byte(`{"source":"vertex_ai_api","models":[
+				{"id":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro","supports_reasoning":true}
+			]}`))
+		case "/v1/chat/completions":
+			mu.Lock()
+			attempts++
+			callNum := attempts
+			mu.Unlock()
+			if callNum == 1 {
+				time.Sleep(150 * time.Millisecond)
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"pong"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	s := modelsServer(gw.URL, nil)
+	s.probeTimeout = 40 * time.Millisecond
+
+	first := getModels(t, s)
+	if got := strings.Join(modelIDs(first.Models), ","); got != "gemini-3.8-flash" {
+		t.Errorf("first GET (timed out): got %q, want only gemini-3.8-flash", got)
+	}
+
+	second := getModels(t, s)
+	if got := strings.Join(modelIDs(second.Models), ","); got != "gemini-3.8-flash,gemini-2.5-pro" {
+		t.Errorf("second GET after timeout: got %q, want gemini-3.8-flash,gemini-2.5-pro (timeout must not poison cache)", got)
+	}
+}
+
+// On a Vertex AI gateway with no vertex_ai/* wildcard route, models already
+// verified by the gateway's /v1/vertex/models hook appear directly as verified,
+// while unverified candidates are excluded without probing /v1/chat/completions.
+func TestGatewayVerifiedVertexModelsNeedNoWildcardRoute(t *testing.T) {
+	var mu sync.Mutex
+	chatCalls := 0
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/model/info":
+			_, _ = w.Write([]byte(`{"data":[
+				{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"},"model_info":{"litellm_provider":"vertex_ai"}}
+			]}`))
+		case "/v1/vertex/models":
+			_, _ = w.Write([]byte(`{"source":"vertex_ai_api","models":[
+				{"id":"gemini-3.8-flash","provider":"vertex_ai","model_target":"vertex_ai/gemini-3.8-flash","supports_reasoning":true,"verified":true},
+				{"id":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro","supports_reasoning":true,"verified":true},
+				{"id":"claude-opus-5","provider":"vertex_ai","model_target":"vertex_ai/claude-opus-5","supports_reasoning":false,"verified":false}
+			]}`))
+		case "/v1/chat/completions":
+			mu.Lock()
+			chatCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	res := getModels(t, modelsServer(gw.URL, nil))
+	if got := strings.Join(modelIDs(res.Models), ","); got != "gemini-3.8-flash,gemini-2.5-pro" {
+		t.Errorf("gateway-verified models: got %q, want gemini-3.8-flash,gemini-2.5-pro", got)
+	}
+	for _, m := range res.Models {
+		if m.ID == "gemini-2.5-pro" && !m.Verified {
+			t.Errorf("gemini-2.5-pro: Verified=false, want true")
+		}
+	}
+	mu.Lock()
+	calls := chatCalls
+	mu.Unlock()
+	if calls != 0 {
+		t.Errorf("gateway-verified models triggered %d /v1/chat/completions probes, want 0", calls)
 	}
 }

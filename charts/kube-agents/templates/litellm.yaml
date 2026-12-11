@@ -3,14 +3,9 @@
 {{- if eq $provider "chatgpt" }}
 {{- fail "litellm.modelProvider 'chatgpt' is not supported: a ChatGPT subscription needs an OAuth token store this chart does not ship. Use 'openai' with an API key, or see examples/litellm-chatgpt-subscription for a hand-applied subscription proxy." }}
 {{- end }}
-{{- /* The model resolution, and the per-provider defaults it falls back to, live in
-       kube-agents.litellmModel so the web console shows the model this serves. */}}
+{{- /**/}}
 {{- $model := include "kube-agents.litellmModel" . }}
-{{- /*
-  A Secret the operator creates, mounted whole into the gateway container as
-  environment variables (envFrom, below). Its name is checked here so a typo
-  fails the render rather than leaving a pod that never finds its credentials.
-*/}}
+{{- /**/}}
 {{- $envFromSecret := .Values.litellm.envFromSecret | default "" }}
 {{- $secretNamePattern := "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" }}
 {{- $secretNameMaxLength := 253 }}
@@ -21,20 +16,9 @@
 {{- $vertex := .Values.litellm.vertex | default dict }}
 {{- $vertexSA := $vertex.serviceAccountName | default "kubeagents-litellm" }}
 {{- $vertexProject := $vertex.projectId | default .Values.platformAgent.harness.projectId }}
-{{- /*
-  Not harness.location: a model is only callable from a location that serves it,
-  and the cluster's is often not one -- on a zonal cluster it is not even a valid
-  Vertex location. Mirrors DEFAULT_VERTEX_LOCATION in
-  scripts/installer/installer_common.sh.
-*/}}
+{{- /**/}}
 {{- $vertexLocation := $vertex.location | default "global" }}
-{{- /*
-  A service-account key and the project id, each read from a Secret, for an
-  install that cannot use Workload Identity or must not show the project in
-  the pod spec. Both off unless named. The key is mounted read-only and named
-  by GOOGLE_APPLICATION_CREDENTIALS, which google.auth.default prefers over
-  the metadata server, so it wins over the KSA's Workload Identity binding.
-*/}}
+{{- /**/}}
 {{- $vertexCredentials := $vertex.credentialsSecretRef | default dict }}
 {{- $vertexProjectRef := $vertex.projectSecretRef | default dict }}
 {{- $vertexCredentialsDir := "/var/run/secrets/vertex" }}
@@ -56,13 +40,7 @@
 {{- fail "litellm.modelProvider 'vertex_ai' needs litellm.vertex.projectId, litellm.vertex.projectSecretRef, or platformAgent.harness.projectId: Vertex AI is addressed as projects/<project>/locations/<location> and the project has no usable default." }}
 {{- end }}
 {{- end }}
-{{- /*
-  openai_compatible: any server speaking the OpenAI chat-completions API. Nothing
-  about it has a default: the model is whatever the server serves, and the address
-  is the user's. The CA bundle, when named, is mounted below and trusted for this
-  endpoint only (ssl_verify on its model entries), never process-wide, so the
-  public roots every other upstream needs stay as they are.
-*/}}
+{{- /**/}}
 {{- $openaiCompatible := .Values.litellm.openaiCompatible | default dict }}
 {{- $openaiCompatibleCA := $openaiCompatible.caBundleSecretRef | default dict }}
 {{- $openaiCompatibleCADir := "/etc/litellm/openai-compatible-ca" }}
@@ -95,24 +73,13 @@
 {{- end }}
 {{- $redaction := .Values.litellm.redaction | default dict }}
 {{- $redactionEnabled := $redaction.enabled | default false }}
-{{- /*
-  The redaction rule file and the two Python modules that consume it, rendered
-  only when the feature is on, so with it off the ConfigMap and the checksum
-  below carry none of the three, like the kustomize dev base, which has no
-  redaction. The action
-  checks duplicate what the hook checks at import on purpose: a typo here
-  should fail the render, not the rollout.
-*/}}
+{{- /**/}}
 {{- $redactionConfig := "" }}
 {{- $redactorSource := "" }}
 {{- $redactionCallbackSource := "" }}
 {{- if $redactionEnabled }}
 {{- $ip := $redaction.ip | default dict }}
-{{- /*
-  Strings only, checked before `default`: YAML 1.1 reads a bare `off`, `yes`
-  or `no` as a boolean, `default` treats false as empty, and the operator's
-  `action: off` would otherwise render as pseudonym without a word said.
-*/}}
+{{- /**/}}
 {{- if and (hasKey $ip "action") (not (kindIs "string" $ip.action)) }}
 {{- fail (printf "litellm.redaction.ip.action must be a string, got %v; YAML reads a bare off/yes/no as a boolean, so quote it: action: \"off\"" $ip.action) }}
 {{- end }}
@@ -151,53 +118,26 @@
 {{- fail "litellm.redaction is enabled but the chart's files/redactor.py or files/litellm_redaction_callback.py is missing" }}
 {{- end }}
 {{- end }}
-{{- /*
-  Rendered as the flow list LiteLLM's config expects, seeded with the
-  exporters the kustomize base names when otel is on; the hooks below are
-  appended to the seed. The redaction callback is a module
-  path relative to the config directory, which is why its two files are
-  mounted beside config.yaml below.
-*/}}
+{{- /**/}}
 {{- $callbackList := ternary (list "otel" "prometheus") (list "prometheus") .Values.litellm.otel }}
-{{- /*
-  The thinking-replay hook runs on every install: it acts only on a request
-  bound for a Gemini model, and leaves every other model's request as sent.
-  Its header says what it works around and when to delete it.
-*/}}
+{{- /**/}}
 {{- $thinkingReplaySource := .Files.Get "files/litellm_thinking_replay_callback.py" }}
 {{- if empty $thinkingReplaySource }}
 {{- fail "the chart's files/litellm_thinking_replay_callback.py is missing" }}
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_thinking_replay_callback.proxy_handler_instance" }}
-{{- /*
-  The cache-marker hook runs on every install too: it drops a caller's own
-  cache_control markers from a request bound for a Gemini model, which LiteLLM
-  would otherwise turn into a Vertex explicit-caching create (a 400 on
-  gemini-4-argon, which has none). Its header says which caller sends them.
-*/}}
+{{- /**/}}
 {{- $cacheControlStripSource := .Files.Get "files/litellm_cache_control_strip_callback.py" }}
 {{- if empty $cacheControlStripSource }}
 {{- fail "the chart's files/litellm_cache_control_strip_callback.py is missing" }}
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_cache_control_strip_callback.proxy_handler_instance" }}
-{{- /*
-  The caller-auth hook, which general_settings.custom_auth names (the config
-  helper in _helpers.tpl). Not a callback: LiteLLM awaits it on every
-  authenticated route. Its docstring says what it admits and why no raw key
-  leaves it.
-*/}}
+{{- /**/}}
 {{- $callerAuthSource := .Files.Get "files/litellm_caller_auth.py" }}
 {{- if empty $callerAuthSource }}
 {{- fail "the chart's files/litellm_caller_auth.py is missing" }}
 {{- end }}
-{{- /*
-  The gateway's master key: generated here when the Secret is absent and
-  carried forward with lookup on every upgrade, as platform-agent-secret.yaml
-  does for its generated values. lookup returns nothing under helm template
-  and --dry-run, so a rendered-only manifest shows a fresh value. The sk-
-  prefix makes LiteLLM hash the key wherever it would log one. Mounted into
-  the gateway container only.
-*/}}
+{{- /**/}}
 {{- $masterKeySecretName := "litellm-master-key" }}
 {{- $masterKeySecretKey := "LITELLM_MASTER_KEY" }}
 {{- $masterKeyPrefix := "sk-" }}
@@ -205,32 +145,16 @@
 {{- $existingMasterKeySecret := lookup "v1" "Secret" .Release.Namespace $masterKeySecretName }}
 {{- $existingMasterKey := get ((get ($existingMasterKeySecret | default dict) "data") | default dict) $masterKeySecretKey }}
 {{- $masterKey := ternary ($existingMasterKey | b64dec) (printf "%s%s" $masterKeyPrefix (randAlphaNum $masterKeyLength)) (not (empty $existingMasterKey)) }}
-{{- /* litellm.masterKey.generate=false (offline renders): no Secret here, and
-       the gateway reads one only if someone created it. */}}
+{{- /**/}}
 {{- $generateMasterKey := ne ((.Values.litellm.masterKey | default dict).generate) false }}
-{{- /*
-  The caller-key map: digests of the caller keys and their classes, never a
-  key. The operator writes this Secret (its inference_keys.go); until it
-  does, the optional volume is empty and the hook knows no caller key, so it
-  admits a call only as keyless.
-  Mounted as a directory, not subPath, so the kubelet's in-place updates
-  reach the file and the hook's re-read sees them without a restart. The
-  directory and file name are the hook's DEFAULT_CALLER_KEYS_FILE.
-*/}}
+{{- /**/}}
 {{- $callerKeysSecretName := "litellm-caller-keys" }}
 {{- $callerKeysDir := "/etc/litellm/caller-keys" }}
 {{- $callerKeysMode := 288 }}{{- /* 0440 */}}
 {{- if $redactionEnabled }}
 {{- $callbackList = append $callbackList "litellm_redaction_callback.proxy_handler_instance" }}
 {{- end }}
-{{- /*
-  The OAuth2 client-credentials hook, for an openai_compatible gateway that
-  issues short-lived bearer tokens instead of taking a static key. Shipped
-  only when that provider has an env Secret to read the token URL and client
-  credentials from, so every other render, its checksum included, is what it
-  was; the hook itself stays idle until OPENAI_COMPATIBLE_OAUTH_TOKEN_URL is
-  set in that Secret.
-*/}}
+{{- /**/}}
 {{- $oauthHookEnabled := and (eq $provider "openai_compatible") (ne $envFromSecret "") }}
 {{- $oauthHookSource := "" }}
 {{- if $oauthHookEnabled }}
@@ -240,17 +164,7 @@
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_oauth2_callback.proxy_handler_instance" }}
 {{- end }}
-{{- /*
-  The session-affinity hook gives each Gemini conversation a Vertex session_id
-  so turn 1 can read another conversation's warm prefix cache. Off by default,
-  and vertex_ai only: session_id is a Vertex field, honoured on a project with
-  Vertex's LLM_SESSION_ID label and ignored elsewhere. Registered after the
-  redaction hook, so the id is a hash of redacted text only: hashed before
-  redaction, it would let anyone holding the request recover a short value
-  redaction removed by guessing. Redaction's pseudonyms then have to match on
-  every replica, which needs SESSION_KV_SALT set; without it each pod salts
-  its own and one conversation can get two ids.
-*/}}
+{{- /**/}}
 {{- $sessionAffinity := $vertex.sessionAffinity | default dict }}
 {{- $sessionAffinityEnabled := and (eq $provider "vertex_ai") (default false $sessionAffinity.enabled) }}
 {{- $sessionAffinitySource := "" }}
@@ -261,15 +175,21 @@
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_session_affinity_callback.proxy_handler_instance" }}
 {{- end }}
+{{- /**/}}
+{{- $vertexDiscoveryEnabled := and (eq $provider "vertex_ai") (default false (.Values.webConsole | default dict).enabled) }}
+{{- $vertexDiscoverySource := "" }}
+{{- if $vertexDiscoveryEnabled }}
+{{- $vertexDiscoverySource = .Files.Get "files/litellm_vertex_discovery.py" }}
+{{- if empty $vertexDiscoverySource }}
+{{- fail "the chart's files/litellm_vertex_discovery.py is missing" }}
+{{- end }}
+{{- $callbackList = append $callbackList "litellm_vertex_discovery.proxy_handler_instance" }}
+{{- end }}
 {{- $traceLogEnabled := default false .Values.litellm.traceLogEnabled }}
 {{- $traceLogPath := .Values.litellm.traceLogPath | default "/tmp/litellm_traces.jsonl" }}
 {{- $traceLogSource := "" }}
 {{- if $traceLogEnabled }}
-{{- /*
-  Normalise, then compare: a path that clean rewrites (a `.` or `..`
-  component, a doubled or trailing slash) is refused as given, so no accepted
-  value resolves outside /tmp/ once the kernel resolves it.
-*/}}
+{{- /**/}}
 {{- if or (not (kindIs "string" $traceLogPath)) (ne (clean $traceLogPath) $traceLogPath) (not (hasPrefix "/tmp/" $traceLogPath)) (not (regexMatch `^/tmp/[^\x00/]+(/[^\x00/]+)*$` $traceLogPath)) }}
 {{- fail (printf "litellm.traceLogPath %q must be a normalised file path under /tmp/, with no . or .. component and no doubled or trailing slash (the gateway container runs with readOnlyRootFilesystem: true and only /tmp is writable)" $traceLogPath) }}
 {{- end }}
@@ -291,35 +211,12 @@
 {{- end }}
 {{- $callbacks := printf "[%s]" (join ", " $quotedCallbacks) }}
 {{- include "kube-agents.litellmOTLPPortCheck" . }}
-{{- /*
-  Rendered once here and used twice below — as the ConfigMap body and as the
-  input to the Deployment's checksum. Three aliases by default (four with
-  fallback) for one upstream model,
-  mirroring the kustomize base: the agent configs only ever request
-  "model-default", but a caller that names the harness ("hermes-agent") or the
-  concrete model gets routed rather than a 404 from the gateway.
-*/}}
+{{- /**/}}
 {{- $fallback := .Values.litellm.fallback | default dict }}
 {{- $config := include "kube-agents.litellmConfig" (merge (dict "provider" $provider "model" $model "callbacks" $callbacks "maxTokens" .Values.litellm.maxTokens "reasoningEffort" .Values.litellm.reasoningEffort "dropParams" .Values.litellm.dropParams "fallback" $fallback "timeoutSeconds" $fallback.timeoutSeconds "numRetries" $fallback.numRetries "retryAfterSeconds" $fallback.retryAfterSeconds "budget" .Values.litellm.budget "replicas" .Values.litellm.replicaCount) $configEndpoint) }}
-{{- /*
-  Every key the ConfigMap carries feeds the checksum: the thinking-replay
-  and cache-marker hooks, the caller-auth hook, the rule file, the two redaction modules, the OAuth2
-  hook, the session-affinity hook and the optional trace logger are subPath
-  mounts too, so an edit to any of them has to roll the pods the same way an
-  edit to config.yaml does. With redaction or trace logging off their extras
-  are empty strings, as are the OAuth2 and session-affinity hooks' sources
-  while those hooks are not shipped. The slot count reaches the pod as an env
-  var, which rolls it by itself.
-*/}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
-{{- /*
-  The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
-  is). On, it and the LiteLLM pods are told apart by one label key with two
-  values: the proxy keeps app: litellm, which the worker pods' egress policies
-  admit, and inference-gateway selects role replay-shadow while
-  inference-gateway-upstream selects role litellm. Off, nothing below renders
-  differently.
-*/}}
+{{- /**/}}
+{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource $vertexDiscoverySource }}
+{{- /**/}}
 {{- $replayShadow := .Values.litellm.replayShadow | default dict }}
 {{- $replayShadowEnabled := default false $replayShadow.enabled }}
 apiVersion: v1
@@ -362,6 +259,10 @@ data:
   litellm_session_affinity_callback.py: |
     {{- $sessionAffinitySource | nindent 4 }}
   {{- end }}
+  {{- if $vertexDiscoveryEnabled }}
+  litellm_vertex_discovery.py: |
+    {{- $vertexDiscoverySource | nindent 4 }}
+  {{- end }}
 {{- if $generateMasterKey }}
 ---
 apiVersion: v1
@@ -378,10 +279,7 @@ stringData:
 {{- end }}
 {{- if eq $provider "vertex_ai" }}
 ---
-{{- /* Nothing else creates this one. The Platform Agent's KSA can be left to
-       the operator, but the gateway has no reconciler behind it, and a
-       serviceAccountName pointing at a missing KSA leaves the pods
-       unschedulable. */}}
+{{- /**/}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -435,11 +333,7 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replicaCount "selectorLabels" "app: litellm")) }}
       {{- . | nindent 6 }}
       {{- end }}
-      {{- /* Point at "default" when not on vertex_ai: omitting the field lets
-             Helm's three-way merge drop serviceAccountName on a switch away from
-             vertex_ai while Kubernetes back-fills it from the deprecated
-             serviceAccount twin, leaving the live pod template naming the
-             deleted KSA (#3878). */}}
+      {{- /**/}}
       {{- if eq $provider "vertex_ai" }}
       serviceAccountName: {{ $vertexSA | quote }}
       {{- else }}
@@ -544,10 +438,7 @@ spec:
             # See the pod securityContext above: the only writable directory.
             - name: HOME
               value: /tmp
-            {{- /* The outbound proxy (platformAgent.proxy): the model provider
-                   is reached through it, except an openai_compatible model
-                   server the chart reaches directly. The operator adds the
-                   proxy's egress rules to the litellm-policy it manages. */}}
+            {{- /**/}}
             {{- with include "kube-agents.litellmProxyEnv" . }}
             {{- . | nindent 12 }}
             {{- end }}
@@ -745,6 +636,11 @@ spec:
               mountPath: /app/litellm_session_affinity_callback.py
               subPath: litellm_session_affinity_callback.py
             {{- end }}
+            {{- if $vertexDiscoveryEnabled }}
+            - name: config-volume
+              mountPath: /app/litellm_vertex_discovery.py
+              subPath: litellm_vertex_discovery.py
+            {{- end }}
             {{- if $redactionEnabled }}
             # Beside config.yaml, because LiteLLM resolves a custom callback
             # module relative to the config file's directory and the callback
@@ -866,35 +762,10 @@ spec:
 {{- $replayShadowImage := $replayShadow.image | default dict }}
 {{- $replayShadowJob := $replayShadow.job | default dict }}
 {{- $replayShadowRollingUpdate := include "kube-agents.rollingUpdateFenceposts" (dict "rollingUpdate" $replayShadow.rollingUpdate "defaultSurge" 1 "defaultUnavailable" 0 "scope" "litellm.replayShadow.rollingUpdate") | fromYaml }}
-{{- /*
-  The data volume, and the budget the proxy holds its files to inside it
-  (REPLAY_DATA_MAX_BYTES, 1.5 GiB): the collector empties each file it has
-  uploaded, so the volume holds minutes of output while uploads work, and the
-  budget stops the proxy writing well before the kubelet would evict the pod
-  for an upload that never works. values.yaml's replayShadow.resources sizes
-  ephemeral storage from the volume.
-*/}}
+{{- /**/}}
 {{- $replayShadowDataSize := "2Gi" }}
 {{- $replayShadowDataMaxBytes := 1610612736 }}
-{{- /*
-  The mode (values.yaml, replayShadow.mode). Record and replay keep saved
-  answers in the same volume (cacheDir). Record's are emptied as the collector
-  copies them out, and the proxy counts them against REPLAY_DATA_MAX_BYTES with
-  the logs and store, so the budget stays as it is. Replay's are the seeded
-  cache, which the replay lane holds outside the budget to 1 GiB of disk for
-  what it serves and 512 MiB for the stored messages a miss is diagnosed from
-  (REPLAY_LANE_CACHE_MAX_BYTES and REPLAY_LANE_MESSAGE_MAX_BYTES in
-  hack/ci-env.sh, fetch_cache.py), so the logs and store get 256 MiB there,
-  still far more than a lane writes of them, with the collector emptying each
-  file as it uploads. The fullest point is the collector's start, after the
-  lane's live arm and the seed: its first pass on the 2026-12-06 to 12-08
-  lanes uploaded about 12 MB from the two pods together, and each lane's whole
-  run wrote under 50 MB. All three stay 256 MiB under the volume. The budget
-  stops only the store and log writes, never serving, so an upload that stalls
-  costs the lane's report lines first. Replay serves answers, so it renders only
-  with allowServe as well; the schema refuses either alone, and this refuses
-  it again.
-*/}}
+{{- /**/}}
 {{- $replayShadowMode := $replayShadow.mode | default "shadow" }}
 {{- $replayShadowAllowServe := default false $replayShadow.allowServe }}
 {{- if or (and (eq $replayShadowMode "replay") (not $replayShadowAllowServe)) (and $replayShadowAllowServe (ne $replayShadowMode "replay")) }}
@@ -903,15 +774,7 @@ spec:
 {{- if eq $replayShadowMode "replay" }}
 {{- $replayShadowDataMaxBytes = 268435456 }}
 {{- end }}
-{{- /*
-  The proxy closes a log segment this long after its first line, and a pod
-  being replaced keeps running this long after it leaves the Service
-  (preStop). While it drains, its segments close 5 s after their first line
-  (spool.py's DRAIN_MAX_AGE_SECONDS), so a line written in the first 40 s of
-  the wait is in a closed segment the collector's next pass
-  (hack/replay-proxy/collect_shadow.py, every 30 s) copies before the pod and
-  its emptyDir are gone. A request still running after that can lose its line.
-*/}}
+{{- /**/}}
 {{- $replayShadowSegmentSeconds := 30 }}
 {{- $replayShadowPreStopSeconds := 75 }}
 {{- $replayShadowGraceSeconds := 90 }}
@@ -1146,15 +1009,7 @@ metadata:
   labels:
     app.kubernetes.io/name: litellm
     {{- include "kube-agents.labels" . | nindent 4 }}
-  {{- /*
-    No helm.sh/resource-policy: keep here. Helm reads that annotation off the
-    live object at prune time, so the documented `kubectl annotate` step before
-    a static-to-dynamic upgrade already carries the policy across. Stamped in
-    the template it would also make `helm uninstall` and
-    `litellm.networkPolicy: false` leave the policy behind, and a kept object
-    still carrying the old release's ownership metadata blocks a reinstall
-    under a different release name.
-  */}}
+  {{- /**/}}
 spec:
   egress:
     - ports:
@@ -1225,10 +1080,7 @@ spec:
             cidr: 169.254.169.252/32
         - ipBlock:
             cidr: 169.254.169.254/32
-    {{- /*
-      Empty for an external endpoint with litellm.otel on: the exporter leaves over the
-      port-443 rule above, as it does under the operator's copy, and no rule is emitted.
-    */}}
+    {{- /**/}}
     {{- with include "kube-agents.otlpCollectorNamespace" . }}
     - ports:
         - port: 4317
@@ -1240,12 +1092,7 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ . }}
     {{- end }}
-    {{- /*
-      The openai_compatible server, from kube-agents.openaiCompatibleEgress, the
-      same value the CR annotation carries to the operator's copy: its Service's
-      namespace on the pod's port, or the given CIDRs on the URL's port. Empty
-      for a public port-443 endpoint, which the 443 rule above already reaches.
-    */}}
+    {{- /**/}}
     {{- with $openaiCompatibleEgress }}
     - ports:
         - port: {{ int .port }}

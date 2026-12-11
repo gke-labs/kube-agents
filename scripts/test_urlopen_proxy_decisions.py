@@ -177,12 +177,16 @@ DECISIONS = (
         "github.com and kueue.sigs.k8s.io",
         "a public host with no credential; the skill passes --no-remote-schema in the sandbox, so the call is not made there",
     ),
-    # The LiteLLM hook of the chart.
+    # The LiteLLM hooks of the chart.
     Decision(
         "charts/kube-agents/files/litellm_oauth2_callback.py", "fetch_token", BUILD_OPENER, TAKES, KEEP,
         "the OAuth2 token endpoint that the operator names",
         "the host is the operator's choice: an identity provider outside the cluster needs the proxy, "
         "and a host inside the cluster needs a NO_PROXY entry",
+    ),
+    Decision(
+        "charts/kube-agents/files/litellm_vertex_discovery.py", "_urlopen_json", URLOPEN, TAKES, KEEP,
+        "the Vertex AI API host", PUBLIC_HOST,
     ),
     # The patches of the gateway image, and its chat plugin.
     Decision(PATCHES + "cron_job_template.py", "<module>._SESSION_KV_OPENER", BUILD_OPENER, REFUSES, REFUSE, SESSION_KV, LOOPBACK_BEARER),
@@ -236,6 +240,7 @@ AUDITED_FILES = (
     "agents/platform/skills/fleet-audit/scripts/report_status.py",
     "agents/platform/skills/gke-kueue-troubleshooting/scripts/kueue_schema.py",
     "charts/kube-agents/files/litellm_oauth2_callback.py",
+    "charts/kube-agents/files/litellm_vertex_discovery.py",
     PATCHES + "cron_job_template.py",
     PATCHES + "eval_run_tag.py",
     PATCHES + "kanban_notifier.py",
