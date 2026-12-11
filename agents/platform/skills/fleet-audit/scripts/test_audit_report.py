@@ -36613,11 +36613,11 @@ class TestSecondFinishInOneRun(HarnessTestCase):
         listing = audit_report.list_remediation_prs
         calls = []
 
-        def broker_drops_after_the_sweep(repo, audit_id):
+        def broker_drops_after_the_sweep(repo, audit_id, findings=None):
             calls.append(repo)
             if len(calls) == 2:
                 raise audit_report.BrokerUnavailable("the broker did not answer")
-            return listing(repo, audit_id)
+            return listing(repo, audit_id, findings=findings)
 
         with patch.object(audit_report, "list_remediation_prs", broker_drops_after_the_sweep):
             self.assertEqual(self.run_finish(doc), 2)
