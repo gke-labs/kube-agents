@@ -991,7 +991,8 @@ unchanged, and a worker that predates the part ignores it.
   one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
 - `scriptChildren` says the gateway takes a script child from this task (#8282). Only a script
   run's list carries it, set true. There each target lists `scripts`, the names from its card's
-  `scripts` that a script child to it passes the delegation's checks with. A scriptsOnly profile is
+  `scripts` that a script child to it passes the delegation's checks with, so a profile whose
+  target names no cluster lists none. A scriptsOnly profile is
   listed for those alone, with `scriptsOnly` true. Every other list carries none of the three, and
   leaves scriptsOnly profiles out. A target's `scripts` and `scriptsOnly` appear only beside
   `scriptChildren`. Each script is a lower-case DNS label, at most 16 a target, none twice, and a

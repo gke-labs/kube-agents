@@ -61,6 +61,9 @@ const (
 	// ruleDelegationUnknownScript refuses a script child whose script the
 	// child profile's card doesn't name (cardListsScript).
 	ruleDelegationUnknownScript = "delegation.unknown-script"
+	// ruleDelegationScriptTarget refuses a script child whose target names
+	// no cluster, which the dispatcher would refuse.
+	ruleDelegationScriptTarget = "delegation.script-target"
 )
 
 // reasonWakeNotStarted is the reason token on a delegation chain's root
@@ -614,6 +617,15 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 				return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, route.Profile, e.Script), "child", route.Profile)
 			}
 			route.ChildScript = e.Script
+		}
+		// A script child runs only on a cluster target: the dispatcher mints
+		// its credential for that cluster, and refuses one with none. Refused
+		// here too, so the list (offeredScripts, which runs this check) offers
+		// no script the dispatcher would refuse for its target.
+		if route.ChildScript != "" {
+			if _, ok := scopeCluster(route.Scope); !ok {
+				return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, route.Profile), "child", route.Profile)
+			}
 		}
 		if profileParent && parent.belowSchedule() {
 			// The child runs at read, but for a schedule, with nobody

@@ -973,7 +973,11 @@ trigger. A child below a scheduled run, at any depth, goes only to a profile who
 child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A script
 run (a scheduled run whose bound trigger names a script, which its record entry notes at submit) may ask for a script child
 (#8282): an entry naming a script, with no text. The gateway refuses one from any other task (`delegation.script-parent`)
-and one whose script the child profile's card doesn't list (`delegation.unknown-script`). Every rule above applies to it
+and one whose script the child profile's card doesn't list (`delegation.unknown-script`). It also refuses one whose
+target names no cluster (`delegation.script-target`), since the dispatcher runs a child script only on a cluster. The
+dispatcher also needs its Job runner and a Job template at `read`, which the card doesn't show. The operator renders a
+template at every live tier of a profile it admits, unless the profile's worker would never schedule, so the gateway
+keeps listing such scripts and the dispatcher's refusal names Job mode when it can't run one. Every rule above applies to it
 as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
 takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
