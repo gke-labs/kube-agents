@@ -367,3 +367,34 @@ func TestScrubStillReadsAfterAMarkerOutsideATable(t *testing.T) {
 	}
 	checkMarkerRows(t, rows)
 }
+
+// A tracked value in a table's credential column whose rest an answer
+// wrapped onto the lines below goes whole, its rest included, and the
+// table rule keeps nothing after a marker but a resource's name in a
+// neutral column, on the first scrub and the second.
+func TestScrubKeepsATrackedWrappedValueWholeInATable(t *testing.T) {
+	const result = "v: xoxb-SYNTH1-FAKE22-\nVALUE3-\nNOT4A-\nZZ99"
+	const wrapped = "xoxb-SYNTH1-FAKE22-\nVALUE3-\nNOT4A-\nZZ99"
+	const pod = "web-7f9c8d6b5-x2k4q"
+	s := collectedFrom(t, result)
+	rows := map[string]string{
+		"NAME    TOKEN                 POD\napp-a   " + wrapped + "\napp-b   [REDACTED]            " + pod: "NAME    TOKEN                 POD\napp-a   [redacted]\napp-b   [REDACTED]            [redacted]",
+		"NAME    TOKEN                 POD\napp-b   [REDACTED]            " + pod + "\napp-a   " + wrapped: "NAME    TOKEN                 POD\napp-b   [REDACTED]            " + pod + "\napp-a   [redacted]",
+		"TOKEN        PASSWORD              POD\n[REDACTED]   " + wrapped:                                  "TOKEN        PASSWORD              POD\n[REDACTED]   [redacted]",
+		"NAME    POD                   TOKEN\napp-a   " + pod + "   " + wrapped:                            "NAME    POD                   TOKEN\napp-a   " + pod + "   [redacted]",
+	}
+	for in, want := range rows {
+		got := Scrub(in, s)
+		if got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		for _, part := range []string{"SYNTH1", "FAKE22", "VALUE3", "NOT4A", "ZZ99"} {
+			if strings.Contains(got, part) {
+				t.Errorf("Scrub(%q) = %q keeps %q", in, got, part)
+			}
+		}
+		if again := Scrub(got, s); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q, then %q", in, got, again)
+		}
+	}
+}
