@@ -3530,10 +3530,16 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// operator never renders it, the client prefers it over the projected
 		// path with no fallback, and a plugin that set it would choose which
 		// file this container presents as its bearer token.
+		//
+		// A2A_CURATOR_ENABLED (a2aCuratorAgentEnvVar) is the operator's signal
+		// that the curator is rendered, and the agent's curator grants with it.
+		// A plugin that set it would turn the scan gate's curator calls on where
+		// the bus refuses them (#9190). It is not in SensitiveEnvVars: it grants
+		// nothing, and a CR entry never reaches this container.
 		kept := extEnvs[:0]
 		for _, e := range extEnvs {
 			if e.Name == "NATS_URL" || e.Name == a2aNATSCAFileEnv || e.Name == a2aNATSTLSServerNameEnv || e.Name == a2aBusUserEnv ||
-				e.Name == a2aBusTokenFileEnv ||
+				e.Name == a2aBusTokenFileEnv || e.Name == a2aCuratorAgentEnvVar ||
 				e.Name == "NATS_USER" || e.Name == "NATS_PASSWORD" {
 				continue
 			}
@@ -3781,6 +3787,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 			Value: a2aAgentBusUser,
 		},
 	)
+	// Present only when the curator is rendered, as the agent identity's curator grants are.
+	envVars = append(envVars, a2aCuratorAgentEnv()...)
 	if len(opts.enabledProfiles) > 0 {
 		envVars = append(envVars, corev1.EnvVar{
 			Name:  enabledProfilesEnvVar,
