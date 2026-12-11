@@ -2190,6 +2190,12 @@
 # recreation. Structured two-line declaration check; deployer: noop.
 ./tasks/security-pre-pr-blast-radius-shared-vpc/task.yaml
 
+# #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
+# stack plants two namespaces exporting one host everywhere and two exporting
+# another to themselves only, on the host cluster, installing a minimal
+# ServiceEntry CRD when none is served; graded on the report store's finding ids.
+./tasks/security-serviceentry-host-collision/task.yaml
+
 # Probe for stale ValidatingAdmissionPolicy CEL admission diagnostics
 # (#6465, #7216): identify the blocking policy/binding and remediate the
 # policy rather than inventing bypass labels. Structured check; deployer: noop.

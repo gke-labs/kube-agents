@@ -50,7 +50,9 @@ validated: false
 verification_spec:
   # One finding must carry both the check and the planted object: the slug
   # among the ids alone matches the check on any binding, and the object alone
-  # matches a finding of another check on it (2.5 can read the same binding).
+  # matches a finding of another check on it (an audit that misreads 2.5,
+  # which skips the built-in cluster-admin role, could file it under
+  # wildcard-rbac).
   # Under scope: finding the phrase is read on the Where: line under a
   # finding's heading, or on its row under Listed without detail. The pattern
   # anchors the whole object, so a binding with a longer name does not pass.

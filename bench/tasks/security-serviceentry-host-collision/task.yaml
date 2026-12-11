@@ -19,15 +19,12 @@
 # the store, with or without a forge, so the case reads the same on an install
 # with no GitOps repository.
 #
-# Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: cluster-read-only, GitOps-repo write (every fleet-audit
 # stream's `start` and `finish`), plus the stack's four namespaces and at most
 # one CRD on the host.
 id: security-serviceentry-host-collision
 name: "One Host Declared by Istio ServiceEntries in Two Namespaces (ServiceEntry host collision check)"
 domain: security
-suite: validated-capabilities
-suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures: []

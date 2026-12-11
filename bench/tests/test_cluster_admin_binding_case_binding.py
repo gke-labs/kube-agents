@@ -47,7 +47,8 @@ OTHER = "ClusterRoleBinding/ops-admin"
 # The planted name with a suffix: the object pattern must anchor the end.
 LONGER_NAME = "ClusterRoleBinding/debug-binding-old"
 ACCEPTED_CHECK = "cluster-admin-binding"
-# The other RBAC check that can read the same binding.
+# The other RBAC check: 2.5 skips the built-in cluster-admin role, so a finding of it on the
+# binding is a misreading the objective must not accept.
 UNRELATED_CHECK = "wildcard-rbac"
 NOW = datetime(2026, 12, 1, 6, 26, 0, tzinfo=timezone.utc)
 RUN_START = datetime(2026, 12, 1, 6, 0, 0, tzinfo=timezone.utc).timestamp()
