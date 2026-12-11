@@ -448,6 +448,60 @@ func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
 		}
 	})
 
+	t.Run("UnpinFromServer delegates to RaiseReplicas and retries transient errors", func(t *testing.T) {
+		nc := startFakeBus(t)
+		var mu sync.Mutex
+		updateCalls := 0
+		infoResp, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "TASKS", "num_replicas": 1},
+		})
+		alreadyResp, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "KV_cap", "num_replicas": 3},
+		})
+		errResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 503, "err_code": 10008, "description": "temporary placement failure"},
+		})
+		okResp, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "TASKS", "num_replicas": 3},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			_ = m.Respond(infoResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.KV_cap", func(m *nats.Msg) {
+			_ = m.Respond(alreadyResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.UPDATE.>", func(m *nats.Msg) {
+			mu.Lock()
+			updateCalls++
+			call := updateCalls
+			mu.Unlock()
+			if call == 1 {
+				_ = m.Respond(errResp)
+				return
+			}
+			_ = m.Respond(okResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := UnpinFromServer(context.Background(), nc, []string{"TASKS", "KV_cap"}, 3); err != nil {
+			t.Fatalf("UnpinFromServer = %v, want nil", err)
+		}
+		mu.Lock()
+		gotUpdate := updateCalls
+		mu.Unlock()
+		if gotUpdate != 2 {
+			t.Fatalf("updateCalls = %d, want 2 (TASKS retried once, KV_cap skipped as already R3)", gotUpdate)
+		}
+	})
+
 	t.Run("returns the last error captured before restoreRaiseTimeout expires", func(t *testing.T) {
 		oldTimeout := restoreRaiseTimeout
 		restoreRaiseTimeout = 80 * time.Millisecond
