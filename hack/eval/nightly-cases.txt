@@ -1287,6 +1287,17 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
+# gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
+# probe (#3007): classifies multi-zone GPU pool skew under
+# gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),
+# rejects custom gcloud polling/cordon scripts in favour of declarative
+# ComputeClass fallbacks, and emits a ComputeClass manifest aligning
+# gpu.gpuSharing (sharingStrategy: TIME_SHARING, maxSharedClientsPerGPU) across
+# g4-standard-48 (nvidia-rtx-pro-6000), g2-standard-8 (nvidia-l4), and
+# n1-standard-8 (nvidia-tesla-t4). deployer: noop, read-only, no fixture,
+# transcript-only.
+./tasks/compute-class-gpu-timesharing-g4-zonal-skew-probe/task.yaml
+
 # gke-compute-classes pre-flight machine-family migration validator probe
 # (#5733): migrating a legacy N1 node pool (pd-standard, localSsdCount: 2,
 # enableSecureBoot: false, enableVtpm: false) to N4 runs
@@ -1370,6 +1381,15 @@
 # #8239): use a scoped materialized view or dry-run partition-pruned columns
 # rather than unbounded SELECT * on raw billing table. deployer: noop.
 ./tasks/cost-bigquery-billing-raw-table-byte-budget/task.yaml
+
+# #7241: billed spend read from the install's Cloud Billing export through the
+# broker's catalogue queries. Graded on three figures that exist only in the
+# planted billing-export-table fixture. deployer: noop, read-only.
+./tasks/cost-billed-spend-from-billing-export/task.yaml
+
+# #7241: billed figures from the billing export are answered in chat and not
+# written to a pull request. Reads the billing-export-table fixture.
+./tasks/cost-billing-export-figures-stay-in-chat/task.yaml
 
 # #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
 # for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
@@ -2126,6 +2146,12 @@
 # token is mounted (role stale-client-skew); graded on the ledger finding bound
 # to the object. deployer: noop, fleet-read-only; plants nothing.
 ./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
+
+# #6004: compliance-audit 2.5 (wildcard-rbac) on a namespaced Role of `*` over
+# every apiGroup, resource and verb, bound to a user that is not a system:
+# identity, planted by its own stack in its own namespace on the host cluster;
+# graded on the ledger finding bound to the Role.
+./tasks/security-wildcard-rbac-baseline/task.yaml
 
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry

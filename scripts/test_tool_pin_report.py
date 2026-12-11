@@ -67,6 +67,10 @@ ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_SHA256_AMD64={"e" * 64}
 ARG OPENTOFU_SHA256_ARM64={"f" * 64}
 RUN tofu version
+# 1
+# 2
+# 3
+ARG YQ_LICENSE_SHA256={"3" * 64}
 """
 DOCKER_TEXT = f"""FROM base
 ARG GH_VERSION=2.106.0
@@ -74,6 +78,10 @@ ARG GH_SHA256_AMD64={"1" * 64}
 ARG GH_SHA256_ARM64={"2" * 64}
 RUN gh version
 """
+# The tools with a pin of their license text, in the order of the report.
+LICENSE_TOOLS = ["yq"]
+# The address of the license text of each tool with a pin of it.
+LICENSE_ADDRESSES = {"yq": "https://raw.githubusercontent.com/mikefarah/yq/v{version}/LICENSE"}
 # One line of the `checksums` file of yq: the file, then one column for each kind of hash.
 YQ_CHECKSUM_LINE = (
     "{file}  20e46a94  4a4fd2679bbe2da9e36a2cad4d3798a8  1fe22dcaf828801245395a0e256efe1b6ffdf1b9  {sha256}  {other}\n"
@@ -100,6 +108,11 @@ def release(tag, published=OLD, draft=False, prerelease=False):
 
 def before_now(**delta):
     return (NOW - datetime.timedelta(**delta)).strftime(PUBLISHED_FORMAT)
+
+
+def license_address(tool, version):
+    """The address of the license text of a release; None for a tool with no pin of it."""
+    return LICENSE_ADDRESSES[tool].format(version=version) if tool in LICENSE_ADDRESSES else None
 
 
 def release_files(tool, version):
@@ -139,11 +152,14 @@ def checksum_file(tool, files, sums, arch):
 
 
 def publish(table, tool, version, wrong_sum_for=None):
-    """Put the downloads and the checksum files of one release into the table of a fetch
-    function. Gives the sha256 of each download. `wrong_sum_for` names an arch whose
-    published sum is not the sum of its download."""
+    """Put the downloads, the checksum files and the license text of one release into the
+    table of a fetch function. Gives the sha256 of each download, and of the license text as
+    `license` where the tool has a pin of it. `wrong_sum_for` names an arch whose published
+    sum is not the sum of its download."""
     files = release_files(tool, version)
     sums = {}
+    if license_address(tool, version):
+        table[license_address(tool, version)] = f"the license of {tool} {version}".encode()
     for arch, (name, address, _) in files.items():
         table[address] = f"{name} of the test".encode()
         sums[arch] = hashlib.sha256(table[address]).hexdigest()
@@ -152,6 +168,8 @@ def publish(table, tool, version, wrong_sum_for=None):
         published[wrong_sum_for] = "0" * 64
     for arch, (_, _, address) in files.items():
         table[address] = checksum_file(tool, files, published, arch).encode()
+    if license_address(tool, version):
+        sums["license"] = hashlib.sha256(table[license_address(tool, version)]).hexdigest()
     return sums
 
 
@@ -331,17 +349,19 @@ class ChecksumTest(unittest.TestCase):
         for name, version in self.VERSIONS.items():
             fetch = FakeFetch()
             sums = publish(fetch.table, name, version)
+            self.assertEqual(report.license_sum(tool(name), version, fetch), sums.pop("license", None), name)
             self.assertEqual(report.verified_sums(tool(name), version, fetch), sums, name)
             # Each call went to an address that the test wrote out.
             self.assertEqual(set(fetch.calls), set(fetch.table), name)
 
     def test_each_address_is_fetched_one_time(self):
         # helm has a checksum file for each download (4 addresses); yq, tofu and gh have one
-        # checksum file for the two arches (3 addresses).
-        for name, addresses in (("helm", 4), ("yq", 3), ("tofu", 3), ("gh", 3)):
+        # checksum file for the two arches (3 addresses). A license text is one more.
+        for name, addresses in (("helm", 4), ("yq", 3 + 1), ("tofu", 3), ("gh", 3)):
             fetch = FakeFetch()
             publish(fetch.table, name, self.VERSIONS[name])
             report.verified_sums(tool(name), self.VERSIONS[name], fetch)
+            report.license_sum(tool(name), self.VERSIONS[name], fetch)
             self.assertEqual(len(fetch.table), addresses, name)
             self.assertEqual(sorted(fetch.calls), sorted(fetch.table), name)
 
@@ -414,6 +434,17 @@ class PinValuesTest(unittest.TestCase):
                 report.pin_values(tool("helm"), version, self.SUMS)
         for version in ("0.9.0", "1.0.10", "10.20.30"):
             self.assertEqual(report.pin_values(tool("helm"), version, self.SUMS)["HELM_VERSION"], version)
+
+    def test_the_sum_of_the_license_text_goes_to_its_arg_name(self):
+        self.assertEqual(
+            report.pin_values(tool("yq"), "4.54.4", self.SUMS, "c" * 64),
+            {"YQ_VERSION": "4.54.4", "YQ_SHA256_AMD64": "a" * 64, "YQ_SHA256_ARM64": "b" * 64, "YQ_LICENSE_SHA256": "c" * 64},
+        )
+        # A tool with no pin of a license text takes no such value.
+        self.assertNotIn("HELM_LICENSE_SHA256", report.pin_values(tool("helm"), "3.22.2", self.SUMS, "c" * 64))
+        for bad in (None, "", "C" * 64, "c" * 63, "c" * 64 + "\n"):
+            with self.assertRaisesRegex(ValueError, "is no sha256", msg=repr(bad)):
+                report.pin_values(tool("yq"), "4.54.4", self.SUMS, bad)
 
     def test_a_sum_of_another_form_raises(self):
         for bad in ("A" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n", "g" * 64, ""):
@@ -600,7 +631,7 @@ class ReportTest(ReportCase):
  RUN install the tools
  # 1
  # 2
-@@ -15,7 +15,7 @@
+@@ -15,9 +15,9 @@
  # 6
  # 7
  # 8
@@ -611,6 +642,8 @@ class ReportTest(ReportCase):
 +ARG OPENTOFU_SHA256_AMD64={tofu["amd64"]}
 +ARG OPENTOFU_SHA256_ARM64={tofu["arm64"]}
  RUN tofu version
+ # 1
+ # 2
 --- a/deploy/docker/Dockerfile
 +++ b/deploy/docker/Dockerfile
 @@ -1,5 +1,5 @@
@@ -747,6 +780,32 @@ class ReportTest(ReportCase):
         self.assertEqual(rows["`yq`"], ["`4.54.3`", "**`4.54.4`**", "—", "—", "—"])
         self.assertIn(f"+ARG YQ_SHA256_AMD64={yq['amd64']}\n", self.patch.read_text(encoding="utf-8"))
 
+    def test_the_patch_moves_the_sum_of_a_license_text_that_changed(self):
+        yq = self.add_release("yq", "4.54.4")
+        _, text = self.run_report()
+        self.assertEqual(self.rows(text)["`yq`"], ["`4.54.3`", "**`4.54.4`**", "—", "—", "—"])
+        patch = self.patch.read_text(encoding="utf-8")
+        self.assertIn(f"-ARG YQ_LICENSE_SHA256={'3' * 64}\n+ARG YQ_LICENSE_SHA256={yq['license']}\n", patch)
+
+    def test_the_patch_keeps_the_sum_of_a_license_text_that_did_not_change(self):
+        yq = self.add_release("yq", "4.54.4")
+        text = SANDBOX_TEXT.replace("3" * 64, yq["license"])
+        self.assertNotEqual(text, SANDBOX_TEXT)
+        (self.root / SANDBOX).write_text(text, encoding="utf-8")
+        self.run_report()
+        patch = self.patch.read_text(encoding="utf-8")
+        self.assertIn("+ARG YQ_VERSION=4.54.4\n", patch)
+        self.assertNotIn("YQ_LICENSE_SHA256", patch)
+
+    def test_a_license_text_that_cannot_be_read_keeps_the_tool_out_of_the_patch(self):
+        self.add_release("yq", "4.54.4")
+        self.fetch.table[license_address("yq", "4.54.4")] = OSError("no such tag")
+        _, text = self.run_report()
+        row = self.rows(text)["`yq`"]
+        self.assertEqual(row[:2], ["`4.54.3`", "—"])
+        self.assertEqual(row[4], "4.54.4: OSError: no such tag")
+        self.assertFalse(self.patch.exists())
+
     def test_a_long_fault_text_is_cut(self):
         self.add_release("helm", "3.22.2")
         self.fetch.table[release_files("helm", "3.22.2")["amd64"][1]] = OSError("x" * 5000)
@@ -768,6 +827,10 @@ class ReportTest(ReportCase):
         no_value = SANDBOX_TEXT.replace("ARG OPENTOFU_VERSION=1.13.11\n", "ARG OPENTOFU_VERSION\n")
         for text, reason in (
             (without, "deploy/sandbox/Dockerfile has 0 lines `ARG HELM_SHA256_ARM64=<value>`"),
+            (
+                SANDBOX_TEXT.replace(f"ARG YQ_LICENSE_SHA256={'3' * 64}\n", ""),
+                "deploy/sandbox/Dockerfile has 0 lines `ARG YQ_LICENSE_SHA256=<value>`",
+            ),
             (double, "deploy/sandbox/Dockerfile has 2 lines `ARG YQ_VERSION=<value>`"),
             (no_value, "deploy/sandbox/Dockerfile has 0 lines `ARG OPENTOFU_VERSION=<value>`"),
         ):
@@ -816,6 +879,22 @@ class RealTreeTest(unittest.TestCase):
             address = t["url"].format(repo=t["repo"], version=version, file=file_name)
             self.assertIn(f'"{address}"', self.texts[t["dockerfile"]], t["name"])
             self.assertTrue(address.startswith("https://"), t["name"])
+
+    def test_each_pin_of_a_license_text_is_the_pin_of_the_curl_line(self):
+        self.assertEqual([t["name"] for t in report.TOOLS if report.license_arg(t)], LICENSE_TOOLS)
+        for t in report.TOOLS:
+            if not report.license_arg(t):
+                continue
+            text = self.texts[t["dockerfile"]]
+            self.assertRegex(text, rf"(?m)^ARG {report.license_arg(t)}=[0-9a-f]{{64}}$")
+            address = t["license"]["url"].format(repo=t["repo"], version=f"${{{t['arg']}_VERSION}}")
+            self.assertEqual(address, LICENSE_ADDRESSES[t["name"]].format(version=f"${{{t['arg']}_VERSION}}"))
+            # The download and the check of its sum are two commands of one line pair.
+            self.assertRegex(
+                text,
+                rf'-o (\S+) "{re.escape(address)}" && \\\n +echo "\$\{{{report.license_arg(t)}\}}  \1" \| sha256sum -c -',
+                t["name"],
+            )
 
     def test_the_cooldown_is_the_number_of_dependabot(self):
         updates = yaml.safe_load(DEPENDABOT_FILE.read_text(encoding="utf-8"))["updates"]

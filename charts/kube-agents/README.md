@@ -1936,6 +1936,22 @@ persona is the `persona-helpers-cluster` image, built from
 control the rest of its spec. A tool image mounted on this profile alone assumes
 every task on it is a helper script run.
 
+`profiles.projectPlanner.enabled` (default `false`) renders
+`AgentProfile/project-planner`, which answers questions about the install's own
+history: is anyone already on this, what happened last time, who owns it. It
+reads the managed repositories' issues and pull requests and the reviewed
+records in the GitOps repository, cites what it finds, and reads no cluster.
+Its persona is the `persona-project-planner` image, built from
+`agents/project-planner/persona`.
+`profiles.projectPlanner.{description,persona.image,harness,allowedTiers,repositoryReads,lifecycle,concurrency,resources}`
+control its spec. Its default tier is `read`, so it is a delegate target of chat
+sessions. `repositoryReads: true` gives its `read` tasks a credential for the
+version-control read verbs alone, and never a write. Set to `false`, the
+planner can read no repository and says so, as it does on a task at any
+other tier. The rendered field needs the
+current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
+refuses to render it over an older CRD.
+
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
 `AgentProfile` named by its `name`. It takes `name`, `description` and
@@ -1961,7 +1977,7 @@ design has the worker refuse a task when the profile's list and the persona's
 differ; nothing checks a custom profile's list for you.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied
@@ -2091,9 +2107,11 @@ helm uninstall kube-agents -n kubeagents-system
 
 - **CRDs** live in `crds/` and are installed by Helm on first install but never
   upgraded (a Helm limitation) — apply `k8s-operator/config/crd/bases/`
-  manually when upgrading across CRD changes. Automating this (pre-upgrade
-  hook) is deliberate follow-up scope; it first matters when upgrading between
-  two published releases.
+  manually when upgrading across CRD changes. From a release before 0.32.0, set
+  `spec.mode` first, as
+  [Moving to the A2A stack](https://gke-labs.github.io/kube-agents/install/upgrade/#moving-to-the-a2a-stack)
+  says. Automating this (pre-upgrade hook) is deliberate follow-up scope; it
+  first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated
   copies of `k8s-operator/config/` — edit the source and run `make chart-sync`
   (CI enforces this via `make chart-check`). `make chart-check` also renders

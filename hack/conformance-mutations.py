@@ -3337,6 +3337,18 @@ Mutation(
         "on a body of the JSON type alone to these callers",
     ),
     Mutation(
+        "C1-broker-api-answer-with-the-upstream-content-type",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if reply_body:\n"
+         "                self.send_header(\"Content-Type\", API_RELAY_REPLY_JSON_TYPE)\n",
+         "            if upstream.content_type:\n"
+         "                self.send_header(\"Content-Type\", sanitize_header(upstream.content_type))\n"),
+        "test_C1_the_api_relay_sends_a_profile_or_session_caller_its_own_content_type",
+        "send a profile or session caller the `Content-Type` of the upstream "
+        "as each other role gets it, where the Cloud API relay sends these "
+        "callers its own type",
+    ),
+    Mutation(
         "C1-broker-reply-not-utf8-text-read-as-utf8",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not _is_utf8_text(body):\n", "    if False:\n"),

@@ -167,8 +167,8 @@ RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICEN
     /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
-# files instead, because the copy leaves things out: two packages for their
-# licences, GSAP and python-telegram-bot (below), the Playwright Chromium,
+# files instead, because the copy leaves things out: three packages for their
+# licences, GSAP, python-telegram-bot and pillow-heif (below), the Playwright Chromium,
 # root's npm and uv caches and the node_modules trees only Hermes' build used
 # (the hermes-cleaned comment says which), and it reads a tree that
 # hermes-cleaned has upgraded and stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
@@ -193,6 +193,21 @@ RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICEN
 # out the whole of /root/.cache as well, which takes the two cache places with
 # it; their own exclusions stay as a second guard, for a build that keeps the
 # cache again.
+#
+# pillow-heif is the third. Hermes' venv installs it to decode HEIC and HEIF
+# images, and its wheel carries the decoders with it: libx265 under
+# GPL-2.0-or-later, libheif and libde265 under LGPL-3.0-or-later, in
+# site-packages/pillow_heif.libs. Hermes imports the package in two places,
+# tools/vision_tools_image_prep.py and agent/image_routing.py, each behind a
+# guard, and nothing else in the venv imports it; Pillow reads AVIF on its own.
+# So the copy leaves out the package (the pillow_heif directory and the
+# _pillow_heif extension module beside it), its libraries and its dist-info,
+# and an image in one of those two formats is no longer converted:
+# vision_analyze returns Hermes' "no HEIF decoder is available" message, and an
+# attachment goes to the model without the image. Unlike python-telegram-bot it is a core
+# requirement of hermes-agent and not an extra, so agent-base's install would
+# resolve it again; python-excluded-packages.txt says how that is stopped. It
+# has no entry in Hermes' lazy-install table.
 FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 
 # The copy is made with tar from a read-only mount of the upstream tree into
@@ -223,7 +238,12 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # archive-v0/*/telegram cannot reach a `telegram` directory nested inside some
 # other cached package. Its check is wider too: any entry named for the
 # distribution, and the package's own telegram/ext/_application.py wherever a
-# copy lands. File capabilities are the only extended
+# copy lands. For pillow-heif the exclusions name its four places in
+# site-packages, and the check is any entry with the package's name in its own
+# or named for one of the three libraries, anywhere in the tree, so a second
+# copy of a library that another wheel or a Debian package brings fails the
+# build too.
+# File capabilities are the only extended
 # attribute carried; the pinned image has none, and copying every attribute
 # would also try to copy a builder's SELinux labels. The mount is on /mnt and
 # the last `touch` sets /etc's time to the same day so that this stage's own
@@ -560,10 +580,11 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
     date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./usr/local/lib/node_modules/npm --exclude=./usr/local/lib/node_modules/corepack --exclude=./usr/local/bin/npm --exclude=./usr/local/bin/npx --exclude=./usr/local/bin/corepack --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot --exclude=./opt/hermes/pyproject.toml --exclude=./opt/hermes/uv.lock --exclude=package-lock.json --exclude=pnpm-lock.yaml --exclude=yarn.lock --exclude=__tests__ --exclude='*.test.ts' --exclude='*.test.tsx' --exclude='*.test.mjs' --exclude=./opt/hermes/tests-js --exclude=./opt/hermes/scripts/tests --exclude='./opt/hermes/optional-skills/*/*/tests' --exclude='./opt/hermes/plugins/*/tests' --exclude='./opt/hermes/evals/*/tests' --exclude='./opt/hermes/evals/*/test_*.py' -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./usr/local/lib/node_modules/npm --exclude=./usr/local/lib/node_modules/corepack --exclude=./usr/local/bin/npm --exclude=./usr/local/bin/npx --exclude=./usr/local/bin/corepack --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot --exclude='pillow_heif-*.dist-info' --exclude=site-packages/pillow_heif --exclude=site-packages/pillow_heif.libs --exclude='site-packages/_pillow_heif.*' --exclude=./opt/hermes/pyproject.toml --exclude=./opt/hermes/uv.lock --exclude=package-lock.json --exclude=pnpm-lock.yaml --exclude=yarn.lock --exclude=__tests__ --exclude='*.test.ts' --exclude='*.test.tsx' --exclude='*.test.mjs' --exclude=./opt/hermes/tests-js --exclude=./opt/hermes/scripts/tests --exclude='./opt/hermes/optional-skills/*/*/tests' --exclude='./opt/hermes/plugins/*/tests' --exclude='./opt/hermes/evals/*/tests' --exclude='./opt/hermes/evals/*/test_*.py' -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
+    test -z "$(find /out \( -iname '*pillow_heif*' -o -iname '*pillow-heif*' -o -name 'libx265*' -o -name 'libheif*' -o -name 'libde265*' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
     test -x /out/usr/local/bin/node && \
     for program in npm npx corepack; do { test ! -e "/out/usr/local/bin/${program}" && test ! -L "/out/usr/local/bin/${program}"; } || exit 1; done && \
@@ -663,11 +684,13 @@ USER root
 RUN --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/mnt \
     test -z "$(find / -xdev \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
+    test -z "$(find / -xdev \( -iname '*pillow_heif*' -o -iname '*pillow-heif*' -o -name 'libx265*' -o -name 'libheif*' -o -name 'libde265*' \) -print -quit)" && \
     env | grep -vE '^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TRACEPARENT|TRACESTATE)=' | sort | diff /mnt/env - && \
     pwd | diff /mnt/workdir - && \
     test ! -e "${PLAYWRIGHT_BROWSERS_PATH}" && \
     scratch="$(mktemp -d)" && \
     HERMES_HOME="${scratch}" /opt/hermes/.venv/bin/python3 -c "from tools import browser_tool_install as b; assert b._chromium_installed() is False, 'a Chromium is on disk'; assert b.check_browser_requirements() is False, 'Hermes would offer the browser tools'" && \
+    HERMES_HOME="${scratch}" /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('pillow_heif') is None, 'pillow-heif is importable'; from PIL import features; assert features.check('avif'), 'Pillow does not read AVIF on its own'; from agent import image_routing; from tools import vision_tools_image_prep; assert image_routing._transcode_to_png((24).to_bytes(4, 'big') + b'ftypheic' + bytes(12)) is None, 'the attachment path did not return None for a HEIC header'" && \
     rm -rf "${scratch}"
 
 # Licensing: configuring Telegram does not fetch python-telegram-bot. The copy
@@ -742,6 +765,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # installed feature as missing; and the Google Chat sign-in helper finds its
 # packages.
 #
+# The install also takes python-excluded-packages.txt as `--excludes`. Hermes
+# requires pillow-heif and the copy this stage starts from leaves it out, so
+# without the option uv resolves `hermes-agent[...]` and installs the newest
+# release of it. `gates` reads that file too: a package of it that is installed
+# fails the build, and `uv pip check` reports each as a requirement of
+# hermes-agent that is not installed, which is the one such report the build
+# expects.
+#
 # The install runs with `--directory /mnt`, a mount of hermes-upstream-config,
 # because uv takes Hermes' release-age filter and dependency overrides from the
 # pyproject.toml of its working directory and the copy this stage starts from
@@ -759,11 +790,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the filter to each package: that needs a package newer than the filter,
 # which no build can count on.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
+    --mount=type=bind,source=deploy/docker/python-excluded-packages.txt,target=/tmp/python-excluded-packages.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
     --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/mnt \
     /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python \
     --directory /mnt \
     --override /tmp/python-security-overrides.txt \
+    --excludes /tmp/python-excluded-packages.txt \
     $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) \
     ddgs \
     google-api-python-client \
@@ -777,13 +810,14 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     opentelemetry-exporter-otlp-proto-http \
     pysocks && \
     test -s /mnt/pyproject.toml && test ! -e /opt/hermes/pyproject.toml && \
-    uv_settings="$(/usr/local/bin/uv pip install --show-settings --no-cache --python /opt/hermes/.venv/bin/python --directory /mnt --override /tmp/python-security-overrides.txt $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) ddgs)" && \
+    uv_settings="$(/usr/local/bin/uv pip install --show-settings --no-cache --python /opt/hermes/.venv/bin/python --directory /mnt --override /tmp/python-security-overrides.txt --excludes /tmp/python-excluded-packages.txt $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) ddgs)" && \
     { printf '%s\n' "${uv_settings}" | grep -A1 'exclude_newer: ExcludeNewer {' | grep -q 'global: Some(' || { echo "uv did not take Hermes' release-age filter from /mnt/pyproject.toml" >&2; exit 1; }; } && \
     { printf '%s\n' "${uv_settings}" | grep -q 'overrides_from_workspace: \[$' || { echo "uv did not take Hermes' dependency overrides from /mnt/pyproject.toml" >&2; exit 1; }; } && \
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt && \
     { /usr/local/bin/uv pip check --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-check.txt 2>&1 || true; } && \
     /opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py gates \
-      /tmp/python-security-overrides.txt /opt/hermes /tmp/python-check.txt /tmp/python-installed.txt && \
+      /tmp/python-security-overrides.txt /opt/hermes /tmp/python-check.txt /tmp/python-installed.txt \
+      /tmp/python-excluded-packages.txt && \
     rm -f /tmp/python-installed.txt /tmp/python-check.txt && \
     /opt/hermes/.venv/bin/python3 -c "import httplib2; \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
@@ -3368,6 +3402,8 @@ RUN set -eu; \
     test -z "${leftover}" || { echo "a test is in the image: ${leftover}" >&2; exit 1; }; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
+    test -z "$(find / -xdev \( -iname '*pillow_heif*' -o -iname '*pillow-heif*' -o -name 'libx265*' -o -name 'libheif*' -o -name 'libde265*' \) -print -quit)"; \
+    /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('pillow_heif') is None, 'pillow-heif is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
       echo "credential-proxy shims are back in the agent image: /opt/credential-proxy exists" >&2; \
       exit 1; \

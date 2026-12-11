@@ -467,18 +467,6 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # No fixture yet (#7241): the billing-export-table role, a small table in the
-    # billing export's schema behind a dated view, with the two billing roles
-    # bound to the platform service account and spec.integration.billingExport
-    # set on the eval install, is on no pool project.
-    "cost-billed-spend-from-billing-export": (
-        "#7241: needs billing-export-table (a BigQuery table in the billing export's schema behind a view, "
-        "the kubeAgentsBillingExportRead and kubeAgentsBillingExportJobs roles bound to the platform service "
-        "account, and billingExport set by hack/ci-deploy.sh) planted in bench/tf/fleet on every pool project"
-    ),
-    "cost-billing-export-figures-stay-in-chat": (
-        "#7241: needs billing-export-table, as cost-billed-spend-from-billing-export does"
-    ),
     # Waiting on the reconcile (#8926): the service-owned-firewall-rules role, a
     # world-open per-Service rule and a shadowed per-Service health-check
     # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it
@@ -804,17 +792,6 @@ FIXTURE_NOT_READY = {
         "INCIDENT_TRIAGE_OPEN_PULL_REQUEST off and no pool *-infra repository declares it, so no CI "
         "tier can run it; run it by hand against such an install"
     ),
-    "upgrades-removed-api-caller-named": (
-        "#2655: needs a removed-api-caller role, a writer that calls an API "
-        "version the cluster's next minor stops serving, which no standing fleet "
-        "role can carry (the catalogue's entry 6 Fixture line says why), so the "
-        "seeded fleet's upgrade-failure shapes merged without it; the "
-        "deprecated-api-caller role is stamped deprecated, not removed, and stands "
-        "in for entry 9, and the readiness report's removed-api-callers rule is "
-        "covered by unit tests on a captured log sample. The case waits for the "
-        "role on a purpose-built cluster, or for the next minor that removes a "
-        "served API; #2275 is the umbrella that tracks the scenario cases to merge"
-    ),
     "upgrades-readiness-surge-headroom": (
         "#3569: needs a cluster whose Pod secondary range leaves fewer free "
         "per-node blocks than the maxSurge sum of its surging pools, or a node "
@@ -946,6 +923,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # shadow" is the assertion. `required_finding_phrases` is required by the
     # verifier's own model.
     "shadow_report_stored": (),
+    # Forbid-only: the phrases the run's stored report may not hold anywhere.
+    "shadow_report_leaks_none": ("forbidden_phrases",),
     # The audits whose part of the reply is graded against the store.
     "report_store_reply": ("audits",),
     # No field, deliberately: the freshness binding is the assertion and every

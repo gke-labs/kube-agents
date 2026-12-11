@@ -384,7 +384,10 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// Current because the bus looks steady (#8951). A server that doesn't
 	// answer doesn't: alone it holds nothing on a bus that doesn't roll, and
 	// reading it each pass would cost a timeout every reconcile.
+	settledNow := false
 	if srv.read {
+		wasSettled := r.a2aBusServersSettled(agent)
+		settledNow = !wasSettled && recErr == nil && rec != nil && srv.answeredRun(rec.Version)
 		r.busServersSettled.Store(agent.UID, recErr == nil && rec != nil && srv.answeredRun(rec.Version))
 	}
 	switch {
@@ -441,6 +444,13 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			d = guardA2ABusImage(want, rec, recErr, live)
 			if d.Refused == "" {
 				version = a2aBusCurrentState(wantV)
+				// Servers that answered behind the operator's version are
+				// mid-roll to it, whatever the record says: Current waits for
+				// them (#8986), and the pass looks again soon.
+				if behind := a2aBusServersBehind(srv, wantV); len(behind) > 0 {
+					version = a2aBusSteppingState(srv.oldest, wantV, wantV, "is there once every server is current on it ("+strings.Join(behind, ", ")+")")
+					requeue = a2aBusWalkPoll
+				}
 			}
 			if seeded != nil && d.Record == nil {
 				d.Record = seeded
@@ -560,6 +570,12 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// answer keeps it from being released) is reported here.
 	if freezeNote != "" && d.Refused == "" {
 		version = a2aBusVersionState{status: metav1.ConditionFalse, reason: a2aBusVersionReasonRollPaused, message: freezeNote}
+	}
+	if settledNow && requeue == 0 && !pinned && r.a2aBusWalkHoldsARequest(ctx, agent) {
+		// This read is what a busReplicas change or a reshape held as a walk
+		// under way (a2aBusWalking) waits for, and the hold is decided before
+		// this guard in a pass: come back soon so it is decided again.
+		requeue = a2aBusWalkPoll
 	}
 	r.warnA2ABusVersion(agent, version)
 	if d.Record != nil {
