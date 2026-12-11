@@ -2429,6 +2429,17 @@ class GitopsSeededFileStateTest(unittest.TestCase):
         self.assertEqual(checker.GITHUB_PATH_NO_CREDENTIAL, state)
         self.assertIn("gh auth login", reason)
 
+    def test_through_gh_no_credential_in_a_workflow_is_the_same_answer(self):
+        # Inside GitHub Actions gh words it differently and names no login
+        # command; read as a failure, the hourly scan counted every role with
+        # a repository assertion as not checked.
+        message = "gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable. Example:\n  env:\n    GH_TOKEN: ${{ github.token }}"
+        which, run = self._with_gh((4, "", message))
+        with which, run:
+            state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_NO_CREDENTIAL, state)
+        self.assertIn("GH_TOKEN", reason)
+
     def test_through_gh_a_directory_at_the_path_is_a_failure_not_a_blob(self):
         which, run = self._with_gh(_ok('[{"name": "a.md", "type": "file"}]'))
         with which, run:

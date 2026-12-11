@@ -2755,7 +2755,7 @@ func hasCustomRWOStorage(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent.Spec.Deployment == nil {
 		return false
 	}
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range renderedStorages(agent) {
 		if isRWOStorage(storage) {
 			return true
 		}
@@ -2797,11 +2797,8 @@ func buildCustomPVCInstance(name, namespace string, accessModes []corev1.Persist
 
 // buildRWOVolumeClaimTemplates generates VolumeClaimTemplates for RWO custom storage specs in a StatefulSet
 func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.PersistentVolumeClaim {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil
-	}
 	var vcts []corev1.PersistentVolumeClaim
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range renderedStorages(agent) {
 		if isRWOStorage(storage) {
 			accessModes := storage.AccessModes
 			if len(accessModes) == 0 {
@@ -2817,7 +2814,7 @@ func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.P
 			}
 			vcts = append(vcts, corev1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: storage.Name + "-vol",
+					Name: StorageVolumeName(storage.Name),
 				},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					AccessModes:      accessModes,
@@ -2836,15 +2833,14 @@ func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.P
 
 // buildCustomPVCs generates PVC manifests for custom storage definitions specified in DeploymentSpec.Storages
 func buildCustomPVCs(agent *agentv1alpha1.PlatformAgent) ([]*corev1.PersistentVolumeClaim, error) {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil, nil
-	}
 	useSts := useStatefulSet(agent)
 	var pvcList []*corev1.PersistentVolumeClaim
-	for _, storage := range agent.Spec.Deployment.Storages {
-		if storage.Name == "" {
-			return nil, fmt.Errorf("storage name cannot be empty")
-		}
+	// A storage StorageDropped leaves out gets no claim either: its volume is
+	// not rendered, and a name that is no valid volume name may be no valid
+	// claim name (a '.' is, an upper-case letter is not). An empty name is
+	// one of those ("-vol" starts with '-'), so it is dropped and reported
+	// under VolumesDropped rather than failing the reconcile here.
+	for _, storage := range renderedStorages(agent) {
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}
@@ -2872,7 +2868,7 @@ func buildCustomStorageVolumeMounts(storages []agentv1alpha1.StorageSpec) []core
 	for _, storage := range storages {
 		if storage.MountPath != "" {
 			mounts = append(mounts, corev1.VolumeMount{
-				Name:      storage.Name + "-vol",
+				Name:      StorageVolumeName(storage.Name),
 				MountPath: storage.MountPath,
 				SubPath:   storage.SubPath,
 				ReadOnly:  storage.ReadOnly,
@@ -2884,18 +2880,15 @@ func buildCustomStorageVolumeMounts(storages []agentv1alpha1.StorageSpec) []core
 
 // buildCustomStorageVolumes generates Pod Volumes for custom storage specs
 func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
-	if agent.Spec.Deployment == nil || len(agent.Spec.Deployment.Storages) == 0 {
-		return nil
-	}
 	useSts := useStatefulSet(agent)
 	var vols []corev1.Volume
-	for _, storage := range agent.Spec.Deployment.Storages {
+	for _, storage := range renderedStorages(agent) {
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}
 		claimName := storage.Name
 		vols = append(vols, corev1.Volume{
-			Name: storage.Name + "-vol",
+			Name: StorageVolumeName(storage.Name),
 			VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 					ClaimName: claimName,
@@ -6149,7 +6142,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		// mount at /tmp that the render is about to drop does not also take
 		// the tmp-scratch emptyDir with it.
 		extraVolumeMounts = stripVolumeMountsNamed(agent.Spec.Deployment.ExtraVolumeMounts, droppedVolumes)
-		storages = agent.Spec.Deployment.Storages
+		// Without the storages StorageDropped leaves out, whose volume is not
+		// rendered either (#9045).
+		storages = renderedStorages(agent)
 	}
 	// The fifth user-authored mount surface, and the one the A5 reservation
 	// missed. buildPodTemplateSpec strips the bus token out of sidecars,

@@ -839,6 +839,8 @@ class HealthyScan(ScanHarness):
         self.assertEqual(entry["summary"], {"healthy": len(self.roles), "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
         self.assertEqual(entry["reader"], "seeded-fleet-reader@kube-agents-evals-2.iam.gserviceaccount.com")
         self.assertNotIn("error", entry)
+        self.assertEqual(sorted(entry["steps_s"]), ["kubeconfigs", "mint", "state"], "each step that ran is timed")
+        self.assertLessEqual(sum(entry["steps_s"].values()), entry["duration_s"])
         self.assertEqual(doc["summary"], {"projects": 1, "checked": 1, "drifted_projects": 0, "absent_projects": 0, "healthy": len(self.roles), "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
         self.assertEqual(doc["previous"], {"scanned_at": None, "drifted": {}})
         self.assertEqual(err, "")
@@ -867,6 +869,7 @@ class HealthyScan(ScanHarness):
     def test_without_impersonation_the_reader_is_not_minted(self):
         doc, _ = self.scan(healthy_world(PROJECT), impersonate=False)
         self.assertIsNone(doc["projects"][PROJECT]["reader"])
+        self.assertEqual(sorted(doc["projects"][PROJECT]["steps_s"]), ["kubeconfigs", "state"])
         # The BigQuery read mints a token as the caller; none names a reader.
         self.assertFalse(any("--impersonate-service-account" in c for c in self.calls()))
         self.assertEqual(set(self.states(doc).values()), {"healthy"})
@@ -1192,6 +1195,8 @@ class NotChecked(ScanHarness):
         doc, _ = self.scan(healthy_world(PROJECT), timeout=2, STUB_LIST_SLEEP="10")
         self.assertEqual(set(self.states(doc).values()), {"not_checked"})
         self.assertEqual(doc["projects"][PROJECT]["error"], "hack/fleet-kubeconfigs.sh did not finish within 2s")
+        self.assertEqual(sorted(doc["projects"][PROJECT]["steps_s"]), ["kubeconfigs", "mint"], "the step that used the ceiling is named; the state check never ran")
+        self.assertGreaterEqual(doc["projects"][PROJECT]["steps_s"]["kubeconfigs"], 2)
 
     def test_a_runner_that_fails_is_not_checked_with_its_last_line(self):
         world = healthy_world(PROJECT)

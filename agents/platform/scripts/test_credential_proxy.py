@@ -4134,6 +4134,21 @@ class SlackRelayTest(unittest.TestCase):
                 headers={"x-oauth-scopes": "chat:write", "other": "ignored"},
             )
 
+    def test_download_refuses_a_url_that_names_an_ip_literal(self):
+        for url in (
+            "https://[::1%25.slack.com]/files-pri/T123-F1/x",
+            "https://[fe80::1%25x.slack.com]:8443/files-pri/T123-F1/x",
+            "https://[v1.slack.com]/files-pri/T123-F1/x",
+            "https://user@[v1.slack.com]/files-pri/T123-F1/x",
+            "https://[::1]/files-pri/T123-F1/x",
+            "https://files%25.slack.com/files-pri/T123-F1/x",
+        ):
+            with self.subTest(url=url):
+                with mock.patch.object(credential_proxy.urllib.request, "build_opener") as build_opener:
+                    with self.assertRaisesRegex(ValueError, "slack.com host"):
+                        self.relay().download("T123", url)
+                build_opener.assert_not_called()
+
     def relay(self):
         relay = SlackRelay.__new__(SlackRelay)
         relay.primary_client = self.FakeClient()
@@ -13763,6 +13778,19 @@ class TeamsSocketConnectTest(unittest.TestCase):
         )
         self.assertFalse(credential_proxy.is_trusted_teams_service_url("https://amer.botapi.skype.com/"))
 
+    def test_teams_service_url_that_names_an_ip_literal_is_refused(self):
+        self.assertTrue(credential_proxy.is_trusted_teams_service_url("https://smba.trafficmanager.net/teams/"))
+        self.assertTrue(credential_proxy.is_trusted_teams_service_url("https://europe.botframework.com/"))
+        for url in (
+            "https://[::1%25.botframework.com]/",
+            "https://[fe80::1%25x.botframework.com]:8443/teams/",
+            "https://[v1.botframework.com]/",
+            "https://[::1]/",
+            "https://amer%25.botframework.com/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(credential_proxy.is_trusted_teams_service_url(url))
+
     def test_teams_socket_replaces_goes_upstream_as_its_header(self):
         status, _, _, lines, opened = self._post({"geo": "apac", "replaces": self.CONNECTION_ID})
         self.assertEqual(HTTPStatus.OK, status)
@@ -13881,6 +13909,8 @@ class TeamsSocketConnectTest(unittest.TestCase):
             self._answer(url="https://[fe80::1%25x.service.signalr.net]/client/"),
             self._answer(url="https://[::1]/client/"),
             self._answer(url="https://[v1.service.signalr.net]/client/"),
+            # No bracket: only the refused-characters half of the check refuses it.
+            self._answer(url="https://amer%25.service.signalr.net/"),
             # accessToken
             no_token,
             self._answer(accessToken=""),
