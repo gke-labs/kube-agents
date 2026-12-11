@@ -701,9 +701,7 @@ var inlineScrubRules = []inlineScrubRule{
 	{"token-wrapped", scrubWrappedTokens},
 	{"auth-scheme-wrapped", scrubWrappedAuthSchemeCredentials},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
-	{"token-prefix", func(s string, sink secretSink) string {
-		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
-	}},
+	{"token-prefix", scrubPrefixedTokens},
 	{"auth-header-pair", func(s string, sink secretSink) string {
 		return redactSubmatchTo(authHeaderPairPattern, s, 1, nil, sink)
 	}},
@@ -1193,6 +1191,91 @@ func scrubInlineTo(s string, sink secretSink) string {
 		}
 	}
 	return s
+}
+
+// scrubPrefixedTokens redacts each match of inlineTokenValuePattern and
+// hands it to sink. A token's body may end in letters, so a credential key
+// glued straight onto a token ("<token>password=<value>") is read as part
+// of it (#9310). Where gluedKeyStart finds such a key, only the token
+// before the key is redacted and handed to sink; the key and its separator
+// stay in the text for the key-value rule, which then reads the value.
+func scrubPrefixedTokens(s string, sink secretSink) string {
+	ms := inlineTokenValuePattern.FindAllStringIndex(s, -1)
+	if ms == nil {
+		return s
+	}
+	var sb strings.Builder
+	last := 0
+	for _, m := range ms {
+		lo, hi := m[0], m[1]
+		if s[lo:hi] == Redacted {
+			continue
+		}
+		if k := gluedKeyStart(s, lo, hi); k > lo {
+			hi = k
+		}
+		sb.WriteString(s[last:lo])
+		sb.WriteString(Redacted)
+		sink.emit(s[lo:hi])
+		last = hi
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// gluedKeyStart returns where a credential key glued onto the end of the
+// token s[lo:hi] starts, or -1. It is one only when a separator and a
+// value follow the token (gluedKeySeparatorAt), the bytes from the start to
+// hi are a key inlineSecretKey accepts (read as the key-value rule reads
+// one: letters, digits, "_", "." and "-", trailing "_" trimmed), and the
+// token before the start is still a whole token by its own shape. The
+// rightmost such start is taken. At most markerGlueKeyWindow starts are
+// read, so a match costs time in proportion to its length.
+func gluedKeyStart(s string, lo, hi int) int {
+	if !gluedKeySeparatorAt(s, hi) {
+		return -1
+	}
+	for k := hi - 1; k > lo && k >= hi-markerGlueKeyWindow; k-- {
+		c := s[k]
+		if !(markerGlueWordByte(c) || c == '.' || c == '-') {
+			return -1
+		}
+		key := strings.TrimRight(s[k:hi], "_")
+		if key == "" || !inlineSecretKey(key) {
+			continue
+		}
+		if tok := s[lo:k]; inlineTokenValuePattern.FindString(tok) == tok {
+			return k
+		}
+	}
+	return -1
+}
+
+// gluedKeySeparatorAt says whether a key's separator and a value start at
+// s[i]: blanks (or a "*" or "_" left as text, as the key-value rule allows),
+// a "=" or ":", then a byte that is not a blank, a line break, "=" or ":".
+// Blanks may come between a ":" and the value, and between a "=" and the
+// value when blanks came before the "=" too. A "=" with nothing, a blank or
+// another "=" straight after it is not read as a separator, so a token
+// ending in a key-like word and base64 padding ("<body>key==") is redacted
+// whole.
+func gluedKeySeparatorAt(s string, i int) bool {
+	blankBefore := false
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '*' || s[i] == '_') {
+		blankBefore = blankBefore || s[i] == ' ' || s[i] == '\t'
+		i++
+	}
+	if i >= len(s) || s[i] != '=' && s[i] != ':' {
+		return false
+	}
+	sep := s[i]
+	i++
+	if sep == ':' || blankBefore {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+	return i < len(s) && strings.IndexByte(" \t\r\n=:", s[i]) < 0
 }
 
 // redactSubmatch replaces group of each match of re in s with the marker,
