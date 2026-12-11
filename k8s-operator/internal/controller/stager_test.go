@@ -243,11 +243,11 @@ func TestAFailedStagerIsReportedOnEachPluginItHolds(t *testing.T) {
 	}
 }
 
-// Staging failures are read from both shapes whatever the operator renders
-// now: a pod the previous operator rendered with the shell script, read by an
-// operator with the stager (the upgrade), and a pod rendered with the copier,
-// read by an operator that has lost its digest (a restart that couldn't read
-// its pod).
+// Staging failures are read from both shapes, whichever the operator renders
+// now: detection reads the pod's own init containers, never the operator's
+// stager setting, so a pod the previous operator rendered with the shell
+// script (the upgrade) and one rendered with the copier (read after a restart
+// that lost the digest, or a rollback) are both reported.
 func TestAStagingFailureIsReadFromEitherShape(t *testing.T) {
 	agent := podReadAgent()
 	plugin := &agentv1alpha1.AgentPlugin{
@@ -258,16 +258,12 @@ func TestAStagingFailureIsReadFromEitherShape(t *testing.T) {
 		Name:  buildPluginStagingContainerName(plugin.Name),
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
 	}
-	for name, tc := range map[string]struct {
-		container corev1.Container
-		stager    string
-	}{
-		"shell shape, operator with the stager":   {buildPluginStagingInitContainer("/opt/data", plugin, false), testStagerImage},
-		"copier shape, operator without a stager": {buildPluginStagingInitContainer("/opt/data", plugin, true), ""},
+	for name, container := range map[string]corev1.Container{
+		"shell shape":  buildPluginStagingInitContainer("/opt/data", plugin, false),
+		"copier shape": buildPluginStagingInitContainer("/opt/data", plugin, true),
 	} {
-		SetStagerImage(tc.stager)
 		pod := gatewayPodWaiting(agent, platformAgentContainerName, reasonPodInitializing)
-		pod.Spec.InitContainers = []corev1.Container{tc.container}
+		pod.Spec.InitContainers = []corev1.Container{container}
 		pod.Status.InitContainerStatuses = []corev1.ContainerStatus{failing}
 		r, _ := podReadRig(t, agent, pod)
 		failures, err := r.detectPluginFailures(context.Background(), agent, []*agentv1alpha1.AgentPlugin{plugin})
@@ -278,7 +274,6 @@ func TestAStagingFailureIsReadFromEitherShape(t *testing.T) {
 			t.Errorf("%s: failure %+v (reported %v), want StagingFailed", name, f, ok)
 		}
 	}
-	SetStagerImage("")
 }
 
 // A CR init container under the stager's name, or shaped like it on another
@@ -310,7 +305,7 @@ func TestACopierStagingFailureDoesNotBlameAShell(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent-gateway-xyz", Namespace: "test-ns", Labels: map[string]string{"app": "test-agent-gateway"}},
 		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{
 			Name:    "stage-custom-plugin",
-			Command: []string{profilepod.StagerMountPath + "/" + profilepod.StagerBinary, "plugin", "/home/hermes/plugins/custom"},
+			Command: []string{profilepod.StagerBinary, pluginStagerMode, "/home/hermes/plugins/custom"},
 		}}},
 		Status: corev1.PodStatus{
 			InitContainerStatuses: []corev1.ContainerStatus{{
@@ -335,5 +330,25 @@ func TestACopierStagingFailureDoesNotBlameAShell(t *testing.T) {
 	}
 	if got := formatStagingFailureMessage(127, "exec /bin/sh: no such file or directory", "img", true); !strings.Contains(got, "missing /bin/sh") {
 		t.Errorf("formatStagingFailureMessage with a shell: %q", got)
+	}
+}
+
+// The copier shape is the operator's only when it copies into that plugin's
+// own mount: a container under the staging name whose copier writes
+// elsewhere is not recognised as the operator's (#9327).
+func TestACopierStagingContainerIsRecognisedOnlyOnItsPluginsMount(t *testing.T) {
+	p := pluginVolumeTestPlugin("alpha", "agent")
+	mount := corev1.VolumeMount{Name: buildPluginVolumeName(p.Name), MountPath: "/home/hermes/plugins/alpha"}
+	c := corev1.Container{
+		Name:         buildPluginStagingContainerName(p.Name),
+		Command:      []string{profilepod.StagerBinary, pluginStagerMode, mount.MountPath},
+		VolumeMounts: []corev1.VolumeMount{mount},
+	}
+	if !isOperatorStagingContainer(c, p) {
+		t.Fatalf("the operator's copier shape %q was not recognised", c.Command)
+	}
+	c.Command = []string{profilepod.StagerBinary, pluginStagerMode, "/home/hermes/elsewhere"}
+	if isOperatorStagingContainer(c, p) {
+		t.Errorf("a copier writing to %q, not the plugin's mount, was recognised", c.Command[2])
 	}
 }

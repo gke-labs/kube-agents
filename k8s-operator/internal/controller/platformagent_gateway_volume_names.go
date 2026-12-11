@@ -68,12 +68,14 @@ var (
 		tmpScratchVolumeName,
 		credentialProxyTmpVolumeName,
 		eventWatcherAlertExcludeVolume,
-		// The stager's copier (#9327), rendered only while plugins are staged
-		// and the operator knows its own image digest; reserved always, as
-		// the name is the operator's either way.
-		profilepod.StagerName,
 	}
 	gatewaySingleContainerVolumeNames = []string{
+		// The stager's copier (#9327). It holds no credential, but it is
+		// rendered only while plugins are staged and the operator knows its
+		// own image digest, so a CR mount naming it would name a missing
+		// volume whenever it isn't, and the API server would refuse the pod.
+		// Refused and stripped like these, it never reaches a CR container.
+		profilepod.StagerName,
 		kubeAPITokenVolumeName,
 		eventWatcherKubeconfigVolumeName,
 		shellSandboxClientKeySecretVolume,
