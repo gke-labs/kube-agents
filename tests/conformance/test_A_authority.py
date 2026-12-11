@@ -2959,6 +2959,94 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             self.assertEqual([1], [row["number"] for row in entry["issues"]], "a row of another repository")
         self.assertNotIn("secret", json.dumps(answer))
 
+    def _proposal_listing(self, payload: dict, declared: tuple = ("acme/infra",)) -> tuple[list, list]:
+        """One `proposal-listing` request through the handler's own dispatch and
+        the real VcsBroker.proposal_listing, over a real ProposalListing: the
+        replies, and the repositories the stand-in forge was asked about.
+
+        The listing was refreshed while `acme/infra` and `acme/secret` were
+        both declared, so it keeps rows for both. The request is then served
+        with the managed list holding `declared` only.
+        """
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        asked: list = []
+
+        class Forge(cp.providers.Forge):
+            name = "standin"
+            hosts = ("forge.test",)
+            verbs = cp.providers.COLLABORATION_VERBS
+
+            def parse(self, url):
+                return "/".join(cp.providers.repo_segments(url, self.hosts))
+
+            def proposal_list(self, api, repo, query):
+                asked.append(repo)
+                row = {"number": 1, "author": "install", "source": "agent/fix", "sourceRepo": repo, "labels": [], "updated": "u"}
+                return {"proposals": [row], "count": 1, "truncated": False}
+
+        forge = Forge()
+        key = lambda repo: cp._repository_key(repo, forge)
+        managed = [frozenset(key(repo) for repo in ("acme/infra", "acme/secret"))]
+        with tempfile.TemporaryDirectory() as scratch:
+            broker = vb.VcsBroker(Path(scratch), git_runner=lambda *a, **k: None)
+            broker.registry.hosts["forge.test"] = forge
+            with mock.patch.object(cp, "managed_repositories", lambda: managed[0]), \
+                    mock.patch.object(cp, "project_repositories", lambda: frozenset()):
+                listing = cp.proposal_listing.ProposalListing(
+                    registry=broker.registry,
+                    transport_for=lambda forge, repo: types.SimpleNamespace(api=lambda *a, **k: None, whoami=lambda: "install"),
+                    managed_repositories=cp.sweep_repositories,
+                )
+                listing.run_pass()
+                self.assertEqual(["acme/infra", "acme/secret"], sorted(asked), "the stand-in listing was not refreshed")
+                del asked[:]
+                broker.proposal_listings = listing
+                managed[0] = frozenset(key(repo) for repo in declared)
+                body = json.dumps(payload).encode()
+                handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+                handler.principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL, pod="p", pod_uid="u")
+                handler.vcs = broker
+                handler.headers = email.message.Message()
+                handler.headers["Content-Length"] = str(len(body))
+                handler.rfile = io.BytesIO(body)
+                handler.max_request_bytes = 1 << 20
+                handler._session_slot = lambda role: contextlib.nullcontext()
+                handler._request_slot = lambda klass=None: contextlib.nullcontext()
+                handler._forge_job = contextlib.nullcontext
+                handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+                replies: list = []
+                handler._json = lambda status, payload: replies.append((int(status), payload))
+                handler._dispatch_vcs_post(vb.PROPOSAL_LISTING_VERB)
+        return replies, asked
+
+    def test_A3_the_proposal_listing_refuses_a_named_repository_that_is_not_declared(self) -> None:
+        # The verb answers from memory, and the broker still keeps rows for a
+        # repository the install declared once. Naming it is held to the
+        # managed list like any other read: the kept rows reach no caller.
+        replies, asked = self._proposal_listing({"repository": "forge.test/acme/secret"})
+        self.assertEqual(403, replies[0][0], replies)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+        self.assertNotIn("proposals", json.dumps(replies[0][1]))
+        # The control: the declared repository is answered, from memory.
+        replies, asked = self._proposal_listing({"repository": "forge.test/acme/infra"})
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(["listed"], [entry["state"] for entry in replies[0][1]["repositories"]])
+        self.assertEqual([], asked, "answering the kept listing called the forge")
+
+    def test_A3_the_proposal_listing_with_no_repository_answers_only_declared_repositories(self) -> None:
+        # The no-repository form skips the route's per-repository gate, so the
+        # verb itself must name the managed list's repositories and no other,
+        # whatever the broker still keeps.
+        replies, asked = self._proposal_listing({})
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(
+            [h.credential_proxy._repository_key("acme/infra", types.SimpleNamespace(name="standin", hosts=("forge.test",)))],
+            [entry["repository"] for entry in replies[0][1]["repositories"]],
+        )
+        self.assertNotIn("secret", json.dumps(replies[0][1]))
+        self.assertEqual([], asked, "answering the kept listing called the forge")
+
     def test_A3_only_a_profile_learns_the_managed_list_from_identity(self) -> None:
         # #6389: a profile task that names no repository may ask `identity` with
         # none and learn the managed repositories' names, the list every profile

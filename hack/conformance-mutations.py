@@ -675,6 +675,24 @@ MUTATIONS: list[Mutation] = [
         "the name each was asked under, so an entry for another repository is handed to a caller",
     ),
     Mutation(
+        "A3-proposal-listing-skips-the-managed-list-when-named",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB and not payload.get(vcs_broker.PROPOSAL_LISTING_REPOSITORY_FIELD)\n',
+         '                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB\n'),
+        "test_A3_the_proposal_listing_refuses_a_named_repository_that_is_not_declared",
+        "treat the kept listing as memory the broker may always answer from, named "
+        "repository or not, so rows kept for a repository no longer declared are served",
+    ),
+    Mutation(
+        "A3-proposal-listing-answers-every-kept-repository",
+        "agents/platform/scripts/proposal_listing.py",
+        ('        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in managed:\n',
+         '        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in sorted(self._entries):\n'),
+        "test_A3_the_proposal_listing_with_no_repository_answers_only_declared_repositories",
+        "answer every repository the broker keeps a listing for, not the managed "
+        "list read now, so a repository taken off the list is still served until its next refresh",
+    ),
+    Mutation(
         "A3-profile-write-needs-no-permit-gate",
         "agents/platform/scripts/credential_proxy.py",
         ('    if ungated:\n        raise ValueError(\n',
@@ -715,8 +733,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-capabilities-skips-the-managed-list",
         "agents/platform/scripts/credential_proxy.py",
-        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch\n',
-         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None and not batch\n'),
+        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch and not every_managed\n',
+         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None and not batch and not every_managed\n'),
         "test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list",
         "decide the resolve from the ungated set alone again, as the dispatch "
         "did before, since capabilities spends no credential -- with the verb "
