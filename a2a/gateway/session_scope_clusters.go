@@ -118,7 +118,9 @@ func (g *Gateway) sessionChildAccepted(card lib.AgentCard, target clusterTarget,
 		}
 	}
 	params[paramProject], params[paramLocation], params[paramCluster] = target.Project, target.Location, target.Cluster
-	route, err := g.profileRouteWith(card.Name, params, tier, lib.SubmitKindChild, false)
+	// A probe of where a child would route, not a route: no author rides on
+	// it, and no route rule reads one (routeAuthors).
+	route, err := g.profileRouteWith(card.Name, params, tier, lib.SubmitKindChild, false, routeAuthors{})
 	if err != nil {
 		return false
 	}

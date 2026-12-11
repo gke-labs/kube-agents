@@ -50,7 +50,7 @@ func TestASessionTurnsScopeClustersAreTheScheduledRunsPage(t *testing.T) {
 	// Each cluster on it is one a session's delegation resolves a route for.
 	for _, c := range got.Clusters {
 		params := map[string]string{paramProject: c.Project, paramLocation: c.Location, paramCluster: c.Cluster}
-		if _, err := tr.g.profileRouteWith("cluster", params, "read", lib.SubmitKindChild, true); err != nil {
+		if _, err := tr.g.profileRouteWith("cluster", params, "read", lib.SubmitKindChild, true, routeAuthors{}); err != nil {
 			t.Errorf("%+v is on the page but its route is refused: %v", c, err)
 		}
 	}
