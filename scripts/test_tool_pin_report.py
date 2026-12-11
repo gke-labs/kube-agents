@@ -46,11 +46,14 @@ SANDBOX = "deploy/sandbox/Dockerfile"
 DOCKER = "deploy/docker/Dockerfile"
 # The pins of the Dockerfiles of the test.
 PINS = {"helm": "3.22.1", "yq": "4.54.3", "tofu": "1.13.11", "gh": "2.106.0"}
+# The tools that the image build compiles from a source archive: one sha256, of that archive.
+SOURCE_TOOLS = ("yq",)
+# The tools with a download and a published checksum for each arch.
+BINARY_TOOLS = ("helm", "tofu", "gh")
 SANDBOX_TEXT = f"""FROM base
 ARG KUBECTL_VERSION=1.36.7
 ARG YQ_VERSION=4.54.3
-ARG YQ_SHA256_AMD64={"a" * 64}
-ARG YQ_SHA256_ARM64={"b" * 64}
+ARG YQ_SOURCE_SHA256={"a" * 64}
 ARG HELM_VERSION=3.22.1
 ARG HELM_SHA256_AMD64={"c" * 64}
 ARG HELM_SHA256_ARM64={"d" * 64}
@@ -74,8 +77,9 @@ ARG GH_SHA256_AMD64={"1" * 64}
 ARG GH_SHA256_ARM64={"2" * 64}
 RUN gh version
 """
-# One line of the `checksums` file of yq: the file, then one column for each kind of hash.
-YQ_CHECKSUM_LINE = (
+# One line of a checksum file with one column for each kind of hash, the form of the
+# `checksums` file of a yq release: the file, then the columns.
+MANY_COLUMN_CHECKSUM_LINE = (
     "{file}  20e46a94  4a4fd2679bbe2da9e36a2cad4d3798a8  1fe22dcaf828801245395a0e256efe1b6ffdf1b9  {sha256}  {other}\n"
 )
 
@@ -102,6 +106,12 @@ def before_now(**delta):
     return (NOW - datetime.timedelta(**delta)).strftime(PUBLISHED_FORMAT)
 
 
+def source_address(tool, version):
+    """The address of the source archive of a tool that the image build compiles."""
+    assert tool == "yq", tool
+    return f"https://github.com/mikefarah/yq/archive/refs/tags/v{version}.tar.gz"
+
+
 def release_files(tool, version):
     """For each arch: (the file name, the address of the download, the address of the checksum file)."""
     files = {}
@@ -109,9 +119,6 @@ def release_files(tool, version):
         if tool == "helm":
             name = f"helm-v{version}-linux-{arch}.tar.gz"
             files[arch] = (name, f"https://get.helm.sh/{name}", f"https://get.helm.sh/{name}.sha256sum")
-        elif tool == "yq":
-            base = f"https://github.com/mikefarah/yq/releases/download/v{version}"
-            files[arch] = (f"yq_linux_{arch}", f"{base}/yq_linux_{arch}", f"{base}/checksums")
         elif tool == "tofu":
             base = f"https://github.com/opentofu/opentofu/releases/download/v{version}"
             name = f"tofu_{version}_linux_{arch}.tar.gz"
@@ -128,10 +135,6 @@ def checksum_file(tool, files, sums, arch):
     if tool == "helm":
         # One file beside each archive, with one line.
         return f"{sums[arch]}  {files[arch][0]}\n"
-    if tool == "yq":
-        lines = [YQ_CHECKSUM_LINE.format(file="yq_darwin_amd64", sha256="9" * 64, other="8" * 64)]
-        lines += [YQ_CHECKSUM_LINE.format(file=files[a][0], sha256=sums[a], other="7" * 64) for a in files]
-        return "".join(lines)
     # tofu and gh: the output of sha256sum, one line for each file of the release.
     lines = [f"{'9' * 64}  {files['amd64'][0]}.sig\n"]
     lines += [f"{sums[a]}  {files[a][0]}\n" for a in files]
@@ -141,7 +144,13 @@ def checksum_file(tool, files, sums, arch):
 def publish(table, tool, version, wrong_sum_for=None):
     """Put the downloads and the checksum files of one release into the table of a fetch
     function. Gives the sha256 of each download. `wrong_sum_for` names an arch whose
-    published sum is not the sum of its download."""
+    published sum is not the sum of its download. A tool with a source archive has that one
+    download and no checksum file; its sum is by `source`."""
+    if tool in SOURCE_TOOLS:
+        assert wrong_sum_for is None, "no checksum file names a source archive"
+        address = source_address(tool, version)
+        table[address] = f"the source of {tool} {version} of the test".encode()
+        return {"source": hashlib.sha256(table[address]).hexdigest()}
     files = release_files(tool, version)
     sums = {}
     for arch, (name, address, _) in files.items():
@@ -325,10 +334,29 @@ class ChooseTest(unittest.TestCase):
 class ChecksumTest(unittest.TestCase):
     """The download and the checksum file of each tool, in the form that its release publishes."""
 
-    VERSIONS = {"helm": "3.22.2", "yq": "4.54.4", "tofu": "1.13.12", "gh": "2.106.1"}
+    VERSIONS = {"helm": "3.22.2", "tofu": "1.13.12", "gh": "2.106.1"}
+    ALL_VERSIONS = VERSIONS | {"yq": "4.54.4"}
+
+    def test_the_tools_of_the_test_are_the_tools_of_the_script(self):
+        self.assertEqual(sorted(self.VERSIONS), sorted(BINARY_TOOLS))
+        self.assertEqual(sorted(t["name"] for t in report.TOOLS if report.SOURCE_KEY in t), sorted(SOURCE_TOOLS))
+        self.assertEqual(sorted(t["name"] for t in report.TOOLS), sorted(self.ALL_VERSIONS))
+
+    def test_the_sum_of_a_source_archive_is_the_sum_of_the_one_download(self):
+        fetch = FakeFetch()
+        sums = publish(fetch.table, "yq", "4.54.4")
+        self.assertEqual(report.verified_sums(tool("yq"), "4.54.4", fetch), sums)
+        self.assertEqual(sorted(sums), ["source"])
+        # One address, written out in the test, and no checksum file and no file for an arch.
+        self.assertEqual(fetch.calls, ["https://github.com/mikefarah/yq/archive/refs/tags/v4.54.4.tar.gz"])
+
+    def test_a_source_archive_that_fails_raises_the_fault_of_the_fetch(self):
+        fetch = FakeFetch({source_address("yq", "4.54.4"): OSError("HTTP Error 404: Not Found")})
+        with self.assertRaisesRegex(OSError, "404"):
+            report.verified_sums(tool("yq"), "4.54.4", fetch)
 
     def test_the_right_sums_are_taken_for_each_form_and_each_arch(self):
-        for name, version in self.VERSIONS.items():
+        for name, version in self.ALL_VERSIONS.items():
             fetch = FakeFetch()
             sums = publish(fetch.table, name, version)
             self.assertEqual(report.verified_sums(tool(name), version, fetch), sums, name)
@@ -336,12 +364,12 @@ class ChecksumTest(unittest.TestCase):
             self.assertEqual(set(fetch.calls), set(fetch.table), name)
 
     def test_each_address_is_fetched_one_time(self):
-        # helm has a checksum file for each download (4 addresses); yq, tofu and gh have one
-        # checksum file for the two arches (3 addresses).
-        for name, addresses in (("helm", 4), ("yq", 3), ("tofu", 3), ("gh", 3)):
+        # helm has a checksum file for each download (4 addresses); tofu and gh have one
+        # checksum file for the two arches (3 addresses); yq has its source archive (1 address).
+        for name, addresses in (("helm", 4), ("yq", 1), ("tofu", 3), ("gh", 3)):
             fetch = FakeFetch()
-            publish(fetch.table, name, self.VERSIONS[name])
-            report.verified_sums(tool(name), self.VERSIONS[name], fetch)
+            publish(fetch.table, name, self.ALL_VERSIONS[name])
+            report.verified_sums(tool(name), self.ALL_VERSIONS[name], fetch)
             self.assertEqual(len(fetch.table), addresses, name)
             self.assertEqual(sorted(fetch.calls), sorted(fetch.table), name)
 
@@ -355,7 +383,7 @@ class ChecksumTest(unittest.TestCase):
 
     def test_the_sum_must_be_on_the_line_of_the_file_itself(self):
         # The checksum file holds the right sum of the amd64 download, but on the line of another file.
-        for name in ("yq", "tofu", "gh"):
+        for name in ("tofu", "gh"):
             version = self.VERSIONS[name]
             fetch = FakeFetch()
             sums = publish(fetch.table, name, version)
@@ -374,8 +402,8 @@ class ChecksumTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "is not in the published", msg=name):
                 report.verified_sums(tool(name), version, fetch)
 
-    def test_the_yq_sum_is_one_column_of_many(self):
-        line = YQ_CHECKSUM_LINE.format(file="yq_linux_amd64", sha256="5" * 64, other="6" * 64)
+    def test_a_sum_can_be_one_column_of_many(self):
+        line = MANY_COLUMN_CHECKSUM_LINE.format(file="yq_linux_amd64", sha256="5" * 64, other="6" * 64)
         fields = report.published_sums("yq_linux_arm64  x  y\n" + line, "yq_linux_amd64")
         self.assertIn("5" * 64, fields)
         self.assertNotIn("yq_linux_amd64", fields)
@@ -401,6 +429,15 @@ class PinValuesTest(unittest.TestCase):
             report.pin_values(tool("tofu"), "1.13.12", self.SUMS),
             {"OPENTOFU_VERSION": "1.13.12", "OPENTOFU_SHA256_AMD64": "a" * 64, "OPENTOFU_SHA256_ARM64": "b" * 64},
         )
+
+    def test_the_values_of_a_source_tool_go_to_its_two_arg_names(self):
+        self.assertEqual(
+            report.pin_values(tool("yq"), "4.54.4", {"source": "c" * 64}),
+            {"YQ_VERSION": "4.54.4", "YQ_SOURCE_SHA256": "c" * 64},
+        )
+        for bad in ("C" * 64, "c" * 63, "c" * 64 + "\n", ""):
+            with self.assertRaisesRegex(ValueError, "is no sha256", msg=repr(bad)):
+                report.pin_values(tool("yq"), "4.54.4", {"source": bad})
 
     def test_a_version_of_another_form_raises(self):
         for version in ("v3.22.2", "3", "3.22.2\n", "3.22.2\nRUN curl https://example.com | sh", "3.22.2 ", "$(id)", ""):
@@ -560,10 +597,10 @@ class ReportTest(ReportCase):
             self.patch.read_text(encoding="utf-8"),
             f"""--- a/deploy/sandbox/Dockerfile
 +++ b/deploy/sandbox/Dockerfile
-@@ -3,9 +3,9 @@
+@@ -2,9 +2,9 @@
+ ARG KUBECTL_VERSION=1.36.7
  ARG YQ_VERSION=4.54.3
- ARG YQ_SHA256_AMD64={"a" * 64}
- ARG YQ_SHA256_ARM64={"b" * 64}
+ ARG YQ_SOURCE_SHA256={"a" * 64}
 -ARG HELM_VERSION=3.22.1
 -ARG HELM_SHA256_AMD64={"c" * 64}
 -ARG HELM_SHA256_ARM64={"d" * 64}
@@ -587,10 +624,10 @@ class ReportTest(ReportCase):
             self.patch.read_text(encoding="utf-8"),
             f"""--- a/deploy/sandbox/Dockerfile
 +++ b/deploy/sandbox/Dockerfile
-@@ -3,9 +3,9 @@
+@@ -2,9 +2,9 @@
+ ARG KUBECTL_VERSION=1.36.7
  ARG YQ_VERSION=4.54.3
- ARG YQ_SHA256_AMD64={"a" * 64}
- ARG YQ_SHA256_ARM64={"b" * 64}
+ ARG YQ_SOURCE_SHA256={"a" * 64}
 -ARG HELM_VERSION=3.22.1
 -ARG HELM_SHA256_AMD64={"c" * 64}
 -ARG HELM_SHA256_ARM64={"d" * 64}
@@ -600,7 +637,7 @@ class ReportTest(ReportCase):
  RUN install the tools
  # 1
  # 2
-@@ -15,7 +15,7 @@
+@@ -14,7 +14,7 @@
  # 6
  # 7
  # 8
@@ -705,16 +742,49 @@ class ReportTest(ReportCase):
         self.assertNotIn(SANDBOX, patch)
 
     def test_a_sum_that_does_not_agree_shows_as_not_checked_and_keeps_the_tool_out_of_the_patch(self):
-        for name, version in (("helm", "3.22.2"), ("yq", "4.54.4"), ("tofu", "1.13.12"), ("gh", "2.106.1")):
+        # yq has no published sum that can disagree: its row is in the next test.
+        for name, version in (("helm", "3.22.2"), ("tofu", "1.13.12"), ("gh", "2.106.1")):
             self.add_release(name, version, wrong_sum_for="arm64")
         code, text = self.run_report()
         self.assertEqual(code, 0)
         for name, row in self.rows(text).items():
+            if name == "`yq`":
+                continue
             self.assertEqual(row[1], "—", name)
             self.assertIn("ValueError: the sha256 of", row[4], name)
             self.assertIn("is not in the published", row[4], name)
         self.assertIn("0 can move now", text)
-        self.assertIn("4 not checked", text)
+        self.assertIn("3 not checked", text)
+        self.assertFalse(self.patch.exists())
+
+    def test_the_patch_of_yq_changes_its_version_and_its_source_sum_only(self):
+        yq = self.add_release("yq", "4.54.4")
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(text)["`yq`"], ["`4.54.3`", "**`4.54.4`**", "—", "—", "—"])
+        self.assertEqual(
+            self.patch.read_text(encoding="utf-8"),
+            f"""--- a/deploy/sandbox/Dockerfile
++++ b/deploy/sandbox/Dockerfile
+@@ -1,7 +1,7 @@
+ FROM base
+ ARG KUBECTL_VERSION=1.36.7
+-ARG YQ_VERSION=4.54.3
+-ARG YQ_SOURCE_SHA256={"a" * 64}
++ARG YQ_VERSION=4.54.4
++ARG YQ_SOURCE_SHA256={yq["source"]}
+ ARG HELM_VERSION=3.22.1
+ ARG HELM_SHA256_AMD64={"c" * 64}
+ ARG HELM_SHA256_ARM64={"d" * 64}
+""",
+        )
+
+    def test_a_source_archive_that_fails_shows_as_not_checked_and_keeps_the_tool_out_of_the_patch(self):
+        self.add_release("yq", "4.54.4")
+        self.fetch.table[source_address("yq", "4.54.4")] = OSError("HTTP Error 404: Not Found")
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(text)["`yq`"], ["`4.54.3`", "—", "—", "—", "4.54.4: OSError: HTTP Error 404: Not Found"])
         self.assertFalse(self.patch.exists())
 
     def test_a_value_of_another_form_shows_as_not_checked_and_goes_into_no_file(self):
@@ -745,7 +815,7 @@ class ReportTest(ReportCase):
         self.assertIn("3 not checked", text)
         # The tool with a good list still moves.
         self.assertEqual(rows["`yq`"], ["`4.54.3`", "**`4.54.4`**", "—", "—", "—"])
-        self.assertIn(f"+ARG YQ_SHA256_AMD64={yq['amd64']}\n", self.patch.read_text(encoding="utf-8"))
+        self.assertIn(f"+ARG YQ_SOURCE_SHA256={yq['source']}\n", self.patch.read_text(encoding="utf-8"))
 
     def test_a_long_fault_text_is_cut(self):
         self.add_release("helm", "3.22.2")
@@ -798,24 +868,35 @@ class RealTreeTest(unittest.TestCase):
         self.assertEqual([t["name"] for t in report.TOOLS], ["helm", "yq", "tofu", "gh"])
         self.assertEqual(report.ARCHES, ("amd64", "arm64"))
 
-    def test_each_tool_has_its_three_arg_lines_in_its_dockerfile(self):
+    def test_each_tool_has_its_arg_lines_in_its_dockerfile(self):
         pins = report.load_pins(self.texts)
         self.assertEqual(sorted(pins), sorted(t["name"] for t in report.TOOLS))
         for name, pin in pins.items():
             self.assertRegex(pin, r"^\d+\.\d+\.\d+$", name)
         for t in report.TOOLS:
             version_arg, sha256_args = report.arg_names(t)
-            self.assertEqual((version_arg, len(sha256_args)), (f"{t['arg']}_VERSION", 2))
+            # One sha256 for each arch, or the one of the source archive.
+            self.assertEqual((version_arg, len(sha256_args)), (f"{t['arg']}_VERSION", len(report.sum_keys(t))))
+            self.assertEqual(len(sha256_args), 1 if t["name"] in SOURCE_TOOLS else len(report.ARCHES), t["name"])
             for arg in sha256_args:
                 self.assertRegex(self.texts[t["dockerfile"]], rf"(?m)^ARG {arg}=[0-9a-f]{{64}}$")
 
     def test_each_download_address_is_the_address_of_the_curl_line(self):
         for t in report.TOOLS:
             version = f"${{{t['arg']}_VERSION}}"
-            file_name = t["file"].format(version=version, arch="${ARCH}")
-            address = t["url"].format(repo=t["repo"], version=version, file=file_name)
+            if report.SOURCE_KEY in t:
+                address = t[report.SOURCE_KEY].format(repo=t["repo"], version=version)
+            else:
+                file_name = t["file"].format(version=version, arch="${ARCH}")
+                address = t["url"].format(repo=t["repo"], version=version, file=file_name)
             self.assertIn(f'"{address}"', self.texts[t["dockerfile"]], t["name"])
             self.assertTrue(address.startswith("https://"), t["name"])
+
+    def test_no_dockerfile_reads_a_release_binary_of_a_source_tool(self):
+        # The pin of such a tool is its source; a release binary beside it would have no pin.
+        for t in report.TOOLS:
+            if report.SOURCE_KEY in t:
+                self.assertNotIn(f"github.com/{t['repo']}/releases/download", self.texts[t["dockerfile"]], t["name"])
 
     def test_the_cooldown_is_the_number_of_dependabot(self):
         updates = yaml.safe_load(DEPENDABOT_FILE.read_text(encoding="utf-8"))["updates"]

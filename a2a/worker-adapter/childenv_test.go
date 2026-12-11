@@ -221,6 +221,7 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"NVIDIA_REQUIRE_CUDA": "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",
 	"GO_LICENSES_BIN":     "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
 	"LICENSE_FILE":        "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
+	"NOTICES_FOR":         "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
 }
 
 var (
