@@ -2856,6 +2856,10 @@ profiles:
     lifecycle:
       activeDeadlineSeconds: 3000
       ttlSecondsAfterFinished: 600
+    # One at a time, on purpose. The real limit is the install's: unattended
+    # runs share the dispatcher slots its reserves leave (2 at the default
+    # ceiling), with fleet-audit's schedules among them. More here would let
+    # helper scripts fill those slots and starve fleet-audit's runs.
     concurrency: 1
     resources:
       requests:
