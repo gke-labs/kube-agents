@@ -1,0 +1,198 @@
+"""Which release a Validated Capabilities lane build grades, and whether a Sunday build skips.
+
+Saturday's build grades the newest GA release. Sunday's build is its backup: it grades the
+release Saturday graded, even when a newer GA was cut overnight, and it skips when a Saturday
+build of that release reached a full verdict, red or green. Any other day (a Rerun) grades the
+newest GA.
+
+Run:
+  python3 -m unittest discover -s tests -p 'test_validated_capabilities_release.py' -v
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "hack" / "validated_capabilities_release.py"
+
+LOGS_ROOT = "gs://example-logs/logs"
+JOB = "ci-kube-agents-validated-capabilities-3"
+OLD_GA = "v0.56.0"
+NEW_GA = "v0.57.0"
+SUNDAY = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
+SATURDAY_AFTERNOON = datetime(2026, 12, 12, 14, 0, tzinfo=timezone.utc)
+SATURDAY_LAST_SECOND = datetime(2026, 12, 12, 23, 59, 59, tzinfo=timezone.utc)
+SUNDAY_MIDNIGHT = datetime(2026, 12, 13, 0, 0, tzinfo=timezone.utc)
+LAST_SATURDAY = datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc)
+FRIDAY = datetime(2026, 12, 11, 14, 0, tzinfo=timezone.utc)
+SUNDAY_BUILD = "9000"
+FULL_RED = {"outcome": "failed"}
+FULL_GREEN = {"outcome": "passed"}
+PARTIAL = {"outcome": "failed", "partial": True}
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("validated_capabilities_release", SCRIPT)
+    if spec is None or not SCRIPT.exists():
+        raise AssertionError(f"{SCRIPT.relative_to(REPO_ROOT)} does not exist")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Bucket:
+    """This job's builds in the logs bucket, read the way gsutil ls and cat return them."""
+
+    def __init__(self):
+        self.objects: dict[str, str] = {}
+        self.reads = 0
+
+    def build(self, build, *, started=None, release=None, verdict=None, job=JOB, raw=None):
+        root = f"{LOGS_ROOT}/{job}/{build}"
+        if started is not None:
+            stamp = started if isinstance(started, str) else str(int(started.timestamp()))
+            self.objects[f"{root}/started.json"] = stamp if isinstance(started, str) else json.dumps({"timestamp": int(stamp)})
+        if release is not None:
+            self.objects[f"{root}/artifacts/release-under-test.json"] = json.dumps({"release": release, "commit": "abc"})
+        if verdict is not None:
+            self.objects[f"{root}/artifacts/eval-verdict.json"] = json.dumps(verdict)
+        for name, text in (raw or {}).items():
+            self.objects[f"{root}/{name}"] = text
+        return self
+
+    def ls(self, prefix):
+        self.reads += 1
+        prefix = prefix.rstrip("/") + "/"
+        children = {prefix + key[len(prefix):].split("/", 1)[0] + "/" for key in self.objects if key.startswith(prefix)}
+        return sorted(children)
+
+    def cat(self, url):
+        self.reads += 1
+        return self.objects.get(url)
+
+
+class DecideTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load()
+
+    def decide(self, bucket, now=SUNDAY, newest=NEW_GA, build=SUNDAY_BUILD):
+        return tuple(self.mod.decide(newest, JOB, build, now, logs_root=LOGS_ROOT, ls=bucket.ls, cat=bucket.cat))
+
+    def test_a_weekday_rerun_grades_the_newest_ga_without_reading_the_bucket(self):
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN)
+        self.assertEqual(self.decide(bucket, now=FRIDAY), ("grade", NEW_GA))
+        self.assertEqual(bucket.reads, 0)
+
+    def test_saturday_grades_the_newest_ga(self):
+        bucket = Bucket().build("7000", started=LAST_SATURDAY, release=OLD_GA, verdict=FULL_GREEN)
+        self.assertEqual(self.decide(bucket, now=SATURDAY_AFTERNOON), ("grade", NEW_GA))
+
+    def test_sunday_after_a_new_ga_grades_saturdays_release_when_saturday_was_cut(self):
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=PARTIAL)
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_sunday_after_a_new_ga_grades_saturdays_release_when_saturday_died_before_its_verdict(self):
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA)
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_sunday_after_a_new_ga_skips_when_saturday_reached_a_verdict(self):
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN)
+        self.assertEqual(self.decide(bucket), ("skip", OLD_GA, "8000"))
+
+    def test_a_full_red_verdict_on_saturday_skips_sunday(self):
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=NEW_GA, verdict=FULL_RED)
+        self.assertEqual(self.decide(bucket), ("skip", NEW_GA, "8000"))
+
+    def test_no_saturday_build_grades_the_newest_ga(self):
+        bucket = Bucket().build("7000", started=LAST_SATURDAY, release=OLD_GA, verdict=FULL_GREEN)
+        self.assertEqual(self.decide(bucket), ("grade", NEW_GA))
+        self.assertEqual(self.decide(Bucket()), ("grade", NEW_GA), "an empty bucket")
+
+    def test_a_saturday_build_that_never_wrote_its_release_falls_back_to_the_newest_ga(self):
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON)
+        self.assertEqual(self.decide(bucket), ("grade", NEW_GA))
+
+    def test_saturday_is_the_previous_utc_date_to_the_second(self):
+        bucket = Bucket().build("8000", started=SATURDAY_LAST_SECOND, release=OLD_GA, verdict=FULL_GREEN)
+        self.assertEqual(self.decide(bucket), ("skip", OLD_GA, "8000"))
+        bucket = Bucket().build("8001", started=SUNDAY_MIDNIGHT, release=OLD_GA, verdict=FULL_GREEN)
+        self.assertEqual(self.decide(bucket), ("grade", NEW_GA), "a build started on Sunday is not Saturday's")
+
+    def test_the_latest_started_saturday_build_names_the_release(self):
+        later = SATURDAY_AFTERNOON.replace(hour=20)
+        bucket = (
+            Bucket()
+            .build("8000", started=SATURDAY_AFTERNOON, release="v0.55.0", verdict=PARTIAL)
+            .build("8001", started=later, release=OLD_GA, verdict=PARTIAL)
+        )
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_any_saturday_build_of_saturdays_release_with_a_full_verdict_skips(self):
+        later = SATURDAY_AFTERNOON.replace(hour=20)
+        bucket = (
+            Bucket()
+            .build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_RED)
+            .build("8001", started=later, release=OLD_GA, verdict=PARTIAL)
+        )
+        self.assertEqual(self.decide(bucket), ("skip", OLD_GA, "8000"))
+
+    def test_a_full_verdict_on_another_release_does_not_skip(self):
+        later = SATURDAY_AFTERNOON.replace(hour=20)
+        bucket = (
+            Bucket()
+            .build("8000", started=SATURDAY_AFTERNOON, release="v0.55.0", verdict=FULL_GREEN)
+            .build("8001", started=later, release=OLD_GA, verdict=PARTIAL)
+        )
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_this_build_is_never_its_own_saturday(self):
+        bucket = Bucket().build(SUNDAY_BUILD, started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN)
+        self.assertEqual(self.decide(bucket), ("grade", NEW_GA))
+
+    def test_another_jobs_builds_are_not_read(self):
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN, job="ci-kube-agents-validated-capabilities-1")
+        self.assertEqual(self.decide(bucket), ("grade", NEW_GA))
+
+    def test_unreadable_files_count_as_absent(self):
+        cases = {
+            "garbled started.json": Bucket().build("8000", release=OLD_GA, verdict=FULL_GREEN, raw={"started.json": "{not json"}),
+            "non-numeric timestamp": Bucket().build("8000", release=OLD_GA, verdict=FULL_GREEN, raw={"started.json": json.dumps({"timestamp": "soon"})}),
+        }
+        for name, bucket in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.decide(bucket), ("grade", NEW_GA))
+        verdicts = {
+            "garbled verdict": "{not json",
+            "verdict not an object": json.dumps([FULL_GREEN]),
+            "partial as true": json.dumps(PARTIAL),
+        }
+        for name, text in verdicts.items():
+            with self.subTest(name):
+                bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, raw={"artifacts/eval-verdict.json": text})
+                self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+        with self.subTest("garbled release"):
+            bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, verdict=FULL_GREEN, raw={"artifacts/release-under-test.json": "{not json"})
+            self.assertEqual(self.decide(bucket), ("grade", NEW_GA))
+
+
+class CliTest(unittest.TestCase):
+    def test_a_weekday_prints_grade_and_the_newest_ga(self):
+        # A weekday reads nothing, so the CLI runs here without gsutil.
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--newest-ga", NEW_GA, "--job", JOB, "--build", SUNDAY_BUILD, "--now", str(int(FRIDAY.timestamp()))],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines(), [f"grade {NEW_GA}"])
+
+
+if __name__ == "__main__":
+    unittest.main()
