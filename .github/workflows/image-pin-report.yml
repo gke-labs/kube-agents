@@ -115,8 +115,9 @@ jobs:
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
     # A backstop. A run takes some minutes: the release lists and, for each pin
-    # that can move, the release file and the checksum file of each arch. A
-    # read that fails shows as "not checked" in the report. A host that hangs
+    # that can move, the release file and the checksum file of each arch (for
+    # yq, the source archive of the tag). A read that fails shows as "not
+    # checked" in the report. A host that hangs
     # on many reads ends the job here, and that run is red.
     timeout-minutes: 30
     permissions:

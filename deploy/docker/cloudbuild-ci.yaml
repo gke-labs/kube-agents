@@ -141,8 +141,9 @@ steps:
   # context is the repository root rather than deploy/sandbox because it ships
   # the same credential-proxy client and PATH script the agent image does (the
   # root Makefile's docker-build-sandbox says why copying them would let the
-  # two drift). No cache ref: the base is a python image and the build is
-  # short enough that a cold one costs less than maintaining the ref.
+  # two drift). No cache ref: the base is a python image, the one Go build is
+  # yq's, and the build is short enough that a cold one costs less than
+  # maintaining the ref.
   - id: sandbox
     name: "gcr.io/cloud-builders/docker"
     waitFor: ["-"]
@@ -158,6 +159,8 @@ steps:
       - "deploy/sandbox/Dockerfile"
       - "--build-arg"
       - "PYTHON_IMAGE=$_DOCKER_HUB_MIRROR/library/python"
+      - "--build-arg"
+      - "GOLANG_IMAGE=$_DOCKER_HUB_MIRROR/library/golang"
       - "."
 
   # k8s-operator/Dockerfile shares no stage with the agent images, so it starts

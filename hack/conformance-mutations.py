@@ -65,6 +65,34 @@ class Mutation:
 MUTATIONS: list[Mutation] = [
     # ---- A. Authority ---------------------------------------------------
     Mutation(
+        "A3-schedule-runners-wildcard-in-a-chart-role",
+        "charts/kube-agents/templates/platform-agent-cr-cleanup.yaml",
+        ('    resources: ["platformagents", "agentprofiles"]\n', '    resources: ["*"]\n'),
+        "test_A3_only_the_operator_may_write_a_namespaces_schedule_runners",
+        "let the uninstall hook delete every kube-agents kind it finds, rather "
+        "than list each one -- the wildcard also hands it writes on the "
+        "run-now exemption list",
+    ),
+    Mutation(
+        "A3-schedule-runners-name-the-model-pods-account",
+        "k8s-operator/internal/controller/schedule_runners.go",
+        ("agent.Namespace, a2aGatewayName(agent))", "agent.Namespace, gatewayServiceAccountName(agent))"),
+        "test_A3_the_list_names_the_a2a_gateways_account_never_the_model_pods",
+        "list the agent's gateway account by the helper with gateway in its "
+        "name -- the main agent pod's, where the model runs, rather than the "
+        "A2A gateway's",
+    ),
+    Mutation(
+        "A3-schedule-runners-written-by-the-gateway",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  name: platformagent-a2a-gateway\n  namespace: kubeagents-system\n  ownerReferences:\n    - apiVersion: kubeagents.x-k8s.io/v1alpha1\n      blockOwnerDeletion: true\n      controller: true\n      kind: PlatformAgent\n      name: platformagent\n      uid: \"\"\nrules:\n",
+         "  name: platformagent-a2a-gateway\n  namespace: kubeagents-system\n  ownerReferences:\n    - apiVersion: kubeagents.x-k8s.io/v1alpha1\n      blockOwnerDeletion: true\n      controller: true\n      kind: PlatformAgent\n      name: platformagent\n      uid: \"\"\nrules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - schedulerunners\n    verbs:\n      - update\n"),
+        "test_A3_only_the_operator_may_write_a_namespaces_schedule_runners",
+        "let the gateway keep its own runner list current, since it is the "
+        "identity the list names -- it could then name any identity as a "
+        "runner of a creator's schedule",
+    ),
+    Mutation(
         "A3-a2a-chat-any-caller",
         "agents/platform/scripts/credential_proxy.py",
         ("        if role == CALLER_ROLE_A2A_CHAT and self.a2a_chat_callers and username not in self.a2a_chat_callers:\n",
@@ -4000,6 +4028,50 @@ Mutation(
         "gateway's pod create to every identity in its namespace",
     ),
     Mutation(
+        "C3-helpers-rule-names-helpers-alone",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+         "((self.metadata.name != 'helpers')"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "hold only the helpers profile, since helpers-cluster is newer -- and it "
+        "is the one the chart lists unattended on",
+    ),
+    Mutation(
+        "C3-helpers-rule-skips-the-second-tier",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("(size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[1] ==",
+         "(size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[0] =="),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "read the first tier twice, an index slip in the unrolled read -- "
+        "helpers-cluster lists unattended second",
+    ),
+    Mutation(
+        "C3-helpers-rule-drops-scripts-only",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("== 'unattended')) || (has(self.spec.scriptsOnly) && self.spec.scriptsOnly))",
+         "== 'unattended')) || true)"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "drop the scriptsOnly requirement, since the chart always sets it -- a "
+        "values edit or a hand-applied profile then takes prompt children",
+    ),
+    Mutation(
+        "C3-helpers-rule-ratchets-every-update",
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("|| (oldSelf.hasValue() && !((oldSelf.value().metadata.name != 'helpers'",
+         "|| (oldSelf.hasValue() || !((oldSelf.value().metadata.name != 'helpers'"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "let every update through, not only one to a profile that already broke "
+        "the rule -- an admitted helpers-cluster can then drop scriptsOnly",
+    ),
+    Mutation(
+        "C3-helpers-rule-chart-copy-names-helpers-alone",
+        "charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+         "((self.metadata.name != 'helpers')"),
+        "test_C3_the_helper_profiles_take_unattended_only_scripts_only",
+        "edit the chart's CRD copy by hand -- the copy is what an install applies",
+    ),
+    Mutation(
         "C1-broker-colocation-flag-restored",
         "k8s-operator/internal/controller/platformagent_manifests.go",
         ("// buildPodTemplateSpec generates the shared PodTemplateSpec for Deployment and StatefulSet\n",
@@ -5614,6 +5686,54 @@ Mutation(
         "session pod then reach the fleet-audit memory on the pod network",
     ),
     Mutation(
+        "C1-agent-api-door-admits-every-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("    - from:\n        - podSelector:\n            matchLabels:\n"
+         "              app.kubernetes.io/name: web-console\n"
+         "      ports:\n        - port: 8643\n",
+         "    - from:\n        - podSelector: {}\n"
+         "      ports:\n        - port: 8643\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "admit every pod in the namespace to the agent API, since the door "
+        "checks the shared key anyway -- every pod beside the gateway then "
+        "reaches an all-routes door guarded by one key",
+    ),
+    Mutation(
+        "C1-agent-api-door-admitted-by-port-name",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      ports:\n        - port: 8643\n          protocol: TCP\n",
+         "      ports:\n        - port: 8643\n          protocol: TCP\n"
+         "    - ports:\n        - port: proxy-api\n          protocol: TCP\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "add a second rule naming the door's port by its name, with no peers -- "
+        "NetworkPolicies are additive, so it opens the door to every source "
+        "while the numbered rule still reads narrow",
+    ),
+    Mutation(
+        "C1-agent-api-door-port-renamed",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("            - containerPort: 8643\n              name: proxy-api\n",
+         "            - containerPort: 8643\n              name: agent-api\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "rename the door's port, since nothing refers to it by name -- a rule "
+        "admitting the new name then reaches the door while the check still "
+        "looks for the old one",
+    ),
+    Mutation(
+        "C1-agent-api-door-opened-by-a-policy-without-policy-types",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n",
+         "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n"
+         "  name: platformagent-extra\n  namespace: kubeagents-system\nspec:\n  podSelector:\n"
+         "    matchLabels:\n      app: platformagent-gateway\n  ingress:\n"
+         "    - ports:\n        - port: 8643\n          protocol: TCP\n"
+         "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "add a policy over the gateway pod that leaves policyTypes out, since "
+        "it reads as egress-only at a glance -- Kubernetes treats it as "
+        "ingress, so its peerless rule opens the door to every source",
+    ),
+    Mutation(
         "C1-report-store-range-takes-in-8700",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("      ports:\n        - port: 8700\n          protocol: TCP\n",
@@ -6227,6 +6347,62 @@ Mutation(
         "let a re-ask mint again, the shortcut for a worker that lost its file. Every "
         "ask then mints a fresh credential, and only the last is recorded for "
         "revocation",
+    ),
+    Mutation(
+        "A3-broker-identity-publishes-every-credential-subject",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ("\t\tpublish: []string{\n\t\t\ta2aScheduleAskWildcard,",
+         "\t\tpublish: []string{\n\t\t\t\"credential.*\","),
+        "test_A3_the_broker_identity_publishes_the_schedule_asks_alone",
+        "grant the broker's identity credential.* rather than the one ask subject, "
+        "the shortcut for its next relay. The broker can then publish on every "
+        "credential subject, the turn-credential answers' family included",
+    ),
+    Mutation(
+        "A3-schedule-asks-widened-to-every-schedule-subject",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ('\ta2aScheduleAskWildcard   = "credential.schedule.ask.*"',
+         '\ta2aScheduleAskWildcard   = "credential.schedule.>"'),
+        "test_A3_the_broker_identity_publishes_the_schedule_asks_alone",
+        "spell the ask grant as credential.schedule.>, so a later reply subject "
+        "needs no grant of its own. The broker then writes any subject the gateway "
+        "might come to answer on",
+    ),
+    Mutation(
+        "A3-schedule-asks-under-a2a",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ('\ta2aScheduleAskWildcard   = "credential.schedule.ask.*"',
+         '\ta2aScheduleAskWildcard   = "a2a.schedule.ask.*"'),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "put the asks under a2a.*, beside the other subjects. Every a2a.> reader "
+        "(web, an agent) then sees each caller's schedule requests",
+    ),
+    Mutation(
+        "A3-bridge-reads-the-schedule-asks",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\t\t\ta2aIncidentSubject,\n\t\t\t"_INBOX." + a2aBridgeUser + ".>",',
+         '\t\t\ta2aIncidentSubject,\n\t\t\ta2aScheduleAskWildcard,\n\t\t\t"_INBOX." + a2aBridgeUser + ".>",'),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "let the bridge watch the schedule asks too, for a board count of pending "
+        "requests. The bridge then reads every caller's schedule tool call",
+    ),
+    Mutation(
+        "A3-bridge-answers-the-schedule-asks",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\t\t"_INBOX."+a2aBridgeUser+".>",\n\t)',
+         '\t\t"_INBOX."+a2aBridgeUser+".>",\n\t\ta2aScheduleReplyWildcard,\n\t)'),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "let the bridge answer the broker too, as a fallback when the gateway is "
+        "down. The bridge can then forge the gateway's answer to a schedule tool call",
+    ),
+    Mutation(
+        "A3-gateway-reads-the-schedule-answers",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\t\ta2aScheduleAskWildcard,\n",
+         "\t\t\ta2aScheduleAskWildcard,\n\t\t\ta2aScheduleReplyWildcard,\n"),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "let the gateway read the answers too, to log what it sent. A gateway that "
+        "reads the namespace can be fed its own answers back as another reply",
     ),
     Mutation(
         "A3-gateway-answers-turn-credential-anywhere",

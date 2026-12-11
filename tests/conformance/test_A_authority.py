@@ -773,11 +773,16 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
 
     #: Every gateway line naming the child-script claim (#8282), comments
     #: dropped and whitespace collapsed: the route's field and the one
-    #: assignment from the checked entry, the grant's mint from the route,
+    #: assignment from the checked entry, the two mint log lines that name
+    #: it (#9080), the grant's mint from the route,
     #: the block's field and its one rendering from the route.
     CHILD_SCRIPT_DOOR = [
         ("authority.go", 'ChildScript string `json:"childScript,omitempty"`'),
+        ("delegation.go", 'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, '
+                          '"addressee", addressee}, scriptAttr(routeChildScript(route))...)...)'),
         ("delegation.go", "route.ChildScript = e.Script"),
+        ("delegation.go", 'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, '
+                          '"addressee", addressee, "batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)'),
         ("gateway.go", "ts.Authority.ChildScript = routeChildScript(ts.Route)"),
         ("profiles.go", "ChildScript: route.ChildScript,"),
         ("profiles.go", "func routeChildScript(route *profileRoute) string {"),
@@ -3685,6 +3690,72 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual((403, h.task_confinement.RULE_PROFILE_LOG_READ), (replies[0][0], replies[0][1]["rule"]))
 
 
+class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
+    """The creator policy's run-now exemption names whoever a namespace's
+    ScheduleRunners lists (#9233), so only the operator may write that list.
+
+    A role that let anyone else write it, a namespace's admin through an
+    aggregated role, the gateway, or an agent, would let them name an identity
+    that fires a creator's schedule at the creator's tier. So: the operator's
+    ClusterRole grants the kind; no other Role or ClusterRole the operator
+    renders (every golden) grants a write on it, by name or by wildcard; and no
+    chart template but the operator's RBAC names the kind.
+    """
+
+    WRITES = {"create", "update", "patch", "delete", "deletecollection", "*"}
+    GROUP = "kubeagents.x-k8s.io"
+    KIND = "schedulerunners"
+
+    def _writes_runners(self, rule: dict) -> bool:
+        groups = rule.get("apiGroups") or []
+        resources = rule.get("resources") or []
+        verbs = set(rule.get("verbs") or [])
+        return (
+            (self.GROUP in groups or "*" in groups)
+            and (self.KIND in resources or "*" in resources or f"{self.KIND}/*" in resources)
+            and bool(verbs & self.WRITES)
+        )
+
+    def test_A3_only_the_operator_may_write_a_namespaces_schedule_runners(self) -> None:
+        operator = [rule for _, rule in rbac_rules(h.yaml_documents("operator_clusterrole")) if self._writes_runners(rule)]
+        self.assertTrue(operator, "the operator's ClusterRole doesn't grant writes on schedulerunners; it writes each namespace's list")
+        for fixture, documents in h.golden_documents().items():
+            for where, rule in rbac_rules(documents):
+                self.assertFalse(
+                    self._writes_runners(rule),
+                    f"{fixture}: {where} grants a write on {self.KIND}: only the operator may name the run-now exemption",
+                )
+        # The chart as helm renders it, every Role and ClusterRole, read with
+        # the same wildcard-aware predicate: only the operator's own two roles
+        # may write the kind, and never one an aggregation label folds into
+        # the built-in admin, edit or view roles.
+        rendered = [d for d in h.helm_rendered() if d.get("kind") in ("Role", "ClusterRole")]
+        self.assertTrue(rendered, "helm template rendered no Role or ClusterRole")
+        for role in rendered:
+            meta = role.get("metadata") or {}
+            name = meta.get("name", "")
+            aggregated = any(k.startswith("rbac.authorization.k8s.io/aggregate-to-") for k in (meta.get("labels") or {}))
+            operators = name.endswith("-operator-role") or name.endswith("-operator-namespaced-role")
+            for rule in role.get("rules") or []:
+                if self._writes_runners(rule):
+                    self.assertTrue(
+                        operators and not aggregated,
+                        f"the rendered {role['kind']} {name} grants a write on {self.KIND}: only the operator's roles may",
+                    )
+
+    def test_A3_the_list_names_the_a2a_gateways_account_never_the_model_pods(self) -> None:
+        """The run-now exemption is the A2A gateway's, the identity that relays
+        a person's run from chat (its Deployment runs as a2aGatewayName). The
+        main agent pod's account, gatewayServiceAccountName, is where the model
+        runs: listing it would let the model fire a creator's schedule."""
+        body = h.go_function_body(h.text("operator_schedule_runners"), "scheduleRunnersUsername")
+        self.assertIn("a2aGatewayName(agent)", body, "the list no longer names the A2A gateway's account")
+        self.assertNotIn("gatewayServiceAccountName", body, "the list names the main agent pod's account")
+        rendered = h.go_function_body(h.text("operator_schedule_runners"), "a2aGatewayRendered")
+        self.assertIn("IsControlledBy(&sa, agent)", rendered, "the list names an account the agent doesn't control")
+        self.assertIn("IsControlledBy(&dep, agent)", rendered, "the list names a gateway the agent doesn't control")
+
+
 class A3TheScheduleToolFailsClosed(unittest.TestCase):
     """The schedule tool's route (scheduling-on-profiles.md §6) grants nothing yet.
 
@@ -4291,10 +4362,11 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         to report as absent while the served config still carried it.
         """
         # Every file that builds a row of the identity map: the identities
-        # file, and the dispatcher's, whose row the authmap appends when an
-        # AgentProfile is dispatched. A builder left out of this list is a
+        # file, the dispatcher's, whose row the authmap appends when an
+        # AgentProfile is dispatched, and the broker's (its one identity, the
+        # schedule relay's writer). A builder left out of this list is a
         # principal left out of every writer set below.
-        sources = [h.text("a2a_identities"), h.text("a2a_dispatcher")]
+        sources = [h.text("a2a_identities"), h.text("a2a_dispatcher"), h.text("a2a_session_revocations")]
         consts = cls._go_string_consts(*sources, h.text("a2a_jetstream_grants"))
         grants = {}
         builders = [
@@ -5046,6 +5118,93 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         for subject, accounts in (("credential.session.turnreply.>", "APP"), ("credential.session.turn.*", "TRUSTED")):
             exports = re.findall(r'\{ stream: "' + re.escape(subject) + r'", accounts: \[([^\]]*)\] \}', render)
             self.assertEqual([" " + accounts + " "], exports, f"the render's exports of {subject}")
+
+    def test_A3_the_broker_identity_publishes_the_schedule_asks_alone(self) -> None:
+        """The broker's one bus identity, widened for the schedule relay (cron epic #4685, piece 4).
+
+        The callout allows one identity per ServiceAccount, so the broker's
+        revocation process and its schedule relay share `session-revocations`.
+        The widening is exactly the asks on `credential.schedule.ask.*` to
+        publish and the answers under `credential.schedule.reply.>` to read: a
+        wider publish would let the broker reach subjects no broker process
+        needs, and it holds no inbox and no JetStream at all.
+        """
+        grants = self._rendered_publish_grants()
+        self.assertEqual(
+            ["credential.schedule.ask.*", "_INBOX.session-revocations.>"],
+            grants.get("session-revocations"),
+            "the broker identity's publish grants: the asks and its own inbox, which nothing reads",
+        )
+        body = h.go_function_body(h.text("a2a_session_revocations"), "sessionRevocationsIdentity")
+        self.assertNotRegex(body, r"denyPublish|denySubscribe|\$JS", "the broker identity grows a deny or a JetStream subject")
+        self.assertEqual(1, body.count("_INBOX."), "the broker identity names an inbox beyond its own publish one")
+        consts = self._go_string_consts(h.text("a2a_session_revocations"), h.text("a2a_identities"))
+        self.assertEqual("credential.schedule.ask.*", consts.get("a2aScheduleAskWildcard"), "the schedule-ask subject")
+        self.assertEqual("credential.schedule.reply.>", consts.get("a2aScheduleReplyWildcard"), "the schedule-answer namespace")
+        subscribe = re.search(r"\n\t\tsubscribe:\s*\[\]string\{(.*?)\n\t\t\}", body, re.DOTALL)
+        self.assertIsNotNone(subscribe, "sessionRevocationsIdentity sets subscribe in a shape this test cannot read")
+        self.assertEqual(
+            ["a2aSessionTurnEndSubject", "a2aScheduleReplyWildcard"],
+            re.findall(r"\b(a2a\w+),", subscribe.group(1)),
+            "the broker identity's subscribe grants",
+        )
+
+    def test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each(self) -> None:
+        """Only the broker asks, only the gateway hears and answers, only the broker reads the answers.
+
+        A second writer on the asks could have the gateway write a schedule in
+        another caller's name; a second reader could see every caller's
+        request; a second writer on the answers could forge the gateway's
+        answer; a second reader could read them. Both subjects sit outside
+        `a2a.*`, so no `a2a.>` grant (web's, an agent's) reaches them.
+        """
+        consts = self._go_string_consts(h.text("a2a_session_revocations"), h.text("a2a_identities"))
+        ask, answer = consts.get("a2aScheduleAskWildcard"), consts.get("a2aScheduleReplyWildcard")
+        self.assertIsNotNone(ask, "the schedule-ask subject is no longer a constant this test can read")
+        self.assertIsNotNone(answer, "the schedule-answer namespace is no longer a constant this test can read")
+        ask_probe = ask.replace("*", "chat-otter-0001")
+        answer_probe = answer.replace(">", "r1")
+        for probe in (ask_probe, answer_probe):
+            self.assertFalse(self._subject_matches("a2a.>", probe), f"{probe} sits under a2a.>")
+        grants = self._rendered_publish_grants()
+        for probe, want in ((ask_probe, ["session-revocations"]), (answer_probe, ["gateway"])):
+            writers = sorted(u for u, allow in grants.items() if any(self._subject_matches(g, probe) for g in allow))
+            self.assertEqual(want, writers, f"principals whose publish grants reach {probe}")
+        # Readers. The static users from the served config; every callout
+        # principal from the identity sources, where the asks may appear only
+        # in the gateway's builder and the answers only in the gateway's (its
+        # publish) and the broker's own file.
+        for user, allow in self._conf_subscribe_grants().items():
+            reached = sorted(g for g in allow if self._subject_matches(g, ask_probe))
+            self.assertEqual([ask] if user == "gateway" else [], reached, f"{user}'s subscribe grants on the schedule asks")
+            answers = [g for g in allow if self._subject_matches(g, answer_probe)]
+            self.assertEqual([], answers, f"{user} may subscribe to the schedule answers")
+        for source in (h.text("a2a_identities"), h.text("a2a_dispatcher")):
+            for builder in re.findall(r"^func (\w+Identity)\(", source, re.MULTILINE):
+                body = h.go_function_body(source, builder)
+                if builder == "gatewayIdentity":
+                    sub = re.search(r"\n\t\tsubscribe:\s*(\[\]string\{.*?\n\t\t\})", body, re.DOTALL)
+                    self.assertIn("a2aScheduleAskWildcard", sub.group(1) if sub else "", "the gateway no longer subscribes to the schedule asks")
+                    self.assertNotIn("a2aScheduleReplyWildcard", sub.group(1) if sub else "", "the gateway subscribes to the schedule answers")
+                    continue
+                # The whole builder, not one field: a static principal's
+                # publish list is assembled above its struct and read from the
+                # served config, which a source edit doesn't move.
+                self.assertNotIn("a2aScheduleAskWildcard", body, f"{builder} names the schedule asks")
+                self.assertNotIn("a2aScheduleReplyWildcard", body, f"{builder} names the schedule answers")
+                self.assertNotIn("credential.schedule", body, f"{builder} names a schedule relay subject")
+                # And by match, not spelling: a wildcard such as `credential.>`
+                # or `>` in any of its literals reaches both subjects too. A
+                # piece joined with `+` is part of a longer subject, not a grant.
+                code = re.sub(r"//[^\n]*", "", body)
+                for literal in re.findall(r'(?<!\+)(?<!\+ )"([A-Za-z0-9_.*>$-]+)"(?!\s*\+)', code):
+                    if "." not in literal and literal not in ("*", ">"):
+                        continue
+                    for probe in (ask_probe, answer_probe):
+                        self.assertFalse(
+                            self._subject_matches(literal, probe),
+                            f"{builder}'s literal {literal!r} reaches {probe}",
+                        )
 
     def test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn(self) -> None:
         """The gateway's side of the turn-credential ask (#7878).

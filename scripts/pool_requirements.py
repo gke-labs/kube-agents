@@ -39,6 +39,10 @@ REQUIRED_APIS = {
     # The seeded fleet's Config Sync on seeded-a (bench/tf/fleet/config-sync.tf),
     # a fleet feature that needs the Config Management API.
     "anthosconfigmanagement.googleapis.com",
+    # The seeded fleet's surge-quota-pool fixture lowers one machine family's
+    # regional CPU quota through a Cloud Quotas preference
+    # (bench/tf/fleet/defects-b.tf).
+    "cloudquotas.googleapis.com",
     "iam.googleapis.com",
     "cloudkms.googleapis.com",
     # The seeded fleet's billing export fixture (bench/tf/fleet/billing-export.tf):

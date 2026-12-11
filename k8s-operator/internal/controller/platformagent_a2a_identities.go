@@ -695,6 +695,9 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// Each schedule's thread for a UTC day (a2a/gateway/schedule_threads.go),
 		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
 		"$KV.SCHEDULE_THREADS.>",
+		// A schedule change awaiting its asker's confirm, the bucket's data
+		// plane; its JetStream grants are a2aGatewayJetStreamGrants'.
+		"$KV.SCHEDULE_PROPOSALS.>",
 		// The console adapter's notices (spec-chatops-gateway.md, "The
 		// console adapter"): core NATS, one subject per conversation.
 		"chat.console.*.out",
@@ -748,6 +751,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// writer, and the callout lets each pod read only its own
 		// credential.session.turnreply.<pod>.>.
 		a2aSessionTurnCredentialReplyWildcard,
+		// The answer to the broker's schedule tool ask (cron epic #4685,
+		// piece 4): the gateway is the one writer, and the broker identity
+		// the one reader (sessionRevocationsIdentity).
+		a2aScheduleReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -790,7 +797,8 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"KV_session-state, its own registry, on KV_feedback, the kept\n" +
 			"answer ratings, and on KV_people, one hashed key per chat person;\n" +
 			"INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,\n" +
-			"and on KV_SCHEDULE_THREADS, a schedule's thread for the day.\n" +
+			"on KV_SCHEDULE_THREADS, a schedule's thread for the day, and on\n" +
+			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.\n" +
 			"So no STREAM.DELETE, PURGE,\n" +
 			"UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here\n" +
 			"used to destroy every task's history and the five consumers on it -\n" +
@@ -851,6 +859,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			// callout binds each pod to its own credential.session.turn.<pod>,
 			// so the token names the caller.
 			a2aSessionTurnCredentialAskWildcard,
+			// The broker's schedule tool asks (cron epic #4685, piece 4),
+			// one subject per calling pod. The broker identity is the one
+			// writer (sessionRevocationsIdentity).
+			a2aScheduleAskWildcard,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was
@@ -918,7 +930,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		// principal create a
 		// consumer that delivers TASKS into its own inbox, and delete any
 		// stream on the bus. It provisions - it creates the six streams
-		// and eight buckets, idempotently, with an info-then-add - so it
+		// and nine buckets, idempotently, with an info-then-add - so it
 		// needs CREATE and INFO on exactly those and nothing else. A KV
 		// bucket is a stream named KV_<bucket>, which is why those appear
 		// in stream form.
@@ -959,6 +971,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.CREATE.DISPATCH_STOPS",
 			"$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
 			"$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
+			"$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
 			"$JS.API.STREAM.INFO.TASKS",
 			"$JS.API.STREAM.INFO.DIRECTORY",
 			"$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -973,6 +986,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.DISPATCH_STOPS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+			"$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
 			// The two TASKS durables it makes (#4173), as natscli's consumer
 			// add asks for them, 0.1.5 and 0.5.1 alike: INFO, then CREATE with
 			// the filter token for one filter and without it for two. CREATE is

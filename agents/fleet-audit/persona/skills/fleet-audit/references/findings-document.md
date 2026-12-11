@@ -1,6 +1,6 @@
 # fleet-audit — The findings document and the evidence rules
 
-Part of the `fleet-audit` skill (`SKILL.md`, in this skill's directory), which says when to open this file.
+Part of the `fleet-audit` skill (`/var/lib/agent-persona/skills/fleet-audit/SKILL.md`), which says when to open this file.
 
 ## The findings document
 
