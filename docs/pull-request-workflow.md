@@ -271,7 +271,10 @@ fallback, the NATS, NATS exporter and nats-box pins, the A2A `next`-stack image 
 worker repository; the example manifests; the kustomize integrations, which it requires to name a variable the file owns
 rather than a literal; and the `cert_manager_version` default in
 `terraform/examples/full-install/variables.tf`, with its commented copy in the tfvars example,
-against the cert-manager pins. It also reads each Dockerfile of the tree that git does not ignore
+against the tag of the cert-manager pins. It requires each `third-party` entry to pin
+`tag@sha256:<digest>`: read the digest with `crane digest <repository>:<tag>`, which for a
+multi-platform image is the digest of the index. It also reads each Dockerfile of the tree that
+git does not ignore
 (`scripts/check_dockerfile_sources.py`): each base image must be the repository and the pin of a
 `build-time` entry of `images.json`, and each `curl -o` or `wget -O` download must have a
 `sha256sum -c` line for that file after it in the same `RUN`. The script names the lines and the

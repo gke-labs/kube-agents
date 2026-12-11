@@ -51,6 +51,19 @@ readonly CERT_MANAGER_TFVARS_EXAMPLE=terraform/examples/full-install/terraform.t
 # The inventory names every cert-manager image with this prefix.
 readonly CERT_MANAGER_NAME_PREFIX=cert-manager-
 
+# The origins whose entries must pin a tag and a digest together (check 0b),
+# separated by spaces, and the form of that pin: a tag, then the sha256 digest
+# of the manifest the tag named when the pin was written. A tag alone is
+# whatever the registry serves under it on the day of the pull: an upstream
+# that rebuilds a tag in place, or one that loses control of it, changes what
+# an install runs with no change in this repository.
+readonly DIGEST_PINNED_ORIGINS="third-party"
+readonly DIGEST_PIN_RE='^[^@:]+@sha256:[0-9a-f]{64}$'
+# What the jq program of check 0b prints for a field the entry does not have:
+# `read` folds two tabs in a row into one, so an empty field would shift the
+# fields after it.
+readonly NO_FIELD=-
+
 # githubMinter.org and githubMinter.repo are required when the minter is
 # enabled. Nothing the render produces depends on their values.
 readonly MINTER_ORG=ci-org
@@ -187,6 +200,31 @@ arg_default() {
 unknown_origins="$(jq -r '.images[].origin | select(. != "first-party" and . != "third-party" and . != "build-time")' "$INVENTORY" | sort -u)"
 [ -z "$unknown_origins" ] ||
   fail "$INVENTORY has unrecognised origin(s): $(tr '\n' ' ' <<<"$unknown_origins")— must be first-party, third-party, or build-time, or the entry is silently neither mirrored nor documented."
+
+# ---------------------------------------------------------------------------
+# 0b. Digests. Every entry of an origin in DIGEST_PINNED_ORIGINS pins
+#     `tag@sha256:<digest>`: its own `tag`, or the value its `tagFrom` points
+#     at. The checks below hold each copy to the inventory byte for byte, so a
+#     digest that is in the inventory is in the chart value, the compiled
+#     constant and the example manifest too. First-party images are not here:
+#     the release sets their tag.
+# ---------------------------------------------------------------------------
+check_digest_pins() {
+  local name origin pin file key
+  while IFS=$'\t' read -r name origin pin file key; do
+    [ -n "$name" ] || continue
+    case " $DIGEST_PINNED_ORIGINS " in
+    *" $origin "*) ;;
+    *) continue ;;
+    esac
+    if [ "$pin" = "$NO_FIELD" ] && [ "$file" != "$NO_FIELD" ] && [ -f "$file" ]; then
+      pin="$(sed -n "s/^${key}=//p" "$file" | tail -n1)"
+    fi
+    [[ "$pin" =~ $DIGEST_PIN_RE ]] ||
+      fail "$INVENTORY: '$name' ($origin) is pinned at '$pin', which is not tag@sha256:<digest>. Read the digest of the tag (crane digest <repository>:<tag>; for a multi-platform image that is the digest of the index) and pin both, so the tag cannot move under the install."
+  done < <(jq -r --arg none "$NO_FIELD" '.images[] | [.name, .origin, (.tag // $none), (.tagFrom.file // $none), (.tagFrom.key // $none)] | @tsv' "$INVENTORY")
+}
+check_digest_pins
 
 # ---------------------------------------------------------------------------
 # 1. Build-time base images: the ARG defaults are what a plain `docker build`
@@ -600,15 +638,13 @@ bus_image_env_refs() {
 # port (host:5000/name) is not mistaken for one. ref_pin keeps the digest
 # (tag@sha256:...), because that is the form images.json pins a tag and a digest
 # together with and what the chart's default render must match byte for byte.
-# Four env vars reach that branch: A2A_NATS_IMAGE, A2A_PROVISION_IMAGE,
-# A2A_NATS_RELOADER_IMAGE and A2A_NATS_EXPORTER_IMAGE, which the default render
-# carries with their digests (the mirrored render drops them, since `make
-# mirror-images` pushes by tag). images.json pins six more entries as
-# tag@digest — hindsight-api, hindsight-postgresql, debian, the two NATS hops
-# and, through tags.env, the Hermes base. debian and the Hermes base are
-# build-time; the Hindsight pair reaches that branch through the hindsight
-# toggle's default render, digests included; the hops reach
-# A2A_NATS_HOP_IMAGES, which check 3e holds to their pins.
+# Every third-party reference reaches that branch (check 0b): the `image:`
+# fields and the *_IMAGE env vars of the default render carry their digests,
+# and the mirrored render drops them, since `make mirror-images` pushes by tag.
+# The GitHub token minter and the Hindsight pair reach it through their
+# toggles' default renders, and the NATS hops through A2A_NATS_HOP_IMAGES,
+# which check 3e holds to their pins. The cert-manager entries are in no
+# render of this chart: check 6 holds them.
 split_ref() {
   local ref=${1%%@*} digest=""
   case "$1" in
@@ -881,7 +917,7 @@ while IFS=$'\t' read -r file line image; do
   split_ref "$image"
   want_tag="$(pin_of_repo "$ref_repo")"
   [ -n "$want_tag" ] || continue
-  [ "$ref_tag" = "$want_tag" ] ||
+  [ "$ref_pin" = "$want_tag" ] ||
     fail "${file}:${line} pins '$image', but $INVENTORY has '$want_tag' for '$ref_repo' — the mirror is populated from the inventory, so this example asks for a tag that was never copied."
 done <<<"$example_refs"
 
@@ -925,11 +961,15 @@ done <<<"$integration_refs"
 # ---------------------------------------------------------------------------
 # 6. cert-manager. The full-install composition installs the cert-manager
 #    chart at var.cert_manager_version, and the jetstack chart's version is the
-#    tag of every image it pulls. The inventory pins those images by tag for
-#    `make mirror-images`, so the variable's default and every cert-manager
-#    entry must name one version, or a mirrored install asks for tags the
-#    mirror never copied. The tfvars example repeats the default in a comment
-#    that people uncomment, so it is held to the same version.
+#    tag of every image it pulls. The inventory pins those images by tag and
+#    digest for `make mirror-images`, so the variable's default and the tag
+#    half of every cert-manager entry must name one version, or a mirrored
+#    install asks for tags the mirror never copied. The composition reads the
+#    pins from the inventory and gives them to the chart while the variable
+#    names that version (local.cert_manager_pin_values in its main.tf), so the
+#    digest half has no second copy to hold in step. The tfvars example repeats
+#    the default in a comment that people uncomment, so it is held to the same
+#    version.
 # ---------------------------------------------------------------------------
 check_cert_manager_version() {
   local tf_default example name tag
@@ -954,7 +994,7 @@ check_cert_manager_version() {
   while IFS=$'\t' read -r name tag; do
     [ -n "$name" ] || continue
     found=1
-    [ "$tag" = "$tf_default" ] ||
+    [ "${tag%%@*}" = "$tf_default" ] ||
       fail "$CERT_MANAGER_VARIABLES_TF: $CERT_MANAGER_VARIABLE defaults to '$tf_default', but $INVENTORY pins '$name' at '$tag'. The cert-manager chart pulls its images at its own version, so a mirror populated from $INVENTORY would lack the tags the install asks for. Move them together."
   done < <(jq -r --arg p "$CERT_MANAGER_NAME_PREFIX" '.images[] | select(.name | startswith($p)) | "\(.name)\t\(.tag)"' "$INVENTORY")
   [ "$found" -eq 1 ] ||
