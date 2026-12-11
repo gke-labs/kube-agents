@@ -2,7 +2,7 @@
 
 A fragment is one row of the "Breaking changes in recent releases" table on the upgrade page (`docs/site/src/content/docs/install/upgrade.md`) for a change that has not shipped in a release yet. Each is its own file, `<slug>.yaml`, with the slug in lowercase letters, digits and hyphens. It holds two keys: `change`, the row's Change cell, and `meets`, its "What an existing install meets" cell. Each cell holds at most 120 words and no `|`.
 
-A fragment holds those two keys and nothing else. The commit that added the fragment is the one a release must contain, so `make docs-check-upgrade-releases` fails any other key, including `origin`, which only the one-time move of the table's `pending` rows into fragments used (#8356). The table itself takes no `pending` row: the check fails one.
+A fragment holds those two keys and nothing else. The commit that added the fragment is the one a release must contain, so `make docs-check-upgrade-releases` fails any other key, including `origin`, which only the one-time move of the table's `pending` rows into fragments used. The table itself takes no `pending` row: the check fails one.
 
 Run `npx prettier@3.9.6 --write <fragment>` on a new fragment before pushing (the version CI pins). CI's Prettier check covers it and `make docs-check-upgrade-releases` doesn't. Prettier wants double quotes, and single quotes only around text that itself holds a double quote.
 

@@ -173,6 +173,17 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         after_live = [line for line in body[body.index(LIVE_VALIDATION_HEADING) + 1:] if line.strip()]
         self.assertTrue(after_live[0].startswith(NOT_LIVE_TESTED_PREFIX), after_live[0])
 
+    def test_the_self_review_names_every_path_the_commit_may_hold(self):
+        self.add_fragment("feat: shipped", "a shipped change")
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = self.opened_body()
+        after = [line for line in body[body.index("## Self-Review") + 1:] if line.strip()]
+        for path in ("the breaking-changes table", "docs/upgrade-pending/", "docs/upgrade-table-traces.txt"):
+            with self.subTest(path=path):
+                self.assertIn(path, after[0])
+
     def test_a_later_release_rewrites_the_open_pull_requests_title_and_description(self):
         self.add_fragment("feat: first", "the first change")
         self.repo.tag("1.0.0")

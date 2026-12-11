@@ -48,18 +48,6 @@ def drop_row(repo: Repo, change: str) -> None:
     repo.write_page()
 
 
-def in_repo(repo: Repo, call):
-    """`call()` run in-process with `repo` as the working directory, the check's caches cleared after."""
-    before = os.getcwd()
-    os.chdir(repo.root)
-    try:
-        return call()
-    finally:
-        os.chdir(before)
-        for cached in (check.tag_changes, check.row_commits, check.page_diff):
-            cached.cache_clear()
-
-
 def staged(repo: Repo) -> str:
     return repo.git("diff", "--cached", "--name-status")
 
