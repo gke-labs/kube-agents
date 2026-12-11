@@ -768,13 +768,23 @@ def task_mode() -> bool:
 # The broker routes a report credential (one naming no target cluster:
 # task_credential.REPORT_TIER) is admitted on, and refused on every other,
 # /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES). A claims-only
-# credential (#5624) names no target either, and is withheld the same way: the
-# broker treats it as no task everywhere, so withholding it changes no answer.
+# credential (#5624) names no target either, and is withheld the same way,
+# except on the schedule tool's route: the broker treats it as no task
+# everywhere, so withholding it changes no answer, and on that route alone it
+# hands the schedule tool the credential's requester and interactive claims
+# (schedule_tool, docs/designs/scheduling-on-profiles.md §6).
 AUDIT_REPORTS_ROUTE = "/v1/audit-reports"
+SCHEDULE_ROUTE = "/v1/mcp/schedule"
 # A repository-read credential (#8290) names no target either, and is sent on
 # the version-control read verbs alone, the only routes the broker admits it
 # on (credential_proxy.REPO_READ_VCS_VERBS, held equal by a test).
 VCS_ROUTE = "/v1/vcs/"
+# A report credential is sent on those read verbs too: the broker admits it
+# there only for a schedule its table lists (credential_proxy.
+# REPORT_VCS_READ_SCHEDULES, I-145), and the client can't see that table, so
+# it sends the credential and the broker decides. For a schedule it doesn't
+# list, the request is refused as it was when sent with no task credential.
+REPORT_TIER = "unattended"
 REPO_READ_VCS_VERBS = frozenset({
     "identity",
     "clone",
@@ -809,10 +819,31 @@ def _targetless_nats(token: str) -> dict | None:
     return None
 
 
+def _is_claims_only(nats: dict) -> bool:
+    """Whether targetless nats claims read as claims-only (task_credential.TaskClaims.claims_only), unverified.
+
+    No target and no trigger, a requester, and interactive true: what the
+    dispatcher mints for a person's own turn that names no cluster. A report
+    credential carries a trigger, so it never reads as one.
+    """
+    return (
+        "target" not in nats
+        and "trigger" not in nats
+        and "requester" in nats
+        and nats.get("interactive") is True
+    )
+
+
 def _repo_read_path(path: str) -> bool:
     # The raw path, matched whole as the broker matches it: a query string or
     # an underscore spelling is no repository-read route there either.
     return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in REPO_READ_VCS_VERBS
+
+
+def _is_report_credential(nats: dict) -> bool:
+    # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
+    # repository read (a claims-only credential carries no trigger).
+    return isinstance(nats.get("trigger"), dict) and nats.get("tier") == REPORT_TIER and nats.get("repo_read") is not True
 
 
 def _audit_reports_path(path: str) -> bool:
@@ -820,15 +851,24 @@ def _audit_reports_path(path: str) -> bool:
     return path == AUDIT_REPORTS_ROUTE or path.startswith(AUDIT_REPORTS_ROUTE + "/")
 
 
+def _schedule_path(path: str) -> bool:
+    # Whole, as the broker matches it (schedule_tool.is_route): no query or segment after it.
+    return path == SCHEDULE_ROUTE
+
+
 def task_credential_headers(path: str) -> dict[str, str]:
     """The task credential header for a broker request to `path`, or nothing.
 
-    A report credential is sent only on the audit-report routes, the only
-    ones the broker admits it on: on any other call the task goes without
-    it and keeps the local-only commands a task with no credential gets.
+    A report credential is sent only on the audit-report routes and the
+    version-control read verbs, the only ones the broker may admit it on
+    (the read verbs only for a schedule its table lists): on any other call
+    the task goes without it and keeps the local-only commands a task with
+    no credential gets.
     A repository-read credential (``repo_read`` true) is sent only on the
-    version-control read verbs, for the same reason. A credential that names
-    a target is sent on every call.
+    version-control read verbs, for the same reason. A claims-only
+    credential is sent on the audit-report routes too, and on the schedule
+    tool's route, where the broker carries its claims to the tool; nowhere
+    else. A credential that names a target is sent on every call.
 
     Read per call. A missing file is no task, not an error: the adapter
     removes it when the task ends, and the broker then runs local-only
@@ -852,7 +892,12 @@ def task_credential_headers(path: str) -> dict[str, str]:
         raise TokenUnavailable(f"{token_file} does not hold a task credential")
     nats = _targetless_nats(token)
     if nats is not None:
-        allowed = _repo_read_path(path) if nats.get("repo_read") is True else _audit_reports_path(path)
+        if nats.get("repo_read") is True:
+            allowed = _repo_read_path(path)
+        elif _is_claims_only(nats):
+            allowed = _audit_reports_path(path) or _schedule_path(path)
+        else:
+            allowed = _audit_reports_path(path) or (_is_report_credential(nats) and _repo_read_path(path))
         if not allowed:
             return {}
     return {TASK_CREDENTIAL_HEADER: token}

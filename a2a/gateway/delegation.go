@@ -61,6 +61,9 @@ const (
 	// ruleDelegationUnknownScript refuses a script child whose script the
 	// child profile's card doesn't name (cardListsScript).
 	ruleDelegationUnknownScript = "delegation.unknown-script"
+	// ruleDelegationScriptTarget refuses a script child whose target names
+	// no cluster, which the dispatcher would refuse.
+	ruleDelegationScriptTarget = "delegation.script-target"
 )
 
 // reasonWakeNotStarted is the reason token on a delegation chain's root
@@ -423,7 +426,8 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	check := func(e lib.DelegateTask) (*profileRoute, bool) {
 		route, no := g.delegateEntryCheck(rec, parent, profileParent, e, true)
 		if no != nil {
-			refuse(no.rule, no.notice, no.extra...)
+			// A script child's refusal names the script it asked for.
+			refuse(no.rule, no.notice, append(append([]any{}, no.extra...), scriptAttr(e.Script)...)...)
 			return nil, false
 		}
 		return route, true
@@ -452,6 +456,16 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	}
 	route := routes[0]
 	addressee := strings.TrimSpace(req.Addressee)
+	// A session's one child on platform waits for the cards it files and
+	// answers with theirs (#8909): its answer is the session's wake. Only
+	// the one child: a batch's children share the conversation's executor
+	// session, which runs one turn at a time, so each holding its turn
+	// through its cards would run the batch one child at a time and hold
+	// every platform worker. Not below a profile parent, which never
+	// delegates to platform.
+	if route == nil && !profileParent {
+		authority.Via.WaitCards = true
+	}
 
 	// The child is a fixed-route task: addressed to platform so steers and a
 	// stop reach it, with BusSession left in place for the wake turn.
@@ -504,7 +518,16 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		noChild(notStartedEnd(whyChildOffBus))
 		return
 	}
-	log.Info("delegation minted", "parent", taskID, "child", childID, "addressee", addressee)
+	log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee}, scriptAttr(routeChildScript(route))...)...)
+}
+
+// scriptAttr is the log attribute naming a script child's script, none for
+// a model child (an empty script).
+func scriptAttr(script string) []any {
+	if script == "" {
+		return nil
+	}
+	return []any{"script", script}
 }
 
 // entryRefusal is why delegateEntryCheck refused an entry: the rule and the
@@ -604,6 +627,15 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 				return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, route.Profile, e.Script), "child", route.Profile)
 			}
 			route.ChildScript = e.Script
+		}
+		// A script child runs only on a cluster target: the dispatcher mints
+		// its credential for that cluster, and refuses one with none. Refused
+		// here too, so the list (offeredScripts, which runs this check) offers
+		// no script the dispatcher would refuse for its target.
+		if route.ChildScript != "" {
+			if _, ok := scopeCluster(route.Scope); !ok {
+				return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, route.Profile), "child", route.Profile)
+			}
 		}
 		if profileParent && parent.belowSchedule() {
 			// The child runs at read, but for a schedule, with nobody
@@ -792,7 +824,7 @@ func (g *Gateway) mintBatch(ctx context.Context, rec *SessionRecord, taskID stri
 			return
 		}
 		minted = append(minted, childID)
-		log.Info("delegation minted", "parent", taskID, "child", childID, "addressee", addressee, "batch", len(tasks))
+		log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee, "batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)
 	}
 }
 

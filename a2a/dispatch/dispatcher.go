@@ -175,6 +175,12 @@ type holding struct {
 	// (syncEndingTiers, #5850): the hold ends the task at once, and so does
 	// runJob for a task whose Job is still starting (#6134).
 	tierEnded bool
+	// end is the end label of the terminal the dispatcher decided for the
+	// task (publishTerminalRetry), set whether the terminal landed or was
+	// given up on, and "" when the dispatcher decided none (a final
+	// renewal): settle counts it. The goroutine that holds the task writes
+	// it and settles it.
+	end string
 
 	renewals chan renewal
 	done     chan struct{}
@@ -234,12 +240,16 @@ type Dispatcher struct {
 	taskKeys        []string
 	taskMaxLifetime time.Duration
 
-	mu        sync.Mutex
-	started   time.Time
-	active    map[holdKey]*holding
-	offers    map[offerKey]chan lib.DispatchAccept
-	waiting   map[holdKey]waiting
-	lastAdmit map[string]time.Time
+	mu      sync.Mutex
+	started time.Time
+	active  map[holdKey]*holding
+	offers  map[offerKey]chan lib.DispatchAccept
+	waiting map[holdKey]waiting
+	// heldNoticed is the held submissions whose hold notice is on their
+	// task (sayHeld): one per hold, kept in memory, so a restart may say it
+	// once more. Health prunes it of tasks neither waiting nor held.
+	heldNoticed map[holdKey]bool
+	lastAdmit   map[string]time.Time
 	// released is the lease keys of tasks whose final renewal came while no
 	// hold here had them, by when: settled, not failed, when the
 	// submission comes back.
@@ -284,6 +294,9 @@ type Dispatcher struct {
 	// supervisorGiveUps counts profile tasks settled without a terminal on a
 	// latched install (terminalGivenUp, #5301).
 	supervisorGiveUps atomic.Int64
+	// metrics counts and times each task end for the metrics listener
+	// (metrics.go).
+	metrics *Metrics
 	// refusals hears the server refusing a terminal publish for the
 	// connection's permissions, the one failure terminalGivenUp's bound
 	// counts.
@@ -404,18 +417,20 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 	return &Dispatcher{
 		cfg: cfg, bus: bus, src: src, pool: pool, verifier: verifier, log: log, now: time.Now,
 		mint: mint, taskKeys: taskKeys, taskMaxLifetime: maxLifetime,
-		active:     map[holdKey]*holding{},
-		offers:     map[offerKey]chan lib.DispatchAccept{},
-		waiting:    map[holdKey]waiting{},
-		lastAdmit:  map[string]time.Time{},
-		released:   map[string]time.Time{},
-		verified:   map[holdKey]permit{},
-		answers:    map[string]*answerBudget{},
-		orphanBusy: map[string]bool{},
-		orphanSem:  make(chan struct{}, orphanLookups),
-		subs:       map[string]lib.HeldSubscription{},
-		binding:    map[string]bool{},
-		granted:    map[string]bool{},
+		metrics:     NewMetrics(),
+		active:      map[holdKey]*holding{},
+		offers:      map[offerKey]chan lib.DispatchAccept{},
+		waiting:     map[holdKey]waiting{},
+		heldNoticed: map[holdKey]bool{},
+		lastAdmit:   map[string]time.Time{},
+		released:    map[string]time.Time{},
+		verified:    map[holdKey]permit{},
+		answers:     map[string]*answerBudget{},
+		orphanBusy:  map[string]bool{},
+		orphanSem:   make(chan struct{}, orphanLookups),
+		subs:        map[string]lib.HeldSubscription{},
+		binding:     map[string]bool{},
+		granted:     map[string]bool{},
 
 		grantedProfiles: map[string]bool{},
 		regrants:        []*regrantSlot{{}},
@@ -566,6 +581,12 @@ func (d *Dispatcher) syncBindings(ctx context.Context) {
 		}
 	}
 	d.mu.Unlock()
+	// The counter's series exist at zero for each durable the config lists
+	// (metrics.go, seed). want and durables are this call's own, and the
+	// registry has its own lock, so this runs off d.mu.
+	for name, dur := range durables {
+		d.metrics.seed(want[name], dur.Tier, dur.Kind)
+	}
 	for _, slot := range start {
 		rs := d.regrants[slot]
 		if !rs.regranting.CompareAndSwap(false, true) {
@@ -856,6 +877,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	if errors.Is(err, errHeldBack) {
 		d.noteWaiting(hk, del.Received(), waitBreaker)
 		log.Debug("held back at admission; the submission stays queued", "reason", waitBreaker)
+		d.sayHeld(ctx, log, del, hk, waitBreaker)
 		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
@@ -898,6 +920,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		}
 		d.noteWaiting(hk, del.Received(), why)
 		log.Debug("over a cap; the submission stays queued", "cap", why)
+		d.sayHeld(ctx, log, del, hk, why)
 		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
@@ -961,6 +984,9 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 			d.noteWaiting(hk, del.Received(), ReasonNoWorker)
 			log.Info("no worker took the task; the submission stays queued")
 		}
+		// Said while the holding is still this delivery's, so a redelivery
+		// can't dispatch or end the task between the release and the notice.
+		d.sayHeld(ctx, log, del, hk, handOffWait(err))
 		d.release(h, false)
 		if ctx.Err() == nil {
 			_ = del.Nak(d.cfg.RetryDelay)
@@ -1047,6 +1073,8 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 			return
 		}
 	}
+	// No worker held it, so it has no duration.
+	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, endOf(state, ref.reason), 0, false)
 	for del.Term() != nil {
 		if !sleepCtx(ctx, settleRetry) {
 			return
@@ -1514,19 +1542,16 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 	return natsToken, proxyToken, nil
 }
 
-// repoReadTier is the one tier a repository-read credential is minted at
-// (#8290): the built-in read tier, never an unattended-mode one.
-const repoReadTier = "read"
-
 // repoReadTask reports whether h gets a repository-read credential-proxy
 // token (#8290, taskcred.Claims.RepoReadOnly): its profile set
-// spec.repositoryReads, and the task runs at the built-in read tier (not in
-// unattended mode), naming no cluster and no trigger. A child qualifies as a
-// top-level task does: the profile's opt-in is what grants it, and the
-// credential is the task's own. It is checked before claimsOnlyTurn, which
-// an opted-in profile's interactive turn would otherwise take.
+// spec.repositoryReads, and the task runs at the built-in read tier
+// (capability.TierRead, never in unattended mode), naming no cluster and no
+// trigger. A child qualifies as a top-level task does: the profile's opt-in
+// is what grants it, and the credential is the task's own. It is checked
+// before claimsOnlyTurn, which an opted-in profile's interactive turn would
+// otherwise take.
 func repoReadTask(h *holding) bool {
-	return h.repositoryReads && h.tier == repoReadTier && !h.unattended &&
+	return h.repositoryReads && h.tier == string(capability.TierRead) && !h.unattended &&
 		h.cluster == nil && h.trigger == nil
 }
 
@@ -1822,6 +1847,7 @@ func (d *Dispatcher) publishTerminalRetry(ctx context.Context, log *slog.Logger,
 		err := d.publishTerminal(actx, &refused, h.key(), del.Envelope(), state, reason, detail)
 		cancel()
 		if err == nil {
+			h.end = endOf(state, reason)
 			return true
 		}
 		_, listed := profileOf(d.src.Config(), h.profile)
@@ -1833,12 +1859,14 @@ func (d *Dispatcher) publishTerminalRetry(ctx context.Context, log *slog.Logger,
 		case d.now().Sub(droppedAt) >= d.cfg.DroppedTerminalGiveUp:
 			log.Error("gave up on the terminal of a task whose profile left the install config; settling it without one",
 				"state", state, "reason", reason, "after", d.cfg.DroppedTerminalGiveUp, "err", err)
+			h.end = endOf(state, reason)
 			return true
 		}
 		// A dropped profile's refusals are its own bound's, above.
 		if !listed {
 			refused.since = time.Time{}
 		} else if d.terminalGivenUp(log, &refused, err, state, reason) {
+			h.end = endOf(state, reason)
 			return true
 		}
 		log.Warn("publish the failure terminal; retrying", "err", err)
@@ -1931,6 +1959,7 @@ func (d *Dispatcher) settle(ctx context.Context, log *slog.Logger, del lib.Deliv
 	if !d.entomb(ctx, log, key, rec) {
 		return
 	}
+	d.countSettled(h, rec)
 	d.release(h, true)
 	if !d.ackSyncRetry(ctx, del) && ctx.Err() == nil {
 		log.Warn("the settled submission's ack was not confirmed; its tombstone answers a redelivery", "key", key)

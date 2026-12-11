@@ -24,9 +24,10 @@ BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION PY
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 # The sandbox image is built from a different Dockerfile and shares only the
-# python base with those, so it takes its own list. Passing the union to both
-# would make every build warn about build args the Dockerfile never declares.
-SANDBOX_IMAGE_VARS := PYTHON_IMAGE
+# python base and the Go builder (its yq-builder stage) with those, so it takes
+# its own list. Passing the union to both would make every build warn about
+# build args the Dockerfile never declares.
+SANDBOX_IMAGE_VARS := PYTHON_IMAGE GOLANG_IMAGE GOLANG_VERSION
 SANDBOX_IMAGE_ARGS := $(foreach v,$(SANDBOX_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 KUBE_PROXY_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION DISTROLESS_IMAGE
@@ -542,7 +543,7 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # python-tests.yml runs: a run with another number is not read, and
 # tests/test_python_test_durations_refresh.py holds it to the workflow's
 # matrix. python-test-durations-refresh.yml runs both targets each week, and
-# when a person starts it, and opens an issue that holds the file on `refresh=true`.
+# when a person starts it, and opens an issue that names the file's artifact on `refresh=true`.
 # PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job:
 # python-tests.yml does not set it, so it is `nproc` on the job's runner, which
 # has four cores. The value here is for a person's machine;
@@ -1136,6 +1137,22 @@ TERRAFORM_TEST_MIN_VERSION := 1.15.0
 # see scripts/installer/min_versions.sh). Both commands below name it.
 TERRAFORM_TEST_DIR := tftests
 
+# How many times each directory's `terraform init` retries, and the base delay
+# before the first retry (doubled after each failed attempt: 5s, 10s, 20s).
+# No directory commits a .terraform.lock.hcl, so `terraform init` queries
+# registry.terraform.io even when `.terraform/providers` or the plugin cache
+# was populated by an earlier step, and one connection reset there failed the
+# step on main (#9018). The schedule matches k8s-operator/Makefile's
+# ENVTEST_DOWNLOAD_ATTEMPTS and ENVTEST_RETRY_DELAY_SECONDS and validate.yml's
+# Validate Terraform Modules loop (#5142). `terraform test` runs offline
+# against mock_provider blocks, so a failure there is a verdict and runs once.
+# Leading zeroes are stripped by POSIX parameter expansion rather than bash's
+# `10#` because this Makefile runs recipes under /bin/sh (dash on Debian and
+# Ubuntu), where `10#` is a syntax error and `08` in `$((delay * 2))` is an
+# illegal octal literal.
+TERRAFORM_TEST_INIT_ATTEMPTS ?= 4
+TERRAFORM_TEST_RETRY_DELAY_SECONDS ?= 5
+
 # Every module and composition that carries a $(TERRAFORM_TEST_DIR)/
 # directory -- the set the validate job initialises -- against mocked
 # providers, so a plan-time rule -- a precondition, a postcondition on a read,
@@ -1148,7 +1165,16 @@ TERRAFORM_TEST_DIR := tftests
 # a red run that hides the next suite's result costs a CI round trip to
 # discover.
 terraform-test: ## Run each terraform/{modules,examples}/*/tftests suite under `terraform test` with mocked providers; no cloud call (CI runs this; needs terraform >= 1.15, see TERRAFORM_TEST_MIN_VERSION).
-	@command -v terraform >/dev/null 2>&1 || { echo "terraform-test: terraform is required (>= $(TERRAFORM_TEST_MIN_VERSION), for mock_provider, override_during and functions in override values); none on PATH" >&2; exit 1; }; \
+	@attempts="$(TERRAFORM_TEST_INIT_ATTEMPTS)"; \
+	first_delay="$(TERRAFORM_TEST_RETRY_DELAY_SECONDS)"; \
+	bad=0; \
+	case "$$attempts" in ''|*[!0-9]*) bad=1;; *) if [ "$$attempts" -ge 1 ]; then attempts="$${attempts#"$${attempts%%[!0]*}"}"; else bad=1; fi;; esac; \
+	case "$$first_delay" in ''|*[!0-9]*) bad=1;; *) first_delay="$${first_delay#"$${first_delay%%[!0]*}"}"; first_delay="$${first_delay:-0}";; esac; \
+	if [ "$$bad" -ne 0 ]; then \
+	  echo "Error: TERRAFORM_TEST_INIT_ATTEMPTS must be a whole number of at least 1 and TERRAFORM_TEST_RETRY_DELAY_SECONDS one of at least 0, digits only; got '$$attempts' and '$$first_delay'." >&2; \
+	  exit 1; \
+	fi; \
+	command -v terraform >/dev/null 2>&1 || { echo "terraform-test: terraform is required (>= $(TERRAFORM_TEST_MIN_VERSION), for mock_provider, override_during and functions in override values); none on PATH" >&2; exit 1; }; \
 	version="$$(terraform version 2>/dev/null | sed -n '1s/^Terraform v//p')"; \
 	if [ -z "$$version" ]; then \
 	  echo "terraform-test: could not read a Terraform version from \`terraform version\` (first line is not 'Terraform vX.Y.Z'); is PATH's terraform a shim or another binary?" >&2; exit 1; \
@@ -1164,7 +1190,19 @@ terraform-test: ## Run each terraform/{modules,examples}/*/tftests suite under `
 	      printf '  %s\n' $$stale >&2; failed="$$failed $$dir"; continue; \
 	    fi; \
 	    echo "Testing $$dir..."; \
-	    (cd "$$dir" && terraform init -backend=false -input=false -test-directory=$(TERRAFORM_TEST_DIR) >/dev/null && terraform test -test-directory=$(TERRAFORM_TEST_DIR)) || failed="$$failed $$dir"; \
+	    (cd "$$dir" || exit 1; \
+	      attempt=1; delay="$$first_delay"; \
+	      until terraform init -backend=false -input=false -test-directory=$(TERRAFORM_TEST_DIR) >/dev/null; do \
+	        if [ "$$attempt" -ge "$$attempts" ]; then \
+	          echo "terraform-test: terraform init in $$dir failed after $$attempts attempts." >&2; \
+	          exit 1; \
+	        fi; \
+	        echo "terraform-test: terraform init in $$dir: attempt $$attempt of $$attempts failed; retrying in $${delay}s" >&2; \
+	        sleep "$$delay" || exit 1; \
+	        attempt=$$((attempt + 1)); \
+	        delay=$$((delay * 2)); \
+	      done; \
+	      terraform test -test-directory=$(TERRAFORM_TEST_DIR)) || failed="$$failed $$dir"; \
 	  fi; \
 	done; \
 	if [ -n "$$failed" ]; then echo "Failing Terraform test directories:$$failed"; exit 1; fi

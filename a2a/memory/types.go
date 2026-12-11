@@ -37,6 +37,12 @@ const (
 
 	// DefaultBankID is the Hindsight bank for operational knowledge records.
 	DefaultBankID = "kube-agents-decisions"
+	// ProjectBankID is the Hindsight bank project memory lives in, apart from
+	// the shared DefaultBankID: only the curator's project indexing writes it
+	// and only the project recall reads it. Hindsight has no per-caller auth,
+	// so the separation guards against mistakes; the boundary is the broker's
+	// project gate and the recall subject's grants.
+	ProjectBankID = "kube-agents-project"
 
 	// SharedTag marks organizational records in Hindsight.
 	SharedTag = "scope:shared"
@@ -89,6 +95,7 @@ const (
 	defaultPodStateDir      = "/etc/gitops"
 	defaultManagedReposFile = "managed_repos"
 	defaultContextReposFile = "context_repos"
+	defaultProjectReposFile = "project_repos"
 	gitSuffix               = ".git"
 	schemeDelimiter         = "://"
 	githubHost              = "github.com"

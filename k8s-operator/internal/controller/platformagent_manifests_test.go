@@ -4551,7 +4551,7 @@ func TestRWOStoragePerReplica(t *testing.T) {
 		t.Errorf("expected 1 standalone PVC on the capped Deployment, got %d", len(pvcs))
 	}
 
-	vols := buildCustomStorageVolumes(agent)
+	vols := buildCustomStorageVolumes(agent, noPluginVolumes)
 	if len(vols) != 1 {
 		t.Errorf("expected 1 custom storage volume in the capped pod spec, got %d", len(vols))
 	}

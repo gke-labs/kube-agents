@@ -263,7 +263,7 @@ after it opened whatever the peer sends (the credentialed handler shares the
 process, so a peer that reaches the port cannot spend its threads), and is
 the one port the broker's NetworkPolicy opens to the `gke-gmp-system`
 namespace, where the managed-Prometheus collector runs, and to the operator's own
-pods, which read the counters into the `PlatformAgent`'s `status.usage` and `status.sizing` and coordinate broker handoffs
+pods, which read the counters into the `PlatformAgent`'s `status.usage` and `status.sizing`, coordinate broker handoffs, and read each broker and exec-tier replica's loaded profile identity map (`kubeagents_credential_proxy_profile_gate_info`)
 ([usage counters](designs/usage-counters-producer.md)); no other peer reaches it by selector, and the site's security reference states the one residual above one replica, a shape the operator does not render today.
 Envoy authenticates
 every caller that is not asking for `/healthz`: the caller presents an
@@ -1051,10 +1051,17 @@ Consequences:
   cut (`redact_cut_private_key`); and a token a tool wrapped past a line
   break goes whole (`redact_wrapped_tokens`): a Google API key or OAuth
   token, a fine-grained GitHub token, a prefixed provider key, a Slack token
-  or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
+  or a JWT whose first part ends in `-`, `_` or `.` (spaces or tabs may follow
+  it before the break), when the next line holds
   only the rest, up to its end or closing brackets that a `:` or `=` doesn't
   follow, and the two parts joined are the token's shape, from where the
-  token starts (a prefix glued to it by a joiner stays). The output cap is applied while the command runs,
+  token starts (a prefix glued to it by a joiner stays). A token wrapped
+  across more lines goes on while each line ends in a joiner and the next
+  holds only one run by the same rule, with no cap on the lines; a lone word
+  ending in a joiner after a wrapped token goes with it, and so does the lone
+  run on the line after that, failing closed. Whether it is a token is read
+  from its first two lines, so one wrapped so narrowly that they fall short
+  of its shape isn't taken. The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters
@@ -1076,10 +1083,9 @@ Consequences:
   split over lines, the shared module's wrapped-token pass runs
   (`AuditRedactor._redact_wrapped_tokens`, applied by
   `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
-  token wrapped once past a line break goes whole there too; one wrapped
-  across three or more lines can still keep its last line (#8321). On a line
-  where a `ya29.` token runs straight into `=` or `:`, Hermes's assignment
-  pass runs before its masking too, so the token's mask can't take the
+  token wrapped past line breaks goes whole there too, across any number of
+  lines. On a line where a `ya29.` token runs straight into `=` or `:`,
+  Hermes's assignment pass runs before its masking too, so the token's mask can't take the
   credential key and leave its value (#8561). There each glued token is
   first masked up to its key with Hermes's own token mask, and the pass runs
   on the text from each key on, so the value is masked whatever the token's

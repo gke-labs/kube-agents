@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -109,11 +110,21 @@ func (s *routeStore) seenOrigins() []originPut {
 // task came from, as the gateway's authority block names it.
 func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string) *lib.Envelope {
 	t.Helper()
+	return submitFromVia(t, c, taskID, contextID, conversation, prompt, nil)
+}
+
+// submitFromVia is submitFrom with a via on the authority, as the gateway
+// writes on a child it minted on a delegation (nil for none).
+func submitFromVia(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string, via map[string]any) *lib.Envelope {
+	t.Helper()
 	var auth map[string]any
 	if err := json.Unmarshal(authorityFor(t, mintFor(t, c, taskID, "platform")), &auth); err != nil {
 		t.Fatal(err)
 	}
 	auth["audience"] = map[string]any{"conversation": conversation, "kind": "dm"}
+	if via != nil {
+		auth["via"] = via
+	}
 	raw, err := json.Marshal(auth)
 	if err != nil {
 		t.Fatal(err)
@@ -660,6 +671,68 @@ func TestAPI_AConsoleTaskHandsOffACardCarriedPastItsLastWait(t *testing.T) {
 	}
 }
 
+// A delegated child on a Slack route waits on its cards in turn (#8909), so
+// its turns clear cardsFiled as a console turn's do. When its final wait
+// gives up on the board while turn 1's card is carried, the terminal keeps
+// the ask marked, as the hand-off says a card is still running: the card's
+// post settles it. A carried card the final wait settles marks nothing.
+func TestAPI_ADelegatedSlackChildMarksACardCarriedPastItsLastWait(t *testing.T) {
+	t.Setenv(slackUXEnv, "1")
+	running := []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}
+	via := map[string]any{"taskId": "task-parent", "session": "session-abc", "waitCards": true}
+	const prompt = "check the fleet"
+	for _, tc := range []struct {
+		name  string
+		final func() ([]kanbanCardRow, error)
+		want  bool
+	}{
+		{"board gone", func() ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, true},
+		{"board unreadable", func() ([]kanbanCardRow, error) { return nil, errors.New("board unreadable") }, true},
+		{"carried card settled", func() ([]kanbanCardRow, error) {
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			_, url := startServer(t)
+			var b *Bridge
+			release := make(chan struct{})
+			stub := startCardRouteBridge(t, url, &b, http.StatusOK, map[int]<-chan struct{}{1: release}, 1)
+			readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+				if len(stub.seen()) >= 2 {
+					return tc.final()
+				}
+				return running, nil
+			})
+			c := gatewayClient(t, url)
+
+			origin := submitFromVia(t, c, "task-child-mark", "ctx-child-mark", "slack:C1/1.2", prompt, via)
+			waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+			sendSteer(t, c, origin, "thanks")
+			waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+			close(release)
+			task := waitTerminal(t, c, origin.TaskID)
+			if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+				t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+			}
+			art := task.Artifact(lib.ArtifactHandoff)
+			if handedOff := art != nil && len(art.Parts) == 1 && art.Parts[0].Text == lib.HandoffCards; handedOff != tc.want {
+				t.Fatalf("handoff artifact = %+v, want present=%v", art, tc.want)
+			}
+			terminal := chatData(t, terminalParts(t, url, origin.TaskID))
+			want := map[string]any{"ask": askKind(prompt)}
+			switch {
+			case !tc.want && terminal != nil:
+				t.Errorf("terminal chat = %v, want none: the carried card settled", terminal)
+			case tc.want:
+				if mark, _ := terminal["mark"].(map[string]any); len(terminal) != 2 || !maps.Equal(mark, want) {
+					t.Errorf("terminal chat = %v, want only mark %v: the carried card is still running", terminal, want)
+				}
+			}
+		})
+	}
+}
+
 // The card wait reports settled only when a board read found no card left
 // running; a wait that gave up on the board, or on a filed card it never
 // saw, leaves the session's cards as they were.
@@ -939,6 +1012,44 @@ func TestOnlyAConsoleOrA2ADoorTurnWaitsForItsCardsInTurn(t *testing.T) {
 	}
 	if waitsForCardsInTurn(nil) {
 		t.Error("waitsForCardsInTurn(nil) = true, want false")
+	}
+}
+
+// A session's single child, which the gateway marks waitCards, waits for its
+// cards in turn on every route (#8909): its answer is the delegating
+// session's wake. A batch's child carries no waitCards and does not, nor
+// does a via missing either name, which the gateway never writes.
+func TestADelegatedChildWaitsForItsCardsInTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		conversation string
+		via          map[string]any
+		want         bool
+	}{
+		{"a session's child on slack", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc", "waitCards": true}, true},
+		{"a session's child on inject", "inject:eval-1", map[string]any{"taskId": "task-p", "session": "session-abc", "waitCards": true}, true},
+		{"a batch's child, or an older gateway's: no waitCards", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc"}, false},
+		{"a via with no task", "slack:C0HOME/1712.0001", map[string]any{"session": "session-abc", "waitCards": true}, false},
+		{"a via with no session", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "waitCards": true}, false},
+		{"a via of blanks", "slack:C0HOME/1712.0001", map[string]any{"taskId": " ", "session": " ", "waitCards": true}, false},
+		{"no via, a chat turn", "slack:C0HOME/1712.0001", nil, false},
+	} {
+		block := map[string]any{"audience": map[string]any{"conversation": tc.conversation}}
+		if tc.via != nil {
+			block["via"] = tc.via
+		}
+		raw, err := json.Marshal(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := &lib.Envelope{ContextID: "ctx-d", Authority: raw}
+		if got := waitsForCardsInTurn(env); got != tc.want {
+			t.Errorf("%s: waitsForCardsInTurn = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// An authority that doesn't parse names no via.
+	if isDelegatedChild(&lib.Envelope{Authority: json.RawMessage(`{"via":`)}) {
+		t.Error("a malformed authority read as a delegated child")
 	}
 }
 

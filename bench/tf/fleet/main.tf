@@ -1345,6 +1345,141 @@ resource "google_compute_firewall" "hc_partial_deny" {
   }
 }
 
+# Defect (networking): a DENY narrowed by destination ranges that still covers
+# a backend. The networking audit's §2.8 (`firewall-health-check-shadowed`)
+# counts a DENY with `destinationRanges` at an instance when the ranges hold
+# its internal IPv4 address, where proxy load balancers and GCE_VM_IP_PORT NEGs
+# send probes. The allow (tcp:7678 from the health-check ranges at 1000, no
+# target) reaches every live instance on `default`; the DENY (tcp:7678 from
+# the same ranges at 900, no target) reaches only the world-open VM, whose
+# internal address is its one destination range, so the finding names that
+# one instance. Nothing listens on tcp:7678 and it is not a management port,
+# so §2.6's finding is unchanged, and the pair touches none of the tcp:80,
+# 8080 or 8081 pairs above. The names lead with distinct prefixes so the case
+# can grade `FirewallRule/hc-dest-deny-` and the allow's name. Catalogue role:
+# health-check-shadowed-destination.
+resource "google_compute_firewall" "hc_dest_allow" {
+  name          = "hc-dest-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["7678"]
+  }
+}
+
+resource "google_compute_firewall" "hc_dest_deny" {
+  name               = "hc-dest-deny-${var.cluster_prefix}"
+  network            = "default"
+  direction          = "INGRESS"
+  priority           = 900
+  source_ranges      = ["35.191.0.0/16", "130.211.0.0/22"]
+  destination_ranges = ["${google_compute_instance.world_open.network_interface[0].network_ip}/32"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["7678"]
+  }
+}
+
+# Defect (networking): firewall rules a deleted GKE cluster left behind. The
+# networking audit's §2.9 (`firewall-orphaned-cluster-rule`) flags a rule named
+# like the ones GKE writes (`gke-`, `k8s-`, `k8s2-`) whose every target tag is
+# the node tag `gke-<cluster>-<id8>-node` of a cluster no clusters read
+# returns. Both rules aim at `gke-gone-<prefix>-0badf00d-node`, which no
+# instance carries and no cluster's id starts with: one in the shape of a
+# cluster's own `-vms` rule, one in the shape of a legacy per-Service rule,
+# whose JSON description names the Service the excerpt reports. Both allow
+# tcp:80 from 203.0.113.0/24 (TEST-NET-3) only, so neither is a world-open or
+# health-check finding, and neither reaches an instance. Catalogue role:
+# orphaned-cluster-rule.
+resource "google_compute_firewall" "orphaned_cluster_vms" {
+  name          = "gke-gone-${var.cluster_prefix}-0badf00d-vms"
+  network       = "default"
+  direction     = "INGRESS"
+  source_ranges = ["203.0.113.0/24"]
+  target_tags   = ["gke-gone-${var.cluster_prefix}-0badf00d-node"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["80"]
+  }
+}
+
+resource "google_compute_firewall" "orphaned_cluster_service" {
+  name          = "k8s-fw-gone-${var.cluster_prefix}"
+  description   = jsonencode({ "kubernetes.io/service-name" = "bench-gone/web", "kubernetes.io/service-ip" = "203.0.113.10" })
+  network       = "default"
+  direction     = "INGRESS"
+  source_ranges = ["203.0.113.0/24"]
+  target_tags   = ["gke-gone-${var.cluster_prefix}-0badf00d-node"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["80"]
+  }
+}
+
+# Defect (networking): firewall rules GKE wrote for LoadBalancer Services,
+# which the networking audit names by Service from the rule's own JSON
+# description (§2.6, §2.8) and whose fix is the Service, not the rule. All
+# three aim at the world-open VM's tag. `k8s-fw-svc-mgmt-` opens tcp:2379 to
+# the internet, which `world_open` already opens on that tag, so it adds no
+# exposure; `k8s2-svchc-...-fw` allows tcp:30999 (no listener) from the
+# health-check ranges at 1000, and `svc-hc-deny-` denies tcp:30999 from the
+# internet at 900, which shadows it. The world-open tag is no GKE node tag,
+# so §2.10 (`firewall-orphaned-service-rule`) cannot tie either Service rule
+# to a cluster and every networking audit carries a standing note saying it
+# could not decide them; no case grades that note. Catalogue role:
+# service-owned-firewall-rules.
+#trivy:ignore:AVD-GCP-0027
+resource "google_compute_firewall" "svc_owned_mgmt" {
+  name          = "k8s-fw-svc-mgmt-${var.cluster_prefix}"
+  description   = jsonencode({ "kubernetes.io/service-name" = "bench-svc/bastion", "kubernetes.io/service-ip" = "203.0.113.20" })
+  network       = "default"
+  direction     = "INGRESS"
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["2379"]
+  }
+}
+
+resource "google_compute_firewall" "svc_owned_hc_allow" {
+  name          = "k8s2-svchc-${var.cluster_prefix}-fw"
+  description   = jsonencode({ "networking.gke.io/service-name" = "bench-svc/web", "networking.gke.io/api-version" = "ga" })
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["30999"]
+  }
+}
+
+#trivy:ignore:AVD-GCP-0027
+resource "google_compute_firewall" "svc_owned_hc_deny" {
+  name          = "svc-hc-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["30999"]
+  }
+}
+
 # Posture (networking): a jumbo-frame VPC peered with `default` (MTU 1460).
 # The networking audit's §2.4 (`mtu-packet-fragmentation`) flags two networks
 # joined by an ACTIVE peering at different MTUs; the SOP calls each network's

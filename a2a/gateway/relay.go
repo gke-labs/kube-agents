@@ -207,8 +207,9 @@ const relayStopDrainTimeout = 15 * time.Second
 // is cache: a gateway restart loses it, and the terminal path falls back to
 // a stream replay to recover the result — the stream is the record.
 type relayState struct {
-	// holdNoticeShown is the dispatcher's hold notice already posted for
-	// the task (#4362), so a repeat after its restart isn't posted again.
+	// holdNoticeShown is the dispatcher's hold notice already shown for
+	// the task (#4362), so a repeat (the dispatcher restarting, or holding
+	// the task again later) isn't shown again.
 	holdNoticeShown bool
 	state           lib.TaskState
 	progress        string
@@ -1079,8 +1080,9 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 // relayState.busyShown then keeps the relay's own submitted render from
 // replacing, and a post only for a turn with no line to edit. The task's
 // start replaces it as it replaces the placeholder. It is shown once per
-// task for this gateway process: a dispatcher that restarts mid-hold may
-// send it again, and the room has already been told. The mark is in memory,
+// task for this gateway process: a dispatcher that restarts mid-hold, or
+// holds the task again later, may send it again, and the room has already
+// been told. The mark is in memory,
 // so a repeat after a gateway restart is shown once more. One that trails
 // the task's start is stale and isn't shown. A door conversation doesn't get
 // it, for the reasons busyNoticeBackend gives: its caller reads a line edit
@@ -1114,6 +1116,14 @@ func (g *Gateway) applyHoldNotice(rec *SessionRecord, rs *relayState, taskID str
 	if g.editLine(rec.Key, active.StatusMsgID, line, stop) {
 		rs.lastLine = line
 		rs.busyShown = true
+		// Recorded as a waiting line, as the waiting notice records one, so
+		// at FirstEventGrace the line is closed in place (closeWaitingLine,
+		// direct turn or delegated child alike) rather than left on ⏳ with
+		// the never-started notice posted beside it. The relay saves rec
+		// after the batch, so the mark outlives this process.
+		if active.WaitingNoticeAt.IsZero() {
+			active.WaitingNoticeAt = time.Now().UTC()
+		}
 	}
 }
 
@@ -1396,11 +1406,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// observeEnded below and by the read route).
 	g.settleHandOff(rec, taskID, evidence)
 
-	// A schedule trigger's run, recorded before anything else of its end:
-	// nothing else is posted to the trigger's conversation (unpostableTrigger).
-	// A run the gateway canceled (a stop) delivers no report, as a canceled
-	// task posts nothing anywhere; its stop is its record.
-	if isScheduleConversation(rec.Key) && ref.Role != taskRoleChild && !muted {
+	// A schedule trigger's run, or an event trigger's thread delivery,
+	// recorded before anything else of its end: nothing else is posted to
+	// the trigger's conversation (unpostableTrigger). A run the gateway
+	// canceled (a stop) delivers no report, as a canceled task posts nothing
+	// anywhere; its stop is its record.
+	if deliversRunReport(rec, ref) && ref.Role != taskRoleChild && !muted {
 		if g.deliverScheduledReport(ctx, rec, ref, taskID, s, result, try) {
 			return true
 		}
@@ -1846,6 +1857,18 @@ func (g *Gateway) replayForTerminal(ctx context.Context, addressee, taskID strin
 	return g.client.TasksGet(ctx, addressee, taskID)
 }
 
+// replayForTerminalAt is replayForTerminal plus the subject the terminal
+// came on and when the stream stored it (lib.Client.TasksGetTerminal), zero
+// when the task is not final.
+func (g *Gateway) replayForTerminalAt(ctx context.Context, addressee, taskID string) (*lib.Task, string, time.Time, error) {
+	if g.terminalReplayHook != nil {
+		if err := g.terminalReplayHook(taskID); err != nil {
+			return nil, "", time.Time{}, err
+		}
+	}
+	return g.client.TasksGetTerminal(ctx, addressee, taskID)
+}
+
 // runReasonToken is the token a scheduled run's record carries for a
 // terminal message (lib.TriggerStatusReply.Reason): reasonToken's, when it is
 // one the gateway knows, in reasonSentences, reasonDetailShown,
@@ -2041,12 +2064,22 @@ func (g *Gateway) post(conversation, text string) {
 	if strings.TrimSpace(text) == "" || g.unpostableTrigger(conversation) {
 		return
 	}
-	for _, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
-		if _, err := g.adapter.Post(conversation, chunk); err != nil {
+	for i, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
+		if _, err := g.postChunk(conversation, chunk, i > 0); err != nil {
 			g.log.Error("post failed", "conversation", conversation, "err", err)
 			return
 		}
 	}
+}
+
+// postChunk posts one chunk of a message: as a continuation of the post
+// before it when continues is set and the backend records that
+// (ContinuationPoster), otherwise as a post.
+func (g *Gateway) postChunk(conversation, chunk string, continues bool) (string, error) {
+	if cp, ok := g.adapter.(ContinuationPoster); ok && continues {
+		return cp.PostContinuation(conversation, chunk)
+	}
+	return g.adapter.Post(conversation, chunk)
 }
 
 // sessionForTask resolves a task to its conversation: the in-memory cache
