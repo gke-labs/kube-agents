@@ -87,10 +87,15 @@ CAPACITY_KIND = "capacity"
 #: own process tree is the fallback when neither is mounted.
 CGROUP_V1_USAGE_PATH = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
 CGROUP_V2_USAGE_PATH = "/sys/fs/cgroup/memory.current"
-CGROUP_V1_LIMIT_PATH = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+#: Cgroup v2 hard limit. Cgroup v1's ``memory.limit_in_bytes`` is intentionally
+#: NOT read: on GKE Sandbox (gVisor) it reports the sandbox's 10.25 GiB virtual
+#: memory rather than the container's Kubernetes limit. Installs on cgroup v1
+#: that want drain burst must pass the real container limit via
+#: ``KANBAN_ADMISSION_MEMORY_LIMIT_MIB``.
 CGROUP_V2_LIMIT_PATH = "/sys/fs/cgroup/memory.max"
-#: Cgroup limits at or above 1 PiB represent an unbounded container (e.g.
-#: cgroup v1's PAGE_COUNTER_MAX sentinel) and must not enable drain burst.
+ENV_MEMORY_LIMIT_MIB = "KANBAN_ADMISSION_MEMORY_LIMIT_MIB"
+#: Cgroup limits at or above 1 PiB represent an unbounded container and must
+#: not enable drain burst.
 CGROUP_LIMIT_MAX_VALID_BYTES = 1 << 50
 #: Beside each usage counter, the cgroup's ``memory.stat``. A usage counter
 #: includes the file cache, which reclaim frees before anything is evicted;
@@ -615,18 +620,49 @@ def process_tree_rss_kib(pid: int, *, proc_root: str = PROC_ROOT) -> Optional[in
     return total
 
 
+def _configured_memory_limit_mib() -> Optional[int]:
+    """Optional explicit hard container limit from ``KANBAN_ADMISSION_MEMORY_LIMIT_MIB``."""
+    raw = os.environ.get(ENV_MEMORY_LIMIT_MIB, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _has_waiting_parent(conn: Any) -> bool:
+    """True when at least one running coordinator on ``conn`` is waiting on children.
+
+    Fails closed to ``False`` when ``conn`` is absent or ``kanban_scheduling``
+    cannot be queried, so drain burst never widens the spawn ceiling for
+    unrelated workloads (#9257).
+    """
+    if conn is None:
+        return False
+    try:
+        import kanban_scheduling as _scheduling
+        return int(_scheduling.count_waiting_on_children(conn) or 0) > 0
+    except Exception:  # noqa: BLE001 - fail closed on drain burst
+        return False
+
+
 def _drain_burst_allowed(
     budget_mib: Optional[int],
     usage_mib: Optional[int],
     cgroup_limit_mib: Optional[int],
+    *,
+    has_waiting_parent: bool = False,
 ) -> bool:
-    """True when usage has exhausted ``budget_mib`` but the container's hard
-    cgroup limit still has at least ``WORKER_RESERVE_MIB`` below
-    ``DRAIN_BURST_CEILING_RATIO`` of that limit, so one queued child worker can
-    spawn and unblock resident parent coordinators (#9257).
+    """True when a running parent is waiting on children, usage has exhausted
+    ``budget_mib``, and the container's true hard memory limit still has at
+    least ``WORKER_RESERVE_MIB`` free below ``DRAIN_BURST_CEILING_RATIO`` of
+    that limit (#9257).
     """
     if (
-        not isinstance(budget_mib, int)
+        not has_waiting_parent
+        or not isinstance(budget_mib, int)
         or not isinstance(usage_mib, int)
         or not isinstance(cgroup_limit_mib, int)
         or cgroup_limit_mib <= budget_mib
@@ -643,7 +679,6 @@ def container_memory_sample(
     cgroup_v2_path: str = CGROUP_V2_USAGE_PATH,
     cgroup_v1_stat_path: str = CGROUP_V1_STAT_PATH,
     cgroup_v2_stat_path: str = CGROUP_V2_STAT_PATH,
-    cgroup_v1_limit_path: str = CGROUP_V1_LIMIT_PATH,
     cgroup_v2_limit_path: str = CGROUP_V2_LIMIT_PATH,
     proc_root: str = PROC_ROOT,
     own_pid: Optional[int] = None,
@@ -660,10 +695,10 @@ def container_memory_sample(
     budget_kib = int(budget_mib) * KIB_PER_MIB
     usage_kib = None
     inactive_file_kib = 0
-    cgroup_limit_mib = None
+    cgroup_limit_mib = _configured_memory_limit_mib()
     source = None
     counters = (
-        (cgroup_v1_path, cgroup_v1_stat_path, cgroup_v1_limit_path, CGROUP_V1_INACTIVE_FILE_KEY, SOURCE_CGROUP_V1),
+        (cgroup_v1_path, cgroup_v1_stat_path, None, CGROUP_V1_INACTIVE_FILE_KEY, SOURCE_CGROUP_V1),
         (cgroup_v2_path, cgroup_v2_stat_path, cgroup_v2_limit_path, CGROUP_V2_INACTIVE_FILE_KEY, SOURCE_CGROUP_V2),
     )
     for path, stat_path, limit_path, inactive_key, name in counters:
@@ -672,9 +707,10 @@ def container_memory_sample(
             inactive_file = _read_stat_key(stat_path, inactive_key) or 0
             inactive_file_kib = max(0, inactive_file) // BYTES_PER_KIB
             usage_kib = max(0, usage // BYTES_PER_KIB - inactive_file_kib)
-            raw_limit = _read_int_file(limit_path)
-            if raw_limit is not None and 0 < raw_limit < CGROUP_LIMIT_MAX_VALID_BYTES:
-                cgroup_limit_mib = raw_limit // (BYTES_PER_KIB * KIB_PER_MIB)
+            if cgroup_limit_mib is None and limit_path is not None:
+                raw_limit = _read_int_file(limit_path)
+                if raw_limit is not None and 0 < raw_limit < CGROUP_LIMIT_MAX_VALID_BYTES:
+                    cgroup_limit_mib = raw_limit // (BYTES_PER_KIB * KIB_PER_MIB)
             source = name
             break
     if usage_kib is None:
@@ -715,7 +751,8 @@ def capacity_reason(cause: str) -> str:
     return f"{CAPACITY_KIND}: {cause}; {REASON_TAIL} {REASON_OPTIONS}"
 
 
-def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings] = None,
+def pressure_level_for_tick(result: Any, *, conn: Any = None,
+                            settings: Optional[AdmissionSettings] = None,
                             sample_fn=None, engine=None) -> str:
     """Upstream's level string for this tick, classified against the budget.
 
@@ -775,7 +812,13 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
             LOG_PREFIX, cause,
         )
     drain_burst = False
-    if level == LEVEL_CRITICAL and not failed_closed and _drain_burst_allowed(budget_mib, usage_mib, cgroup_limit_mib):
+    if (
+        level == LEVEL_CRITICAL
+        and not failed_closed
+        and _drain_burst_allowed(
+            budget_mib, usage_mib, cgroup_limit_mib, has_waiting_parent=_has_waiting_parent(conn)
+        )
+    ):
         level = LEVEL_ELEVATED
         drain_burst = True
     limited = level in LIMITING_LEVELS
@@ -798,7 +841,7 @@ def pressure_level_for_tick(result: Any, *, settings: Optional[AdmissionSettings
     return level
 
 
-def cap_spawn_budget(result: Any, spawn_budget: Optional[int]) -> Optional[int]:
+def cap_spawn_budget(result: Any, spawn_budget: Optional[int], *, conn: Any = None) -> Optional[int]:
     """Bound this tick's spawns by the budget's headroom, one worker per reserve.
 
     The pressure level is read once per tick, so an ``ok`` reading would let the
@@ -822,7 +865,13 @@ def cap_spawn_budget(result: Any, spawn_budget: Optional[int]) -> Optional[int]:
         return spawn_budget
     cap = max(0, (budget_mib - usage_mib) // WORKER_RESERVE_MIB)
     drain_burst = False
-    if cap == 0 and (spawn_budget is None or spawn_budget > 0) and _drain_burst_allowed(budget_mib, usage_mib, cgroup_limit_mib):
+    if (
+        cap == 0
+        and (spawn_budget is None or spawn_budget > 0)
+        and _drain_burst_allowed(
+            budget_mib, usage_mib, cgroup_limit_mib, has_waiting_parent=_has_waiting_parent(conn)
+        )
+    ):
         cap = DRAIN_BURST_MAX_SPAWNS if spawn_budget is None else min(spawn_budget, DRAIN_BURST_MAX_SPAWNS)
         drain_burst = True
     if not drain_burst and spawn_budget is not None and cap >= spawn_budget:
