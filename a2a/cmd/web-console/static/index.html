@@ -5981,6 +5981,45 @@
           .join("")}</div>`;
       }
 
+      function classifyBlockedAlert(p) {
+        const raw = (p && p.summary && p.summary.latest) || "";
+        const clean = String(raw)
+          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
+          .replace(/`([^`]+)`/g, "$1")
+          .replace(/\*\*([^*]+)\*\*/g, "$1")
+          .replace(/\s+/g, " ")
+          .trim();
+        const hasDiag = !!(p && p.summary && p.summary.has_diagnosis);
+        if (/pull request|gitops|repository|\bpr\b/i.test(clean)) {
+          return {
+            pill: "PR failed",
+            title: "Automatic PR creation failed",
+            sub: clean || "Opening the GitOps pull request hit an error.",
+          };
+        }
+        if (
+          !hasDiag ||
+          /timed out|worker slot|retries have stopped|gave up|^checking\b/i.test(
+            clean,
+          )
+        ) {
+          return {
+            pill: "Timed out",
+            title: hasDiag
+              ? "Triage timed out — automatic retries stopped"
+              : "Triage stalled before diagnosis",
+            sub:
+              clean ||
+              "The cluster specialist timed out before completing triage.",
+          };
+        }
+        return {
+          pill: "Needs input",
+          title: "Needs your input to continue",
+          sub: clean || "Review the execution trace below for the exact blocker.",
+        };
+      }
+
       function renderWorkbenchPRHero(post) {
         const stage = alertPipelineStageOf(post);
         const prs =
@@ -6026,7 +6065,8 @@
           return `<div class="wb-pr-hero running"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">${stage === "routing" ? "Routing alert to cluster specialist&hellip;" : "Cluster specialist diagnosing workload&hellip;"}</div><div class="wb-pr-hero-sub">${escapeHtml(active.assignee || "Cluster agent")} — if a manifest fix is needed, a GitOps PR opens automatically next</div></div></div>`;
         }
         if (stage === "blocked") {
-          return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Blocked — needs input or retry</div><div class="wb-pr-hero-sub">${escapeHtml((post.summary && post.summary.latest) || "Review the execution trace below for the exact blocker.")}</div></div></div>`;
+          const blk = classifyBlockedAlert(post);
+          return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">${escapeHtml(blk.title)}</div><div class="wb-pr-hero-sub">${escapeHtml(blk.sub)}</div></div></div>`;
         }
         return `<div class="wb-pr-hero neutral"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Diagnosis complete &middot; no PR opened</div><div class="wb-pr-hero-sub">Triaged without a GitOps PR (or self-healed).</div></div></div>`;
       }
@@ -6196,7 +6236,7 @@
         [
           ["active", "In Progress"],
           ["pr_ready", "PR Ready to Review"],
-          ["blocked", "Blocked / Needs Input"],
+          ["blocked", "Timed out or blocked"],
           ["settled", "Diagnosed & Complete"],
         ].forEach(([key, label]) => {
           const items = filtered.filter((p) => alertActionBucketOf(p) === key);
