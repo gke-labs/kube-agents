@@ -145,6 +145,11 @@ func TestJWTOverlapStopsWhereALaterRuleReads(t *testing.T) {
 		{"x " + overlapShort + head + "token: hunter2SYNTHvalue end", "hunter2SYNTHvalue"},
 		{"x " + overlapShort + sig + "ya29.abcdefghijklmnopqrst end", "abcdefghijklmnopqrst"},
 		{"x " + overlapShort + sig + "1//0abcdefghijklmnopqrstuv end", "abcdefghijklmnopqrstuv"},
+		{"x " + overlapShort + sig + "s3://AKIDSYNTH:hunter2SYNTHvalue@bucket/x end", "hunter2SYNTHvalue"},
+		{"x " + overlapShort + sig + "h2://sa:hunter2SYNTHvalue@db/x end", "hunter2SYNTHvalue"},
+		{"x " + overlapShort + head + "Password : hunter2SYNTHvalue end", "hunter2SYNTHvalue"},
+		{"x " + overlapShort + head + "_password = hunter2SYNTHvalue end", "hunter2SYNTHvalue"},
+		{"x " + overlapShort + head + "PASSWORD\t: hunter2SYNTHvalue end", "hunter2SYNTHvalue"},
 	} {
 		un := Scrub(tc.in, nil)
 		var s Seen

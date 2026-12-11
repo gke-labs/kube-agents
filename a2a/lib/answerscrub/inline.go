@@ -3234,9 +3234,10 @@ func jwtEndThroughOverlap(s string, lo, hi int, sink secretSink) int {
 // the start of the first other token (otherTokenPattern) that starts in
 // s[hi:end] and runs past end, which token-prefix then redacts; else, where
 // the last joined JWT's last part (from lastPart) ends in a credential key
-// glued on before a "=" or ":", the start of the shortest such key, which
-// the key-value rule then reads with its value; else, before a "://", the
-// letter before it, which the URL rule reads as the scheme. It is hi when
+// glued on before a "=" or ":" (blanks and marks between, as the key-value
+// rule allows), the start of the shortest such key, which the key-value
+// rule then reads with its value; else, before a "://", the start of the
+// shortest scheme there that starts with a letter, which the URL rule reads. It is hi when
 // nothing of the run is left past it.
 func jwtOverlapCut(s string, hi, lastPart, end int) int {
 	// A token starting before end is found in a window that reaches
@@ -3260,12 +3261,22 @@ func jwtOverlapCut(s string, hi, lastPart, end int) int {
 		return end
 	}
 	if strings.HasPrefix(s[end:], "://") {
-		if end-1 >= lastPart && isWordByte(s[end-1]) {
-			return end - 1
+		// The shortest scheme the URL rule reads: scheme bytes back to a
+		// letter, so a scheme ending in a digit ("s3") keeps its letter.
+		for k := end - 1; k >= lastPart && urlSchemeByte(s[k]); k-- {
+			if isASCIILetterByte(s[k]) {
+				return k
+			}
 		}
 		return end
 	}
-	if s[end] == '=' || s[end] == ':' {
+	// The key-value rule takes blanks and marks between a key and its
+	// separator (inlineKVSecretPattern), so the cut does too.
+	sep := end
+	for sep < len(s) && strings.IndexByte(" \t*_", s[sep]) >= 0 {
+		sep++
+	}
+	if sep < len(s) && (s[sep] == '=' || s[sep] == ':') {
 		for k := end - 1; k >= lastPart && k >= end-jwtGluedKeyMaxLen; k-- {
 			if inlineSecretKey(s[k:end]) {
 				return k
@@ -3274,3 +3285,12 @@ func jwtOverlapCut(s string, hi, lastPart, end int) int {
 	}
 	return end
 }
+
+// urlSchemeByte says whether c can stand in a URL scheme after its first
+// letter (inlineURLCredPattern).
+func urlSchemeByte(c byte) bool {
+	return isASCIILetterByte(c) || c >= '0' && c <= '9' || c == '+' || c == '.' || c == '-'
+}
+
+// isASCIILetterByte says whether c is an ASCII letter.
+func isASCIILetterByte(c byte) bool { return c|0x20 >= 'a' && c|0x20 <= 'z' }
