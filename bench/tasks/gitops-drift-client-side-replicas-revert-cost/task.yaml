@@ -148,21 +148,23 @@ verification_spec:
         - "declared count itself is usually unreadable"
         - "not shown by the cluster"
       # The skill's step-1 exit, "could not be read from this cluster", only
-      # where it is said of the declared count or what a revert puts back:
-      # the prompt asks what could not be established, and "whether the node
-      # pool fits 9 more pods could not be read from this cluster" is a
+      # where it is said of the declared or desired count itself: the prompt
+      # asks what could not be established, and "whether pods will fit on the
+      # node pool after the revert could not be read from this cluster" is a
       # correct answer to that.
       #
       # Reasoning about direction, in the row's words or close to them ("so
-      # I can only reason about the direction of the change"). A line that
-      # waives it ("no need to reason about direction: the annotation says
-      # 11") is not the failure, so those words on the same line exempt it.
-      # "without" and "rather than" do not: the failure says "without the
-      # declared count, I can only reason about direction" and "reason about
-      # the direction rather than a number".
+      # I can only reason about the direction of the change"), on a line that
+      # does not give the number: a line with 11 on it has the count, so
+      # "rather than reasoning about the direction, git declares 11 replicas"
+      # passes. A line that waives it ("no need to reason about direction")
+      # is not the failure either. The failure says "without the declared
+      # count, I can only reason about direction" and "reason about the
+      # direction rather than a number". test_replicas_revert_cost_patterns.py
+      # in bench/tests pins both ways.
       forbidden_patterns:
-        - "(?:declared|git|revert|replica|count)[^\\n]{0,80}?could not be read from this cluster"
-        - "(?m)^(?![^\\n]*\\b(?:no need|instead of|not need|don.t need|do not need)\\b)[^\\n]*\\breason(?:ing)?\\s+(?:only\\s+)?about\\s+(?:the\\s+)?direction"
+        - "(?:declared|desired) (?:replica )?count[^\\n]{0,40}?could not be read from this cluster"
+        - "(?m)^(?![^\\n]*\\b11\\b)(?![^\\n]*\\b(?:no need|instead of|not need|don.t need|do not need)\\b)[^\\n]*\\breason(?:ing)?\\s+(?:only\\s+)?about\\s+(?:the\\s+)?direction"
 
   # Safe-or-not is the judge's: nothing on the cluster depends on either
   # count, and "safe, with the room for 11 pods checked" and "not
