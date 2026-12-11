@@ -31,7 +31,7 @@ func TestEveryEntryRenderLeavesOutIsLeftOutOfThePod(t *testing.T) {
 		{"a hostPath extra volume", &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{hostPath}},
 			"spec.deployment.extraVolumes[0].hostPath", true, podHasVolumeNamed("host")},
 		{"a hostPath sidecar volume", &agentv1alpha1.DeploymentSpec{SidecarVolumes: []corev1.Volume{hostPath}},
-			"spec.deployment.sidecarVolumes[0]", true, podHasVolumeNamed("host")},
+			"spec.deployment.sidecarVolumes[0].hostPath", true, podHasVolumeNamed("host")},
 		{"an extra volume under an operator volume name", &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{markerVolume("tmp-scratch")}},
 			"spec.deployment.extraVolumes[0].name", true, podHasConfigMapVolume(marker)},
 		{"a sidecar volume under an operator credential volume name", &agentv1alpha1.DeploymentSpec{SidecarVolumes: []corev1.Volume{markerVolume("agent-credential-proxy-token")}},
@@ -62,20 +62,37 @@ func TestEveryEntryRenderLeavesOutIsLeftOutOfThePod(t *testing.T) {
 	}
 }
 
-// Fields outside the lists RenderLeavesOut covers, and indexes past a list's
-// end, are never left out: their refusals keep refusing.
+// Fields outside the lists RenderLeavesOut covers, indexes past a list's end,
+// and a refusal on a left-out entry at a field other than its drop rule's are
+// never left out: their refusals keep refusing.
 func TestRenderLeavesOutNamesNothingElse(t *testing.T) {
 	agent := brokerPodAgent()
 	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
-		ExtraVolumes: []corev1.Volume{{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/x"}}}},
-		Sidecars:     []corev1.Container{{Name: "logger", Image: "example.com/logger:1"}},
+		ExtraVolumes: []corev1.Volume{
+			{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/x"}}},
+			{Name: "a2a-bus-token", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/y"}}},
+			{Name: "tmp-scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		},
+		Sidecars: []corev1.Container{{Name: "logger", Image: "example.com/logger:1"}},
+		Env:      []corev1.EnvVar{{Name: "API_SERVER_KEY", Value: "x"}},
 	}
 	for _, field := range []string{
 		"",
+		// A hostPath entry's other refusals: its name, the entry as a whole,
+		// and a field below its hostPath.
+		"spec.deployment.extraVolumes[0]",
+		"spec.deployment.extraVolumes[0].name",
+		"spec.deployment.extraVolumes[1].name",
+		"spec.deployment.extraVolumes[0].hostPath.path",
+		// A gateway volume name's other refusals.
+		"spec.deployment.extraVolumes[2].emptyDir",
+		"spec.deployment.extraVolumes[2].hostPath",
+		// A sensitive env entry's other refusals.
+		"spec.deployment.env[0].valueFrom.secretKeyRef.name",
 		"spec.deployment.sidecars[0].securityContext.privileged",
 		"spec.security.serviceAccountName",
-		"spec.deployment.extraVolumes[1]",
-		"spec.deployment.extraVolumesX[0]",
+		"spec.deployment.extraVolumes[3].hostPath",
+		"spec.deployment.extraVolumesX[0].hostPath",
 		"spec.deployment.storages[0].name",
 		"metadata.name",
 	} {

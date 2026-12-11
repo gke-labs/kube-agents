@@ -53,6 +53,11 @@ func TestAnUpdateThatLeavesTheSpecAsStoredIsAdmittedWithWarnings(t *testing.T) {
 		{"a volume under the bus token's volume name", &agentv1alpha1.DeploymentSpec{
 			ExtraVolumes: []corev1.Volume{{Name: "a2a-bus-token", VolumeSource: emptyDir}},
 		}, "spec.deployment.extraVolumes[0].name", false},
+		// A left-out entry's other refusal: the hostPath is dropped, but the
+		// name refusal isn't excused by it.
+		{"a hostPath volume under the bus token's volume name", &agentv1alpha1.DeploymentSpec{
+			ExtraVolumes: []corev1.Volume{{Name: "a2a-bus-token", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var"}}}},
+		}, "spec.deployment.extraVolumes[0].name", false},
 		{"a privileged sidecar", &agentv1alpha1.DeploymentSpec{
 			Sidecars: []corev1.Container{privileged},
 		}, "spec.deployment.sidecars[0].securityContext.privileged", false},
