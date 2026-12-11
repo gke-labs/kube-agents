@@ -771,3 +771,28 @@ func TestSessionPubCache_DerivesOncePerSeedVersion(t *testing.T) {
 		t.Fatalf("after a rotation get = %q, %v; want the new key %q", got, err, second)
 	}
 }
+
+// TestUnparsedTaskSigningKeysAreLoggedWithoutTheirValue: a set but unusable
+// A2A_TASK_SIGNING_PUBLIC_KEYS loses the task-credential path (it fails
+// closed), so the writer says so when it starts serving schedule asks. The
+// parse error quotes the value, so the line names the variable alone.
+func TestUnparsedTaskSigningKeysAreLoggedWithoutTheirValue(t *testing.T) {
+	const value = "CNOTAKEYVALUE"
+	c := startCredRig(t, func(cfg *Config) {
+		cfg.TaskSigningPublicKeysInvalid = errors.New(`"` + value + `" is not a task-signing public key (C...)`)
+	})
+	waitFor(t, "the log line", loggedContaining(c.rig, "task-signing public keys didn't parse", EnvTaskSigningPublicKeys))
+	if strings.Contains(c.rig.logs.String(), value) {
+		t.Fatal("the log quotes the variable's value")
+	}
+}
+
+// TestParsedTaskSigningKeysLogNothing: with keys that parse, or none set,
+// the writer logs no such line.
+func TestParsedTaskSigningKeysLogNothing(t *testing.T) {
+	c := startCredRig(t, nil)
+	c.g.warnTaskSigningKeysInvalid()
+	if strings.Contains(c.rig.logs.String(), "task-signing public keys didn't parse") {
+		t.Fatal("a gateway with no unparsed keys logged that they didn't parse")
+	}
+}

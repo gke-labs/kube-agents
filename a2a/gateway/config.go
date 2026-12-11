@@ -922,7 +922,9 @@ type Config struct {
 	// (schedule_writer.go); unset, it verifies session turn credentials alone.
 	TaskSigningPublicKeys []string
 	// TaskSigningPublicKeysInvalid is why the variable didn't parse; the
-	// keys are then empty, and the writer verifies no task credential.
+	// keys are then empty, and the writer verifies no task credential. The
+	// writer logs that it is set when it starts serving schedule asks
+	// (warnTaskSigningKeysInvalid), without the error, which quotes the value.
 	TaskSigningPublicKeysInvalid error
 
 	// MaxSessions caps how many session pods run concurrently, gateway-wide

@@ -82,8 +82,8 @@ const (
 // confirm control lands.
 const scheduleConfirmNotAvailableText = "creating or changing a schedule needs your explicit confirm of the exact schedule, and that confirm control isn't available yet; nothing was written. Listing, pausing, resuming and deleting your own schedules work now."
 
-// scheduleRunNotEnabledText is run's answer when admission refuses the
-// run-now write: the creator policy has no exemption for the writer yet.
+// scheduleRunNotEnabledText is run's answer, given before any read or write:
+// the creator policy has no run-now exemption for the writer until #9233.
 const scheduleRunNotEnabledText = "running a schedule from chat isn't enabled on this install yet; it runs at its next scheduled time. Pausing, resuming and deleting work now."
 
 // scheduleNotYoursText is the one answer for a schedule that doesn't exist, a
@@ -127,12 +127,27 @@ func (s dynamicScheduleStore) Delete(ctx context.Context, name string, uid types
 	return s.r.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}})
 }
 
+// warnTaskSigningKeysInvalid logs, once each time this replica starts
+// serving schedule asks, that A2A_TASK_SIGNING_PUBLIC_KEYS was set but didn't
+// parse, so the writer verifies session turn credentials alone and refuses
+// every task credential. It fails closed either way; the line only makes the
+// lost task-credential path visible. The parse error itself quotes the
+// variable's value, so it isn't logged: the line names the variable alone.
+func (g *Gateway) warnTaskSigningKeysInvalid() {
+	if g.cfg.TaskSigningPublicKeysInvalid == nil {
+		return
+	}
+	g.log.Warn("the task-signing public keys didn't parse; the schedule writer verifies session turn credentials alone and refuses every task credential",
+		"env", EnvTaskSigningPublicKeys)
+}
+
 var errScheduleAskRefused = errors.New("the server refused the schedule ask subscription (permissions violation)")
 
 // startScheduleAsks subscribes to every schedule ask on the elected gateway.
 // RunWith runs only while this replica holds the lease, and ctx ends when it
 // loses it, so the subscription is the leader's alone and drains on handover.
 func (g *Gateway) startScheduleAsks(ctx context.Context) {
+	g.warnTaskSigningKeysInvalid()
 	inFlight := newSessionCredentialAsks(scheduleAsksInFlight)
 	denied := make(chan struct{}, 1)
 	remove := g.client.OnAsyncError(func(err error) {

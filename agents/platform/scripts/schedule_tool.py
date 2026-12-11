@@ -213,9 +213,14 @@ def reply(message: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
 # The audit rule for a call the broker relayed to the gateway (cron epic #4685,
 # piece 4), whose answer the gateway gave.
 RULE_RELAYED = "schedule.relayed"
+# The audit rule for a call the broker sent to the relay that came back with
+# no answer (none running, a timeout, no responders): answered
+# SCHEDULE_NOT_AVAILABLE, failing closed, and logged apart from the gateway's.
+RULE_UNANSWERED = "schedule.unanswered"
 # The answer code the gateway gives for success (lib.ScheduleCodeOK).
 ANSWER_OK = "ok"
-# The most of the gateway's text and result carried into the tool result.
+# The most of the gateway's code, text and result carried into the tool result.
+MAX_ANSWER_CODE_CHARS = 64
 MAX_ANSWER_TEXT_CHARS = 2000
 MAX_ANSWER_RESULT_CHARS = 60000
 
@@ -261,7 +266,7 @@ def targeted(request_id: Any) -> dict[str, Any]:
 
 def answer(request_id: Any, gateway_answer: dict[str, Any]) -> dict[str, Any]:
     """The tool result for the gateway's answer: an error result unless its code is ANSWER_OK."""
-    code = str(gateway_answer.get("code", ""))[:64]
+    code = str(gateway_answer.get("code", ""))[:MAX_ANSWER_CODE_CHARS]
     text = str(gateway_answer.get("text", ""))[:MAX_ANSWER_TEXT_CHARS]
     content = [{"type": "text", "text": f"{code}: {text}" if code != ANSWER_OK else text}]
     result = gateway_answer.get("result")

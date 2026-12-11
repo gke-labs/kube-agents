@@ -22714,7 +22714,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         rule, reply = schedule_tool.reply(message)
         relayed = self._relay_schedule_call(principal, message)
         if relayed is not None:
-            rule, reply = schedule_tool.RULE_RELAYED, relayed
+            rule, reply = relayed
         LOGGER.info(
             "schedule request_id=%s principal=%s rule=%s",
             request_id,
@@ -22736,8 +22736,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         self._json(HTTPStatus.OK, reply)
 
-    def _relay_schedule_call(self, principal: Principal | None, message: Any) -> dict[str, Any] | None:
-        """The tool result for a call relayed to the gateway, or None to answer as before.
+    def _relay_schedule_call(
+        self, principal: Principal | None, message: Any
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The audit rule and tool result for a call this route answers by relay, or None to answer as before.
+
+        The rule says who answered: schedule_tool.RULE_RELAYED for the
+        gateway's answer, schedule_tool.RULE_TARGETED for a targeted
+        credential refused here, and schedule_tool.RULE_UNANSWERED when the
+        relay gave no answer.
 
         A call is relayed only when it's a `tools/call` of the tool with a
         valid action, and the caller's credential verified on this route as a
@@ -22759,7 +22766,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # A targeted credential (a turn that names a cluster): the gateway
             # serves claims-only credentials alone, so say so here rather than
             # send the credential over the bus to be refused.
-            return schedule_tool.targeted(message.get("id"))
+            return schedule_tool.RULE_TARGETED, schedule_tool.targeted(message.get("id"))
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         if len(values) != 1:
             return None
@@ -22768,8 +22775,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self.schedule_relay_socket, principal.pod, values[0], action, arguments, SCHEDULE_RELAY_TIMEOUT_SECONDS
         )
         if answer is None:
-            return schedule_tool.not_available(message.get("id"))
-        return schedule_tool.answer(message.get("id"), answer)
+            return schedule_tool.RULE_UNANSWERED, schedule_tool.not_available(message.get("id"))
+        return schedule_tool.RULE_RELAYED, schedule_tool.answer(message.get("id"), answer)
 
     def _handle_mcp_relay(self) -> None:
         """`POST /v1/mcp/<server>`: one JSON-RPC message to a remote MCP server.

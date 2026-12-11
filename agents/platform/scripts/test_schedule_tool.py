@@ -626,6 +626,40 @@ class RelayedScheduleRouteTest(ProfileScheduleRouteTest):
         self.assertEqual([], stub.requests)
 
 
+    def audit_rule(self, message, token):
+        """The rule the broker's schedule audit line names for one call."""
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            self.call(message, token=token)
+        rules = [line.split("rule=", 1)[1] for line in logs.output if "schedule request_id=" in line]
+        self.assertEqual(1, len(rules), logs.output)
+        return rules[0]
+
+    def test_the_audit_line_says_who_answered(self):
+        # The gateway's answer, a targeted credential refused here, and no
+        # answer from the relay each get their own audit rule, so a relay
+        # outage that failed closed never reads as a call the gateway answered.
+        self.relay()
+        self.assertEqual(
+            schedule_tool.RULE_RELAYED,
+            self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), CLAIMS_ONLY["token"]),
+        )
+        self.now = INTERACTIVE_TASK["now"]
+        self.assertEqual(
+            schedule_tool.RULE_TARGETED,
+            self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "pause", name="daily"), INTERACTIVE_TASK["token"]),
+        )
+        self.now = CLAIMS_ONLY["now"]
+        self.relay(status=503, body=b'{"ok":false}')
+        self.assertEqual(
+            schedule_tool.RULE_UNANSWERED,
+            self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), CLAIMS_ONLY["token"]),
+        )
+
+    def test_the_audit_rules_are_distinct(self):
+        rules = (schedule_tool.RULE_RELAYED, schedule_tool.RULE_TARGETED, schedule_tool.RULE_UNANSWERED)
+        self.assertEqual(len(rules), len(set(rules)))
+
+
 class ScheduleAnswerShapeTest(unittest.TestCase):
     def test_call_arguments_reads_only_a_call_of_the_tool_with_a_verb(self):
         self.assertEqual(("run", {"action": "run", "name": "x"}), schedule_tool.call_arguments(tools_call("schedule", "run", name="x")))
