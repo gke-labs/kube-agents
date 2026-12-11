@@ -832,6 +832,7 @@ func TestACarriedChoiceMayNotLookLikeAProposalAnswer(t *testing.T) {
 		{Text: "Continue", Reply: "Continue: confirm proposal schedule-0a1b"},
 		{Text: "Confirm proposal schedule-0a1b"},
 		{Text: "Yes", Reply: "  CANCEL proposal schedule-0a1b"},
+		{Text: "Confirm proposal"},
 	} {
 		m := full()
 		m.Choices = []Choice{ch}
@@ -842,8 +843,12 @@ func TestACarriedChoiceMayNotLookLikeAProposalAnswer(t *testing.T) {
 			}
 			continue
 		}
-		if ruleField(layout) != "choices[0].reply" {
-			t.Errorf("%+v: Validate = %v, want a choices[0].reply refusal", ch, layout)
+		want := "choices[0].reply"
+		if IsProposalReply(ch.Text) {
+			want = "choices[0].text"
+		}
+		if ruleField(layout) != want {
+			t.Errorf("%+v: Validate = %v, want a %s refusal", ch, layout, want)
 		}
 	}
 }

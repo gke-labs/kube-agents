@@ -3004,7 +3004,9 @@ edit. The mark rides in the button, so any press can carry it,
 and it is never authority. It only sends the press to the gateway as the presser's text, where
 the gateway's own checks decide: who may answer, a prompt still open, a reply it recognises.
 A message's choices are all the gateway's or none (`chatmsg.GatewayOwned`), so a mixed one
-isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message.
+isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message. A gateway-owned press also names the message it was made on (`InboundMessage.GatewayPressOn`), and Google Chat's names its clicker (`Viewer`) for a private notice.
+
+**A press of a confirm card (scheduling section 6).** A message reading `Confirm proposal <id>` or `Cancel proposal <id>` (the card's buttons' replies), or the short typed form a text-only card asks for, is the gateway's and never a turn. It is read after the sender is verified and before the session-cap line, so a conversation with a turn waiting still has its press answered once. The stored proposal decides whether it counts: only its requester's press, on its own card, before it lapses. A stop withdraws the stopper's own open proposal, and `/new` withdraws every open proposal in the conversation.
 
 **Every armed backend in one gateway process.** Config lists the armed backends
 (`Backends()`: gchat, slack, teams and discord, in that order) and refuses only half a Slack

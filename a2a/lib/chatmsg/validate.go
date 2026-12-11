@@ -304,9 +304,12 @@ func validateChoices(choices []Choice) error {
 			// a carried one's question is the adapter's to settle.
 			return broke(field+".gateway", "is set by the gateway alone")
 		}
-		if IsProposalReply(ch.Text) || IsProposalReply(ch.Reply) {
-			// A look-alike of a confirm card's button, which the gateway
-			// refuses anyway unless it is pressed on the card itself.
+		// A look-alike of a confirm card's button, which the gateway refuses
+		// anyway unless it is pressed on the card itself.
+		if IsProposalReply(ch.Text) {
+			return broke(field+".text", "is a gateway proposal answer")
+		}
+		if IsProposalReply(ch.Reply) {
 			return broke(field+".reply", "is a gateway proposal answer")
 		}
 		if ch.Reply == "" {

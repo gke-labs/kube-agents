@@ -159,7 +159,7 @@ var ProposalReplyPrefixes = []string{"confirm proposal ", "cancel proposal "}
 func IsProposalReply(s string) bool {
 	t := strings.ToLower(strings.TrimSpace(s))
 	for _, p := range ProposalReplyPrefixes {
-		if strings.HasPrefix(t, p) {
+		if strings.HasPrefix(t, p) || t == strings.TrimSpace(p) {
 			return true
 		}
 	}
