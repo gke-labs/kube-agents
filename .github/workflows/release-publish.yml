@@ -349,38 +349,6 @@ jobs:
           RELEASE_VERSION: ${{ steps.calculate-version.outputs.release_version }}
         run: ./scripts/release/sign_release_artifacts.sh
 
-      # The validated list goes into DIST_DIR before the release is created, so
-      # publish_github_release.sh attaches it with the other assets: every release here is
-      # immutable, and an upload after creation is refused. Report-only: nothing reads the file
-      # yet, so none of these three steps may stop, slow or redden the release (`continue-on-error`,
-      # and a step bound; the bound is also the longest a hang can delay it). A run against the
-      # live bucket took 41 s from a laptop on 2026-12-07 (four builds read). The file is not in
-      # checksums.txt, which package_release_bundle.sh has already written.
-      # github-actions@kube-agents-prow reads the lane's logs bucket (objectViewer), the same
-      # login the CI health job reads it with.
-      - name: Authenticate to Google Cloud (lane-log reader)
-        id: lane-log-auth
-        if: steps.verify-eligibility.outputs.skip_release != 'true'
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
-          service_account: github-actions@kube-agents-prow.iam.gserviceaccount.com
-
-      # The auth step exports GOOGLE_GHA_CREDS_PATH; this login makes that credential the
-      # active account for the script's `gcloud storage` reads, as ci-health.yml and the
-      # staging promotion pipeline do. Without it every read runs on anonymous credentials.
-      - name: Write the Validated List
-        if: steps.verify-eligibility.outputs.skip_release != 'true' && steps.lane-log-auth.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 10
-        env:
-          RELEASE_VERSION: ${{ steps.calculate-version.outputs.release_version }}
-        run: |
-          gcloud auth login --cred-file="${GOOGLE_GHA_CREDS_PATH:?the auth step exported no credential file}" --quiet
-          ./scripts/release/write_validated_list.sh
-
       - name: Publish GitHub Release
         if: steps.verify-eligibility.outputs.skip_release != 'true'
         env:

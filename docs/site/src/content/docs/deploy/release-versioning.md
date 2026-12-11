@@ -96,7 +96,6 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 - `kube-agents-<VERSION>.openvex.json.bundle`: Keyless Cosign signature bundle of the OpenVEX document, signed via GitHub Actions OIDC. Attached with the document.
 - `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, and the OpenVEX document.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
-- `validated-capabilities.json`, on the newest GA release only: the ids of the suite cases validated on the newest GA release the validated-capabilities lane had graded when this release was cut, with that release, its commit and the lane builds read. It names the release the verdict comes from, not the release it is attached to, and `checksums.txt` and its bundle do not cover it. Nothing reads it yet.
 
 Each archive of the two binaries has a `licenses/` directory beside the binary: the license of each Go module compiled into that platform's binary, with its NOTICE file where it has one, under `licenses/third_party/`, and the Go license under `licenses/third_party/go/`. Archives from releases published before the directory was added do not have it.
 

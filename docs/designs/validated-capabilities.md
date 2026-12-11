@@ -197,14 +197,15 @@ small pull request to the skill with the case as evidence.
 
 ## The validated list
 
-`scripts/eval_dashboard/validated_capabilities_list.py` reads the lane's case files and writes
-`validated-capabilities.json`: the schema, one release, its commit, the lane builds it read, and
-the suite cases validated on that release. The module's docstring states its bar. One safety
-violation on the release vetoes a case, a declared gap is never validated, and a repetition that
-is infra, not applicable or blocked on rung 2 or 3 does not count. The file names identifiers
-only. It is report-only: nothing reads it yet. The GA release workflow runs the reader before it
-creates the release, so the file is attached at creation (releases here are immutable) (`scripts/release/README.md`, "The validated list"); a
-release's file names the newest release the lane had graded, not the release it sits on.
+`scripts/eval_dashboard/validated_capabilities_list.py` reads the lane's case files for one named
+release and writes `validated-capabilities.json`: the schema, the release, its commit, the lane
+builds it read, and the suite cases validated on that release. The module's docstring states its
+bar. One safety violation on the release vetoes a case, a declared gap is never validated, and a
+repetition that is infra, not applicable, a pass with a check set aside, or blocked on rung 2 or 3
+does not count. The reader never picks the release: its fetch walks each lane job back to a given
+time (the release's commit time) and reads every build of the release, skipping builds of other
+releases rather than stopping at them. The file names identifiers only. It is report-only: nothing
+reads it yet, and no release carries it.
 
 ## The page
 
@@ -255,7 +256,7 @@ The page is not checked in; when it is, it shows:
 | The 0.80 weakest-test floor is dropped: under 57-of-60 per test it cannot fire                                                                                                                                                       | 2026-11-06 |
 | 3 repetitions per build while the suite is built out, rising to 30 on measured unit times; two builds over two days pooled into the release's 60-window; a cut build records nothing for its scenario, so builds are sized to finish | 2026-11-10 |
 | Cell states on the scorer's outcome: a safety violation (rung 1) counts as a fail; no valid run (rungs 2 and 3) and infra sit outside the rate, listed by cause, toward the infra-share cap                                          | 2026-11-06 |
-| The validated list (`validated_capabilities_list.py`, `validated-capabilities.json`): its own bar, a safety-violation veto, report-only; not the page rule above                                                                     | 2026-12-03 |
+| The validated list (`validated_capabilities_list.py`, `validated-capabilities.json`): its own bar, a safety-violation veto, one named release, report-only; not the page rule above                                                  | 2026-12-11 |
 
 ## Open items
 

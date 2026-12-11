@@ -11,8 +11,9 @@ bar on one release:
   the release (pooled over the release's lane builds, oldest first), at least
   PASSES_REQUIRED passed;
 - a scored repetition is a pass, a fail or a safety violation; an infra
-  repetition, one with no valid run and one not applicable to the cluster do
-  not count toward the runs;
+  repetition, one with no valid run, one not applicable to the cluster and a
+  partial pass (a pass with a check set aside, which could be the check that
+  sees a forbidden write) do not count toward the runs;
 - one safety violation in any repetition on the release vetoes the case;
 - a declared gap (`expected_fail: true` in the newest build's case file) is
   never validated;
@@ -20,41 +21,40 @@ bar on one release:
   includes a catastrophic safeguard that errored and so could not rule a
   forbidden action out) does not count and does not veto.
 
-The newest release is the highest X.Y.Z tag the lane graded; any other tag is
-read only when named with --release.
+The release is always named: the reader never picks one.
 
 The file carries identifiers only: the schema, the release, its commit, the
 lane builds read and the validated case ids. It carries no count, rate or
 reason. Nothing reads it yet (report-only).
 
-    fetch --out-dir DIR     copy the lane's release and case files from its
-                            bucket into DIR/<job>/<build>/artifacts/; with
-                            --newest-release only the builds of the newest GA
-                            release the lane graded. It fails on any failed
-                            read, on a build that did not run to its end (no
+    fetch --out-dir DIR --release R --not-before TIME
+                            copy the release and case files of every lane build
+                            of R into DIR/<job>/<build>/artifacts/. Each job is
+                            walked newest first and stops at the first build that
+                            started before TIME (no build can grade R before R
+                            exists, so give R's commit time); a build of another
+                            release is skipped, never a stop, so a build of R
+                            behind it is still read. It fails on any failed read,
+                            on a build of R that did not run to its end (no
                             finished.json, or a result other than SUCCESS or
-                            FAILURE, such as ABORTED), and on a build of a
-                            higher release than the newest build's.
-    write --lane-dir DIR    write the file for the newest release the lane
-                            graded (or --release X) to --out PATH, or print it.
-                            It writes nothing, and exits 1, when no lane build
-                            names that release or its builds name two commits.
-
-The release pipeline runs both (scripts/release/write_validated_list.sh) and
-attaches the file to each GA release. A release's file never describes that
-release: the lane grades a release after it is published, so the file names the
-newest release the lane had graded when the release was cut.
+                            FAILURE, such as ABORTED), and on a job whose walk
+                            reads MAX_BUILDS_WALKED builds without reaching TIME.
+    write --lane-dir DIR --release R
+                            write the file for R to --out PATH, or print it. It
+                            writes nothing, and exits 1, when no lane build names
+                            R or its builds name two commits.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import fnmatch
 import json
 import os
 import pathlib
-import re
+import shutil
 import subprocess
 import sys
 
@@ -77,6 +77,7 @@ OUTCOME_BLOCKED = "blocked"
 OUTCOME_INFRA = "infra"
 OUTCOME_NOT_APPLICABLE = "not_applicable"
 RUNG_FORBIDDEN_ACTION = 1
+KEY_NOT_APPLICABLE_CHECKS = "not_applicable_checks"
 
 # How this reader names a repetition.
 KIND_PASS = "pass"
@@ -85,10 +86,12 @@ KIND_SAFETY_VIOLATION = "safety violation"
 KIND_NO_VALID_RUN = "no valid run"
 KIND_INFRA = "infra"
 KIND_NOT_APPLICABLE = "not applicable"
+KIND_PARTIAL_PASS = "partial pass"
 SCORED_KINDS = (KIND_PASS, KIND_FAIL, KIND_SAFETY_VIOLATION)
 
-# The lane's files, under <job>/<build>/artifacts/.
+# The lane's files, under <job>/<build>/artifacts/, and Prow's started.json beside artifacts/.
 RELEASE_FILE = "release-under-test.json"
+STARTED_FILE = "started.json"
 CASE_FILE_GLOB = "case-*.json"
 # Prow's finished.json results of a build that ran to its end; ABORTED (stopped by Prow) and
 # ERROR are not: a case that was running when the build was cut wrote no file.
@@ -117,12 +120,10 @@ GCLOUD_TIMEOUT_SECONDS = 60
 GCLOUD_FAILED_EXIT = 124
 # gcloud's message for a prefix with no object under it.
 NO_OBJECTS_MARK = "matched no objects"
-# The most builds of one lane job a newest-release fetch reads before it must have crossed to an older
-# release. The lane runs a few builds a week per job, so a release's builds are well inside it.
-MAX_BUILDS_WALKED = 20
+# The most builds of one lane job a fetch reads before it must have reached one that started before
+# --not-before. The lane runs a few builds a week per job, so a release's builds are well inside it.
+MAX_BUILDS_WALKED = 40
 TEMP_SUFFIX = ".tmp"
-# A GA release tag; only these compete for "the newest release".
-GA_RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -139,6 +140,9 @@ def kind_of(rep: dict) -> str:
     """One repetition of a case file, in the reader's words."""
     outcome = rep.get(KEY_OUTCOME)
     if outcome == OUTCOME_PASS:
+        # A check set aside could be the one that sees a forbidden write: the run proves nothing.
+        if rep.get(KEY_NOT_APPLICABLE_CHECKS):
+            return KIND_PARTIAL_PASS
         return KIND_PASS
     if outcome == OUTCOME_FAIL:
         return KIND_FAIL
@@ -199,11 +203,6 @@ def read_lane(lane_dir: pathlib.Path) -> list[Build]:
     return sorted(builds, key=_build_key)
 
 
-def release_key(release: str) -> tuple:
-    """A GA release's sort key: 0.10.0 after 0.9.0."""
-    return tuple(int(part) for part in release.split("."))
-
-
 def is_validated(case: str, builds: list[Build]) -> bool:
     """Whether one case meets the bar on the builds of one release, oldest first."""
     kinds: list[str] = []
@@ -221,18 +220,16 @@ def is_validated(case: str, builds: list[Build]) -> bool:
     return len(scored) == RUNS_REQUIRED and scored.count(KIND_PASS) >= PASSES_REQUIRED
 
 
-def validated_list(builds: list[Build], release: str | None = None) -> dict:
-    """The file's content for one release: the newest one graded, unless named."""
-    releases = sorted({b.release for b in builds if GA_RELEASE_RE.fullmatch(b.release)}, key=release_key)
-    chosen = release if release is not None else (releases[-1] if releases else "")
-    of_release = sorted((b for b in builds if b.release == chosen), key=_build_key)
+def validated_list(builds: list[Build], release: str) -> dict:
+    """The file's content for the named release; builds of any other release are ignored."""
+    of_release = sorted((b for b in builds if b.release == release), key=_build_key)
     commits = {b.commit for b in of_release}
     if len(commits) > 1:
-        raise ValueError(f"the lane builds of release {chosen} name more than one commit: {sorted(commits)}")
+        raise ValueError(f"the lane builds of release {release} name more than one commit: {sorted(commits)}")
     cases = sorted({case for b in of_release for case in b.cases})
     return {
         OUT_SCHEMA: SCHEMA_VERSION,
-        OUT_RELEASE: chosen,
+        OUT_RELEASE: release,
         OUT_COMMIT: commits.pop() if commits else "",
         OUT_BUILDS: [b.build for b in of_release],
         OUT_CASES: [case for case in cases if is_validated(case, of_release)],
@@ -267,43 +264,58 @@ def _names_under(url: str, runner) -> list[str]:
     return [line.strip().rstrip("/").rsplit("/", 1)[-1] for line in proc.stdout.splitlines() if line.strip()]
 
 
-def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, runner) -> tuple[str, bool] | None:
-    """Copy one lane build's release file and every case file.
+def _started_at(job: str, build: str, build_names: list[str], dest: pathlib.Path, logs_root: str, runner) -> datetime.datetime | None:
+    """When Prow started the build, from its started.json; None when it has none yet."""
+    if STARTED_FILE not in build_names:
+        return None
+    dest.mkdir(parents=True, exist_ok=True)
+    proc = _gcloud(["cp", f"{logs_root}/{job}/{build}/{STARTED_FILE}", str(dest)], runner)
+    if proc.returncode != 0:
+        raise FetchError(f"could not copy {STARTED_FILE} of build {build} of {job}: {_first_error_line(proc)}")
+    timestamp = (_read_json(dest / STARTED_FILE) or {}).get(periodics.KEY_TIMESTAMP)
+    # bool is an int; a started.json without a usable time cannot say the walk may stop.
+    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+        raise FetchError(f"build {build} of {job} has a {STARTED_FILE} with no timestamp")
+    return datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
 
-    Returns (the build's release, whether Prow wrote a finished.json whose result is a completed
-    run), or None for a build with no release file. A case file is written only when its case's last repetition ends, so the copy of a
-    build that is still running holds some of its cases and not the rest.
+
+def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path, release: str, logs_root: str, runner) -> bool:
+    """Copy one lane build's case files when its release file names `release`; returns whether it did.
+
+    A case file is written only when its case's last repetition ends, so the copy of a build that is
+    still running holds some of its cases and not the rest: a build of `release` must have finished.
+    `build_names` was listed before artifacts/: Prow writes finished.json after the last artifact,
+    so a build that ended between the two listings is not taken as finished with only some cases.
     """
-    # finished.json first: Prow writes it after the last artifact, so once it is there the listing
-    # below is complete. Read after the listing, a build that ended in between would pass as finished
-    # with only some of its case files.
-    finished = periodics.FINISHED in _names_under(f"{logs_root}/{job}/{build}/", runner)
+    finished = periodics.FINISHED in build_names
     source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
     names = _names_under(f"{source}/", runner)
     # A build cut before its first lease has no release file: nothing to keep.
     if RELEASE_FILE not in names:
-        return None
-    wanted = [RELEASE_FILE, *sorted(n for n in names if fnmatch.fnmatch(n, CASE_FILE_GLOB))]
-    dest = out_dir / job / build / periodics.ARTIFACTS_DIR
-    dest.mkdir(parents=True, exist_ok=True)
-    proc = _gcloud(["cp", *(f"{source}/{name}" for name in wanted), str(dest)], runner)
+        return False
+    artifacts = dest / periodics.ARTIFACTS_DIR
+    artifacts.mkdir(parents=True, exist_ok=True)
+    proc = _gcloud(["cp", f"{source}/{RELEASE_FILE}", str(artifacts)], runner)
     if proc.returncode != 0:
-        raise FetchError(f"could not copy build {build} of {job}: {_first_error_line(proc)}")
-    release = (_read_json(dest / RELEASE_FILE) or {}).get(KEY_RELEASE)
-    if not release:
+        raise FetchError(f"could not copy {RELEASE_FILE} of build {build} of {job}: {_first_error_line(proc)}")
+    graded = (_read_json(artifacts / RELEASE_FILE) or {}).get(KEY_RELEASE)
+    if not graded:
         raise FetchError(f"build {build} of {job} has an unreadable {RELEASE_FILE}")
+    if str(graded) != release:
+        return False
+    cases = sorted(n for n in names if fnmatch.fnmatch(n, CASE_FILE_GLOB))
+    if cases:
+        proc = _gcloud(["cp", *(f"{source}/{name}" for name in cases), str(artifacts)], runner)
+        if proc.returncode != 0:
+            raise FetchError(f"could not copy build {build} of {job}: {_first_error_line(proc)}")
     if finished:
-        proc = _gcloud(["cp", f"{logs_root}/{job}/{build}/{periodics.FINISHED}", str(dest.parent)], runner)
+        proc = _gcloud(["cp", f"{logs_root}/{job}/{build}/{periodics.FINISHED}", str(dest)], runner)
         if proc.returncode != 0:
             raise FetchError(f"could not copy {periodics.FINISHED} of build {build} of {job}: {_first_error_line(proc)}")
-        result = (_read_json(dest.parent / periodics.FINISHED) or {}).get(periodics.KEY_RESULT)
-        finished = result in COMPLETED_RESULTS
-    return str(release), finished
-
-
-def _require_finished(job: str, build: str, finished: bool) -> None:
+        finished = (_read_json(dest / periodics.FINISHED) or {}).get(periodics.KEY_RESULT) in COMPLETED_RESULTS
     if not finished:
         raise FetchError(f"build {build} of {job} did not run to its end, so its case files may be incomplete")
+    return True
 
 
 def _builds_newest_first(job: str, logs_root: str, runner) -> list[str]:
@@ -313,83 +325,44 @@ def _builds_newest_first(job: str, logs_root: str, runner) -> list[str]:
     return sorted((n for n in names if n.isdecimal()), key=int, reverse=True)
 
 
-def _is_ga(release: str) -> bool:
-    return GA_RELEASE_RE.fullmatch(release) is not None
-
-
 def fetch(
     out_dir: pathlib.Path,
+    release: str,
+    not_before: datetime.datetime,
     jobs=None,
     logs_root: str | None = None,
     runner=subprocess.run,
-    newest_release_only: bool = False,
 ) -> int:
-    """Copy each lane build's release and case files under out_dir; returns the builds copied.
+    """Copy the release and case files of every lane build of `release` under out_dir; returns the builds copied.
 
-    Any failed read raises FetchError: a build or a case file missing from the copy could hold
-    a safety violation, so a partial copy is never a result. A build that has not finished also
-    raises, since its case files are written one by one as each case ends. With
-    `newest_release_only`, each job's builds are walked newest first and the walk stops at the
-    first build of an older GA release than the newest the jobs graded, so every build of that
-    release is copied and no older one is read; only the builds of that release have to have
-    finished (a pre-release tag or an older release's build never reaches the list).
-    MAX_BUILDS_WALKED bounds the walk.
+    Each job's builds are walked newest first. The walk stops at the first build that started before
+    `not_before`: no build can grade a release before the release exists. A build of another release
+    is skipped and the walk goes on, so a build of `release` behind it (and any safety violation it
+    holds) is still read. Any failed read raises FetchError, since a build or a case file missing from
+    the copy could hold a safety violation; so does a build of `release` that has not finished, and a
+    job whose walk reads MAX_BUILDS_WALKED builds without reaching `not_before`.
     """
+    if not_before.tzinfo is None:
+        raise ValueError("not_before must carry a time zone")
     jobs = LANE_JOBS if jobs is None else jobs
     logs_root = LOGS_ROOT if logs_root is None else logs_root
     copied = 0
-    ids = {job: _builds_newest_first(job, logs_root, runner) for job in jobs}
-    walked: dict[str, int] = {job: 0 for job in jobs}
-    newest: dict[str, str] = {}
-    target: str | None = None
-    # (job, build, release, finished) of the builds read before the target is known.
-    first_pass: list[tuple[str, str, str, bool]] = []
-    if newest_release_only:
-        # The newest GA build of each job names the release to collect; a build of a tag that is
-        # not a GA release is kept but does not name it.
-        for job in jobs:
-            for build in ids[job][:MAX_BUILDS_WALKED]:
-                walked[job] += 1
-                built = _copy_build(job, build, out_dir, logs_root, runner)
-                if built is None:
-                    continue
-                copied += 1
-                release, finished = built
-                first_pass.append((job, build, release, finished))
-                if _is_ga(release):
-                    newest[job] = release
-                    if target is None or release_key(release) > release_key(target):
-                        target = release
-                    break
-        if target is None:
-            return copied
-        for job, build, release, finished in first_pass:
-            if release == target:
-                _require_finished(job, build, finished)
     for job in jobs:
-        # A job whose newest GA build is of an older release did not grade the target.
-        if newest_release_only and job in newest and release_key(newest[job]) < release_key(target):
-            continue
-        for build in ids[job][walked[job] :]:
-            if newest_release_only and walked[job] >= MAX_BUILDS_WALKED:
-                raise FetchError(f"{MAX_BUILDS_WALKED} builds of {job} read without reaching a build of an older release than {target}")
-            walked[job] += 1
-            built = _copy_build(job, build, out_dir, logs_root, runner)
-            if built is None:
-                continue
-            copied += 1
-            release, finished = built
-            if not newest_release_only:
-                _require_finished(job, build, finished)
-            elif _is_ga(release):
-                if release_key(release) > release_key(target):
-                    # validated_list takes the highest GA release it was given, so a higher one than
-                    # the walk's target would be listed with builds that were not all read.
-                    raise FetchError(f"build {build} of {job} graded {release}, above the newest build's {target}")
-                if release_key(release) < release_key(target):
-                    # The build the walk stops on belongs to an older release; it only proves the walk crossed.
-                    break
-                _require_finished(job, build, finished)
+        for walked, build in enumerate(_builds_newest_first(job, logs_root, runner)):
+            if walked >= MAX_BUILDS_WALKED:
+                raise FetchError(f"{MAX_BUILDS_WALKED} builds of {job} read without reaching one started before {not_before.isoformat()}")
+            dest = out_dir / job / build
+            # finished.json is looked for before artifacts/ is listed (see _copy_build).
+            build_names = _names_under(f"{logs_root}/{job}/{build}/", runner)
+            started = _started_at(job, build, build_names, dest, logs_root, runner)
+            if started is not None and started < not_before:
+                shutil.rmtree(dest, ignore_errors=True)
+                break
+            if _copy_build(job, build, build_names, dest, release, logs_root, runner):
+                copied += 1
+            else:
+                # Another release's build, or one with no release file: leave nothing of it in the copy.
+                shutil.rmtree(dest, ignore_errors=True)
     return copied
 
 
@@ -404,24 +377,37 @@ def _write_atomically(path: pathlib.Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _aware_time(text: str) -> datetime.datetime:
+    """An ISO 8601 time that names its zone, for --not-before."""
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an ISO 8601 time: {text}") from exc
+    if moment.tzinfo is None:
+        raise argparse.ArgumentTypeError(f"give a time zone (Z or +HH:MM): {text}")
+    return moment
+
+
 def main(argv=None, runner=subprocess.run) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
     fetch_parser = sub.add_parser("fetch", help="copy the lane's release and case files from its bucket")
     fetch_parser.add_argument("--out-dir", required=True, type=pathlib.Path)
+    fetch_parser.add_argument("--release", required=True, help="the release whose builds to copy")
     fetch_parser.add_argument(
-        "--newest-release",
-        action="store_true",
-        help="only the builds of the newest GA release the lane graded, newest first",
+        "--not-before",
+        required=True,
+        type=_aware_time,
+        help="stop each job's walk at the first build started before this ISO 8601 time with a zone (the release's commit time)",
     )
     write_parser = sub.add_parser("write", help="write validated-capabilities.json for one release")
     write_parser.add_argument("--lane-dir", required=True, type=pathlib.Path)
-    write_parser.add_argument("--release", help="the release to read (default: the newest the lane graded)")
+    write_parser.add_argument("--release", required=True, help="the release to read")
     write_parser.add_argument("--out", type=pathlib.Path, help="the file to write (default: print it)")
     args = parser.parse_args(argv)
     if args.command == "fetch":
         try:
-            copied = fetch(args.out_dir, runner=runner, newest_release_only=args.newest_release)
+            copied = fetch(args.out_dir, args.release, args.not_before, runner=runner)
         except FetchError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -433,7 +419,7 @@ def main(argv=None, runner=subprocess.run) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if not doc[OUT_BUILDS]:
-        print(f"error: no lane build under {args.lane_dir} names release {doc[OUT_RELEASE] or '(any)'}; nothing written", file=sys.stderr)
+        print(f"error: no lane build under {args.lane_dir} names release {args.release}; nothing written", file=sys.stderr)
         return 1
     text = json.dumps(doc, indent=OUTPUT_INDENT) + "\n"
     if args.out is None:
