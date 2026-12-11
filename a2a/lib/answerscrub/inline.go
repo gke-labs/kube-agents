@@ -373,6 +373,24 @@ func markerGlueKeyStart(run string) int {
 		}
 		p = q - 1
 	}
+	// A value joined to the end key by "." or "-" ("<value>-token=") is read
+	// back as part of the key. The longest credential key after a "." or "-"
+	// in the last markerGlueKeyWindow bytes of the end key ends the value
+	// there, when what comes before it in the end key is token-shaped, so
+	// "db.password=" keeps its key whole. A joiner with nothing in front of
+	// it ("-<value>-token=") is passed over. A key is read by its ending, so
+	// in "<a>-<b>-token=" the cut is before "<b>-token" and only <a> goes.
+	for m := max(k+1, j-markerGlueKeyWindow); m < j; m++ {
+		if (run[m-1] == '.' || run[m-1] == '-') && markerGlueWordByte(run[m]) && inlineSecretKey(run[m:j]) {
+			front := run[k : m-1]
+			if valueTokenShaped(trimValueEdges(front)) {
+				return m
+			}
+			if hasAlnum(front) {
+				break
+			}
+		}
+	}
 	return k
 }
 
