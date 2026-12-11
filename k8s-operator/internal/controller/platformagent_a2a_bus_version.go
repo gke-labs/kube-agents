@@ -529,7 +529,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	freezeNote := ""
 	if stsRead != nil && srv.read && srv.anyRead {
 		floor, hasFloor := a2aBusFloor(rec, srv)
-		unsafeLive := a2aBusSpecImageMovesUnsafely(live, floor, hasFloor, srv)
+		unsafeLive := a2aBusSpecImageMovesUnsafely(live, floor, hasFloor, rec != nil || recErr != nil, srv)
 		switch {
 		case unsafeLive && stsRead.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType:
 			freezeNote = fmt.Sprintf(a2aBusRollOnDeleteNote, stsRead.Name)

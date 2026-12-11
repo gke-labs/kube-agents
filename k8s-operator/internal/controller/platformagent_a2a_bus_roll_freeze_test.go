@@ -276,7 +276,7 @@ func TestTheSpecImageUnsafeTest(t *testing.T) {
 		{"two lines up", "nats:2.15.0-alpine", v("2.12.15"), true},
 		{"one line up for every server", busWalkImage21215, v("2.12.15"), false},
 	} {
-		if got := a2aBusSpecImageMovesUnsafely(c.spec, c.floor, true, srv); got != c.want {
+		if got := a2aBusSpecImageMovesUnsafely(c.spec, c.floor, true, true, srv); got != c.want {
 			t.Errorf("%s: unsafe %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -507,5 +507,38 @@ func TestAPodTheStatefulSetDoesntOwnIsIgnored(t *testing.T) {
 	rig.reconcile()
 	if p := busRollPartition(t, rig); p != 2 {
 		t.Fatalf("partition %d with a stray unowned pod at an overflowing ordinal, want 2", p)
+	}
+}
+
+// An unversioned pin the guard accepts (no record, nothing to keep) is not
+// a hold, so it never freezes the roll.
+func TestAnUnversionedPinTheGuardAcceptsDoesNotFreeze(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "mirror.example/nats:custom", "")
+	t.Setenv(a2aNATSImageEnvVar, "mirror.example/nats:custom")
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	g := rig.reconcile()
+	if g.image != "mirror.example/nats:custom" {
+		t.Fatalf("guard = %+v; want the pin accepted", g)
+	}
+	rig.reconcile()
+	if p := busRollPartition(t, rig); p != 0 || a2aBusRollFrozen(rig.sts()) {
+		t.Fatalf("partition %d, frozen %v under an accepted unversioned pin; want no freeze", p, a2aBusRollFrozen(rig.sts()))
+	}
+	if strings.Contains(rig.last.message, "paused") || rig.last.version.reason == a2aBusVersionReasonRollPaused {
+		t.Fatalf("guard reports a pause under an accepted pin: %+v", rig.last)
+	}
+}
+
+// With a record, the guard refuses an unversioned pin, and the roll it would
+// make is frozen as before.
+func TestAnUnversionedPinOverARecordStillFreezes(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "mirror.example/nats:custom", recJSON("2.14.10"))
+	t.Setenv(a2aNATSImageEnvVar, "mirror.example/nats:custom")
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	if g := rig.reconcile(); g.image != "" {
+		t.Fatalf("guard = %+v; want the unversioned pin refused over a record", g)
+	}
+	if p := busRollPartition(t, rig); p != 2 || !a2aBusRollFrozen(rig.sts()) {
+		t.Fatalf("partition %d, frozen %v; want the roll frozen at 2", p, a2aBusRollFrozen(rig.sts()))
 	}
 }

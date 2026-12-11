@@ -41,15 +41,18 @@ const a2aBusRollFreezeOwner = "kubeagents-bus-roll-freeze"
 // spec, would move a server that answered against the hold rule: a server not
 // already on its version, taken below floor (the newest version that has
 // run) or more than one released line up. A spec image that says no version
-// can't be judged, and counts as unsafe while any server answered.
-func a2aBusSpecImageMovesUnsafely(spec string, floor a2aBusServerVersion, hasFloor bool, srv a2aBusServers) bool {
+// can't be judged: it counts as unsafe while any server answered and recorded
+// is true (a record, or one that can't be read), the terms on which
+// guardA2ABusImage refuses it. With no record the guard accepts such an
+// image, so it doesn't freeze the roll either.
+func a2aBusSpecImageMovesUnsafely(spec string, floor a2aBusServerVersion, hasFloor, recorded bool, srv a2aBusServers) bool {
 	x, versioned := a2aBusImageVersion(spec)
 	for _, rv := range srv.running {
 		if rv.Err != nil || rv.Down {
 			continue
 		}
 		if !versioned {
-			return true
+			return recorded
 		}
 		if rv.Version == x {
 			continue
