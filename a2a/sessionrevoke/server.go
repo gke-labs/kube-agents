@@ -57,7 +57,14 @@ type checkAnswer struct {
 //
 // A malformed query is 400 and any other method 405, each with ok false.
 func Handler(set *Set) http.Handler {
+	return HandlerWithRelay(set, nil)
+}
+
+// HandlerWithRelay is Handler plus the schedule tool's relay on
+// POST /schedule (relay.go). A nil relay answers 503 there.
+func HandlerWithRelay(set *Set, relay *ScheduleRelay) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/schedule", scheduleHandler(relay))
 	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			answer(w, http.StatusMethodNotAllowed, false, "GET only")
@@ -161,7 +168,12 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.Socket, err)
 	}
-	srv := &http.Server{Handler: Handler(set), ReadHeaderTimeout: readHeaderTimeout}
+	// The schedule relay's own connection: the broker's identity again, but
+	// not the turn-end consumer's connection, so an answer to an ask never
+	// shares its inbox or its subscriptions.
+	var relayConn atomic.Pointer[nats.Conn]
+	relay := NewScheduleRelay(relayConn.Load, 0)
+	srv := &http.Server{Handler: HandlerWithRelay(set, relay), ReadHeaderTimeout: readHeaderTimeout}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
 	defer func() {
@@ -227,6 +239,21 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("connect to the bus: %w", err)
 	}
 	defer nc.Close()
+	rc, err := nats.Connect(cfg.URL, append([]nats.Option{
+		nats.Name("a2a-schedule-relay"),
+		nats.Timeout(lib.DialTimeout),
+		nats.RetryOnFailedConnect(true),
+		nats.MaxReconnects(-1),
+		nats.ReconnectJitter(reconnectJitter, reconnectJitterTLS),
+	}, cfg.NATSOptions...)...)
+	if err != nil {
+		// The relay is optional: without it the broker answers the tool as
+		// not available, and revocation is unaffected.
+		log.Warn("the schedule relay has no bus connection; the schedule tool answers not available", "err", err)
+	} else {
+		relayConn.Store(rc)
+		defer rc.Close()
+	}
 	if _, err := nc.Subscribe(lib.SessionTurnEndSubject, func(m *nats.Msg) {
 		rec, err := lib.ParseSessionTurnEndRecord(m.Data)
 		if err != nil {

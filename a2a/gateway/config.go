@@ -16,6 +16,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/taskcred"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -915,6 +916,16 @@ type Config struct {
 	// rather than guess at the cap, and still starts, as the callout does.
 	TaskCredentialMaxLifetime        time.Duration
 	TaskCredentialMaxLifetimeInvalid error
+	// TaskSigningPublicKeys (A2A_TASK_SIGNING_PUBLIC_KEYS, comma-separated)
+	// are the task-signing public keys, the dispatcher's. The schedule tool's
+	// writer verifies a dispatcher's claims-only credential with them
+	// (schedule_writer.go); unset, it verifies session turn credentials alone.
+	TaskSigningPublicKeys []string
+	// TaskSigningPublicKeysInvalid is why the variable didn't parse; the
+	// keys are then empty, and the writer verifies no task credential. The
+	// writer logs that it is set when it starts serving schedule asks
+	// (warnTaskSigningKeysInvalid), without the error, which quotes the value.
+	TaskSigningPublicKeysInvalid error
 
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
@@ -1138,6 +1149,10 @@ const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
 // (Config.SessionSigningSeedFile), as the operator renders it.
 const EnvSessionSigningSeedFile = "A2A_SESSION_SIGNING_SEED_FILE"
 
+// EnvTaskSigningPublicKeys names the task-signing public keys
+// (Config.TaskSigningPublicKeys), the callout's variable.
+const EnvTaskSigningPublicKeys = "A2A_TASK_SIGNING_PUBLIC_KEYS"
+
 // maxTaskCredentialMaxLifetime is the most A2A_TASK_CREDENTIAL_MAX_LIFETIME
 // may be, the callout's ceiling on it.
 const maxTaskCredentialMaxLifetime = 7 * 24 * time.Hour
@@ -1313,6 +1328,12 @@ func FromEnv() (*Config, error) {
 	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
 	cfg.SessionSigningSeedFile = strings.TrimSpace(os.Getenv(EnvSessionSigningSeedFile))
 	cfg.TaskCredentialMaxLifetime, cfg.TaskCredentialMaxLifetimeInvalid = parseTaskCredentialMaxLifetime(os.Getenv(EnvTaskCredentialMaxLifetime))
+	if raw := strings.TrimSpace(os.Getenv(EnvTaskSigningPublicKeys)); raw != "" {
+		cfg.TaskSigningPublicKeys, cfg.TaskSigningPublicKeysInvalid = taskcred.ParseTrustedKeys(raw)
+		if cfg.TaskSigningPublicKeysInvalid != nil {
+			cfg.TaskSigningPublicKeys = nil
+		}
+	}
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}

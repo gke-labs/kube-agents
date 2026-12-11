@@ -201,6 +201,9 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	credentialProxySessionRevocationsEnvVar: true,
 	credentialProxyNATSURLEnvVar:            true,
 	a2aNATSCAFileEnv:                        true,
+	// The schedule tool's switch: its calls relay through the revocation
+	// process, which an exec pod doesn't run.
+	a2aMintRunClaimsEnvVar: true,
 }
 
 func credentialProxyExecTierName(agent *agentv1alpha1.PlatformAgent) string {

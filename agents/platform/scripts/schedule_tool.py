@@ -1,30 +1,29 @@
 #!/usr/bin/env python3
-"""The `schedule` MCP tool's surface, which the credential proxy answers itself.
+"""The `schedule` MCP tool's surface, which the credential proxy answers.
 
 docs/designs/scheduling-on-profiles.md §6: a brokered MCP tool named
 `schedule`, with `cronjob` kept as an alias, and the verbs list, get, history,
 create, update, pause, resume, delete and run. A worker reaches it the way it
 reaches any brokered MCP server, through the broker's relay route, here
-`POST /v1/mcp/schedule` (SCHEDULE_ROUTE); no upstream stands behind it.
+`POST /v1/mcp/schedule` (SCHEDULE_ROUTE).
 
-This release is the plumbing alone. Every verb, the reads included, fails
-closed with SCHEDULE_NOT_AVAILABLE and reads or writes nothing: no
-AgentSchedule, no Kubernetes call, no other service. Reads and writes arrive
-with the gateway as the schedule writer (decided on #4685): the broker relays
-each verb with the caller's credential to the gateway, which verifies it again
-and writes with its own ServiceAccount. The broker's ServiceAccount is shared
-with the exec tier, so it can't hold AgentSchedule RBAC itself. That change
-keeps SCHEDULE_NOT_AVAILABLE for anything it doesn't serve, and may only
-replace it, verb by verb, with an answer it serves.
+The broker answers `initialize`, `ping` and `tools/list` itself, and relays
+each `tools/call` from a person's own turn that names no cluster (a
+claims-only credential) to the A2A gateway, which verifies the credential
+again and acts with its own ServiceAccount (decided on #4685). The gateway
+serves list, get, history, pause, resume and delete on the person's own
+schedules, and refuses run (until #9233), create and update (until the
+person's confirm of the exact schedule lands). The broker's ServiceAccount is
+shared with the exec tier, so it can't hold AgentSchedule RBAC itself. A call
+it can't relay (no relay, no answer, a timeout) is SCHEDULE_NOT_AVAILABLE: the
+route fails closed.
 
 The broker offers the tool only while SCHEDULE_TOOL_ENV is "true" in the
 broker's own environment, read the way the gateway reads its copy
-(gateway.EnvMintRunClaims): the requester and interactive claims the writes
-will rest on exist only while the gateway mints them. The operator renders
-that variable on the gateway alone; no install renders it on the
-credential-proxy yet, so the tool is dark everywhere. The change that serves
-reads and writes renders it on the broker too. With it off, the route
-answers with the relay's refusal for a server it doesn't know.
+(gateway.EnvMintRunClaims): the requester and interactive claims the tool
+rests on exist only while the gateway mints them. The operator renders it on
+the broker and the gateway together, where run claims are on. With it off,
+the route answers with the relay's refusal for a server it doesn't know.
 
 Standard library only, like `mcp_policy`, whose reply shapes this reuses.
 """
@@ -32,6 +31,7 @@ Standard library only, like `mcp_policy`, whose reply shapes this reuses.
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 import credential_proxy_client
@@ -68,13 +68,13 @@ PROTOCOL_VERSION = "2025-06-18"
 METHOD_PING = "ping"
 METHOD_INITIALIZED = "notifications/initialized"
 
-# The fail-closed answer every verb gets in this release: a tool result with
-# isError true, whose text starts with the code. The code and its meaning are
-# a contract: a later release keeps the code for anything it does not serve.
+# The fail-closed answer for a call the broker can't relay: a tool result
+# with isError true, whose text starts with the code. The code and its
+# meaning are a contract: a later release keeps the code for anything it does
+# not serve.
 SCHEDULE_NOT_AVAILABLE = "SCHEDULE_NOT_AVAILABLE"
 SCHEDULE_NOT_AVAILABLE_TEXT = (
-    "The schedule tool is not available yet. No action reads or changes a schedule in this "
-    "release, and nothing was changed."
+    "The schedule tool is not available on this install right now, and nothing was changed."
 )
 # The audit rule a call is logged under.
 RULE_NOT_AVAILABLE = "schedule.not-available"
@@ -84,8 +84,8 @@ RULE_METHOD = "schedule.method"
 RULE_UNREADABLE = "schedule.unreadable-request"
 
 _TOOL_DESCRIPTION = (
-    "Manage scheduled agent runs (AgentSchedule). Not available yet: every action "
-    "answers SCHEDULE_NOT_AVAILABLE."
+    "Manage your own scheduled agent runs (AgentSchedule): list, get, history, pause, resume "
+    "and delete. Running a schedule now, create and update aren't available yet."
 )
 _ALIAS_DESCRIPTION = "An alias of the schedule tool. " + _TOOL_DESCRIPTION
 
@@ -160,9 +160,10 @@ def reply(message: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
     """The audit rule and the JSON-RPC reply for one message; the reply is None for a notification.
 
     Reads nothing but the message: `initialize`, `ping` and `tools/list` are
-    answered here, every `tools/call` of the tool or its alias is
-    SCHEDULE_NOT_AVAILABLE whatever its arguments, and anything else is
-    refused in mcp_policy's shapes. Never raises.
+    answered here, a `tools/call` of the tool or its alias is
+    SCHEDULE_NOT_AVAILABLE (the answer the broker gives when it doesn't
+    relay the call to the gateway), and anything else is refused in
+    mcp_policy's shapes. Never raises.
     """
     method = message.get("method") if isinstance(message, dict) else None
     if not isinstance(method, str):
@@ -207,3 +208,72 @@ def reply(message: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
         message="The schedule MCP server answers only initialize, ping, tools/list and tools/call.",
     )
     return decision.rule_id, mcp_policy.refusal(message, decision)
+
+
+# The audit rule for a call the broker relayed to the gateway (cron epic #4685,
+# piece 4), whose answer the gateway gave.
+RULE_RELAYED = "schedule.relayed"
+# The audit rule for a call the broker sent to the relay that came back with
+# no answer (none running, a timeout, no responders): answered
+# SCHEDULE_NOT_AVAILABLE, failing closed, and logged apart from the gateway's.
+RULE_UNANSWERED = "schedule.unanswered"
+# The answer code the gateway gives for success (lib.ScheduleCodeOK).
+ANSWER_OK = "ok"
+# The most of the gateway's code, text and result carried into the tool result.
+MAX_ANSWER_CODE_CHARS = 64
+MAX_ANSWER_TEXT_CHARS = 2000
+MAX_ANSWER_RESULT_CHARS = 60000
+
+
+def call_arguments(message: dict[str, Any] | None) -> tuple[str, dict[str, Any]] | None:
+    """The action and arguments of a `tools/call` of the tool or its alias, or None.
+
+    None for any other message, and for a call whose arguments aren't an
+    object naming one of VERBS as its action: such a call is answered
+    SCHEDULE_NOT_AVAILABLE and never relayed.
+    """
+    if not isinstance(message, dict) or message.get("method") != mcp_policy.METHOD_TOOLS_CALL:
+        return None
+    if message.get("id") is None:
+        return None
+    params = message.get("params")
+    if not isinstance(params, dict) or params.get("name") not in TOOL_NAMES:
+        return None
+    arguments = params.get("arguments")
+    if not isinstance(arguments, dict):
+        return None
+    action = arguments.get("action")
+    if not isinstance(action, str) or action not in VERBS:
+        return None
+    return action, arguments
+
+
+# A person's turn that names a cluster carries a targeted credential, not a
+# claims-only one; the schedule tool serves only the latter, so the broker
+# refuses such a call itself rather than relay it to be refused.
+SCHEDULE_REFUSED = "SCHEDULE_REFUSED"
+SCHEDULE_TARGETED_TEXT = (
+    "The schedule tool works from a turn that names no cluster. Ask again without naming one; "
+    "nothing was changed."
+)
+RULE_TARGETED = "schedule.targeted-credential"
+
+
+def targeted(request_id: Any) -> dict[str, Any]:
+    """The tool result for a call from a turn whose credential names a cluster."""
+    return answer(request_id, {"code": SCHEDULE_REFUSED, "text": SCHEDULE_TARGETED_TEXT})
+
+
+def answer(request_id: Any, gateway_answer: dict[str, Any]) -> dict[str, Any]:
+    """The tool result for the gateway's answer: an error result unless its code is ANSWER_OK."""
+    code = str(gateway_answer.get("code", ""))[:MAX_ANSWER_CODE_CHARS]
+    text = str(gateway_answer.get("text", ""))[:MAX_ANSWER_TEXT_CHARS]
+    content = [{"type": "text", "text": f"{code}: {text}" if code != ANSWER_OK else text}]
+    result = gateway_answer.get("result")
+    if code == ANSWER_OK and result is not None:
+        content.append({"type": "text", "text": json.dumps(result, sort_keys=True)[:MAX_ANSWER_RESULT_CHARS]})
+    return {
+        "jsonrpc": mcp_policy.JSONRPC_VERSION,
+        "id": request_id,
+        "result": {"isError": code != ANSWER_OK, "content": content},
+    }
