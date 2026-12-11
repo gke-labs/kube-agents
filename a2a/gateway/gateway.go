@@ -448,10 +448,15 @@ type Gateway struct {
 	// bucket's minter (tests: a mint that fails).
 	triggerMint func(ctx context.Context, taskID string, e capability.Entry) (capability.Ref, error)
 	// homeReporters post a schedule trigger's report to the install's home
-	// channel (scheduled_reports.go), the chat.notify routes of this term
+	// channel or the schedule's destination (reportRoute,
+	// schedule_destinations.go), the chat.notify routes of this term
 	// (SetHomeReporters); guarded by homeReportersMu.
 	homeReportersMu sync.Mutex
 	homeReporters   []homeReporter
+	// scheduleDestinationsFile is the operator's table of schedule
+	// destinations (schedule_destinations.go): ScheduleDestinationsFile
+	// when empty, unless a test points it at its own.
+	scheduleDestinationsFile string
 	// scheduledRetry is how long a terminal whose scheduled report failed
 	// to post waits before it is redelivered: scheduledPostRetryDelay, per
 	// gateway so a test can shorten it on its own.

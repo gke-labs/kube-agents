@@ -962,9 +962,10 @@ func triggerConversationKey(source string, s lib.ScheduleRef) string {
 // unpostableTrigger reports whether conversation is a trigger's own, which
 // no chat backend owns: the relay posts nothing there (a backend handed the
 // key would refuse it, or worse, read it as one of its own). A schedule's
-// result goes to the home channel, into a thread the gateway opened there,
-// or nowhere, by the record's Delivery (deliverScheduledReport, from
-// relayTerminal).
+// result goes to the home channel, to its schedule's destination, into a
+// thread the gateway opened in the home channel, or nowhere, by the record's
+// Delivery and the operator's destinations table (deliverScheduledReport,
+// from relayTerminal).
 func (g *Gateway) unpostableTrigger(conversation string) bool {
 	if !strings.HasPrefix(conversation, triggerConversationPrefix) {
 		return false

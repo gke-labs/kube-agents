@@ -606,9 +606,10 @@ Nine KV buckets ride the same JetStream deployment:
   every later run's record. Provision and seed hold CREATE and INFO on it for the
   info-then-add guard. The [scheduling design](scheduling-on-profiles.md) owns what a
   record holds (section 4).
-- `SCHEDULE_THREADS` - the home-channel thread each schedule posts into for one UTC day,
-  keyed `<jobKey>.<YYYY-MM-DD>`, so a gateway failover keeps posting into the day's
-  thread. The first post of a day claims the key with a create before it posts, so two
+- `SCHEDULE_THREADS` - the thread each schedule posts into for one UTC day, keyed
+  `<jobKey>.<YYYY-MM-DD>` in the home channel and, in a schedule's destination, the same
+  with a digest of the platform and channel after it, so a gateway failover keeps posting
+  into the day's thread. The first post of a day claims the key with a create before it posts, so two
   replicas overlapping on it open one thread. The gateway is its only reader and writer
   by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
