@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -527,4 +528,55 @@ func assertNoScriptKeys(t *testing.T, env *lib.Envelope) {
 			t.Fatalf("the targets part names a script: %s", p.Data)
 		}
 	}
+}
+
+// The gateway's log names a script child's script: on its "delegation minted"
+// line, single or in a batch, and on the "delegation refused" line of a
+// script child it refused. A model child's line names none.
+func TestAScriptChildsLogLinesNameItsScript(t *testing.T) {
+	t.Parallel()
+	start := func(t *testing.T, tweak func(*Config)) *triggerRig {
+		logs := &lockedBuffer{}
+		tr := startTriggerRigWithLogger(t, tweak, slog.New(slog.NewTextHandler(logs, nil)))
+		tr.logs = logs
+		return tr
+	}
+	minted := func(t *testing.T, tr *triggerRig, taskID, script string) {
+		t.Helper()
+		waitFor(t, "a minted line naming "+script, loggedContaining(tr.rig, "delegation minted", "parent="+taskID, "script="+script))
+	}
+	t.Run("a single script child", func(t *testing.T) {
+		t.Parallel()
+		tr := start(t, nil)
+		origin, parent := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+		delegateOutcome(t, tr, parent, "fleet-audit", origin.TaskID,
+			delegateBatchArtifact(t, scriptEntry("helpers", scriptChildStallScan, "p1", "us-east1", "prod")), 1)
+		minted(t, tr, origin.TaskID, scriptChildStallScan)
+	})
+	t.Run("a batch of script and model children", func(t *testing.T) {
+		t.Parallel()
+		tr := start(t, func(c *Config) { c.DelegationWidthMax = 4 })
+		origin, parent := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+		delegateOutcome(t, tr, parent, "fleet-audit", origin.TaskID, delegateBatchArtifact(t,
+			scriptEntry("helpers", scriptChildStallScan, "p1", "us-east1", "prod"),
+			scriptEntry("helpers", scriptChildDriftRecord, "p1", "us-east1", "dev"),
+			lib.DelegateTask{Addressee: "cluster", Text: "read it", Parameters: targetParams("p1", "us-central1", "prod")}), 3)
+		minted(t, tr, origin.TaskID, scriptChildStallScan)
+		minted(t, tr, origin.TaskID, scriptChildDriftRecord)
+		waitFor(t, "the model child's minted line", loggedContaining(tr.rig, "delegation minted", "parent="+origin.TaskID, "addressee=cluster"))
+		for _, line := range strings.Split(tr.logs.String(), "\n") {
+			if strings.Contains(line, "delegation minted") && strings.Contains(line, "addressee=cluster") && strings.Contains(line, "script=") {
+				t.Fatalf("a model child's minted line names a script: %s", line)
+			}
+		}
+	})
+	t.Run("a refused script child", func(t *testing.T) {
+		t.Parallel()
+		tr := start(t, nil)
+		origin, parent := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+		delegateOutcome(t, tr, parent, "fleet-audit", origin.TaskID,
+			delegateBatchArtifact(t, scriptEntry("helpers", "rm-everything", "p1", "us-east1", "prod")), 0)
+		waitFor(t, "a refused line naming the script", loggedContaining(tr.rig, "delegation refused",
+			"rule="+ruleDelegationUnknownScript, "script=rm-everything"))
+	})
 }
