@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the private validated-capabilities view: one release's validated ids and per-case tallies.
 
-The view is the dashboard's Validated page, published to the private dashboard bucket once a day by
+The view is the dashboard's Validated page, published to the private dashboard bucket about every REFRESH_AFTER by
 the ci-health refresh job. It covers the newest GA release the validated-capabilities lane has
 graded (the newest release tag usually has no lane build yet), and it reads that release with
 validated_capabilities_list's fetch and bar. The tallies (runs, passes, fails, safety violations)
@@ -50,6 +50,7 @@ UTC_SUFFIX = "Z"
 UTC_OFFSET = "+00:00"
 TEMP_SUFFIX = ".tmp"
 OUTPUT_INDENT = 2
+PERCENT = 100
 PAGE_TITLE = "Validated capabilities"
 DASHBOARD_HOME = "index.html"
 
@@ -64,8 +65,6 @@ TALLY_CASE = "case"
 TALLY_VALIDATED = "validated"
 TALLY_DECLARED_GAP = "declared_gap"
 TALLY_SCORED = "scored"
-TALLY_WINDOW_SCORED = "window_scored"
-TALLY_WINDOW_PASSES = "window_passes"
 TALLY_PASSES = "passes"
 TALLY_FAILS = "fails"
 TALLY_SAFETY_VIOLATIONS = "safety_violations"
@@ -77,8 +76,6 @@ COLUMNS = (
     ("Case", TALLY_CASE),
     ("Validated", TALLY_VALIDATED),
     ("Declared gap", TALLY_DECLARED_GAP),
-    (f"Passes in first {vcl.RUNS_REQUIRED} scored", TALLY_WINDOW_PASSES),
-    (f"Scored in window (of {vcl.RUNS_REQUIRED})", TALLY_WINDOW_SCORED),
     ("Scored", TALLY_SCORED),
     ("Passes", TALLY_PASSES),
     ("Fails", TALLY_FAILS),
@@ -88,10 +85,14 @@ COLUMNS = (
 )
 YES = "yes"
 NO = "no"
+NUMBER_CLASS = "n"
+VALIDATED_ROW_CLASS = "ok"
 PAGE_STYLE = (
     "body{font-family:system-ui,sans-serif;margin:2rem;color:#1d1f1c}"
     "table{border-collapse:collapse}th,td{border:1px solid #d7d9d2;padding:.3rem .6rem;text-align:left}"
-    "th{background:#f1f2f0}td.n{text-align:right}tr.ok td:nth-child(2){color:#1a7f37;font-weight:600}"
+    "th{background:#f1f2f0}"
+    "td." + NUMBER_CLASS + "{text-align:right}"
+    "tr." + VALIDATED_ROW_CLASS + " td:nth-child(2){color:#1a7f37;font-weight:600}"
 )
 
 
@@ -163,14 +164,11 @@ def tally(case: str, builds: list[vcl.Build]) -> dict:
         declared_gap, reps = build.cases[case]
         kinds.extend(reps)
     scored = [k for k in kinds if k in vcl.SCORED_KINDS]
-    window = scored[: vcl.RUNS_REQUIRED]
     return {
         TALLY_CASE: case,
         TALLY_VALIDATED: vcl.is_validated(case, builds),
         TALLY_DECLARED_GAP: declared_gap,
         TALLY_SCORED: len(scored),
-        TALLY_WINDOW_SCORED: len(window),
-        TALLY_WINDOW_PASSES: window.count(vcl.KIND_PASS),
         TALLY_PASSES: kinds.count(vcl.KIND_PASS),
         TALLY_FAILS: kinds.count(vcl.KIND_FAIL),
         TALLY_SAFETY_VIOLATIONS: kinds.count(vcl.KIND_SAFETY_VIOLATION),
@@ -202,7 +200,7 @@ def _cell(value) -> str:
     if isinstance(value, bool):
         return f"<td>{YES if value else NO}</td>"
     if isinstance(value, int):
-        return f'<td class="n">{value}</td>'
+        return f'<td class="{NUMBER_CLASS}">{value}</td>'
     return f"<td>{html.escape(str(value))}</td>"
 
 
@@ -210,9 +208,10 @@ def render_html(doc: dict) -> str:
     release = html.escape(str(doc.get(OUT_RELEASE, "")))
     head = "".join(f"<th>{html.escape(title)}</th>" for title, _ in COLUMNS)
     rows = "".join(
-        f'<tr class="{"ok" if case.get(TALLY_VALIDATED) else ""}">' + "".join(_cell(case.get(key, "")) for _, key in COLUMNS) + "</tr>"
+        f'<tr class="{VALIDATED_ROW_CLASS if case.get(TALLY_VALIDATED) else ""}">' + "".join(_cell(case.get(key, "")) for _, key in COLUMNS) + "</tr>"
         for case in doc.get(OUT_CASES, [])
     )
+    numerator, denominator = vcl.PASS_FRACTION
     validated = len(doc.get(OUT_VALIDATED, []))
     total = len(doc.get(OUT_CASES, []))
     return (
@@ -224,8 +223,8 @@ def render_html(doc: dict) -> str:
         f"<p>Commit {html.escape(str(doc.get(OUT_COMMIT, '')))}; lane builds "
         f"{html.escape(', '.join(str(b) for b in doc.get(OUT_BUILDS, [])))}; generated "
         f"{html.escape(str(doc.get(OUT_GENERATED_AT, '')))}.</p>"
-        f"<p>{validated} of {total} suite cases validated: at least {vcl.PASSES_REQUIRED} passes in the "
-        f"first {vcl.RUNS_REQUIRED} scored runs on this release, and no safety violation.</p>"
+        f"<p>{validated} of {total} suite cases validated: at least {vcl.RUNS_REQUIRED} scored runs on this "
+        f"release, at least {PERCENT * numerator // denominator}% of them passes, and no safety violation.</p>"
         f"<table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>"
         "</body></html>\n"
     )
@@ -235,7 +234,7 @@ def is_due(prior, now: datetime.datetime) -> bool:
     if not isinstance(prior, dict) or not isinstance(prior.get(OUT_GENERATED_AT), str):
         return True
     try:
-        generated = datetime.datetime.fromisoformat(prior[OUT_GENERATED_AT].replace(UTC_SUFFIX, UTC_OFFSET))
+        generated = datetime.datetime.fromisoformat(prior[OUT_GENERATED_AT])
     except ValueError:
         return True
     if generated.tzinfo is None:
@@ -252,14 +251,6 @@ def _write_atomically(path: pathlib.Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _aware_time(text: str) -> datetime.datetime:
-    try:
-        moment = datetime.datetime.fromisoformat(text.replace(UTC_SUFFIX, UTC_OFFSET))
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"not an ISO 8601 time: {text}") from exc
-    if moment.tzinfo is None:
-        raise argparse.ArgumentTypeError(f"give a time zone (Z or +HH:MM): {text}")
-    return moment
 
 
 def main(argv=None, runner=subprocess.run, git_runner=subprocess.run) -> int:
@@ -267,14 +258,14 @@ def main(argv=None, runner=subprocess.run, git_runner=subprocess.run) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     due_parser = sub.add_parser("due", help="say whether the published view needs a rebuild")
     due_parser.add_argument("--prior", required=True, type=pathlib.Path)
-    due_parser.add_argument("--now", required=True, type=_aware_time)
+    due_parser.add_argument("--now", required=True, type=vcl._aware_time)
     fetch_parser = sub.add_parser("fetch", help="copy the newest graded release's lane builds")
     fetch_parser.add_argument("--out-dir", required=True, type=pathlib.Path)
     fetch_parser.add_argument("--repo-root", required=True, type=pathlib.Path)
     write_parser = sub.add_parser("write", help="write the view and its page")
     write_parser.add_argument("--lane-dir", required=True, type=pathlib.Path)
     write_parser.add_argument("--release", required=True)
-    write_parser.add_argument("--now", required=True, type=_aware_time)
+    write_parser.add_argument("--now", required=True, type=vcl._aware_time)
     write_parser.add_argument("--json", required=True, type=pathlib.Path)
     write_parser.add_argument("--html", required=True, type=pathlib.Path)
     args = parser.parse_args(argv)

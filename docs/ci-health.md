@@ -86,7 +86,7 @@ pool-project drift owes its owner (`gate_issue.py`), files a bug for a case
 the nightly fails on every run three nights in a row, and an infra bug when
 the nightly or a case is kept from running, dry run until armed
 ([Nightly bugs](#nightly-bugs)), keeps an issue open for the owner of each
-domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), renders the weekly health email beside
+domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), about once a day writes the private Validated page ([The Validated page](#the-validated-page)), renders the weekly health email beside
 `data.json` ([The weekly health email](#the-weekly-health-email)), renders the weekly presubmit full-run report
 beside `data.json` ([The weekly presubmit full-run report](#the-weekly-presubmit-full-run-report)), once a week
 cross-checks the Slack lane's overhead against `autopush` and `staging`
@@ -1427,22 +1427,29 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 
 `scripts/eval_dashboard/validated_capabilities_view.py` writes the dashboard's
 Validated page (`validated.html`) and its data
-(`validated-capabilities-view.json`) once a day: the first tick at least 20
-hours after the published view's `generated_at`. It covers the newest GA
-release the validated-capabilities lane has graded, not the newest release tag:
-releases ship daily and the lane runs weekly, so the newest tag usually has no
-build yet. The release and its commit come from the lane's newest
-`release-under-test.json`. The reader then copies that release's builds with
-`validated_capabilities_list.py fetch`, with `--not-before` set to the commit's
-time in the checkout. The page lists the validated case ids and, per suite
-case, the counts behind them: scored runs, passes in the first 10, fails,
-safety violations, partial passes and unscored runs. Those counts stay in the
-private dashboard bucket. Nothing public carries them, and the view holds no
-model, latency, token or cost field.
+(`validated-capabilities-view.json`) on the first tick at least
+`REFRESH_AFTER` (20 hours) after the published view's `generated_at`. It
+covers the newest GA release the validated-capabilities lane has graded, not
+the newest release tag: releases ship daily and the lane runs weekly, so the
+newest tag usually has no build yet. The release and its commit come from the
+lane's newest `release-under-test.json`, and its builds are copied with
+`validated_capabilities_list`'s fetch, bounded below by the commit's time in
+the checkout. Per suite case, the page shows whether it is validated, whether
+it is a declared gap, and its scored runs, passes, fails, safety violations,
+partial passes and unscored runs on the release, and it states the bar from
+the reader's own constants. Those counts stay in the private dashboard bucket.
+Nothing public carries them, and the view holds no model, latency, token or
+cost field.
 
 The read runs as the archive reader and the write as the publisher. Each step
 is best-effort and bounded. A failed or hung read leaves the published page as
-it was and is retried on the next tick. Locally:
+it was and is retried on the next tick. The fetch refuses a release whose
+builds have not all run to their end (`validated_capabilities_list` reads a
+cut or running build as one that may hide a safety violation), so while a lane
+build of the newest release runs, or after one is cut, the page keeps the last
+release it read and the fetch retries every tick. The dashboard's Validated
+tab links to a page that does not exist before the first successful write, and
+a local render (`hack/ci-dashboard-refresh.sh`) never writes it. Locally:
 `validated_capabilities_view.py fetch --out-dir DIR --repo-root .`, then
 `write --lane-dir DIR --release R --now TIME --json OUT --html OUT`.
 

@@ -305,9 +305,10 @@ env:
   COLLECT_TIMEOUT_S: "1500"
   # The refresh job's timeout-minutes in seconds (move the two together),
   # and what the store read must leave on that clock for the adjudicator,
-  # the render, the nightly bug filer, the coverage-gap filer and the post
-  # after it (recent ticks spend 80-150 s on the whole job; the two filer
-  # steps are capped at 3 and 2 minutes).
+  # the render, the Validated page's write, the nightly bug filer, the
+  # coverage-gap filer and the post after it (recent ticks spend 80-150 s
+  # on the whole job; the two filer steps are capped at 3 and 2 minutes,
+  # the write at 1).
   JOB_TIMEOUT_S: "1800"
   JOB_TAIL_S: "540"
   WEBHOOK_SECRET: ci-health-chat-webhook
@@ -607,7 +608,8 @@ jobs:
       #
       # The job has one wall clock (timeout-minutes) and two budgeted reads
       # before the publisher half, the collect and this one, whose budgets
-      # sum past it. This read gets what the collect left less JOB_TAIL_S,
+      # sum past it. This read gets what the collect and the Validated fetch
+      # (capped at 5 minutes, once a day) left less JOB_TAIL_S,
       # and is not started when that is under a minute: a job-level timeout
       # is not continue-on-error and would cancel the health verdict, the
       # render and the post, not just this page. Inside its budget the read
@@ -886,12 +888,14 @@ jobs:
       - name: Write and publish the Validated page
         if: steps.validated_due.outputs.due == 'true' && steps.validated_fetch.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           release=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' work/validated-lane/release.json)
           python3 scripts/eval_dashboard/validated_capabilities_view.py write --lane-dir work/validated-lane --release "$release" \
             --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --json work/validated-capabilities-view.json --html work/validated.html
-          gcloud storage cp --cache-control=no-cache work/validated.html work/validated-capabilities-view.json "$DASHBOARD_BUCKET/"
+          # The JSON's generated_at is what `due` reads, so it goes last.
+          gcloud storage cp --cache-control=no-cache work/validated.html "$DASHBOARD_BUCKET/validated.html"
+          gcloud storage cp --cache-control=no-cache work/validated-capabilities-view.json "$DASHBOARD_BUCKET/validated-capabilities-view.json"
 
       - name: Fetch the webhook URL (optional alternative to the Chat API)
         if: env.CI_HEALTH_MUTE != 'true'
