@@ -4,7 +4,7 @@ Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_*.py' -t dep
 
 The real file is checked in the shipped image by verify_shutdown_diag_names.py;
 these tests cover the applier's contract: each of the four anchors replaced
-once, the process summary keeping the program and none of its arguments, and a
+once, the process summary reporting the process name and none of its arguments, and a
 refusal when an anchor is missing, repeated or already patched.
 """
 
@@ -85,7 +85,7 @@ class ApplyTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
     @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "needs /proc")
-    def test_the_process_summary_keeps_the_program_and_drops_its_arguments(self):
+    def test_the_process_summary_reports_the_process_name_and_no_arguments(self):
         path = _write(self.root, FORENSICS_STUB)
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", ARGUMENT])
         self.addCleanup(child.wait)
@@ -93,7 +93,9 @@ class ApplyTest(unittest.TestCase):
         self.assertIn(ARGUMENT, _load(path)._proc_summary(child.pid)["cmdline"])
         apply(self.root)
         summary = _load(path)._proc_summary(child.pid)
-        self.assertEqual(summary["cmdline"], sys.executable)
+        self.assertEqual(summary["cmdline"], summary["name"])
+        self.assertNotIn(ARGUMENT, summary["cmdline"])
+        self.assertNotIn("/", summary["cmdline"])
         self.assertEqual(summary["pid"], child.pid)
         self.assertIn("name", summary)
 

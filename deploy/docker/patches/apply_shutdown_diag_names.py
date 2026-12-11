@@ -18,10 +18,12 @@ arguments:
 
 - ``ps`` lists user, PID, parent PID, CPU, memory, RSS, state, start and CPU
   time, then the command name (``comm``) in the same forest, sorted by CPU;
-- ``pstree`` drops ``-a``, so it still shows PIDs, users and the tree, with
-  names only;
-- ``_proc_summary`` keeps ``argv[0]`` of ``/proc/<pid>/cmdline``, the program,
-  and none of the arguments after it.
+- ``pstree`` drops ``-a``. The image installs no ``psmisc``, so the command
+  prints nothing there today; without ``-a`` it would print names only;
+- ``_proc_summary`` reports the kernel's process name (``Name`` in
+  ``/proc/<pid>/status``, the summary's ``name``) as its ``cmdline``, in place
+  of ``/proc/<pid>/cmdline``. Not ``argv[0]``: a process can write anything
+  there (``exec -a``, a rewritten process title).
 """
 
 from __future__ import annotations
@@ -56,10 +58,7 @@ PS_HEADER_REPLACEMENT = "echo '--- ps, names only (top 60 by cpu) ---'; "
 CMDLINE_ANCHOR = (
     'summary["cmdline"] = data.replace(b"\\x00", b" ").decode("utf-8", errors="replace").strip()[:300]'
 )
-CMDLINE_REPLACEMENT = (
-    'summary["cmdline"] = data.split(b"\\x00", 1)[0].decode("utf-8", errors="replace").strip()[:300]'
-    f"  # {MARKER}"
-)
+CMDLINE_REPLACEMENT = f'summary["cmdline"] = summary.get("name", "")  # {MARKER}'
 
 
 def apply(root: Path) -> None:

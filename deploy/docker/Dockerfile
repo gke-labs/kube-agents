@@ -2044,10 +2044,10 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # deploy/docker/patches/apply_cluster_dns_not_local.py.
 #
 # shutdown_diag_names rides it too: on a shutdown signal the gateway writes a
-# process listing (ps auxf, pstree -a) to gateway-shutdown-diag.log and the
-# parent's command line to its log files, all under $HERMES_HOME/logs on the
-# data volume, so command lines persist on the data volume. The listings now
-# print process names, and the parent's summary keeps the program alone. See
+# process listing (ps auxf) to gateway-shutdown-diag.log and the parent's
+# command line to its log files, all under $HERMES_HOME/logs on the data
+# volume, so command lines persist on the data volume. The listing now prints
+# process names, and the parent's summary carries its process name. See
 # the module docstring in deploy/docker/patches/apply_shutdown_diag_names.py.
 #
 # cgroup_memory_sample rides it too: sample_memory() read the node's

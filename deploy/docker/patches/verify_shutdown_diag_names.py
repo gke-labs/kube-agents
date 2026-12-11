@@ -6,8 +6,9 @@ Run by ``deploy/docker/Dockerfile`` from ``/opt/hermes`` after
 this proves the patched module leaves process arguments out of what the
 gateway writes on a shutdown signal:
 
-- ``_proc_summary`` of a process started with arguments reports its program
-  and none of the arguments, and still reports its name, state and PID;
+- ``_proc_summary`` of a process started with arguments reports the kernel's
+  process name as its ``cmdline``, none of the arguments and not ``argv[0]``,
+  and still reports its name, state and PID;
 - the diagnostic script ``spawn_async_diagnostic`` writes runs ``ps`` with the
   command name (``comm``) and no ``a``/``f`` BSD listing, and ``pstree``
   without ``-a``.
@@ -40,8 +41,8 @@ def main() -> int:
     cmdline = summary.get("cmdline", "")
     if MARKER_ARG in cmdline or "time.sleep" in cmdline:
         failures.append(f"_proc_summary cmdline carries arguments: {cmdline!r}")
-    if not cmdline:
-        failures.append("_proc_summary cmdline is empty: the program should remain")
+    if not cmdline or cmdline != summary.get("name"):
+        failures.append(f"_proc_summary cmdline {cmdline!r} is not the process name {summary.get('name')!r}")
     for key in ("pid", "name", "state"):
         if key not in summary:
             failures.append(f"_proc_summary lost {key!r}")
