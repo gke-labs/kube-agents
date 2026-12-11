@@ -67,10 +67,22 @@ func TestCredentialProxyProfileEnvIsRendered(t *testing.T) {
 	if got, _ := brokerEnvValue(env, "A2A_TASK_SIGNING_PUBLIC_KEYS"); got != testTaskSigningPublic {
 		t.Errorf("A2A_TASK_SIGNING_PUBLIC_KEYS = %q, want the task-signing public key", got)
 	}
-	raw, _ := brokerEnvValue(env, credentialProxyProfileIdentitiesEnvVar)
+	// The map is in the Secret the broker mounts, at the path the variable
+	// names; the variable beside it is the map's hash, which rolls the broker
+	// on a binding.
+	if _, ok := brokerEnvValue(env, credentialProxyProfileIdentitiesEnvVar); ok {
+		t.Errorf("%s is rendered: the map is the Secret's", credentialProxyProfileIdentitiesEnvVar)
+	}
+	if got, _ := brokerEnvValue(env, credentialProxyProfileIdentitiesFileEnvVar); got != profileIdentitiesFilePath() {
+		t.Errorf("%s = %q, want %q", credentialProxyProfileIdentitiesFileEnvVar, got, profileIdentitiesFilePath())
+	}
+	raw := profileBrokerConfig().identitiesJSON()
+	if got, _ := brokerEnvValue(env, credentialProxyProfileIdentitiesSHA256EnvVar); got != profileIdentitiesSHA256(profileBrokerConfig()) || len(got) != 64 {
+		t.Errorf("%s = %q, want the map's hex SHA-256", credentialProxyProfileIdentitiesSHA256EnvVar, got)
+	}
 	var identities map[string]map[string]string
 	if err := json.Unmarshal([]byte(raw), &identities); err != nil {
-		t.Fatalf("%s is not JSON: %v (%q)", credentialProxyProfileIdentitiesEnvVar, err, raw)
+		t.Fatalf("the identity map is not JSON: %v (%q)", err, raw)
 	}
 	want := map[string]map[string]string{
 		"system:serviceaccount:test-ns-profiles:agentprofile-auditor-read":       {"profile": "auditor", "tier": "read"},
@@ -79,11 +91,16 @@ func TestCredentialProxyProfileEnvIsRendered(t *testing.T) {
 	if !reflect.DeepEqual(identities, want) {
 		t.Errorf("identity map = %v, want %v", identities, want)
 	}
+	// The broker takes the profile audience's callers from the map: no
+	// worker goes on the allowed callers, so a binding leaves them alone.
 	callers, _ := brokerEnvValue(env, "CREDENTIAL_PROXY_ALLOWED_CALLERS")
 	for sa := range want {
-		if !slices.Contains(strings.Split(callers, ","), sa) {
-			t.Errorf("CREDENTIAL_PROXY_ALLOWED_CALLERS %q does not name %s", callers, sa)
+		if slices.Contains(strings.Split(callers, ","), sa) {
+			t.Errorf("CREDENTIAL_PROXY_ALLOWED_CALLERS %q names the worker %s", callers, sa)
 		}
+	}
+	if callers != allowedBrokerCallers(agent, allBrokerCallersOwned) {
+		t.Errorf("CREDENTIAL_PROXY_ALLOWED_CALLERS = %q, want the unchanged %q", callers, allowedBrokerCallers(agent, allBrokerCallersOwned))
 	}
 	// The ceiling is #4121's to render; until then the broker's default.
 	if _, ok := brokerEnvValue(env, "A2A_TASK_CREDENTIAL_MAX_LIFETIME"); ok {
@@ -96,7 +113,7 @@ func TestCredentialProxyProfileEnvIsRendered(t *testing.T) {
 func TestCredentialProxyProfileEnvIsAbsentWithoutProfiles(t *testing.T) {
 	agent := a2aTestAgent()
 	env := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{TaskSigningPublic: testTaskSigningPublic})
-	for _, name := range []string{credentialProxyProfileAudienceEnvVar, credentialProxyProfileIdentitiesEnvVar, "A2A_TASK_SIGNING_PUBLIC_KEYS"} {
+	for _, name := range []string{credentialProxyProfileAudienceEnvVar, credentialProxyProfileIdentitiesEnvVar, credentialProxyProfileIdentitiesFileEnvVar, credentialProxyProfileIdentitiesSHA256EnvVar, "A2A_TASK_SIGNING_PUBLIC_KEYS"} {
 		if _, ok := brokerEnvValue(env, name); ok {
 			t.Errorf("%s is rendered with no profile caller", name)
 		}
@@ -118,14 +135,16 @@ func TestCredentialProxyDeploymentCarriesTheTaskSigningKey(t *testing.T) {
 }
 
 // A CR's spec.deployment.env can't choose the trusted key, the profile
-// audience, the identity map or the lifetime, whether or not the operator
-// renders them.
+// audience, the identity map (in the environment or by naming another file)
+// or the lifetime, whether or not the operator renders them.
 func TestCredentialProxyProfileEnvCannotBeOverridden(t *testing.T) {
 	names := []string{
 		"A2A_TASK_SIGNING_PUBLIC_KEYS",
 		"A2A_TASK_CREDENTIAL_MAX_LIFETIME",
 		credentialProxyProfileAudienceEnvVar,
 		credentialProxyProfileIdentitiesEnvVar,
+		credentialProxyProfileIdentitiesFileEnvVar,
+		credentialProxyProfileIdentitiesSHA256EnvVar,
 	}
 	for _, cfg := range []credentialProxyProfileConfig{profileBrokerConfig(), {}} {
 		agent := a2aTestAgent()

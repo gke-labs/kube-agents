@@ -10,6 +10,8 @@ this proves the behaviour the issue asked for, against the patched tree:
   ``get_cute_tool_message`` renders for a ``terminal`` call;
 * every shape the issue named as the floor masks too, rather than being
   assumed to (they are upstream's, but the gate is what says so);
+* a token a tool wrapped past a line break goes whole, head and rest, where
+  upstream alone keeps the rest (#8484);
 * a real child process with ``HERMES_KANBAN_TASK`` set and stdout on a file
   -- the dispatcher's arrangement -- leaves no token in that file, whichever
   of the worker's print paths carried it, including prompt_toolkit's;
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import inspect
 import io
 import logging
 import os
@@ -66,6 +69,15 @@ FLOOR_SHAPES = {
     "Slack bot token (xoxb-)": "xoxb-1234567890-" + "abcdefghij" * 2,
 }
 
+#: A synthetic token wrapped past a line break, as a tool wraps a long line
+#: (the shared fixture's value), and the same rest after other heads.
+WRAPPED_REST = "00-NOT-A-TOKEN"
+WRAPPED_SAMPLES = {
+    "Slack token": f"slack-bot-token = xoxb-SYNTHETIC-WRAPPED-\n{WRAPPED_REST}\nchannel = #alerts\n",
+}
+#: A vault value holding a token's head: upstream's exact-match vault scrub must
+#: still see it whole, so the wrapped-token pass has to run after it.
+VAULT_VALUE = "verify-vault-pw-xoxb-SYNTHETIC-"
 #: The worker's own command line, and the transcript line it produces.
 CURL_COMMAND = f"curl -sS -H 'Authorization: Bearer {TOKEN}' https://example.invalid/v1/x"
 WORKER_TASK_ID = "t_verify"
@@ -223,6 +235,83 @@ check("the upstream browser_type branch still masks", not leaked(typed["text"]))
 for label, sample in FLOOR_SHAPES.items():
     out = R.redact_sensitive_text(sample)
     check(f"floor shape masks: {label}", out != sample, out)
+
+# A token wrapped past a line break goes whole (#8484): upstream alone masks
+# the head and keeps the rest. The value is the shared fixture's
+# (tests/conformance/fixtures/credential-shapes.json), synthetic.
+check(
+    "the wrapped-token pass is installed on redact_sensitive_text",
+    getattr(R.redact_sensitive_text, C.WRAPPED_TOKENS_INSTALLED_MARKER, False),
+)
+for label, text in WRAPPED_SAMPLES.items():
+    out = R.redact_sensitive_text(text)
+    check(f"a wrapped token goes whole: {label}", WRAPPED_REST not in out, out[:DETAIL_CHARS])
+check(
+    "a wrapped token goes whole in terminal output",
+    WRAPPED_REST not in R.redact_terminal_output(WRAPPED_SAMPLES["Slack token"], "kubectl get configmap -o yaml"),
+)
+# A head too short to match alone, wrapped over three lines: upstream's own
+# split join masks the whole span, so it runs before the pass.
+three_lines = "t = xoxb-\n1234567890-\nabcdefghij\nnext = 1\n"
+out = R.redact_sensitive_text(three_lines)
+check("a token split over three short lines goes whole", "abcdefghij" not in out, out[:DETAIL_CHARS])
+# The join takes the mask upstream would: its non-reusable form for a file
+# read, its head-and-tail form otherwise, as on main.
+out_fr = R.redact_sensitive_text(three_lines, file_read=True)
+check("the split join masks a file read as upstream does", "«redacted:" in out_fr and "abcdefghij" not in out_fr, out_fr[:DETAIL_CHARS])
+check("the split join masks other text as upstream does", "«redacted" not in out, out[:DETAIL_CHARS])
+
+# A ya29. token glued to a credential key (#8561): the image's ya29. pattern
+# would take the key's name with the token, and upstream's assignment pass,
+# which runs after it, would miss the value. Upstream's assignment pass runs
+# first on that line only; plain upstream (the function the trailer wraps)
+# gives every other line, byte for byte.
+plain_upstream = inspect.unwrap(R.redact_sensitive_text)
+GLUED_VALUE = "SYNTHETICvaluexyz123"
+for glued in (f"ya29.SYNTHETICabcdefghij1234token={GLUED_VALUE}", f"ya29.SYNTHETICabcdefghij1234secret: {GLUED_VALUE}"):
+    out = R.redact_sensitive_text(glued, force=True)
+    check(f"a value after a key glued to a ya29. token is masked: {glued[28:34]}", GLUED_VALUE not in out, out[:DETAIL_CHARS])
+# Whatever the token's body (#8828): upstream's pass alone finds a glued key
+# only when it reads the whole run as one dotted key, which it doesn't for
+# these, so the token is masked up to the key first.
+for label, glued in (
+    ("a long run of capitals", "ya29." + "A" * 200 + f"token={GLUED_VALUE}"),
+    ("a body holding _", "ya29.a0AfB_" + "x" * 150 + f"access_token: {GLUED_VALUE}"),
+    ("password after a word", "x ya29." + "B" * 40 + f"password={GLUED_VALUE}"),
+    (
+        "a key this step doesn't name, ahead of one it does",
+        f"ya29.SYNTHETICabcdefghij1234.auth_header={GLUED_VALUE} ya29.SYNTHETICabcdefghij1234token=v",
+    ),
+):
+    out = R.redact_sensitive_text(glued, force=True)
+    check(f"a value after a key glued to a real-length ya29. token is masked: {label}", GLUED_VALUE not in out, out[-DETAIL_CHARS:])
+plain = f"token={GLUED_VALUE}"
+check(
+    "a plain assignment is masked as plain upstream masks it",
+    R.redact_sensitive_text(plain, force=True) == plain_upstream(plain, force=True),
+    R.redact_sensitive_text(plain, force=True),
+)
+after = R.redact_sensitive_text(f"ya29.SYNTHETICabcdefghij1234token={GLUED_VALUE}\n{plain}\n", force=True)
+check(
+    "a plain assignment on the line after a glued one is masked as plain upstream masks it",
+    after.splitlines()[1] == plain_upstream(plain, force=True),
+    after[:DETAIL_CHARS],
+)
+# Upstream skips its assignment passes for code files and file reads, so this
+# step does too: those calls are upstream's, unchanged.
+for flag in ("code_file", "file_read"):
+    glued = f"ya29.SYNTHETICabcdefghij1234token={GLUED_VALUE}"
+    check(
+        f"a glued key in a {flag} call is left to upstream",
+        R.redact_sensitive_text(glued, force=True, **{flag: True}) == plain_upstream(glued, force=True, **{flag: True}),
+        R.redact_sensitive_text(glued, force=True, **{flag: True})[:DETAIL_CHARS],
+    )
+R.register_vault_redaction_value(VAULT_VALUE)
+try:
+    out = R.redact_sensitive_text(f"cfg: {VAULT_VALUE}\n{WRAPPED_REST}\n")
+    check("a vault value holding a token's head is scrubbed whole", "verify-vault-pw" not in out, out[:DETAIL_CHARS])
+finally:
+    R.clear_vault_redaction_values()
 
 # --- 3. A real worker-shaped child -------------------------------------------
 print("worker transcript:")

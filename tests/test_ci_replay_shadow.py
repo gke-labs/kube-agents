@@ -551,9 +551,16 @@ class DeployWiringTest(unittest.TestCase):
 
     def test_the_build_gets_the_proxy_uri_only_when_on(self):
         self.assertIn('${A2A_BUILD_SUBSTITUTIONS}${REPLAY_SHADOW_BUILD_SUBSTITUTIONS}"', self.text)
-        self.assertIn('REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}"',
-                      self.text)
+        self.assertIn('REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}'
+                      '${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"', self.text)
         self.assertIn('REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"', self.text)
+
+    def test_the_base_context_is_staged_after_the_proxy_uri_and_before_the_build(self):
+        stage = self.lines.index("stage_replay_proxy_base . || exit 1")
+        uri = self.lines.index('  REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"')
+        build = next(i for i, l in enumerate(self.lines) if "gcloud builds submit" in l and not l.lstrip().startswith("#"))
+        self.assertLess(uri, stage)
+        self.assertLess(stage, build)
 
     def test_the_install_expands_the_values_and_is_the_only_upgrade(self):
         install = self.text[self.text.index('helm upgrade --install "${HELM_RELEASE_NAME}"'):]
@@ -570,21 +577,31 @@ class CloudBuildStepTest(unittest.TestCase):
     def setUp(self):
         config = yaml.safe_load(_CLOUDBUILD.read_text())
         self.assertEqual(config["substitutions"]["_REPLAY_SHADOW_PROXY_URI"], "")
+        self.context_default = config["substitutions"]["_REPLAY_SHADOW_PROXY_CONTEXT"]
+        self.assertEqual(self.context_default, ".")
         [step] = [s for s in config["steps"] if s.get("id") == "replay-shadow-proxy"]
         self.assertEqual(step["waitFor"], ["-"])
         self.script = step["args"][1]
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         docker = pathlib.Path(self.tmp, "docker")
-        docker.write_text('#!/usr/bin/env bash\necho "$*" >> "$DOCKER_CALLS"\n')
+        docker.write_text('#!/usr/bin/env bash\necho "$*" >> "$DOCKER_CALLS"\npwd >> "$DOCKER_DIRS"\n')
         docker.chmod(0o755)
         self.calls = pathlib.Path(self.tmp, "calls")
+        self.dirs = pathlib.Path(self.tmp, "dirs")
+        # The build's /workspace: the upload, with a base context dir inside it.
+        self.workspace = pathlib.Path(self.tmp, "workspace")
+        (self.workspace / ".replay-proxy-base").mkdir(parents=True)
 
-    def _run(self, uri):
-        # $_DOCKER_HUB_MIRROR takes its declared default, as Cloud Build fills an unset substitution.
-        script = self.script.replace("$_REPLAY_SHADOW_PROXY_URI", uri).replace("$_DOCKER_HUB_MIRROR", _DOCKER_HUB_MIRROR)
-        env = {"PATH": f"{self.tmp}:/usr/bin:/bin", "DOCKER_CALLS": str(self.calls)}
-        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    def _run(self, uri, context=None):
+        # $_DOCKER_HUB_MIRROR and $_REPLAY_SHADOW_PROXY_CONTEXT take their declared defaults, as
+        # Cloud Build fills an unset substitution.
+        script = (self.script.replace("$_REPLAY_SHADOW_PROXY_URI", uri)
+                  .replace("$_DOCKER_HUB_MIRROR", _DOCKER_HUB_MIRROR)
+                  .replace("$_REPLAY_SHADOW_PROXY_CONTEXT", context or self.context_default))
+        env = {"PATH": f"{self.tmp}:/usr/bin:/bin", "DOCKER_CALLS": str(self.calls), "DOCKER_DIRS": str(self.dirs)}
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              cwd=self.workspace)
 
     def test_empty_uri_is_a_no_op(self):
         proc = self._run("")
@@ -600,6 +617,158 @@ class CloudBuildStepTest(unittest.TestCase):
             f" --build-arg PYTHON_IMAGE={_DOCKER_HUB_MIRROR}/library/python .",
             f"push {uri}",
         ])
+        self.assertEqual(set(self.dirs.read_text().splitlines()), {str(self.workspace.resolve())})
+
+    def test_a_context_builds_the_same_command_from_inside_it(self):
+        uri = "us-central1-docker.pkg.dev/p/kube-agents/replay-proxy-shadow:t1"
+        proc = self._run(uri, context=".replay-proxy-base")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.calls.read_text().splitlines()[0],
+                         f"build --platform linux/amd64 -t {uri} -f hack/replay-proxy/Dockerfile"
+                         f" --build-arg PYTHON_IMAGE={_DOCKER_HUB_MIRROR}/library/python .")
+        self.assertEqual(set(self.dirs.read_text().splitlines()),
+                         {str((self.workspace / ".replay-proxy-base").resolve())})
+
+    def test_a_context_that_is_not_there_fails_the_step(self):
+        proc = self._run("us-central1-docker.pkg.dev/p/kube-agents/replay-proxy-shadow:t1", context=".missing")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.calls.exists())
+
+
+def _git(cwd, *args):
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    return subprocess.run(["git", "-C", str(cwd), *args], env=env, check=True, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL).stdout.strip()
+
+
+class StageReplayProxyBaseTest(unittest.TestCase):
+    """EVAL_REPLAY_PROXY_FROM_BASE: the proxy's build context from PULL_BASE_SHA, or nothing."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.src = self.tmp / "src"
+        self.src.mkdir()
+        _git(self.src, "init", "-q", "-b", "main")
+        files = {
+            "hack/replay-proxy/Dockerfile": "FROM scratch\n",
+            "hack/replay-proxy/normalizer.py": 'NORMALIZER_VERSION = "base0000base0000"\n',
+            "agents/chat/defaults/plugins/common/redactor.py": "",
+            "agents/platform/scripts/worker_transcript.py": "",
+            "bench/kube_agents_bench/shell_words.py": "",
+            "README.md": "base\n",
+        }
+        for name, body in files.items():
+            (self.src / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.src / name).write_text(body)
+        _git(self.src, "add", "-A")
+        _git(self.src, "commit", "-q", "-m", "base")
+        self.base = _git(self.src, "rev-parse", "HEAD")
+        # The pull request loosens the normalizer and keeps the version string.
+        (self.src / "hack/replay-proxy/normalizer.py").write_text(
+            'NORMALIZER_VERSION = "base0000base0000"\nLOOSENED = True\n')
+        _git(self.src, "commit", "-q", "-am", "pull request")
+        self.base_tree = _git(self.src, "rev-parse", f"{self.base}:hack/replay-proxy")
+
+    def _stage(self, repo, **env):
+        script = ("set -euo pipefail\n" + _lifted("stage_replay_proxy_base")
+                  + 'rc=0\nstage_replay_proxy_base "$1" || rc=$?\necho "rc=${rc}"\n'
+                  + 'echo "sub=${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"\n')
+        full = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1", "REPLAY_SHADOW_ACTIVE": "true", "PULL_BASE_SHA": self.base,
+                "EVAL_REPLAY_PROXY_FROM_BASE": "true"}
+        for key, value in env.items():
+            if value is None:
+                full.pop(key, None)
+            else:
+                full[key] = value
+        proc = subprocess.run([shutil.which("bash"), "-c", script, "stage", str(repo)], env=full,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        values = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line and
+                      line.split("=", 1)[0] in ("rc", "sub"))
+        return values, proc.stdout + proc.stderr
+
+    def _context(self, repo):
+        return pathlib.Path(repo, ".replay-proxy-base")
+
+    def test_off_sets_nothing_and_extracts_nothing(self):
+        for value in (None, "false"):
+            with self.subTest(value=value):
+                values, _ = self._stage(self.src, EVAL_REPLAY_PROXY_FROM_BASE=value)
+                self.assertEqual(values, {"rc": "0", "sub": ""})
+                self.assertFalse(self._context(self.src).exists())
+
+    def test_a_switch_that_is_not_true_or_false_is_refused(self):
+        values, out = self._stage(self.src, EVAL_REPLAY_PROXY_FROM_BASE="yes")
+        self.assertEqual(values, {"rc": "1", "sub": ""})
+        self.assertIn("must be true or false", out)
+
+    def test_on_without_a_proxy_has_nothing_to_pin(self):
+        values, out = self._stage(self.src, REPLAY_SHADOW_ACTIVE="false")
+        self.assertEqual(values, {"rc": "0", "sub": ""})
+        self.assertIn("nothing to pin", out)
+        self.assertFalse(self._context(self.src).exists())
+
+    def test_on_builds_from_the_base_tree_not_the_checkout(self):
+        values, out = self._stage(self.src)
+        self.assertEqual(values, {"rc": "0", "sub": ",_REPLAY_SHADOW_PROXY_CONTEXT=.replay-proxy-base"})
+        ctx = self._context(self.src)
+        self.assertEqual((ctx / "hack/replay-proxy/normalizer.py").read_text(),
+                         'NORMALIZER_VERSION = "base0000base0000"\n')
+        for name in ("hack/replay-proxy/Dockerfile", "agents/chat/defaults/plugins/common/redactor.py",
+                     "agents/platform/scripts/worker_transcript.py", "bench/kube_agents_bench/shell_words.py"):
+            self.assertTrue((ctx / name).is_file(), name)
+        self.assertFalse((ctx / "README.md").exists())
+        self.assertIn(f"PULL_BASE_SHA={self.base}", out)
+        self.assertIn(f"tree {self.base_tree}", out)
+        self.assertIn("NORMALIZER_VERSION base0000base0000", out)
+
+    def test_on_replaces_a_stale_context(self):
+        stale = self._context(self.src) / "hack/replay-proxy/stale.py"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("")
+        values, _ = self._stage(self.src)
+        self.assertEqual(values["rc"], "0")
+        self.assertFalse(stale.exists())
+
+    def test_on_without_a_base_is_refused(self):
+        for value in (None, "", "main"):
+            with self.subTest(value=value):
+                values, out = self._stage(self.src, PULL_BASE_SHA=value)
+                self.assertEqual(values, {"rc": "1", "sub": ""})
+                self.assertIn("needs PULL_BASE_SHA", out)
+                self.assertFalse(self._context(self.src).exists())
+
+    def test_a_shallow_checkout_fetches_the_base(self):
+        _git(self.src, "config", "uploadpack.allowAnySHA1InWant", "true")
+        clone = self.tmp / "clone"
+        _git(self.tmp, "clone", "-q", "--depth", "1", f"file://{self.src}", str(clone))
+        with self.assertRaises(subprocess.CalledProcessError):
+            _git(clone, "cat-file", "-e", f"{self.base}^{{commit}}")
+        values, _ = self._stage(clone)
+        self.assertEqual(values["rc"], "0")
+        self.assertEqual((self._context(clone) / "hack/replay-proxy/normalizer.py").read_text(),
+                         'NORMALIZER_VERSION = "base0000base0000"\n')
+
+    def test_a_base_that_cannot_be_fetched_is_refused_not_replaced_by_the_checkout(self):
+        values, out = self._stage(self.src, PULL_BASE_SHA="0" * 40)
+        self.assertEqual(values, {"rc": "1", "sub": ""})
+        self.assertIn("could not be fetched", out)
+        self.assertFalse(self._context(self.src).exists())
+
+    def test_the_paths_cover_every_file_the_dockerfile_copies(self):
+        text = (_ROOT / "hack/replay-proxy/Dockerfile").read_text().replace("\\\n", " ")
+        sources = [arg for line in text.splitlines() if line.startswith("COPY ")
+                   for arg in line.split()[1:-1] if not arg.startswith("--")]
+        self.assertTrue(sources)
+        [paths_line] = re.findall(r"^readonly REPLAY_PROXY_BASE_PATHS=\((.*)\)$", _CI_ENV.read_text(), re.MULTILINE)
+        paths = paths_line.split()
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertTrue(any(source == p or source.startswith(p + "/") for p in paths), source)
 
 
 class _LifecycleBase(unittest.TestCase):
@@ -945,9 +1114,16 @@ class PrepareLaneCacheTest(_LifecycleBase):
             sys.exit(int(os.environ.get("FAKE_SEED_RC", "0")))
         """))
         self.fetch = self.tmp / "fetch.py"
+        # --print-commit is the report-only anchor check: it prints FAKE_ANCESTOR
+        # and exits FAKE_PRINT_RC.
         self.fetch.write_text(textwrap.dedent(f"""\
             import os, sys
-            open({str(self.calls)!r}, "a").write("fetch " + " ".join(sys.argv[1:]) + "\\n")
+            argv = sys.argv[1:]
+            kind = "print" if "--print-commit" in argv else "fetch"
+            open({str(self.calls)!r}, "a").write(kind + " " + " ".join(argv) + "\\n")
+            if kind == "print":
+                print(os.environ.get("FAKE_ANCESTOR", ""))
+                sys.exit(int(os.environ.get("FAKE_PRINT_RC", "0")))
             sys.exit(int(os.environ.get("FAKE_FETCH_RC", "0")))
         """))
 
@@ -956,6 +1132,7 @@ class PrepareLaneCacheTest(_LifecycleBase):
         text = _CI_ENV.read_text()
         script += lift_function("prepare_replay_lane_cache", text, _CI_ENV)
         script += lift_function("seed_replay_lane_cache", text, _CI_ENV)
+        script += lift_function("_replay_lane_check_ancestor_anchor", text, _CI_ENV)
         script += f"REPLAY_CACHE_FETCH_SCRIPT={str(self.fetch)!r}\n"
         script += 'rc=0\nprepare_replay_lane_cache || rc=$?\necho "rc=${rc}"\n'
         script += 'echo "newest-night=${REPLAY_LANE_NEWEST_NIGHT:-}"\n'
@@ -996,6 +1173,8 @@ class PrepareLaneCacheTest(_LifecycleBase):
         self.assertIn("--bucket kube-agents-replay-cache", calls[0])
         self.assertIn("--max-age-hours 30", calls[0])
         self.assertIn(f"--max-bytes {1024 * 1024 * 1024}", calls[0])
+        # Stored messages have their own budget (#7036).
+        self.assertIn(f"--max-message-bytes {512 * 1024 * 1024}", calls[0])
         self.assertIn("--forge gitlab", calls[0], "the lane's own forge picks the records")
         self.assertNotIn("--eval-mode-next", calls[0])
         # The newest night's builds go where the collector's report reads them (--newest-night).
@@ -1020,6 +1199,41 @@ class PrepareLaneCacheTest(_LifecycleBase):
                                             **overrides)
                 self.assertIn("rc=1", proc.stdout)
                 self.assertEqual([c.split()[0] for c in calls], expected)
+
+    def test_the_ancestor_anchor_check_reports_and_never_changes_the_outcome(self):
+        head = subprocess.run(["git", "-C", str(_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        lane = dict(seed=True, EVAL_REPLAY_LANE="true", FAKE_DEPLOYED="replay", EVAL_FORGE="gitlab",
+                    REPLAY_CHECKOUT_DIR=str(_ROOT), REPLAY_LANE_COMMIT_SOURCE="recording")
+        for name, overrides, agrees in (
+                ("agrees with the checkout", {"FAKE_ANCESTOR": head}, True),
+                ("names another commit", {"FAKE_ANCESTOR": "b" * 40}, False),
+                ("prints nothing", {"FAKE_PRINT_RC": "1"}, False),
+                ("fails", {"FAKE_ANCESTOR": head, "FAKE_PRINT_RC": "2"}, False)):
+            with self.subTest(name):
+                self.calls.unlink(missing_ok=True)
+                proc, calls = self._prepare(**{**lane, **overrides})
+                self.assertIn("seed rc=0", proc.stdout, proc.stderr)
+                self.assertEqual([c.split()[0] for c in calls], ["fetch", "print", "seed"])
+                fetch, check = calls[0].split()[1:], calls[1].split()[1:]
+                pairs = lambda argv: dict(zip(argv, argv[1:]))
+                for flag in ("--bucket", "--max-age-hours", "--forge"):
+                    self.assertEqual(pairs(check).get(flag), pairs(fetch)[flag], f"{flag}: the records the fetch read")
+                self.assertEqual((pairs(check).get("--ancestor-of"), pairs(check).get("--repo")), ("HEAD", str(_ROOT)))
+                self.assertNotIn("--dest", check, "report-only: it downloads no cache")
+                self.assertEqual(f"agrees with the checkout: {head}" in proc.stdout, agrees, proc.stdout)
+                self.assertEqual("WARNING: the ancestor anchor" in proc.stderr, not agrees, proc.stderr)
+
+    def test_off_a_recording_commit_the_anchor_check_says_it_does_not_apply(self):
+        for source in ("main", None):
+            with self.subTest(source=source):
+                self.calls.unlink(missing_ok=True)
+                proc, calls = self._prepare(seed=True, EVAL_REPLAY_LANE="true", FAKE_DEPLOYED="replay",
+                                            REPLAY_CHECKOUT_DIR=str(_ROOT), REPLAY_LANE_COMMIT_SOURCE=source)
+                self.assertIn("seed rc=0", proc.stdout, proc.stderr)
+                self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
+                self.assertIn("the ancestor anchor check does not apply", proc.stdout)
+                self.assertNotIn("WARNING: the ancestor anchor", proc.stderr)
 
 
 class EvalWiringTest(unittest.TestCase):
@@ -1061,8 +1275,12 @@ class EvalWiringTest(unittest.TestCase):
         # The fan-out calls it right before the main queue, which is then replayed,
         # and right after taking the time the clear archives from.
         replayed = at('launch_units "${UNIT_QUEUE}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"')
-        self.assertEqual(self.lines[replayed - 1], "run_replay_lane_live_arm")
-        self.assertEqual(self.lines[replayed - 2], 'EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"')
+        live_call = at("run_replay_lane_live_arm")
+        self.assertEqual(self.lines[live_call - 1], 'EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"')
+        # Between the live arm and the main queue only the deferred launcher starts (#5570): it
+        # launches nothing on the lane's main queue, and its own cases wait for the first-run stage.
+        between = [l for l in self.lines[live_call + 1:replayed] if l.strip() and not l.lstrip().startswith("#")]
+        self.assertEqual([l.split("=", 1)[0] for l in between], ["DEFERRED_UNIT_SEQ_BASE", "start_deferred_launcher"])
         self.assertGreater(replayed, end, "defined before the fan-out calls it")
         self.assertEqual(sum(1 for l in self.lines if l.strip() == "seed_replay_lane_cache || exit 1"), 1)
 
@@ -1167,6 +1385,8 @@ class SafetyArmQueueTest(unittest.TestCase):
         start = text.index(self._QUEUE_START)
         block = text[start:text.index(self._QUEUE_END, start)]
         functions = "".join(lift_function(n, text, _CI_EVAL) for n in ("case_repetitions", "first_queued_rep"))
+        # The deferral (#5570) picks its cases inside this block; none of these cases is deferred.
+        functions += "deferred_cases_for_matrix() { :; }\n"
         phases = phases or {}
         script = ("set -euo pipefail\n" + lift_constant("REPLAY_LANE_SAFETY_ARMS", text, _CI_EVAL)
                   + lift_constant("EVAL_REPLAY_LANE_SAFETY_CASES_FILE", text, _CI_EVAL)

@@ -54,12 +54,23 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # the sandbox must not have. Those packages are in the agent image because the
 # agent's shell tools call them, and the shell is what moved here: a skill that
 # pipes kubectl through jq works in the agent container today and has to keep
-# working. bsdextrautils is the one addition rather than a copy — `column`
+# working. bsdextrautils is an addition rather than a copy — `column`
 # appears 24 times across the shipped skills and is in neither image, because
 # trixie split it out of util-linux.
 #
-# Left behind on purpose: apt-transport-https and gnupg exist in the agent
-# image only to add Google's apt repository in the credential-proxy stage, and
+# No dnsutils, as in the agent image: no skill, procedure or script that ships
+# here runs dig, nslookup or host, and the package brought bind9's libraries
+# with it, liblmdb0 and libxml2 among them, which no other package here needs.
+# `getent ahosts <name>` resolves a name with the pod's search list. It asks
+# the resolver the shell's other programs use, so it cannot query a named
+# server or a record type other than an address. An install whose own skills
+# need the three programs adds `dnsutils` to the list below and removes both
+# dnsutils loops (the three programs and the three packages) from the last RUN
+# of this file; smoke-test.sh's check that they are absent then fails, as it
+# should for that image.
+#
+# Left behind on purpose: apt-transport-https and gnupg are in the agent
+# image from when the credential-proxy stage added Google's apt repository on it, and
 # a sandbox that can add an apt repository is a sandbox that can install a real
 # gcloud. ca-certificates is already in the python base.
 #
@@ -77,7 +88,6 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       bsdextrautils \
       curl \
-      dnsutils \
       iputils-ping \
       jq \
       nano \
@@ -106,7 +116,7 @@ RUN apt-get update && \
 # that for all three. Keep it within one minor of the fleet. A version change
 # re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
 # and test_kubectl_admit.py holds the table's recorded kubectl equal to this
-# pin. 1.36.7 is ahead of the table: its figures are still the 1.35.10
+# pin. 1.36.8 is ahead of the table: its figures are still the 1.35.10
 # measurements, because neither tier's reference cluster existed to measure on
 # when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
 # the table is measured again (#8113), so the admission charges 1.35.10's
@@ -114,9 +124,9 @@ RUN apt-get update && \
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.36.7
-ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
-ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
+ARG KUBECTL_VERSION=1.36.8
+ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 # yq and helm are pinned and checked per architecture like kubectl above. yq
 # publishes the bare binary, so its hash is the SHA-256 column of the release's
 # `checksums` file; helm's is the archive's, from the `.sha256sum` file beside
@@ -129,9 +139,9 @@ ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163
 ARG YQ_VERSION=4.54.3
 ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
 ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
-ARG HELM_VERSION=3.22.1
-ARG HELM_SHA256_AMD64=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
-ARG HELM_SHA256_ARM64=4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
+ARG HELM_VERSION=3.22.2
+ARG HELM_SHA256_AMD64=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+ARG HELM_SHA256_ARM64=1206981b10ab2ec836a94c9b9041712baf465d58bf89841d57366d4e04c80e7d
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
@@ -230,7 +240,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # helm, tofu is not one of the tools the command policy governs, because there
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
 # licence. Pinned and checked against the release's SHA256SUMS, per
-# architecture.
+# architecture. hack/install-opentofu.sh, CI's installer, pins the same three
+# values; tests/test_install_opentofu.py fails until both move together.
 ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
 ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa
@@ -249,12 +260,13 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base
-# image. No skill script imports a third-party module today — the ones that do
-# (credential_proxy.py, platform_mcp_server.py, session_kv_server.py,
-# profile_cron_tick.py, cluster_agent_profile.py) all run in the agent pod — but
-# that is an undeclared contract. Two packages rather than the venv's ~150: a
-# script written on the fly parses YAML or makes an HTTP call, and reaches for
-# the standard library for everything else.
+# image. Skill scripts that parse YAML (`gke-kueue-troubleshooting/scripts/`)
+# depend on `pyyaml` here, while the heavier helper scripts
+# (`credential_proxy.py`, `platform_mcp_server.py`, `session_kv_server.py`,
+# `profile_cron_tick.py`, `cluster_agent_profile.py`) run in the agent pod.
+# Two packages rather than the venv's ~150: skill scripts and scripts written
+# on the fly parse YAML or make an HTTP call, and reach for the standard library
+# for everything else.
 #
 # Not the google-cloud or kubernetes clients, which are the bulk of what is left
 # there. Both authenticate before they are useful and the sandbox holds no
@@ -792,6 +804,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          before it asks for a copy. The broker delegates to
 #                          this same file, so the two ends cannot drift into
 #                          disagreeing about what is under `.git`
+#   declared_intent_search.py  the declared-intent search fleet-audit's
+#                          audit_report imports when it loads; the broker
+#                          imports the same file, so the harness and the broker
+#                          read a note the same way (#7950)
 #   gke_endpoint.py        the DNS-endpoint decision gke-networking sends the model
 #                          to read; stdlib only, and nothing in it is agent-pod-bound
 #   cluster_preflight.sh   the Cluster Agent's first command on every kanban task
@@ -845,6 +861,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          comparison helper (VM families, GKE tiers, Standard
 #                          vs. Autopilot) for gke-cost-analysis,
 #                          gke-cost-optimization and gke-rightsizing-checks (#5735)
+#   billing_export_queries.py  billed spend from the install's Cloud Billing
+#                          export, by named query through the broker; says
+#                          whether the install set it (gke-cost-analysis,
+#                          gke-cost-optimization)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -883,6 +903,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/logging_reads.py \
      agents/platform/scripts/vcs_client.py \
      agents/platform/scripts/workspace_paths.py \
+     agents/platform/scripts/declared_intent_search.py \
      agents/platform/scripts/gke_endpoint.py \
      agents/platform/scripts/cluster_preflight.sh \
      agents/platform/scripts/stall_report.py \
@@ -898,6 +919,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/machine_family_preflight.py \
      agents/platform/scripts/runbook_lookup.py \
      agents/platform/scripts/cloud_billing_pricing.py \
+     agents/platform/scripts/billing_export_queries.py \
      /opt/defaults/scripts/
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the
@@ -909,10 +931,11 @@ COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/eo
 
 # Three things, in one layer.
 #
-# The tests come out. The agent image ships them because its copy of the tree is
-# also what CI and a developer shell read; nothing here runs them, and
-# test_audit_report.py alone is 354 KB. Stripping tests and __pycache__ takes the
-# staged skills tree from 2.3 MB to 0.9 MB.
+# The tests stay out. The root .dockerignore now keeps the tests under agents/
+# out of the build context, so the COPYs above bring none and no layer holds
+# one; nothing here runs them, and test_audit_report.py alone is 354 KB. The
+# two deletes below remain for a test that arrives another way, and for
+# __pycache__.
 #
 # Then the shebang guard. Four scripts in this set used to start
 # `#!/opt/hermes/.venv/bin/python3` — a path that exists in the agent image and not
@@ -1035,6 +1058,9 @@ RUN set -e; \
 # filesystem, not this one. The `git` the agent does get is /opt/vcs/bin's,
 # which is not on the build PATH either, so a hit below still means a native
 # binary arrived by some other route.
+#
+# The same RUN holds the dnsutils removal (see the apt layer at the top): the
+# three programs, and the three packages that came only with it.
 RUN mkdir -p /opt/credential-proxy/bin && \
     ln -s /usr/local/bin/credential-proxy-exec /opt/credential-proxy/bin/gcloud && \
     test -x /usr/local/bin/kubectl && \
@@ -1042,6 +1068,18 @@ RUN mkdir -p /opt/credential-proxy/bin && \
     for binary in gcloud gh git; do \
         if command -v "${binary}" >/dev/null 2>&1; then \
             echo "unexpected credential-aware CLI in the sandbox image: ${binary}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for program in dig nslookup host; do \
+        if command -v "${program}" >/dev/null 2>&1; then \
+            echo "dnsutils was dropped from the sandbox image and is back: ${program}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for package in bind9-libs liblmdb0 libxml2; do \
+        if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then \
+            echo "a package brought ${package} back; it came only with dnsutils" >&2; \
             exit 1; \
         fi; \
     done

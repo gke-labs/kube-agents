@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import socket
 import sqlite3
 import subprocess
@@ -361,6 +362,13 @@ class _StubGatewayServer(ThreadingHTTPServer):
     # older than the field does.
     probe_session_pod: str | None = None
     probe_usage_partial: bool = False
+    # The read route's front door (inject.PROBE_ROUTE_KEY) on a read that
+    # names the task; "" leaves the key out, as a door older than it does.
+    probe_route: str = ""
+    # The read route's children (inject.PROBE_CHILDREN_KEY) on the chain read
+    # after the terminal; None leaves the key out, as a door older than the
+    # field does, and every other read does.
+    probe_children: list[dict[str, Any]] | None = None
 
     def poll_fails(self) -> bool:
         """Whether this GET is one of the scripted failures."""
@@ -418,6 +426,12 @@ class _StubGatewayServer(ThreadingHTTPServer):
         if self.probe_session_pod is not None and task == self.task_id:
             report["taskId"] = self.task_id
             report[inject.PROBE_SESSION_POD_KEY] = self.probe_session_pod
+        if self.probe_route and task == self.task_id:
+            report["taskId"] = self.task_id
+            report[inject.PROBE_ROUTE_KEY] = self.probe_route
+        if self.probe_children is not None and chain and task == self.task_id:
+            report["taskId"] = self.task_id
+            report[inject.PROBE_CHILDREN_KEY] = [dict(c) for c in self.probe_children]
         if self.probe_usage is not None and chain and task == self.task_id:
             report["taskId"] = self.task_id
             report["usage"] = dict(self.probe_usage)
@@ -3310,6 +3324,393 @@ def test_a_pushed_report_replay_is_handed_the_runs_delegation_budget(
     assert handed == {"delegation_timeout": 30.0, "poll_interval": 0.0}
 
 
+SESSION_ANSWER = "Both clusters are healthy; details above."
+CHILD_RESULT = "east: 14 nodes Ready\nwest: 9 nodes Ready"
+FANOUT_QUESTION = "Which namespace on west, prod or staging?"
+
+
+WAITING_NOTE = "ℹ️ waiting on 1 delegated task"
+
+
+def _session_turn(
+    stub: _StubGatewayServer,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    route: str,
+    posted_child: bool,
+    note: bool = False,
+) -> None:
+    """A session-routed turn that delegated twice: one child answered, and its
+    answer was posted to the room (or muted, ``posted_child`` false), and one
+    fan-out child asked a question, which went back to the session alone and
+    was never posted. With ``note``, the relay posted a profile task's working
+    note ("ℹ️ waiting on 1 delegated task") right after the placeholder."""
+    posts = [
+        entry(1, inject.ENTRY_TASK, taskId=stub.task_id),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+    ]
+    if posted_child:
+        # The relay posts a completed child's answer to the room, chunked
+        # like any long post.
+        head, _, tail = CHILD_RESULT.partition("\n")
+        posts += [
+            entry(3, inject.ENTRY_POST, text=head + "\n", messageId="inj-child-1"),
+            entry(4, inject.ENTRY_POST, text=tail, messageId="inj-child-2"),
+        ]
+    posts += [
+        entry(5, inject.ENTRY_POST, text=SESSION_ANSWER, messageId=RESULT_ID),
+        entry(6, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
+        entry(7, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    if note:
+        posts.insert(2, entry(0, inject.ENTRY_POST, text=WAITING_NOTE, messageId="inj-note"))
+    # Each entry its own seq, in order, as the door numbers them.
+    for seq, posted in enumerate(posts, start=1):
+        posted["seq"] = seq
+    stub.entries = posts
+    stub.probe_route = route
+    stub.probe_children = [
+        {"taskId": "kid-1", "addressee": "platform", "executorState": "completed", "final": True, "result": CHILD_RESULT},
+        {"taskId": "kid-2", "addressee": "platform", "executorState": "input-required", "question": FANOUT_QUESTION},
+    ]
+    monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
+
+
+def test_a_session_child_s_posted_answer_is_graded_as_its_delegated_result(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the session front door a turn delegates through child tasks, not
+    cards (#8119). The door's chain read lists them, and a child whose answer
+    the room was shown is folded under the same header a card's result takes,
+    so a check that reads that section grades the session as it grades the
+    platform door. The fan-out child's question was never posted, so it is not
+    folded: a check about what the person reads can't pass on it."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=True)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    assert not result.errors, result.errors
+    final = result.metadata["final_message"]
+    # The child's posts are lifted out of the session's text and go under
+    # their header after it: the session's own words lead, ahead of the first
+    # header where the checks read its acknowledgement, and the child's
+    # answer is quoted once.
+    assert final == f"{SESSION_ANSWER}\n\nResult of delegated task kid-1:\n{CHILD_RESULT}"
+    assert result.output == final
+    assert "kid-2" not in final and FANOUT_QUESTION not in final
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_single_child_s_posted_question_is_lifted_out_of_the_acknowledgement(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single child's question is posted to the room as "❓ " and the ask.
+    It is folded as that child's question, and its post leaves the session's
+    text, so an acknowledgement check never reads the child's "?" as the
+    session asking."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=False)
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=stub_gateway.task_id),
+        entry(2, inject.ENTRY_POST, text="On it: asking platform.", messageId="inj-ack"),
+        entry(3, inject.ENTRY_POST, text="❓ " + FANOUT_QUESTION, messageId="inj-ask"),
+        entry(4, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    stub_gateway.probe_children = [
+        {"taskId": "kid-2", "addressee": "platform", "executorState": "input-required", "question": FANOUT_QUESTION},
+    ]
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert final == f"On it: asking platform.\n\nQuestion from delegated task kid-2:\n{FANOUT_QUESTION}"
+    assert result.output == final
+
+
+def test_a_session_child_s_answer_the_room_never_saw_is_not_folded(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child's answer that was not posted (a stopped child's, which the relay
+    mutes) is what the child returned, not what the person read: nothing is
+    folded, and the graded text is the session's own answer."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=False)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert "Result of delegated task" not in final and "Question from delegated task" not in final
+    assert CHILD_RESULT not in final
+    assert final == SESSION_ANSWER
+
+
+def test_a_platform_routed_turn_folds_no_children(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The platform door's sections come from its cards alone: the same posts
+    and children on a platform-routed turn fold nothing new, so the platform
+    door's grading is unchanged."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_PLATFORM, posted_child=True)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert "Result of delegated task" not in final
+    assert final == result.output
+
+
+def test_a_profile_addressed_turn_folds_its_children_and_lifts_its_note_on_either_door(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A [bench:profile ...] turn delegates through child tasks on either
+    front door (#7904): its posted child's answer becomes that child's
+    section, and the working note the relay posted while the child ran
+    ("ℹ️ waiting on 1 delegated task") leaves the graded text, which is the
+    profile's own answer ahead of the section."""
+    for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
+        _session_turn(stub_gateway, monkeypatch, route=route, posted_child=True, note=True)
+
+        result = KubeAgentsHarness().run("[bench:profile name=delegator] check both clusters")
+
+        final = result.metadata["final_message"]
+        assert final == f"{SESSION_ANSWER}\n\nResult of delegated task kid-1:\n{CHILD_RESULT}", route
+        assert "waiting on" not in final and result.output == final, route
+
+
+def test_a_profile_turn_whose_only_change_is_its_lifted_note_takes_no_status_turn(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile turn whose children's text the room never saw still had its
+    working note lifted (#7904). That lift alone changes the turn's text, so
+    the turn is graded on it: the text is the profile's own answer, with no
+    section, and the status-turn wait is never entered after it."""
+    waits: list[str] = []
+    monkeypatch.setattr(KubeAgentsHarness, "_await_delegated_work", lambda self, *a, **k: waits.append("wait") or "")
+    for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
+        _session_turn(stub_gateway, monkeypatch, route=route, posted_child=False, note=True)
+        submitted = len(stub_gateway.submissions)
+
+        result = KubeAgentsHarness().run("[bench:profile name=delegator] check both clusters")
+
+        final = result.metadata["final_message"]
+        assert final == SESSION_ANSWER and result.output == final, route
+        assert len(stub_gateway.submissions) == submitted + 1 and waits == [], route
+
+
+PLATFORM_CHILD_ACK = "checking all 3 clusters."
+STILL_RUNNING = "Platform has started the checks; the results will post here when its cards finish."
+CARD_REPORT = "seeded-a: ready\nseeded-b: ready\nseeded-c: 1 blocker"
+
+
+def _session_turn_whose_child_filed_a_card(stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session-routed turn as the nightly lane recorded it (#6539): the
+    session delegated to the platform agent, which filed its cards and ended
+    its turn on an acknowledgement; the relay posted that, the session
+    answered that the work is still running, and its task went terminal."""
+    stub.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=stub.task_id),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+        entry(3, inject.ENTRY_POST, text=PLATFORM_CHILD_ACK, messageId="inj-child-1"),
+        entry(4, inject.ENTRY_POST, text=STILL_RUNNING, messageId=RESULT_ID),
+        entry(5, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
+        entry(6, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    stub.probe_route = inject.ROUTE_SESSION
+    # The child ran under the conversation's contextId, so its cards are in
+    # the Hermes session named after it.
+    stub.probe_context_id = CONTEXT_ID
+    stub.probe_children = [
+        {"taskId": "kid-1", "addressee": "platform", "executorState": "completed", "final": True, "result": PLATFORM_CHILD_ACK},
+    ]
+    monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
+
+
+def test_a_session_turn_waits_for_the_cards_its_platform_child_filed(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session's task is terminal about 40 s in, with the platform child's
+    cards still moving. Graded there, the answer is the session's "still
+    running" and every check on the report fails, which the platform door
+    never shows because its turn's cards are waited on. The cards are waited
+    on here too, and theirs are the delivered results: the child's
+    acknowledgement stays in the turn's text, as the platform door's own
+    acknowledgement does, so a check that grades every delivered result
+    (answer_first) grades the report and not "checking all 3 clusters."."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, created=[CARD_A])
+    moves = {2: "running", 3: "done"}
+
+    def advance(n: int) -> None:
+        if n in moves:
+            set_card(tmp_path, CARD_A, moves[n], result=CARD_REPORT if moves[n] == "done" else None)
+
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch, advance))
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert not result.errors, result.errors
+    final = result.metadata["final_message"]
+    # The room's posts lead as the door joined them, then the card's section.
+    card = f"Result of delegated task {CARD_A}:\n{CARD_REPORT}"
+    assert final == f"{PLATFORM_CHILD_ACK}\n{STILL_RUNNING}\n\n{card}"
+    assert re.findall(r"^Result of delegated task (\S+):$", final, flags=re.M) == [CARD_A]
+    assert final.count(PLATFORM_CHILD_ACK) == 1 and final.count(CARD_REPORT) == 1
+    assert result.output == final
+    assert result.metadata["delegated_cards"] == {CARD_A: "done"}
+    assert result.metadata["delegated_cards_source"] == f"state.db ({API_SESSION})"
+    # Off the board, as on the platform door: no status turn through the model.
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_session_turn_with_a_profile_child_beside_the_platform_child_keeps_the_profile_s_section(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The profile's child answered in its own turn, so its answer is a
+    delivered result; the platform child's acknowledgement is not, because
+    its card carries the answer. The profile's section comes first, then the
+    card's, after the room's own posts."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    profile_answer = "spend is flat week over week"
+    stub_gateway.entries.insert(3, entry(7, inject.ENTRY_POST, text=profile_answer, messageId="inj-child-2"))
+    stub_gateway.probe_children.append(
+        {"taskId": "kid-2", "addressee": "cost", "executorState": "completed", "final": True, "result": profile_answer}
+    )
+    build_session_store(tmp_path, created=[CARD_A])
+    set_card(tmp_path, CARD_A, "done", result=CARD_REPORT)
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch))
+
+    result = KubeAgentsHarness().run("check upgrade readiness and spend")
+
+    assert not result.errors, result.errors
+    final = result.metadata["final_message"]
+    assert re.findall(r"^Result of delegated task (\S+):$", final, flags=re.M) == ["kid-2", CARD_A]
+    assert final.endswith(
+        f"Result of delegated task kid-2:\n{profile_answer}\n\nResult of delegated task {CARD_A}:\n{CARD_REPORT}"
+    )
+    prose = final.partition("Result of delegated task")[0]
+    assert PLATFORM_CHILD_ACK in prose and STILL_RUNNING in prose and profile_answer not in prose
+    assert final.count(profile_answer) == 1 and final.count(CARD_REPORT) == 1
+    assert result.output == final
+
+
+def test_a_session_turn_that_delegated_only_to_profiles_does_not_read_the_board(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile's child runs in a pod of its own and files nothing in the
+    conversation's session, so there is no card to look for, and the store
+    is not read."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    stub_gateway.probe_children[0]["addressee"] = "cost"
+    build_session_store(tmp_path, created=[CARD_A])
+    shell = local_shell(tmp_path, monkeypatch)
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+
+    result = KubeAgentsHarness().run("check spend")
+
+    assert not result.errors, result.errors
+    assert result.metadata["final_message"] == f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    assert shell.reads == []
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_session_turn_whose_children_filed_no_card_is_graded_as_it_ended(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child that answered in its own turn filed nothing: one read of the
+    session's store says so, and the turn is graded on the fold alone."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, created=[])
+    shell = local_shell(tmp_path, monkeypatch)
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert not result.errors, result.errors
+    assert result.metadata["final_message"] == f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    assert "delegated_cards" not in result.metadata
+    assert len(shell.reads) == 1
+
+
+def test_a_session_turn_whose_session_is_not_in_the_store_is_graded_on_the_fold(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An install whose turns do not run in the conversation's session (the
+    cli executor) has no cards to find there: the fold is graded unchanged."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, session="a2a-some-other-conversation", created=[CARD_A])
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch))
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert not result.errors, result.errors
+    assert result.metadata["final_message"] == f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    assert "delegated_cards" not in result.metadata
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_session_turn_whose_first_board_read_never_succeeds_is_graded_on_the_fold_and_says_so(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether the child filed a card is unknown, so the fold is graded and
+    the record says a delegated answer may be missing; it is not
+    infrastructure, as on the platform door."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, created=[CARD_A])
+    shell = local_shell(tmp_path, monkeypatch)
+    monkeypatch.setattr(harness, "_agent_shell", _failing_first(shell, 99))
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert result.metadata["final_message"] == f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    assert len(result.errors) == 1 and harness.DELEGATION_FALLBACK_NOTE in result.errors[0]
+    assert not infra(result)
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_session_turn_whose_child_s_card_runs_to_the_ceiling_says_so(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A card still moving at the delegation ceiling delivers nothing and is
+    recorded at the ceiling, as on the platform door."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0.2")
+    build_session_store(tmp_path, created=[CARD_A])
+    set_card(tmp_path, CARD_A, "running")
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch))
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    final = result.metadata["final_message"]
+    assert final == f"{PLATFORM_CHILD_ACK}\n{STILL_RUNNING}"
+    assert result.metadata["delegated_cards"] == {CARD_A: "running"}
+    assert any(CARD_A in line for line in result.errors), result.errors
+
+
+def test_a_session_turn_whose_board_read_is_lost_mid_wait_is_infrastructure(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the first read found the child's card, a board that cannot be
+    read is the install's failure, not an answer to grade."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, created=[CARD_A])
+    set_card(tmp_path, CARD_A, "running")
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch))
+    real_read = board.read_session_cards
+    calls = {"n": 0}
+
+    def failing_read(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        return real_read(*args, **kwargs) if calls["n"] == 1 else None
+
+    monkeypatch.setattr(board, "read_session_cards", failing_read)
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert result.has_errors()
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert f"still waiting on: {CARD_A}" in result.errors[0]
+
+
 def test_a_delegated_card_is_graded_on_its_result_not_the_acknowledgement(
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4170,11 +4571,13 @@ def test_an_earlier_runs_card_deleted_mid_wait_is_named_as_adopted_not_lost(
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#4794: this run's create was handed an earlier repetition's card by its key, and that card's
-    owed purge deleted it before the wait read it settled. The record says the run was not independent."""
+    owed purge deleted it before the wait read it settled. The record says the run was not independent,
+    and carries the marker the scorer sets such a repetition aside on (#4658)."""
     floor = 1_700_000_000
     result = _adopted_card_run(tmp_path, monkeypatch, created_at=floor - 60, floor=floor)
 
-    (error,) = result.errors
+    marker, error = result.errors
+    assert marker.startswith(f"{harness.NOT_INDEPENDENT_MARKER}: awaited card {CARD_A} was filed before this run")
     assert error.startswith(f"card {CARD_A} not on the board after 3 reads; dropped from the delegation wait")
     assert "filed before this run started, so this run did not file it" in error
     assert "this repetition is not independent" in error
@@ -4240,8 +4643,9 @@ def test_an_earlier_runs_card_that_settles_is_graded_and_logged_as_not_this_runs
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The commoner #4794 case: the earlier run's card stays and is graded as this run's answer. No
-    new error (the scorer reads errors), but the build log names the card this run did not file."""
+    """The commoner #4794 case: the earlier run's card stays and is graded as this run's answer. The
+    build log names the card this run did not file, and errors carries only the marker the scorer
+    sets the repetition aside on (#4658)."""
     floor = 1_700_000_000
     build_session_store(tmp_path, created=[CARD_A])
     set_card(tmp_path, CARD_A, "done", result="all 3 clusters healthy")
@@ -4256,7 +4660,10 @@ def test_an_earlier_runs_card_that_settles_is_graded_and_logged_as_not_this_runs
     with caplog.at_level(logging.WARNING, logger=harness._log.name):
         result = KubeAgentsHarness().run("check the fleet")
 
-    assert not result.errors, result.errors
+    assert result.errors == [
+        f"{harness.NOT_INDEPENDENT_MARKER}: awaited card {CARD_A} was filed before this run started, so this "
+        "run did not file it (most likely an earlier repetition's card, handed back by its idempotency key)"
+    ]
     assert f"Result of delegated task {CARD_A}:\nall 3 clusters healthy" in result.metadata["final_message"]
     (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"awaited card {CARD_A} ")]
     assert "this repetition is not independent" in line
@@ -5623,3 +6030,45 @@ def test_a_probe_reads_the_route_and_the_session_pod_and_tells_absent_from_null(
     assert null.session_pod_reported and null.session_pod is None
     older = inject.Probe.from_body({"probe": {}})
     assert older.route == "" and not older.session_pod_reported
+
+
+def _post_fold(posts: list[tuple[str, bool]]) -> inject.Fold:
+    """A fold of one task's posts, each (text, continues)."""
+    fold = inject.Fold("task-1")
+    fold.apply({"seq": 1, "kind": inject.ENTRY_TASK, "taskId": "task-1"})
+    for i, (text, continues) in enumerate(posts, start=2):
+        entry: dict[str, Any] = {"seq": i, "kind": inject.ENTRY_POST, "text": text, "messageId": f"inj-{i}"}
+        if continues:
+            entry[inject.ENTRY_CONTINUES_FIELD] = True
+        fold.apply(entry)
+    return fold
+
+
+def test_separate_messages_keep_their_line_break_in_the_shown_text() -> None:
+    # #9076: a delegated child's answer ending on a line, then the session's
+    # reply, are two messages, and the join keeps them on separate lines.
+    fold = _post_fold([("seeded-d: cgroup-v2-runtime: none", False), ("Only seeded-b is blocked.", False)])
+    assert fold.shown == "seeded-d: cgroup-v2-runtime: none\nOnly seeded-b is blocked."
+    assert re.search(r"(?m)^seeded-d: cgroup-v2-runtime: none$", fold.shown)
+
+
+def test_a_messages_chunks_rejoin_byte_for_byte() -> None:
+    # The gateway cuts a long message at a line break (the next chunk opens on
+    # it) or, with no break near the cap, mid-line; the door marks every chunk
+    # after the first as continuing, and the join adds nothing between them.
+    whole = "line one\nline two is long" + "x" * 50 + "\nline three"
+    chunks = [whole[:8], whole[8:40], whole[40:]]
+    fold = _post_fold([(chunks[0], False), (chunks[1], True), (chunks[2], True)])
+    assert fold.shown == whole
+
+
+def test_a_post_that_already_breaks_gets_no_extra_line() -> None:
+    fold = _post_fold([("first\n", False), ("second", False), ("\nthird", False)])
+    assert fold.shown == "first\nsecond\nthird"
+
+
+def test_lifting_still_reads_the_shown_posts_as_the_text() -> None:
+    # harness._lift_posts lifts posts only when the text is their join; the
+    # breaks ride inside the posts, so it still is.
+    fold = _post_fold([("⏳ waiting on the child", False), ("the answer", False)])
+    assert harness._lift_posts(fold.shown, fold.shown_posts, {0}) == "the answer"

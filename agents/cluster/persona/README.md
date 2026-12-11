@@ -12,7 +12,7 @@ It ships as its own image, `persona-cluster` (`a2a/Dockerfile.persona-cluster`,
 with this directory under `/files`), and the chart's `profiles.cluster.enabled`
 renders the generic `cluster` AgentProfile that runs it (#3658). A profile
 worker pod mounts the image at `/persona`. The chart README's
-[Optional AgentProfiles](../../../charts/kube-agents/README.md#optional-agentprofiles-profilestse-profilescluster-profilesfleetaudit)
+[Optional AgentProfiles](../../../charts/kube-agents/README.md#optional-agentprofiles-profilestse-profilescluster-profilesfleetaudit-profileshelpers-profileshelperscluster)
 section, under `profiles.cluster`, says when a pod runs it.
 
 `skills_manifest.sha256` is this directory's content manifest, which the

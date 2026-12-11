@@ -12,7 +12,7 @@ set -e
 # on the PlatformAgent: the same registry path and tag, with this name
 # (a2aBridgeImage in k8s-operator/internal/controller/platformagent_a2a_bridge.go).
 # So a dev tag that has no bridge image leaves the agent pod unable to start.
-# It is built FROM the agent image, from the a2a module (paths from the repository root).
+# It is the bridge binary on a distroless base, built from the a2a module (paths from the repository root).
 readonly BRIDGE_IMAGE_NAME="hermes-bridge"
 readonly BRIDGE_DOCKERFILE="a2a/Dockerfile.hermes-bridge"
 readonly BRIDGE_BUILD_CONTEXT="a2a"
@@ -71,9 +71,9 @@ esac
 # ─── Prerequisites Check ──────────────────────────────────────────────────────
 print_step "Checking Local Prerequisites"
 if [ "$USE_LOCAL_BUILD" -eq 1 ]; then
-  check_prereqs "gcloud" "kubectl" "docker"
+  check_prereqs "gcloud" "kubectl" "docker" "python3"
 else
-  check_prereqs "gcloud" "kubectl"
+  check_prereqs "gcloud" "kubectl" "python3"
 fi
 
 # ─── Configuration & State Restoration ────────────────────────────────────────
@@ -168,8 +168,9 @@ execute_image_build() {
     DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --cache-from "$PROXY_IMAGE_URI_LATEST" --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg HERMES_AGENT_TAG="$HERMES_AGENT_TAG" --target credential-proxy -t "$PROXY_IMAGE_URI" -t "$PROXY_IMAGE_URI_LATEST" -f "${REPO_ROOT}/deploy/docker/Dockerfile" "${REPO_ROOT}" || return 1
     docker push "$PROXY_IMAGE_URI" || return 1
     docker push "$PROXY_IMAGE_URI_LATEST" || return 1
-    # After the agent image is pushed: the bridge image is built FROM it.
-    docker build --platform linux/amd64 --build-arg PLATFORM_AGENT_IMAGE="$IMAGE_URI" -t "$BRIDGE_IMAGE_URI" -f "${REPO_ROOT}/${BRIDGE_DOCKERFILE}" "${REPO_ROOT}/${BRIDGE_BUILD_CONTEXT}" || return 1
+    # The bridge image, under the agent image's tag: the operator takes the
+    # bridge from the deployed agent image's registry path and tag.
+    docker build --platform linux/amd64 -t "$BRIDGE_IMAGE_URI" -f "${REPO_ROOT}/${BRIDGE_DOCKERFILE}" "${REPO_ROOT}/${BRIDGE_BUILD_CONTEXT}" || return 1
     docker push "$BRIDGE_IMAGE_URI" || return 1
   else
     print_info "Submitting build for '$AGENT_TARGET' agent to Google Cloud Build..."
@@ -192,12 +193,12 @@ execute_image_build() {
           ${BUILD_POOL_ARGS[@]+"${BUILD_POOL_ARGS[@]}"} \
           .
     ) || return 1
-    # After the agent build: the bridge image is built FROM the image it pushed.
+    # The bridge image, under the agent image's tag.
     (
       cd "${REPO_ROOT}"
       gcloud builds submit \
           --config="${BRIDGE_BUILD_CONFIG}" \
-          --substitutions="_BRIDGE_URI=${BRIDGE_IMAGE_URI},_PLATFORM_URI=${IMAGE_URI}" \
+          --substitutions="_BRIDGE_URI=${BRIDGE_IMAGE_URI}" \
           --project="${PROJECT_ID}" \
           ${BUILD_POOL_ARGS[@]+"${BUILD_POOL_ARGS[@]}"} \
           .
@@ -221,6 +222,13 @@ verify_redeploy() {
   return 1
 }
 execute_redeploy() {
+  # The operator renders the credential broker and hermes-bridge from this tag too;
+  # pointing the CR at it before both exist takes the gateway down (check_image_override.py).
+  print_info "Checking the images the operator derives from ${IMAGE_URI}..."
+  python3 "${REPO_ROOT}/scripts/dev/check_image_override.py" --agent-image "${IMAGE_URI}" || {
+    print_error "Not redeploying: an image the operator derives from ${IMAGE_URI} is missing (above)."
+    return 1
+  }
   print_info "Searching for running instances of ${CR_KIND} across cluster..."
   local cr_found=0
   if kubectl get crd "${CR_RESOURCE}" >/dev/null 2>&1; then

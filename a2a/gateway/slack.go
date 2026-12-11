@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
@@ -160,9 +161,6 @@ const (
 	// slackChannelTypeChannel is a public channel's channel_type; a home
 	// channel is never a DM.
 	slackChannelTypeChannel = "channel"
-	// slackMinChannelIDLen is the shortest id slackIsHomeChannelID takes:
-	// the prefix letter and at least two characters after it.
-	slackMinChannelIDLen = 3
 )
 
 // Slack token prefixes, checked at construction so a swapped pair fails at
@@ -1025,20 +1023,10 @@ func (s *SlackAdapter) EditNotifyMessage(channel, thread, messageID string, m Ou
 	return s.EditMessage(slackConversationID(slackChannelTypeChannel, channel, thread), messageID, m)
 }
 
-// slackIsHomeChannelID reports a public ("C...") or private ("G...")
-// channel id: a prefix letter and upper-case letters or digits after it. A
-// DM ("D...") is not a home channel.
-func slackIsHomeChannelID(id string) bool {
-	if len(id) < slackMinChannelIDLen || (id[0] != 'C' && id[0] != 'G') {
-		return false
-	}
-	for _, r := range id[1:] {
-		if (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
-			return false
-		}
-	}
-	return true
-}
+// slackIsHomeChannelID is lib.SlackIsHomeChannelID, the shape the Hermes
+// bridge holds a schedule destination to as well: a public ("C...") or
+// private ("G...") channel id. A DM ("D...") is not a home channel.
+func slackIsHomeChannelID(id string) bool { return lib.SlackIsHomeChannelID(id) }
 
 // slackIsTS reports a Slack message ts: digits, one dot, digits.
 func slackIsTS(ts string) bool {
@@ -1177,7 +1165,8 @@ func (s *SlackAdapter) editMessage(channel, conversation, messageID string, m Ou
 	} else {
 		opts, err = slackMessageOptions(m)
 	}
-	if line := s.answeredLine(channel, messageID); line != "" && (m.Chat == nil || !asksQuestion(m.Chat.Choices)) {
+	if line := s.answeredLine(channel, messageID); line != "" && (m.Chat == nil || !asksQuestion(m.Chat.Choices)) &&
+		!chatmsg.MessageGatewayOwned(m.Chat) {
 		// An answered question edited again without its choices (the card
 		// settling it on the notify route, laid out or as text) keeps the
 		// line that names who answered.

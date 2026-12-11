@@ -56,8 +56,8 @@ SEND_ERROR_MODULE = "gateway.platforms._shared"
 #: ``messages.create``'s option for a post into an existing thread. Without it
 #: the API ignores ``thread.name`` and starts a new thread; FALLBACK rather than
 #: OR_FAIL still delivers when the thread is gone. Upstream's ``_create_kwargs``
-#: passes it on the SDK path, and the image's build-time edit to
-#: ``_standalone_send`` adds it to the REST one (deploy/docker/Dockerfile).
+#: passes it on the SDK path; upstream's REST ``_standalone_send`` does not set
+#: it, so only the relayed stand-in here does.
 THREAD_REPLY_OPTION = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
 
 # Below: what makes a deliverable inlineable when it cannot be attached.
@@ -77,9 +77,7 @@ THREAD_REPLY_OPTION = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
 
 #: Extensions whose bytes are worth putting in a chat message. A deliverable
 #: outside this set -- a PDF, a PNG, an archive -- has no text form, and the
-#: notice upstream posts (patched to English and to this deployment's reality
-#: by deploy/docker/patches/apply_google_chat_attachment_notice.py) is still the
-#: right answer for it.
+#: notice upstream posts is still the right answer for it.
 INLINE_SUFFIXES = frozenset(
     {".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".log"}
 )
@@ -464,8 +462,8 @@ def install() -> None:
             the report; calling that a failed delivery would be a worse lie
             than calling a pasted report an attachment.
 
-            Falls back to ``original_fallback`` -- the English, relay-aware
-            notice the image's build-time patch leaves here -- for anything
+            Falls back to ``original_fallback`` -- upstream's own notice,
+            which is not relay-aware -- for anything
             with no text form, anything too large to read in a thread, any
             failure to read the bytes at all, and any refusal or error partway
             through posting. That last one matters most: the notice names the

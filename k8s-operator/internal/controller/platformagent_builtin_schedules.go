@@ -66,6 +66,11 @@ type builtinSchedule struct {
 	// (TestARunNowRunsASuspendedSchedule pins that order). An override may only suspend it
 	// further (builtinRunNowSuspended), never unsuspend it.
 	RunNowOnly bool
+	// StoredReport marks a row whose runs store their report in the report store (the
+	// fleet-audit persona's `audit_report.py finish`): the operator stamps
+	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
+	// none as failed (#7966).
+	StoredReport bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -91,6 +96,26 @@ const (
 	complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope."
 )
 
+// The fleet-consistency-drift canary (#5620): the drift audit in shadow on the fleet-audit
+// profile, beside the Hermes job, as the compliance canary is. Drift compares clusters with each
+// other, so no child can judge its own cluster: each child prints its cluster's record
+// (`fleet_drift.py --cluster-record`), and the parent, which reaches no cluster, votes over the
+// records (`--vote-records`), each paired with the cluster its child was delegated, and makes a
+// changed, cut, missing or misnamed one a coverage gap. At the Hermes job's time (agents/platform/cron/jobs.json:
+// fleet-consistency-drift, "20 8 * * 1").
+const (
+	fleetDriftCanaryName     = "fleet-consistency-drift" + builtinCanarySuffix
+	fleetDriftCanarySchedule = "20 8 * * 1"
+	fleetDriftCollector      = "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"
+	fleetDriftCanaryPrompt   = "Run the fleet-consistency-drift fleet audit (audit id fleet-consistency-drift) on every cluster the delegate tool lists as in scope.\n\n" +
+		"Each cluster task's text: run `python3 " + fleetDriftCollector + " --cluster-record --project <project> --location <location> --cluster <cluster> --scope-projects <project> --config-connector` " +
+		"and return the line it prints, starting FLEET_DRIFT_RECORD, exactly as printed: unchanged, whole, on one line.\n\n" +
+		"When every result is in, write each child's result text to its own file, then run " +
+		"`python3 " + fleetDriftCollector + " --vote-records <project>/<location>/<cluster>=<that child's file> ...`, one pair for each cluster you delegated, a child with no result naming an empty file, " +
+		"and save its output as the collector manifest. Compose the findings document from that manifest, reporting each candidate it names and each gate-failed row as a cluster not compared, " +
+		"and finish with `--manifest-file` naming it."
+)
+
 // The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
 // fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
 // collector (`collect.py ai-security-audit`, already in the worker image) for its one cluster.
@@ -104,25 +129,37 @@ const (
 
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
-	return []builtinSchedule{
-		fleetAuditCanaryRow(complianceAuditCanaryName, complianceAuditCanarySchedule, complianceAuditCanaryPrompt),
-		fleetAuditCanaryRow(aiSecurityAuditCanaryName, aiSecurityAuditCanarySchedule, aiSecurityAuditCanaryPrompt),
-	}
-}
-
-// fleetAuditCanaryRow is one fleet audit's shadow row on the fleet-audit profile, with the
-// audit's hour-long deadline.
-func fleetAuditCanaryRow(name, schedule, prompt string) builtinSchedule {
-	return builtinSchedule{
-		Name:   name,
-		Canary: true,
+	return []builtinSchedule{{
+		Name:         complianceAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
-			Schedule:              schedule,
+			Schedule:              complianceAuditCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
-			Prompt:                prompt,
+			Prompt:                complianceAuditCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}
+	}, {
+		Name:         fleetDriftCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              fleetDriftCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                fleetDriftCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         aiSecurityAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              aiSecurityAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                aiSecurityAuditCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}}
 }
 
 func ptrInt64(v int64) *int64 { return &v }
@@ -153,7 +190,7 @@ var builtinSchedulesConditionReasons = []string{
 }
 
 // builtinScheduleRows is the reconciler's table: BuiltinSchedules when a test sets it, the
-// shipped table otherwise. Off while the schedule reconciler is off (A2A_AGENT_SCHEDULES), so a
+// shipped table otherwise. Off while the schedule reconciler is off (A2A_AGENT_SCHEDULES=false), so a
 // schedule is rendered only where something will run it.
 func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	if r.BuiltinSchedules != nil {
@@ -222,6 +259,49 @@ func ownedBuiltinSchedule(sched *agentv1alpha1.AgentSchedule, agent *agentv1alph
 // changing a row's default, reaches existing schedules. One that differs was set by someone
 // directly, which the admission policy allows, and stands.
 const builtinAppliedSuspendAnnotation = "kubeagents.x-k8s.io/builtin-applied-suspend"
+
+// builtinStoredReportAnnotation, at builtinStoredReportRequired, says a built-in's runs store
+// their report in the report store, so the gateway records a run that completed with none as
+// failed, reason no-stored-report (a2a/gateway/scheduled_reports.go, #7966). The operator
+// stamps it on every StoredReport row and puts it back if it is edited or removed; the gateway
+// honours it on a built-in only and ignores it on a user schedule, so it is not a knob a user
+// schedule can set.
+const (
+	builtinStoredReportAnnotation = "kubeagents.x-k8s.io/stored-report"
+	builtinStoredReportRequired   = "required"
+)
+
+// builtinAnnotationsCurrent reports whether sched carries the operator's annotations for row:
+// the applied suspend value (nil when it kept a directly set one) and the stored-report mark.
+func builtinAnnotationsCurrent(row builtinSchedule, sched *agentv1alpha1.AgentSchedule, applied *bool) bool {
+	if applied != nil && sched.Annotations[builtinAppliedSuspendAnnotation] != strconv.FormatBool(*applied) {
+		return false
+	}
+	v, ok := sched.Annotations[builtinStoredReportAnnotation]
+	if row.StoredReport {
+		return v == builtinStoredReportRequired
+	}
+	return !ok
+}
+
+// setBuiltinAnnotations writes the operator's annotations for row onto sched, leaving every
+// other annotation (run-now among them) as it is.
+func setBuiltinAnnotations(row builtinSchedule, sched *agentv1alpha1.AgentSchedule, applied *bool) {
+	if sched.Annotations == nil {
+		sched.Annotations = map[string]string{}
+	}
+	if applied != nil {
+		sched.Annotations[builtinAppliedSuspendAnnotation] = strconv.FormatBool(*applied)
+	}
+	if row.StoredReport {
+		sched.Annotations[builtinStoredReportAnnotation] = builtinStoredReportRequired
+	} else {
+		delete(sched.Annotations, builtinStoredReportAnnotation)
+	}
+	if len(sched.Annotations) == 0 {
+		sched.Annotations = nil
+	}
+}
 
 // desiredBuiltinSpec is the spec a row renders onto existing (nil on a create), and the suspend
 // value the operator applied, for builtinAppliedSuspendAnnotation, or nil when it kept a value
@@ -430,9 +510,7 @@ func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, age
 	sched.Labels = map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginBuiltin}
 	spec, applied := desiredBuiltinSpec(agent, row, nil)
 	sched.Spec = spec
-	if applied != nil {
-		sched.Annotations = map[string]string{builtinAppliedSuspendAnnotation: strconv.FormatBool(*applied)}
-	}
+	setBuiltinAnnotations(row, sched, applied)
 	if err := controllerutil.SetControllerReference(agent, sched, r.Scheme); err != nil {
 		return fmt.Errorf("controller reference on built-in schedule %s: %w", row.Name, err)
 	}
@@ -444,21 +522,15 @@ func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, age
 }
 
 // updateBuiltinSchedule brings an owned built-in back to its row. Annotations other than
-// builtinAppliedSuspendAnnotation (run-now among them) and labels other than the origin label are
-// left as they are.
+// builtinAppliedSuspendAnnotation and builtinStoredReportAnnotation (run-now among them) and
+// labels other than the origin label are left as they are.
 func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule, sched *agentv1alpha1.AgentSchedule) error {
 	spec, applied := desiredBuiltinSpec(agent, row, sched)
-	annotationCurrent := applied == nil || sched.Annotations[builtinAppliedSuspendAnnotation] == strconv.FormatBool(*applied)
-	if equality.Semantic.DeepEqual(sched.Spec, spec) && annotationCurrent {
+	if equality.Semantic.DeepEqual(sched.Spec, spec) && builtinAnnotationsCurrent(row, sched, applied) {
 		return nil
 	}
 	sched.Spec = spec
-	if applied != nil {
-		if sched.Annotations == nil {
-			sched.Annotations = map[string]string{}
-		}
-		sched.Annotations[builtinAppliedSuspendAnnotation] = strconv.FormatBool(*applied)
-	}
+	setBuiltinAnnotations(row, sched, applied)
 	if err := r.Update(ctx, sched); err != nil {
 		return fmt.Errorf("update built-in schedule %s: %w", row.Name, err)
 	}

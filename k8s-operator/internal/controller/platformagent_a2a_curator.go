@@ -50,7 +50,7 @@ const (
 	a2aCuratorNetpolSuffix    = "-curator-netpol"
 	a2aCuratorNetpolComponent = a2aCuratorComponent + "-netpol"
 
-	// The curator binary ships in the console image alongside /console and /mcp.
+	// The curator binary ships in the tools image (a2aToolsImage) alongside /mcp.
 	a2aCuratorCommand = "/curator"
 
 	a2aCuratorStatusPort = 8080
@@ -207,8 +207,8 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 					DNSConfig:                    brokerCallerPodDNSConfig(),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(a2aConsoleRunAsUser),
-						FSGroup:        ptr.To(a2aConsoleFSGroup),
+						RunAsUser:      ptr.To(a2aToolsRunAsUser),
+						FSGroup:        ptr.To(a2aToolsFSGroup),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Volumes: []corev1.Volume{
@@ -231,10 +231,11 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 								SizeLimit: ptr.To(resource.MustParse(a2aCuratorStateSizeLimit)),
 							}},
 						},
+						a2aCuratorGitopsStateVolume(agent),
 					},
 					Containers: []corev1.Container{{
 						Name:       a2aCuratorContainer,
-						Image:      a2aConsoleImage(),
+						Image:      a2aToolsImage(),
 						Command:    []string{a2aCuratorCommand, "daemon", "--repo", a2aCuratorRepoDir},
 						WorkingDir: "/",
 						Env: []corev1.EnvVar{
@@ -245,7 +246,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 							{Name: "CURATOR_REPO_DIR", Value: a2aCuratorRepoDir},
 							{Name: a2aCuratorBrokerURLEnvVar, Value: credentialProxyBaseURL(agent)},
 							{Name: a2aCuratorBrokerTokenFileEnvVar, Value: a2aCuratorBrokerTokenMountDir + "/" + a2aCuratorBrokerTokenKey},
-							{Name: "HINDSIGHT_API_URL", Value: fmt.Sprintf("http://hindsight-api.%s.svc.cluster.local:%d", agent.Namespace, a2aCuratorHindsightPort)},
+							{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)},
 							{Name: "LITELLM_BASE_URL", Value: fmt.Sprintf("http://inference-gateway.%s.svc.cluster.local/v1", agent.Namespace)},
 							{Name: a2aCuratorEnvGoMemLimit, Value: a2aCuratorGoMemLimit()},
 						},
@@ -255,6 +256,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 							a2aNATSCABundleMount(),
 							{Name: a2aCuratorBrokerTokenVolume, MountPath: a2aCuratorBrokerTokenMountDir, ReadOnly: true},
 							{Name: a2aCuratorStateVolume, MountPath: a2aCuratorStateMountPath},
+							{Name: a2aCuratorGitopsStateVolumeName, MountPath: a2aCuratorGitopsStateMountPath, ReadOnly: true},
 						},
 						StartupProbe:    probe(a2aCuratorHealthPath, a2aCuratorStartupPeriod, a2aCuratorStartupFailure),
 						ReadinessProbe:  probe(a2aCuratorReadyPath, a2aCuratorReadinessPeriod, a2aCuratorReadinessFailure),
@@ -319,15 +321,7 @@ func buildA2ACuratorNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 				namespacedPodPeer(agent.Namespace, map[string]string{"app": "litellm"}),
 			},
 		},
-		{
-			Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aCuratorHindsightPort)},
-			To: []networkingv1.NetworkPolicyPeer{
-				namespacedPodPeer(agent.Namespace, map[string]string{
-					"app.kubernetes.io/name":      "hindsight",
-					"app.kubernetes.io/component": "api",
-				}),
-			},
-		},
+		hindsightEgressRule(agent),
 		{
 			Ports: []networkingv1.NetworkPolicyPort{tcpPort(credentialProxyPort)},
 			To: []networkingv1.NetworkPolicyPeer{
@@ -415,5 +409,32 @@ func (r *PlatformAgentReconciler) a2aCuratorObjects(agent *agentv1alpha1.Platfor
 		{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorName(agent), Namespace: ns}}, r.Client},
 		{&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorName(agent), Namespace: ns}}, r.Client},
 		{&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorNetpolName(agent), Namespace: ns}}, r.Client},
+	}
+}
+
+const (
+	// a2aCuratorGitopsStateVolumeName mounts the project_repos list of the
+	// agent's gitops-state ConfigMap, where the curator learns which
+	// repositories it must never index (curator.go repoIsConfiguredProject).
+	a2aCuratorGitopsStateVolumeName = "gitops-state"
+	// a2aCuratorGitopsStateMountPath is the curator's defaultPodStateDir.
+	a2aCuratorGitopsStateMountPath = "/etc/gitops"
+)
+
+// a2aCuratorGitopsStateVolume projects project_repos alone. Mounting
+// managed_repos or context_repos too would turn on the curator's role checks
+// against them (resolveConfiguredRepoRole) on every install, refusing index
+// requests it serves today. Optional, so an install whose ConfigMap is
+// missing, or has no project_repos, starts the curator as before.
+func a2aCuratorGitopsStateVolume(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
+	items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}
+	return corev1.Volume{
+		Name: a2aCuratorGitopsStateVolumeName,
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: agent.Name + gitopsStateConfigMapSuffix},
+			Items:                items,
+			DefaultMode:          ptr.To(int32(0444)),
+			Optional:             ptr.To(true),
+		}},
 	}
 }

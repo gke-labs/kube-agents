@@ -10,6 +10,8 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/bustest"
 )
 
 // threeServerBusAtR1 starts a three-server cluster and seeds TASKS at one
@@ -121,7 +123,7 @@ func fakeJetStream(t *testing.T, listed []string, worker string) *nats.Conn {
 	if !s.ReadyForConnections(10 * time.Second) {
 		t.Fatal("server not ready")
 	}
-	t.Cleanup(func() { shutdown(s) })
+	t.Cleanup(func() { shutdown(bustest.Embedded{Server: s}) }) // a plain fake, embedded in every mode
 	nc, err := nats.Connect(s.ClientURL())
 	if err != nil {
 		t.Fatal(err)

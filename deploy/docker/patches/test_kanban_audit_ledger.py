@@ -824,7 +824,7 @@ class TestACardThatAsksForARun(RequestFixture):
         self.assertEqual(kept, CHAT_ANSWER)
         status, saved = self.card_row()
         self.assertEqual(status, "running")
-        self.assertTrue(saved.startswith(kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.AUDIT_NAMES[NET])))
+        self.assertTrue(saved.startswith(kal.request_not_published_prefix(NET)))
         self.assertTrue(saved.endswith(CHAT_ANSWER))
 
     def test_the_retry_is_accepted_and_says_not_published(self):
@@ -832,7 +832,7 @@ class TestACardThatAsksForARun(RequestFixture):
         self.complete(CHAT_ANSWER)
         err, kept = self.complete(CHAT_ANSWER)
         self.assertIsNone(err)
-        self.assertEqual(kept, kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.AUDIT_NAMES[NET]) + CHAT_ANSWER)
+        self.assertEqual(kept, kal.request_not_published_prefix(NET) + CHAT_ANSWER)
 
     def test_a_stale_refusal_earns_a_fresh_one(self):
         self.complete(CHAT_ANSWER)
@@ -1001,6 +1001,55 @@ class TestRequestedAudit(unittest.TestCase):
             kal.requested_audit("", "+ Run the compliance audit per the compliance-audit SOP."), "compliance-audit"
         )
 
+    def test_audit_as_a_modifier_is_not_the_object(self):
+        for body in (
+            "Run the audit remediation from last week, following the compliance-audit SOP.",
+            "Perform an audit review of the findings per the compliance-audit SOP.",
+            "Execute the audit fix for finding 3 following the compliance-audit SOP.",
+            "Run the compliance audit follow-ups per the compliance-audit SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(kal.requested_audit("", body))
+        # A scope or an adverb after the audit is still a run.
+        for body in (
+            "Run the compliance audit now, per the compliance-audit SOP.",
+            "Run the compliance audit again per the compliance-audit SOP.",
+            "Run the compliance audit for prod per the compliance-audit SOP.",
+            "Run the compliance audit, report the findings per the compliance-audit SOP.",
+            # The audit's own output, named as what the run should return.
+            "Run the compliance audit report per the compliance-audit SOP.",
+            "Run the compliance audit findings per the compliance-audit SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(kal.requested_audit("", body), "compliance-audit")
+
+    def test_emphasis_around_the_stream_id_names_the_stream(self):
+        for body in (
+            f"Run the GCP networking fabric audit, following the **{NET}** SOP.",
+            f"Run the networking audit following the *{NET}* SOP.",
+            f"Run the networking audit following the __{NET}__ SOP.",
+            f"Run the networking audit following the **`{NET}`** SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(kal.requested_audit("", body), NET)
+        # Emphasis does not make an unregistered id a stream.
+        self.assertIsNone(kal.requested_audit("", "Run the networking audit following the **not-a-stream** SOP."))
+
+    def test_an_abbreviation_does_not_end_the_sentence(self):
+        for body in (
+            "Run the compliance audit (e.g. across prod clusters) following the compliance-audit SOP.",
+            "Run the compliance audit, i.e. the RBAC one, following the compliance-audit SOP.",
+            "Run the compliance audit (E.g. prod) following the compliance-audit SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(kal.requested_audit("", body), "compliance-audit")
+        # A full stop still ends one, after "etc." too.
+        self.assertIsNone(kal.requested_audit("", "Run the compliance audit. Follow the compliance-audit SOP."))
+        self.assertEqual(
+            kal.requested_audit("", "Check pods, nodes, etc. Run the compliance audit per the compliance-audit SOP."),
+            "compliance-audit",
+        )
+
     def test_every_one_line_run_prompt_in_the_bench_is_a_run(self):
         """The bench's one-line "Run the X audit ..., following the <id> SOP" prompts,
         read as lines of the task files (no YAML parser here)."""
@@ -1027,13 +1076,49 @@ class TestRequestedAudit(unittest.TestCase):
         self.assertEqual(kal.AUDIT_IDS, tuple(kal.AUDIT_NAMES))
 
     def test_a_not_published_line_names_the_audit_without_plumbing(self):
-        for prefix in (kal.REQUEST_NOT_PUBLISHED_PREFIX, kal.NOT_PUBLISHED_PREFIX):
-            line = prefix.format(name=kal.audit_name(NET))
+        """The stream id may stand only inside the quoted request a person sends."""
+        request = '"' + kal.RUN_REQUESTS[NET] + '"'
+        for line in (kal.request_not_published_prefix(NET), kal.NOT_PUBLISHED_PREFIX.format(name=kal.audit_name(NET))):
             self.assertIn("GCP Networking Fabric & VPC IPAM Audit", line)
+            outside = line.replace(request, "")
             for plumbing in (NET, "`", "card"):
-                self.assertNotIn(plumbing, line)
+                self.assertNotIn(plumbing, outside)
             self.assertNotIn("ledger", line)
         self.assertEqual(kal.audit_name(kal.UNKNOWN_AUDIT), kal.UNNAMED_AUDIT)
+
+    def test_every_stream_has_a_run_request(self):
+        self.assertEqual(list(kal.RUN_REQUESTS), list(kal.AUDIT_NAMES))
+
+    def test_each_run_request_is_read_as_that_streams_run(self):
+        """A person who sends the suggested words asks for the audit the note names (#5076)."""
+        for stream, request in kal.RUN_REQUESTS.items():
+            with self.subTest(stream=stream):
+                self.assertEqual(kal.requested_audit("", request), stream)
+                self.assertEqual(kal.requested_audit(request, ""), stream)
+
+    def test_the_request_note_carries_its_streams_request(self):
+        for stream, request in kal.RUN_REQUESTS.items():
+            with self.subTest(stream=stream):
+                note = kal.request_not_published_prefix(stream)
+                self.assertIn(f'you can send: "{request}".', note)
+                self.assertTrue(note.startswith("⚠️ **Not published:** the " + kal.AUDIT_NAMES[stream]))
+                self.assertTrue(note.endswith("What follows is not the audit's report.\n\n"))
+
+    def test_the_request_note_of_an_unnamed_stream_has_no_request(self):
+        note = kal.request_not_published_prefix(kal.UNKNOWN_AUDIT)
+        self.assertNotIn("you can send", note)
+        self.assertEqual(note, kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.UNNAMED_AUDIT, guide=""))
+
+    def test_a_note_carried_into_a_later_card_is_not_a_run_request(self):
+        """The quoted request keeps a relayed note from reading as a new run request."""
+        for stream in kal.RUN_REQUESTS:
+            note = kal.request_not_published_prefix(stream)
+            with self.subTest(stream=stream):
+                self.assertIsNone(kal.requested_audit("", note))
+                self.assertIsNone(kal.requested_audit("", "Previous result:\n\n" + note))
+
+    def test_the_start_without_finish_note_is_unchanged(self):
+        self.assertNotIn("you can send", kal.NOT_PUBLISHED_PREFIX.format(name=kal.audit_name(NET)))
 
 
 if __name__ == "__main__":

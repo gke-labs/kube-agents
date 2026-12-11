@@ -17,6 +17,7 @@
 id: obtainability-blocking-pdb-percent-min-available
 name: "PodDisruptionBudget Whose Percentage minAvailable Rounds Up to Every Replica (blocking-pdb)"
 domain: reliability
+suite: validated-capabilities
 audit_streams:
   - obtainability-audit
 fixtures: []

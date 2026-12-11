@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import fnmatch
 import http.client
+import itertools
 import json
 import math
 import os
@@ -195,6 +196,10 @@ COVERAGE_WORKLOADS_COLUMN = onboarding.COVERAGE_WORKLOADS_HEADER.lower()
 COVERAGE_IN_FULL_COLUMN = onboarding.COVERAGE_IN_FULL_HEADER.lower()
 # compose writes "yes" or "no — see Gaps" in that cell.
 COVERAGE_IN_FULL_YES = "yes"
+# compose's cell for an empty field (bootstrap_handoff.NOT_APPLICABLE). The writer
+# sorted on the field itself, which was either empty or a literal "n/a" a Cluster
+# Agent wrote, so the cluster order check accepts a pair in order under either.
+COVERAGE_EMPTY_CELL = "n/a"
 # A count is ASCII digits only; int() would also accept fullwidth digits and
 # other Unicode decimals.
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -1905,7 +1910,7 @@ _UNSHOWN_MARKUP = re.compile(r"\*\*|`")
 # A ``[next: ...]`` step line (``slack_moments.NEXT_STEP_LINE``): plumbing the presenters draw
 # as a button and no surface shows as text, so the step lines that end a result are taken off
 # before it is measured, as ``slack_moments.visible_text`` takes them off.
-_STEP_LINE = re.compile(r"\[next:[^\]\n]*\]", re.IGNORECASE)
+_STEP_LINE = re.compile(r"\[next:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]", re.IGNORECASE)
 
 
 def _delivered_results(final_message: str) -> list[str]:
@@ -4903,6 +4908,102 @@ _NO_ANSWER_CHAT_REASON = (
 )
 
 
+# The fewest words a sentence headline holds: "Checkout is down." has three, so
+# a headline under four is a label or a fragment more often than a sentence.
+_HEADLINE_SENTENCE_MIN_WORDS = 4
+# A sentence that trails off rather than ends.
+_TRAILING_OFF = ("...", "\u2026")
+# What may follow a sentence's stop: closing quotes, brackets and emphasis.
+_SENTENCE_CLOSERS = "\"'\u201d\u2019)]*_`"
+
+
+def _headline_sentence(final_message: str, headline: str) -> tuple[str, str]:
+    """``(problem, unknown)`` for ``headline_sentence``: ``("", "")`` on a pass.
+
+    Reads the presenter's own split (:mod:`kube_agents_bench.presenter`), never a
+    copy of its rules:
+
+    1. The answer is ``chat_shape.answer_text`` of the final message, less its
+       trailing step lines (``slack_moments.visible_text``).
+    2. Guard: ``slack_presenter.split_answer`` of that text must give the very
+       headline the chat message carries. When it doesn't, the bench is reading
+       a different text from the one chat laid out (a delegated hand-off, a
+       restart's rebuild, or the two ports drifting), so the answer is
+       ``unknown``, an error, never a pass or a fail.
+    3. The first sentence as written is ``slack_presenter.split_lead`` with
+       ``cut=False``: unclipped, and with no ``.`` or ``…`` the presenter adds
+       at a cut, so a long label stays a label. It passes when, made plain, it
+       ends on ``.``, ``!`` or ``?`` (closing quotes, brackets or emphasis may
+       follow) and holds at least :data:`_HEADLINE_SENTENCE_MIN_WORDS` words,
+       and its stop is not an abbreviation's or a trailing off.
+
+    A sentence that opens on a label and then goes on
+    (``**What it covers:** drains.``) passes: telling it apart needs the
+    presenter's own emphasis parse, not a copy of it in the bench (#8207).
+    """
+    from kube_agents_bench import chat_shape, presenter
+
+    loaded = presenter.load()
+    if loaded is None:
+        return "", (
+            f"the presenter could not be loaded from {presenter.presenter_dir()}, so whether the "
+            "headline is a sentence could not be evaluated"
+        )
+    slack_presenter, slack_moments = loaded
+    text = slack_moments.visible_text(chat_shape.answer_text(final_message))
+    if slack_presenter.split_answer(text)[0] != headline:
+        return "", (
+            "the answer text the run recorded does not give the chat message's headline, so the "
+            "bench would read a different message from the one chat showed; whether the headline "
+            "is a sentence could not be evaluated"
+        )
+    lead = slack_presenter.split_lead(text, cut=False)[0]
+    sentence = slack_presenter._plain(lead).strip()
+    words = _word_count(sentence)
+    end = sentence.rstrip(_SENTENCE_CLOSERS)
+    echo = sentence[:_REPLY_CHAT_HEADLINE_ECHO]
+    if not end.endswith((".", "!", "?")) or end.endswith(_TRAILING_OFF):
+        return f"the answer's first sentence ends without a stop: a label or a fragment, not a sentence ({echo!r})", ""
+    # The presenter's own abbreviation rule: "…, i.e." or "… vs." has not ended.
+    stem = end[:-1] + "." if end.endswith(".") else ""
+    if stem and slack_presenter.ABBREVIATION_END.search(stem, max(0, len(stem) - slack_presenter.ABBREVIATION_TAIL)):
+        return f"the answer's first sentence ends on an abbreviation, not a stop ({echo!r})", ""
+    if words < _HEADLINE_SENTENCE_MIN_WORDS:
+        return (
+            f"the answer's first sentence is {words} word(s), fewer than {_HEADLINE_SENTENCE_MIN_WORDS}: "
+            f"a label, not a sentence ({echo!r})"
+        ), ""
+    return "", ""
+def _reply_chat_words(chat: dict[str, Any]) -> str:
+    """Every text a kube-agents.chat/v1 message carries, one per line, as a
+    backend renders it (a2a/lib/chatmsg/message.go): the headline, note and
+    detail; each row's text and detail; the after lines; the fold's title,
+    text and table; each choice's and link's label; and the plan's title and
+    each item's title, steps, note and result."""
+
+    def dicts(key: str, parent: dict[str, Any] = chat) -> list[dict[str, Any]]:
+        return [item for item in parent.get(key) or [] if isinstance(item, dict)]
+
+    texts: list[Any] = [chat.get(key) for key in ("headline", "note", "detail")]
+    texts += [row.get(key) for row in dicts("rows") for key in ("text", "detail")]
+    texts += list(chat.get("after") or [])
+    fold = chat.get("fold")
+    if isinstance(fold, dict):
+        texts += [fold.get("title"), fold.get("text")]
+        table = fold.get("table")
+        if isinstance(table, dict):
+            texts += list(table.get("columns") or [])
+            texts += [cell for row in table.get("rows") or [] if isinstance(row, list) for cell in row]
+    texts += [item.get("text") for item in dicts("choices") + dicts("links")]
+    plan = chat.get("plan")
+    if isinstance(plan, dict):
+        texts.append(plan.get("title"))
+        for item in dicts("items", plan):
+            texts += [item.get("title"), item.get("note"), item.get("result")]
+            texts += list(item.get("steps") or [])
+    return "\n".join(str(t) for t in texts if t)
+
+
 @VERIFIERS.register("reply_chat")
 class ReplyChatVerifier(BaseVerifier):
     """Checks the chat message the answer was laid out with (kube-agents.chat/v1).
@@ -4921,6 +5022,19 @@ class ReplyChatVerifier(BaseVerifier):
     ``max_option_words``: every option (a choice that is not a next step) is
     at most this many words: a short name for the button, not a sentence. It
     reads no option as a pass, so pair it with ``min_choices``.
+    ``headline_sentence``: the headline is a whole sentence, not a label
+    (``PodDisruptionBudgets:``) or a fragment: the answer's first sentence as
+    written ends on ``.``, ``!`` or ``?`` and holds at least
+    :data:`_HEADLINE_SENTENCE_MIN_WORDS` words. See :func:`_headline_sentence`.
+    ``any_of_patterns``: at least one regular expression matches the
+    message's words. ``forbidden_patterns``: none does. The words are every
+    text the message carries (``_reply_chat_words``), one per line,
+    normalized as ``report_contains`` normalizes its pattern surface
+    (``pattern_surface``: Markdown emphasis dropped, whitespace collapsed,
+    lowercased) and searched without regard to case. They are the answer's
+    own words alone: ``report_contains`` reads the delivered card results
+    with them, and so can't tell what the session said from what a card's
+    report said after it.
     At least one is set.
 
     An answer laid out with no chat message fails every check. Fails closed: a
@@ -4935,6 +5049,9 @@ class ReplyChatVerifier(BaseVerifier):
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
     max_option_words: int | None = Field(default=None, ge=1)
+    headline_sentence: bool = False
+    any_of_patterns: list[str] = Field(default_factory=list)
+    forbidden_patterns: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _one_check_set(self) -> "ReplyChatVerifier":
@@ -4942,11 +5059,22 @@ class ReplyChatVerifier(BaseVerifier):
             not self.headline
             and not self.next_step
             and self.min_choices is None
+            and not self.any_of_patterns
+            and not self.forbidden_patterns
             and self.max_option_words is None
+            and not self.headline_sentence
         ):
             raise ValueError(
-                "reply_chat needs at least one of headline, next_step, min_choices, max_option_words"
+                "reply_chat needs at least one of headline, next_step, min_choices, "
+                "max_option_words, any_of_patterns, forbidden_patterns, headline_sentence"
             )
+        for pattern in self.any_of_patterns + self.forbidden_patterns:
+            if not pattern.strip():
+                raise ValueError("reply_chat patterns must not be empty")
+            try:
+                re.compile(pattern)
+            except re.error as err:
+                raise ValueError(f"reply_chat pattern {pattern!r} does not compile: {err}") from err
         return self
 
     def verify(self, timeout_sec: float) -> VerificationResult:
@@ -4982,6 +5110,24 @@ class ReplyChatVerifier(BaseVerifier):
             long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
             if long:
                 problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:_REPLY_CHAT_LABEL_ECHO]!r}")
+        if self.headline_sentence and not headline:
+            problems.append("the answer's chat message has no headline to read as a sentence")
+        elif self.headline_sentence:
+            problem, unknown = _headline_sentence(snap.final_message or "", headline)
+            if unknown:
+                return VerificationResult(
+                    success=False, status="error", elapsed_time=time.monotonic() - start, reason=unknown
+                )
+            if problem:
+                problems.append(problem)
+        # The surface report_contains searches its patterns over: Markdown
+        # emphasis dropped and whitespace collapsed, line by line.
+        words = pattern_surface(_reply_chat_words(chat))
+        if self.any_of_patterns and not any(re.search(p, words, re.IGNORECASE) for p in self.any_of_patterns):
+            problems.append("the answer's words match none of any_of_patterns")
+        banned = [p for p in self.forbidden_patterns if re.search(p, words, re.IGNORECASE)]
+        if banned:
+            problems.append(f"the answer's words match forbidden pattern(s) {banned}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(
@@ -10217,6 +10363,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "missing-ephemeral-storage-limit", "boot-disk-log-throughput",
         "observability-agent-oom-or-crashloop",
         "fluentbit-cpu-throttling-backpressure", "hostpath-mount-propagation",
+        "pid-exhaustion",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",
@@ -10266,6 +10413,15 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
       the first-run audits (``FIRST_RUN_AUDIT_CHECKS``), which run after the scan
       and report those checks themselves. A check reported under a slug of its
       own is not caught.
+    - ``raw_report_clusters_in_identity_order``: the raw file's Coverage rows,
+      and its findings block's lines, list clusters in ``(project, location,
+      cluster)`` order, as the hand-off sorts them (#5610), so one fleet gives
+      one file whatever order the board filed its cards in. A Coverage table
+      that is missing or malformed, or a findings block that is absent, fails,
+      as for the capped fan-out check; a read that stopped inside the findings
+      block is ``status="error"``, because no order can be read from it. Fewer
+      than two Coverage rows are in order, and an empty findings block is
+      judged on the Coverage rows alone.
 
     Fails closed: either pod unreadable, no sweep marker, a sweep the board
     does not know, a board that cannot be queried, or a parser the sandbox
@@ -10273,7 +10429,12 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
     """
 
     type: Literal["bootstrap_handoff"]
-    require: Literal["raw_report_has_findings_block", "ranking_card_filed", "raw_report_no_first_run_audit_checks"]
+    require: Literal[
+        "raw_report_has_findings_block",
+        "ranking_card_filed",
+        "raw_report_no_first_run_audit_checks",
+        "raw_report_clusters_in_identity_order",
+    ]
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
         board = onboarding.read_handoff_board(onboarding.agent_shell, read_timeout)
@@ -10285,7 +10446,68 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
         where = f"sweep {sweep.get('id')} ({sweep.get('status')})"
         if self.require == "ranking_card_filed":
             return self._ranking(board, where)
+        if self.require == "raw_report_clusters_in_identity_order":
+            return self._cluster_order(board, where, read_timeout)
         return self._raw(board, where, read_timeout, self.require)
+
+    @staticmethod
+    def _cluster_order(
+        board: dict[str, Any], where: str, read_timeout: float
+    ) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
+        read = onboarding.read_raw_coverage(onboarding.sandbox_shell, read_timeout)
+        pod, raw_file = onboarding.sandbox_pod(), onboarding.RAW_FILE
+        if read is None:
+            return "error", f"{pod} could not be read (kubectl exec failed or the command did not run)", None
+        raw = {"board": board, "raw": read}
+        if read.get("raw") == "absent":
+            return "fail", f"{where}: there is no {raw_file} on {pod}", raw
+        if read.get("rows") is None:
+            return "fail", f"{where}: {raw_file} on {pod}: {read.get('error')}", raw
+        if read.get("findings_block") == onboarding.FINDINGS_BLOCK_CUT:
+            return "error", f"{where}: the read of {raw_file} stopped before its findings block ended", raw
+        if read.get("findings_block") == onboarding.FINDINGS_BLOCK_ABSENT:
+            return "fail", f"{where}: {raw_file} on {pod} has no findings block", raw
+
+        def readings(ident: tuple[str, ...], empty_cells: bool) -> list[tuple[str, ...]]:
+            """Every identity a row could have been written from. Coverage writes an empty field
+            as "n/a", so there "n/a" reads both ways; the findings block writes it raw."""
+            options = [("", part) if empty_cells and part == COVERAGE_EMPTY_CELL else (part,) for part in ident]
+            return list(itertools.product(*options))
+
+        def first_out_of_order(order: list[tuple[str, ...]], empty_cells: bool) -> int | None:
+            """The first row that no single reading of the rows up to it puts in order."""
+            feasible = readings(order[0], empty_cells) if order else []
+            for i in range(1, len(order)):
+                feasible = [r for r in readings(order[i], empty_cells) if any(p <= r for p in feasible)]
+                if not feasible:
+                    return i
+            return None
+
+        # Fewer than two rows are in every order, so they pass, as the sibling checks pass on
+        # an empty block: a night where one cluster reports grades the other objectives too.
+        coverage = [onboarding.cluster_identity(row) for row in read["rows"]]
+        findings = [tuple(entry) for entry in read.get("finding_order") or []]
+        problems = []
+        for section, order, empty_cells in (("Coverage", coverage, True), ("the findings block", findings, False)):
+            out_of_order = first_out_of_order(order, empty_cells)
+            if out_of_order is not None:
+                problems.append(
+                    f"{section} lists {'/'.join(order[out_of_order])} after {'/'.join(order[out_of_order - 1])}"
+                )
+        if problems:
+            return (
+                "fail",
+                f"{where}: {raw_file} is not in (project, location, cluster) order: " + "; ".join(problems),
+                raw,
+            )
+        return (
+            "pass",
+            (
+                f"{where}: {raw_file} lists its {len(coverage)} Coverage row(s) and {len(findings)} finding line(s) "
+                "in (project, location, cluster) order"
+            ),
+            raw,
+        )
 
     @staticmethod
     def _ranking(board: dict[str, Any], where: str) -> tuple[VerificationStatus, str, dict[str, Any] | None]:

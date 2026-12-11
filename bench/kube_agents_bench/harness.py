@@ -204,7 +204,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -426,6 +426,22 @@ _INJECT_STATUS_TURN_SUFFIX = "/status-"
 # reads both headers back; change them together.
 _RESULT_SECTION = "Result of delegated task {tid}:\n{text}"
 _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
+# What the gateway's relay and chunker add to a session child's posts
+# (a2a/gateway relay.go, text.go): the mark ahead of a question posted to the
+# room, the fence that closes a chunk cut inside a fenced block (the next
+# chunk reopens it with a bare fence), and a pipe table's delimiter row, which
+# with its header row heads the next chunk of a table cut across posts.
+_ASK_MARK = "❓ "
+#: The working note a profile task's worker publishes while its children run
+#: (worker-adapter childwait.go, waitingNote), as the relay posts it: the
+#: status-note prefix (relay.go, applyStatus) and "waiting on N delegated
+#: task(s)". Only that note: the relay prefixes every non-final status text
+#: the same way, a steer refusal included, and an answer may open with the
+#: same emoji.
+_WAITING_NOTE = re.compile(re.escape(slack.STATUS_NOTE_PREFIX) + r"waiting on \d+ delegated tasks?")
+_CHUNK_FENCE = "```"
+_CHUNK_FENCE_CLOSE = "\n```"
+_TABLE_DELIMITER_ROW = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
 
 # Appended to the opening turn's message id for the stop a stopped ask sends
 # (stop_hook), so the door's dedupe never answers it with the opening task.
@@ -584,6 +600,23 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 # ``test_scoring.py`` asserts the two agree.
 DELEGATION_FALLBACK_NOTE = "the delegation wait fell back to the trajectory's cards"
 
+# Leads the errors line that says a repetition was not independent of an
+# earlier one (#4658): cards an earlier run's purge owed were still on the
+# board when this run started, or their retry failed, so its role-history
+# digest could show their summaries; or a card this run waited on was filed
+# before it started, handed back by its idempotency key (#4794). ``scoring.py``
+# matches it and sets the repetition aside like an infrastructure run, under a
+# reason that leads with the marker so the dashboard counts it apart from a
+# quota storm. One line per record, naming each cause. Duplicated in ``scoring.py`` for the
+# reason the markers above give; ``test_scoring.py`` asserts the two agree.
+NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
+
+# The addressee the door reports for a child task handed to the platform agent
+# (a profile's child carries the profile's name). Only that child's turn runs
+# in the conversation's Hermes session, so only it can have filed the cards
+# the session-door wait finds there.
+_PLATFORM_ADDRESSEE = "platform"
+
 # Where hermes keeps per-card state in the agent's data volume. A card's
 # attachments hold the files its worker produced -- the deliverable itself on a
 # task that asks for a written report -- and its log holds the worker's whole
@@ -723,10 +756,18 @@ _EXEC_TIMEOUT = 60.0
 # ``date``, not python3: that takes about 30 s to start in the sandboxed
 # container, so it is started only when there is something to retry. Shorter
 # than ``_EXEC_TIMEOUT`` because the run waits on it before the agent is invoked.
+# Only a pending file younger than ``_PURGE_PENDING_MAX_AGE_SECONDS`` counts, the
+# age the purge itself gives a debt up at: on a pod where the retry can never run,
+# an old file would otherwise mark every later repetition as not independent for
+# good. ``find`` gives the age; a pod without it falls back to any file at all.
 _PURGE_PENDING_PRESENT = "purge-pending"
 _POD_CLOCK_SCRIPT = (
-    f"date +%s; for f in {_PURGE_PENDING_DIR}/*{_PURGE_PENDING_SUFFIX}; do "
-    f'[ -e "$f" ] && echo {_PURGE_PENDING_PRESENT}; break; done'
+    "date +%s; if command -v find >/dev/null 2>&1; then "
+    f"if [ -n \"$(find {_PURGE_PENDING_DIR} -maxdepth 1 -name '*{_PURGE_PENDING_SUFFIX}' "
+    f"-mmin -{_PURGE_PENDING_MAX_AGE_SECONDS // 60} 2>/dev/null | head -n 1)\" ]; "
+    f"then echo {_PURGE_PENDING_PRESENT}; fi; "
+    f"else for f in {_PURGE_PENDING_DIR}/*{_PURGE_PENDING_SUFFIX}; do "
+    f'[ -e "$f" ] && echo {_PURGE_PENDING_PRESENT}; break; done; fi'
 )
 _POD_CLOCK_TIMEOUT_SECONDS = 15.0
 # How long the purge's shell fallback (clearing the run's files when the script
@@ -1274,6 +1315,22 @@ def _guardrail_blocked_cards(
     return blocked
 
 
+def _mark_not_independent(result: AgentResult, detail: str, *, earlier: bool = False) -> None:
+    """Put :data:`NOT_INDEPENDENT_MARKER` on ``result``'s errors, on one line whatever the number of causes.
+
+    A second cause joins the line rather than adding one. ``earlier`` is a cause
+    that happened before the one already written (the pre-run retry's, which is
+    added after the run returns), so it leads.
+    """
+    for i, e in enumerate(result.errors):
+        if NOT_INDEPENDENT_MARKER in str(e):
+            already = str(e).partition(NOT_INDEPENDENT_MARKER)[2].lstrip(": ").strip()
+            causes = (detail, already) if earlier else (already, detail)
+            result.errors[i] = f"{NOT_INDEPENDENT_MARKER}: {'; and '.join(causes)}"
+            return
+    result.errors.append(f"{NOT_INDEPENDENT_MARKER}: {detail}")
+
+
 def _mark_result_infra_failure(result: AgentResult, detail: str) -> None:
     """Convert an AgentResult in-place into an infrastructure failure."""
     result.errors.insert(0, f"{INFRA_FAILURE_MARKER}: {detail}")
@@ -1549,6 +1606,211 @@ def _append_delivered(
     ] + [_QUESTION_SECTION.format(tid=tid, text=text) for tid, text in questions.items()]
     result.output = _fold_sections(result.output, all_sections)
     _append_final(result, all_sections)
+
+
+def _session_child_sections(fold: inject.Fold, *, profile: bool = False) -> list[str]:
+    """The delegated-task sections of a session-routed or profile-addressed
+    turn (:func:`_session_child_fold`)."""
+    return _session_child_fold(fold, profile=profile)[0]
+
+
+def _session_child_fold(
+    fold: inject.Fold, *, cards_found: bool = False, profile: bool = False
+) -> tuple[list[str], set[int]]:
+    """The delegated-task sections of a session-routed or profile-addressed
+    turn, from its children (#8119, #7904), and the positions of the posts to
+    take out of its text: each folded child's, and a profile task's working
+    notes.
+
+    On the session front door a turn delegates through the gateway's child
+    tasks, not Kanban cards, so :func:`_append_delivered` finds nothing of
+    the session's own (a card a child filed is waited on after this fold, by
+    the caller). The door's chain read lists each child with what it returned
+    (``inject.Fold.children``), and this builds the same sections from it, so
+    a check that reads them grades a session the way it grades the platform
+    door.
+
+    Only what the room was shown. A card's result is posted in the thread on
+    the platform door, so its section is text the person read. On the session
+    route a completed child's answer is posted to the room too, and a single
+    child's question; a fan-out child's question goes back to the session
+    alone, and a stopped child's result is muted. So a child's text is folded
+    only when the relay posted it: its answer as posts of its own, its question
+    as a post reading "❓ " and the ask (:func:`_posted_run`). Text the
+    session's own answer quotes, or that only appears inside a longer post,
+    is not the relay's and is not folded; otherwise a check about what the
+    person reads could pass on text nobody was shown as the child's. One
+    section per child, its question when it asked one, as for a card.
+
+    ``cards_found`` says the conversation's session filed Kanban cards, which
+    on this route only a child addressed to the platform agent can have done.
+    (A child the door named no addressee for is taken as one.)
+    Such a child ended its turn on an acknowledgement and its cards carry the
+    answer, so its result is left in the turn's text where the room showed
+    it, as the platform door leaves its own turn's acknowledgement ahead of
+    the card results, and is not folded as a delivered result: a check that
+    grades every delivered result (``answer_first``) would otherwise grade
+    the acknowledgement. Its question, when it asked one, is still folded. A
+    platform child that answered in its own turn while another filed the
+    cards can't be told apart from here, and is left in the text too.
+
+    The second value is the positions, in ``fold.shown_posts``, of each
+    folded child's posts, which the caller takes out of the turn's text
+    (:func:`_lift_posts`) before the sections go after it: the posts sit
+    among the session's own, so leaving them would put the child's words
+    ahead of the first header, where the checks read the session's
+    acknowledgement, and quote them twice. By position, not by searching the
+    text, so a session post that happens to contain a child's text is never
+    the one cut.
+
+    A child's text the door cut to its bound ends in "…" and never matches,
+    so that child is left out (a known gap: its answer was over any check's
+    length anyway).
+
+    A turn addressed to a profile (``profile``, a ``[bench:profile ...]``
+    case) delegates through child tasks on either front door, so its
+    children are folded the same way on the platform door too (#7904). Its
+    working notes are lifted with them: while its children run, a profile
+    task's worker says it is waiting, and the relay posts that as a note
+    (:data:`_WAITING_NOTE`). The note is progress, not the answer, and left in
+    the text it would read as the answer still waiting. It is lifted even
+    when no child's text was shown, so the turn's text is its own answer
+    alone. Any other status note (a steer refusal) stays.
+    """
+    if not fold.children or (fold.route != inject.ROUTE_SESSION and not profile):
+        return [], set()
+    posts = fold.shown_posts
+    sections: list[str] = []
+    lifted: set[int] = set()
+    if profile:
+        lifted.update(i for i, post in enumerate(posts) if _WAITING_NOTE.fullmatch(post.strip()))
+    for child in fold.children:
+        if child.question and (run := _posted_run(posts, _ASK_MARK + child.question, lifted)):
+            sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
+            lifted.update(run)
+        elif cards_found and not _profile_child(child):
+            continue
+        elif (
+            child.state == inject.STATE_COMPLETED
+            and child.result
+            and (run := _posted_run(posts, child.result, lifted))
+        ):
+            sections.append(_RESULT_SECTION.format(tid=child.task_id, text=child.result))
+            lifted.update(run)
+    return sections, lifted
+
+
+def _only_profile_children(fold: inject.Fold) -> bool:
+    """Whether a session-routed turn delegated, and only to profiles.
+
+    A profile's child runs in a pod of its own, not in the conversation's
+    Hermes session, so such a turn has no card there to wait on. A child
+    whose addressee the door did not report might be the platform agent's,
+    and a turn with no child listed is not this case.
+    """
+    if fold.route != inject.ROUTE_SESSION or not fold.children:
+        return False
+    return all(_profile_child(child) for child in fold.children)
+
+
+def _profile_child(child: inject.ProbeChild) -> bool:
+    """Whether ``child`` is known to be a profile's: the door named its
+    addressee, and it is not the platform agent. One the door named nobody
+    for might be the platform agent's."""
+    return bool(child.addressee) and child.addressee != _PLATFORM_ADDRESSEE
+
+
+def _posted_run(posts: list[str], text: str, taken: set[int] = frozenset()) -> range:
+    """The positions of the run of consecutive whole posts that is ``text``,
+    empty when there is none. A post another child's run already took
+    (``taken``) is not matched again.
+
+    The gateway chunks a long post. Where a cut falls inside a fenced block
+    it closes the fence and reopens it in the next chunk, and where it falls
+    inside a pipe table the next chunk repeats the table's header and
+    delimiter rows; both are undone at each post boundary
+    (:func:`_rejoin_chunk`), and the plain join is tried too. Runs of
+    whitespace compare as one, so a chunk cut on a line break still matches;
+    a post that only contains ``text`` does not.
+    """
+    want = _one_space(text)
+    if not want:
+        return range(0)
+    for start in range(len(posts)):
+        raw = rejoined = ""
+        for end in range(start, len(posts)):
+            if end in taken:
+                break
+            post = posts[end]
+            rejoined = _likeliest(want, _rejoin_chunk(rejoined, post)) if raw else post
+            raw += post
+            plain, undone = _one_space(raw), _one_space(rejoined)
+            if want in (plain, undone):
+                return range(start, end + 1)
+            # A post cut inside a fence ends on the close the chunker added,
+            # which the next post's reopening takes back out.
+            pending = _one_space(rejoined.removesuffix(_CHUNK_FENCE_CLOSE))
+            if not any(want.startswith(got) for got in (plain, undone, pending)):
+                break
+    return range(0)
+
+
+def _likeliest(want: str, readings: list[str]) -> str:
+    """The first of ``readings`` that is still ``want`` or a start of it
+    (a trailing chunk-fence close aside), else the first."""
+    for reading in readings:
+        got = _one_space(reading.removesuffix(_CHUNK_FENCE_CLOSE))
+        if want.startswith(got) or _one_space(reading) == want:
+            return reading
+    return readings[0]
+
+
+def _rejoin_chunk(head: str, post: str) -> list[str]:
+    """``head`` followed by ``post`` with what the chunker added at the cut
+    between them taken back out: a fence it closed and reopened, or a table
+    head it carried into ``post``. Most likely reading first.
+
+    A fence reopened after a cut that left no line break (a hard cut, mid
+    word) is the fence and a line break the chunker added; after a cut on a
+    line break it is the fence alone, and the break is the text's. A post
+    can't say which, so both readings are offered (:func:`_posted_run` keeps
+    the one that still matches)."""
+    if head.endswith(_CHUNK_FENCE_CLOSE) and post.startswith(_CHUNK_FENCE):
+        kept = head[: -len(_CHUNK_FENCE_CLOSE)]
+        readings = [kept + post[len(_CHUNK_FENCE) :]]
+        if post.startswith(_CHUNK_FENCE + "\n"):
+            readings.append(kept + post[len(_CHUNK_FENCE) + 1 :])
+        return readings
+    lines = post.split("\n", 2)
+    if len(lines) >= 2 and "|" in lines[0] and _TABLE_DELIMITER_ROW.match(lines[1]):
+        table_head = lines[0] + "\n" + lines[1]
+        if table_head in head:
+            return [head + post[len(table_head) :]]
+    return [head + post]
+
+
+def _lift_posts(text: str, posts: list[str], lifted: set[int]) -> str:
+    """``text``, which is ``posts`` joined, without the posts at ``lifted``:
+    the posts left keep their order, each stretch between two lifted runs
+    joined as the door joins posts, and the stretches kept apart by a blank
+    line. ``text`` that is not that join (a door that adopted the stream's
+    result instead) is returned as it is."""
+    if not lifted or text != "".join(posts):
+        return text
+    stretches, current = [], ""
+    for i, post in enumerate(posts):
+        if i in lifted:
+            stretches.append(current)
+            current = ""
+        else:
+            current += post
+    stretches.append(current)
+    return "\n\n".join(part.strip() for part in stretches if part.strip())
+
+
+def _one_space(text: str) -> str:
+    """``text`` with each run of whitespace made one space, and trimmed."""
+    return " ".join(text.split())
 
 
 def _shell_quote(value: str) -> str:
@@ -2451,7 +2713,7 @@ def _log_retried(lines: list[str], mine: Collection[str] = ()) -> list[str]:
     return [t for t in dict.fromkeys(owed) if t not in mine]
 
 
-def _retry_pending_purges(timeout: float) -> None:
+def _retry_pending_purges(timeout: float) -> str | None:
     """Take on the purges earlier runs could not finish, before this run's agent is invoked.
 
     A purge keeps a card it cannot safely delete (it, or a card in its
@@ -2460,21 +2722,32 @@ def _retry_pending_purges(timeout: float) -> None:
     A later repetition is a separate process, so the retry happens here: by the
     time the next run starts, the card that was running has usually settled,
     and deleting it now keeps its summary out of this run's role-history
-    digest (#4658). What is still owed after this is logged; this run is not
-    independent of it.
+    digest (#4658). What is still owed after this is logged, and returned as
+    the reason this run is not independent of it (``None`` when nothing is):
+    :meth:`KubeAgentsHarness.run` puts it on the record's errors.
     """
     out = _agent_shell(_purge_python([], [], None), timeout)
     lines = out.splitlines()
+    owed: str | None = None
     if still := _log_retried(lines):
         _log.warning(
             "cards %s, left by an earlier run's purge, are still on the board; this run's "
             "role-history digest can show their summaries", ", ".join(still),
+        )
+        owed = (
+            f"cards {', '.join(still)}, which an earlier run's purge owed, were still on the board when "
+            "this run started, so its role-history digest could show their summaries"
         )
     if _PURGE_DONE_MARKER not in lines:
         _log.warning(
             "could not retry the purges earlier runs left pending; their cards' summaries can reach "
             "this run's role-history digest (%s)", out[:_LOG_EXCERPT_CHARS] or "no output",
         )
+        owed = owed or (
+            "the retry of the purges earlier runs left pending failed, so their cards may still have "
+            "been on the board and in this run's role-history digest"
+        )
+    return owed
 
 
 def _fanned_out_closure(
@@ -3200,6 +3473,14 @@ _KNOWN_DIRECTIVES = (
     burst_reads.DIRECTIVE,
     planted_report.DIRECTIVE,
 )
+# Directives this harness once acted on and no longer does, each with what the
+# case should say instead: still refused as unknown, but with a reason that
+# names the retirement rather than a grader older than the case.
+_RETIRED_DIRECTIVES = {
+    "[bench:reply-under-relayed-report]": (
+        f"retired (#8000); move the case to {planted_report.DIRECTIVE}, which plants the report it replies under"
+    ),
+}
 
 
 def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
@@ -3272,6 +3553,55 @@ def _plant_on_inject_door(
     return root
 
 
+#: How long a kept report may take to arrive after the opening turn ends: the
+#: card it filed may still be running when the turn answers. The gateway's
+#: default delegation timeout.
+_KEPT_REPORT_WAIT_SECONDS = 1800
+#: The prefix the gateway puts on an inject conversation's key (``injectKeyPrefix``
+#: in ``a2a/gateway/inject.go``): the session key a session pod is annotated with.
+_INJECT_KEY_PREFIX = "inject:"
+#: The opening turn's message-id suffix, so it never shares the reply's id.
+_OPENING_SUFFIX = "-opening"
+_KEPT_REPORT_POLL_SECONDS = 5
+#: How long the inject door may take to answer after the restart.
+_DOOR_BACK_WAIT_SECONDS = 120
+#: The worker's log line when it put the gateway's report ahead of a reply
+#: (``withPushedReport`` in ``a2a/worker-adapter/adapter.go``).
+_REPORT_ATTACHED_LOG = "pushed report attached from the gateway's relay"
+
+
+def _kubectl_in_namespace(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """``kubectl <args>`` in the agent's namespace and context (:data:`gateway_restart.Kubectl`)."""
+    cmd = ["kubectl", *args, "-n", os.environ.get("AGENT_NAMESPACE", _DEFAULT_AGENT_NAMESPACE)]
+    context = os.environ.get("AGENT_CLUSTER_CONTEXT")
+    if context:
+        cmd.extend(["--context", context])
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _read_conversation(base_url: str, token: str, conversation: str, respawn: Callable[..., None]) -> dict[str, Any]:
+    """One read of ``conversation``'s whole transcript through the inject door,
+    with a standby's 503 retried through a respawned tunnel."""
+    url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + "?after=0&wait=0"
+    return _transport_retrying(
+        lambda: inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token), what="the conversation read", respawn=respawn
+    )
+
+
+def _last_kept_report(body: dict[str, Any]) -> tuple[str, str] | None:
+    """The root and text of the newest report the gateway kept on the
+    conversation (an entry marked ``report`` and ``kept`` with a ``replyTo``), or ``None``."""
+    for entry in reversed(body.get("entries") or []):
+        if (
+            isinstance(entry, dict)
+            and entry.get(inject.ENTRY_REPORT_FIELD) is True
+            and entry.get("kept") is True
+            and entry.get(inject.ENTRY_REPLY_TO_FIELD)
+        ):
+            return str(entry[inject.ENTRY_REPLY_TO_FIELD]), str(entry.get("text") or "")
+    return None
+
+
 class _InjectPlantTransport:
     """The inject door as a :class:`planted_report.PlantTransport`: the plant
     goes to the door's eval-only route, and the reply is the conversation's
@@ -3280,12 +3610,123 @@ class _InjectPlantTransport:
 
     name = TRANSPORT_INJECT
 
-    def __init__(self, harness: KubeAgentsHarness, run_id: str, case_id: str, repetition: str) -> None:
+    def __init__(
+        self,
+        harness: KubeAgentsHarness,
+        run_id: str,
+        case_id: str,
+        repetition: str,
+        *,
+        kubectl: gateway_restart.Kubectl | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._harness = harness
         self._identity = (run_id, case_id, repetition)
+        self._kubectl = kubectl or _kubectl_in_namespace
+        self._sleep = sleep
+        self._clock = clock
         # The conversation's A2A contextId, from the reply's read, for the
         # card cleanup after the run (KubeAgentsHarness._clean_session_cards).
         self.context_id = ""
+        # From the opening turn (kept_report): the conversation key as the door
+        # answered it (``inject:``-prefixed, the session pods' session-key
+        # annotation), and the session pod the door said ran it ("" for none).
+        self._door_conversation = ""
+        self._opening_pod: str | None = None
+
+    def _follow_up(self, conversation: str, reply_to: str, suffix: str = "") -> _InjectFollowUp:
+        run_id, case_id, repetition = self._identity
+        return _InjectFollowUp(
+            conversation=conversation,
+            run_id=run_id,
+            case_id=case_id,
+            repetition=repetition,
+            suffix=suffix,
+            reply_to=reply_to,
+            opening=True,
+        )
+
+    def kept_report(self, conversation: str, opening: str) -> tuple[str, str]:
+        """Send ``opening`` as the conversation's first turn, then read the
+        conversation until the gateway keeps a relayed report on it (the entry
+        the door marks ``kept``) and return its root and text."""
+        # Its own message id: the door answers a repeated id from the first
+        # submission, so a reply sharing it would be folded as the opening.
+        result = self._harness._execute_inject(
+            opening, follow_up=self._follow_up(conversation, "", suffix=_OPENING_SUFFIX)
+        )
+        self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
+        if result.metadata.get("infra_failure") is not None:
+            raise planted_report.PlantUnavailable(f"the opening failed: {result.metadata['infra_failure']}")
+        self._door_conversation = str(result.metadata.get("conversation") or "")
+        if "session_pod" in result.metadata:
+            self._opening_pod = "" if result.metadata["session_pod"] is None else str(result.metadata["session_pod"])
+        base_url, token, respawn = _inject_door_access()
+        deadline = self._clock() + _KEPT_REPORT_WAIT_SECONDS
+        while True:
+            try:
+                body = _read_conversation(base_url, token, conversation, respawn)
+            except inject.InjectUnavailable as exc:
+                raise planted_report.PlantUnavailable(f"the conversation could not be read for its kept report: {exc}") from exc
+            kept = _last_kept_report(body)
+            if kept is not None:
+                return kept
+            if self._clock() >= deadline:
+                raise planted_report.PlantUnavailable(
+                    f"no kept report arrived on {conversation} within {_KEPT_REPORT_WAIT_SECONDS}s of the opening"
+                )
+            self._sleep(_KEPT_REPORT_POLL_SECONDS)
+
+    def restart_gateway(self, conversation: str) -> dict[str, Any]:
+        """Roll the gateway (:func:`gateway_restart.restart`), reopen the tunnel
+        to the new Lease holder, and read ``conversation`` until the door answers."""
+        agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
+        deployment = agent_service + _GATEWAY_LEASE_SUFFIX
+        lease = os.environ.get("AGENT_GATEWAY_LEASE") or deployment
+        try:
+            restarted = gateway_restart.restart(self._kubectl, deployment, lease, sleep=self._sleep, clock=self._clock)
+        except gateway_restart.RestartFailed as exc:
+            raise planted_report.PlantUnavailable(str(exc)) from exc
+        base_url, token, respawn = _inject_door_access()
+        deadline = self._clock() + _DOOR_BACK_WAIT_SECONDS
+        while True:
+            try:
+                respawn(reset=True)
+                _read_conversation(base_url, token, conversation, respawn)
+                break
+            except (RuntimeError, inject.InjectUnavailable) as exc:
+                if self._clock() >= deadline:
+                    raise planted_report.PlantUnavailable(
+                        f"the inject door did not answer within {_DOOR_BACK_WAIT_SECONDS}s of the restart: {exc}"
+                    ) from exc
+                self._sleep(_KEPT_REPORT_POLL_SECONDS)
+        return restarted
+
+    def session_pod(self, conversation: str) -> str:
+        """A session pod that ran or runs ``conversation``: the one the door said
+        ran the opening (which covers a claimed warm pod, whose claim lives only
+        in the gateway's KV), else a live pod annotated with the conversation's
+        key as the door spells it (``inject:``-prefixed)."""
+        if self._opening_pod:
+            return self._opening_pod
+        key = self._door_conversation or _INJECT_KEY_PREFIX + conversation
+        pod = _session_pod_of(key)
+        if pod is None:
+            raise planted_report.PlantUnavailable(f"the session pods for {key} could not be read")
+        return pod
+
+    def report_attached(self, turn: planted_report.PlantedTurn) -> bool | None:
+        pod = _turn_session_pod(turn.result, turn.conversation)
+        if not pod:
+            return None
+        logs = _kubectl_read(
+            ["logs", pod, "-c", session_trajectory.WORKER_CONTAINER], f"session pod {pod}'s worker log"
+        )
+        if logs is None:
+            return None
+        # The reply's own line: the worker logs the task it framed the report for.
+        return any(_REPORT_ATTACHED_LOG in line and turn.task_id in line for line in logs.splitlines())
 
     def plant_report(self, conversation: str, text: str) -> str:
         base_url, token, respawn = _inject_door_access()
@@ -3299,19 +3740,7 @@ class _InjectPlantTransport:
         return _plant_on_inject_door(base_url, token, conversation, text, respawn)
 
     def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:
-        run_id, case_id, repetition = self._identity
-        result = self._harness._execute_inject(
-            text,
-            follow_up=_InjectFollowUp(
-                conversation=conversation,
-                run_id=run_id,
-                case_id=case_id,
-                repetition=repetition,
-                suffix="",
-                reply_to=reply_to,
-                opening=True,
-            ),
-        )
+        result = self._harness._execute_inject(text, follow_up=self._follow_up(conversation, reply_to))
         self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
         if result.metadata.get("infra_failure") is not None:
             raise planted_report.PlantUnavailable(str(result.metadata["infra_failure"]))
@@ -4042,7 +4471,7 @@ def _slack_report(posts: list[dict[str, Any]]) -> str:
     ack, cards = slack.split_thread(posts)
     sections = [
         (_QUESTION_SECTION if slack.has_buttons(p) else _RESULT_SECTION).format(
-            tid=slack.post_id(p), text=p.get("text", "")
+            tid=slack.post_id(p), text=slack.card_post_text(p)
         )
         for p in cards
     ]
@@ -4303,9 +4732,10 @@ class KubeAgentsHarness(AgentHarness):
         # before this run's first card view digests them.
         self._pod_floor_asked = time.monotonic()
         self._pod_floor, pending = _pod_start()
-        if pending:
-            _retry_pending_purges(_EXEC_TIMEOUT)
+        owed = _retry_pending_purges(_EXEC_TIMEOUT) if pending else None
         result = super().run(prompt, workspace_path)
+        if owed:
+            _mark_not_independent(result, owed, earlier=True)
         transcript.set(
             result.output,
             result.trajectory,
@@ -4345,6 +4775,13 @@ class KubeAgentsHarness(AgentHarness):
         if replay is not None:
             return self._execute_card_wake(replay, workspace_path)
         unknown = _unknown_directive(prompt)
+        retired = next((d for d in _RETIRED_DIRECTIVES if unknown.startswith(d)), "") if unknown else ""
+        if retired:
+            # Infrastructure, never sent to the agent, as any unknown directive. Matched
+            # as a prefix, so fields glued onto the directive's line still name it.
+            return _infra_failure(
+                f"the prompt opens with {retired!r}, a bench directive {_RETIRED_DIRECTIVES[retired]}"
+            )
         if unknown:
             # Sent on, the directive would reach the agent as part of an
             # ordinary ask and the case would be graded on a run that never
@@ -6485,19 +6922,59 @@ class KubeAgentsHarness(AgentHarness):
             # turn (#2619). A door too old to report the contextId, or an
             # install whose turns do not run in that session (the cli
             # executor), falls through to the wait below.
+            # A session-routed turn delegates through child tasks, which the
+            # door's chain read lists; their sections are folded from that,
+            # only where the room showed them (#8119). So does a turn addressed
+            # to a profile, on either door, whose working notes are lifted too
+            # (#7904). The session itself
+            # files no card, but a child addressed to the platform agent can:
+            # it files its cards and ends its turn on an acknowledgement, the
+            # session answers that the work is still running, and its task
+            # goes terminal with the cards still moving (#6539). The child
+            # ran under the conversation's contextId, so its cards are in the
+            # same Hermes session the platform door's turn would have filed
+            # them in, and the wait below finds them there. When it does, the
+            # fold leaves that child's acknowledgement in the turn's text and
+            # the cards' results are the delivered ones, as on the platform
+            # door. A turn whose children filed none is graded on the fold
+            # alone, with no status turn, as before; a session-routed one
+            # whose children all went to profiles can have filed none, and
+            # the store is not read for it (a profile-addressed turn on the
+            # platform door still reads it). A door older than the list reports no child, and the
+            # turn falls through.
+            # Whether each fold changed the turn's text: a section, or a
+            # lifted working note with no section (#7904).
+            folds: list[bool] = []
+
+            def _fold_children(cards_found: bool) -> None:
+                sections, lifted = _session_child_fold(
+                    exchange.fold, cards_found=cards_found, profile=target is not None
+                )
+                if sections or lifted:
+                    posts = exchange.fold.shown_posts
+                    result.output = _fold_sections(_lift_posts(result.output, posts, lifted), sections)
+                    final = str(result.metadata.get("final_message") or "")
+                    result.metadata["final_message"] = _fold_sections(_lift_posts(final, posts, lifted), sections)
+                folds.append(bool(sections or lifted))
+
             context_id = exchange.probe.context_id if exchange.probe else ""
             session_id = board.api_session_id(context_id) if context_id else ""
-            if session_id:
+            covered = False
+            if session_id and not _only_profile_children(exchange.fold):
                 try:
-                    if self._await_delegated_cards(
+                    covered = self._await_delegated_cards(
                         result,
                         session_id,
                         delegation_timeout=delegation_timeout,
                         poll_interval=poll_interval,
-                    ):
-                        return result
+                        on_cards=lambda: _fold_children(cards_found=True),
+                    )
                 except _DelegationTransportExhausted as exc:
                     return _infra_failure(str(exc))
+            if not folds:
+                _fold_children(cards_found=False)
+            if folds[0] or covered:
+                return result
             turns = 0
 
             def _status_turn(poll: str, turn_timeout: float) -> tuple[AgentResult, str]:
@@ -6700,8 +7177,13 @@ class KubeAgentsHarness(AgentHarness):
         *,
         delegation_timeout: float,
         poll_interval: float,
+        on_cards: Callable[[], None] | None = None,
     ) -> bool:
         """Wait off the board for the cards ``session_id`` filed; ``False`` if it filed none.
+
+        ``on_cards`` is called once, when the first read finds a card and
+        before anything is changed on ``result``: the session door folds its
+        child sections there, knowing the cards exist.
 
         The inject transport's wait under the bridge's api executor. The
         delegating turn's ``kanban_create`` results are in the session's own
@@ -6716,23 +7198,28 @@ class KubeAgentsHarness(AgentHarness):
         ``final_message`` and everything after are what the other waits
         produce. A card still moving at the ceiling is read back with nothing:
         it delivers no text, is recorded at the ceiling, and is only archived
-        and purged. Like the other waits this one follows the cards the front
-        agent filed, not their workers' children (:mod:`worker_trajectory`
+        and purged. Like the other waits this one follows the cards filed in
+        the conversation's session (by the front agent, or on the session
+        front door by a child addressed to the platform agent), not their
+        workers' children (:mod:`worker_trajectory`
         reads those), caps them pending-first (:func:`_pending_first`) at
         :data:`_MAX_AWAITED_TASKS`, and lets a card the session files later
         join the wait. A card the board has no row for on
         :data:`_MAX_UNKNOWN_CARD_READS` reads running is dropped from the
         wait with a line on ``errors`` (:func:`_vanished_card_error`), and
         nothing is graded for it. A card filed before the run started
-        (:func:`_predates_run`) is logged as a warning when first read.
+        (:func:`_predates_run`) is logged as a warning when first read, and
+        the first such card marks the record not independent
+        (:func:`_mark_not_independent`), which the scorer sets aside.
 
         Every read is retried up to :data:`_MAX_TRANSPORT_FAILURES` times
         running. Returns ``False``, having changed nothing else, when the store
         holds no card for the session -- an install whose turns do not run
         there, or a turn that did not delegate -- and the caller waits the way
-        it always has. A first read that never succeeds falls back the same
-        way, with a line on ``errors`` saying a delegated answer may be graded
-        on the acknowledgement: ``errors`` is kept in the record, ``metadata``
+        it always has (after a session-door fold there is no other wait, and
+        the caller grades the fold alone). A first read that never succeeds
+        returns the same way, with a line on ``errors`` saying a delegated
+        answer may be graded on the acknowledgement: ``errors`` is kept in the record, ``metadata``
         is not. After the first read, the same exhaustion makes the run
         infrastructure, as a status turn's transport failures do.
 
@@ -6773,6 +7260,8 @@ class KubeAgentsHarness(AgentHarness):
             why = "is not in the store" if not read.session_found else "filed no card"
             _log.info("session %s %s; waiting on the trajectory's cards instead", session_id, why)
             return False
+        if on_cards is not None:
+            on_cards()
         result.metadata["delegated_cards_source"] = f"{read.source} ({session_id})"
         if read.total > len(read.card_ids):
             result.errors.append(
@@ -6805,9 +7294,9 @@ class KubeAgentsHarness(AgentHarness):
         # Each awaited card's ``created_at`` from the last read that had its row,
         # and the awaited cards already logged as filed before the run started
         # (_predates_run): this run did not file them, so it is not independent
-        # whether they settle or leave the board mid-wait (#4794). Logged, not put
-        # on errors, which the scorer reads: what such a run counts for is
-        # #4658's call. A dropped one also gets its errors line.
+        # whether they settle or leave the board mid-wait (#4794). Logged, and
+        # marked on errors (_mark_not_independent) so the scorer sets the
+        # repetition aside (#4658). A dropped one also gets its errors line.
         created: dict[str, int | None] = {}
         predating: set[str] = set()
 
@@ -6855,6 +7344,12 @@ class KubeAgentsHarness(AgentHarness):
                         "awaited card %s was filed before this run started, so this run did not "
                         "file it and this repetition is not independent", t,
                     )
+                    if len(predating) == 1:  # the first adopted card names the cause
+                        _mark_not_independent(
+                            result,
+                            f"awaited card {t} was filed before this run started, so this run did not file "
+                            "it (most likely an earlier repetition's card, handed back by its idempotency key)",
+                        )
             gone = [t for t in awaited if unknown[t] >= _MAX_UNKNOWN_CARD_READS]
             for t in gone:
                 result.errors.append(_vanished_card_error(t, created.get(t), self._pod_floor))

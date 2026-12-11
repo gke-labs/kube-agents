@@ -40,6 +40,9 @@ SOURCES = (
     "agents/platform/scripts/fleet_scope_args.py",
     "agents/platform/scripts/collector_run.py",
     "agents/platform/scripts/broker_admission.py",
+    "agents/platform/scripts/declared_intent_search.py",
+    # The fleet consistency drift collector (#5620): collect.py's closure.
+    "agents/platform/skills/fleet-audit/scripts/fleet_drift.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
@@ -79,7 +82,37 @@ def go_string_const(path: Path, name: str) -> str:
     return m.group(1)
 
 
+VERBATIM_SRC = REPO_ROOT / "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
+VERBATIM_GO = REPO_ROOT / "a2a" / "worker-adapter" / "verbatimresult.go"
+
+
 class WorkerFleetAuditScriptsTest(unittest.TestCase):
+    def test_the_verbatim_allowlist_ships_where_the_worker_reads_it(self):
+        """The image copies the allowlist to the path the worker's default
+        names, read-only, under the script root its file check requires."""
+        m = re.search(r'DefaultVerbatimResultsFile\s*=\s*lib\.ScriptRoot \+ "([^"]+)"', VERBATIM_GO.read_text())
+        self.assertTrue(m, "no DefaultVerbatimResultsFile in verbatimresult.go")
+        dest = go_string_const(DISPATCH_GO, "ScriptRoot") + m.group(1)
+        joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
+        copies = [line.split() for line in joined.splitlines() if line.split()[-1:] == [dest]]
+        self.assertEqual(len(copies), 1, f"want one COPY to {dest}")
+        self.assertEqual(copies[0], ["COPY", "--chmod=0644", str(VERBATIM_SRC.relative_to(REPO_ROOT)), dest])
+
+    def test_each_verbatim_entry_is_a_shipped_collector_its_flag_and_its_record_prefix(self):
+        """Every entry names a collector this image ships, a flag that
+        collector takes, and the prefix of the record line that flag prints,
+        as the collector spells it."""
+        entries = json.loads(VERBATIM_SRC.read_text())["commands"]
+        self.assertTrue(entries)
+        shipped = {DEST + Path(s).name: REPO_ROOT / s for s in SOURCES}
+        for e in entries:
+            with self.subTest(script=e["script"]):
+                self.assertEqual(sorted(e), ["flag", "prefix", "script"])
+                self.assertIn(e["script"], shipped, "an entry names a script the image doesn't ship")
+                code = shipped[e["script"]].read_text()
+                self.assertIn(f'add_argument("{e["flag"]}"', code)
+                self.assertRegex(code, r'(?m)^[A-Z_]+_PREFIX = ' + re.escape(json.dumps(e["prefix"])) + "$")
+
     def test_the_scripts_are_under_the_helper_script_root(self):
         """A script row (spec.scripts[].path) may name only a path under the one
         helper script root: lib.ScriptRoot for the dispatcher and the worker, and
@@ -167,6 +200,78 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             )
             out = subprocess.run([sys.executable, "collect.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
             self.assertIn("compliance-audit", out.stdout)
+
+    def test_the_drift_vote_runs_from_the_image_layout(self):
+        """A parent's vote over a child's record, from the flat directory,
+        with no gcloud: the record made by the repository's own collector
+        (the same file, so the same revision)."""
+        scripts = REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            import fleet_drift  # noqa: PLC0415
+            import test_fleet_drift  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        listing = json.dumps([test_fleet_drift.cluster("c0")])
+
+        def run(argv, **kwargs):
+            if "list" in argv and "clusters" in argv:
+                return test_fleet_drift.run_of(0, listing)
+            return test_fleet_drift.run_of(0)
+
+        body, _ = fleet_drift.cluster_record("acme", "us-central1", "c0", run=run)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            records = Path(tmp) / "results.txt"
+            records.write_text("the child said:\n" + fleet_drift.seal_record(body) + "\n")
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run(
+                [sys.executable, "fleet_drift.py", "--vote-records", f"acme/us-central1/c0={records}"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+        manifest = json.loads(out.stdout)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [("acme/us-central1/c0", "collected")])
+
+    def test_the_drift_vote_reads_a_verbatim_result_like_a_model_reply(self):
+        """Upgrade order: a child on a worker that returns its record verbatim
+        (verbatimresult.go: the record, the worker's note, then the model's
+        reply with its copy of the record replaced) is voted on like one whose
+        model returned the line. The parent's collector is the same either way,
+        so pods of either version can roll first."""
+        go = VERBATIM_GO.read_text()
+        consts = {n: re.search(n + r'\s*=\s*"([^"]+)"', go).group(1) for n in ("verbatimNote", "verbatimDropped")}
+        scripts = REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            import fleet_drift  # noqa: PLC0415
+            import test_fleet_drift  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        listing = json.dumps([test_fleet_drift.cluster("c0")])
+
+        def run(argv, **kwargs):
+            if "list" in argv and "clusters" in argv:
+                return test_fleet_drift.run_of(0, listing)
+            return test_fleet_drift.run_of(0)
+
+        body, _ = fleet_drift.cluster_record("acme", "us-central1", "c0", run=run)
+        record = fleet_drift.seal_record(body)
+        composed = record + "\n\n" + consts["verbatimNote"] + "\n\nDone.\n" + consts["verbatimDropped"]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            records = Path(tmp) / "results.txt"
+            records.write_text(composed)
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run(
+                [sys.executable, "fleet_drift.py", "--vote-records", f"acme/us-central1/c0={records}"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+        manifest = json.loads(out.stdout)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [("acme/us-central1/c0", "collected")])
 
     def test_a_dry_run_finish_completes_from_one_directory(self):
         # A real finish on the --dry-run path, which reaches the lazy imports

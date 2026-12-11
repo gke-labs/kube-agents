@@ -80,10 +80,11 @@ func TestExitCodeMapsEachResult(t *testing.T) {
 }
 
 // The API executor needs the pod's key before the server honours the session
-// headers. Named explicitly with no key, it fails at start, before the bus is
-// dialled, rather than once per task. Left unset with no key, the daemon runs
-// the subprocess executor instead, so a sidecar declared before the API
-// executor existed keeps working on an image bump.
+// headers. With no key the daemon refuses at start, before the bus is
+// dialled, rather than once per task: named explicitly it is the library's
+// refusal, and left unset it is the daemon's own, since the subprocess
+// executor it used to fall back to is gone with the Hermes install the image
+// no longer carries.
 func TestRunAPIExecutorWithoutKey(t *testing.T) {
 	t.Setenv("NATS_URL", unreachableNATSURL)
 	t.Setenv("NATS_USER", "")
@@ -94,37 +95,63 @@ func TestRunAPIExecutorWithoutKey(t *testing.T) {
 	if err == nil || errors.Is(err, nats.ErrNoServers) || !strings.Contains(err.Error(), "APIKey") {
 		t.Fatalf("realMain with %s=api and no %s returned %v, want the missing-key refusal before any dial", executorEnv, apiServerKeyEnv, err)
 	}
-	// Without a key, cli and the unset default get past the environment to
-	// the bus, which is not there and is waited for (#5962) until ctx ends.
-	for _, executor := range []string{"cli", ""} {
-		t.Setenv(executorEnv, executor)
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		err := realMain(ctx, log)
-		cancel()
-		if err != nil {
-			t.Fatalf("realMain with %s=%q and no key returned %v, want it to reach the bus, wait, and stop cleanly", executorEnv, executor, err)
+	t.Setenv(executorEnv, "")
+	if err := realMain(context.Background(), log); !errors.Is(err, errUsage) {
+		t.Fatalf("realMain with %s unset and no %s returned %v, want errUsage before any dial", executorEnv, apiServerKeyEnv, err)
+	}
+}
+
+// BRIDGE_EXECUTOR=cli is refused at start, with or without the key and
+// before the bus is dialled: the image holds no Hermes for a child to run.
+// The refusal is a usage exit, and it names the variable and what to set.
+func TestRunRefusesTheCLIExecutor(t *testing.T) {
+	t.Setenv("NATS_URL", unreachableNATSURL)
+	t.Setenv("NATS_USER", "")
+	t.Setenv(executorEnv, executorRetiredCLI)
+	for _, key := range []string{"", "loopback-key"} {
+		t.Setenv(apiServerKeyEnv, key)
+		var logs bytes.Buffer
+		err := realMain(context.Background(), slog.New(slog.NewJSONHandler(&logs, nil)))
+		if !errors.Is(err, errUsage) {
+			t.Fatalf("realMain with %s=cli (key %q) returned %v, want errUsage before any dial", executorEnv, key, err)
+		}
+		if got := exitCode(err); got != exitUsage {
+			t.Errorf("exit code = %d, want %d", got, exitUsage)
+		}
+		for _, want := range []string{`"level":"ERROR"`, "BRIDGE_EXECUTOR=cli is no longer supported", "API_SERVER_KEY"} {
+			if !strings.Contains(logs.String(), want) {
+				t.Errorf("refusal log %q does not carry %q", logs.String(), want)
+			}
 		}
 	}
 }
 
 func TestBridgeExecutorDefault(t *testing.T) {
-	var logs bytes.Buffer
-	log := slog.New(slog.NewJSONHandler(&logs, nil))
-	for _, tc := range []struct{ executor, key, want string }{
-		{"", "loopback-key", "api"},
-		{"", "", "cli"},
-		{"", "  ", "cli"},
-		{"cli", "loopback-key", "cli"},
-		{"api", "", "api"},
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	for _, tc := range []struct {
+		executor, key, want string
+		refused             bool
+	}{
+		{executor: "", key: "loopback-key", want: "api"},
+		{executor: "", key: "", refused: true},
+		{executor: "", key: "  ", refused: true},
+		{executor: "cli", key: "loopback-key", refused: true},
+		{executor: "cli", key: "", refused: true},
+		// Named with no key, and a name the library does not know, are
+		// hermesbridge.New's to refuse.
+		{executor: "api", key: "", want: "api"},
+		{executor: "grpc", key: "loopback-key", want: "grpc"},
 	} {
 		t.Setenv(executorEnv, tc.executor)
 		t.Setenv(apiServerKeyEnv, tc.key)
-		logs.Reset()
-		if got := bridgeExecutor(log); got != tc.want {
-			t.Errorf("bridgeExecutor(%s=%q, key=%q) = %q, want %q", executorEnv, tc.executor, tc.key, got, tc.want)
+		got, err := bridgeExecutor(log)
+		// The library's subprocess executor is test-only code: whatever the
+		// environment says, the daemon never hands it to hermesbridge.New.
+		if got == hermesbridge.ExecutorCLI {
+			t.Errorf("bridgeExecutor(%s=%q, key=%q) selected the cli executor, which no shipped bridge may run", executorEnv, tc.executor, tc.key)
 		}
-		if warned := strings.Contains(logs.String(), `"level":"WARN"`); warned != (tc.executor == "" && tc.want == "cli") {
-			t.Errorf("bridgeExecutor(%s=%q, key=%q) warned=%v; want a warning only on the keyless fallback", executorEnv, tc.executor, tc.key, warned)
+		if tc.refused != errors.Is(err, errUsage) || got != tc.want {
+			t.Errorf("bridgeExecutor(%s=%q, key=%q) = %q, %v; want %q, refused=%v", executorEnv, tc.executor, tc.key, got, err, tc.want, tc.refused)
 		}
 	}
 }
@@ -251,6 +278,7 @@ func TestTheBridgeBinaryRequiresACapabilityUnlessExactlyFalse(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NATS_URL", unreachableNATSURL)
+			t.Setenv(apiServerKeyEnv, "loopback-key") // the key the daemon requires (bridgeExecutor)
 			t.Setenv("A2A_CAPABILITY_REQUIRED", tc.value)
 			if !tc.set {
 				if err := os.Unsetenv("A2A_CAPABILITY_REQUIRED"); err != nil {
@@ -295,6 +323,7 @@ func TestAMalformedAuthorityScopeIsABootFailure(t *testing.T) {
 	} {
 		t.Run(tc.scope, func(t *testing.T) {
 			t.Setenv("NATS_URL", unreachableNATSURL)
+			t.Setenv(apiServerKeyEnv, "loopback-key") // the key the daemon requires (bridgeExecutor)
 			t.Setenv("A2A_AUTHORITY_SCOPE", tc.scope)
 			t.Setenv("POD_NAMESPACE", "kubeagents-system")
 			log := slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -351,6 +380,7 @@ func TestAMalformedPodNamespaceIsABootFailure(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("NATS_URL", unreachableNATSURL)
+			t.Setenv(apiServerKeyEnv, "loopback-key") // the key the daemon requires (bridgeExecutor)
 			t.Setenv("A2A_AUTHORITY_SCOPE", "")
 			t.Setenv("POD_NAMESPACE", tc.ns)
 			log := slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -386,6 +416,8 @@ func TestCardStopTimeoutFromTheEnvironment(t *testing.T) {
 		{"soon", hermesbridge.DefaultCardStopTimeout},
 	} {
 		t.Setenv("NATS_URL", unreachableNATSURL)
+		// The key the daemon requires (bridgeExecutor); this test is about the timeout.
+		t.Setenv(apiServerKeyEnv, "loopback-key")
 		t.Setenv("BRIDGE_CARD_STOP_TIMEOUT_SECONDS", tc.value)
 		cfg, err := configFromEnv(slog.New(slog.NewJSONHandler(io.Discard, nil)))
 		if err != nil {
@@ -394,6 +426,22 @@ func TestCardStopTimeoutFromTheEnvironment(t *testing.T) {
 		if cfg.CardStopTimeout != tc.want {
 			t.Errorf("CardStopTimeout = %s with BRIDGE_CARD_STOP_TIMEOUT_SECONDS=%q, want %s", cfg.CardStopTimeout, tc.value, tc.want)
 		}
+	}
+}
+
+// The daemon turns the destinations table on: every bridge test sets the
+// path on its own Config, so without this one a dropped line in configFromEnv
+// leaves the incident route reading no table, with no log line and no red.
+func TestTheDaemonReadsTheScheduleDestinationsTableAtTheOperatorsMount(t *testing.T) {
+	t.Setenv("NATS_URL", unreachableNATSURL)
+	// The key the daemon requires (bridgeExecutor); this test is about the table.
+	t.Setenv(apiServerKeyEnv, "loopback-key")
+	cfg, err := configFromEnv(slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("configFromEnv: %v", err)
+	}
+	if cfg.IncidentDestinationsFile != hermesbridge.DefaultIncidentDestinationsFile {
+		t.Errorf("IncidentDestinationsFile = %q, want %q", cfg.IncidentDestinationsFile, hermesbridge.DefaultIncidentDestinationsFile)
 	}
 }
 

@@ -157,6 +157,8 @@ type triggerStatusReplyWire struct {
 	Refused  *triggerRefusalWire `json:"refused,omitempty"`
 	Delivery string              `json:"delivery,omitempty"`
 	Reason   string              `json:"reason,omitempty"`
+	// DeliveryReason is absent from a gateway older than the field.
+	DeliveryReason string `json:"deliveryReason,omitempty"`
 }
 
 // errTriggerStopRefused is a stop the gateway refused for good: the stop
@@ -287,7 +289,7 @@ func (s *natsScheduleSubmitter) State(ctx context.Context, sched *agentv1alpha1.
 	if r := reply.Refused; r != nil {
 		return ScheduleTaskState{}, fmt.Errorf("%w: status refused (%s): %s", ErrScheduleGatewayUnavailable, r.Reason, r.Detail)
 	}
-	state := ScheduleTaskState{Found: reply.Found, Terminal: reply.Terminal, Delivery: reply.Delivery}
+	state := ScheduleTaskState{Found: reply.Found, Terminal: reply.Terminal, Delivery: reply.Delivery, DeliveryReason: reply.DeliveryReason}
 	if reply.Terminal {
 		state.Outcome = scheduleOutcomeFor(reply.State)
 		state.Reason = reply.Reason

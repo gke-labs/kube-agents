@@ -8,7 +8,7 @@ which is when the hermes-bridge container, the provisioning Job and the A2A gate
 the first-pass golden, platformagent.yaml, has none of the three) and writes them to a file
 the chart reads with `.Files.Get` as `operatorRendered`: the agent pod (with the
 hermes-bridge container), the shell sandbox, the credential proxy, the kube proxy, the A2A
-stack (NATS, the auth callouts, the verifiers, the console, the A2A gateway and the
+stack (NATS, the auth callouts, the verifiers, the A2A gateway and the
 provisioning Job) and every claim, the NATS JetStream claims among them. The A2A stack is
 required: a golden without it is refused rather than summed to a smaller footprint.
 
@@ -138,18 +138,18 @@ _SHELL_DATA_CLAIM_TEMPLATE = "data"
 _A2A_NATS = "a2aNats"
 _A2A_CALLOUT = "a2aCallout"
 _A2A_VERIFIER = "a2aVerifier"
-_A2A_CONSOLE = "a2aConsole"
 _A2A_GATEWAY = "a2aGateway"
 _A2A_DISPATCHER = "a2aDispatcher"
 _A2A_MCP = "a2aMcp"
 _A2A_PROVISION = "a2aProvision"
 _A2A_KV_COMPACT = "a2aKvCompact"
 _HERMES_BRIDGE = "hermesBridge"
-# The agent container's resources, which the operator copies onto the bridge under
-# A2A_BRIDGE_EXECUTOR=cli with no A2A_BRIDGE_RESOURCES (a2aRenderedBridgeResources). The
-# preflight counts the bridge at no less than this whenever operator.extraEnv sets either
-# variable, in any form.
-_HERMES_BRIDGE_CLI = "hermesBridgeCli"
+# The agent container's resources. The preflight counts the bridge at no less than this
+# whenever operator.extraEnv sets A2A_BRIDGE_RESOURCES, in any form: it does not
+# re-implement the operator's reader (a2aRenderedBridgeResources), so an override it cannot
+# read, such as one given by valueFrom, is counted at this stand-in rather than at the
+# default it may exceed.
+_HERMES_BRIDGE_OVERRIDE_FLOOR = "hermesBridgeOverrideFloor"
 _A2A_NATS_WORKLOAD = "platformagent-a2a-nats"
 _BRIDGE_CONTAINER = "hermes-bridge"
 # The provisioning Job's name carries a hash of the bus config it provisions, so it is
@@ -203,7 +203,6 @@ _A2A_WORKLOADS = {
     _A2A_NATS: (_KIND_STATEFULSET, _A2A_NATS_WORKLOAD, ("nats", "reloader", "nats-exporter")),
     _A2A_CALLOUT: (_KIND_DEPLOYMENT, "platformagent-a2a-callout", ("callout",)),
     _A2A_VERIFIER: (_KIND_DEPLOYMENT, "platformagent-a2a-verifier", ("verifier",)),
-    _A2A_CONSOLE: (_KIND_DEPLOYMENT, "platformagent-a2a-console", ("console",)),
     _A2A_GATEWAY: (_KIND_DEPLOYMENT, "platformagent-a2a-gateway", ("gateway",)),
     # On by default; operator.profileDispatcher.enabled=false and
     # operator.mcpServer.enabled=false switch each off, and the preflight then
@@ -611,7 +610,7 @@ def _check_limits(pod_workloads: dict, summed_containers: set) -> None:
     A namespace ResourceQuota on limits.cpu or limits.memory refuses a pod with any
     container that declares no such limit, unless a LimitRange supplies a default. The
     preflight sums an undeclared limit as zero, so it can't see the refusal coming: the
-    install passes the render and the pod is then never admitted (#3847, the console).
+    install passes the render and the pod is then never admitted (#3847).
     Every container the footprint counts has to declare both.
     """
     missing = []
@@ -952,7 +951,7 @@ def _extract(golden: pathlib.Path) -> dict:
             _BASE: _workload_entry(agent_pod_base, pods=1),
             _DASHBOARD: _workload_entry([gateway_containers[_DASHBOARD_CONTAINER]], pods=0),
             _HERMES_BRIDGE: _workload_entry([gateway_containers[_BRIDGE_CONTAINER]], pods=0),
-            _HERMES_BRIDGE_CLI: _workload_entry([gateway_containers[_AGENT_CONTAINER]], pods=0),
+            _HERMES_BRIDGE_OVERRIDE_FLOOR: _workload_entry([gateway_containers[_AGENT_CONTAINER]], pods=0),
         },
         _SHELL_SANDBOX: _workload_entry(
             [shell_containers[_SHELL_CONTAINER]], pods=1, replicas=shell_replicas

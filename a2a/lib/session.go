@@ -1,7 +1,5 @@
 package lib
 
-import "strings"
-
 // Session consumer naming — the contract between a session worker and the
 // grants the auth callout mints for it.
 //
@@ -54,8 +52,9 @@ const (
 	// EnvProfileExecutor marks a pod the dispatcher spawned for an
 	// AgentProfile (the A2A profile resource, not a Hermes profile
 	// directory). Literal "true" is on. Such a pod has no A2A_SESSION: it
-	// publishes as its profile and names its consumers for its pod, which is
-	// what the callout's profile narrowing grants. The worker refuses an
+	// publishes as its profile and names its consumers for its pod and its
+	// task (TaskConsumerStem), which is what the callout's profile narrowing
+	// grants on a task connection. The worker refuses an
 	// empty A2A_SESSION under a bus token unless this says otherwise, so a
 	// session pod whose spawner dropped its session name still fails at
 	// startup rather than publishing as its profile.
@@ -208,30 +207,14 @@ func SessionConsumerName(session, role string) string {
 // two ends share this number.
 const ProfileWorkerStatusPort = 8080
 
-// The older Claude Code session home's names: its persona file and skills
-// directory. Nothing builds that home now (cmd/session-persona writes the
-// core-agent tree); these go with the dormant Claude Code code (#7795).
-const (
-	SessionHomePersonaFile = "CLAUDE.md"
-	SessionHomeSkillsDir   = "skills"
-)
-
-// SessionHomeCovers reports whether a path relative to the session pod's
-// Claude Code home is part of what the image shipped there, and so what its
-// build-time content manifest covers: the persona file and everything under
-// the skills directory. The harness's own state beside them is not.
-func SessionHomeCovers(rel string) bool {
-	return rel == SessionHomePersonaFile || rel == SessionHomeSkillsDir ||
-		strings.HasPrefix(rel, SessionHomeSkillsDir+"/")
-}
-
 // ProfilePersonaDir is where a profile pod mounts its persona, read-only
 // (#3662). The operator's profilepod.PersonaMountPath is the same path.
 const ProfilePersonaDir = "/persona"
 
-// EnvProfileConfigRoot is where a profile worker makes each task's harness
-// config directory: its own emptyDir, apart from the working directory.
-// ProfileConfigRoot is the path the operator mounts it at.
+// EnvProfileConfigRoot and ProfileConfigRoot name the emptyDir the operator
+// still mounts on a profile worker for a per-task harness config directory.
+// The worker writes none now (core-agent reads its sealed persona), so it
+// reads neither; they go when the operator stops mounting it (#7795).
 const (
 	EnvProfileConfigRoot = "A2A_PROFILE_CONFIG_ROOT"
 	ProfileConfigRoot    = "/var/run/kube-agents/harness-config"

@@ -56,6 +56,9 @@ _ORACLE_CASES = (
     ["platformAgent.cleanupHook.enabled=false"],
     ["operator.enabled=false", "hindsight.enabled=true"],
     ["webConsole.enabled=true"],
+    # The console behind an ingress gateway rolls with Recreate: no surge pod.
+    ["webConsole.enabled=true", "webConsole.gateway.hosts={console.example.com}",
+     "webConsole.gateway.ingressFrom[0].namespace=ingress", "webConsole.gateway.gatewayAuthenticates=true"],
     # The replay proxy, with the values its schema requires (the probe chart drops the
     # schema, but a real render needs them), at its default replicas and at 5.
     ["litellm.replayShadow.enabled=true", "litellm.replayShadow.image.repository=r",
@@ -115,7 +118,7 @@ data:
 # Totals for a stock install, re-derived by hand from values.yaml and footprint.yaml. These
 # are the same numbers the install prerequisites table quotes, so a change that moves one
 # without updating the other fails here. The A2A stack is in them: the three NATS servers,
-# two callouts, two verifiers, the console, the MCP server, the gateway and its standby, the
+# two callouts, two verifiers, the MCP server, the gateway and its standby, the
 # profile dispatcher, the provisioning Job, the hourly session-state compact Job (50m / 128Mi
 # requested, 200m / 768Mi limits, 128Mi ephemeral), the scope publisher's Job pod (counted on
 # every scope since #7106; 50m / 192Mi requested, 500m / 512Mi limits), and the hermes-bridge
@@ -130,14 +133,14 @@ _SESSION_LIMIT_MILLIS = 2000
 _SESSION_REQUEST_MEMORY_BYTES = 320 * 1024**2
 _SESSION_LIMIT_MEMORY_BYTES = 2 * 1024**3
 _SESSION_EPHEMERAL_BYTES = 1088 * 1024**2
-_DEFAULT_PODS = 24 + _DEFAULT_MAX_SESSIONS
-_DEFAULT_REQUESTS_CPU_MILLIS = 4636 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
-_DEFAULT_LIMITS_CPU_MILLIS = 24250 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
+_DEFAULT_PODS = 23 + _DEFAULT_MAX_SESSIONS
+_DEFAULT_REQUESTS_CPU_MILLIS = 4536 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
+_DEFAULT_LIMITS_CPU_MILLIS = 23750 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
 # Memory and ephemeral storage are summed by the same helper as CPU but were asserted
 # nowhere, so a generator that stopped parsing them could be regenerated and committed
 # together with a green `--check` (both sides move at once) and nothing would catch it.
-_DEFAULT_REQUESTS_MEMORY_BYTES = 15568 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
-_DEFAULT_LIMITS_MEMORY_BYTES = 34592 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
+_DEFAULT_REQUESTS_MEMORY_BYTES = 15440 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
+_DEFAULT_LIMITS_MEMORY_BYTES = 34336 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
 # Ephemeral-storage requests: the footprint's 11Gi (the agent pod's 3Gi and the credential
 # proxy's 8Gi) plus 640Mi (128Mi on each NATS server, on the provisioning Job and on the
 # session-state compact Job), LiteLLM's
@@ -1524,27 +1527,40 @@ class PreflightDecisionTest(unittest.TestCase):
         req = self._requirements(values={"operator": {"extraEnv": extra_env}})
         return req["requestsCpu"] - base["requestsCpu"]
 
+    def test_the_executor_setting_does_not_change_the_bridges_count(self) -> None:
+        """The bridge runs one executor, api, and the operator sizes it the same whatever
+        A2A_BRIDGE_EXECUTOR says (the retired cli value is refused and renders the api
+        bridge), so the setting adds nothing to the count. It used to raise the bridge to the
+        agent container's size, which the operator copied onto a cli bridge."""
+        for name, env in (
+            ("the retired cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"}]),
+            ("api, set explicitly", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "api"}]),
+            ("by valueFrom", [{"name": "A2A_BRIDGE_EXECUTOR",
+                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "executor"}}}]),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._bridge_delta(env), 0)
+
     def test_an_overridden_bridge_is_counted_at_least_at_the_agent_containers_size(self) -> None:
-        """The chart does not re-implement the operator's reader of A2A_BRIDGE_EXECUTOR and
-        A2A_BRIDGE_RESOURCES; with either set, in any form, the bridge is counted at no less
-        than the agent container's size, the operator's fallback under cli."""
+        """The chart does not re-implement the operator's reader of A2A_BRIDGE_RESOURCES;
+        with it set, in any form, the bridge is counted at no less than the agent container's
+        size, a stand-in above the default for an override the chart cannot read."""
         bridge = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]
-        cli = bridge["hermesBridgeCli"]["cpuMillisRequest"] - bridge["hermesBridge"]["cpuMillisRequest"]
+        cli = bridge["hermesBridgeOverrideFloor"]["cpuMillisRequest"] - bridge["hermesBridge"]["cpuMillisRequest"]
         self.assertGreater(cli, 0)
         zero_cpu_limit = (
             '{"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"cpu": "0", "memory": "512Mi"}}'
         )
         for name, env in (
-            ("cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"}]),
-            ("api, set explicitly", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "api"}]),
-            ("by valueFrom", [{"name": "A2A_BRIDGE_EXECUTOR",
-                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "executor"}}}]),
-            ("a smaller override beside cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
-                                               {"name": "A2A_BRIDGE_RESOURCES",
-                                                "value": '{"requests": {"cpu": "100m"}}'}]),
-            ("one the operator refuses (zero cpu limit) beside cli",
-             [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
-              {"name": "A2A_BRIDGE_RESOURCES", "value": zero_cpu_limit}]),
+            ("by valueFrom", [{"name": "A2A_BRIDGE_RESOURCES",
+                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "resources"}}}]),
+            ("a smaller override", [{"name": "A2A_BRIDGE_RESOURCES",
+                                     "value": '{"requests": {"cpu": "100m"}}'}]),
+            ("a smaller override beside the retired cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
+                                                           {"name": "A2A_BRIDGE_RESOURCES",
+                                                            "value": '{"requests": {"cpu": "100m"}}'}]),
+            ("one the operator refuses (zero cpu limit)",
+             [{"name": "A2A_BRIDGE_RESOURCES", "value": zero_cpu_limit}]),
             ("not JSON", [{"name": "A2A_BRIDGE_RESOURCES", "value": "big"}]),
             ("a quantity it cannot read", [{"name": "A2A_BRIDGE_RESOURCES",
                                             "value": '{"limits": {"cpu": "1x"}}'}]),
@@ -1771,7 +1787,7 @@ class PreflightDecisionTest(unittest.TestCase):
         # Every spelling the Kubernetes quantity grammar admits raises it, not only the
         # common suffixes: a JSON number (a float that prints with an exponent), a leading
         # "+", an exponent and a Pi suffix, each above the agent container's 4Gi memory.
-        cli_mem = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]["hermesBridgeCli"][
+        cli_mem = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]["hermesBridgeOverrideFloor"][
             "memoryBytesRequest"
         ]
         base = self._requirements()
@@ -2548,7 +2564,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.cpu quota must fail")
         self.assertIn("  - limits.cpu:", res.stderr)
-        self.assertIn('"limits.cpu":"44750m"', res.stderr)
+        self.assertIn('"limits.cpu":"44250m"', res.stderr)
 
     def test_limits_memory_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.memory must be refused and named in the patch."""
@@ -2557,7 +2573,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.memory quota must fail")
         self.assertIn("  - limits.memory:", res.stderr)
-        self.assertIn('"limits.memory":"58144Mi"', res.stderr)
+        self.assertIn('"limits.memory":"57888Mi"', res.stderr)
 
     def test_limits_ephemeral_storage_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.ephemeral-storage must be refused and named in the patch."""
@@ -2579,7 +2595,7 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, "a too-small cpu shorthand quota must fail")
         self.assertIn("  - cpu:", res.stderr)
         # The release's 6136m, the session pods at the cap included, plus one LiteLLM surge Pod's 100m.
-        self.assertIn('"cpu":"6236m"', res.stderr)
+        self.assertIn('"cpu":"6136m"', res.stderr)
 
     def test_shorthand_memory_spelling_is_enforced(self) -> None:
         """`memory` is the shorthand spelling for `requests.memory` and must be checked."""
@@ -2589,7 +2605,7 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, "a too-small memory shorthand quota must fail")
         self.assertIn("  - memory:", res.stderr)
         # The release's 18768Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 2Gi.
-        self.assertIn('"memory":"20816Mi"', res.stderr)
+        self.assertIn('"memory":"20688Mi"', res.stderr)
 
     def test_shorthand_ephemeral_storage_spelling_is_enforced(self) -> None:
         """`ephemeral-storage` is the shorthand spelling for `requests.ephemeral-storage`."""

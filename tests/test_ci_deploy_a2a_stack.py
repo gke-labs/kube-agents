@@ -64,7 +64,7 @@ _CONTROLLER = _REPO_ROOT / "k8s-operator" / "internal" / "controller"
 _A2A_MANIFESTS = _CONTROLLER / "platformagent_a2a_manifests.go"
 _A2A_CALLOUT = _CONTROLLER / "platformagent_a2a_callout.go"
 _A2A_VERIFIER = _CONTROLLER / "platformagent_a2a_verifier.go"
-_A2A_CONSOLE = _CONTROLLER / "platformagent_a2a_console.go"
+_A2A_MCP = _CONTROLLER / "platformagent_a2a_mcp.go"
 _A2A_BRIDGE = _CONTROLLER / "platformagent_a2a_bridge.go"
 _A2A_GATEWAY_LEASE = _CONTROLLER / "platformagent_a2a_gateway_lease.go"
 _A2A_DISPATCHER = _CONTROLLER / "platformagent_a2a_dispatcher.go"
@@ -83,16 +83,19 @@ _A2A_SUBSTITUTIONS = (
     "_A2A_CALLOUT_URI",
     "_A2A_WORKER_URI",
     "_A2A_VERIFIER_URI",
-    "_A2A_CONSOLE_URI",
+    "_A2A_TOOLS_URI",
     "_A2A_BRIDGE_URI",
     "_A2A_DISPATCHER_URI",
     "_A2A_TEAMS_INBOUND_URI",
     "_PERSONA_CLUSTER_URI",
     "_PERSONA_TSE_URI",
     "_PERSONA_FLEET_AUDIT_URI",
+    "_PERSONA_HELPERS_URI",
+    "_PERSONA_HELPERS_CLUSTER_URI",
+    "_PERSONA_PROJECT_PLANNER_URI",
 )
-_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-console", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit")
-_A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "console", "dispatcher", "teams-inbound")
+_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "persona-helpers-cluster", "persona-project-planner")
+_A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "tools", "dispatcher", "teams-inbound")
 _PLATFORM_URI = f"{_AR_REPO}/platform-agent:{_TAG}"
 # The retired flag, in the spellings a job environment could still carry.
 _FLAG_SPELLINGS = (None, "", "0", "1", "true", "yes")
@@ -351,7 +354,8 @@ class A2AStackTest(unittest.TestCase):
             # not override it leaves the Deployment on a private dev registry
             # it cannot pull, and every executor refuses every task.
             go_constant(_A2A_VERIFIER, "a2aVerifierImageEnvVar"),
-            go_constant(_A2A_CONSOLE, "a2aConsoleImageEnvVar"),
+            # The tools image the MCP server and the curator run from.
+            go_constant(_A2A_MCP, "a2aToolsImageEnvVar"),
         )
         expected = []
         for index, (env_var, image) in enumerate(zip(env_vars, _A2A_IMAGES[:5], strict=True)):
@@ -417,6 +421,12 @@ class A2AStackTest(unittest.TestCase):
             ("profiles.tse.harness", "a2a-worker"),
             ("profiles.fleetAudit.persona", "persona-fleet-audit"),
             ("profiles.fleetAudit.harness", "a2a-worker"),
+            ("profiles.helpers.persona", "persona-helpers"),
+            ("profiles.helpers.harness", "a2a-worker"),
+            ("profiles.helpersCluster.persona", "persona-helpers-cluster"),
+            ("profiles.helpersCluster.harness", "a2a-worker"),
+            ("profiles.projectPlanner.persona", "persona-project-planner"),
+            ("profiles.projectPlanner.harness", "a2a-worker"),
         ):
             expected += [
                 "--set-string",
@@ -538,16 +548,20 @@ class A2AStackTest(unittest.TestCase):
         self.assertEqual(go_constant(_A2A_MANIFESTS, "a2aBridgeConcurrencyEnvVar"), "BRIDGE_CONCURRENCY")
         self.assertIn('"BRIDGE_CONCURRENCY"', main_go, "the bridge no longer reads BRIDGE_CONCURRENCY")
         self.assertEqual(consts["BRIDGE_EXECUTOR_EXPECTED"], go_constant(_BRIDGE_API_GO, "ExecutorAPI"))
-        # The operator admits only these two spellings into BRIDGE_EXECUTOR and
-        # drops anything else as unset, so each must be the bridge's own.
-        self.assertEqual(go_constant(_A2A_BRIDGE, "a2aBridgeExecutorCLI"), go_constant(_BRIDGE_API_GO, "ExecutorCLI"))
+        # The operator admits only this spelling into BRIDGE_EXECUTOR and drops
+        # anything else as unset, so it must be the bridge's own. The retired
+        # cli executor is refused by both by name, so that name must agree too.
         self.assertEqual(go_constant(_A2A_MANIFESTS, "a2aBridgeExecutorAPI"), go_constant(_BRIDGE_API_GO, "ExecutorAPI"))
+        self.assertEqual(
+            go_constant(_A2A_BRIDGE, "a2aBridgeExecutorRetiredCLI"), go_constant(_BRIDGE_MAIN, "executorRetiredCLI")
+        )
         self.assertIn('"executor", b.cfg.Executor)', text(_BRIDGE_GO))
         self.assertEqual(consts["BRIDGE_CONSUMING_LOG_EXECUTOR"], f'"executor":"{consts["BRIDGE_EXECUTOR_EXPECTED"]}"')
         # Why the default is api on this lane: unset, the bridge picks api when
         # it carries the pod's API server key, and the operator sets that key on
         # the rendered bridge itself (the loopback bearer), rather than copying
-        # the agent's, so no plugin env can switch it to cli (#2753). The Go
+        # the agent's, so no plugin env can blank it (#2753; without the key the
+        # bridge refuses to start, where it once fell back to cli). The Go
         # tests hold the behaviour (TestBridgeExecutorDefault in
         # a2a/cmd/hermes-bridge, and TestAPluginsAPIServerKeyDoesNotReachTheBridge
         # in the operator); these pin the names they rely on.
@@ -558,7 +572,7 @@ class A2AStackTest(unittest.TestCase):
         self.assertIn(
             "{Name: a2aBridgeAPIServerKeyEnvVar, Value: loopbackAgentAPIKey}",
             own,
-            "the rendered bridge must carry the API server key, or it falls back to cli",
+            "the rendered bridge must carry the API server key, or it refuses to start",
         )
         self.assertIn(
             '| grep -F "${BRIDGE_CONSUMING_LOG_MSG}" | grep -F "${BRIDGE_CONSUMING_LOG_PROFILE}" | grep -F "${BRIDGE_CONSUMING_LOG_EXECUTOR}" |',
@@ -1881,18 +1895,31 @@ class RenderedBridgeTest(unittest.TestCase):
 
 
 class BridgeImageBuildTest(unittest.TestCase):
-    def test_the_dockerfile_takes_the_platform_image_as_an_argument_with_no_default(self) -> None:
+    def test_the_dockerfile_is_the_bridge_binary_on_the_distroless_base(self) -> None:
         dockerfile = text(_BRIDGE_DOCKERFILE)
-        self.assertRegex(dockerfile, r"(?m)^ARG PLATFORM_AGENT_IMAGE$")
-        self.assertNotRegex(dockerfile, r"(?m)^ARG PLATFORM_AGENT_IMAGE=")
-        self.assertRegex(dockerfile, r"(?m)^FROM \$\{PLATFORM_AGENT_IMAGE\}$")
+        # Not built from the agent image any more: no argument for it, and two
+        # FROM lines only, the builder and the distroless runtime.
+        self.assertNotIn("ARG PLATFORM_AGENT_IMAGE", dockerfile)
+        self.assertEqual(
+            re.findall(r"(?m)^FROM .*$", dockerfile),
+            ["FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build", "FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}"],
+        )
+        self.assertRegex(dockerfile, r"(?m)^ARG DISTROLESS_IMAGE=gcr\.io/distroless/static$")
         self.assertIn("go build -trimpath -o /out/hermes-bridge ./cmd/hermes-bridge", dockerfile)
+        # At the path the image always had it, for a declared sidecar's `command`.
         self.assertIn("COPY --from=build /out/hermes-bridge /usr/local/bin/hermes-bridge", dockerfile)
-        # The agent entrypoint stays the ENTRYPOINT (the CMD is what changes), so
-        # the sidecar's AGENT_SHARED_STATE_SETUP=skip means what it means for the
-        # dashboard container.
-        self.assertNotRegex(dockerfile, r"(?m)^ENTRYPOINT")
-        self.assertRegex(dockerfile, r'(?m)^CMD \["/usr/local/bin/hermes-bridge"\]$')
+        # The binary is the ENTRYPOINT: there is no shell for an entrypoint
+        # script, and the operator renders the container with no command.
+        self.assertRegex(dockerfile, r'(?m)^ENTRYPOINT \["/usr/local/bin/hermes-bridge"\]$')
+        self.assertNotRegex(dockerfile, r"(?m)^CMD")
+        # The pod runs the container as the agent's uid, which cannot enter the
+        # base image's home directory, and the operator sets no workingDir.
+        self.assertRegex(dockerfile, r"(?m)^WORKDIR /$")
+        render = text(_A2A_BRIDGE)
+        render = render[render.index("func buildA2ABridgeContainer") :]
+        render = render[: render.index("\n}\n")]
+        self.assertNotIn("Command:", render, "the image's ENTRYPOINT starts the bridge; the operator sets no command")
+        self.assertNotIn("WorkingDir:", render)
 
     def test_the_inventory_check_pins_its_builder_and_the_inventory_carries_it(self) -> None:
         script = text(_INVENTORY_CHECK)
@@ -1918,7 +1945,7 @@ class BridgeImageBuildTest(unittest.TestCase):
             ("a2a-worker", "A2A_WORKER_IMAGE"),
             ("a2a-authcallout", "A2A_CALLOUT_IMAGE"),
             ("a2a-verifier", "A2A_VERIFIER_IMAGE"),
-            ("a2a-console", "A2A_CONSOLE_IMAGE"),
+            ("a2a-tools", "A2A_TOOLS_IMAGE"),
             ("a2a-dispatcher", "A2A_DISPATCHER_IMAGE"),
             ("hermes-bridge", "A2A_BRIDGE_IMAGE"),
         ):
@@ -1927,7 +1954,7 @@ class BridgeImageBuildTest(unittest.TestCase):
 
     def test_the_a2a_step_starts_at_once_and_builds_the_seven_in_order(self) -> None:
         """The seven A2A images do not depend on the platform image, so their
-        step must not queue behind it; only the bridge does."""
+        step must not queue behind it."""
         self.assertEqual(build_step("a2a")["waitFor"], ["-"])
         result = run_build_step("a2a", next_stack_substitutions(), 'docker() { echo "docker $*"; }')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1940,51 +1967,49 @@ class BridgeImageBuildTest(unittest.TestCase):
             # gateway and the callout stay on the a2a/ module root.
             context = "." if suffix == "worker" else "a2a"
             extra = f" --build-arg KUBE_AGENTS_VERSION={_KUBE_AGENTS_VERSION}" if suffix == "worker" else ""
-            expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.{suffix} --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node{extra} {context}")
+            expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.{suffix} --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian{extra} {context}")
             expected.append(f"docker push {uri}")
         # The cluster persona, from its own directory, as the ghcr workflow builds it.
         uri = f"{_AR_REPO}/persona-cluster:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node agents/cluster/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/cluster/persona")
         expected.append(f"docker push {uri}")
         # The tse persona, the same way (#3842).
         uri = f"{_AR_REPO}/persona-tse:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-tse --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node agents/tse/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-tse --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/tse/persona")
         expected.append(f"docker push {uri}")
         # The fleet-audit persona, the same way (#5623).
         uri = f"{_AR_REPO}/persona-fleet-audit:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node agents/fleet-audit/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/fleet-audit/persona")
+        expected.append(f"docker push {uri}")
+        # The helpers persona, the same way (#5622).
+        uri = f"{_AR_REPO}/persona-helpers:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/persona")
+        expected.append(f"docker push {uri}")
+        # The helpers-cluster persona, the same way (#5622).
+        uri = f"{_AR_REPO}/persona-helpers-cluster:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers-cluster/persona")
+        expected.append(f"docker push {uri}")
+        # The project planner persona, the same way (#8279).
+        uri = f"{_AR_REPO}/persona-project-planner:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-project-planner --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/project-planner/persona")
         expected.append(f"docker push {uri}")
         self.assertEqual(result.stdout.splitlines(), expected)
 
-    def test_the_bridge_step_waits_for_the_platform_image_and_builds_from_it(self) -> None:
-        self.assertEqual(build_step("a2a-bridge")["waitFor"], ["platform", "a2a"])
+    def test_the_bridge_step_builds_the_bridge_without_the_platform_image(self) -> None:
+        """The bridge is the bridge binary on a distroless base, so its step no
+        longer waits for the platform image or takes it as its base."""
+        self.assertEqual(build_step("a2a-bridge")["waitFor"], ["a2a"])
         result = run_build_step("a2a-bridge", next_stack_substitutions(), 'docker() { echo "docker $*"; }')
         self.assertEqual(result.returncode, 0, result.stderr)
         uri = f"{_AR_REPO}/hermes-bridge:{_TAG}"
-        # The inspect that precedes the build runs with its output discarded, so
-        # it leaves no line here; the refusal test below is where it is observed.
         self.assertEqual(
             result.stdout.splitlines(),
             [
-                f"docker build --platform linux/amd64 -t {uri} --build-arg PLATFORM_AGENT_IMAGE={_PLATFORM_URI}"
+                f"docker build --platform linux/amd64 -t {uri}"
                 f" --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang -f a2a/Dockerfile.hermes-bridge a2a",
                 f"docker push {uri}",
             ],
         )
-
-    def test_the_bridge_step_refuses_a_platform_image_that_is_not_this_builds(self) -> None:
-        stub = textwrap.dedent(
-            """\
-            docker() {
-              if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then return 1; fi
-              echo "docker $*"
-            }
-            """
-        )
-        result = run_build_step("a2a-bridge", next_stack_substitutions(), stub)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("built FROM this run's platform image", result.stderr)
-        self.assertEqual(result.stdout, "")
 
 
 

@@ -43,6 +43,18 @@ never a failure of it. `--no-fixture-refresh` skips the reset. The serial-flood
 VM (`google_compute_instance.serial_flood`) is never reset: its designed state
 is a console whose boot lines have rotated out, which the VM renews itself,
 and a reset would put a fresh failure line on it.
+
+Last, on an `--all` run, under the same lease and whatever the plan outcome,
+the run adds what the project lacks of the requirement lists
+scripts/pool_requirements.py owns: a required API that is not enabled, a
+platform GSA role that is not bound, and the calendar-mode advice role when
+it is not bound, created and then bound. So a merge that grows one of those
+lists reaches the registered projects on the next pass, without a hand
+backfill. It adds only, never removes; a backfill that fails is a warning on
+the project's outcome, and the pool-state scan still reports the gap. An
+interrupted project is not backfilled. `--dry-run` names what is missing and
+adds nothing; `--no-requirements-backfill` skips the step; `--project` and
+`--drifted` runs never backfill.
 """
 
 import argparse
@@ -67,6 +79,7 @@ import boskos_pool  # noqa: E402
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from eval_dashboard import fixture_state  # noqa: E402
+import pool_requirements  # noqa: E402
 
 FLEET_DIR = REPO_ROOT / "bench" / "tf" / "fleet"
 # The convention every apply of the stack has used (bench/tf/fleet/README.md,
@@ -293,6 +306,61 @@ REASON_REFRESH_TERMINATED = "terminated during the reset"
 # zone), None when the state records none, or why the read failed.
 EXTRA_STARTUP_FAIL_INSTANCE = "startup_fail_instance"
 EXTRA_STARTUP_FAIL_LOOKUP_ERROR = "startup_fail_lookup_error"
+# The requirements backfill: after the plan, under the same lease, the run
+# adds what the project lacks of the lists scripts/pool_requirements.py owns
+# (REQUIRED_APIS, PLATFORM_GSA_ROLES and the calendar-mode advice role),
+# so a merge that grows one reaches the registered projects without a hand
+# pass. It only adds: an extra API or role is the verifier's to report.
+REPORT_KEY_BACKFILL = "requirements_backfill"
+BACKFILL_RESULT_KEY = "result"
+BACKFILL_ADDED_KEY = "added"
+BACKFILL_MISSING_KEY = "missing"
+BACKFILL_DETAIL_KEY = "detail"
+BACKFILL_NONE_MISSING = "none_missing"
+BACKFILL_ADDED = "added"
+BACKFILL_PLANNED = "planned"
+BACKFILL_FAILED = "failed"
+BACKFILL_SKIPPED = "skipped"
+# What a missing piece is called in the report and on the project's line.
+BACKFILL_API_LABEL = "api:%s"
+BACKFILL_ROLE_LABEL = "role:%s"
+# One gcloud call's ceiling. `services enable` waits for its operation, the
+# slow one at about a minute. No call starts once a termination is under
+# way (checked before each read and each command), and one in flight ends
+# inside the drain like the reset above.
+BACKFILL_COMMAND_TIMEOUT_SECONDS = RESET_TIMEOUT_SECONDS
+BACKFILL_ROLE_TITLE = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE
+BACKFILL_ROLE_STAGE = pool_requirements.ROLE_STAGE_LIVE
+WARNING_BACKFILL = "requirements not backfilled: %s"
+NOTE_BACKFILL_ADDED = "requirements backfilled: %s"
+NOTE_BACKFILL_PLANNED = "requirements missing: %s"
+REASON_BACKFILL_TERMINATING = "the run is terminating"
+REASON_BACKFILL_TERMINATED = "terminated during the backfill"
+REASON_BACKFILL_STOPPED = "stopped before %s: the run is terminating"
+# A command that may fail and did, kept for the reason of the required one
+# after it: a refused create reads as the update's "not found" otherwise.
+REASON_BACKFILL_AFTER = "%s (after %s)"
+# A read that answers with nothing is a read that failed: a project with no
+# enabled service or no binding does not exist, and acting on the empty
+# answer would enable every API and bind every role.
+REASON_BACKFILL_NO_SERVICES = "the enabled services read listed none"
+REASON_BACKFILL_NO_BINDINGS = "the project IAM policy read held no binding"
+REASON_BACKFILL_READ = "%s not read: %s"
+# How gcloud opens the line that says what went wrong.
+GCLOUD_ERROR_PREFIX = "ERROR:"
+BACKFILL_READ_SERVICES = "enabled services"
+BACKFILL_READ_POLICY = "project IAM policy"
+# A failed command's reason: what it is called below, what it was adding,
+# and gcloud's own words.
+REASON_BACKFILL_COMMAND = "%s for %s: %s"
+BACKFILL_ENABLE = "gcloud services enable"
+BACKFILL_BIND = "gcloud projects add-iam-policy-binding"
+BACKFILL_ROLE_UNDELETE = "gcloud iam roles undelete"
+BACKFILL_ROLE_CREATE = "gcloud iam roles create"
+BACKFILL_ROLE_UPDATE = "gcloud iam roles update"
+BACKFILL_LIST_SEPARATOR = ", "
+# Between the reasons of two requirements that both failed.
+BACKFILL_REASON_SEPARATOR = "; "
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -884,7 +952,7 @@ class Run:
     and the allowlist entries the plan did not need, for the report.
     """
 
-    def __init__(self, budget_seconds=None, ceiling_seconds=PROJECT_TIMEOUT_SECONDS, main_ref=None, allow=None, workers=DEFAULT_WORKERS, commit=None, fleet_tree=None, build=None, job=None, publish=False, refresh_fixtures=False):
+    def __init__(self, budget_seconds=None, ceiling_seconds=PROJECT_TIMEOUT_SECONDS, main_ref=None, allow=None, workers=DEFAULT_WORKERS, commit=None, fleet_tree=None, build=None, job=None, publish=False, refresh_fixtures=False, backfill=False):
         # The budget clock starts at the first project, not here: the main
         # fetch and the Boskos reset before the walk are not charged to it,
         # so a budget of exactly one ceiling still starts one project.
@@ -902,6 +970,9 @@ class Run:
         # Reset the startup-fail VM after each project whose state it read
         # (reset_startup_fail).
         self.refresh_fixtures = refresh_fixtures
+        # Add what each held project lacks of the pool's requirement
+        # lists (backfill_requirements).
+        self.backfill = backfill
         self.extras = {}
         self.lock = threading.Lock()
         # The last failure of the main-moved check, for the report: a run
@@ -1061,6 +1132,141 @@ def reset_startup_fail(project, extras):
     return dict(field, **{REFRESH_RESULT_KEY: REFRESH_FAILED, REFRESH_DETAIL_KEY: why}), WARNING_REFRESH % why
 
 
+def _gcloud(argv):
+    """One gcloud call of the backfill: (stdout, None), or (None, why it failed)."""
+    try:
+        result = gcloud_runner(argv, capture_output=True, text=True, timeout=BACKFILL_COMMAND_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "%s: %s" % (type(exc).__name__, exc)
+    if result.returncode != 0:
+        return None, _gcloud_error(result.stderr or result.stdout)
+    return result.stdout or "", None
+
+
+def _gcloud_error(text):
+    """gcloud's own error sentence when it printed one, else the output's
+    tail: the sentence comes first and a structured trailer of ids follows,
+    so the tail alone would drop the one line that says what was refused."""
+    for line in (text or "").splitlines():
+        if line.startswith(GCLOUD_ERROR_PREFIX):
+            return line[:OUTPUT_TAIL_CHARS]
+    return _tail(text)
+
+
+def missing_requirements(project):
+    """What the project lacks of the requirement lists: ((apis, roles, custom
+    role or None), None), or (None, why a read failed). Two reads, no write.
+    A conditional binding is not counted as held, as in the verifier."""
+    out, why = _gcloud(["gcloud", "services", "list", "--project=%s" % project, "--enabled", "--format=value(config.name)"])
+    if why:
+        return None, REASON_BACKFILL_READ % (BACKFILL_READ_SERVICES, why)
+    enabled = set(out.split())
+    if not enabled:
+        return None, REASON_BACKFILL_NO_SERVICES
+    if terminating():
+        return None, REASON_BACKFILL_STOPPED % BACKFILL_READ_POLICY
+    out, why = _gcloud(["gcloud", "projects", "get-iam-policy", project, "--format=json"])
+    if why:
+        return None, REASON_BACKFILL_READ % (BACKFILL_READ_POLICY, why)
+    try:
+        bindings = json.loads(out).get("bindings") or []
+    except (ValueError, AttributeError) as exc:
+        return None, REASON_BACKFILL_READ % (BACKFILL_READ_POLICY, exc)
+    if not bindings:
+        return None, REASON_BACKFILL_NO_BINDINGS
+    member = pool_requirements.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project)
+    held = {b.get("role") for b in bindings if not b.get("condition") and member in (b.get("members") or [])}
+    custom = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project)
+    return (sorted(pool_requirements.REQUIRED_APIS - enabled), sorted(pool_requirements.PLATFORM_GSA_ROLES - held), None if custom in held else custom), None
+
+
+def _backfill_steps(project, apis, roles, custom):
+    """The commands that add what is missing, in order, as (labels, commands):
+    the labels are added once every command of the group has run, and a
+    command is (name, argv, required), where one that is not required may fail."""
+    member = pool_requirements.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project)
+    scope = "--project=%s" % project
+
+    def bind(role):
+        return (BACKFILL_BIND, ["gcloud", "projects", "add-iam-policy-binding", project, "--member=%s" % member, "--role=%s" % role, "--condition=None", "--quiet", "--format=none"], True)
+
+    steps = []
+    if apis:
+        steps.append(([BACKFILL_API_LABEL % api for api in apis], [(BACKFILL_ENABLE, ["gcloud", "services", "enable"] + list(apis) + [scope], True)]))
+    for role in roles:
+        steps.append(([BACKFILL_ROLE_LABEL % role], [bind(role)]))
+    if custom:
+        # The verifier's own repair (REPAIR_CALENDAR_MODE_ROLE), as argv: a
+        # soft-deleted role is brought back (an error on a live or absent
+        # one), an absent one created (an error on one that exists), and the
+        # update sets what the role grants whichever of the two it was.
+        role_id = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
+        permissions = "--permissions=%s" % pool_requirements.PLATFORM_GSA_CALENDAR_MODE_PERMISSION
+        stage = "--stage=%s" % BACKFILL_ROLE_STAGE
+        steps.append((
+            [BACKFILL_ROLE_LABEL % custom],
+            [
+                (BACKFILL_ROLE_UNDELETE, ["gcloud", "iam", "roles", "undelete", role_id, scope], False),
+                (BACKFILL_ROLE_CREATE, ["gcloud", "iam", "roles", "create", role_id, scope, "--title=%s" % BACKFILL_ROLE_TITLE, permissions, stage, "--quiet"], False),
+                (BACKFILL_ROLE_UPDATE, ["gcloud", "iam", "roles", "update", role_id, scope, stage, permissions, "--quiet"], True),
+                bind(custom),
+            ],
+        ))
+    return steps
+
+
+def _backfill_group(labels, commands):
+    """Run one requirement's commands in order; None, or why it was not added."""
+    named = BACKFILL_LIST_SEPARATOR.join(labels)
+    tolerated = []
+    for name, argv, required in commands:
+        if terminating():
+            return REASON_BACKFILL_STOPPED % named
+        _, why = _gcloud(argv)
+        if not why:
+            continue
+        why = REASON_BACKFILL_COMMAND % (name, named, why)
+        if not required:
+            tolerated.append(why)
+            continue
+        return REASON_BACKFILL_AFTER % (why, BACKFILL_LIST_SEPARATOR.join(tolerated)) if tolerated else why
+    return None
+
+
+def backfill_requirements(project, dry_run=False):
+    """Add what the project lacks of the pool's requirement lists. Returns
+    (report field, note for the project's line or None, whether the note is a
+    warning). A dry run reads and names what is missing, and adds nothing.
+    One requirement that cannot be added does not stop the ones after it: an
+    API the run may not enable leaves the role bindings no less wanted."""
+    if terminating():
+        return {BACKFILL_RESULT_KEY: BACKFILL_SKIPPED, BACKFILL_DETAIL_KEY: REASON_BACKFILL_TERMINATING}, None, False
+    missing, why = missing_requirements(project)
+    if why:
+        return {BACKFILL_RESULT_KEY: BACKFILL_FAILED, BACKFILL_DETAIL_KEY: why}, WARNING_BACKFILL % why, True
+    steps = _backfill_steps(project, *missing)
+    wanted = [label for labels, _ in steps for label in labels]
+    if not wanted:
+        return {BACKFILL_RESULT_KEY: BACKFILL_NONE_MISSING}, None, False
+    if dry_run:
+        return {BACKFILL_RESULT_KEY: BACKFILL_PLANNED, BACKFILL_MISSING_KEY: wanted}, NOTE_BACKFILL_PLANNED % BACKFILL_LIST_SEPARATOR.join(wanted), False
+    added, reasons = [], []
+    for labels, commands in steps:
+        if terminating():
+            reasons.append(REASON_BACKFILL_STOPPED % BACKFILL_LIST_SEPARATOR.join(labels))
+            break
+        why = _backfill_group(labels, commands)
+        if why:
+            reasons.append(why)
+        else:
+            added.extend(labels)
+    if reasons:
+        why = BACKFILL_REASON_SEPARATOR.join(reasons)
+        field = {BACKFILL_RESULT_KEY: BACKFILL_FAILED, BACKFILL_ADDED_KEY: added, BACKFILL_MISSING_KEY: [label for label in wanted if label not in added], BACKFILL_DETAIL_KEY: why}
+        return field, WARNING_BACKFILL % why, True
+    return {BACKFILL_RESULT_KEY: BACKFILL_ADDED, BACKFILL_ADDED_KEY: added}, NOTE_BACKFILL_ADDED % BACKFILL_LIST_SEPARATOR.join(added), False
+
+
 def _line(project, outcome):
     """One project's result, printed as it happens: a run that is terminated
     or loses Boskos mid-walk has still named every project it reached."""
@@ -1118,6 +1324,20 @@ def _record(project, outcomes, runner, dry_run, run=None):
         run.mark(project, **{REPORT_KEY_REFRESH: field})
         if warning:
             outcomes[project] = (outcomes[project][0], "%s; %s" % (outcomes[project][1], warning))
+    if run.backfill:
+        # Last, and whatever the plan outcome, like the reset: the project is
+        # held either way, and what it lacks does not depend on the fleet. A
+        # failed backfill is a warning; the pool-state scan reports the gap.
+        try:
+            field, note, _ = backfill_requirements(project, dry_run=dry_run)
+        except boskos_pool.Terminated:
+            run.mark(project, **{REPORT_KEY_BACKFILL: {BACKFILL_RESULT_KEY: BACKFILL_FAILED, BACKFILL_DETAIL_KEY: REASON_BACKFILL_TERMINATED}})
+            outcomes[project] = (outcomes[project][0], "%s; %s" % (outcomes[project][1], WARNING_BACKFILL % REASON_BACKFILL_TERMINATED))
+            _line(project, outcomes[project])
+            raise
+        run.mark(project, **{REPORT_KEY_BACKFILL: field})
+        if note:
+            outcomes[project] = (outcomes[project][0], "%s; %s" % (outcomes[project][1], note))
     _line(project, outcomes[project])
 
 def report(outcomes):
@@ -1436,6 +1656,7 @@ def main(argv=None):
     parser.add_argument("--stop-when-moved", metavar="REMOTE/BRANCH", help="stop, with the rest not reached, once this ref's fleet tree (a hash of the stack's files under %s: %s, %s) differs from the checkout's (the jobs pass origin/main)" % (FLEET_SUBDIR, ", ".join("*" + s for s in FLEET_INPUT_SUFFIXES), ", ".join(FLEET_INPUT_NAMES)))
     parser.add_argument("--no-publish", action="store_true", help="do not write applied.json to the project's state bucket")
     parser.add_argument("--no-fixture-refresh", action="store_true", help="do not reset the startup-fail VM after each project whose state it read")
+    parser.add_argument("--no-requirements-backfill", action="store_true", help="with --all: do not add the required APIs and platform GSA roles a held project lacks (scripts/pool_requirements.py's lists); --project and --drifted never do")
     parser.add_argument(
         "--report",
         default=os.path.join(os.environ[ARTIFACTS_ENV], REPORT_FILE) if os.environ.get(ARTIFACTS_ENV) else None,
@@ -1537,6 +1758,10 @@ def _start(args, error):
         job=os.environ.get(JOB_NAME_ENV),
         publish=not args.no_publish,
         refresh_fixtures=not args.no_fixture_refresh,
+        # The scheduled pass over the pool, and no other mode: a hand run
+        # on one project (a dev project, or a branch proved on a leased one)
+        # must not be given the pool's requirements, or a branch's lists.
+        backfill=args.all and not args.no_requirements_backfill,
     )
     try:
         run.require_main_readable()

@@ -6532,7 +6532,7 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
         or getattr(args, "export_state", False) or getattr(args, "latest_report", False)
     ):
         if project is not None and not project:
-            raise argparse.ArgumentTypeError(fleet_scope_args.EMPTY_PROJECT_OVERRIDE_ERROR)
+            raise argparse.ArgumentTypeError(fleet_scope_args.empty_project_override_error())
         if project:
             override_error = declared_scope.override_error(project)
             if override_error:

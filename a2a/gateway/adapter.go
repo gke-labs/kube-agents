@@ -377,6 +377,16 @@ func pieceSizeOf(a any, conversation string) int {
 	return discordChunk
 }
 
+// ContinuationPoster is the optional extension an Adapter implements to be
+// told which posts continue the message before them: the chunks after the
+// first of one long message (chatChunks). The inject door records it, so an
+// eval reading its transcript joins a message's chunks as one and keeps
+// separate messages apart (#9076). A backend that shows each post as its own
+// message has no use for it.
+type ContinuationPoster interface {
+	PostContinuation(conversation, text string) (string, error)
+}
+
 // OutMessage is one post or edit as a value: the text, and the chat message
 // that lays the same content out (spec-a2a-payloads.md, "Chat messages").
 type OutMessage struct {
@@ -414,6 +424,11 @@ type OutMessage struct {
 	// that started the task, so a console client takes the task its own turn
 	// started and not another turn's on the same conversation.
 	InReplyTo string
+	// Continues says the text continues the message posted just before it:
+	// a chunk after the first of one long message (chatChunks). Only a
+	// backend that records it (ContinuationPoster) reads it; every other
+	// backend posts the text as it always has.
+	Continues bool
 }
 
 // ErrTextOnly is a backend's answer to a message value with a chat message
@@ -903,7 +918,16 @@ type ConversationState struct {
 // and Unread reports that the stream could not be read, so nothing past
 // the record's TaskID and Addressee is known. Result is the result
 // artifact's text, Reason the terminal message's, and Question the ask of
-// a child paused input-required.
+// a child paused input-required. TerminalSource, set once the child is
+// final, is whose word its end is: the executor's own (its events subject)
+// or the supervisor's (its supervisor subject, where the gateway or the
+// dispatcher wrote the end: a pod that exited without one, a lease that
+// expired, a stop the supervisor completed). An executor that fails on its
+// own account (its harness crashed, it was evicted, its deadline passed)
+// publishes on its events subject, so "executor" is not "ended cleanly":
+// read it with State. The cancel the gateway sends writes no terminal, so a
+// stopped child reads as ended once its executor confirms or the
+// supervisor completes the stop.
 type ChildState struct {
 	TaskID    string
 	Addressee string
@@ -913,6 +937,8 @@ type ChildState struct {
 	Result    string
 	Reason    string
 	Question  string
+	// TerminalSource is empty until the child is final.
+	TerminalSource TerminalSource
 }
 
 // chainUsageKey marks a probe's context as asking for the chain read:

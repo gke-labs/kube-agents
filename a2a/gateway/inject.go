@@ -360,6 +360,11 @@ type InjectEntry struct {
 	// only the entry tagged with its task.
 	AnswerTo string `json:"answerTo,omitempty"`
 	TS       string `json:"ts"`
+	// Continues marks a post that continues the message posted just before
+	// it: a chunk after the first of one long message (#9076). A reader
+	// joins such a post onto the one before with nothing between, and keeps
+	// separate messages on separate lines.
+	Continues bool `json:"continues,omitempty"`
 }
 
 // injectRequest is the POST /inject body.
@@ -633,6 +638,9 @@ type probeChild struct {
 	Result        string `json:"result,omitempty"`
 	Reason        string `json:"reason,omitempty"`
 	Question      string `json:"question,omitempty"`
+	// TerminalSource is whose word a final child's end is, "executor" or
+	// "supervisor" (ChildState.TerminalSource); absent until it is final.
+	TerminalSource string `json:"terminalSource,omitempty"`
 }
 
 // injectSubmission is one accepted POST, kept by its backend message id so
@@ -994,12 +1002,23 @@ func (a *InjectAdapter) Run(ctx context.Context, handler func(InboundMessage)) e
 
 // Post records a message the gateway sent to a conversation.
 func (a *InjectAdapter) Post(conversation, text string) (string, error) {
+	return a.postEntry(conversation, text, false)
+}
+
+// PostContinuation records a post that continues the message posted just
+// before it (ContinuationPoster): a chunk after the first of one long
+// message, marked so a reader joins it onto the one before (#9076).
+func (a *InjectAdapter) PostContinuation(conversation, text string) (string, error) {
+	return a.postEntry(conversation, text, true)
+}
+
+func (a *InjectAdapter) postEntry(conversation, text string, continues bool) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	conv := a.conversationLocked(conversation)
 	a.nextID = a.nextID + 1
 	messageID := injectMessageIDPrefix + strconv.Itoa(a.nextID)
-	a.appendLocked(conv, InjectEntry{Kind: InjectEntryPost, Text: text, MessageID: messageID})
+	a.appendLocked(conv, InjectEntry{Kind: InjectEntryPost, Text: text, MessageID: messageID, Continues: continues})
 	return messageID, nil
 }
 
@@ -1053,7 +1072,11 @@ func (a *InjectAdapter) PostMessage(conversation string, m OutMessage) (string, 
 		a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryChat, Text: m.Text, Chat: m.Chat, AnswerTo: m.AnswerTo})
 		a.mu.Unlock()
 	}
-	return postTextOnly(a.Post, conversation, m)
+	post := a.Post
+	if m.Continues {
+		post = a.PostContinuation
+	}
+	return postTextOnly(post, conversation, m)
 }
 
 func (a *InjectAdapter) EditMessage(conversation, messageID string, m OutMessage) error {
@@ -2302,14 +2325,15 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		kids := make([]probeChild, 0, len(state.Children))
 		for _, c := range state.Children {
 			kids = append(kids, probeChild{
-				TaskID:        c.TaskID,
-				Addressee:     c.Addressee,
-				ExecutorState: string(c.State),
-				Final:         c.Final,
-				Unread:        c.Unread,
-				Result:        truncateRunes(c.Result, injectMaxEntryBytes),
-				Reason:        truncateRunes(c.Reason, injectMaxEntryBytes),
-				Question:      truncateRunes(c.Question, injectMaxEntryBytes),
+				TaskID:         c.TaskID,
+				Addressee:      c.Addressee,
+				ExecutorState:  string(c.State),
+				Final:          c.Final,
+				Unread:         c.Unread,
+				Result:         truncateRunes(c.Result, injectMaxEntryBytes),
+				Reason:         truncateRunes(c.Reason, injectMaxEntryBytes),
+				Question:       truncateRunes(c.Question, injectMaxEntryBytes),
+				TerminalSource: string(c.TerminalSource),
 			})
 		}
 		report.Children = &kids

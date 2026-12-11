@@ -61,6 +61,10 @@ func newCallerKeysTest(t *testing.T) *callerKeysTest {
 	r, cl, req := a2aGateTestReconciler(t, agent, platformAgentCRDObject(true), litellmGatewayDeployment(agent), litellmGatewayReplicaSet(agent),
 		litellmGatewayPod(agent, "litellm-a", "10.1.0.1"), profileNamespaceObject(agent), &profile)
 	tc := &callerKeysTest{r: r, cl: cl, req: req.NamespacedName, agent: agent}
+	// So the proxies' map can be read (proxyProfileMapUnreadable); the fake
+	// runs no proxy pod, so every replica holds it and a bound profile is
+	// dispatched once the bus has loaded it.
+	r.OperatorNamespace = "kubeagents-system"
 	r.inferenceKeyProbe = &fakeInferenceKeyProber{answer: func(string, string) (int, error) {
 		if tc.admit.Load() {
 			return http.StatusOK, nil
@@ -210,8 +214,9 @@ func (r callerRender) wantKeys(t *testing.T, agent *agentv1alpha1.PlatformAgent)
 		t.Errorf("agent model.api_key = %q, want %q", r.agentAPIKey, agentInferenceKeyConfigRef)
 	}
 	wantKeyRef(t, "agent", r.agentEnv, agent.Name+"-inference-key-agent")
-	// The bridge is a Hermes caller of the gateway under its cli executor and
-	// reads the same managed config.
+	// The bridge's env is a copy of the agent container's, so it carries the
+	// agent's key reference (it called the gateway itself under the retired
+	// cli executor; under api the agent container makes the call).
 	wantKeyRef(t, "bridge", r.bridgeEnv, agent.Name+"-inference-key-agent")
 	wantKeyRef(t, "curator", r.curatorEnv, agent.Name+"-inference-key-curator")
 	wantKeyRef(t, "warm pool", r.poolEnv, agent.Name+"-inference-key-tier-read")

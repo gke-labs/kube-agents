@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -329,8 +330,10 @@ func IsSensitiveEnvVar(name string) bool {
 // to platform-agent-dashboard, which put the projected bus token into a second
 // container with the CR never mentioning one. spec.deployment.storages is NOT
 // in the list and does not need to be: it renders a PersistentVolumeClaim
-// volume under the name plus a "-vol" suffix, so it cannot collide with a
-// reserved name or carry a token projection.
+// volume under the name plus a "-vol" suffix, so it cannot collide with a name
+// in this map or carry a token projection. It can collide with the agent Pod's
+// other operator volumes, several of which end in "-vol"; the controller's
+// StorageDropped covers that (#9045).
 //
 // This map is the NAME half. It shipped alone first, and a check on names
 // alone left the volume SOURCE unexamined: a differently-named projected
@@ -381,6 +384,44 @@ func IsSensitiveEnvVar(name string) bool {
 var ReservedVolumeNames = map[string]struct{}{
 	"a2a-bus-token":        {},
 	WatcherTokenVolumeName: {},
+}
+
+// A2ANATSCAVolumeName and A2ANATSCAMountPath are the agent pod's bus CA
+// bundle: the volume the operator renders from the bundle ConfigMap, and where
+// it mounts it in the platform-agent container. Reserved differently from
+// ReservedVolumeNames above (#3698). The bundle is public, so a container
+// mounting it by name is legitimate and is left alone. The reservation is on
+// shadowing: a CR volume under this name gives a pod with two volumes of one
+// name, and a mount at this path gives a container with two mounts at one
+// path, both of which the API server refuses, wedging every reconcile of the
+// CR. A mount under the path (a subPath file over the bundle's ca.crt) or
+// above it (/etc) is admitted by the API server but replaces or hides the
+// bundle the agent verifies the bus with, so those are refused too
+// (A2ANATSCAMountPathOverlaps). The webhook refuses all of them and the render
+// drops them.
+const (
+	A2ANATSCAVolumeName = "a2a-nats-ca"
+	A2ANATSCAMountPath  = "/etc/a2a-nats-ca"
+)
+
+// IsA2ANATSCAMountPath reports whether p names the bus CA bundle's mount path,
+// ignoring a trailing slash or other spelling path.Clean folds.
+func IsA2ANATSCAMountPath(p string) bool {
+	return p != "" && path.Clean(p) == A2ANATSCAMountPath
+}
+
+// A2ANATSCAMountPathOverlaps reports whether a mount at p, in the container
+// that holds the bus CA bundle, would collide with it, replace part of it, or
+// hide it: p is the bundle's mount path, a path under it, or one of its
+// parents ("/", "/etc").
+func A2ANATSCAMountPathOverlaps(p string) bool {
+	if p == "" {
+		return false
+	}
+	c := path.Clean(p)
+	return c == A2ANATSCAMountPath ||
+		strings.HasPrefix(c, A2ANATSCAMountPath+"/") ||
+		strings.HasPrefix(A2ANATSCAMountPath, strings.TrimSuffix(c, "/")+"/")
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
@@ -909,11 +950,12 @@ type DriftDetectorSpec struct {
 	// the opposite of EventWatcher, and the reason is a dependency rather than
 	// caution: the detector reads a Pub/Sub subscription that exists only where the
 	// drift-pubsub Terraform module was applied. An install without one that started
-	// the detector anyway would get a process that never exits and never reports a
-	// change — the subscription is not checked at startup, and a pull that fails
-	// because it does not exist is retried for the life of the pod. The pod stays
-	// Ready, so an install left on by accident is indistinguishable from a fleet
-	// nobody has touched.
+	// the detector anyway would get a process that never reports a change — the
+	// subscription is not checked at startup, and a pull that fails because it does
+	// not exist is retried until --first-pull-deadline (ten minutes) passes; the
+	// detector then exits and is restarted, and the third such exit logs the
+	// entrypoint's ALERT. The pod stays Ready, so an install left on by accident is
+	// otherwise indistinguishable from a fleet nobody has touched.
 	//
 	// Setting it is necessary and not sufficient. The detector also needs
 	// spec.harness.projectId, .location and .clusterName, because it verifies the
@@ -1309,6 +1351,37 @@ type TuningSpec struct {
 	// conservative defaults.
 	// +optional
 	Profiles *ProfileTuning `json:"profiles,omitempty"`
+
+	// RunClaims has the A2A gateway mint run claims and session turn
+	// credentials (#4685, Track 7): on a person's profile task, who started
+	// the chain and whether the task is that person's own turn; on a
+	// person's own turn on a session pod, a claims-only credential for the
+	// broker. Off when unset or false, which renders the gateway as before.
+	// On, it is refused, with the RunClaims condition saying why, unless the
+	// gateway and broker images are the ones the operator derives or the
+	// install vouches for them.
+	//
+	// The gateway and the credential-proxy broker must both be at the release
+	// that ends a session turn credential with its turn, or later. Image tags
+	// can't be compared as versions, so the operator turns it on only while
+	// both images are the ones it derives from the operator's own image
+	// (OPERATOR_IMAGE, which must match the image the operator runs; mirrors
+	// included). An image override (A2A_GATEWAY_IMAGE,
+	// CREDENTIAL_PROXY_IMAGE, PLATFORM_AGENT_IMAGE or spec.deployment.image)
+	// counts only when it renders something other than the derived image.
+	// One that does, an OPERATOR_IMAGE that differs from the running image or
+	// is pinned by digest alone, or a running image the operator can't read,
+	// is refused unless the annotation
+	// kubeagents.x-k8s.io/run-claims-images-verified lists both rendered
+	// refs, comma-separated. The RunClaims condition says which applies.
+	//
+	// Set it once an upgrade has finished rolling out, so no older broker is
+	// still serving, and run pinned image tags: a mutable tag such as :latest
+	// can resolve to an older image on a node. The gateway restarts whenever
+	// the field or the verdict changes, including when an image change flips
+	// the verdict.
+	// +optional
+	RunClaims *bool `json:"runClaims,omitempty"`
 }
 
 // ProfileTuning carries the AgentProfile knobs on the PlatformAgent.
@@ -1651,6 +1724,7 @@ type DeploymentSpec struct {
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// BrowserArgs specifies custom command-line arguments to pass to the agent's browser (e.g. --no-sandbox).
+	// The shipped agent image has no browser, so the field has an effect only on an image built with one.
 	// +optional
 	BrowserArgs []string `json:"browserArgs,omitempty"`
 
@@ -2183,17 +2257,19 @@ type SecuritySpec struct {
 	// agent container reaches on its own would go away:
 	//
 	//   - DuckDuckGo web search, which the shared default config turns on for
-	//     every profile, and the "browser" toolset, which only the Chat Agent
-	//     disables;
+	//     every profile, and the "browser" toolset on an image built with a
+	//     browser (the agent image ships none, and every profile disables the
+	//     toolset);
 	//   - github.com reached directly from the sandbox, though not the gh and
 	//     git wrappers, which go through the broker;
 	//   - nothing in cluster_agent_reconcile.py, which reads its management
 	//     project from GKE_PROJECT_ID (pinned in the managed .env, beside
 	//     RECONCILE_PROJECT pinned empty) and asks no metadata server.
 	//
-	// Those would not be accidental casualties. A headless browser with
-	// unrestricted egress is the exfiltration path, so the capabilities this
-	// would remove are the same ones that make the control worth having. Restore
+	// Those would not be accidental casualties. Unrestricted egress from a
+	// container that searches the web, or drives a browser on an image built
+	// with one, is the exfiltration path, so the capabilities this would
+	// remove are the same ones that make the control worth having. Restore
 	// individual destinations with egressAllowlist.extraRules — noting that
 	// NetworkPolicy matches addresses, never DNS names, so restoring a hosted
 	// service means naming its address ranges.
@@ -2400,8 +2476,8 @@ type IntegrationSpec struct {
 	// Repositories declares the repositories this agent works with, each on
 	// one of Forges, and what the agent does with it. The operator seeds them
 	// into the gitops-state ConfigMap: the GitOps repository and the managed
-	// ones into managed_repos, in that order, and the context ones into
-	// context_repos. Seeding only adds; an entry removed here stays in the
+	// ones into managed_repos, in that order, the context ones into
+	// context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
 	// ConfigMap until an administrator removes it there too.
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=64
@@ -2431,6 +2507,12 @@ const (
 	// RepositoryRoleContext is a repository the agent only reads. It is seeded
 	// into context_repos, for which the token minter renders read-only scopes.
 	RepositoryRoleContext = "context"
+	// RepositoryRoleProject is a repository holding one project's planner
+	// records. It is seeded into project_repos, for which the token minter
+	// renders read-only scopes as for context. The credential broker serves it
+	// only to clones by the profile ProjectPlanner names and to the curator's
+	// snapshot, and never writes it; the curator doesn't index it yet.
+	RepositoryRoleProject = "project"
 )
 
 // writeRoles are the roles of the repositories the agent writes to, in the
@@ -2669,7 +2751,7 @@ type ForgeCredentialsRef struct {
 
 // RepositorySpec declares one repository on a declared forge, and what the
 // agent does with it.
-// +kubebuilder:validation:XValidation:rule="!has(self.baseBranch) || size(self.baseBranch) == 0 || self.role != 'context'",message="baseBranch may not be set on a context repository: it is never written, and its branch pin is the ref in the gitops-state ConfigMap"
+// +kubebuilder:validation:XValidation:rule="!has(self.baseBranch) || size(self.baseBranch) == 0 || (self.role != 'context' && self.role != 'project')",message="baseBranch may not be set on a context or project repository: it is never written, and its branch pin is the ref in the gitops-state ConfigMap"
 type RepositorySpec struct {
 	// Forge is the name of the entry in Forges this repository lives on.
 	// +kubebuilder:validation:MinLength=1
@@ -2692,15 +2774,16 @@ type RepositorySpec struct {
 
 	// Role is what the agent does with the repository: "gitops" for the
 	// repository its GitOps work lands in, "managed" for a further repository
-	// it writes to, "context" for one it only reads.
-	// +kubebuilder:validation:Enum=gitops;managed;context
+	// it writes to, "context" for one it only reads, "project" for one holding
+	// a project's planner records, which only the planner profile reads.
+	// +kubebuilder:validation:Enum=gitops;managed;context;project
 	Role string `json:"role"`
 
 	// BaseBranch is the branch every pull request onto this repository must
 	// target. The credential broker enforces it: it refuses a proposal onto
 	// any other branch, and a clone that names no branch checks it out. Empty
 	// means the repository's own default branch. It may be set on a "gitops"
-	// or a "managed" repository, not on a "context" one, which is never
+	// or a "managed" repository, not on a "context" or "project" one, which is never
 	// written and whose branch pin is the ref in the gitops-state ConfigMap.
 	// The deprecated GitHub alias has no place for it: pinning the GitOps
 	// repository's base takes Forges and Repositories.
@@ -3539,9 +3622,11 @@ type BusMigrationStatus struct {
 // ProposalHumanTouches and ProposalsMergedUntouched) from the broker's, and
 // the two people readings (PeopleSeen7d and PeopleSeen30d) from the A2A
 // gateway's, TopTools, the broker's top five tool and subcommand pairs,
-// and the nine origin readings (ProposalsFromChat to ProposalsFromOther)
-// from the chat plugin's, all of which it reads every five minutes on the
-// leader; the
+// the nine origin readings (ProposalsFromChat to ProposalsFromOther)
+// from the chat plugin's, and the four stockout proposal readings
+// (StockoutProposalsAuthored, StockoutProposalsOpen, StockoutProposalsMerged
+// and StockoutProposalsClosed) from the broker's, all of which it reads every
+// five minutes on the leader; the
 // agent's own ServiceAccount holds no write verb on this status.
 type AgentUsageStatus struct {
 	// SessionsTotal is the cumulative count of sessions the agent opened: the
@@ -3948,6 +4033,50 @@ type AgentUsageStatus struct {
 	// +optional
 	ProposalsFromOther *int64 `json:"proposalsFromOther,omitempty"`
 
+	// StockoutProposalsAuthored is the forge's count now of Stockout
+	// Investigator proposals (platform-agent/remediate-stockout-* source
+	// branches; scheduled stockout-prevention fleet-audit branches are not
+	// included) this install authored in its managed repositories across open,
+	// merged and closed: kubeagents_vcs_stockout_proposals summed over state.
+	// Part of the stockout proposals reading, served by the broker alongside
+	// the details reading: absent while the details reading is warming or
+	// stale (older than an hour), against a broker that does not export the
+	// series, after two polls in a row without a reading, and while the served
+	// CRD predates the field. A 0 is a reading. Moves neither LastActiveTime
+	// nor LastHumanActiveTime.
+	// +optional
+	StockoutProposalsAuthored *int64 `json:"stockoutProposalsAuthored,omitempty"`
+
+	// StockoutProposalsOpen is the forge's count now of this install's
+	// Stockout Investigator proposals that are open:
+	// kubeagents_vcs_stockout_proposals under state open. Part of the stockout
+	// proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsOpen *int64 `json:"stockoutProposalsOpen,omitempty"`
+
+	// StockoutProposalsMerged is the forge's count now of this install's
+	// Stockout Investigator proposals that are merged:
+	// kubeagents_vcs_stockout_proposals under state merged. Part of the
+	// stockout proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsMerged *int64 `json:"stockoutProposalsMerged,omitempty"`
+
+	// StockoutProposalsClosed is the forge's count now of this install's
+	// Stockout Investigator proposals closed without a merge as the forge
+	// reports (every closer included, so StockoutProposalsAuthored equals
+	// open plus merged plus closed, unlike RemediationsClosedUnmergedTotal
+	// which excludes install-closed proposals):
+	// kubeagents_vcs_stockout_proposals under state closed. Part of the
+	// stockout proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsClosed *int64 `json:"stockoutProposalsClosed,omitempty"`
+
 	// ClustersRegistered is the number of clusters the event watcher has
 	// built a client for: the management cluster and the Cluster Agent
 	// profiles the GKE API would describe, the management cluster counted
@@ -4003,7 +4132,7 @@ type AgentUsageStatus struct {
 	// NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
 	// feedback totals and the three inference totals (InputTokensTotal,
 	// OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,
-	// and the six proposal readings never move it.
+	// and none of the readings or TopTools move it.
 	// Scheduled maintenance jobs that run brokered commands move it too --
 	// the Controller Stall Watch cron runs some every 30 minutes by default
 	// -- so it marks agent activity of any origin, not human or operator use

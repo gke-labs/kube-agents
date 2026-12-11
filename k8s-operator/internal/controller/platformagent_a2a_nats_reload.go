@@ -152,7 +152,7 @@ var a2aBusVarzClient = &http.Client{
 }
 
 // a2aBusVarzMaxBytes caps one /varz read, as a2aBusJszMaxBytes does /jsz: the
-// fields the reload reads are a few hundred bytes.
+// whole answer is a few kilobytes.
 const a2aBusVarzMaxBytes = 1 << 20
 
 func a2aNATSReloaderImage() string {
@@ -755,11 +755,14 @@ func (r *PlatformAgentReconciler) actOnA2ABusReload(ctx context.Context, agent *
 	return nil
 }
 
-// a2aBusVarz is what a reload reads from one server's /varz.
+// a2aBusVarz is what the operator reads from one server's /varz: a reload
+// its start and config_load_time, a version read (readA2ABusRunningVersions)
+// its version.
 type a2aBusVarz struct {
-	Name   string `json:"server_name"`
-	Start  string `json:"start"`
-	Loaded string `json:"config_load_time"`
+	Name    string `json:"server_name"`
+	Start   string `json:"start"`
+	Loaded  string `json:"config_load_time"`
+	Version string `json:"version"`
 }
 
 // a2aBusVarz reads one bus server's /varz by its pod IP: a Service answers
@@ -769,7 +772,9 @@ type a2aBusVarz struct {
 // server_name (nats.conf sets it to $POD_NAME) isn't the pod's, an address
 // reused by another pod, say, is no answer. Times are compared as the server
 // reports them, or against the API server's clock where a2aBusServerConfirms
-// says so. nats-server 2.10 serves no config digest to compare instead.
+// says so. nats-server 2.10 serves no config digest to compare instead; 2.11
+// does, but a rollback can still bring 2.10 back, so the check stays on load
+// times until no supported rollback reaches 2.10.
 func (r *PlatformAgentReconciler) a2aBusVarz(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
 	var varz a2aBusVarz
 	switch {
@@ -801,14 +806,22 @@ func (r *PlatformAgentReconciler) a2aBusVarz(ctx context.Context, agent *agentv1
 	return varz, nil
 }
 
-// a2aBusReadVarz is the HTTP read behind a2aBusVarz.
+// a2aBusReadVarz is the HTTP read behind a2aBusVarz and a2aBusRunningVersionOf.
 func a2aBusReadVarz(ctx context.Context, pod *corev1.Pod) (a2aBusVarz, error) {
 	if pod.Status.PodIP == "" {
 		return a2aBusVarz{}, fmt.Errorf("A2A bus pod %s has no IP yet", pod.Name)
 	}
+	url := "http://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(a2aNATSMonitorPort)) + a2aBusVarzPath
+	return a2aBusReadVarzAt(ctx, url, pod.Name)
+}
+
+// a2aBusReadVarzAt reads and decodes one /varz at url, pod's: no proxy, no
+// redirect, at most a2aBusVarzMaxBytes, within a2aBusVarzTimeout. url must
+// address the pod by its IP (a2aBusReadVarz builds it so): a Service name
+// would answer from whichever server it picks.
+func a2aBusReadVarzAt(ctx context.Context, url, pod string) (a2aBusVarz, error) {
 	ctx, cancel := context.WithTimeout(ctx, a2aBusVarzTimeout)
 	defer cancel()
-	url := "http://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(a2aNATSMonitorPort)) + a2aBusVarzPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return a2aBusVarz{}, err
@@ -819,11 +832,11 @@ func a2aBusReadVarz(ctx context.Context, pod *corev1.Pod) (a2aBusVarz, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return a2aBusVarz{}, fmt.Errorf("%s (%s) answered %s", url, pod.Name, resp.Status)
+		return a2aBusVarz{}, fmt.Errorf("%s (%s) answered %s", url, pod, resp.Status)
 	}
 	var varz a2aBusVarz
 	if err := json.NewDecoder(io.LimitReader(resp.Body, a2aBusVarzMaxBytes)).Decode(&varz); err != nil {
-		return a2aBusVarz{}, fmt.Errorf("decoding %s (%s): %w", url, pod.Name, err)
+		return a2aBusVarz{}, fmt.Errorf("decoding %s (%s): %w", url, pod, err)
 	}
 	return varz, nil
 }

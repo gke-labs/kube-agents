@@ -106,7 +106,7 @@ func TestTheMinterConfigMapStaysUnderTheLimitAtFiveHundredRepositories(t *testin
 		bare = append(bare, name)
 		entries = append(entries, fmt.Sprintf(`{"type":"github","url":"https://github.com/test-org/%s"}`, name))
 	}
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, "["+strings.Join(entries, ",")+"]", ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, "["+strings.Join(entries, ",")+"]", "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap: %v", err)
 	}
 	if err := cl.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: "test-ns"}, minterCM); err != nil {

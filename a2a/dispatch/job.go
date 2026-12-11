@@ -124,7 +124,7 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 	created, err := d.jobs.Launch(ctx, h.profile, h.tier, h.kind, h.taskID)
 	if err != nil {
 		if errors.Is(err, ErrJobRefusedByPolicy) || errors.Is(err, ErrJobTemplateNotCurrent) {
-			d.jobRefused(log, err)
+			d.jobRefused(log, h.key(), err)
 		}
 		return lib.LeaseRecord{}, "", false, fmt.Errorf("launch the task's Job: %w", err)
 	}
@@ -265,22 +265,55 @@ func (d *Dispatcher) podHeldLocked(h *holding, pod string) bool {
 // refuses a Job built from the operator's own template.
 const jobRefusedHint = "a Job couldn't be made from the operator's template: its DispatchJobTemplate param is missing or isn't the rendering the dispatch config names (an operator pass may be under way, or a param was edited or removed), or the Job admission policy refused the Job (a param changed between the read and the create, or a mutating webhook changed the Job; check the operator's events). The task stays queued."
 
-// jobRefused records a Job the admission policy refused: reported in Health
-// and logged once as an error until a Job is admitted.
-func (d *Dispatcher) jobRefused(log *slog.Logger, err error) {
+// jobRefusal is a task's last Job refusal, and when it came.
+type jobRefusal struct {
+	err string
+	at  time.Time
+}
+
+// jobRefused records hk's Job the admission policy refused: reported in
+// Health while the task still waits (Health drops it once the task neither
+// waits nor is on offer: canceled, expired, ended or handed out, #8159), and
+// logged once as an error until none is left.
+func (d *Dispatcher) jobRefused(log *slog.Logger, hk holdKey, err error) {
 	d.mu.Lock()
-	first := d.jobAdmissionErr == ""
-	d.jobAdmissionErr = err.Error()
+	first := len(d.jobRefusals) == 0
+	if d.jobRefusals == nil {
+		d.jobRefusals = map[holdKey]jobRefusal{}
+	}
+	d.jobRefusals[hk] = jobRefusal{err: err.Error(), at: d.now()}
 	d.mu.Unlock()
 	if first {
 		log.Error(jobRefusedHint, "err", err)
 	}
 }
 
+// jobAdmitted clears every task's refusal, not only this one's, as the
+// single report did before refusals were kept per task: an admitted Job
+// shows the policy takes the operator's Jobs again, and a task still refused
+// (its own profile's param stale, say) records it again on its next pass.
 func (d *Dispatcher) jobAdmitted() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.jobAdmissionErr = ""
+	clear(d.jobRefusals)
+}
+
+// jobAdmissionLocked is the latest refusal of a task that is still waiting
+// or on offer, or "", dropping the rest (a refusal is recorded before its
+// task's wait is noted, but while it is held, so it counts as on offer in
+// between). Call with d.mu held, after the waiting entries are pruned.
+func (d *Dispatcher) jobAdmissionLocked(offering map[holdKey]bool) string {
+	var latest jobRefusal
+	for hk, r := range d.jobRefusals {
+		if _, waits := d.waiting[hk]; !waits && !offering[hk] {
+			delete(d.jobRefusals, hk)
+			continue
+		}
+		if latest.err == "" || r.at.After(latest.at) {
+			latest = r
+		}
+	}
+	return latest.err
 }
 
 // mayHaveJob is whether hk's task could have a Job: its tier is unattended

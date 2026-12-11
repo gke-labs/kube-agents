@@ -41,12 +41,14 @@ TABLE = {"tiers": {
     }, "other": {"peak_mib": 256}},
 }}
 # The one pin that may run ahead of the cost table, as (the image's KUBECTL_VERSION, the kubectl the
-# table may still be measured with), or None. The image moved to 1.36.7 while neither tier's
-# reference cluster existed to measure on, so the table keeps its v1.35.10 figures until
+# table may still be measured with), or None. The image moved to 1.36.7, then to the 1.36.8 patch
+# (no kubectl change in its changelog), while neither tier's reference cluster existed to measure
+# on, so the table keeps its v1.35.10 figures until
 # https://github.com/gke-labs/kube-agents/issues/8113 measures it again. It admits this pair only:
-# another pin, or another table version, fails as before, so the next bump can't ride on it. The
-# re-profile sets this to None in the same change; a table that matches the pin fails while it is set.
-PIN_AHEAD_OF_TABLE = ("1.36.7", "v1.35.10")
+# another pin, or another table version, fails as before, so a bump passes only by an edit of this
+# line that a reviewer sees, with its reason here. The re-profile sets this to None in the same
+# change; a table that matches the pin fails while it is set.
+PIN_AHEAD_OF_TABLE = ("1.36.8", "v1.35.10")
 # The images that install kubectl-costs.json beside their kubectl: the sandbox and the session worker.
 TABLE_IMAGE_DOCKERFILES = (
     Path(__file__).with_name("Dockerfile"),
@@ -469,9 +471,16 @@ class AdmitTest(AdmitFixture):
         slots = admit.max_slots(guard.high_watermark(2 * GIB))
         self.fill(admit.SLOT_DIR, slots, 10000)
         seen = []
+        clock = [100.0]
+
+        def advance_sleep(_s):
+            seen.append(os.listdir(admit.WAIT_DIR))
+            clock[0] += admit.ADMIT_WAIT_SECONDS + 1.0
+
         with mock.patch.object(admit, "alive", side_effect=lambda pid: pid != 99999), \
-                mock.patch.object(admit.time, "sleep", side_effect=lambda _s: seen.append(os.listdir(admit.WAIT_DIR))), \
-                mock.patch.object(admit, "ADMIT_WAIT_SECONDS", 0.05):
+                mock.patch.object(admit.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(admit.time, "sleep", side_effect=advance_sleep), \
+                mock.patch.object(admit, "ADMIT_WAIT_SECONDS", 1.0):
             self.assertEqual(self.admit("logs", "x"), admit.REFUSED_BUSY)
         self.assertIn([str(os.getpid())], seen)
         self.assertEqual(os.listdir(admit.WAIT_DIR), [])
@@ -480,8 +489,9 @@ class AdmitTest(AdmitFixture):
     def test_dead_entries_do_not_count_toward_a_flood(self):
         slots = admit.max_slots(guard.high_watermark(2 * GIB))
         self.fill(admit.WAIT_DIR, slots, 20000)  # dead pids: nothing waits
-        self.assertEqual(admit.count_alive(admit.WAIT_DIR), 0)
-        self.assertEqual(self.admit("get", "nodes", "-o", "json"), 0)
+        with mock.patch.object(admit, "alive", return_value=False):
+            self.assertEqual(admit.count_alive(admit.WAIT_DIR), 0)
+            self.assertEqual(self.admit("get", "nodes", "-o", "json"), 0)
 
 
 class OnBusyRunTest(AdmitFixture):
@@ -501,9 +511,16 @@ class OnBusyRunTest(AdmitFixture):
         slots = admit.max_slots(guard.high_watermark(2 * GIB))
         self.fill(admit.SLOT_DIR, slots, 10000)
         waited = []
+        clock = [100.0]
+
+        def advance_sleep(s):
+            waited.append(s)
+            clock[0] += admit.ADMIT_WAIT_SECONDS + 1.0
+
         with mock.patch.object(admit, "alive", side_effect=lambda pid: pid != 99999), \
-                mock.patch.object(admit.time, "sleep", side_effect=waited.append), \
-                mock.patch.object(admit, "ADMIT_WAIT_SECONDS", 0.05):
+                mock.patch.object(admit.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(admit.time, "sleep", side_effect=advance_sleep), \
+                mock.patch.object(admit, "ADMIT_WAIT_SECONDS", 1.0):
             for argv in [("logs", "x"), ("get", "nodes", "-o", "json")]:
                 with self.subTest(argv=argv), self.assertRaisesRegex(SystemExit, "pass_through"):
                     self.admit(*argv)
@@ -657,6 +674,60 @@ class MainSettingsTest(unittest.TestCase):
         args = self.main({})
         self.assertEqual(self.loaded, ["/opt/guard"])
         self.assertEqual(args[4], 2 * GIB)  # no limit file: the guard's figure
+
+    def test_the_limit_file_wins_over_the_environment_and_the_cgroup(self):
+        """The shell sandbox's production path on gVisor: its root-owned limit file is the
+        operator's figure, read before SANDBOX_MEMORY_LIMIT_BYTES and the guard's reading, in
+        the sandbox's run dir and in a pod's own."""
+        self.run_dir.mkdir()
+        (self.run_dir / "memory-limit-bytes").write_text(f"{3 * GIB}\n")
+        seen = []
+        self.guard.memory_limit = lambda env: seen.append(dict(env)) or 6 * GIB
+        for name, run_dir in [("pod", str(self.run_dir)), ("sandbox", admit.DEFAULT_RUN_DIR)]:
+            with self.subTest(run_dir=name), mock.patch.object(admit, "RUN_DIR", run_dir):
+                args = self.main({"SANDBOX_MEMORY_LIMIT_BYTES": str(6 * GIB)})
+                self.assertEqual(args[4], 3 * GIB)
+        self.assertEqual(seen, [])
+
+    def test_a_limit_file_that_is_not_a_positive_number_falls_through(self):
+        self.run_dir.mkdir()
+        self.guard.memory_limit = lambda _env: 6 * GIB
+        for text in ["0\n", "-1\n", "2Gi\n", "\n"]:
+            with self.subTest(text=text):
+                (self.run_dir / "memory-limit-bytes").write_text(text)
+                self.assertEqual(self.main({"SANDBOX_MEMORY_LIMIT_BYTES": str(6 * GIB)})[4], 6 * GIB)
+
+    def test_a_pods_own_run_dir_takes_the_downward_api_limit_from_the_environment(self):
+        seen = []
+        self.guard.memory_limit = lambda env: seen.append(dict(env)) or 6 * GIB
+        args = self.main({"SANDBOX_MEMORY_LIMIT_BYTES": str(6 * GIB)})
+        self.assertEqual(args[4], 6 * GIB)
+        self.assertEqual(seen[-1].get("SANDBOX_MEMORY_LIMIT_BYTES"), str(6 * GIB))
+
+    def test_a_pods_own_run_dir_with_no_readable_limit_fails_closed(self):
+        """#8100: under gVisor neither the file, the variable nor the cgroup gives a limit;
+        the admission then charges against FAIL_CLOSED_LIMIT_BYTES, not against nothing."""
+        self.guard.memory_limit = lambda _env: None
+        args = self.main({})
+        self.assertEqual(args[4], admit.FAIL_CLOSED_LIMIT_BYTES)
+        events = (self.run_dir / "kubectl-admission" / "events.log").read_text().splitlines()
+        self.assertEqual([json.loads(e)["event"] for e in events], ["no-limit"])
+
+    def test_fail_closed_refuses_a_fleet_pod_list_and_keeps_default_tier_reads(self):
+        limit = admit.FAIL_CLOSED_LIMIT_BYTES
+        cap = guard.effective_watermark(limit, False, 0) - admit.SHELL_FLOOR_BYTES
+        need, _ = admit.cost(json.loads(TABLE_PATH.read_text()), "fleet", admit.parse(["get", "pods", "-A"]))
+        self.assertGreater(need, cap)
+        default_need, _ = admit.cost(json.loads(TABLE_PATH.read_text()), "default", admit.parse(["get", "pods", "-A", "-o", "json"]))
+        self.assertLessEqual(default_need, cap)
+
+    def test_the_sandbox_run_dir_never_reads_the_environment(self):
+        seen = []
+        self.guard.memory_limit = lambda env: seen.append(dict(env)) or None
+        with mock.patch.object(admit, "RUN_DIR", admit.DEFAULT_RUN_DIR):
+            args = self.main({"SANDBOX_MEMORY_LIMIT_BYTES": str(64 * GIB)})
+        self.assertEqual(seen, [{}])
+        self.assertIsNone(args[4])
 
     def test_an_overridden_run_dir_gets_its_state_dirs(self):
         self.main({})

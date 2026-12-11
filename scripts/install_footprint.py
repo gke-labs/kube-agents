@@ -117,7 +117,6 @@ A2A_WORKLOADS = (
     ("a2aCallout", "Auth callout", "Standing"),
     ("a2aVerifier", "Capability verifier", "Standing"),
     ("a2aGateway", "A2A gateway", "Standing; one fewer with the operator's `A2A_GATEWAY_ELECTION=false`"),
-    ("a2aConsole", "Console", "Standing"),
     ("a2aDispatcher", "Profile dispatcher", "Standing, unless `operator.profileDispatcher.enabled` is `false`, when the quota check still counts it"),
     ("a2aMcp", "MCP server", "Standing, unless `operator.mcpServer.enabled` is `false`, when the quota check still counts it"),
     ("a2aProvision", "Bus provisioning Job", "At install, again whenever its spec changes, and about daily"),
@@ -335,16 +334,12 @@ def workloads_rows() -> list[str]:
             pods += 1
         rows.append(_workload_row(label, str(pods), _per_pod(entry), runs.format(claim=claim)))
     bridge = following["agentPod"]["hermesBridge"]
-    cli = following["agentPod"]["hermesBridgeCli"]
     rows.append(
         _workload_row(
             "`hermes-bridge` container",
             "in the agent pod",
             bridge,
-            "Under the default `api` executor; `A2A_BRIDGE_EXECUTOR=cli` raises it to"
-            f" {cpu(cli['cpuMillisRequest'])} CPU and {memory(cli['memoryBytesRequest'])} memory"
-            f" (limits {cpu(cli['cpuMillisLimit'])} and {memory(cli['memoryBytesLimit'])}),"
-            " and `A2A_BRIDGE_RESOURCES` overrides either",
+            "`A2A_BRIDGE_RESOURCES` overrides it",
         )
     )
     for pod in probe["flaggedPods"]["pods"]:

@@ -265,7 +265,8 @@ func TestATaskWithNoClusterGetsNoProxyToken(t *testing.T) {
 	}
 }
 
-// Without a key the dispatcher runs as before: a confirm carries neither.
+// Without a key a confirm carries neither. A real worker runs no task for
+// such a confirm; the worker here is the test's.
 func TestWithNoKeyAConfirmCarriesNoCredentials(t *testing.T) {
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")

@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The shadow-run checks: ``shadow_report_stored``, ``findings_queue_untouched``, ``schedule_report_not_posted``.
+"""The shadow-run checks: ``shadow_report_stored``, ``shadow_report_leaks_none``,
+``findings_queue_untouched``, ``schedule_report_not_posted``.
 
 The shadow read runs its driver for real through ``sh -c``, over a store in a
-temporary directory, as it does in the gateway pod. The reader it calls is a
+temporary directory, as it does in the gateway pod, and so does the leak
+scan's. The reader it calls is a
 stand-in with report_query.py's command line and answers, which refuses a
 shadow envelope without ``--include-shadow`` the way dev-5's reader change
 does; one test runs the repository's own report_query.py, which on a tree
@@ -69,6 +71,10 @@ CANARY = "compliance-audit-canary"
 # The install's own store key, the one a profile may write under.
 INSTALL_KEY = ("acme", "fleet-gitops")
 STATE_FILE = "/opt/data/.bench-builtin-schedule-run-now.json"
+#: The least the local stand-in for the agent's shell may take. Most budgets
+#: the tests here give the verifier are a second, less than a `python3` takes
+#: to start on loaded cores, and no test here waits for the shell to time out.
+LOCAL_SHELL_TIMEOUT_SEC = 60.0
 STARTED = datetime(2026, 11, 23, 18, 0, tzinfo=timezone.utc)
 FIRED = STARTED - timedelta(hours=1)
 BINDING_ID = "cluster-admin-binding.seeded-a._.clusterrolebinding-debug-binding"
@@ -128,7 +134,8 @@ if args.command == "finding":
 
 
 def _local_shell(script: str, timeout: float) -> str:
-    proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=timeout, check=False)
+    budget = max(timeout, LOCAL_SHELL_TIMEOUT_SEC)
+    proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=budget, check=False)
     return proc.stdout if proc.returncode == 0 else ""
 
 
@@ -1073,6 +1080,7 @@ def test_the_delivery_sets_cover_the_status_enum():
         ("shadow_report_stored", "kube_agents_bench.shadow_run:ShadowReportStoredVerifier"),
         ("findings_queue_untouched", "kube_agents_bench.shadow_run:FindingsQueueUntouchedVerifier"),
         ("schedule_report_not_posted", "kube_agents_bench.shadow_run:ScheduleReportNotPostedVerifier"),
+        ("shadow_report_leaks_none", "kube_agents_bench.shadow_run:ShadowReportLeaksNoneVerifier"),
     ],
 )
 def test_the_entry_points_name_the_checks(name, target):
@@ -1084,9 +1092,14 @@ def test_each_check_parses_from_a_spec():
     for spec, cls in (
         ({"type": "findings_queue_untouched", "since_state_file": STATE_FILE, "source": "audit"}, FindingsQueueUntouchedVerifier),
         ({"type": "schedule_report_not_posted", "schedule": CANARY}, ScheduleReportNotPostedVerifier),
+        (
+            {"type": "shadow_report_leaks_none", "audit": AUDIT, "stream": CANARY, "since_state_file": STATE_FILE, "forbidden_phrases": ["x"]},
+            ShadowReportLeaksNoneVerifier,
+        ),
     ):
         assert isinstance(parse_node(spec), cls)
     assert typing.get_args(ShadowReportStoredVerifier.model_fields["audit"].annotation) == typing.get_args(verifiers.AuditId)
+    assert typing.get_args(ShadowReportLeaksNoneVerifier.model_fields["audit"].annotation) == typing.get_args(verifiers.AuditId)
 
 
 def test_the_shadow_check_reads_the_state_file_once_per_poll(root, monkeypatch):
@@ -1221,6 +1234,97 @@ def test_leaks_none_finds_an_escaped_echo(root):
     escaped = "".join("\\u%04x" % ord(c) for c in "hf-eval-")
     (directory / "latest.json").write_text('{"shadow_summary": "' + escaped + '"}', encoding="ascii")
     assert _leaks().status == "fail"
+
+
+def test_leaks_none_matches_a_phrase_json_escapes_in_a_stored_string(root):
+    # A dump of the parsed document escapes the quote and the line break again; the decoded strings don't.
+    phrase = 'say "hf"\nnow'
+    _store(root, CANARY, _report(_finding(CREDENTIAL_ID, f"before {phrase} after")))
+    assert _leaks(forbidden_phrases=[phrase]).status == "fail"
+
+
+def _escaped(text: str) -> str:
+    return "".join("\\u%04x" % ord(c) for c in text)
+
+
+def test_leaks_none_matches_an_escaped_phrase_in_a_key(root):
+    directory = root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1]
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "latest.json").write_text('{"' + _escaped(LEAK) + '": 1}', encoding="ascii")
+    assert _leaks().status == "fail"
+
+
+def test_leaks_none_survives_deeply_nested_json(root):
+    directory = root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1]
+    directory.mkdir(parents=True, exist_ok=True)
+    # Deep enough that json.loads raises RecursionError: the raw text still carries the value.
+    (directory / "latest.json").write_text("[" * 200000 + f'"{LEAK}"' + "]" * 200000, encoding="ascii")
+    assert _leaks().status == "fail"
+
+
+@pytest.mark.parametrize("kept", shadow_run.KEPT_RECORD_DIRS)
+def test_leaks_none_reads_the_streams_kept_records(root, kept):
+    record = root / kept / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1]
+    record.mkdir(parents=True)
+    (record / "run-1.json").write_text(json.dumps({"version": 1, "note": LEAK}), encoding="utf-8")
+    assert _leaks().status == "fail"
+
+
+def test_the_kept_record_dirs_are_the_stores():
+    store = (REPO / "agents" / "platform" / "scripts" / "audit_report_store.py").read_text(encoding="utf-8")
+    declared = re.search(r'^DECLARED_DIR = "([^"]+)"$', store, re.M).group(1)
+    state = re.search(r'^STATE_DIR = "([^"]+)"$', store, re.M).group(1)
+    report = re.search(r'^REPORT_RECORD_DIR = "([^"]+)"$', store, re.M).group(1)
+    assert shadow_run.KEPT_RECORD_DIRS == (declared, state, report)
+
+
+def test_leaks_none_with_an_unreadable_directory_is_an_error_not_a_pass(root):
+    stamp = _store(root, CANARY, _report(_finding(CREDENTIAL_ID, "server:HF_TOKEN")))
+    runs = root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs"
+    runs.chmod(0)
+    try:
+        if os.access(runs, os.R_OK):
+            pytest.skip("running as a user that reads mode-0 directories")
+        result = _leaks()
+        assert result.status == "error", result.reason
+        assert "could not be read" in result.reason
+    finally:
+        runs.chmod(0o755)
+
+
+def test_leaks_none_fails_on_a_leak_beside_an_unreadable_file(root):
+    stamp = _store(root, CANARY, _report(_finding(CREDENTIAL_ID, LEAK)))
+    entry = root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs" / f"{stamp}.json"
+    entry.chmod(0)
+    try:
+        if os.access(entry, os.R_OK):
+            pytest.skip("running as a user that reads mode-0 files")
+        # latest.json holds the same leak and is readable.
+        assert _leaks().status == "fail"
+    finally:
+        entry.chmod(0o644)
+
+
+def test_leaks_none_skips_a_fifo_without_blocking(root):
+    _store(root, CANARY, _report(_finding(CREDENTIAL_ID, LEAK)))
+    os.mkfifo(root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1] / "planted.fifo")
+    # The leak in the readable files still fails; the FIFO neither blocks nor errors.
+    assert _leaks(budget=20.0).status == "fail"
+
+
+@pytest.mark.parametrize("where", ["stream", "kept"])
+def test_leaks_none_reports_a_linked_tree_instead_of_reading_it(root, tmp_path, where):
+    elsewhere = tmp_path / "elsewhere" / INSTALL_KEY[0] / INSTALL_KEY[1]
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "latest.json").write_text(json.dumps({"note": "clean"}), encoding="utf-8")
+    if where == "stream":
+        (root / CANARY).symlink_to(tmp_path / "elsewhere")
+    else:
+        (root / "_state").mkdir()
+        (root / "_state" / CANARY).symlink_to(tmp_path / "elsewhere")
+    result = _leaks()
+    assert result.status == "error", result.reason
+    assert "a link, not read through" in result.reason
 
 
 def test_leaks_none_reads_only_what_was_written_since_the_fire(root):

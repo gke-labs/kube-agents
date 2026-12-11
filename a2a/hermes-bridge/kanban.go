@@ -10,12 +10,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	lib "github.com/gke-labs/kube-agents/a2a/lib"
@@ -27,14 +24,13 @@ const (
 	kanbanPollInterval  = time.Second
 	kanbanMaxEmptyPolls = 3
 	// kanbanMaxQueryFailures bounds how many polls in a row may fail to read
-	// kanban.db before the turn stops waiting on its cards and ends with its
-	// own text: a board that can't be read (no python3 or sqlite3, a schema
-	// change, a corrupt file) must not hold every turn to its deadline.
+	// the board before the turn stops waiting on its cards and ends with its
+	// own text: a board that can't be read (a schema change, a corrupt file,
+	// a session store that answers with an error) must not hold every turn
+	// to its deadline.
 	kanbanMaxQueryFailures      = 30
 	kanbanOutOfTurnWindowSecs   = 7200
 	kanbanTrackedRetentionSecs  = 2 * kanbanOutOfTurnWindowSecs
-	hermesVenvPythonPath        = "/opt/hermes/.venv/bin/python3"
-	defaultPythonBin            = "python3"
 	maxTrackedKanbanEntries     = 2048
 	cardAnswerSubstantiveChars  = 600
 	cardSynthesisInputCap       = 120 << 10
@@ -42,11 +38,6 @@ const (
 	cardSynthesisTruncationNote = "\n\n[... further card results truncated for synthesis ...]"
 	emptyCardOutputPlaceholder  = "(no output recorded)"
 	silentSentinel              = "[SILENT]"
-	defaultKanbanDBPath         = "/opt/data/kanban.db"
-	hermesKanbanDBEnv           = "HERMES_KANBAN_DB"
-	hermesHomeEnv               = "HERMES_HOME"
-	platformAgentHomeEnv        = "PLATFORM_AGENT_HOME"
-	kanbanDBFilename            = "kanban.db"
 	kanbanQueryTimeout          = 5 * time.Second
 	cardStepTitleCap            = 160
 	maxSubtaskIDBytes           = 128
@@ -55,100 +46,41 @@ const (
 	kanbanStatusBlocked         = "blocked"
 	defaultResultChunkSize      = 256 << 10
 
-	kanbanDBPyScript = `
-import json, sqlite3, sys
-
-mode, db_path, session_id = sys.argv[1], sys.argv[2], sys.argv[3]
-settled = ("done", "archived", "completed", "blocked", "failed", "gave_up", "canceled", "cancelled")
-settled_sql = ",".join(repr(s) for s in settled)
-
-since_ts = float(sys.argv[4])
-tracked = [x for x in (sys.argv[5].split(",") if len(sys.argv) > 5 and sys.argv[5] else []) if x]
-conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
-conn.row_factory = sqlite3.Row
-cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
-sess_col = "creator_session_id" if "creator_session_id" in cols else "session_id"
-err_col = "last_failure_error" if "last_failure_error" in cols else "''"
-assignee_col = "assignee" if "assignee" in cols else "''"
-select_sql = f"SELECT id, title, status, COALESCE({assignee_col}, '') AS assignee, COALESCE({sess_col}, '') AS session_id, COALESCE(result, '') AS result, COALESCE({err_col}, '') AS err FROM tasks"
-# A session's poll reads the cards its task filed (created or updated since
-# the task began) or tracks, never an older card merely because it is
-# unsettled: one that never settles would hold every later turn on the
-# session to its deadline.
-if session_id == "*":
-    conds, params = [f"created_at >= ? OR LOWER(COALESCE(status, '')) NOT IN ({settled_sql})"], [since_ts]
-else:
-    conds, params = ["created_at >= ?"], [since_ts]
-if "updated_at" in cols:
-    conds.append("COALESCE(updated_at, 0) >= ?")
-    params.append(since_ts)
-if session_id == "*":
-    rows = conn.execute(f"{select_sql} WHERE {sess_col} LIKE 'a2a-%' AND ({' OR '.join(conds)}) ORDER BY created_at ASC, id ASC", params).fetchall()
-else:
-    if tracked:
-        conds.append(f"id IN ({','.join('?' for _ in tracked)})")
-        params.extend(tracked)
-    rows = conn.execute(f"{select_sql} WHERE {sess_col} = ? AND ({' OR '.join(conds)}) ORDER BY created_at ASC, id ASC", [session_id] + params).fetchall()
-
-run_cols = set()
-try:
-    run_cols = {c[1] for c in conn.execute("PRAGMA table_info(task_runs)")}
-except Exception:
-    pass
-ws_col = "session_id" if "session_id" in run_cols else ("worker_session_id" if "worker_session_id" in run_cols else "''")
-verd_col = "verdict" if "verdict" in run_cols else "''"
-meta_col = "metadata" if "metadata" in run_cols else "''"
-
-out = []
-for r in rows:
-    item = dict(r)
-    if run_cols:
-        try:
-            rr = conn.execute(
-                f"SELECT COALESCE(summary, '') AS summary, COALESCE(error, '') AS error, COALESCE({ws_col}, '') AS worker_session_id, COALESCE({verd_col}, '') AS verdict, COALESCE({meta_col}, '') AS metadata "
-                "FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (r["id"],)
-            ).fetchone()
-            if rr:
-                item["result"] = item["result"] or rr["summary"]
-                item["err"] = item["err"] or rr["error"]
-                if rr["worker_session_id"]:
-                    item["worker_session_id"] = rr["worker_session_id"]
-                if rr["verdict"]:
-                    item["verdict"] = rr["verdict"]
-                if rr["metadata"]:
-                    meta = json.loads(rr["metadata"])
-                    if isinstance(meta, dict):
-                        if not item.get("worker_session_id") and meta.get("worker_session_id"):
-                            item["worker_session_id"] = str(meta["worker_session_id"])
-                        if not item.get("verdict"):
-                            for vk in ("health_status", "verdict", "status"):
-                                if meta.get(vk):
-                                    item["verdict"] = str(meta[vk])
-                                    break
-        except Exception:
-            pass
-    try:
-        ev = conn.execute("SELECT id, kind, COALESCE(payload, '') AS payload FROM task_events WHERE task_id = ? AND kind IN ('blocked', 'unblocked', 'gave_up') ORDER BY id DESC LIMIT 1", (r["id"],)).fetchone()
-        if ev:
-            ev_kind = (ev["kind"] or "").strip().lower()
-            eff_status = (item.get("status") or "").strip().lower()
-            if ev_kind == "gave_up" and eff_status == "blocked":
-                item["status"] = "gave_up"
-                eff_status = "gave_up"
-            if ev_kind in ("blocked", "gave_up") and eff_status in ("blocked", "gave_up"):
-                if ev["payload"]:
-                    item["block_payload"] = ev["payload"]
-                if ev["id"] is not None:
-                    item["block_event_id"] = int(ev["id"])
-    except Exception:
-        pass
-    out.append(item)
-print(json.dumps(out))
-`
+	// kanbanCardsPath is the session-kv endpoint the card wait polls
+	// (agents/platform/scripts/kanban_session_cards.py). The bridge used to
+	// run that query itself, as a Python script against kanban.db on the
+	// shared volume; the agent container, which owns the board, reads it now,
+	// so the bridge image carries no interpreter and opens no database.
+	kanbanCardsPath = "/v1/kanban/session-cards"
+	// kanbanCardsMaxBytes bounds one answer read. Cards carry their whole
+	// reports, so the bound is far above any board's and only stops a
+	// response that never ends.
+	kanbanCardsMaxBytes = 64 << 20
 )
 
 var (
-	kanbanNow = time.Now
+	// errKanbanNoBoard is a poll's answer when there is no board to wait on:
+	// the agent has not created kanban.db yet, or the bridge has no session
+	// store to ask. A wait that starts on it ends at once with the turn's
+	// own text.
+	errKanbanNoBoard = errors.New("no kanban board to read")
+	// errKanbanNoStore is errKanbanNoBoard for a bridge with no session
+	// store to ask (no URL, or no bearer): the board may well exist, and
+	// the bridge cannot read it. Logged once, since no turn says so.
+	errKanbanNoStore = fmt.Errorf("%w: the bridge has no session-kv URL or key", errKanbanNoBoard)
+	// errKanbanReadUnsupported is a poll's answer from an agent container
+	// that predates kanbanCardsPath: a bridge rolled ahead of the agent
+	// image. No later poll can do better, so the wait ends without counting
+	// kanbanMaxQueryFailures out.
+	errKanbanReadUnsupported = errors.New("the agent container's session store does not serve " + kanbanCardsPath)
+
+	// kanbanCardsReader reads one poll. A variable so a test reads a fixture
+	// board through the shipped query without a session-kv server.
+	kanbanCardsReader = (*Bridge).readSessionKanbanCards
+	// kanbanPollEvery is how often the card wait polls. A variable so a test
+	// of the wait's failure accounting runs its polls in milliseconds.
+	kanbanPollEvery = kanbanPollInterval
+	kanbanNow       = time.Now
 )
 
 type kanbanTracker struct {
@@ -174,6 +106,19 @@ type kanbanCardRow struct {
 	Err             string `json:"err"`
 	BlockPayload    string `json:"block_payload"`
 	BlockEventID    int64  `json:"block_event_id,omitempty"`
+}
+
+// kanbanCardsRequest and kanbanCardsAnswer are kanbanCardsPath's bodies.
+type kanbanCardsRequest struct {
+	SessionID string   `json:"session_id"`
+	Since     int64    `json:"since"`
+	Tracked   []string `json:"tracked,omitempty"`
+}
+
+type kanbanCardsAnswer struct {
+	// Board is false while the agent has no kanban.db yet.
+	Board bool            `json:"board"`
+	Cards []kanbanCardRow `json:"cards"`
 }
 
 type consoleSessionMeta struct {
@@ -593,35 +538,6 @@ func hasQueuedSteer(run *taskRun) bool {
 	return run.state == stateRunning && len(run.steers) > 0
 }
 
-func (b *Bridge) resolveKanbanDBPath() string {
-	return resolveKanbanDBPath()
-}
-
-func resolveKanbanDBPath() string {
-	for _, envKey := range []string{hermesKanbanDBEnv, hermesHomeEnv, platformAgentHomeEnv} {
-		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
-			p := v
-			if envKey != hermesKanbanDBEnv {
-				p = filepath.Join(v, kanbanDBFilename)
-			}
-			if info, err := os.Stat(p); err == nil && !info.IsDir() { // #nosec G703 -- the agent's own home from HERMES_KANBAN_DB, HERMES_HOME or PLATFORM_AGENT_HOME, set by the operator
-				return p
-			}
-		}
-	}
-	if info, err := os.Stat(defaultKanbanDBPath); err == nil && !info.IsDir() {
-		return defaultKanbanDBPath
-	}
-	return ""
-}
-
-func resolvePythonBin() string {
-	if info, err := os.Stat(hermesVenvPythonPath); err == nil && !info.IsDir() {
-		return hermesVenvPythonPath
-	}
-	return defaultPythonBin
-}
-
 func isKanbanStatusBlocked(status string) bool {
 	return strings.EqualFold(strings.TrimSpace(status), kanbanStatusBlocked)
 }
@@ -792,28 +708,146 @@ func formatKanbanCardOutput(c kanbanCardRow) string {
 	return strings.TrimSpace(c.Err)
 }
 
-func querySessionKanbanCards(ctx context.Context, pythonBin, dbPath, sessionID string, sinceUnix int64, trackedIDs []string) ([]kanbanCardRow, error) {
+// readSessionKanbanCards is one poll of the card wait: the cards sessionID
+// filed or touched since sinceUnix, and the tracked ones whatever their age,
+// asked of the session-kv server in the agent container under the bearer the
+// bridge's other session-kv calls carry. One attempt, bounded by
+// kanbanQueryTimeout: the wait polls again a second later, and a retry here
+// would hold the wait's own checks (a queued follow-up, a shutdown) behind it.
+func (b *Bridge) readSessionKanbanCards(ctx context.Context, sessionID string, sinceUnix int64, trackedIDs []string) ([]kanbanCardRow, error) {
+	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
+		// The read of kanban.db this replaced needed no key, so a sidecar
+		// declared without one waited on its cards and now does not. No
+		// turn fails for it, so say it once, at a level that is read.
+		b.kanbanNoStoreLogged.Do(func() {
+			b.cfg.Logger.Error("the card wait is off: the bridge has no session-kv URL or key to read the kanban board with, so a console, MCP or A2A-door turn ends with its own text without waiting on the cards it filed. Set "+RouteKeyEnv+" on the bridge to the agent container's, and leave BRIDGE_ROUTE_URL at the session-kv listener",
+				"key_env", RouteKeyEnv, "url", b.cfg.RouteURL, "default_url", DefaultRouteURL)
+		})
+		return nil, errKanbanNoStore
+	}
+	body, err := json.Marshal(kanbanCardsRequest{SessionID: sessionID, Since: sinceUnix, Tracked: trackedIDs})
+	if err != nil {
+		return nil, err
+	}
 	qCtx, cancel := context.WithTimeout(ctx, kanbanQueryTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(qCtx, pythonBin, "-c", kanbanDBPyScript, "poll", dbPath, sessionID, strconv.FormatInt(sinceUnix, 10), strings.Join(trackedIDs, ",")) // #nosec G204 -- pythonBin is the resolved interpreter and the rest is argv, not a shell line
-	out, err := cmd.Output()
+	req, err := http.NewRequestWithContext(qCtx, http.MethodPost, strings.TrimRight(b.cfg.RouteURL, "/")+kanbanCardsPath, bytes.NewReader(body))
 	if err != nil {
-		// The script's traceback names the cause (a corrupt file, a schema
-		// change, no sqlite3 module); the exit status alone does not.
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return nil, fmt.Errorf("%w: %s", err, tail(strings.TrimSpace(string(exitErr.Stderr)), apiBodyTailBytes))
-		}
 		return nil, err
 	}
-	var rows []kanbanCardRow
-	if err := json.Unmarshal(out, &rows); err != nil {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+b.cfg.RouteKey)
+	resp, err := b.routeClient.Do(req)
+	if err != nil {
 		return nil, err
 	}
-	return rows, nil
+	defer resp.Body.Close()
+	if b.storeDown.Swap(false) {
+		b.cfg.Logger.Info("the session store is answering again")
+	}
+	switch {
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
+		return nil, errKanbanReadUnsupported
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		// The server's detail names the cause (a corrupt file, a schema
+		// change); the status alone does not.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, apiBodyTailBytes))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, kanbanCardsMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > kanbanCardsMaxBytes {
+		return nil, fmt.Errorf("the session's cards are over %d bytes", kanbanCardsMaxBytes)
+	}
+	var answer kanbanCardsAnswer
+	if err := json.Unmarshal(raw, &answer); err != nil {
+		return nil, err
+	}
+	if !answer.Board {
+		return nil, errKanbanNoBoard
+	}
+	return answer.Cards, nil
 }
 
-func (b *Bridge) waitForKanbanCards(run *taskRun, taskCtx context.Context, act *activityState, sessionID string, turnStartUnix int64, turn int, ackText string) (string, bool) {
+// refusedPoll is what the card wait does with a poll the session store
+// refused (refusedStorePoll).
+type refusedPoll int
+
+const (
+	// refusedEndsWait: nothing to wait for, or no way to know; the turn ends
+	// with its own text now.
+	refusedEndsWait refusedPoll = iota
+	// refusedTolerated: the agent container is restarting; the poll is not
+	// a failed read and the wait goes on.
+	refusedTolerated
+	// refusedCounted: a failed read like any other, against
+	// kanbanMaxQueryFailures.
+	refusedCounted
+)
+
+// refusedStorePoll decides a poll the session store refused, by the two
+// facts that tell the cases apart.
+//
+// Whether the turn filed cards (filed). A turn that filed none has nothing
+// on the board to wait for, and the read of kanban.db this poll replaced
+// would have found none and returned at once: it ends now, whatever the
+// store's state, rather than hold a finished answer on a store that cannot
+// tell it so.
+//
+// Whether the API server refuses too, storeDo's test for the same question
+// (apiServerRefusing). Both refusing is the agent container restarting: the
+// store is coming back, and the cards' workers with it, so the refusals are
+// tolerated for Config.CardWaitStoreRestart from the first in a row (since),
+// and counted after it. The store refusing alone is its process gone while
+// the container runs on: nothing restarts it, so no window is given. It is
+// marked down on the bridge (storeDown, which storeDo reads and sets too),
+// logged once at that change and not per turn, and the refusals are counted:
+// a turn that filed cards gets kanbanMaxQueryFailures polls, half a minute,
+// for the store to answer again, then ends with its own text and its cards
+// still marked pending.
+func (b *Bridge) refusedStorePoll(since *time.Time, filed bool) refusedPoll {
+	restarting := b.apiServerRefusing()
+	if restarting {
+		// As storeDo: a store marked down whose container is now restarting
+		// is coming back, not dead.
+		b.storeDown.Store(false)
+	} else if !b.storeDown.Swap(true) {
+		b.cfg.Logger.Warn("the session store refuses connections while the agent's API server answers: its process is gone and the container is not restarting. Card waits end early and other session-store requests try once, until it answers again")
+	}
+	if !filed {
+		return refusedEndsWait
+	}
+	if restarting && b.storeRestartTolerated(since) {
+		return refusedTolerated
+	}
+	return refusedCounted
+}
+
+// storeRestartTolerated reports whether a refused poll is still inside the
+// window a restarting agent container is given (Config.CardWaitStoreRestart,
+// from the first refusal in a row, which it records in since), logging the
+// first. Past the window the refusals count against kanbanMaxQueryFailures
+// like any other failed poll, and the turn then ends with its own text.
+func (b *Bridge) storeRestartTolerated(since *time.Time) bool {
+	if since.IsZero() {
+		*since = time.Now()
+		b.cfg.Logger.Info("the session store refuses connections and so does the agent's API server: the agent container is restarting. Still waiting on the turn's cards",
+			"window", b.cfg.CardWaitStoreRestart)
+	}
+	return time.Since(*since) < b.cfg.CardWaitStoreRestart
+}
+
+// waitForKanbanCards holds a console, MCP or A2A door turn's answer, or a
+// session's single delegated child's (#8909), while the
+// session's cards run, and returns the answer to send. settled says a board
+// read found none of the session's cards left running: every card the wait
+// saw settled, or there was none to see. A wait that ended any other way (no
+// board, an unreadable or refusing store, a queued follow-up, a shutdown, the
+// deadline) leaves settled false, whatever cardsFiled reads. false for ok
+// means the task is final.
+func (b *Bridge) waitForKanbanCards(run *taskRun, taskCtx context.Context, act *activityState, sessionID string, turnStartUnix int64, turn int, ackText string) (text string, settled bool, ok bool) {
 	var trackedIDs []string
 	turnFiledCards := act != nil && act.cardsFiled.Load()
 	b.beginKanbanWait(sessionID)
@@ -833,16 +867,17 @@ func (b *Bridge) waitForKanbanCards(run *taskRun, taskCtx context.Context, act *
 		b.endKanbanWait(sessionID)
 	}()
 
-	dbPath := b.resolveKanbanDBPath()
-	if dbPath == "" {
-		return ackText, true
+	// The first poll, made before the wait holds anything: with no board to
+	// read there are no cards, and the turn ends with its own text.
+	cards, err := kanbanCardsReader(b, taskCtx, sessionID, turnStartUnix, trackedIDs)
+	if errors.Is(err, errKanbanNoBoard) {
+		return ackText, false, true
 	}
-	pythonBin := resolvePythonBin()
 
 	run.mu.Lock()
 	if run.state != stateRunning {
 		run.mu.Unlock()
-		return "", false
+		return "", false, false
 	}
 	// The turn's answer is finished and stays held while its cards run, so a
 	// shutdown leaves the run to this worker (shutdownTasks), which sees
@@ -877,7 +912,11 @@ func (b *Bridge) waitForKanbanCards(run *taskRun, taskCtx context.Context, act *
 	sawUnsettled := false
 	emptyPolls := 0
 	queryFailures := 0
-	ticker := time.NewTicker(kanbanPollInterval)
+	// refusedSince is when the session store began refusing connections, zero
+	// while it answers.
+	var refusedSince time.Time
+	firstPoll := true
+	ticker := time.NewTicker(kanbanPollEvery)
 	defer ticker.Stop()
 
 poll:
@@ -885,7 +924,19 @@ poll:
 		if act != nil && act.cardsFiled.Load() {
 			turnFiledCards = true
 		}
-		cards, err := querySessionKanbanCards(taskCtx, pythonBin, dbPath, sessionID, turnStartUnix, trackedIDs)
+		if !firstPoll {
+			cards, err = kanbanCardsReader(b, taskCtx, sessionID, turnStartUnix, trackedIDs)
+		}
+		firstPoll = false
+		// A poll the store refused, while the task is still wanted, is
+		// decided once here (refusedStorePoll) and acted on below.
+		refused := errors.Is(err, syscall.ECONNREFUSED) && taskCtx.Err() == nil
+		var onRefused refusedPoll
+		if refused {
+			onRefused = b.refusedStorePoll(&refusedSince, filedCards())
+		} else {
+			refusedSince = time.Time{}
+		}
 		if err == nil {
 			queryFailures = 0
 			var relevant []kanbanCardRow
@@ -904,6 +955,7 @@ poll:
 			}
 			if len(relevant) == 0 {
 				if act == nil || !act.cardsFiled.Load() {
+					settled = true
 					break
 				}
 				emptyPolls++
@@ -944,6 +996,7 @@ poll:
 				}
 
 				if settledCount == totalCount {
+					settled = true
 					var parts []string
 					for _, c := range relevant {
 						b.markKanbanCardDeliveredForStatus(c.ID, c.Status, c.BlockEventID)
@@ -979,7 +1032,7 @@ poll:
 							// synthesis did not finish); a cancel ends canceled.
 							if taskCtx.Err() != nil && run.canceled.Load() {
 								endCanceled(taskCtx.Err())
-								return "", false
+								return "", false, false
 							}
 							if trimmedAck := strings.TrimSpace(ackText); trimmedAck != "" && !isSilentAnswer(trimmedAck) {
 								if trimmedReport := strings.TrimSpace(cardReport); trimmedReport != "" {
@@ -997,7 +1050,7 @@ poll:
 							}
 							if taskCtx.Err() != nil && run.canceled.Load() {
 								endCanceled(taskCtx.Err())
-								return "", false
+								return "", false, false
 							}
 						}
 					} else if act != nil {
@@ -1011,7 +1064,24 @@ poll:
 				break
 			}
 			endCanceled(taskCtx.Err())
-			return "", false
+			return "", false, false
+		} else if errors.Is(err, errKanbanNoBoard) {
+			// No board, learned on a later poll because the first one failed:
+			// the same answer as on the first, and as ordinary. Nothing to
+			// wait on, nothing to log.
+			break
+		} else if errors.Is(err, errKanbanReadUnsupported) {
+			b.cfg.Logger.Error("the agent container is older than this bridge and cannot answer the card wait; the turn ends without waiting on its cards. Upgrade the agent image to the bridge's release",
+				"task", run.origin.TaskID, "err", err)
+			break
+		} else if refused && onRefused == refusedEndsWait {
+			break
+		} else if refused && onRefused == refusedTolerated {
+			// The agent container is restarting, and the session store with
+			// it. The cards' workers restart with that container, so the
+			// wait goes on, for as long as that container is allowed to take
+			// to start (Config.CardWaitStoreRestart): the read of kanban.db
+			// this replaced went on through a restart of any length.
 		} else {
 			queryFailures++
 			if queryFailures == 1 {
@@ -1042,7 +1112,7 @@ poll:
 				break poll
 			}
 			endCanceled(taskCtx.Err())
-			return "", false
+			return "", false, false
 		case <-ticker.C:
 		}
 	}
@@ -1050,10 +1120,10 @@ poll:
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	if run.state != stateRunning {
-		return "", false
+		return "", false, false
 	}
 	run.answerHeld = true
-	return ackText, true
+	return ackText, settled, true
 }
 
 // cardSynthesisRuns reports whether synthesizeCardAnswer will run a

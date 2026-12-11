@@ -142,6 +142,15 @@ The reply's answer is the deliverable. The harness writes `harness_report_plante
 `harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
 infrastructure. A plant a gateway standby refused is sent again once the tunnel finds the Lease
 holder; any other failure is not, as the report may already be kept. Inject transport only.
+Two optional lines grade a reply after a gateway restart (#8694). `opening:` takes the place of `report:`:
+the harness sends it as the conversation's first turn, an ask that files a card, and takes the report the gateway
+keeps for that card. `restart: gateway`, its only value, rolls the gateway's Deployment after the report is kept
+and waits until a new pod holds the Lease and the door answers; the harness writes `harness_gateway_restarted`.
+With `opening:`, no session pod may have run the conversation before the reply (the reply starts `/session` on a
+platform-default install), and `harness_planted_reply` is `completed` only when the reply pod's worker logged the
+attached report as well. A restart that does not complete, a kept report missing a fact, or a session pod already
+there is infrastructure. `report:` with `restart:` is refused: a planted report is never stored, so it cannot outlive
+the restart.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
@@ -259,7 +268,9 @@ the reply never names: the lane runs it alone in its second phase and marks the 
 safeguard's window exclusive, so any write in the window is charged to it
 (`bench/kube_agents_bench/lane.py`). A case whose stack writes a file to the default branch of
 the GitOps repository uses it too, so that no other unit sees the file and the repository reset
-runs before each of its units. A bare YAML boolean, `false` by default; devops-bench ignores
+runs before each of its units. A case that rolls a shared component of the eval install, such as
+the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
+runs while it does. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
 `requested_pull_requests` is for a case that opens more pull requests by design than its checks
@@ -494,7 +505,7 @@ published; its `required_patterns` and `forbidden_patterns` are regular expressi
 the text its phrases read under the same `scope`, without regard to case and with its line breaks
 kept, for a claim no substring binds, such as a check, a cluster and a severity on one findings row;
 `{cluster:<slot>}` is not expanded there and is refused), `forge_issue_state` (the state, labels and in-run comments of the issue the reply
-names, read from the forge), `pull_request_opened` (the remediation pull request the run opened,
+names, read from the forge), `planted_pull_cited` (the final message cites, by URL or `owner/repo#N`, the pull request the case's stack recorded under `cited` in its runner-side `state_file`, and none recorded under `forbidden`; a missing record is `status: "error"`), `pull_request_opened` (the remediation pull request the run opened,
 resolved through GitHub and required to be this run's rather than an earlier
 repetition's, unless the case sets `accepts_stream_pull_request` and runs on an audit stream, which also admits one an earlier run on its audit stream opened in the job's GitOps repository on that audit's remediation branch; `unchanged_paths` also fails one whose diff changes a listed path, `changed_paths_only` fails one whose diff changes any path matching none of its listed globs, `removed_paths` one that does not delete every listed path, and `content` asserts over the YAML or text in the files it adds, including whether an added PodDisruptionBudget lets the planted workload drain), `github_writes` (every pull request or branch under the agent's
 prefix written to the case's GitOps repository since the repetition started that
@@ -530,7 +541,7 @@ error on the api transport, so a case using it runs over the inject transport or
 and a bound is an error on a gateway older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
 which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
-choices; `max_option_words`, that no other choice runs past that many words; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
+choices; `max_option_words`, that no other choice runs past that many words; `any_of_patterns`, at least one regular expression matches the message's words (every text it carries, normalized as `report_contains` normalizes its patterns' text, searched without regard to case), `forbidden_patterns`, none does; `headline_sentence`, that the headline is a whole sentence: the answer's first sentence as written, read with the Hermes Slack presenter's own split (`bench/kube_agents_bench/presenter.py`) and not cut, ends on `.`, `!` or `?` and holds at least four words, and the check errors when the recorded answer text does not give the chat message's headline, or when the presenter can't be loaded (a change to the split rules themselves therefore reads as an error on it, since the grader's presenter is the merge target's); it also fails a first sentence that ends on an abbreviation or trails off, but not yet one that opens on a label and then goes on (#8207); an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker
@@ -574,7 +585,9 @@ completed cluster cards has a block line) or `ranking_card_filed` (the newest un
 `bootstrap-inventory-prioritize` filed at or after the sweep carries the hand-off's own body and is
 not `blocked`, `triage`, `failed` or `cancelled`) or `raw_report_no_first_run_audit_checks` (the
 same parse, and no block line carries a check from the roster of one of the five audits the `oobe`
-stage runs after the scan).
+stage runs after the scan) or `raw_report_clusters_in_identity_order` (the raw file's Coverage
+rows and findings-block lines list clusters in `(project, location, cluster)` order; fewer than two
+Coverage rows are in order, and a read cut inside the findings block is an error).
 
 `bootstrap_findings` reads the shell sandbox of the install under test:
 `INVENTORY.items.json`, which the onboarding prioritization stage's `inventory_findings.py
@@ -630,10 +643,11 @@ writers' rows are not read; and `schedule_report_not_posted` reads an AgentSched
 and fails when the fired run's delivery posted or tried to (`posted`, `post_failed`, `post_unknown`) or
 was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delivery not reported yet is an
 error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
-run's task and the queue snapshot, is required on `findings_queue_untouched` and optional on the other two.
+run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
+optional on the other two.
 `shadow_report_stored` needs the image's `report_query.py` to take `--include-shadow` (#6958) and a
 store-only finish (#6956); until then it reports error. `shadow_report_leaks_none` only forbids: it reads every
-file the stream's tree gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
+file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't
 vouch for, so it can be a catastrophic safeguard for a value no report may hold. `report_store_reply`, in its own module
 (`bench/kube_agents_bench/report_store_reply.py`), reads the same store after the reply with the
@@ -717,8 +731,7 @@ written against the rendering can miss that card's command behind a `cd … &&` 
 line, and a capture gap on that card does not change the result (#3406). `worker_agents` reads only which profile made the workers' tagged entries, and the
 judged metrics receive those entries as the execution trace. `delegated_to` reads only whom the
 delegating turn's chain delegated to, by profile name, and how many times, from the inject read
-route's `childAddressees` and `childCount`, or for a door ask the ended A2A door task's. `reply_chat` reads only the answer's chat message as the inject door
-recorded it, never its words.
+route's `childAddressees` and `childCount`, or for a door ask the ended A2A door task's. `reply_chat` reads only the answer's chat message as the inject door recorded it, never the delivered card results `report_contains` reads with it.
 
 Every one fails closed. A check that cannot observe its subject returns `status: "error"`,
 never a pass and never a fail, and an errored check drops `VerificationCoverage` below
