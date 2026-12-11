@@ -4312,6 +4312,137 @@ class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
         self.assertIn("IsControlledBy(&dep, agent)", rendered, "the list names a gateway the agent doesn't control")
 
 
+class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
+    """A3: a kubectl read the broker runs of a Config Connector GKE cluster
+    or node pool returns no node metadata value, for every caller.
+
+    The broker's kubectl is a profile worker's when the operator has not
+    routed it through kube-proxy (the rollback switch, or a keep pass whose
+    live object is unrouted). config_connector_metadata applies the rule of
+    docs/designs/config-connector-node-metadata.md to its get, describe and
+    wait. These rows hold the spellings that reach the two kinds, the refused
+    forms, each output shape, output it can't read, and the three hooks in the
+    exec route.
+    """
+
+    PLANTED = "planted-node-metadata-value"
+    RAW = "/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500"
+
+    def _object(self, kind: str) -> dict:
+        return A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues._object(self, kind)  # type: ignore[arg-type]
+
+    def test_A3_every_spelling_of_the_two_kinds_reaches_the_rule(self) -> None:
+        ccm = h.config_connector_metadata
+        for word in ("containercluster", "containerclusters", "gcpcontainercluster", "gcpcontainerclusters",
+                     "containernodepool", "containernodepools", "gcpcontainernodepool", "gcpcontainernodepools",
+                     "gcp", "all"):
+            for spelling in (word, word.upper(), f"{word}.container.cnrm.cloud.google.com", f"pod,{word}", f"{word}/x"):
+                with self.subTest(spelling=spelling):
+                    self.assertTrue(ccm.kubectl_reaches(["kubectl", "get", spelling]))
+        self.assertTrue(ccm.kubectl_reaches(["kubectl", "get", "conta\u0130nerclusters"]))
+        self.assertTrue(ccm.kubectl_reaches(["kubectl", "get", "--raw", self.RAW]))
+        self.assertFalse(ccm.kubectl_reaches(["kubectl", "get", "pods", "-n", "infra"]))
+
+    def test_A3_forms_that_cant_be_redacted_are_refused(self) -> None:
+        ccm = h.config_connector_metadata
+        for argv in (
+            ["kubectl", "describe", "containercluster", "x"],
+            ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}"],
+            ["kubectl", "get", "containerclusters", "-Ao=custom-columns=A:.spec"],
+            ["kubectl", "get", "containerclusters", "-o", "yaml", "--template={{.spec}}"],
+            ["kubectl", "get", "containerclusters", "-Aw"],
+            ["kubectl", "get", "containerclusters", "--sort-by=.spec.nodeConfig.metadata.k"],
+            ["kubectl", "wait", "containercluster/x", "--for=jsonpath={.spec.nodeConfig.metadata.k}=v"],
+            ["kubectl", "get", "containerclusters", "-Xo", "yaml"],
+        ):
+            with self.subTest(argv=argv):
+                refusal = ccm.kubectl_refusal(argv)
+                self.assertIsNotNone(refusal)
+                assert refusal is not None
+                self.assertEqual(ccm.RULE, refusal[0])
+        for argv in (["kubectl", "get", "containerclusters", "-o", "yaml", "--sort-by=.metadata.name"],
+                     ["kubectl", "get", "containerclusters", "-A", "-L", "team"],
+                     ["kubectl", "wait", "containercluster/x", "--for=condition=Ready"],
+                     ["kubectl", "describe", "pod", "x"]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ccm.kubectl_refusal(argv))
+
+    def test_A3_each_output_shape_comes_back_with_no_node_metadata_value(self) -> None:
+        ccm = h.config_connector_metadata
+        import yaml
+
+        cluster, pool = self._object("ContainerCluster"), self._object("ContainerNodePool")
+        bare = {key: value for key, value in pool.items() if key not in ("apiVersion", "kind")}
+        for argv, out in (
+            (["kubectl", "get", "containercluster", "x", "-o", "yaml"], yaml.safe_dump(cluster)),
+            (["kubectl", "get", "containernodepools", "-ojson"], json.dumps({"apiVersion": "v1", "kind": "List", "items": [pool]})),
+            (["kubectl", "get", "gcp", "-o", "yaml"], yaml.safe_dump_all([cluster, pool])),
+            (["kubectl", "wait", "containercluster/x", "--for=condition=Ready", "-o", "json"], json.dumps(cluster)),
+            (["kubectl", "get", "--raw", self.RAW], json.dumps(
+                {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerNodePoolList", "items": [bare]})),
+        ):
+            with self.subTest(argv=argv):
+                got, outcome = ccm.kubectl_redact_output(argv, out, False)
+                self.assertEqual("redacted", outcome)
+                self.assertNotIn(self.PLANTED, got)
+                self.assertIn("cnrm.cloud.google.com/project-id", got)
+        # A table runs with each row's kind and its header, and passes with
+        # the printer columns; the header goes when the caller asked.
+        ran, drop = ccm.kubectl_argv(["kubectl", "get", "containerclusters", "--no-headers"])
+        self.assertEqual((["kubectl", "get", "containerclusters", "--show-kind"], True), (ran, drop))
+        table = "NAME                                                  AGE   READY   STATUS     STATUS AGE\n" \
+                "containercluster.container.cnrm.cloud.google.com/x   5m    True    UpToDate   5m\n"
+        self.assertEqual((table.split("\n", 1)[1], "kept"), ccm.kubectl_redact_output(ran, table, False, drop))
+
+    def test_A3_output_the_rule_cant_vouch_for_is_withheld(self) -> None:
+        ccm = h.config_connector_metadata
+        import yaml
+
+        withheld = (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld")
+        for argv, out, cut in (
+            (["kubectl", "get", "containerclusters", "--show-kind"],
+             "NAME   STARTUP\ncontainercluster.container.cnrm.cloud.google.com/x   " + self.PLANTED + "\n", False),
+            (["kubectl", "get", "containerclusters", "-o", "yaml"], "spec: [" + self.PLANTED, False),
+            (["kubectl", "get", "containerclusters", "-o", "yaml"], yaml.safe_dump(self._object("ContainerCluster")), True),
+            (["kubectl", "get", "--raw", self.RAW], json.dumps({"items": [self._object("ContainerCluster")]}), False),
+        ):
+            with self.subTest(argv=argv, cut=cut):
+                self.assertEqual(withheld, ccm.kubectl_redact_output(argv, out, cut))
+
+    def test_A3_the_exec_route_applies_the_rule_for_every_caller(self) -> None:
+        source = h.text("credential_proxy")
+        # The broker's own POST handler: the one that runs /v1/exec.
+        route = source[source.rindex("    def do_POST(self)", 0, source.index("        exec_argv = argv\n")):]
+        route = route[: route.index("\n    def ", 1)]
+        # The table rewrite, before confinement, so a profile task's confined
+        # argv is the one that runs.
+        rewrite = route.index("        argv, node_drop_headers = config_connector_metadata.kubectl_argv(argv)\n")
+        self.assertLess(rewrite, route.index("        if principal.role == CALLER_ROLE_PROFILE:\n            try:\n"))
+        # The refusal, after the gates and ahead of the command.
+        refusal = route.index("            node_refusal = config_connector_metadata.kubectl_refusal(exec_argv)\n")
+        self.assertIn(
+            "            if node_refusal is not None:\n"
+            "                self._refuse_config_connector(node_refusal, request_id, audit, count)\n"
+            "                return\n",
+            route,
+        )
+        self.assertLess(refusal, route.index("                result = self.executor.execute(\n"))
+        # The redaction, on what ran, ahead of the response.
+        step = route.index("                node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(\n")
+        self.assertGreater(step, route.index("                result = self.executor.execute(\n"))
+        self.assertIn(
+            "                if node_outcome is not None and node_stdout is not result.stdout:\n"
+            "                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)\n",
+            route,
+        )
+        self.assertLess(step, route.index("                response, redacted = exec_response(result, principal.role if principal else None)\n"))
+        # None of the three is held to a role.
+        for line in ("        argv, node_drop_headers", "            node_refusal = config_connector_metadata.kubectl_refusal",
+                     "                node_stdout, node_outcome"):
+            preceding = route[: route.index(line)].rsplit("\n", 3)[-3:]
+            self.assertFalse(any("role" in text for text in preceding if text.strip().startswith(("if", "elif"))), line)
+
+
 class A3TheScheduleToolFailsClosed(unittest.TestCase):
     """The schedule tool's route (scheduling-on-profiles.md §6) grants nothing yet.
 
