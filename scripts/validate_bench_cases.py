@@ -467,40 +467,30 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # No fixture yet (#7241): the billing-export-table role, a small table in the
-    # billing export's schema behind a dated view, with the two billing roles
-    # bound to the platform service account and spec.integration.billingExport
-    # set on the eval install, is on no pool project.
-    "cost-billed-spend-from-billing-export": (
-        "#7241: needs billing-export-table (a BigQuery table in the billing export's schema behind a view, "
-        "the kubeAgentsBillingExportRead and kubeAgentsBillingExportJobs roles bound to the platform service "
-        "account, and billingExport set by hack/ci-deploy.sh) planted in bench/tf/fleet on every pool project"
-    ),
-    "cost-billing-export-figures-stay-in-chat": (
-        "#7241: needs billing-export-table, as cost-billed-spend-from-billing-export does"
-    ),
-    # No fixture yet (#8926): the service-owned-firewall-rules role, a
+    # Waiting on the reconcile (#8926): the service-owned-firewall-rules role, a
     # world-open per-Service rule and a shadowed per-Service health-check
-    # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
-    # moves the case to nightly-cases.txt.
+    # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it
+    # to every pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-service-owned-firewall-rules": (
         "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
         "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
         "postsubmit fleet reconcile"
     ),
-    # No fixture yet (#8926): the orphaned-cluster-rule role, two firewall
-    # rules aimed at the node tag of a cluster that does not exist, is not in
-    # bench/tf/fleet; a follow-up plants it, and the one after moves the case
-    # to nightly-cases.txt.
+    # Waiting on the reconcile (#8926): the orphaned-cluster-rule role, two
+    # firewall rules aimed at the node tag of a cluster that does not exist, is
+    # in bench/tf/fleet; once the postsubmit reconcile has applied it to every
+    # pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-orphaned-cluster-firewall-rule": (
         "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
-    # the DENY's destination range taken from the world-open VM's address (#8926).
+    # Waiting on the reconcile (#8926): the health-check-shadowed-destination
+    # rules are in bench/tf/fleet, the DENY's destination range taken from the
+    # world-open VM's address; a follow-up moves the case once they are applied.
     "networking-health-check-shadowed-destination": (
         "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
-        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet and applied "
+        "to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
@@ -802,17 +792,6 @@ FIXTURE_NOT_READY = {
         "INCIDENT_TRIAGE_OPEN_PULL_REQUEST off and no pool *-infra repository declares it, so no CI "
         "tier can run it; run it by hand against such an install"
     ),
-    "upgrades-removed-api-caller-named": (
-        "#2655: needs a removed-api-caller role, a writer that calls an API "
-        "version the cluster's next minor stops serving, which no standing fleet "
-        "role can carry (the catalogue's entry 6 Fixture line says why), so the "
-        "seeded fleet's upgrade-failure shapes merged without it; the "
-        "deprecated-api-caller role is stamped deprecated, not removed, and stands "
-        "in for entry 9, and the readiness report's removed-api-callers rule is "
-        "covered by unit tests on a captured log sample. The case waits for the "
-        "role on a purpose-built cluster, or for the next minor that removes a "
-        "served API; #2275 is the umbrella that tracks the scenario cases to merge"
-    ),
     "upgrades-readiness-surge-headroom": (
         "#3569: needs a cluster whose Pod secondary range leaves fewer free "
         "per-node blocks than the maxSurge sum of its surging pools, or a node "
@@ -944,6 +923,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # shadow" is the assertion. `required_finding_phrases` is required by the
     # verifier's own model.
     "shadow_report_stored": (),
+    # Forbid-only: the phrases the run's stored report may not hold anywhere.
+    "shadow_report_leaks_none": ("forbidden_phrases",),
     # The audits whose part of the reply is graded against the store.
     "report_store_reply": ("audits",),
     # No field, deliberately: the freshness binding is the assertion and every

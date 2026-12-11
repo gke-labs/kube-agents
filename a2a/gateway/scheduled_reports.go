@@ -127,6 +127,11 @@ const (
 	scheduledJobKeyFill = "_"
 	// scheduledSourceStore marks a report read from the report store.
 	scheduledSourceStore = "store"
+	// scheduledCauseNoStoredReport is a record's Cause, and its run's status
+	// reason, when the run's schedule stores its report (expectsStoredReport),
+	// the run completed, and the report store holds no report of that run's.
+	// It fits the AgentSchedule's run reason pattern.
+	scheduledCauseNoStoredReport = "no-stored-report"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a
 	// post started (lib.ScheduleReportOutcomeLost): the earlier attempt's
 	// error, if any, is not why this one's outcome is unknown.
@@ -150,6 +155,12 @@ type ScheduledReport struct {
 	// Source is where the report came from: "store", or empty for the
 	// run's result.
 	Source string `json:"source,omitempty"`
+	// Cause is why a run that completed is failed all the same:
+	// scheduledCauseNoStoredReport, or empty. The task's own terminal stays
+	// completed; the trigger status reply answers failed with Cause as its
+	// reason (handleTriggerStatus). A gateway from before the field ignores
+	// it.
+	Cause  string `json:"cause,omitempty"`
 	Status string `json:"status"`
 	// Where the post landed, once posted.
 	Platform string `json:"platform,omitempty"`
@@ -383,9 +394,23 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		// back untried (no time left) reads it again, and a retried post
 		// keeps the report its first post had. Anything short of this
 		// run's falls back.
-		if stored := g.storedReportFor(ctx, ref, logArgs); stored != nil {
+		//
+		// A run whose schedule stores its report (expectsStoredReport) and
+		// that the store definitely holds none of is recorded with
+		// scheduledCauseNoStoredReport: it ended without doing its job
+		// (#7966: a parent that answered in text without delegating or
+		// reporting). A failed store read is not an absence and records
+		// nothing. The cause is decided again on every read, so a try that
+		// went back untried and finds the report on its next drops it.
+		report.Cause = ""
+		stored, miss := g.storedReportFor(ctx, ref, logArgs)
+		switch {
+		case stored != nil:
 			report.Text, report.Silent, report.Chat, report.Source = truncateStoredReport(stored.Text), stored.Silent, stored.Card, scheduledSourceStore
 			report.Status = scheduledStatusFor(d, stored.Silent)
+		case miss != "" && g.expectsStoredReport(rec, ref):
+			report.Cause = scheduledCauseNoStoredReport
+			g.log.Warn("scheduled run ended without its report", append(logArgs, "cause", report.Cause, "why", miss)...)
 		}
 	}
 	var reporter homeReporter
@@ -633,20 +658,42 @@ func writeScheduledReport(ctx context.Context, kv jetstream.KeyValue, key string
 // as the run's delivery and delivery reason. The record's error text is
 // never returned.
 func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID string) (status, reason string, err error) {
+	v, err := g.scheduledReportView(ctx, jobKey, taskID)
+	if err != nil || v == nil {
+		return "", "", err
+	}
+	return v.Status, v.Reason, nil
+}
+
+// scheduledRunView is what a trigger status reply reads of a run's record:
+// its delivery status and reason token (scheduledReportStatus), and its
+// Cause.
+type scheduledRunView struct {
+	Status, Reason, Cause string
+	// Undecided is a record a try wrote before it read the store: posting,
+	// no attempt made and no post started, as a try that went back for
+	// want of time leaves it. Its Cause is not yet the run's.
+	Undecided bool
+}
+
+// scheduledReportView is the run's scheduledRunView, nil when no record
+// exists yet.
+func (g *Gateway) scheduledReportView(ctx context.Context, jobKey, taskID string) (*scheduledRunView, error) {
 	kv, err := g.client.KV(ctx, lib.ScheduledReportsBucket)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 	r, _, err := getScheduledReport(ctx, kv, scheduledReportKey(jobKey, taskID))
 	if err != nil || r == nil {
-		return "", "", err
+		return nil, err
 	}
 	if r.Status == scheduledPosting && !r.PostStartedAt.IsZero() && g.scheduleClock().Sub(r.PostStartedAt) >= scheduledStatusStale {
 		// A post that started and recorded no outcome in time: what a
 		// redelivery would record. The stored record is left as it is.
-		return scheduledPostUnknown, lib.ScheduleReportOutcomeLost, nil
+		return &scheduledRunView{Status: scheduledPostUnknown, Reason: lib.ScheduleReportOutcomeLost, Cause: r.Cause}, nil
 	}
-	return r.Status, r.replyReason(), nil
+	undecided := r.Status == scheduledPosting && r.Attempts == 0 && r.PostStartedAt.IsZero()
+	return &scheduledRunView{Status: r.Status, Reason: r.replyReason(), Cause: r.Cause, Undecided: undecided}, nil
 }
 
 // replyReason is the reason token a status reply carries for the record:
@@ -776,12 +823,50 @@ func scheduledRunTriggerName(ref TaskRef) string {
 	return ""
 }
 
-// scheduledRunStatus is the delivery status of rec's run taskID, "" when no
-// record exists yet, and its reason token (scheduledReportStatus): the
-// values a trigger status reply carries (the operator records them on the
-// AgentSchedule's recent runs).
-func (g *Gateway) scheduledRunStatus(ctx context.Context, rec *SessionRecord, taskID string) (status, reason string, err error) {
-	return g.scheduledReportStatus(ctx, scheduledRunJobKey(rec, taskID), taskID)
+// expectsStoredReport reports whether ref, a run on rec's schedule
+// conversation, is one whose schedule stores its report: a built-in run
+// (origin and stream recorded at submit) of an AgentSchedule the watch sees
+// as a built-in carrying the stored-report annotation
+// (scheduleView.StoredReportRequired). A user schedule never is, annotated
+// or not. When the watch is absent, unsynced, or no longer holds the
+// schedule, nothing is known and the answer is false: the run is handled as
+// before the annotation.
+func (g *Gateway) expectsStoredReport(rec *SessionRecord, ref TaskRef) bool {
+	if rec == nil || ref.TriggerOrigin != lib.TriggerOriginBuiltin || ref.TriggerStream == "" {
+		return false
+	}
+	if g.schedules == nil || !g.schedules.synced() {
+		return false
+	}
+	name, ok := scheduleNameOfConversation(rec.Key, g.cfg.Namespace)
+	if !ok {
+		return false
+	}
+	sched, ok := g.schedules.get(name)
+	return ok && sched.Builtin && sched.StoredReportRequired
+}
+
+// scheduleNameOfConversation is the AgentSchedule a schedule trigger's
+// conversation key names (triggerConversationKey), when it is one in
+// namespace.
+func scheduleNameOfConversation(key, namespace string) (string, bool) {
+	prefix := triggerConversationPrefix + lib.TriggerSourceSchedule + "/" + namespace + "/"
+	if namespace == "" || !strings.HasPrefix(key, prefix) {
+		return "", false
+	}
+	name := strings.TrimPrefix(key, prefix)
+	if name == "" || strings.Contains(name, "/") {
+		return "", false
+	}
+	return name, true
+}
+
+// scheduledRunStatus is rec's run taskID's record as a status reply reads it
+// (scheduledReportView), nil when no record exists yet: the delivery status
+// and reason token the operator records on the AgentSchedule's recent runs,
+// and the record's Cause.
+func (g *Gateway) scheduledRunStatus(ctx context.Context, rec *SessionRecord, taskID string) (*scheduledRunView, error) {
+	return g.scheduledReportView(ctx, scheduledRunJobKey(rec, taskID), taskID)
 }
 
 // homeChannel is the channel a home post goes to now, "" for none: the
