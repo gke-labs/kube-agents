@@ -208,14 +208,16 @@ Limits of the record:
   The approver's words
   ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
   "I'm happy to ratify the skill-name length cap that's already built."
-- Proposed on this decided row, for the approver's answer
+- Decided on this row by the approver, 2026-12-11
   ([#9028](https://github.com/gke-labs/kube-agents/issues/9028)): a failed `read_file` call's end
-  line also holds the path the call asked for and the failure's class. The path is the model's
-  text. The adapter drops its control characters, line and paragraph separators and format
-  characters, and cuts it to the 200-byte field budget. It writes the path for no successful read
-  and no other tool. The class is `missing`, `refused` or `other`, and the adapter writes `other`
-  for any other value, so that field holds no free text. A gate refusal that wraps no sentinel
-  error, such as core-agent's scope denial, is `other` until core-agent gives it one.
+  line also holds the path the call asked for and the failure's class. The path is bounded as the
+  skill's name is: the adapter writes it, cleaned, only when it lies under the persona's or the
+  workspace's directory (a relative path is read against the workspace), and writes `other` for
+  every other path and for one with a control, separator or format character in it. It cuts the
+  path to the 200-byte field budget, and writes it for no successful read and no other tool. The
+  class is `missing`, `refused` or `other`, and the adapter writes `other` for any other value, so
+  that field holds no free text. A gate refusal that wraps no sentinel error, such as
+  core-agent's scope denial, is `other` until core-agent gives it one.
 - The metric reads the skill's name from the arguments of the Hermes tool `skill_view` today.
   For a profile task it will read the skill's name field of the adapter's line. That reader
   change is part of this group.

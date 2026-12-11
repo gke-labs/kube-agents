@@ -640,8 +640,9 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg.TaskID = h.offer.TaskID
 	// A copy: this task's additions must not land in the worker's slice.
 	cfg.HarnessEnv = append([]string(nil), w.cfg.HarnessEnv...)
-	// A profile task's tool calls go on the worker's log (toollog.go).
-	cfg.ToolLines = &ToolLines{Skills: w.skills}
+	// A profile task's tool calls go on the worker's log (toollog.go). A
+	// failed read names its path only under the workspace or the persona.
+	cfg.ToolLines = &ToolLines{Skills: w.skills, PathRoots: []string{w.pw.Workdir, w.pw.PersonaDir}}
 	cfg.VerbatimResults = verbatimFor(h.offer.Kind, w.cfg.VerbatimResults)
 	h.done = make(chan turnOutcome, 1)
 	if h.taskCredential == "" {

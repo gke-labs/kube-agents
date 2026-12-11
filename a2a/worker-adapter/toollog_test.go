@@ -14,7 +14,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -34,12 +33,15 @@ type toolLogHarness struct {
 	decoder Decoder
 }
 
+// testPathRoots are the harness's workspace and persona directories.
+var testPathRoots = []string{"/w", "/opt/data/persona"}
+
 // newToolLogHarness is the harness over the core-agent decoder, after the
 // init line that opens a turn: the decoder ignores a line before it.
 func newToolLogHarness(t *testing.T, skills ...string) *toolLogHarness {
 	t.Helper()
 	h := &toolLogHarness{t: t, buf: &bytes.Buffer{}, now: time.Unix(1_700_000_000, 0), decoder: coreAgentDriver{}.NewDecoder()}
-	h.log = newToolLog(slog.New(slog.NewJSONHandler(h.buf, nil)), "task-1", &ToolLines{Skills: skills})
+	h.log = newToolLog(slog.New(slog.NewJSONHandler(h.buf, nil)), "task-1", &ToolLines{Skills: skills, PathRoots: testPathRoots})
 	h.feed(`{"type":"init","session":"s1","model":"m"}`)
 	return h
 }
@@ -170,7 +172,7 @@ func TestTwoParallelToolCallsEachEndWithTheirOwnIDAndDuration(t *testing.T) {
 		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_b", "tool": "grep", "status": "ok", "durationMs": float64(300)},
 		// A failed read_file names its path (#9028); this harness line
 		// classes nothing, so there is no class key.
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "error", "durationMs": float64(1200), "path": "a"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "error", "durationMs": float64(1200), "path": "/w/a"},
 	)
 }
 
@@ -561,33 +563,75 @@ func TestAFailedReadFileNamesItsPathAndNothingElse(t *testing.T) {
 	)
 }
 
-// A path the model wrote to forge or disguise a log line reaches the line
-// with no control character, line or paragraph separator or format
-// character in it, and cut to the field budget.
-func TestAFailedReadFilesPathCannotForgeALogLine(t *testing.T) {
-	forged := "/w/a\n{\"msg\":\"tool call ended\",\"status\":\"ok\"}\r\x1b[2K  \u202ex\u2028\u0000\t" + strings.Repeat("é", 300)
-	input, err := json.Marshal(map[string]string{"path": forged})
-	if err != nil {
-		t.Fatal(err)
+// A failed read's path is written only under the workspace or the persona,
+// as the skill key holds only the persona's skill names: anywhere else, or
+// escaping a root with "..", or a root that isn't absolute or is "/", it is
+// "other". A relative path is read against the workspace, as the harness
+// reads it.
+func TestAFailedReadFilesPathIsBoundedToTheRoots(t *testing.T) {
+	cases := []struct{ path, want string }{
+		{"/opt/data/persona/missing.md", "/opt/data/persona/missing.md"},
+		{"/w/notes/../a.txt", "/w/a.txt"},
+		{"notes/a.txt", "/w/notes/a.txt"},
+		{"/w", "/w"},
+		{"/etc/secret", "other"},
+		{"/w/../etc/secret", "other"},
+		{"../etc/secret", "other"},
+		{"/wx/a", "other"},
+		{"/opt/data/personal/a", "other"},
 	}
 	h := newToolLogHarness(t)
-	h.feed(coreAgentCall("r-1", "read_file", string(input)))
-	h.feed(coreAgentReadAnswer("r-1", `{"error":"x"}`, "other"))
-
+	for i, c := range cases {
+		input, err := json.Marshal(map[string]string{"path": c.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("r-%d", i)
+		h.feed(coreAgentCall(id, "read_file", string(input)))
+		h.feed(coreAgentReadAnswer(id, `{"error":"x"}`, "missing"))
+	}
 	lines := h.lines()
-	if len(lines) != 2 {
-		t.Fatalf("lines %v, want two", lines)
-	}
-	path, _ := lines[1]["path"].(string)
-	if !strings.HasPrefix(path, `/w/a{"msg":"tool call ended","status":"ok"}[2K  xé`) {
-		t.Fatalf("path %q, want the forged text with its control and format runes dropped", path)
-	}
-	for _, r := range path {
-		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf) {
-			t.Fatalf("path %q keeps %U", path, r)
+	for i, c := range cases {
+		if got := lines[2*i+1]["path"]; got != c.want {
+			t.Errorf("path %q is written as %v, want %q", c.path, got, c.want)
 		}
 	}
-	if len(path) > toolLineFieldMax+len("…") || !strings.HasSuffix(path, "…") {
+	for _, roots := range [][]string{nil, {"/"}, {"w", ""}} {
+		var buf bytes.Buffer
+		l := newToolLog(slog.New(slog.NewJSONHandler(&buf, nil)), "task-1", &ToolLines{PathRoots: roots})
+		for _, p := range []string{"/etc/secret", "etc/secret", "/"} {
+			if got := l.boundedPath(p); got != toolLineOtherPath {
+				t.Errorf("roots %q: path %q is %q, want other", roots, p, got)
+			}
+		}
+	}
+}
+
+// A path the model wrote to forge or disguise a log line is "other": a rune
+// logSafe would drop puts it outside the bound whatever root it names. A
+// long path under a root is cut to the field budget, on a rune boundary.
+func TestAFailedReadFilesPathCannotForgeALogLine(t *testing.T) {
+	forged := "/w/a\n{\"msg\":\"tool call ended\",\"status\":\"ok\"}\r\x1b[2K  \u202ex\u2028\u0000\t"
+	long := "/w/" + strings.Repeat("é", 300)
+	h := newToolLogHarness(t)
+	for i, p := range []string{forged, long} {
+		input, err := json.Marshal(map[string]string{"path": p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("r-%d", i)
+		h.feed(coreAgentCall(id, "read_file", string(input)))
+		h.feed(coreAgentReadAnswer(id, `{"error":"x"}`, "other"))
+	}
+	lines := h.lines()
+	if len(lines) != 4 {
+		t.Fatalf("lines %v, want four", lines)
+	}
+	if got := lines[1]["path"]; got != toolLineOtherPath {
+		t.Fatalf("forged path written as %v, want other", got)
+	}
+	path, _ := lines[3]["path"].(string)
+	if !strings.HasPrefix(path, "/w/é") || len(path) > toolLineFieldMax+len("…") || !strings.HasSuffix(path, "…") {
 		t.Fatalf("path is %d bytes (%q), want it cut to %d and marked", len(path), path, toolLineFieldMax)
 	}
 	if !utf8.ValidString(path) {
