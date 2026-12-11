@@ -92,6 +92,10 @@ type toolLog struct {
 	// workdir is what a relative path is read against: PathRoots' first, or
 	// "" when it isn't a usable root.
 	workdir string
+	// scrub is the task's answer scrub (adapter.scrub): the task's seen
+	// values and the shape rules. A path it changes holds a value it
+	// redacts and is written as other. Nil (a test's log) skips it.
+	scrub func(string) string
 	// open is the calls whose result is not in yet, by call id.
 	open map[string]openToolCall
 }
@@ -196,6 +200,13 @@ func (l *toolLog) boundedPath(path string) string {
 	// A leading "~" is the harness's home, which no root is: written as
 	// a workspace path it would name a file that was never read.
 	if logSafe(path) != path || strings.HasPrefix(path, "~") {
+		return toolLineOtherPath
+	}
+	// The roots bound where a path points, not what its text holds: a
+	// relative path is joined to the workdir whatever it says, so a
+	// credential handed to read_file as a path would pass the bound. The
+	// scrub runs on the raw text, before the join and Clean reshape it.
+	if l.scrub != nil && l.scrub(path) != path {
 		return toolLineOtherPath
 	}
 	if !filepath.IsAbs(path) {

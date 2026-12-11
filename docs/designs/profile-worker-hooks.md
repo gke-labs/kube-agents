@@ -215,8 +215,9 @@ Limits of the record:
   the adapter writes it, cleaned, only when it lies under the workspace, the rendered persona the
   harness reads (`/var/lib/agent-persona`, the paths the persona's text gives the model) or the
   persona's mount (a relative path is read against the workspace). It writes `other` for every
-  other path, for a `~` path (the harness's home), and for one with a control, separator or
-  format character in it. Under a root the path is the model's text, cut to the 200-byte field
+  other path, for a `~` path (the harness's home), for one with a control, separator or
+  format character in it, and for one the task's answer scrub would change (a seen value or a
+  credential shape in its text, checked before a relative path is joined). Under a root the path is the model's text, cut to the 200-byte field
   budget. It is written for no successful read and no other tool. The class is `missing`,
   `refused` or `other`, and the adapter writes `other` for any other value, so that field holds
   no free text. A gate refusal that wraps no sentinel error, such as core-agent's scope denial,

@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
@@ -688,6 +689,97 @@ func TestAProfileTasksToolLinesBoundPathsToTheWorkspaceAndPersona(t *testing.T) 
 	} {
 		if got := l.boundedPath(path); got != want {
 			t.Errorf("path %q is %q, want %q", path, got, want)
+		}
+	}
+}
+
+// The roots bound where a path points, not what its text says: a relative
+// path is joined to the workspace whatever it holds. So the path runs
+// through the task's scrub first, on its raw text, and one the scrub changes
+// is "other": a credential handed to read_file never reaches the line. A
+// plain relative path still passes.
+func TestAFailedReadFilesPathThatTheScrubChangesIsOther(t *testing.T) {
+	const v = "Zq8vR3mT1pXw7LkN2bYd" // a synthetic secret the task has seen
+	var seen answerscrub.Seen
+	seen.Add(v)
+	defer seen.Clear()
+	h := newToolLogHarness(t)
+	h.log.scrub = func(text string) string { return answerscrub.Scrub(text, &seen) }
+	cases := []struct{ path, want string }{
+		{"https://alice:" + v + "@example.test/repo.git", "other"},
+		{"password=" + v, "other"},
+		{"Authorization: Bearer " + v, "other"},
+		{"tmp/" + v, "other"},
+		{v, "other"},
+		{"/w/" + v + ".txt", "other"},
+		{"notes/a.txt", "/w/notes/a.txt"},
+		{"/opt/data/persona/missing.md", "/opt/data/persona/missing.md"},
+	}
+	for i, c := range cases {
+		input, err := json.Marshal(map[string]string{"path": c.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("r-%d", i)
+		h.feed(coreAgentCall(id, "read_file", string(input)))
+		h.feed(coreAgentReadAnswer(id, `{"error":"x"}`, "missing"))
+	}
+	lines := h.lines()
+	for i, c := range cases {
+		if got := lines[2*i+1]["path"]; got != c.want {
+			t.Errorf("path case %d is written as %v, want %q", i, got, c.want)
+		}
+	}
+	if strings.Contains(h.buf.String(), v) {
+		t.Fatal("the seen value reached the log")
+	}
+}
+
+// The task adapter hands its own scrub, seen values included, to the tool
+// log, so the bound above runs in a real task and not only in a test.
+func TestATaskAdaptersToolLogScrubsWithTheTasksSeenValues(t *testing.T) {
+	const v = "Zq8vR3mT1pXw7LkN2bYd"
+	a := newTaskAdapter(Config{Logger: slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), TaskID: "task-1",
+		ToolLines: &ToolLines{PathRoots: testPathRoots}}, &busConns{})
+	if a.tools == nil || a.tools.scrub == nil {
+		t.Fatal("the task's tool log has no scrub")
+	}
+	defer a.clearSeen()
+	if got := a.tools.boundedPath("notes/" + v); got != "/w/notes/"+v {
+		t.Fatalf("before the value is seen: %q", got)
+	}
+	a.seen.Add(v)
+	if got := a.tools.boundedPath("notes/" + v); got != toolLineOtherPath {
+		t.Fatalf("a path holding a seen value is %q, want other", got)
+	}
+}
+
+// Format characters and line or paragraph separators make a path "other",
+// as control characters do: each can hide or split what a reader sees.
+func TestAFailedReadFilesPathWithAFormatOrSeparatorRuneIsOther(t *testing.T) {
+	h := newToolLogHarness(t)
+	for _, p := range []string{"/w/a\u200bb", "/w/a\u202eb", "/w/a\ufeffb", "/w/a\u2028b", "/w/a\u2029b"} {
+		if got := h.log.boundedPath(p); got != toolLineOtherPath {
+			t.Errorf("path %q is %q, want other", p, got)
+		}
+	}
+}
+
+// Only a read_file call gets the path and class keys. Another tool's event
+// carrying a path or a class (a harness, or a process in the worker, can
+// say anything) gets neither.
+func TestOnlyAReadFileCallGetsThePathAndClassKeys(t *testing.T) {
+	h := newToolLogHarness(t)
+	at := h.now
+	h.log.started(Event{Kind: EventActivity, CallID: "b-1", Tool: "bash", ReadPath: "/w/a", At: at})
+	if kept := h.log.open["b-1"]; kept.path != "" {
+		t.Errorf("a bash call kept path %q", kept.path)
+	}
+	h.log.ended(Event{Kind: EventToolResult, CallID: "b-1", Tool: "bash", Failed: true, ErrorClass: "missing", At: at})
+	h.log.ended(Event{Kind: EventToolResult, CallID: "b-2", Tool: "bash", Failed: true, ErrorClass: "refused", At: at})
+	for _, l := range h.lines() {
+		if l["path"] != nil || l["errorClass"] != nil {
+			t.Errorf("a bash line carries a read key: %v", l)
 		}
 	}
 }
