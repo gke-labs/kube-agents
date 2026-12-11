@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go"
 )
 
 // statusEvents is an Events with the named conversations tokens watched.
@@ -318,5 +320,47 @@ func TestStatusEdgeCases(t *testing.T) {
 	got := b.statusNoticesLocked(&taskStepState{}, TaskRef{Addressee: "cluster", TaskID: "task-a"})
 	if len(got) != 1 || got[0] != "⏳ r" {
 		t.Fatalf("a step state with no conversation showed %q, want the task's own line", got)
+	}
+}
+
+// childLineFrame is the gateway's first frame of a delegated child's status
+// line (#9238): its task and profile, and no inReplyTo, since only a
+// top-level task's line names the turn that started it.
+func childLineFrame(msgID, taskID, text string) ConsoleOutFrame {
+	return ConsoleOutFrame{MessageID: msgID, Text: text, TaskID: taskID, Addressee: "cluster"}
+}
+
+// A delegated child's line, in the shape the gateway sends it, is learned
+// and shown on the turn's step named by its agent (#9238).
+func TestADelegatedChildsLineShowsNamedByItsAgent(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	st := &taskStepState{token: "tok", followedRefs: []TaskRef{{Addressee: "cluster", TaskID: "task-child"}}}
+	root := TaskRef{Addressee: "chat", TaskID: "task-root"}
+	put(e, "tok", childLineFrame("line-c", "task-child", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **waiting** — the cluster agent hasn't started on this yet", Edit: true})
+	got := b.statusNoticesLocked(st, root)
+	if len(got) != 1 || got[0] != "cluster: ⏳ **waiting** — the cluster agent hasn't started on this yet" {
+		t.Fatalf("step notices = %q, want the child's line named by its agent", got)
+	}
+	// The turn's own task isn't prefixed.
+	st2 := &taskStepState{token: "tok"}
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **queued** — again", Edit: true})
+	if got := b.statusNoticesLocked(st2, TaskRef{Addressee: "cluster", TaskID: "task-child"}); len(got) != 1 || got[0] != "⏳ **queued** — again" {
+		t.Fatalf("root notices = %q, want the line unprefixed", got)
+	}
+}
+
+// A child's line never sets the turn's task: noticedTask takes only a line
+// that names the turn's own frame (#9238).
+func TestAChildsLineNeverSetsTheTurnsTask(t *testing.T) {
+	w := &turnWatch{addressed: true, messageID: "mcp-turn", known: map[string]bool{}}
+	child := &nats.Msg{Data: mustJSON(t, childLineFrame("line-c", "task-child", "⏳ submitted…"))}
+	if ref, ok := w.noticedTask(child); ok {
+		t.Fatalf("a child's line was taken for the turn's task: %+v", ref)
+	}
+	own := &nats.Msg{Data: mustJSON(t, lineFrame("line-r", "task-root", "⏳ submitted…"))}
+	if ref, ok := w.noticedTask(own); !ok || ref.TaskID != "task-root" {
+		t.Fatalf("the turn's own line wasn't taken: %+v %v", ref, ok)
 	}
 }

@@ -2041,20 +2041,15 @@ func (b *NATSBus) WaitForTurn(ctx context.Context, w *turnWatch, root TaskRef, w
 	return out, nil
 }
 
-// WaitForTurnStep advances a streaming turn by one or more live steps (or waits
-// up to a short step window for the next step or task completion) and returns a
-// TurnStepOutcome suitable for FormatTurnCustomToolEnvelope.
 // statusNoticesLocked is what the gateway has written about the turn's
 // tasks (its root and the tasks it follows) since the last step showed it
 // (#9081): a task's status line, as an edit last rewrote it, when it opens
 // as the gateway's waiting and warning lines do (waitingLine), in the
-// gateway's own words, and each plain notice that names the task. Only a
-// top-level profile task's line names its task on the wire, so that is the
-// one line learned (Events.noteNoticeLocked); a delegated child's line
-// reaches the console as a plain frame and isn't tied to the child. The gateway shows those as edits of the line, and posts
-// some well after the turn was sent, so the send-time notices never carry
-// them. A line that says working or done repeats what the steps report and
-// is left out. Each is shown once; the caller holds st.mu.
+// gateway's own words (a followed task's prefixed with its agent), and each
+// plain notice that names the task. A profile task's line names its task on
+// the wire, a delegated child's included (#9238), which is how its line is
+// learned (Events.noteNoticeLocked). Each is shown once; the caller holds
+// st.mu.
 func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string {
 	if b.events == nil {
 		return nil
@@ -2080,6 +2075,12 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 		shown := st.statusSeen[ref.TaskID]
 		newest := shown
 		if line != "" && lineSeq > shown && waitingLine(line) {
+			// The turn's own task speaks for itself; a task it follows (a
+			// delegated child) is named by its agent, since the line's words
+			// may not say which request it is.
+			if ref.TaskID != root.TaskID && ref.Addressee != "" {
+				line = ref.Addressee + ": " + line
+			}
 			out = append(out, line)
 		}
 		newest = max(newest, lineSeq)
@@ -2104,6 +2105,9 @@ func waitingLine(text string) bool {
 	return strings.HasPrefix(text, "⏳") || strings.HasPrefix(text, "⚠️")
 }
 
+// WaitForTurnStep advances a streaming turn by one or more live steps (or waits
+// up to a short step window for the next step or task completion) and returns a
+// TurnStepOutcome suitable for FormatTurnCustomToolEnvelope.
 func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *turnWatch, root TaskRef, wait time.Duration) (TurnStepOutcome, error) {
 	if convs == nil {
 		convs = NewConversations()

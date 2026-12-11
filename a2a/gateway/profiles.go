@@ -221,10 +221,13 @@ func submissionPayload(text, taskID, contextID string, route *profileRoute, chan
 	return messagePayloadParts(append(parts, extra...), taskID, contextID)
 }
 
-// topProfile is the profile a top-level profile task was routed to, for its
-// status line (OutMessage.Profile), and "" for any other task.
-func topProfile(route *profileRoute) string {
-	if route == nil || route.Kind != lib.SubmitKindTop {
+// lineProfile is the profile a profile task was routed to, top-level or a
+// delegated child, for its status line (OutMessage.Profile), and "" for a
+// task not routed to a profile (#9238). A console client keys the line to the
+// task by it; only a top-level task's line also names its turn
+// (topInReplyTo), so a child's line is never taken for the turn's task.
+func lineProfile(route *profileRoute) string {
+	if route == nil {
 		return ""
 	}
 	return route.Profile
@@ -234,7 +237,7 @@ func topProfile(route *profileRoute) string {
 // profile task, for its status line (OutMessage.InReplyTo), and "" for any
 // other task.
 func topInReplyTo(ts taskStart) string {
-	if topProfile(ts.Route) == "" {
+	if ts.Route == nil || ts.Route.Kind != lib.SubmitKindTop {
 		return ""
 	}
 	return ts.MessageID

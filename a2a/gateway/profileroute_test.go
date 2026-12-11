@@ -330,9 +330,10 @@ func TestAProfileParentDelegatesWaitsAndEndsItsChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	childEnv := submissionOn(t, r, "prod-east")
-	// A delegated child's status line names neither its profile nor a
-	// turn: only a top-level profile task's line does, for the console
-	// client whose turn started it.
+	// A delegated child's status line names its profile, so a console
+	// client can key the line to the child (#9238), but no turn: only a
+	// top-level profile task's line names the turn that started it, so the
+	// child's is never taken for the turn's own task.
 	waitFor(t, "the child's status line", func() bool {
 		for _, m := range r.adapter.stopPostsCopy() {
 			if m.Stop == childEnv.TaskID {
@@ -342,8 +343,8 @@ func TestAProfileParentDelegatesWaitsAndEndsItsChain(t *testing.T) {
 		return false
 	})
 	for _, m := range r.adapter.stopPostsCopy() {
-		if m.Stop == childEnv.TaskID && (m.Profile != "" || m.InReplyTo != "") {
-			t.Errorf("the child's status line names profile %q, answering %q", m.Profile, m.InReplyTo)
+		if m.Stop == childEnv.TaskID && (m.Profile != "prod-east" || m.InReplyTo != "") {
+			t.Errorf("the child's status line names profile %q, answering %q; want prod-east and no turn", m.Profile, m.InReplyTo)
 		}
 	}
 	childSubject := ""
