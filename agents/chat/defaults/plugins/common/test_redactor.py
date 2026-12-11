@@ -906,7 +906,8 @@ class TestLinearSecretKv(unittest.TestCase):
             else:
                 value = text[match.start("bare"):split]
                 out.append(text[match.start():match.start("bare")])
-                out.append("[REDACTED_SECRET]" if AuditRedactor._is_credential_value(value) else value)
+                masked = AuditRedactor._is_credential_value(value) or AuditRedactor._is_credential_value(match.group("bare"))
+                out.append("[REDACTED_SECRET]" if masked else value)
                 pos = glued = split
         out.append(text[pos:])
         return "".join(out)
@@ -995,6 +996,21 @@ class TestValueGluedToTheNextKey(unittest.TestCase):
                 out = AuditRedactor.redact_text(text)
                 self.assertNotIn(self.V1, out)
                 self.assertNotIn(self.V2, out)
+
+    def test_a_glued_key_that_is_no_pair_of_its_own_leaves_the_value_whole(self):
+        # A glued key whose separator has nothing a value can start with is
+        # not split off: the value is masked whole, as on main.
+        for text, expected in (
+            (f"password: {self.V1}token= ", "password: [REDACTED_SECRET] "),
+            (f"password: {self.V1}SECRET=", "password: [REDACTED_SECRET]"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(expected, AuditRedactor.redact_text(text))
+
+    def test_the_first_part_is_masked_whenever_the_whole_value_was(self):
+        # Alone, `none` is no credential; the whole value was one, so it stays masked.
+        text = f"password: nonetoken: {self.V2}"
+        self.assertEqual("password: [REDACTED_SECRET]token: [REDACTED_SECRET]", AuditRedactor.redact_text(text))
 
     def test_a_value_with_no_glued_key_is_masked_as_before(self):
         for text in (f"token: {self.V1}", f"password={self.V1}==", f"secret: {self.V1} token = other"):

@@ -1317,7 +1317,10 @@ class AuditRedactor:
             value_start = match.start("bare")
             value = text[value_start:split]
             out.append(text[match.start():value_start])
-            out.append(REDACTED_SECRET_MARKER if cls._is_credential_value(value) else value)
+            # Masked whenever the whole value would have been, so a split
+            # never leaves in the clear what one mask covered.
+            masked = cls._is_credential_value(value) or cls._is_credential_value(match.group("bare"))
+            out.append(REDACTED_SECRET_MARKER if masked else value)
             last = glued_at = split
         if not out:
             return text
@@ -1333,8 +1336,9 @@ class AuditRedactor:
         read as part of the value, and the next pair has no key left. The
         value ends at the rightmost credential-name word inside it, after at
         least one value character, that the key separator follows
-        (SECRET_KV_SEPARATOR_PATTERN, read past the value's end). A split
-        only turns one mask into two. The value is read once, and the loop
+        (SECRET_KV_SEPARATOR_PATTERN, read past the value's end), and only
+        when that key reads as a pair of its own (SECRET_KV_GLUED_PATTERN).
+        A split only turns one mask into two. The value is read once, and the loop
         resumes forward from the split, so the pass stays linear.
         """
         value_start, value_end = match.start("bare"), match.end("bare")
@@ -1342,6 +1346,10 @@ class AuditRedactor:
         for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, value_start + 1, value_end):
             if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
                 split = found.start()
+        # Only where the glued key reads as a pair of its own: otherwise the
+        # value is masked whole, as before, rather than its rest left as text.
+        if split is not None and cls.SECRET_KV_GLUED_PATTERN.match(text, split) is None:
+            return None
         return split
 
     @classmethod
