@@ -37,9 +37,10 @@ __pycache__/
 # says more above its hermes-cleaned stage, and the last RUN of its `platform`
 # and `credential-proxy` stages fails the build if a test arrives.
 #
-# `testdata` directories are not here yet: they ship. The fixture an eval case
-# has the agent run a skill's script on is in fleet-audit's `fixtures/`
-# (dr_region_capacity_gap.json), so no shipped file needs one.
+# `testdata` directories are not here: they ship, and two shipped modules'
+# docstrings (providers/{github,gitea}/translate.py) name paths in one. The
+# fixture an eval case has the agent run a skill's script on is in
+# fleet-audit's `fixtures/` (dr_region_capacity_gap.json).
 # tests/test_images_ship_no_tests_or_lockfiles.py holds these patterns to every
 # directory those two images copy, and fails when a file that ships, or an eval
 # case, names a path that a pattern here leaves out.
