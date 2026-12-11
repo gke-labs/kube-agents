@@ -9957,13 +9957,16 @@ class KeepAliveTest(_CredentialedUnixServer):
         # http.client sends headers and body in two writes; when the handler
         # refuses before reading the body, closing with the delayed body still
         # in the receive buffer triggers a TCP reset unless the handler drains
-        # the framed body first.
+        # the framed body before flushing the response (_end_headers or
+        # send_error).
         body = b'{"argv":["kubectl","get","pods"]}'
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token"),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER),
             "404 unknown route": ("POST", "/v1/findings", self.SHELL),
-            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL),
+            "501 unsupported PUT": ("PUT", "/v1/exec", self.SHELL),
+            "501 unsupported DELETE": ("DELETE", "/v1/exec", self.SHELL),
+            "501 unsupported PATCH": ("PATCH", "/v1/exec", self.SHELL),
         }
         for label, (method, path, token) in cases.items():
             with self.subTest(label):
@@ -9972,40 +9975,13 @@ class KeepAliveTest(_CredentialedUnixServer):
                 if token:
                     head.append(f"Authorization: Bearer {token}")
                 sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
-                time.sleep(_DRIP_INTERVAL_SECONDS)
+                readable, _, _ = select.select([sock], [], [], _DRIP_INTERVAL_SECONDS)
+                self.assertEqual([], readable, f"{label}: response flushed before request body was drained")
                 sock.sendall(body)
                 status, headers, _ = self.response(sock)
                 self.assertEqual(int(label.split()[0]), status)
                 self.assertEqual("close", headers.get("connection", "").lower(), headers)
                 self.assertEqual(b"", sock.recv(1), f"{label}: server did not drain and close cleanly")
-
-    def test_send_error_waits_for_a_delayed_body_before_flushing_the_response(self):
-        # send_error calls end_headers() directly rather than _end_headers(),
-        # so it must drain a framed unread body before delegating to
-        # BaseHTTPRequestHandler.send_error. Verify that no 501 response bytes
-        # are flushed on the socket while the announced body is still unsent.
-        body = b'{"argv":["kubectl","get","pods"]}'
-        for method, path in (
-            ("PUT", "/v1/exec"),
-            ("DELETE", "/v1/exec"),
-            ("PATCH", "/v1/exec"),
-        ):
-            with self.subTest(method=method, path=path):
-                sock = self.connect()
-                head = [
-                    f"{method} {path} HTTP/1.1",
-                    "Host: broker",
-                    f"Content-Length: {len(body)}",
-                    f"Authorization: Bearer {self.SHELL}",
-                ]
-                sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
-                readable, _, _ = select.select([sock], [], [], _DRIP_INTERVAL_SECONDS)
-                self.assertEqual([], readable, f"{method} {path}: 501 flushed before request body was drained")
-                sock.sendall(body)
-                status, headers, _ = self.response(sock)
-                self.assertEqual(501, status)
-                self.assertEqual("close", headers.get("connection", "").lower(), headers)
-                self.assertEqual(b"", sock.recv(1))
 
     def test_an_unauthenticated_body_over_max_request_bytes_is_not_drained_under_route_caps(self):
         # Before authentication, _unread_body_drain_limit caps the drain at

@@ -24468,14 +24468,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._disarm_request_read_deadline()
             self._leave_in_flight()
         if self._response_started and self._body_unread():
-            # A response written over a body no route read without going
-            # through _end_headers (such as send_error(501) on an unhandled
-            # method or a non-audit-report PUT/DELETE): drain a framed body
-            # within the cap before closing so the peer does not receive a TCP
-            # reset while its body is still arriving. When no response was
-            # written (e.g. a request read timeout in
-            # BaseHTTPRequestHandler.handle_one_request), _response_started is
-            # False and we do not wait on a second drain.
+            # Fallback for any response written over a body no route read
+            # without going through _end_headers or send_error (such as a route
+            # calling end_headers() directly): drain a framed body within the
+            # cap before closing so the peer does not receive a TCP reset while
+            # its body is still arriving. When no response was written (e.g. a
+            # request read timeout in BaseHTTPRequestHandler.handle_one_request),
+            # _response_started is False and we do not wait on a second drain.
             if self._body_length is not None:
                 drain_request_body(self, self._unread_body_drain_limit())
             if not self.close_connection:

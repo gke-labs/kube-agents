@@ -21,7 +21,6 @@ import os
 import re
 import select
 import threading
-import time
 import unittest
 import urllib.error
 import urllib.request
