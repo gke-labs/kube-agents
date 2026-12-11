@@ -27,8 +27,15 @@ name: Conformance
 #   * an *unexpected success* — a recorded known violation has been fixed.
 #     Delete its @known_violation decorator and its precondition test.
 
+# `merge_group` is here so the job reports on the merge queue's own commit. A
+# required check whose workflow lacks the trigger never reports there, and the
+# queue holds every group until its status-check timeout, so the trigger lands
+# before the `main-merge-queue` ruleset requires `Security invariants`.
+# `tests/test_merge_group_triggers.py` holds the trigger and the job timeout.
 on:
   pull_request:
+  merge_group:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
@@ -47,6 +54,9 @@ jobs:
   conformance:
     name: Security invariants
     runs-on: ubuntu-latest
+    # About twice the longest successful run in the 100 runs before 2026-12-11
+    # (279 seconds). A hung job at the front of the queue holds every merge.
+    timeout-minutes: 10
 
     steps:
       - name: Checkout code
