@@ -5929,6 +5929,7 @@ func TestInitContainerPluginStagingFailureReportsDegraded(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "test-agent-gateway"},
 		},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "stage-custom-plugin", Command: []string{"sh", "-ec"}}}},
 		Status: corev1.PodStatus{
 			InitContainerStatuses: []corev1.ContainerStatus{{
 				Name: "stage-custom-plugin",
@@ -7646,6 +7647,7 @@ func TestGetDeploymentStatusDetails_StagingInitTerminatedReportsDegraded(t *test
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "test-agent-gateway"},
 		},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "stage-custom-plugin", Command: []string{"sh", "-ec"}}}},
 		Status: corev1.PodStatus{
 			InitContainerStatuses: []corev1.ContainerStatus{{
 				Name: "stage-custom-plugin",

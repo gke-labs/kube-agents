@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
@@ -296,5 +297,43 @@ func TestOnlyTheOperatorsStagerCountsAsTheStager(t *testing.T) {
 		if isOperatorStagerContainer(c) {
 			t.Errorf("%s: recognised as the operator's stager", name)
 		}
+	}
+}
+
+// A copier-shape staging failure is not blamed on a missing shell: the
+// container never ran one, and an ENOENT from the copier names a path in the
+// image, not /bin/sh (#9327).
+func TestACopierStagingFailureDoesNotBlameAShell(t *testing.T) {
+	scheme := setupScheme()
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent-gateway-xyz", Namespace: "test-ns", Labels: map[string]string{"app": "test-agent-gateway"}},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{
+			Name:    "stage-custom-plugin",
+			Command: []string{profilepod.StagerMountPath + "/" + profilepod.StagerBinary, "plugin", "/home/hermes/plugins/custom"},
+		}}},
+		Status: corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name: "stage-custom-plugin",
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1, Reason: "Error", Message: "open /files/x: no such file or directory",
+				}},
+			}},
+			Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}},
+		},
+	}
+	r := &PlatformAgentReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, pod).Build(), Scheme: scheme}
+	phase, _, message := r.getDeploymentStatusDetails(context.Background(), agent, true)
+	if phase != "Degraded" || !strings.Contains(message, "open /files/x") {
+		t.Fatalf("phase=%q message=%q, want Degraded with the copier's error", phase, message)
+	}
+	if strings.Contains(message, "/bin/sh") {
+		t.Errorf("message %q blames a missing shell on the copier shape", message)
+	}
+	if got := formatStagingFailureMessage(127, "exec: no such file or directory", "img", false); strings.Contains(got, "/bin/sh") {
+		t.Errorf("formatStagingFailureMessage without a shell: %q", got)
+	}
+	if got := formatStagingFailureMessage(127, "exec /bin/sh: no such file or directory", "img", true); !strings.Contains(got, "missing /bin/sh") {
+		t.Errorf("formatStagingFailureMessage with a shell: %q", got)
 	}
 }
