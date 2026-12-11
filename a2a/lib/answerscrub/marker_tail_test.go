@@ -308,6 +308,15 @@ func TestScrubKeepsTheNextFieldAfterAMarkerInATable(t *testing.T) {
 		"TOKEN        POD\n[REDACTED]   " + pod + "\n[REDACTED]   " + pod,
 		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "   \n",
 	}
+	keep = append(keep,
+		"NAME    TOKEN        POD \napp-a   [REDACTED]   "+pod+" ",
+		"NAME    TOKEN        NAMESPACE\napp-a   [REDACTED]   team-7f9c8d6b5-x2k4q",
+		"NAME    TOKEN        NOMINATED NODE\napp-a   [REDACTED]   gke-pool.7f9c8d6b5-x2k4q",
+		"NAME    TOKEN        CLUSTER     ZONE        PHASE\napp-a   [REDACTED]   "+pod+"   "+pod+"   "+pod,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   web-7f9c8d6b5a1b-x2k4q",
+		"TOKEN        POD                   STATUS    CLIENT SECRET   PASSWORD\n[REDACTED]   "+pod+"   Running   [redacted]      "+v,
+		strings.Repeat("NAME    TOKEN        POD\napp-a   [REDACTED]   "+pod+"\n", 2),
+	)
 	rows := map[string]string{}
 	for _, in := range keep {
 		rows[in] = in
@@ -329,7 +338,11 @@ func TestScrubKeepsTheNextFieldAfterAMarkerInATable(t *testing.T) {
 // it off, a row's cells differ in number from its header's, the gap is one
 // space, the marker is keyed in its cell or by the cell before it, or has
 // text glued onto it, the
-// header holds a token-shaped word or a marker, the next column's header
+// header holds a token-shaped word or a marker or is in lower case, a
+// second listing's header starts its own block, the row's indent is not
+// the header's, a key cell keys the marker across a wide gap, a field
+// earlier in the run was masked outside a credential column, the next
+// column's header
 // has a word other than one naming a resource or its state or a column
 // that names neither stands between, the word is
 // not the whole cell or reads as a token (no joiner, a long part, a
@@ -366,7 +379,17 @@ func TestScrubStillReadsAfterAMarkerOutsideATable(t *testing.T) {
 		"NAME    TOKEN        POD\napp-a   [REDACTED]   9f2c4e1a-7b3d-4f60-a8c2-e4b6d1f3a5c7":                                     "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
 		"TOKEN                    TOKEN        DATA            POD\n[REDACTED]abc123def456   [redacted]   Ab3dEf9hJk2Lm   " + pod: "TOKEN                    TOKEN        DATA            POD\n[redacted]   [redacted]   [redacted]   " + r,
 		"TOKEN        DATA            POD\n[REDACTED]   Ab3dEf9hJk2Lm   " + pod:                                                   "TOKEN        DATA            POD\n[REDACTED]   [redacted]   " + r,
-		"The password is [REDACTED] " + pod + " restarted.":                                                                       "The password is [REDACTED] " + r + " restarted.",
+		"NAME   TOKEN        STATUS             POD                    STATE              NODE\napp-a  [REDACTED]   CrashLoopBackOff   " + pod + "   ImagePullBackOff   " + pod: "NAME   TOKEN        STATUS             POD                    STATE              NODE\napp-a  [REDACTED]   " + r + "   " + r + "   " + r + "   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "\nUSER    PASSWORD     API KEY\nadmin   [REDACTED]   " + pod:                                                 "NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "\nUSER    PASSWORD     API KEY\nadmin   [REDACTED]   " + r,
+		"password   status\n[REDACTED]   " + pod:                                                                                       "password   status\n[REDACTED]   " + r,
+		"    NAME    TOKEN        PASSWORD   STATUS\n1.  app-a   [REDACTED]   " + pod:                                                  "    NAME    TOKEN        PASSWORD   STATUS\n1.  app-a   [REDACTED]   " + r,
+		"NAME    KEY" + strings.Repeat(" ", 70) + "TOKEN        POD\napp-a   token:" + strings.Repeat(" ", 70) + "[REDACTED]   " + pod: "NAME    KEY" + strings.Repeat(" ", 70) + "TOKEN        POD\napp-a   token:" + strings.Repeat(" ", 70) + "[REDACTED]   " + r,
+		"USER   OLD PASSWORD   CURRENT\nadmin   [REDACTED]   " + pod:                                                                   "USER   OLD PASSWORD   CURRENT\nadmin   [REDACTED]   " + r,
+		"NAME    TOKEN        READY\napp-a   [REDACTED]   " + pod:                                                                      "NAME    TOKEN        READY\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   web-7f9c8d6b5a1b2-x2k4q":                                                       "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + strings.Repeat("a1b2c3d4e5f6-", 20) + "x9z":                                "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN         POD\napp-a   [REDACTED],   " + pod:                                                                      "NAME    TOKEN         POD\napp-a   [REDACTED],   " + r,
+		"The password is [REDACTED] " + pod + " restarted.":                                                                            "The password is [REDACTED] " + r + " restarted.",
 	}
 	checkMarkerRows(t, rows)
 }
