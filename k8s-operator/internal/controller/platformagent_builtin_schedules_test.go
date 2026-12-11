@@ -895,9 +895,14 @@ func TestTheProjectReviewCanaryRendersOnlyWhereThePlannerIsInstalled(t *testing.
 }
 
 // The live project review ships suspended: it renders where the planner is installed, on the
-// canary's schedule, with chat delivery that stays silent when clean and no dry_run, and runs only
-// once an install's override sets suspend: false. Its name is the broker's schedule table key.
+// canary's schedule, with chat delivery that stays silent when clean and no dry_run, and runs on its
+// schedule only once an install's override sets suspend: false. Its name is the broker's schedule
+// table key (REPORT_VCS_READ_SCHEDULES in credential_proxy.py), spelled out here so a rename of the
+// constant alone fails: the review would otherwise lose its reads without a test noticing.
 func TestTheLiveProjectReviewShipsSuspended(t *testing.T) {
+	if projectReviewName != "project-review" || projectReviewCanaryName != "project-review-canary" {
+		t.Fatalf("built-in names %q, %q; the broker's schedule table lists project-review and project-review-canary", projectReviewName, projectReviewCanaryName)
+	}
 	var row *builtinSchedule
 	for _, r := range builtinSchedules(builtinTestAgent()) {
 		if r.Name == projectReviewName {
