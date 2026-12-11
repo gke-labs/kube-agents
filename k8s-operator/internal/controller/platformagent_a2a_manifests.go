@@ -8664,14 +8664,20 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// renders a fence that the held path removes, or that fences the gateway
 	// the render path then creates; a stale miss skips it for one pass on the
 	// refusal path only (on the render path reconcileA2A picks it up).
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+	// Only a gateway this agent controls: another agent's Deployment can have
+	// this name (an agent named "<this>-a2a" renders "<this>-a2a-gateway" as
+	// its own agent Deployment), and fencing it would confine that agent's
+	// pods with this one's gateway policy.
+	gatewayDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gatewayDep); {
+	case err == nil && metav1.IsControlledBy(gatewayDep, agent):
 		fences = append(fences,
 			a2aGatewayFencePolicyWithOperatorPeer(agent, r.OperatorNamespace),
 			// Its egress policy goes with it, on the same terms (#6553).
 			r.a2aGatewayEgressPolicy(ctx, agent, dnsClusterIPs),
 		)
 		gatewayFenced = true
-	} else if !errors.IsNotFound(err) {
+	case err != nil && !errors.IsNotFound(err):
 		return false, false, err
 	}
 	for _, np := range fences {
