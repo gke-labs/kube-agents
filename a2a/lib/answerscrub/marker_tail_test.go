@@ -152,6 +152,11 @@ func TestScrubReadsLongTextAfterAMarkerInLinearTime(t *testing.T) {
 		{"a chain of markers", repeat("", "[REDACTED]")},
 		{"tokens after a marker", repeat("Bearer [REDACTED] ", "a1b2c3d4e5f6 ")},
 		{"markers with glued tokens", repeat("", "[REDACTED]a1b2c3d4e5 ")},
+		{"one long dashed key after a marker", func(size int) string {
+			return repeat("the token is [REDACTED]", "a-")(size) + "token='a1b2c3d4e5'"
+		}},
+		{"dashed keys after a marker", repeat("the token is [REDACTED]", "a1b2c3d4e5-token=")},
+		{"markers in prose", repeat("", "the pod is [REDACTED] a1b2c3d4e5f6 ")},
 	}
 	for _, sh := range shapes {
 		short, long := sh.text(shortSize), sh.text(shortSize*sizeRatio)
@@ -241,5 +246,25 @@ func TestScrubMarkerRulesMeetTheOtherRules(t *testing.T) {
 		"\"password\": [REDACTED]-API_TOKEN=" + v + "-secret: ;": "\"password\": [REDACTED]-API_TOKEN=[redacted] ;",
 		"RSA_PRIVATE=priv405 sort_key=name PRIMARY_KEY_ID=7":     "RSA_PRIVATE=[redacted] sort_key=name PRIMARY_KEY_ID=7",
 		"I replaced it with [REDACTED] user@example.com":         "I replaced it with [REDACTED] user@example.com",
+	})
+}
+
+// A value glued onto a marker that a "-" or "." and a credential key follow
+// goes with the marker: the key is cut from the value, and the key-value
+// rule reads the key's own value. A key whose front is no value
+// ("db.password") is read whole, and so is one whose credential word comes
+// before its last joiner ("token<value>-path").
+func TestScrubCutsAGluedValueFromAKeyJoinedByADashOrADot(t *testing.T) {
+	const v, w = markerTailValue, "SYNTHwQ7m2Lk9pX4vB8nR3tY6"
+	checkMarkerRows(t, map[string]string{
+		"the token is [REDACTED]" + w + "-token='" + v + "'":          "the token is [redacted]-token='[redacted]'",
+		"password=[REDACTED]" + w + "-token='" + v + "'":              "password=[redacted]-token='[redacted]'",
+		"Bearer [REDACTED]" + w + "-token='" + v + "'":                "Bearer [redacted]-token='[redacted]'",
+		"the token is [REDACTED]" + w + ".token='" + v + "'":          "the token is [redacted].token='[redacted]'",
+		"the token is [REDACTED]" + w + ".password: " + v:             "the token is [redacted].password: [redacted]",
+		"the token is [REDACTED]" + w + "-token= '" + v + "'":         "the token is [redacted]-token= '[redacted]'",
+		"the token is [REDACTED]/db.password='" + v + "'":             "the token is [REDACTED]/db.password='[redacted]'",
+		"the token is [REDACTED]/db.a1b2c3d4e5f6g7-token='" + v + "'": "the token is [REDACTED]/db.a1b2c3d4e5f6g7-token='[redacted]'",
+		"the token is [REDACTED]tokenA1b2c3d4e5f6g7-path='" + v + "'": "the token is [REDACTED]tokenA1b2c3d4e5f6g7-path='[redacted]'",
 	})
 }
