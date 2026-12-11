@@ -1051,8 +1051,8 @@ Every task removes any file already there before it starts, and the worker remov
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
-audit-report routes, or on the version-control read verbs when it claims `repo_read`. So it sends
-none of these yet; the route that reads one will make it.
+audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
+report credential (the `unattended` tier with a trigger). So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that

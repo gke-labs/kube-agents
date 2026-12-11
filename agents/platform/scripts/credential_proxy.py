@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -4433,6 +4434,37 @@ REPORT_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
 REPORT_TRIGGER_ORIGIN = "builtin"
 REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 
+# The scheduled reads table (I-145): the built-in schedules whose report
+# credential also reaches the version-control read verbs a repository-read
+# credential reaches (REPO_READ_CREDENTIAL_ROUTES), keyed on the schedule's
+# report stream and naming the one profile its run must be. A report
+# credential whose trigger isn't a built-in ``schedule/<stream>`` run listed
+# here, on its listed profile, keeps the audit-report routes alone. Reads
+# only: a listed schedule reaches no write, no ``/v1/exec`` and no relay, and
+# on a project repository the planner-only gate (project_read_refusal) still
+# decides. Empty, so nothing reaches these reads until a later release lists
+# a schedule, a release after the broker and client learn to read it.
+REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})
+
+
+def report_vcs_read_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make this version-control read.
+
+    Its trigger must be a built-in run named ``schedule/<stream>`` of a
+    schedule REPORT_VCS_READ_SCHEDULES lists, its profile the one listed for
+    that schedule, and the request one REPO_READ_CREDENTIAL_ROUTES admits.
+    """
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", "") != REPORT_TRIGGER_ORIGIN:
+        return False
+    stream = getattr(trigger, "stream", "") or ""
+    if not stream or getattr(trigger, "name", "") != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}":
+        return False
+    profile = REPORT_VCS_READ_SCHEDULES.get(stream)
+    if not profile or (getattr(task, "profile", None) or "") != profile:
+        return False
+    return repo_read_credential_permits(method, path)
+
 # Each refusal's rule, one per condition, so a 403 says which one failed.
 RULE_REPORT_ROLE = "audit-report.role"
 RULE_REPORT_NO_TASK = "audit-report.no-task-credential"
@@ -7454,8 +7486,9 @@ class ProfileTaskWrites:
 # binding reaches the broker without a restart.
 PROFILE_IDENTITIES_FILE_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE"
 # When set beside the file, the hex SHA-256 the file must have to be loaded.
-# The operator renders it from the map it wrote, so a file edited in place of
-# the operator's is a bad file and the broker keeps the map it runs with.
+# The operator renders it, from the map it wrote, only on a broker in rollout
+# fallback; there a file edited in place of the operator's is a bad file and
+# the broker keeps the map it runs with.
 PROFILE_IDENTITIES_SHA256_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256"
 PROFILE_IDENTITIES_CHECK_SECONDS = 1.0
 # 1 for the map the profile role is bound to, labelled with its generation:
@@ -20064,9 +20097,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
-            # target never reaches a route that confines by one.
+            # target never reaches a route that confines by one. A schedule
+            # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
+            # read verbs (I-145).
             LOGGER.warning(
                 "refused a report credential outside the audit-report routes method=%s path=%s principal=%s",
                 _sanitize_for_logging(self.command),
@@ -20079,7 +20114,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, and the version-control read verbs for a schedule the broker lists.",
                 },
             )
             return False

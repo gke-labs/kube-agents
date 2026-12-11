@@ -1206,7 +1206,8 @@ func TestDelegateEntriesCarryTheScript(t *testing.T) {
 }
 
 // A script child's request, single or batch, decodes strictly into the same
-// value: the script is a key the reader knows.
+// value: the script is a key the reader knows. A key no shape names, at the
+// top or in a batch entry, is refused, not dropped.
 func TestAScriptChildRequestDecodesStrictly(t *testing.T) {
 	for _, r := range []DelegateRequest{
 		{Addressee: "helpers", Script: "stall-scan", Parameters: map[string]string{"cluster": "c1"}},
@@ -1219,6 +1220,14 @@ func TestAScriptChildRequestDecodesStrictly(t *testing.T) {
 		got, err := ParseDelegateRequest(data)
 		if err != nil || !reflect.DeepEqual(got, r) {
 			t.Errorf("%s decoded %+v, %v; want %+v", data, got, err, r)
+		}
+	}
+	for _, data := range []string{
+		`{"addressee":"helpers","script":"stall-scan","priority":"high"}`,
+		`{"tasks":[{"addressee":"helpers","script":"stall-scan","priority":"high"}]}`,
+	} {
+		if got, err := ParseDelegateRequest([]byte(data)); err == nil {
+			t.Errorf("%s decoded %+v; want it refused for its unknown key", data, got)
 		}
 	}
 }
@@ -1252,6 +1261,15 @@ func TestDelegateTargetsCarryTheScriptChildren(t *testing.T) {
 	many := make([]string, DelegateTargetScriptsMax+1)
 	for i := range many {
 		many[i] = fmt.Sprintf("s%d", i)
+	}
+	// At the cap exactly, the scripts ride and read back.
+	full := DelegateTargets{ScriptChildren: true, Targets: []DelegateTarget{{Name: "helpers", Scripts: many[:DelegateTargetScriptsMax]}}}
+	fullPart, err := DelegateTargetsPart(full)
+	if err != nil {
+		t.Fatalf("%d scripts, the cap: %v", DelegateTargetScriptsMax, err)
+	}
+	if got, ok, err := DelegateTargetsOf([]Part{fullPart}); err != nil || !ok || !reflect.DeepEqual(got, full) {
+		t.Fatalf("%d scripts, the cap, read back %+v ok=%v err=%v", DelegateTargetScriptsMax, got, ok, err)
 	}
 	for name, bad := range map[string]DelegateTargets{
 		"scripts without the advertisement":      {Targets: []DelegateTarget{{Name: "helpers", Scripts: []string{"stall-scan"}}}},

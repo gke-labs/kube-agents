@@ -18,7 +18,7 @@ var provisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "KV_people", "DISPATCH_STOPS",
-	"KV_SCHEDULED_REPORTS", "KV_SCHEDULE_THREADS",
+	"KV_SCHEDULED_REPORTS", "KV_SCHEDULE_THREADS", "KV_SCHEDULE_PROPOSALS",
 }
 
 func policyOf(cfg nats.StreamConfig) StreamPolicy {
