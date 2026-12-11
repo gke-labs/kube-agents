@@ -304,7 +304,10 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		// volume name at all; either is a Deployment the API server refuses
 		// (#9045). Its claim takes the bare name, which a trailing '-' makes a
 		// claim the API server refuses (#9034). The render leaves such a
-		// storage out as well. No ratchet: a stored one never applied.
+		// storage out as well. No ratchet: a stored one never applied, except
+		// one named after an operator volume that a release up to 0.29.0 did
+		// not render yet (see controller.StorageDropped); after a one-step
+		// upgrade from there, updates are refused until it is renamed.
 		for i, st := range platformAgent.Spec.Deployment.Storages {
 			allErrs = append(allErrs, validateStorageVolumeName(platformAgent, st.Name, depPath.Child("storages").Index(i).Child("name"))...)
 		}

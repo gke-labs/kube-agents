@@ -194,7 +194,11 @@ func StorageNameInvalid(storageName string) bool {
 // ratchet: a stored storage under such a name gave a Deployment the API server
 // refused, or a claim it refused before the Deployment (the StatefulSet path,
 // where the first would not have been, is unreachable while
-// supportedGatewayReplicas is 1), so it never applied.
+// supportedGatewayReplicas is 1), so it never applied. The exception is a
+// storage named after platform-agent-scope or platform-agent-resolved-scope
+// on a release before the operator rendered that volume (up to 0.6.0 and
+// 0.29.0): it did apply there, and after a one-step upgrade the webhook refuses
+// updates until it is renamed, as its refusal says.
 func StorageDropped(agent *agentv1alpha1.PlatformAgent, storageName string) bool {
 	return StorageVolumeNameCollides(agent, storageName) || StorageNameInvalid(storageName)
 }
