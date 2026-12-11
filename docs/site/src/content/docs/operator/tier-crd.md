@@ -56,10 +56,13 @@ The rules are written out in the tier. There's no way to point at an existing Cl
 - uses `*` anywhere in its API groups or resources (RBAC reads `*/log` as every resource's log)
 - reads Secrets (`secrets` in the core group)
 - names a `proxy`, `exec`, `attach` or `portforward` subresource, since a read verb on one of those reaches past the API
+- names any subresource of a node (`nodes/log`, `nodes/stats` and the rest), since the kubelet serves those from the node itself
 
 These limits are part of the `Tier` CRD, so they hold whether or not the chart's admission policies are installed.
 
 **Setting a tier's permissions needs `escalate` on clusterroles.** Kubernetes refuses a role that grants more than its writer holds, unless the writer may escalate roles. A tier's rules end up in a role written by someone else, so the chart's admission policy `kube-agents-tier-permissions` asks the same of whoever sets, changes or removes them, or deletes a tier that has them. Removing them is checked too, since a tier without permissions falls back to the install's default read policy, which can be wider, and deleting a tier then creating it again without them would be a removal. Creating a tier without permissions, or editing a tier without changing them, isn't checked.
+
+A delete in a namespace that is being deleted isn't checked either, so the namespace controller can empty it. The garbage collector gets no such pass, so don't put an owner reference on a tier that has permissions: its delete through one is refused, and the tier stays.
 
 With `platformAgent.enabled`, the chart creates `read` (`interactive`) and `unattended`, and owns them: an edit to either is reverted on the next upgrade. It creates them only when the API server serves the `Tier` kind, so apply `charts/kube-agents/crds/` before a hand `helm upgrade`, as `upgrade.sh` does.
 

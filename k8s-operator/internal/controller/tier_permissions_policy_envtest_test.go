@@ -151,6 +151,9 @@ func TestTheTierCRDHoldsPermissionsToReadRules(t *testing.T) {
 		{"a pod's attach", func(r *agentv1alpha1.TierRule) { r.Resources = []string{"pods/attach"} }, "proxy, exec, attach or portforward"},
 		{"a pod's portforward", func(r *agentv1alpha1.TierRule) { r.Resources = []string{"pods/portforward"} }, "proxy, exec, attach or portforward"},
 		{"a service's proxy", func(r *agentv1alpha1.TierRule) { r.Resources = []string{"services/proxy"} }, "proxy, exec, attach or portforward"},
+		{"a node's log", func(r *agentv1alpha1.TierRule) { r.Resources = []string{"nodes/log"} }, "node subresource"},
+		{"a node's stats", func(r *agentv1alpha1.TierRule) { r.Resources = []string{"nodes", "nodes/stats"} }, "node subresource"},
+		{"a node's configz", func(r *agentv1alpha1.TierRule) { r.Resources = []string{"nodes/configz"} }, "node subresource"},
 		{"Secrets", func(r *agentv1alpha1.TierRule) { r.Resources = []string{"pods", "secrets"} }, "may not read Secrets"},
 		{"Secrets beside another group", func(r *agentv1alpha1.TierRule) {
 			r.APIGroups, r.Resources = []string{"apps", ""}, []string{"secrets"}
@@ -269,5 +272,33 @@ func TestSettingATiersPermissionsNeedsEscalate(t *testing.T) {
 	}
 	if err := escalator.Delete(ctx, tierWithRules("held")); err != nil {
 		t.Fatalf("the escalator deleting a tier with permissions: %v", err)
+	}
+	// In a namespace being deleted, the writer's delete is taken: nothing can
+	// be created there again, and the namespace controller, which holds no
+	// escalate, has to be able to empty it. (The envtest runs no namespace
+	// controller, so the namespace stays Terminating.)
+	going := "tier-permissions-going"
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: going}})
+	doomed := tierWithRules("doomed", readTierRule())
+	doomed.Namespace = going
+	if err := escalator.Create(ctx, doomed); err != nil {
+		t.Fatalf("the escalator creating a tier with permissions: %v", err)
+	}
+	if err := writer.Delete(ctx, doomed.DeepCopy()); err == nil || !strings.Contains(err.Error(), tierPermissionsRefusal) {
+		t.Fatalf("the writer deleting a tier with permissions in a live namespace = %v, want the policy's refusal", err)
+	}
+	if err := admin.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: going}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(tierPermissionsActivation)
+	for {
+		err := writer.Delete(ctx, doomed.DeepCopy())
+		if err == nil {
+			break
+		}
+		if !strings.Contains(err.Error(), tierPermissionsRefusal) || time.Now().After(deadline) {
+			t.Fatalf("the writer deleting a tier with permissions in a namespace being deleted: %v", err)
+		}
+		time.Sleep(tierPermissionsPoll)
 	}
 }
