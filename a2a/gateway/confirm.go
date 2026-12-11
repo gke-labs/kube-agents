@@ -1,6 +1,6 @@
 package gateway
 
-// A gateway-owned confirm of an exact proposed change (I-453): a
+// A gateway-owned confirm of an exact proposed change: a
 // conversation's agent asks, through a tool whose handler runs here, for a
 // change the person must confirm first (a schedule's create or update). The
 // gateway records the exact change, hashed, single use, with its requester
