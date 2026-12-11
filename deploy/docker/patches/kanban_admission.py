@@ -174,10 +174,10 @@ RECORD_SPAWN_CAP = "spawn_cap"
 #: budget's headroom: upstream's MEMORY_GUARD_MB_PER_WORKER, the figure its
 #: memory-derived default cap divides by, and about one measured idle worker.
 WORKER_RESERVE_MIB = 512
-#: Fraction of the container's hard cgroup memory limit (memory.max /
-#: memory.limit_in_bytes) that drain-headroom burst may use when resident
-#: parent workers exhaust memory_budget_mib while waiting on queued child tasks
-#: (gke-labs/kube-agents#9257).
+#: Fraction of the container's hard cgroup v2 memory limit (memory.max) or
+#: explicit KANBAN_ADMISSION_MEMORY_LIMIT_MIB override that drain-headroom
+#: burst may use when resident parent workers exhaust memory_budget_mib while
+#: waiting on queued child tasks (gke-labs/kube-agents#9257).
 DRAIN_BURST_CEILING_RATIO = 0.75
 #: Maximum workers spawned in a single tick while borrowing drain headroom.
 DRAIN_BURST_MAX_SPAWNS = 1
@@ -642,7 +642,10 @@ def _has_waiting_parent(conn: Any) -> bool:
     if conn is None:
         return False
     try:
-        import kanban_scheduling as _scheduling
+        try:
+            from hermes_cli import kanban_scheduling as _scheduling
+        except ImportError:
+            import kanban_scheduling as _scheduling
         return int(_scheduling.count_waiting_on_children(conn) or 0) > 0
     except Exception:  # noqa: BLE001 - fail closed on drain burst
         return False
