@@ -1051,24 +1051,39 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertEqual(lowered["limitsMemory"] - base["limitsMemory"], 768 * 1024**2 - 2 * 1024**3)
 
     def test_sizing_profile_on_autopilot_counts_the_rows_autopilot_requests(self) -> None:
-        """On GKE Autopilot the proxy's requests are the row's Autopilot pair, not the
-        small one: medium requests 2 CPU and 4Gi (the Standard medium row requests 1 CPU),
-        fleet 4 CPU and 8Gi. The limits are the row's, as on Standard."""
+        """On GKE Autopilot the proxy, agent-api-auth sidecar, and shell sandbox
+        requests all use the row's Autopilot pair: medium requests 2 CPU / 4Gi on
+        the proxy, 500m / 2Gi on the sidecar, and 500m / 2Gi on the shell; fleet
+        requests 4 CPU / 8Gi on the proxy, 1 / 4Gi on the sidecar, and 1 / 4Gi on
+        the shell. The limits are the row's, as on Standard."""
         autopilot = ["--api-versions", _AUTOPILOT_API]
         base = self._without_publisher()
         small_on = self._without_publisher(extra_args=autopilot)
         medium = self._without_publisher([f"{_SIZING_VALUE}=medium"])
         medium_on = self._without_publisher([f"{_SIZING_VALUE}=medium"], extra_args=autopilot)
-        self.assertEqual(medium_on["requestsCpu"] - base["requestsCpu"], 2000 - 500)
-        self.assertEqual(medium_on["requestsCpu"] - medium["requestsCpu"], 2000 - 1000)
-        self.assertEqual(medium_on["requestsMemory"] - base["requestsMemory"], 3 * 1024**3)
-        self.assertEqual(medium_on["requestsMemory"] - small_on["requestsMemory"], 2 * 1024**3)
+        mi = 1024**2
+        gi = 1024**3
+        # Proxy (+1500m vs Standard small, +1000m vs Standard medium),
+        # agent-api-auth (+350m), shell (+300m).
+        self.assertEqual(medium_on["requestsCpu"] - base["requestsCpu"], (2000 - 500) + (500 - 150) + (500 - 200))
+        self.assertEqual(medium_on["requestsCpu"] - medium["requestsCpu"], (2000 - 1000) + (500 - 150) + (500 - 200))
+        self.assertEqual(
+            medium_on["requestsMemory"] - base["requestsMemory"],
+            3 * gi + (2 * gi - 384 * mi) + (2 * gi - 512 * mi),
+        )
+        self.assertEqual(
+            medium_on["requestsMemory"] - small_on["requestsMemory"],
+            2 * gi + (2 * gi - 384 * mi) + (2 * gi - 512 * mi),
+        )
         self.assertEqual(medium_on["limitsCpu"], medium["limitsCpu"])
         self.assertEqual(medium_on["limitsMemory"], medium["limitsMemory"])
         fleet = self._without_publisher([f"{_SIZING_VALUE}=fleet"])
         fleet_on = self._without_publisher([f"{_SIZING_VALUE}=fleet"], extra_args=autopilot)
-        self.assertEqual(fleet_on["requestsCpu"] - base["requestsCpu"], 4000 - 500)
-        self.assertEqual(fleet_on["requestsMemory"] - base["requestsMemory"], 7 * 1024**3)
+        self.assertEqual(fleet_on["requestsCpu"] - base["requestsCpu"], (4000 - 500) + (1000 - 150) + (1000 - 200))
+        self.assertEqual(
+            fleet_on["requestsMemory"] - base["requestsMemory"],
+            7 * gi + (4 * gi - 384 * mi) + (4 * gi - 512 * mi),
+        )
         self.assertEqual(fleet_on["limitsCpu"], fleet["limitsCpu"])
         self.assertEqual(fleet_on["limitsMemory"], fleet["limitsMemory"])
         for got in (medium_on, fleet_on):
