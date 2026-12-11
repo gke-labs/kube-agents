@@ -74,6 +74,49 @@ imagePullSecrets:
 {{- end -}}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentsreleaseimagesibling */}}
+{{- define "kube-agents.releaseImageSibling" -}}
+{{- $parts := .image | splitList "/" -}}
+{{- $ref := last $parts | splitList "@" | first -}}
+{{- $tag := "latest" -}}
+{{- if contains ":" $ref -}}
+{{- $tag = (splitn ":" 2 $ref)._1 -}}
+{{- end -}}
+{{- join "/" (append (initial $parts) (printf "%s:%s" .name $tag)) -}}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentscleanuphookimage */}}
+{{- define "kube-agents.cleanupHookImage" -}}
+{{- $image := .Values.platformAgent.cleanupHook.image | default dict -}}
+{{- if and $image.repository $image.tag -}}
+{{- printf "%s:%v" (include "kube-agents.imageRepository" (dict "repository" $image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .))) $image.tag -}}
+{{- else if or $image.repository $image.tag -}}
+{{- fail "platformAgent.cleanupHook.image: set repository and tag together to run the hook on another image, or leave both empty for this release's a2a-worker image" -}}
+{{- else -}}
+{{- $env := dict -}}
+{{- range $e := (.Values.operator.extraEnv | default list) -}}
+{{- $e = $e | default dict -}}
+{{- $_ := set $env (toString (index $e "name")) (toString (index $e "value" | default "")) -}}
+{{- end -}}
+{{- $worker := get $env "A2A_WORKER_IMAGE" -}}
+{{- if $worker -}}
+{{- $worker -}}
+{{- else -}}
+{{- $operator := printf "%s:%v" (include "kube-agents.imageRepository" (dict "repository" .Values.operator.image.repository "registry" (include "kube-agents.imageRegistry" .))) (.Values.operator.image.tag | default .Chart.AppVersion) -}}
+{{- $agent := printf "%s:%v" (include "kube-agents.imageRepository" (dict "repository" .Values.platformAgent.deployment.image.repository "registry" (include "kube-agents.imageRegistry" .))) (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) -}}
+{{- $discovered := $operator -}}
+{{- if hasKey $env "OPERATOR_IMAGE" -}}{{- $operator = get $env "OPERATOR_IMAGE" -}}{{- end -}}
+{{- if hasKey $env "PLATFORM_AGENT_IMAGE" -}}{{- $agent = get $env "PLATFORM_AGENT_IMAGE" -}}{{- end -}}
+{{- if not (or $operator $agent) -}}{{- $operator = $discovered -}}{{- end -}}
+{{- $source := $operator -}}
+{{- if and $agent (not (contains ":" ($operator | splitList "/" | last | splitList "@" | first))) -}}
+{{- $source = $agent -}}
+{{- end -}}
+{{- include "kube-agents.releaseImageSibling" (dict "image" $source "name" "a2a-worker") -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentsa2abusimagedefaults */}}
 {{- define "kube-agents.a2aBusImageDefaults" -}}
 nats:
@@ -81,7 +124,7 @@ nats:
   tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 natsBox:
   repository: docker.io/natsio/nats-box
-  tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
+  tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
 configReloader:
   repository: docker.io/natsio/nats-server-config-reloader
   tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
@@ -936,6 +979,24 @@ topologySpreadConstraints:
       matchLabels:
         {{- .selectorLabels | nindent 8 }}
 {{- end }}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentspodscheduling */}}
+{{- define "kube-agents.podScheduling" -}}
+{{- $v := . | default dict -}}
+{{- $out := dict -}}
+{{- with $v.nodeSelector -}}
+{{- $_ := set $out "nodeSelector" . -}}
+{{- end -}}
+{{- with $v.tolerations -}}
+{{- $_ := set $out "tolerations" . -}}
+{{- end -}}
+{{- with $v.affinity -}}
+{{- $_ := set $out "affinity" . -}}
+{{- end -}}
+{{- if $out -}}
+{{- toYaml $out -}}
+{{- end -}}
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsreplayshadowselectorlabels */}}

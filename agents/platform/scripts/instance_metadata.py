@@ -60,13 +60,23 @@ RULE_METADATA_FORMAT = "gcp.instance-metadata-format"
 INSTANCE_DESCRIBE = ("compute", "instances", "describe")
 INSTANCE_LIST = ("compute", "instances", "list")
 PROJECT_INFO_DESCRIBE = ("compute", "project-info", "describe")
-# A managed instance group's allInstancesConfig.properties.metadata.
+# A managed instance group's allInstancesConfig.properties.metadata, and
+# per-instance preservedStateFromConfig/preservedStateFromPolicy metadata.
 MIG_DESCRIBE = ("compute", "instance-groups", "managed", "describe")
 MIG_LIST = ("compute", "instance-groups", "managed", "list")
+MIG_LIST_INSTANCES = ("compute", "instance-groups", "managed", "list-instances")
 # An instance template's properties.metadata: the networking audit's §2.9
 # names this read for a dead cluster's node tag.
 TEMPLATE_LIST = ("compute", "instance-templates", "list")
-METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)
+METADATA_READS = (
+    INSTANCE_DESCRIBE,
+    INSTANCE_LIST,
+    PROJECT_INFO_DESCRIBE,
+    MIG_DESCRIBE,
+    MIG_LIST,
+    MIG_LIST_INSTANCES,
+    TEMPLATE_LIST,
+)
 
 FORMAT_FLAG = "--format"
 FLATTEN_FLAG = "--flatten"
@@ -84,13 +94,16 @@ FORCED_FIELDS = (
     "name", "id", "kind", "zone", "status", "statusMessage", "machineType", "labels",
     "networkInterfaces", "creationTimestamp", "lastStartTimestamp", "lastStopTimestamp",
     "selfLink", "description", "tags", "disks", "serviceAccounts", "scheduling", "cpuPlatform",
-    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname", "metadata.items[].key",
+    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname",
+    "reservationAffinity", "resourceStatus", "metadata.items[].key",
     # Project.
     "quotas", "defaultServiceAccount", "defaultNetworkTier", "xpnProjectStatus",
     "commonInstanceMetadata.items[].key",
     # Managed instance group (not allInstancesConfig, which holds metadata).
     "region", "baseInstanceName", "instanceTemplate", "instanceGroup", "targetSize",
     "currentActions", "versions", "autoscaler", "updatePolicy", "namedPorts",
+    # Managed instance (not preservedStateFromConfig/Policy, which hold metadata).
+    "instance", "instanceStatus", "currentAction", "instanceHealth", "version", "lastAttempt",
     # Instance template (not properties.metadata values).
     "properties.machineType", "properties.tags", "properties.metadata.items[].key",
 )
@@ -383,7 +396,11 @@ def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
 # are untouched. Each method's request, from the Compute Engine REST reference
 # (v1): instances.start, .stop, .reset and .delete say "The request body must
 # be empty"; instances.setLabels takes only labels and labelFingerprint, and
-# instances.setTags only items and fingerprint. Matched on the
+# instances.setTags only items and fingerprint; instances.hostError,
+# .preempted, .automaticRestart, .guestTerminate and
+# .terminateOnHostMaintenance are GCE system events with no caller request;
+# and instances.reportHostAsFaulty takes only disruptionSchedule and
+# faultReasons (no metadata). Matched on the
 # method's last two segments ([.] rather than an escape, which the filter
 # string would also read). An empty list leaves out every compute entry.
 RULE_METADATA_LOG_READ = "gcp.instance-metadata-log-read"
@@ -394,6 +411,12 @@ KEPT_COMPUTE_METHODS = (
     "instances.delete",
     "instances.setLabels",
     "instances.setTags",
+    "instances.hostError",
+    "instances.preempted",
+    "instances.automaticRestart",
+    "instances.guestTerminate",
+    "instances.terminateOnHostMaintenance",
+    "instances.reportHostAsFaulty",
 )
 COMPUTE_SERVICE_TERM = 'protoPayload.serviceName="compute.googleapis.com"'
 

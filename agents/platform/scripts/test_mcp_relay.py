@@ -698,6 +698,8 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         for message in (
             self.metadata_call("get_cluster", "projects/p/locations/us-east4/clusters/scratch"),
             self.metadata_call("get_node_pool", "projects/p/locations/us-east4/clusters/scratch/nodePools/default-pool"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/scratch"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/scratch/nodePools/default-pool"),
             {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_node_pools",
                                                                             "arguments": {"parent": "projects/p/locations/us-east4/clusters/scratch"}}},
             # One the broker can't tie to a cluster, while any is excluded.
@@ -768,6 +770,8 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
             self.k8s_call("projects/p/locations/us-east4/clusters/other"),
             self.metadata_call("get_cluster", "projects/p/locations/us-east4/clusters/other"),
             self.metadata_call("get_node_pool", "projects/p/locations/us-east4/clusters/other/nodePools/default-pool"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/other"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/other/nodePools/default-pool"),
             # A field mask is not a resource name: the gke-reliability skill's call.
             {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "get_cluster", "arguments": {
                 "name": "projects/p/locations/us-east4/clusters/other",
@@ -778,7 +782,7 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
                 status, _, body = self._request(message=message)
                 self.assertEqual(status, 200, body)
                 self.assertNotIn("isError", json.loads(body).get("result", {}))
-        self.assertEqual(len(self.upstream_requests), 5)
+        self.assertEqual(len(self.upstream_requests), 7)
 
     def test_a_write_tool_never_reaches_the_upstream(self):
         with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:

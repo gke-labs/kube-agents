@@ -196,16 +196,59 @@ class ForcedJsonTest(unittest.TestCase):
                     self.assertLessEqual(set(fmt[len("json("):-1].split(",")), set(instance_metadata.FORCED_FIELDS))
 
     def test_every_admitted_compute_read_that_carries_metadata_is_registered(self):
-        # `instance-templates list` is admitted, so it is on METADATA_READS
-        # and its fields are in the projection.
+        # `instance-templates list` and `instance-groups managed list-instances`
+        # are admitted, so both are on METADATA_READS and their non-metadata
+        # fields are in the projection.
         import command_policy
 
         self.assertTrue(command_policy.evaluate(["gcloud", "compute", "instance-templates", "list"]).allowed)
         self.assertIn(("compute", "instance-templates", "list"), instance_metadata.METADATA_READS)
-        for field in ("name", "creationTimestamp", "properties.machineType", "properties.tags",
-                      "properties.metadata.items[].key"):
+        self.assertTrue(
+            command_policy.evaluate(
+                ["gcloud", "compute", "instance-groups", "managed", "list-instances", "g", "--zone=z"]
+            ).allowed
+        )
+        self.assertIn(("compute", "instance-groups", "managed", "list-instances"), instance_metadata.METADATA_READS)
+        for field in (
+            "name",
+            "creationTimestamp",
+            "reservationAffinity",
+            "resourceStatus",
+            "instance",
+            "instanceStatus",
+            "currentAction",
+            "instanceHealth",
+            "version",
+            "lastAttempt",
+            "properties.machineType",
+            "properties.tags",
+            "properties.metadata.items[].key",
+        ):
             with self.subTest(field=field):
                 self.assertIn(field, instance_metadata.FORCED_FIELDS)
+        for excluded in ("preservedStateFromConfig", "preservedStateFromPolicy", "allInstancesConfig"):
+            with self.subTest(excluded=excluded):
+                self.assertNotIn(excluded, instance_metadata.FORCED_FIELDS)
+
+    def test_mig_list_instances_redacts_preserved_state_metadata_and_refuses_filter(self):
+        argv = ["gcloud", "compute", "instance-groups", "managed", "list-instances", "g", "--zone=z"]
+        with self.assertRaises(MetadataRefusal):
+            instance_metadata.check_argv(argv + ["--filter=instanceStatus=RUNNING"])
+        out = json.dumps([{
+            "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-1",
+            "instanceStatus": "RUNNING",
+            "currentAction": "RECREATING",
+            "preservedStateFromConfig": {"metadata": {"startup-script": "secret-config-val"}},
+            "preservedStateFromPolicy": {"metadata": {"user-data": "secret-policy-val"}},
+        }])
+        got, count = instance_metadata.redact_output(argv, out, False)
+        self.assertEqual(2, count)
+        self.assertNotIn("secret-config-val", got)
+        self.assertNotIn("secret-policy-val", got)
+        parsed = json.loads(got)[0]
+        self.assertEqual("RECREATING", parsed["currentAction"])
+        self.assertEqual(instance_metadata.REDACTED, parsed["preservedStateFromConfig"]["metadata"]["startup-script"])
+        self.assertEqual(instance_metadata.REDACTED, parsed["preservedStateFromPolicy"]["metadata"]["user-data"])
 
     def test_the_other_compute_reads_that_carry_metadata_stay_refused_by_the_read_only_policy(self):
         # These return metadata too, and METADATA_READS doesn't cover them,
@@ -371,7 +414,7 @@ class ComputeAuditClauseTest(unittest.TestCase):
                        "v1.compute.instanceGroupManagers.createInstances",
                        "v1.compute.regionInstanceGroupManagers.resize", "v1.compute.instanceGroupManagers.resize",
                        "v1.compute.instances.setLabelsX",
-                       "v1.compute.instances.aMethodAddedLater", "compute.instances.preempted", ""):
+                       "v1.compute.instances.aMethodAddedLater", "compute.instances.update", ""):
             with self.subTest(method=method):
                 self.assertNotRegex(method, pattern)
 

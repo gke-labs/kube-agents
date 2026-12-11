@@ -113,6 +113,11 @@ const delegatePlatform = "platform"
 // profile declares), this one keeps junk off the bus.
 func validateDelegate(req lib.DelegateRequest) string {
 	switch {
+	case req.Script != "":
+		// A script child (#8282) is a script run's to ask for, and a script
+		// run has no turn here: every request this adapter takes is a
+		// model's, which names an agent and text, never a script.
+		return refuseDelegateScript
 	case strings.TrimSpace(req.Addressee) == "":
 		return "addressee is required"
 	case strings.TrimSpace(req.Text) == "":
@@ -137,6 +142,7 @@ func validateDelegate(req lib.DelegateRequest) string {
 // the entry a per-entry refusal is about.
 const (
 	refuseBatchNoWidth   = "this conversation takes one task per call; send addressee and text"
+	refuseDelegateScript = "a delegation names an agent and the task's text; it can't name a script"
 	refuseBatchOverWidth = "%d tasks; this conversation may hand out at most %d in one call: split them over turns or pick the ones that matter"
 	batchEntryRefusal    = "task %d: %s"
 )
@@ -150,7 +156,7 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 	if !req.IsBatch() {
 		return validateDelegate(req)
 	}
-	if req.Addressee != "" || req.Text != "" || len(req.Parameters) > 0 || len(req.Tasks) == 0 {
+	if req.Addressee != "" || req.Text != "" || req.Script != "" || len(req.Parameters) > 0 || len(req.Tasks) == 0 {
 		return lib.ValidateDelegateRequest(req).Error()
 	}
 	if width <= 1 {
@@ -160,7 +166,7 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 		return fmt.Sprintf(refuseBatchOverWidth, len(req.Tasks), width)
 	}
 	for i, e := range req.Tasks {
-		if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Parameters: e.Parameters}); why != "" {
+		if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}); why != "" {
 			return fmt.Sprintf(batchEntryRefusal, i+1, why)
 		}
 	}

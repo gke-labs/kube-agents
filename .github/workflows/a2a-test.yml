@@ -101,6 +101,12 @@ on:
       # query session-kv serves the bridge (kanban_board_test.go), so an edit
       # to the query alone has to run them.
       - "agents/platform/scripts/kanban_session_cards.py"
+      # lib's incidentapply_test.go reads the presenter lines the apply
+      # matcher's button branch ports (reply shape, option bullets, sections,
+      # fences, clip), so an edit to one of them alone has to run it.
+      - "agents/platform/scripts/chat_message.py"
+      - "agents/platform/scripts/slack_presenter.py"
+      - "deploy/docker/patches/slack_ux_incident.py"
       # lib/chatmsg validates every shared chat case, and lints every shared
       # lint case, so a case-only change has to run it.
       - "tests/conformance/chat/**"
@@ -204,6 +210,9 @@ jobs:
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
               - "agents/platform/plugins/incident_context/**"
               - "agents/platform/scripts/kanban_session_cards.py"
+              - "agents/platform/scripts/chat_message.py"
+              - "agents/platform/scripts/slack_presenter.py"
+              - "deploy/docker/patches/slack_ux_incident.py"
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
@@ -306,7 +315,7 @@ jobs:
         if: steps.filter.outputs.a2a == 'true'
         run: |
           attempts=4; delay=5; attempt=1
-          until go install github.com/nats-io/natscli/nats@v0.4.0; do
+          until go install github.com/nats-io/natscli/nats@v0.5.1; do
             if [ "$attempt" -ge "$attempts" ]; then
               echo "::error::go install of the nats CLI failed after $attempts attempts"
               exit 1

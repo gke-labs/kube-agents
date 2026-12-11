@@ -64,8 +64,11 @@ const (
 
 	a2aCuratorHindsightPort = 8888
 
-	a2aCuratorEnvGoMemLimit     = "GOMEMLIMIT"
-	a2aCuratorGoMemLimitPercent = 85
+	a2aCuratorEnvGoMemLimit = "GOMEMLIMIT"
+	// a2aCuratorProjectQueryEnvVar, "true", lets the curator answer the
+	// project memory query (a2a/memory projectQueryEnabled).
+	a2aCuratorProjectQueryEnvVar = "CURATOR_PROJECT_QUERY"
+	a2aCuratorGoMemLimitPercent  = 85
 
 	a2aCuratorReadinessPeriod  = 5
 	a2aCuratorReadinessFailure = 3
@@ -231,6 +234,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 								SizeLimit: ptr.To(resource.MustParse(a2aCuratorStateSizeLimit)),
 							}},
 						},
+						a2aCuratorGitopsStateVolume(agent),
 					},
 					Containers: []corev1.Container{{
 						Name:       a2aCuratorContainer,
@@ -248,6 +252,10 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 							{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)},
 							{Name: "LITELLM_BASE_URL", Value: fmt.Sprintf("http://inference-gateway.%s.svc.cluster.local/v1", agent.Namespace)},
 							{Name: a2aCuratorEnvGoMemLimit, Value: a2aCuratorGoMemLimit()},
+							// Rendered with the project query's export and the
+							// curator's publish on its reply subjects, so the
+							// curator subscribes only where it can answer.
+							{Name: a2aCuratorProjectQueryEnvVar, Value: "true"},
 						},
 						Ports: []corev1.ContainerPort{{Name: a2aCuratorPortName, ContainerPort: a2aCuratorStatusPort}},
 						VolumeMounts: []corev1.VolumeMount{
@@ -255,6 +263,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 							a2aNATSCABundleMount(),
 							{Name: a2aCuratorBrokerTokenVolume, MountPath: a2aCuratorBrokerTokenMountDir, ReadOnly: true},
 							{Name: a2aCuratorStateVolume, MountPath: a2aCuratorStateMountPath},
+							{Name: a2aCuratorGitopsStateVolumeName, MountPath: a2aCuratorGitopsStateMountPath, ReadOnly: true},
 						},
 						StartupProbe:    probe(a2aCuratorHealthPath, a2aCuratorStartupPeriod, a2aCuratorStartupFailure),
 						ReadinessProbe:  probe(a2aCuratorReadyPath, a2aCuratorReadinessPeriod, a2aCuratorReadinessFailure),
@@ -407,5 +416,33 @@ func (r *PlatformAgentReconciler) a2aCuratorObjects(agent *agentv1alpha1.Platfor
 		{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorName(agent), Namespace: ns}}, r.Client},
 		{&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorName(agent), Namespace: ns}}, r.Client},
 		{&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorNetpolName(agent), Namespace: ns}}, r.Client},
+	}
+}
+
+const (
+	// a2aCuratorGitopsStateVolumeName mounts the project_repos list of the
+	// agent's gitops-state ConfigMap, where the curator learns which
+	// repositories it indexes into the project bank alone, never the shared
+	// one (curator.go configuredProjectEntry).
+	a2aCuratorGitopsStateVolumeName = "gitops-state"
+	// a2aCuratorGitopsStateMountPath is the curator's defaultPodStateDir.
+	a2aCuratorGitopsStateMountPath = "/etc/gitops"
+)
+
+// a2aCuratorGitopsStateVolume projects project_repos alone. Mounting
+// managed_repos or context_repos too would turn on the curator's role checks
+// against them (resolveConfiguredRepoRole) on every install, refusing index
+// requests it serves today. Optional, so an install whose ConfigMap is
+// missing, or has no project_repos, starts the curator as before.
+func a2aCuratorGitopsStateVolume(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
+	items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}
+	return corev1.Volume{
+		Name: a2aCuratorGitopsStateVolumeName,
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: agent.Name + gitopsStateConfigMapSuffix},
+			Items:                items,
+			DefaultMode:          ptr.To(int32(0444)),
+			Optional:             ptr.To(true),
+		}},
 	}
 }

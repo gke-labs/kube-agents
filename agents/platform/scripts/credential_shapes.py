@@ -395,9 +395,9 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 # A token a tool wrapped across a line break (#8296, the tool-output side of
 # #8092, under the same rule the answer scrubber takes). The head is a
 # token's prefix and as much of the joiner alphabet as follows it
-# (WRAPPED_TOKEN_HEAD), ending in one of WRAPPED_TOKEN_JOINERS; then a line
-# break, the next line's indent, and the run that starts that line. The head,
-# the break and the run become one REDACTED when:
+# (WRAPPED_TOKEN_HEAD), ending in one of WRAPPED_TOKEN_JOINERS; then any spaces
+# or tabs, a line break, the next line's indent, and the run that starts that
+# line. The head, the blanks, the break and the run become one REDACTED when:
 # - the run is all its line holds up to the line's end (trailing spaces or
 #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that blanks
 #   and then a `:` or `=` don't follow. Anything else after the run is the
@@ -407,6 +407,10 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 #   on into the run. So a head shorter than its shape's minimum length still
 #   goes, a token already whole on its line keeps the next line, and a prefix
 #   with a word after it ("ya29." then "Thanks") is not a token.
+# A token wrapped more than once goes on past its rest (`_wrapped_chain_end`):
+# while the last run ends in a joiner and is alone on its line, the next line's
+# run is more of the token when it is a rest by the same rule. There is no cap
+# on the number of lines.
 # A token that ends in a letter or digit before the break isn't read as
 # wrapped, since a whole token may end there. The shapes whose alphabet holds
 # no joiner (GitHub's classic tokens, the bare sk- key, an AWS key id) can't
@@ -473,6 +477,37 @@ def _wrapped_rest_ends_its_line(text: str, at: int) -> bool:
     return i == end or text[i] not in ":="
 
 
+def _wrapped_chain_end(text: str, end: int) -> int:
+    """Where a wrapped token whose rest ends at `end` ends, past any further lines it was wrapped across.
+
+    While the run before `end` ends in a joiner and only blanks follow it to
+    its line's end, the next line's run is taken too if it is a rest by the
+    same rule (`WRAPPED_TOKEN_REST`, `_wrapped_rest_ends_its_line`). No cap:
+    each line taken is consumed, so the work is linear in what is taken.
+
+    What this may swallow: after a wrapped token, a line that is one word
+    ending in a joiner ("pre-", "v1.") is read as more of it, and so is the
+    line after by the same rule, up to the first line that is not one run
+    alone or doesn't end in a joiner; that line, if it is a lone run (a word,
+    a bare key whose separator is on the next line), goes as the token's last
+    part. A false positive redacts text rather than leaking a credential.
+    A value folded at a fixed width (base64 at 64 or 76 characters) breaks
+    wherever the width falls, usually not after a joiner, so it isn't joined.
+    Whether it is a token is decided by the head and its first rest alone
+    (`_wrapped_token_span`), so a token wrapped so narrowly that those two
+    fall short of its shape isn't taken.
+    """
+    while text[end - 1] in WRAPPED_TOKEN_JOINERS:
+        at = end
+        while at < len(text) and text[at] in _BLANKS:
+            at += 1
+        rest = WRAPPED_TOKEN_REST.match(text, at)
+        if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
+            break
+        end = rest.end()
+    return end
+
+
 def _start_across(shape: Any, joined: str, split: int) -> int | None:
     """Where the first match of `shape` in `joined` that runs from before `split` to past it starts, or None.
 
@@ -495,13 +530,20 @@ def _start_across(shape: Any, joined: str, split: int) -> int | None:
 def _wrapped_token_span(text: str, head: re.Match[str]) -> tuple[int, int] | None:
     """Where the wrapped token in `head` starts and ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS).
 
+    The head and its first rest decide whether it is a token; the lines it
+    was wrapped across after that are taken by `_wrapped_chain_end`.
     The token may start after the head does: an earlier prefix glued to it by
     a joiner (`eyJAAAA.` before a JWT, `AIza-` before a Slack token) starts
     the head too, and fails its own shape.
     """
     if head.end() == head.start() or text[head.end() - 1] not in WRAPPED_TOKEN_JOINERS:
         return None
-    rest = WRAPPED_TOKEN_REST.match(text, head.end())
+    # Blanks between the joiner and the break are still the line's end, as
+    # `_wrapped_chain_end` reads them on every later line (#9003).
+    at = head.end()
+    while at < len(text) and text[at] in _BLANKS:
+        at += 1
+    rest = WRAPPED_TOKEN_REST.match(text, at)
     if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
         return None
     joined = head.group(0) + rest.group(1)
@@ -511,7 +553,7 @@ def _wrapped_token_span(text: str, head: re.Match[str]) -> tuple[int, int] | Non
     ]
     if not starts:
         return None
-    return head.start() + min(starts), rest.end()
+    return head.start() + min(starts), _wrapped_chain_end(text, rest.end())
 
 
 def redact_wrapped_tokens(text: str) -> tuple[str, int]:
@@ -617,9 +659,16 @@ def _cut_wrapped_start(text: str) -> int | None:
     from the break once, so the work is linear in the last line.
     """
     tail = _CUT_WRAPPED_REST.search(text, max(0, len(text) - CUT_TAIL_WINDOW_CHARS))
-    if tail is None or tail.start() == 0 or text[tail.start() - 1] not in WRAPPED_TOKEN_JOINERS:
+    if tail is None:
         return None
+    # Blanks between the joiner and the break are still the line's end, as
+    # the uncut pass reads them (`_wrapped_token_span`, #9003). Walked back
+    # from the break, so a long run of blanks is read once.
     brk = tail.start()
+    while brk > 0 and text[brk - 1] in _BLANKS:
+        brk -= 1
+    if brk == 0 or text[brk - 1] not in WRAPPED_TOKEN_JOINERS:
+        return None
     run = len(tail.group(0).lstrip("\r\n \t"))
     line_start = max(text.rfind("\n", 0, brk) + 1, brk - CUT_TAIL_WINDOW_CHARS)
     best = None

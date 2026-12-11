@@ -28,9 +28,10 @@ import (
 // so every test is also a test that the dispatcher is its only writer.
 
 const (
-	adminUser = "admin"
-	adminPass = "admin-pw"
-	workerPW  = "worker-pw"
+	adminUser           = "admin"
+	adminPass           = "admin-pw"
+	workerPW            = "worker-pw"
+	taskSubjectWildcard = "a2a.tasks.*.*.*"
 )
 
 // testConfig is the dispatcher's process settings at test speed.
@@ -103,9 +104,23 @@ type bus struct {
 
 	mu        sync.Mutex
 	terminals map[string][]terminalSeen
+	// holdNotices is each task's hold notices (lib.IsDispatcherHoldNotice
+	// on a supervisor subject), in the order they landed.
+	holdNotices map[string][]holdNoticeSeen
 	// onTerminal, if set before the dispatcher runs, is called with each
 	// terminal's task as it arrives.
 	onTerminal func(taskID string)
+}
+
+type holdNoticeSeen struct {
+	id, text, subject string
+}
+
+// holdNoticesOf is a task's hold notices so far.
+func (b *bus) holdNoticesOf(taskID string) []holdNoticeSeen {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]holdNoticeSeen(nil), b.holdNotices[taskID]...)
 }
 
 type terminalSeen struct {
@@ -154,7 +169,7 @@ func newBusWith(t *testing.T, extra []*natsserver.User, pods ...string) *bus {
 	t.Cleanup(srv.Shutdown)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-	b := &bus{t: t, ctx: ctx, srv: srv, url: srv.ClientURL(), terminals: map[string][]terminalSeen{}}
+	b := &bus{t: t, ctx: ctx, srv: srv, url: srv.ClientURL(), terminals: map[string][]terminalSeen{}, holdNotices: map[string][]holdNoticeSeen{}}
 	b.admin, err = nats.Connect(b.url, nats.UserInfo(adminUser, adminPass))
 	if err != nil {
 		t.Fatal(err)
@@ -179,10 +194,8 @@ func newBusWith(t *testing.T, extra []*natsserver.User, pods ...string) *bus {
 		t.Fatal(err)
 	}
 	b.gateway = b.connect("gateway")
-	for _, class := range []string{lib.TaskClassEvents, lib.TaskClassSupervisor} {
-		if _, err := b.admin.Subscribe("a2a.tasks.*.*."+class, b.onEvent); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := b.admin.Subscribe(taskSubjectWildcard, b.onEvent); err != nil {
+		t.Fatal(err)
 	}
 	return b
 }
@@ -211,11 +224,24 @@ func (b *bus) onEvent(msg *nats.Msg) {
 		return
 	}
 	_, _, class, ok := lib.ParseTaskSubject(msg.Subject)
-	if !ok {
+	if !ok || (class != lib.TaskClassEvents && class != lib.TaskClassSupervisor) {
 		return
 	}
 	var su lib.StatusUpdate
-	if json.Unmarshal(env.Payload, &su) != nil || !su.Final {
+	if json.Unmarshal(env.Payload, &su) != nil {
+		return
+	}
+	if lib.IsDispatcherHoldNoticeEnvelope(msg.Subject, env) {
+		b.mu.Lock()
+		seen := holdNoticeSeen{id: env.EnvelopeID, subject: msg.Subject}
+		if su.Status.Message != nil && len(su.Status.Message.Parts) > 0 {
+			seen.text = su.Status.Message.Parts[0].Text
+		}
+		b.holdNotices[env.TaskID] = append(b.holdNotices[env.TaskID], seen)
+		b.mu.Unlock()
+		return
+	}
+	if !su.Final {
 		return
 	}
 	var text string
