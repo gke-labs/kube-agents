@@ -75,7 +75,8 @@ page under "Why there is no `gke-admin` set".
 - `tag_go_modules.sh`: Tags each Go module listed in its `PUBLISHED_GO_MODULE_DIRS` (today `k8s-api-proxy`) `<dir>/v<X.Y.Z>` at the commit the GA tag `X.Y.Z` points to, so `go get github.com/gke-labs/kube-agents/k8s-api-proxy@v<X.Y.Z>` resolves to the code that release shipped. Go requires the directory prefix and the `v`, which the GA tag has neither of. `release-publish.yml` runs it after `tag_ga_release.sh`; it reads the GA tag rather than stamping anything, and fails only when that tag is missing. Everything else it skips with a notice rather than fail, because the GA tag is already public by then and a failure would hold the release short of its GitHub Release on every re-run: a module whose `go.mod` is absent at the release commit (a patch on a line cut before the module existed), a `go.mod` whose module path is not `github.com/gke-labs/kube-agents/<dir>`, and any release at major 1 or later, where a v1 tag would promise a compatibility nobody has decided on and a v2 tag is one Go rejects on a path without `/v2`. Tagging goes through `ensure_git_tag`, so a re-run skips a tag already at the commit and refuses one elsewhere, and nothing is pushed outside CI. In CI it then asks `proxy.golang.org` for the new version so the first consumer does not wait for the fetch; a failure there is a warning. That request also has `sum.golang.org` record the tag's checksum, so a module tag is permanent once pushed: re-cutting a GA tag by hand cannot move it. Releases before this script existed carry no module tag.
 - `promote_release_images.sh`: Promotes verified container images from candidate commit SHA to GA release tag in GHCR without rebuilding; the images are the ones the candidate's own `common.sh` lists. It reads them from the candidate registry and tags the version there too when that is a second registry, publishes to the additional release registry when one is set, and moves `latest` in each registry it publishes to when the version is the newest GA release ([Where a release reads the commit's images](#where-a-release-reads-the-commits-images-and-publishes-them)).
 - `copy_candidate_images.sh`: Copies a commit's SHA-tagged images from the registry they were published to into a second registry without rebuilding, so that each is there at the source's digest; one already there at another digest is replaced, with a warning. `docker-publish-ghcr.yml` pushes each commit it builds to the candidate repository itself, so `copy-candidate-images.yml` runs this only on a dispatch, for one named commit whose images are in GHCR and not there (a `release/<X.Y>` line whose own copy of the workflow pushes to GHCR, or a `main` commit from before the workflow pushed to the candidate repository); the images are the ones the commit's own `common.sh` lists. The destination repository has to exist, and the workflow's identity needs write on it.
-- `resolve_artifact_registry_hosts.sh`: Writes the Artifact Registry Docker host of `CANDIDATE_REGISTRY_PREFIX` and of `ADDITIONAL_RELEASE_REGISTRY_PREFIX` to `GITHUB_OUTPUT` for `release-publish.yml`'s logins, which send a Google access token to it. Another kind of registry writes nothing; a value that carries the Artifact Registry suffix and whose host is not one fails the run.
+- `read_scan_image_inventory.sh`: Writes the `images.json` of one branch or tag of this repository to a file for `mirror-third-party-images.yml`: the input of a dispatch, else the tag of the published release, else the newest release. The copy step then runs `scripts/mirror_images.sh` on that file with a Google credential, so the script takes the ref only when the remote lists it as exactly one of `refs/heads/<ref>` and `refs/tags/<ref>` (a pull request head and a bare commit are refused), and refuses an inventory in which an entry of a copied origin has a `tagFrom`, a `name` that is not one path segment, or no `repository` or `tag`.
+- `resolve_artifact_registry_hosts.sh`: Writes the Artifact Registry Docker host of `CANDIDATE_REGISTRY_PREFIX` and of `ADDITIONAL_RELEASE_REGISTRY_PREFIX` to `GITHUB_OUTPUT` for `release-publish.yml`'s logins, which send a Google access token to it, and the host of `THIRD_PARTY_SCAN_REGISTRY_PREFIX` for `mirror-third-party-images.yml`'s login. Another kind of registry writes nothing; a value that carries the Artifact Registry suffix and whose host is not one fails the run.
 - `sign_release_images.sh`: Signs promoted GA release container images in GHCR, and in the additional release registry when one is set, using Keyless Cosign OIDC; the images are the ones `common.sh` lists at the release tag's commit (`required_release_images_for_release`: a stamp changes installer, chart and Terraform files only, so that is the candidate's list).
 - `publish_helm_chart.sh`: Packages, publishes, and signs the official kube-agents Helm chart to GHCR as an OCI artifact, and to the additional release registry when one is set. Extracts the chart tree directly from the release commit SHA via `extract_commit_tree`.
 - `generate_release_sbom.sh`: Generates Software Bill of Materials (SBOM) in SPDX 2.3 JSON (`.spdx.json`) and CycloneDX 1.5 JSON (`.cdx.json`) formats using Syft for the staged filesystem bundle (both formats) and each release container image in `REQUIRED_RELEASE_IMAGES` as `common.sh` lists it at the release tag's commit (SPDX only). Staged in an isolated temporary directory and moved atomically into `DIST_DIR`. The `syft` CLI is mandatory in CI (exits 1 if missing or if image SBOM generation fails) and optional locally (warns and skips).
@@ -474,6 +475,66 @@ is written after the checksums are signed, so `checksums.txt` and its Cosign bun
 cover it; that is acceptable while nothing reads it, and signing it is part of the step that
 makes something read it.
 
+### Where the third-party images are copied for the scan
+
+Artifact Analysis scans the images in Artifact Registry, and the images the project does not build
+are not there: an install pulls them from GHCR, Docker Hub, Quay and another project's registry.
+[`mirror-third-party-images.yml`](../../.github/workflows/mirror-third-party-images.yml) copies each
+`third-party` entry of `images.json` into one private Artifact Registry repository, so that the
+same scanner reads them. The copies are for the scan only: no install pulls from that repository.
+
+The workflow starts when a release is published (the pins of that release), each day (the pins
+of the newest release) and on a dispatch, which can name a branch or a tag of this repository in
+`inventory_ref`: `main` gives the pins of the next release. `read_scan_image_inventory.sh` reads
+the `images.json` of that ref. It refuses a pull request head and a bare commit, which can hold
+the commit of a fork, and an entry that could change where a copy goes. No step of
+`release-publish.yml` waits for the workflow, so a copy that fails makes its own run red and stops
+no release.
+
+`scripts/mirror_images.sh` makes the copies with `INCLUDE=third-party`, so the image list has no
+second copy: an entry is at `<prefix>/<name>:<tag>`, with each platform of the source at the
+source's digest. Two entries with one pin (`nats` and the hop of the same version) are two names
+for one digest. A `build-time` entry is not copied: it is a base or builder image, what ships of it
+is inside the first-party images, and the scan of those covers it.
+
+Artifact Analysis stops the updates of the findings of an image that nobody pushed or pulled for 30
+days. A copy of an image that is already there at the source's digest is one existence check, with
+no upload, so the run also reads the manifest of each destination back (`--read-back`). The daily
+run is meant to keep each copy inside the 30 days this way. That is not verified: Artifact Analysis
+may not count a read of a manifest as a pull. `(stale)` on a copy's findings shows that it does not.
+
+The repository variable `THIRD_PARTY_SCAN_REGISTRY_PREFIX` names the destination. While it is
+unset the job is skipped. A maintainer provisions the repository once:
+
+```bash
+gcloud services enable \
+  artifactregistry.googleapis.com \
+  containerscanning.googleapis.com \
+  --project <PROJECT>
+gcloud artifacts repositories create <REPOSITORY> \
+  --project <PROJECT> \
+  --location <LOCATION> \
+  --repository-format docker \
+  --description "Copies of the third-party images of images.json, for vulnerability scanning"
+gcloud artifacts repositories add-iam-policy-binding <REPOSITORY> \
+  --project <PROJECT> \
+  --location <LOCATION> \
+  --member "serviceAccount:<the workflows' Google service account>" \
+  --role roles/artifactregistry.writer
+gh variable set THIRD_PARTY_SCAN_REGISTRY_PREFIX \
+  --repo gke-labs/kube-agents \
+  --body "<LOCATION>-docker.pkg.dev/<PROJECT>/<REPOSITORY>"
+```
+
+Do not grant `allUsers` or `allAuthenticatedUsers` a role on the repository: it is private. A
+person who reads the findings needs `roles/artifactregistry.reader` on the repository and
+`roles/containeranalysis.occurrences.viewer` on the project. Start from
+`gcloud artifacts vulnerabilities list <prefix>/<name>:<tag>`. The tag of a multi-platform copy
+names a manifest list, and the findings can be on the digest of each platform and not on the list.
+Each entry has its own tag, so the default image list and the one `--version` of
+`release_scan_report.py` do not fit this repository; `--image <name> --version <tag>` reads one
+copy.
+
 ### Read this before you dispatch a release
 
 **Every candidate selected for a GA release from `main` must carry a `staging_<ts>_<sha>` tag
@@ -757,6 +818,7 @@ These modular scripts back the corresponding child workflows in `.github/workflo
 | `drift-detect.yml`                | Daily drift report on long-lived envs          | `render_install_env.sh`, `reconcile_environment.sh`, `report_drift.py`                                                                                                                                                                                                                                                                  |
 | `release-scheduler.yml`           | GA release trigger (per promotion, daily tick) | `resolve_scheduled_release.sh`, `record_release_scheduler_skip.sh`, `dispatch_release_pipeline.sh`                                                                                                                                                                                                                                      |
 | `release-publish.yml`             | GA Release Orchestration                       | `decide_release_gate.sh`, `resolve_scheduled_release.sh`, `calculate_next_version.sh`, `resolve_artifact_registry_hosts.sh`, `verify_release_eligibility.sh`, `tag_ga_release.sh`, `tag_go_modules.sh`, `promote_release_images.sh`, `sign_release_images.sh`, `publish_helm_chart.sh`, `publish_github_release.sh`                     |
+| `mirror-third-party-images.yml`   | Copy of the third-party images for the scan    | `resolve_artifact_registry_hosts.sh`, `read_scan_image_inventory.sh`, `scripts/mirror_images.sh`                                                                                                                                                                                                                                        |
 | `release-stage-broken-notify.yml` | Issue and Chat alert: failed stage, stall      | `notify_release_stage_broken.py`                                                                                                                                                                                                                                                                                                        |
 
 `deploy-environment.yml`, `teardown-environment.yml` and `e2e-run.yml` are the rows

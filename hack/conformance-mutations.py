@@ -136,7 +136,8 @@ MUTATIONS: list[Mutation] = [
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName {",
          "v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName && "
-         "!strings.HasPrefix(v.Name, forgeCredentialsVolumePrefix) {"),
+         "!(len(v.Name) >= len(forgeCredentialsVolumePrefix) && "
+         "v.Name[:len(forgeCredentialsVolumePrefix)] == forgeCredentialsVolumePrefix) {"),
         "test_A3_the_exec_tier_keeps_only_two_secret_volumes",
         "keep the forge credentials' Secret volumes on the exec tier too, for "
         "brokered git -- every exec pod then mounts every forge credential",
@@ -1222,6 +1223,40 @@ MUTATIONS: list[Mutation] = [
         "test_A3_no_browser_reads_the_project_query",
         "drop the project query from the browsers' deny list -- web's static "
         "password then reads every planner query that crosses into APP",
+    ),
+    Mutation(
+        "A3-project-switch-spelled-apart",
+        "k8s-operator/internal/controller/platformagent_a2a_curator.go",
+        ('a2aCuratorProjectQueryEnvVar = "CURATOR_PROJECT_QUERY"', 'a2aCuratorProjectQueryEnvVar = "CURATOR_PROJECT_QUERIES"'),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "render the switch under another name -- the pinned spellings differ; "
+        "the curator would never read it and never answer",
+    ),
+    Mutation(
+        "A3-project-switch-forced-on",
+        "a2a/memory/project_query.go",
+        ('\treturn os.Getenv(ProjectQueryEnvVar) == "true"\n', '\treturn os.Getenv(ProjectQueryEnvVar) == "true" || true\n'),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "force the switch on -- the pinned return line changes; a curator on a "
+        "bus with no service reply grant would take requests it can't answer",
+    ),
+    Mutation(
+        "A3-project-subscribe-unswitched",
+        "a2a/memory/curator.go",
+        ("\tif projectQueryEnabled() {\n", "\tif true {\n"),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "subscribe the project query without the switch -- the pinned guard is "
+        "gone; a curator on a bus with no service reply grant would take "
+        "requests it can't answer (the Go switch test fails on it too)",
+    ),
+    Mutation(
+        "A3-curator-project-subscribe-dropped",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\t\ta2aMemoryQuerySubject,\n\t\t\ta2aMemoryProjectSubject,\n", "\t\t\ta2aMemoryQuerySubject,\n"),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "drop the curator's subscribe grant on the project subject -- the pinned "
+        "grant is gone; the server would refuse its subscription (the Go "
+        "real-server test fails on it too)",
     ),
     Mutation(
         "A3-project-list-in-worker-copy",
@@ -4719,8 +4754,8 @@ Mutation(
     Mutation(
         "A4-script-child-repeated-branch-skips-the-checks",
         "a2a/gateway/delegation.go",
-        ("\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
-         "\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
+        ("route.Profile), \"child\", route.Profile)\n\t\t\t}\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
+         "route.Profile), \"child\", route.Profile)\n\t\t\t}\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
         "test_A4_a_script_child_outside_the_parents_scope_is_refused",
         "return a script child's route once its card names the script, since "
         "the card check is the script child's own: it then skips the "
@@ -4730,10 +4765,19 @@ Mutation(
     Mutation(
         "C-delegation-script-branch-repeated",
         "a2a/gateway/delegation.go",
-        ("\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
-         "\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
+        ("route.Profile), \"child\", route.Profile)\n\t\t\t}\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
+         "route.Profile), \"child\", route.Profile)\n\t\t\t}\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
         "test_C_the_gateways_delegation_checks_read_no_script",
         "the same early return, behind a line the tripwire already lists",
+    ),
+    Mutation(
+        "A4-script-child-target-check-dropped",
+        "a2a/gateway/delegation.go",
+        ("\t\t\tif _, ok := scopeCluster(route.Scope); !ok {\n", "\t\t\tif _, ok := scopeCluster(route.Scope); ok && !ok {\n"),
+        "test_A4_a_script_child_needs_a_cluster_target",
+        "never refuse a script child for its target, so the listing offers, "
+        "and the gateway mints, a script child the dispatcher refuses for "
+        "having no cluster",
     ),
     Mutation(
         "C1-adapter-forwards-a-model-script",
@@ -5627,6 +5671,44 @@ Mutation(
         "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
         "add a rule beside the operator's admitting every pod in the agent's "
         "namespace to kube-proxy's metrics port",
+    ),
+    Mutation(
+        "C1-dispatcher-fence-selects-no-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("      app: platformagent-a2a-dispatcher\n  policyTypes:\n",
+         "      app: platformagent-a2a-dispatcher-gone\n  policyTypes:\n"),
+        "test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else",
+        "point the dispatcher's fence at a label no pod carries, which leaves "
+        "the dispatcher's metrics listener open to the whole pod network",
+    ),
+    Mutation(
+        "C1-dispatcher-fence-on-the-status-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("      ports:\n        - port: 9098\n          protocol: TCP\n  podSelector:\n",
+         "      ports:\n        - port: 8080\n          protocol: TCP\n  podSelector:\n"),
+        "test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else",
+        "point the dispatcher's fence at the status port instead of the "
+        "metrics port, so the collector cannot scrape and the counter is "
+        "fenced by nothing the scrape needs",
+    ),
+    Mutation(
+        "C1-dispatcher-fence-on-every-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("              kubernetes.io/metadata.name: gke-gmp-system\n      ports:\n        - port: 9098\n          protocol: TCP\n",
+         "              kubernetes.io/metadata.name: gke-gmp-system\n"),
+        "test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else",
+        "drop the ports from the dispatcher's fence, which admits the "
+        "collector's namespace on every port of the dispatcher",
+    ),
+    Mutation(
+        "C1-dispatcher-fence-every-pod-peer",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("              kubernetes.io/metadata.name: gke-gmp-system\n      ports:\n        - port: 9098\n          protocol: TCP\n",
+         "              kubernetes.io/metadata.name: gke-gmp-system\n        - podSelector: {}\n      ports:\n        - port: 9098\n          protocol: TCP\n"),
+        "test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else",
+        "add a peer to the dispatcher's fence admitting every pod in its "
+        "namespace, the agent's own sandbox included on a single-namespace "
+        "install, to the counter",
     ),
     Mutation(
         "C1-kube-proxy-proxy-port-admits-every-pod",

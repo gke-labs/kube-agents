@@ -1146,6 +1146,47 @@ class C1IsolationIsStructural(unittest.TestCase):
                         "a peer is admitted to a port other than the metrics listener's",
                     )
 
+    def test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else(self) -> None:
+        """The dispatcher's pods are fenced to one peer on one port: the collector,
+        to metrics.
+
+        The dispatcher's metrics listener binds every interface, and its task
+        counter names every profile and tier and how often each failed. The
+        operator renders a fence on the dispatcher's pods: from the
+        managed-Prometheus collector's namespace, to the metrics port, and
+        nothing else. The operator reads none of these counters, so unlike the
+        A2A gateway's fences this one carries no operator rule. A second rule,
+        another peer or another port widens what reads the counter.
+
+        Read from the settled golden, which renders the dispatcher.
+        """
+        documents = h.yaml_documents("golden_settled")
+        dispatchers = [d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith("-a2a-dispatcher")]
+        self.assertEqual(len(dispatchers), 1, "the settled golden no longer renders the profile dispatcher")
+        dispatcher = dispatchers[0]
+        pod_labels = dispatcher["spec"]["template"]["metadata"]["labels"]
+        metrics = [p["containerPort"] for c in h.containers_of(dispatcher) for p in c.get("ports") or [] if p.get("name") == "metrics"]
+        self.assertEqual(len(metrics), 1, "the dispatcher declares no single metrics port")
+
+        def selects(policy: dict) -> bool:
+            match = (policy["spec"].get("podSelector") or {}).get("matchLabels") or {}
+            return all(pod_labels.get(k) == v for k, v in match.items())
+
+        fences = [p for p in h.objects_of_kind(documents, "NetworkPolicy")
+                  if p["metadata"].get("namespace") == dispatcher["metadata"].get("namespace") and selects(p)]
+        self.assertEqual(len(fences), 1, "the dispatcher's pods are not selected by exactly one policy: %r"
+                         % [f["metadata"]["name"] for f in fences])
+        fence = fences[0]
+        self.assertEqual(fence["spec"].get("policyTypes"), ["Ingress"])
+        self.assertEqual(
+            fence["spec"].get("ingress"),
+            [{
+                "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "gke-gmp-system"}}}],
+                "ports": [{"port": metrics[0], "protocol": "TCP"}],
+            }],
+            "the dispatcher's fence admits more than the collector, to more than the metrics port",
+        )
+
     def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
         """kube-proxy's metrics port admits the collector and the operator's pods,
         and the operator reaches no other port.
@@ -2727,6 +2768,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     DELEGATION_SCRIPT_LINES = (
         'ruleDelegationScriptParent = "delegation.script-parent"',
         'ruleDelegationUnknownScript = "delegation.unknown-script"',
+        'ruleDelegationScriptTarget = "delegation.script-target"',
         "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
         "refuse(no.rule, no.notice, append(append([]any{}, no.extra...), scriptAttr(e.Script)...)...)",
         'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee}, '
@@ -2742,6 +2784,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         "return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, "
         'route.Profile, e.Script), "child", route.Profile)',
         "route.ChildScript = e.Script",
+        'if route.ChildScript != "" {',
+        "return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, "
+        'route.Profile), "child", route.Profile)',
         "func cardListsScript(card lib.AgentCard, script string) bool {",
         "return slices.Contains(card.Scripts, script)",
         'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee, '

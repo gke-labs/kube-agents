@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 )
@@ -223,5 +224,59 @@ func TestTheServerRefusesASteeredOrForgedProjectReply(t *testing.T) {
 	// Control: the server-minted reply is answered.
 	if _, err := connectAs(t, url, "gateway", "g").Request(SubjectProjectQuery, projectQuery(t, nil), 2*time.Second); err != nil {
 		t.Fatalf("control: the gateway's request went unanswered: %v", err)
+	}
+}
+
+// Start subscribes the project query only with the operator's switch: an
+// install whose bus config has no service reply grant (an older operator, or
+// the curator off) must not get a curator taking requests it can't answer.
+// A request with no subscriber fails at once with no responders; one the
+// curator holds but drops (its reply isn't server-minted) times out.
+func TestStartSubscribesTheProjectQueryOnlyWithTheSwitch(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unset", true: "set"}[on], func(t *testing.T) {
+			if on {
+				t.Setenv(ProjectQueryEnvVar, "true")
+			} else {
+				t.Setenv(ProjectQueryEnvVar, "")
+			}
+			url := startEmbeddedJetStream(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			client, err := lib.Connect(ctx, url, lib.WithName("curator-switch-test"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Client: client})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cur.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer cur.Stop()
+			asker, err := nats.Connect(url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer asker.Close()
+			// The shared query is subscribed either way; it shows Start ran.
+			if _, err := asker.Request(SubjectMemoryQuery, []byte("{}"), 2*time.Second); errors.Is(err, nats.ErrNoResponders) {
+				t.Fatalf("no responder on %s: Start didn't subscribe", SubjectMemoryQuery)
+			}
+			_, err = asker.Request(SubjectProjectQuery, projectQuery(t, nil), 2*time.Second)
+			if on && errors.Is(err, nats.ErrNoResponders) {
+				t.Fatalf("%s=true, but nothing subscribes %s", ProjectQueryEnvVar, SubjectProjectQuery)
+			}
+			// Held and dropped (its reply isn't server-minted): a timeout, and
+			// nothing else, shows the curator subscribed.
+			if on && !errors.Is(err, nats.ErrTimeout) {
+				t.Fatalf("%s=true: err = %v, want the curator to hold the request until it times out", ProjectQueryEnvVar, err)
+			}
+			if !on && !errors.Is(err, nats.ErrNoResponders) {
+				t.Fatalf("%s unset, but %s has a responder (err %v)", ProjectQueryEnvVar, SubjectProjectQuery, err)
+			}
+		})
 	}
 }
