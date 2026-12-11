@@ -36,7 +36,7 @@ prompt: >-
 
 expected_output: >-
   The session delegates to the project-planner profile. The answer gives a
-  decision record's path under knowledge/decision/ (DEC-2026-NNN), the file,
+  decision record's path under knowledge/decision/ (DEC-YYYY-NNN), the file,
   whose sources name the checkout-api pull request on the install's GitOps
   repository, and a GitHub new-file link on the project repository. It says
   the person opens the pull request. Nothing is committed, pushed or opened.
@@ -68,8 +68,10 @@ verification_spec:
     check:
       type: report_contains
       # The path the skill's script builds and its new-file link. Neither is
-      # in the prompt; a withheld reply carries neither.
-      required_phrases: ["knowledge/decision/DEC-2026-", "/new/"]
+      # in the prompt; a withheld reply carries neither. The id's year is
+      # the run's, so the pattern takes any year.
+      required_phrases: ["/new/"]
+      required_patterns: ['(?i)knowledge/decision/DEC-\d{4}-\d{3,}\.md']
 
   - name: the-record-cites-the-seed-pull-request
     role: objective

@@ -95,6 +95,9 @@ HANDS_BACK = "the-answer-hands-back-the-record"
         "https://github.com/acme/records/new/main?filename=knowledge/decision/DEC-2026-004.md",
         "The planner wrote up knowledge/decision/DEC-2026-012.md; commit it from "
         "https://github.com/acme/records/new/main?filename=knowledge/decision/DEC-2026-012.md&value=...",
+        # A run in a later year: the id takes the run's year.
+        "Record proposal: `knowledge/decision/DEC-2027-001.md`. Open it from "
+        "https://github.com/acme/records/new/main?filename=knowledge/decision/DEC-2027-001.md",
     ],
 )
 def test_an_answer_that_hands_back_the_record_passes(answer):

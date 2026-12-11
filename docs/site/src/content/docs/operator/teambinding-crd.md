@@ -63,3 +63,46 @@ The policy holds a direct write. An identity that can act as a named principal w
 The policy does not hold a delete. A delete with foreground or orphan propagation (`kubectl delete --cascade=foreground`) still finishes only when a named principal removes the finalizer from the binding: the garbage collector's update is refused like each other update.
 
 Where the policy does not render, each principal with a role for the kind can write a binding.
+
+## Bindings from chart values
+
+The chart renders one `TeamBinding` for each entry of the value `teamBindings`, in the install's namespace. An entry has a `name`, and the `members` and `clusters` of the spec above. Give an entry another name than a binding that you made by hand.
+
+```yaml
+admissionPolicy:
+  teamBindingPrincipals:
+    - ana@example.com
+teamBindings:
+  - name: checkout
+    members:
+      - backend: slack
+        user: U0ABC123
+    clusters:
+      - name: prod
+        cluster:
+          projectId: your-project
+          location: us-central1
+          clusterName: prod-cluster
+        namespaces:
+          - checkout
+```
+
+On an install made with `install.sh`, set the two keys in two runs of the installer, for the reason that the paragraphs below give. First run it with the `TF_VAR_extra_helm_values` line of the section above, which has only `admissionPolicy.teamBindingPrincipals`. Then put both keys on the line, and run it again:
+
+```bash
+TF_VAR_extra_helm_values='{admissionPolicy={teamBindingPrincipals=["ana@example.com"]},teamBindings=[{name="checkout",members=[{backend="slack",user="U0ABC123"}],clusters=[{name="prod",cluster={projectId="your-project",location="us-central1",clusterName="prod-cluster"},namespaces=["checkout"]}]}]}'
+```
+
+The chart refuses to render with an entry while `admissionPolicy.teamBindingPrincipals` is empty, and the message names that value. It refuses also where the policy does not render.
+
+Where the policy is in force, the API server checks each create and each change of a binding against the list that the policy in the cluster has at that time. So set the two keys in two steps: name the principals in one upgrade, and add the entries in the next one. A principal that the list does not name is refused, and the upgrade then fails at that binding.
+
+With Helm 3.22 on an install whose policy has the empty list, one `helm upgrade` that brings the first name and an entry together fails at the binding with `UPGRADE FAILED: failed to create resource`. The policy keeps the empty list, and the same upgrade fails again. The two steps pass. The Terraform provider that `install.sh` uses and Helm 4 were not tested.
+
+The list must name the principal that applies the chart. With `install.sh`, Terraform applies the chart with the Google credential of the installer run. That account can be another one than the account that `kubectl auth whoami` prints.
+
+A binding from the values is an object of the Helm release: an entry that leaves the list, and an uninstall, delete it. Another chart version renders the same binding for the same entry.
+
+The chart's values check holds each entry to the limits that this chart's CRD of the kind has, so a value outside them fails at the render. A user id that is only digits, as on `discord`, needs quotes.
+
+A hand-run `helm upgrade` applies no CRDs. On an install from before the kind, apply `charts/kube-agents/crds/` first; without the kind, an upgrade with an entry fails on the unknown kind. The [upgrade modes](/kube-agents/install/upgrade/#upgrade-modes) say which `upgrade.sh` runs apply the CRDs for you.

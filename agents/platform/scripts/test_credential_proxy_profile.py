@@ -3651,6 +3651,115 @@ class UnattendedPermitIsInertTest(unittest.TestCase):
         self.assertEqual([], self.executor.calls)
 
 
+def schedule_trigger(name, stream=None):
+    """A built-in schedule's trigger; the stream is the schedule's name unless given."""
+    schedule = name.partition("/")[2]
+    return task_credential.TaskTrigger(
+        name=name, origin=task_credential.TRIGGER_ORIGIN_BUILTIN, stream=schedule if stream is None else stream
+    )
+
+
+class UnattendedWriteCanaryRefusalTest(unittest.TestCase):
+    """The canary rule of the unattended write permit (unattended-write-permit.md, row 10).
+
+    One function on the trigger of a task credential. No gate calls it yet.
+    """
+
+    refusal = staticmethod(credential_proxy.unattended_write_canary_refusal)
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+
+    def test_the_broker_spells_the_names_of_the_operator_and_the_verifier(self):
+        import declared_intent_search
+
+        suffix = credential_proxy.UNATTENDED_WRITE_CANARY_SUFFIX
+        self.assertEqual(declared_intent_search.CANARY_STREAM_SUFFIX, suffix)
+        go = (FIXTURES.parents[3] / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go").read_text()
+        self.assertIn(f'const builtinCanarySuffix = "{suffix}"', go)
+        self.assertEqual(task_credential.MAX_LABEL, credential_proxy.UNATTENDED_WRITE_SCHEDULE_NAME_MAX)
+
+    def test_a_schedule_whose_name_ends_in_the_suffix_is_refused(self):
+        for name in ("schedule/fleet-audit-canary", "schedule/x-canary", "schedule/canary-canary", "schedule/a-canary-canary"):
+            for stream in (None, ""):
+                with self.subTest(name=name, stream=stream):
+                    self.assertEqual(
+                        credential_proxy.UNATTENDED_WRITE_CANARY_REFUSAL, self.refusal(schedule_trigger(name, stream))
+                    )
+
+    def test_a_stream_that_is_not_the_schedule_name_is_refused(self):
+        # The verifier holds a stream that is there equal to the name. A
+        # trigger where the two differ names no one schedule, so it is refused
+        # whether the suffix is on the stream, on the name or on neither.
+        cases = (
+            ("schedule/fleet-audit", "fleet-audit-canary"),
+            ("schedule/fleet-audit", "fleet-audit-CANARY"),
+            ("schedule/fleet-audit", "fleet-audit-canary "),
+            ("schedule/fleet-audit", "fleet-audit "),
+            ("schedule/fleet-audit", "other"),
+            ("schedule/fleet-audit-canary", "fleet-audit"),
+        )
+        for name, stream in cases:
+            with self.subTest(name=name, stream=stream):
+                self.assertEqual(
+                    credential_proxy.UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL, self.refusal(schedule_trigger(name, stream))
+                )
+
+    def test_a_schedule_that_is_no_canary_passes(self):
+        names = (
+            "schedule/fleet-audit",
+            "schedule/canary",
+            "schedule/canary-audit",
+            "schedule/fleet-canary-audit",
+            "schedule/fleet-audit-canary2",
+            "schedule/fleet-audit-canaryx",
+            "schedule/fleet-auditcanary",
+            "schedule/" + "a" * task_credential.MAX_LABEL,
+        )
+        for name in names:
+            for stream in (None, ""):
+                with self.subTest(name=name, stream=stream):
+                    self.assertIsNone(self.refusal(schedule_trigger(name, stream)))
+
+    def test_a_trigger_with_no_schedule_name_to_read_is_refused(self):
+        builtin = task_credential.TRIGGER_ORIGIN_BUILTIN
+        triggers = {
+            "no trigger": None,
+            "not a trigger": object(),
+            "a bare source": task_credential.TaskTrigger(name="collector", origin=builtin),
+            "the schedule source alone": task_credential.TaskTrigger(name="schedule", origin=builtin),
+            "an empty schedule name": task_credential.TaskTrigger(name="schedule/", origin=builtin),
+            "another source": task_credential.TaskTrigger(name="collector/fleet-audit", origin=builtin),
+            "the source in capitals": task_credential.TaskTrigger(name="Schedule/fleet-audit", origin=builtin),
+            "a name in capitals": task_credential.TaskTrigger(name="schedule/Fleet-Audit-CANARY", origin=builtin),
+            "a name with a slash": task_credential.TaskTrigger(name="schedule/a/b", origin=builtin),
+            "a name with a space after it": task_credential.TaskTrigger(name="schedule/fleet-audit-canary ", origin=builtin),
+            "a name with a line end after it": task_credential.TaskTrigger(name="schedule/fleet-audit-canary\n", origin=builtin),
+            "a name that ends in a hyphen": task_credential.TaskTrigger(name="schedule/fleet-audit-", origin=builtin),
+            "a name longer than a label": task_credential.TaskTrigger(
+                name="schedule/" + "a" * (task_credential.MAX_LABEL + 1), origin=builtin
+            ),
+            "a name that is no text": task_credential.TaskTrigger(name=b"schedule/fleet-audit", origin=builtin),
+            "a stream that is no text": task_credential.TaskTrigger(name="schedule/fleet-audit", origin=builtin, stream=None),
+        }
+        for label, trigger in triggers.items():
+            with self.subTest(trigger=label):
+                self.assertEqual(credential_proxy.UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL, self.refusal(trigger))
+
+    def test_the_trigger_of_a_verified_credential_is_read_as_the_verifier_made_it(self):
+        ProfileRouteTest.setUp(self)
+        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", "read")}
+        self.set_gate()
+        trigger = CredentialProxyHandler.profile_gate.admit(self.principal, UNATTENDED["token"]).task.trigger
+        self.assertFalse(trigger.stream.endswith(credential_proxy.UNATTENDED_WRITE_CANARY_SUFFIX))
+        self.assertIsNone(self.refusal(trigger))
+        canary = dataclasses.replace(
+            trigger,
+            name=trigger.name + credential_proxy.UNATTENDED_WRITE_CANARY_SUFFIX,
+            stream=trigger.stream + credential_proxy.UNATTENDED_WRITE_CANARY_SUFFIX,
+        )
+        self.assertEqual(credential_proxy.UNATTENDED_WRITE_CANARY_REFUSAL, self.refusal(canary))
+
+
 class ClaimsOnlyCredentialTest(unittest.TestCase):
     """A claims-only credential (#5624): bound like any other, then no task.
 
