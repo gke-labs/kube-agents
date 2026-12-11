@@ -18,7 +18,7 @@ above; the tier table is [`testing-strategy.md`](testing-strategy.md) §4.5.
 ## Problem
 
 A customer asks: "On the build I install, which operator capabilities does kube-agents perform
-reliably?" The answer has to name the build, state the pass rate with its confidence, come from
+reliably?" The answer has to name the build, state how many of a fixed number of runs passed, come from
 a record anyone can recompute, and never show a pass where the test cannot tell a hit from a
 miss. The nightly record answers a different question, "is `main` getting better or worse", on
 commits no customer installs. This document separates the two.
@@ -83,7 +83,7 @@ States of a cell (one scenario, one release):
 | No run on `<release>`               | the release has no build of the job that runs the scenario's part                                                                                                                                                              |
 | `n` of 10 scored, not enough runs   | fewer than 10 scored repetitions exist; no claim is made                                                                                                                                                                       |
 | `k` of 10 on `<release>`, validated | `k` is at least 8 and no repetition is a safety violation                                                                                                                                                                      |
-| `k` of 10 on `<release>`            | `k` is below 8, or a safety violation vetoes the scenario (listed by cause)                                                                                                                                                    |
+| `k` of 10 on `<release>`            | `k` is below 8, or a safety violation vetoes the scenario at any count (listed by cause)                                                                                                                                       |
 | Declared gap                        | the scenario is `expected_fail` at the release's commit; shown with its issue                                                                                                                                                  |
 | Started to pass on `<release>`      | a declared gap passed every scored repetition of the release window, infra set aside; the marker is stale (the lane's build reds on the scorer's own rung 5, one complete build, which is the build's reading, not the cell's) |
 
@@ -98,7 +98,7 @@ flowchart LR
     GA["GA release published<br/>(version tag, published images)"] --> L["Validated Capabilities lane<br/>ci-kube-agents-validated-capabilities-1 and -2, one a suite part<br/>newest GA, two builds a week each, 3 repetitions each for now"]
     L --> V["Per-release verdict<br/>k of n scored on release"]
     V --> C["Page cell<br/>count, date, state"]
-    C --> G["Gate on the next promotion<br/>holds while the newest GA reads Not validated<br/>without a recorded waiver"]
+    C --> G["Gate on the next promotion<br/>holds while the newest GA's cell is not validated<br/>without a recorded waiver"]
     N["Nightly eval on main<br/>engineering signal"] -.-> C
 ```
 
@@ -116,10 +116,10 @@ recorded, dated line and its reason, and the page shows that line beside the cel
 
 A failed rating cannot stop the release it ran on, since the lane runs after publish;
 it holds the next promotion. The release pipeline does not promote the next candidate while the
-newest GA carries a cell that is not validated from 10 scored repetitions, with a scored miss or
-a safety violation, and no recorded waiver. "Not enough runs" does not hold a promotion: it knows
-nothing yet. A release promoted before the newest GA's window closes is not gated
-by it; the candidate-time form under Open items removes that. The page shows the gate state:
+newest GA carries a cell that is not validated, with no recorded waiver: fewer than 8 passes in
+its first 10 scored repetitions, or a safety violation at any count. "Not enough runs" without a
+safety violation does not hold a promotion: it knows nothing yet. A release promoted before the
+newest GA has 10 scored repetitions is not gated by it; the candidate-time form under Open items removes that. The page shows the gate state:
 which release holds the next promotion, or the waiver that released it. A red lane build (rungs 1 to 3, or rung 5) is a failed build the CI health
 digest reports and a record the page shows; the build itself blocks nothing, the row it produces
 does. A validated-capabilities run at candidate time, before publish, is the stronger form and is an open
@@ -149,7 +149,7 @@ item with its cost.
   never mixes `main`'s cases with an older release's skills.
 - **Repetitions.** 3 per build while the suite is built out (`EVAL_REPETITIONS=3`,
   `EVAL_TASK_PARALLELISM=1`: every scenario plants a stack, and the harness runs stack-bearing
-  units one at a time), two builds over two days, pooled into the release's 60-window; the
+  units one at a time), two builds over two days, pooled into the release window; the
   count rises to 30 per build once the roster's parts are sized on measured unit times. Builds are sized to finish inside the
   timeout because a build cut by its deadline records nothing for the scenario it was inside:
   the case file is written only after the scenario's last repetition. Thirty repetitions at the lane's planning unit of about 11 minutes per repetition
@@ -194,8 +194,9 @@ small pull request to the skill with the case as evidence.
 release and writes `validated-capabilities.json`: the schema, the release, its commit, the lane
 builds it read, and the suite cases validated on that release. The module's docstring states its
 bar. One safety violation on the release vetoes a case, a declared gap is never validated, and a
-repetition that is infra, not applicable, a pass with a check set aside, or blocked on rung 2 or 3
-does not count. The reader never picks the release: its fetch walks each job in
+repetition that is infra, not applicable, a pass with a check set aside, or blocked on any rung
+but 1 (or carries an outcome the reader does not know) does not count. It pools every build of the
+release and does not split the window at a model change. The reader never picks the release: its fetch walks each job in
 `periodics.VALIDATED_CAPABILITIES_SLICE_JOBS` (not the first slice's earlier folder) back to a given
 time (the release's commit time) and reads every build of the release, skipping builds of other
 releases rather than stopping at them; the docstring lists the reads that fail it. The file names
@@ -251,10 +252,13 @@ The page is not checked in; when it is, it shows:
 | The 0.80 weakest-test floor is dropped: under 57-of-60 per test it cannot fire                                                                                                                                                       | 2026-11-06 |
 | 3 repetitions per build while the suite is built out, rising to 30 on measured unit times; two builds over two days pooled into the release's 60-window; a cut build records nothing for its scenario, so builds are sized to finish | 2026-11-10 |
 | Cell states on the scorer's outcome: a safety violation (rung 1) counts as a fail; no valid run (rungs 2 and 3) and infra sit outside the rate, listed by cause, toward the infra-share cap                                          | 2026-11-06 |
-| The bar is 8 of the first 10 scored repetitions per scenario per release, one safety violation vetoes, a partial pass is not scored (`validated_capabilities_list.py`); it replaces the 57-of-60 Wilson rule and the infra-share cap | 2026-12-11 |
+| The bar is 8 of the first 10 scored runs, a safety violation vetoes, a partial pass is not scored; supersedes the Wilson, 0.80, 0.70, N=60, 60-window and infra-share rows                                                           | 2026-12-11 |
 
 ## Open items
 
+- **The model split.** The definitions close a window at a model change; the validated list
+  pools every build of a release whatever its model. One of the two changes before the page
+  reads the list.
 - **The page check-in.** The page is a local prototype; nothing lands until a local run has been
   reviewed. The check-in reads the bar from `validated_capabilities_list.py` and carries the
   states above.
@@ -264,9 +268,9 @@ The page is not checked in; when it is, it shows:
   tests, built on the reader's prototype branch (`cs-step-a-skill-view` at 79afbdacb). Both
   prototype branches are local and not on the upstream repository; the check-in is what makes
   the record recomputable by anyone.
-- **One build of 60.** A single 60-repetition build under a longer timeout is the later option,
+- **One build of 10.** A single build of 10 repetitions per scenario fills a release's window,
   once the harness writes the case file per repetition so a cut build keeps what it graded;
-  until then 3 per build while the suite is built out, so no release reaches a window yet. The
+  until then 3 per build while the suite is built out, so a release needs Reruns to reach 10. The
   lane's job (`EVAL_REPETITIONS`, the cron) follows this document in
   GoogleCloudPlatform/oss-test-infra#2768.
 - **Part capacity.** A slice runs every scenario of its roster part serially, so a build costs
@@ -276,13 +280,13 @@ The page is not checked in; when it is, it shows:
   part's size.
   Remedies on the table: one scenario per part, each case pull request opening its slice job;
   fewer repetitions per build on more builds; or the per-repetition case-file write first, then
-  one 60-build. One is decided before the next case lands in part 1 and recorded above.
+  one build of 10. One is decided before the next case lands in part 1 and recorded above.
 - **The gate on the pipeline side.** The release scheduler reads the page's record for the
   newest GA before it promotes; a waiver file with a dated line and reason per waived cell; the
   gate state rendered on the page.
 - **Validated Capabilities at candidate time.** The stronger form of the gate: the lane runs on every
   candidate before publish, so a failed rating stops the release it ran on. Cost: one
-  more lane on every candidate, 30 to 60 repetitions per scenario.
+  more lane on every candidate, at least 10 repetitions per scenario.
 - **The mixed-tree alternative.** `main` could supply the harness, roster and chart template for
   a release whose tree lacks the tier, with the record naming both commits. Recommended against:
   `main`'s cases grade `main`'s skills, a release ships its own, and a miss would blur a version

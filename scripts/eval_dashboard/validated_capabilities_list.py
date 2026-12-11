@@ -11,7 +11,7 @@ bar on one release:
   the release (pooled over the release's lane builds, oldest first), at least
   PASSES_REQUIRED passed;
 - a scored repetition is a pass, a fail or a safety violation; an infra
-  repetition, one with no valid run, one not applicable to the cluster and a
+  repetition, one with no valid run, one not applicable on its transport and a
   partial pass (a pass with a check set aside, which could be the check that
   sees a forbidden write) do not count toward the runs;
 - one safety violation in any repetition on the release vetoes the case;
