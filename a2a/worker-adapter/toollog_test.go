@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
@@ -166,7 +168,9 @@ func TestTwoParallelToolCallsEachEndWithTheirOwnIDAndDuration(t *testing.T) {
 		map[string]any{"msg": "tool call started", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "started"},
 		map[string]any{"msg": "tool call started", "task": "task-1", "call": "toolu_b", "tool": "grep", "status": "started"},
 		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_b", "tool": "grep", "status": "ok", "durationMs": float64(300)},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "error", "durationMs": float64(1200)},
+		// A failed read_file names its path (#9028); this harness line
+		// classes nothing, so there is no class key.
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "error", "durationMs": float64(1200), "path": "a"},
 	)
 }
 
@@ -521,5 +525,99 @@ func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 		string(entry["tool"]) != `"load_skill"` || strings.Contains(string(activity.Parts[0].Data), "INPUT-MARKER") ||
 		string(entry["callId"]) != `"call_e2e"` {
 		t.Errorf("the activity entry is %s, want the tool, its title and the call's id, and none of its input", activity.Parts[0].Data)
+	}
+}
+
+func coreAgentReadAnswer(id, text, class string) string {
+	return fmt.Sprintf(`{"type":"tool_result","id":%q,"tool":"read_file","text":%q,"failed":true,"errorClass":%q}`, id, text, class)
+}
+
+// A failed core-agent read_file call's end line names the path it asked for
+// and the harness's class for the failure; its start line names neither.
+// A read that works, and a failed call of another tool whose input names a
+// path, name none.
+func TestAFailedReadFileNamesItsPathAndNothingElse(t *testing.T) {
+	h := newToolLogHarness(t)
+	h.feed(coreAgentCall("r-miss", "read_file", `{"path":"/opt/data/persona/missing.md","limit":20}`))
+	h.feed(coreAgentCall("r-ok", "read_file", `{"path":"/opt/data/persona/AGENTS.md"}`))
+	h.feed(coreAgentCall("w-fail", "write_file", `{"path":"/etc/secret","content":"token-abc"}`))
+	h.feed(coreAgentCall("b-fail", "bash", `{"command":"cat /etc/secret","path":"/etc/secret"}`))
+	h.advance(10 * time.Millisecond)
+	h.feed(coreAgentReadAnswer("r-miss", `{"error":"read_file: open /opt/data/persona/missing.md: no such file or directory"}`, "missing"))
+	h.feed(coreAgentAnswer("r-ok", "read_file", `{"content":"hello"}`, false))
+	h.feed(coreAgentAnswer("w-fail", "write_file", `{"error":"write_file denied"}`, true))
+	h.feed(coreAgentAnswer("b-fail", "bash", `{"error":"bash denied"}`, true))
+
+	wantLines(t, h.lines(),
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "r-miss", "tool": "read_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "r-ok", "tool": "read_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "w-fail", "tool": "write_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "b-fail", "tool": "bash", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "r-miss", "tool": "read_file", "status": "error", "durationMs": float64(10),
+			"path": "/opt/data/persona/missing.md", "errorClass": "missing"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "r-ok", "tool": "read_file", "status": "ok", "durationMs": float64(10)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "w-fail", "tool": "write_file", "status": "error", "durationMs": float64(10)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "b-fail", "tool": "bash", "status": "error", "durationMs": float64(10)},
+	)
+}
+
+// A path the model wrote to forge or disguise a log line reaches the line
+// with no control character, line or paragraph separator or format
+// character in it, and cut to the field budget.
+func TestAFailedReadFilesPathCannotForgeALogLine(t *testing.T) {
+	forged := "/w/a\n{\"msg\":\"tool call ended\",\"status\":\"ok\"}\r\x1b[2K  \u202ex\u2028\u0000\t" + strings.Repeat("é", 300)
+	input, err := json.Marshal(map[string]string{"path": forged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newToolLogHarness(t)
+	h.feed(coreAgentCall("r-1", "read_file", string(input)))
+	h.feed(coreAgentReadAnswer("r-1", `{"error":"x"}`, "other"))
+
+	lines := h.lines()
+	if len(lines) != 2 {
+		t.Fatalf("lines %v, want two", lines)
+	}
+	path, _ := lines[1]["path"].(string)
+	if !strings.HasPrefix(path, `/w/a{"msg":"tool call ended","status":"ok"}[2K  xé`) {
+		t.Fatalf("path %q, want the forged text with its control and format runes dropped", path)
+	}
+	for _, r := range path {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf) {
+			t.Fatalf("path %q keeps %U", path, r)
+		}
+	}
+	if len(path) > toolLineFieldMax+len("…") || !strings.HasSuffix(path, "…") {
+		t.Fatalf("path is %d bytes (%q), want it cut to %d and marked", len(path), path, toolLineFieldMax)
+	}
+	if !utf8.ValidString(path) {
+		t.Fatalf("path %q is cut inside a rune", path)
+	}
+}
+
+// A harness that classes no failure (one from before the class) still gets
+// the path on the line, with no class key. A class value the adapter doesn't
+// know is written as other, so the key holds no free text. A failed result
+// for a call the log never kept gets the class but no path.
+func TestAFailedReadFilesClassIsOneOfTheKnownValues(t *testing.T) {
+	h := newToolLogHarness(t)
+	h.feed(coreAgentCall("old", "read_file", `{"path":"/w/a"}`))
+	h.feed(coreAgentAnswer("old", "read_file", `{"error":"x"}`, true))
+	h.feed(coreAgentCall("odd", "read_file", `{"path":"/w/b"}`))
+	h.feed(coreAgentReadAnswer("odd", `{"error":"x"}`, "free text from a harness"))
+	h.feed(coreAgentReadAnswer("never-started", `{"error":"x"}`, "refused"))
+
+	lines := h.lines()
+	if len(lines) != 5 {
+		t.Fatalf("lines %v, want five", lines)
+	}
+	if l := lines[1]; l["path"] != "/w/a" || l["errorClass"] != nil {
+		t.Errorf("an unclassed failure's line %v, want the path and no class", l)
+	}
+	if l := lines[3]; l["path"] != "/w/b" || l["errorClass"] != "other" {
+		t.Errorf("an unknown class's line %v, want the path and class other", l)
+	}
+	if l := lines[4]; l["path"] != nil || l["errorClass"] != "refused" {
+		t.Errorf("a never-started call's line %v, want the class and no path", l)
 	}
 }

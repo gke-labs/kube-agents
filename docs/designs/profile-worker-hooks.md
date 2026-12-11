@@ -172,7 +172,10 @@ Antigravity driver does not have it today:
 - The core-agent driver reads the call's id on the tool call, and the same id, the tool's name
   and a failed flag on the tool result. The result event carries them to the adapter. Its skill
   call is a call of `load_skill`, and the skill's name is the `name` key of that call's input. A
-  profile task runs on that harness type.
+  `read_file` call's path is the `path` key of its input. A failed `read_file` result carries the
+  harness's class for the failure (`errorClass`: `missing`, `refused` or `other`). The harness
+  reads the class from the tool's error before ADK words it for the model, from the error's chain
+  and never its text. A profile task runs on that harness type.
 - The adapter measures the duration between the two events. The core-agent driver reads no
   duration for one tool.
 - An Antigravity driver gets the same from its stream. A tool step has a step index (today it
@@ -205,6 +208,14 @@ Limits of the record:
   The approver's words
   ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
   "I'm happy to ratify the skill-name length cap that's already built."
+- Proposed on this decided row, for the approver's answer
+  ([#9028](https://github.com/gke-labs/kube-agents/issues/9028)): a failed `read_file` call's end
+  line also holds the path the call asked for and the failure's class. The path is the model's
+  text. The adapter drops its control characters, line and paragraph separators and format
+  characters, and cuts it to the 200-byte field budget. It writes the path for no successful read
+  and no other tool. The class is `missing`, `refused` or `other`, and the adapter writes `other`
+  for any other value, so that field holds no free text. A gate refusal that wraps no sentinel
+  error, such as core-agent's scope denial, is `other` until core-agent gives it one.
 - The metric reads the skill's name from the arguments of the Hermes tool `skill_view` today.
   For a profile task it will read the skill's name field of the adapter's line. That reader
   change is part of this group.
