@@ -258,6 +258,16 @@ func TestAKeyedHomePostRecordsItsThread(t *testing.T) {
 	}
 	if want := lib.NotifyPlatformGchat + "|" + testHome + "|" + testHome + "/threads/T3"; len(got) != 3 || got[2] != want {
 		t.Fatalf("recorded = %v, want %s third", got, want)
+	}	// A keyed reply into a named thread that is too long for one message
+	// goes down the chunked path, and opens nothing there either.
+	p.mu.Lock()
+	p.landsIn, p.failAt = testHome+"/threads/T9", 0
+	p.mu.Unlock()
+	if r := serveJSON(t, n, lib.NotifyRequest{Text: strings.Repeat("x", discordChunk+10), Thread: testHome + "/threads/T9", Update: "alert-s5"}); r.Error != "" {
+		t.Fatalf("long keyed reply: %+v", r)
+	}
+	if len(got) != 3 {
+		t.Fatalf("a long keyed reply into a named thread was recorded: %v", got)
 	}
 }
 
@@ -458,6 +468,71 @@ func TestAnEventThreadDeliveryPostsIntoItsThread(t *testing.T) {
 	}
 	if posts := home.all(); len(posts) != 1 || posts[0].thread != alertThreadTS {
 		t.Fatalf("posts = %+v, want one reply in the alert's thread", posts)
+	}
+}
+
+// TestAnEventRunWithoutAThreadDeliveryPostsNothing: an event trigger's run
+// whose delivery is chat or local (the event watcher's default) ends with no
+// home post and no scheduled report: only a thread delivery is delivered
+// from an event's own conversation. The gate that lets a thread delivery
+// through must not let these through with it.
+func TestAnEventRunWithoutAThreadDeliveryPostsNothing(t *testing.T) {
+	for _, mode := range []string{lib.ScheduleDeliveryChat, lib.ScheduleDeliveryLocal} {
+		t.Run(mode, func(t *testing.T) {
+			tr := startTriggerRig(t, func(c *Config) { c.TriggerEventKinds = []string{"event-watcher/k8s-event"} })
+			home := &threadedReporter{}
+			tr.g.setHomeReporters(home)
+			s := goodEventSubmit("k8s-event", "k8s-evt-"+mode)
+			s.Delivery.Mode = mode
+			reply := tr.submit(t, "event-watcher", s)
+			if reply.Refused != nil || reply.TaskID == "" {
+				t.Fatalf("reply = %+v, want a task", reply)
+			}
+			waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+			var origin lib.Envelope
+			if err := json.Unmarshal(tr.submissions()[0].Data, &origin); err != nil {
+				t.Fatal(err)
+			}
+			completeTask(t, tr.execFor(t, &origin, s.Profile), "Triage: the pod is out of memory.")
+			waitForRecord(t, tr.rig, triggerConversationPrefix+s.IdempotencyKey, "the run's terminal", func(rec *SessionRecord) bool {
+				return rec.ActiveTask == nil
+			})
+			// The report, had it been delivered, is written before the
+			// terminal settles; give a stray background write time anyway.
+			time.Sleep(200 * time.Millisecond)
+			if rep := readScheduledReport(t, tr.rig, s.Delivery.JobKey, reply.TaskID); rep != nil {
+				t.Errorf("an event run with mode %s recorded a scheduled report: %+v", mode, rep)
+			}
+			if posts := home.all(); len(posts) != 0 {
+				t.Errorf("an event run with mode %s posted to the home channel: %+v", mode, posts)
+			}
+		})
+	}
+}
+
+// TestOnlyAScheduleOrAnEventThreadRunDeliversItsReport: the gate itself. A
+// schedule's conversation always delivers; an event trigger's delivers only a
+// thread delivery; any other conversation never does, whatever delivery its
+// task entry names.
+func TestOnlyAScheduleOrAnEventThreadRunDeliversItsReport(t *testing.T) {
+	thread, chat := threadDelivery(), lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: "k8s-event"}
+	for _, tc := range []struct {
+		name string
+		key  string
+		d    *lib.ScheduleDelivery
+		want bool
+	}{
+		{"a schedule's run", scheduleConversation, &chat, true},
+		{"an event run with a thread delivery", triggerConversationPrefix + "event-watcher/k8s-event/a", &thread, true},
+		{"an event run with a chat delivery", triggerConversationPrefix + "event-watcher/k8s-event/b", &chat, false},
+		{"an event run with no delivery", triggerConversationPrefix + "event-watcher/k8s-event/c", nil, false},
+		{"a chat conversation's task naming a thread delivery", "slack:C0HOME:1763100000.000100", &thread, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deliversRunReport(&SessionRecord{Key: tc.key}, TaskRef{Delivery: tc.d}); got != tc.want {
+				t.Fatalf("deliversRunReport = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
