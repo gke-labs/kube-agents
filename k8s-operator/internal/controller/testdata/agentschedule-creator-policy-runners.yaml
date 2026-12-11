@@ -128,7 +128,7 @@ spec:
         !('kubeagents.x-k8s.io/run-now' in variables.newAnnotations) ||
         ('kubeagents.x-k8s.io/run-now' in variables.oldAnnotations &&
           variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now']) ||
-        (params != null && request.userInfo.username in params.spec.usernames &&
+        (params != null && has(params.spec.usernames) && request.userInfo.username in params.spec.usernames &&
           request.operation == 'UPDATE' && !variables.specChanged &&
           (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
           variables.newAnnotations.all(k, k == 'kubeagents.x-k8s.io/run-now' ||

@@ -79,7 +79,7 @@ var agentScheduleCreatorPolicyValidations = []string{
 // is null and the alternative is false; the binding's
 // parameterNotFoundAction Deny refuses such a namespace's matched writes
 // before the rules run.
-const agentScheduleCreatorPolicyRunnerAlternative = "(params != null && request.userInfo.username in params.spec.usernames &&\n" +
+const agentScheduleCreatorPolicyRunnerAlternative = "(params != null && has(params.spec.usernames) && request.userInfo.username in params.spec.usernames &&\n" +
 	"  request.operation == 'UPDATE' && !variables.specChanged &&\n" +
 	"  (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&\n" +
 	"  variables.newAnnotations.all(k, k == '" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' ||\n" +

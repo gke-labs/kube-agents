@@ -213,7 +213,7 @@ CRD_INTRO = (
     "table) prints the whole text. The Constraints column lists the "
     "schema bounds on a field: allowed values, ranges, lengths and patterns. The API "
     "server also enforces CEL rules on these fields and on whole sections, which the "
-    "column does not show; `kubectl get crd {resource}s.{group} -o yaml` lists them "
+    "column does not show; `kubectl get crd {plural}.{group} -o yaml` lists them "
     "under `x-kubernetes-validations`, each with the message the API server returns "
     "when a value breaks it. For what the fields do together, read the "
     "[{kind} CRD]({guide}) guide."
@@ -949,12 +949,34 @@ def render_crd_row(field: dict) -> str:
     )
 
 
+CRD_BASES_DIR = REPO / "k8s-operator" / "config" / "crd" / "bases"
+
+
+@functools.cache
+def crd_plural(kind: str) -> str:
+    """The kind's CRD plural, read from its generated base CRD (spec.names.plural).
+
+    Appending "s" to the lowercased kind is wrong for a kind that already ends
+    in "s" (ScheduleRunners); the generated CRD carries the name the API server
+    serves. Falls back to the lowercased kind plus "s" when no base CRD names it.
+    """
+    for path in sorted(CRD_BASES_DIR.glob("*.yaml")):
+        text = path.read_text(encoding="utf-8")
+        names = re.search(r"^  names:\n((?:    .*\n)+)", text, re.MULTILINE)
+        if not names or not re.search(rf"^    kind: {re.escape(kind)}$", names.group(1), re.MULTILINE):
+            continue
+        plural = re.search(r"^    plural: (\S+)$", names.group(1), re.MULTILINE)
+        if plural:
+            return plural.group(1)
+    return kind.lower() + "s"
+
+
 def gen_crd_fields(kind: str) -> str:
     """Render one kind's page body: the intro paragraph, then a spec and a status table."""
     entry = crd_model()[kind]
     out: list[str] = [
         CRD_INTRO.format(
-            kind=kind, resource=kind.lower(), group=CRD_GROUP, guide=CRD_GUIDES[kind]
+            kind=kind, resource=kind.lower(), plural=crd_plural(kind), group=CRD_GROUP, guide=CRD_GUIDES[kind]
         ),
         "",
     ]

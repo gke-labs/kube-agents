@@ -729,3 +729,17 @@ def collect_defaults(schema: dict, external: set[str], prefix: str, defaults: di
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CRDPluralTest(unittest.TestCase):
+    """The intro's `kubectl get crd` names the CRD as the API server serves it."""
+
+    def test_every_kind_reads_its_plural_from_the_generated_crd(self):
+        for kind in generate_docs.CRD_KINDS:
+            with self.subTest(kind=kind):
+                plural = generate_docs.crd_plural(kind)
+                bases = list(generate_docs.CRD_BASES_DIR.glob(f"*_{plural}.yaml"))
+                self.assertEqual(1, len(bases), f"no base CRD file for {kind} as {plural}")
+
+    def test_a_kind_ending_in_s_isnt_given_a_second_s(self):
+        self.assertEqual("schedulerunners", generate_docs.crd_plural("ScheduleRunners"))

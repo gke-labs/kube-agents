@@ -22,6 +22,6 @@ spec:
 
 ## Who may write one
 
-Only the operator. Its ClusterRole grants the kind, and no aggregated role does, so a namespace's admin can't list another identity. The operator watches the list, so an edit or a deletion requeues the namespace's agents, and their pass puts it back. It owns the object through an owner reference to each PlatformAgent in the namespace, so the object goes when the last of them does.
+Only the operator. Its namespaced Role, in the install and profiles namespaces, is the only role that may write the kind (its ClusterRole only reads it), and no aggregated role grants it, so a namespace's admin can't list another identity. The operator watches the list, so an edit or a deletion requeues the namespace's agents, and their pass puts it back. It owns the object through an owner reference to each PlatformAgent in the namespace, so the object goes when the last of them does.
 
 [ScheduleRunners fields](/kube-agents/operator/schedulerunners-fields/) lists the field and its limits.
