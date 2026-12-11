@@ -5852,7 +5852,10 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
         gateway = self._go_body(identities, "func gatewayIdentity(")
         self.assertIn("if gatewayAsksProjectMemory(agent) {\n\t\tpublish = append(publish, a2aMemoryProjectSubject)\n\t}", gateway)
-        code = "\n".join(l for l in identities.splitlines() if not l.lstrip().startswith("//"))
+        # The browsers' deny list names the subject too; a deny grants
+        # nothing, so it is set aside before the grants are counted.
+        deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
+        code = "\n".join(l for l in identities.replace(deny, "").splitlines() if not l.lstrip().startswith("//"))
         # The constant, the gateway's publish, and the curator's subscribe.
         self.assertEqual(len(re.findall(r"\ba2aMemoryProjectSubject\b", code)), 3)
         planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
