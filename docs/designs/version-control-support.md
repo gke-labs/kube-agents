@@ -683,7 +683,7 @@ only with a verified task credential. `ROLE_VCS_VERBS` gives it the reads
 `vcs:proposal-create` permit. Each write is held to the install's own work: a
 `platform-agent/` branch named bare, no branch carrying somebody else's open
 proposal, a proposal opened by the install's login from its own branch in this
-repository, and no label edit. Its `issue-list` search fields may start no search
+repository, no label edit, and no branch at or below `platform-agent/schedule`. Its `issue-list` search fields may start no search
 qualifier of their own (plain words in `query`, no quote or backslash in a label name), and
 its `identity` with no repository answers the managed list's names (`{managedRepositories:
 [host/path, …]}`, the entries the managed check compares against, without their provider

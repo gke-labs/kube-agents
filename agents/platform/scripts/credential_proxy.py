@@ -1937,6 +1937,10 @@ RULE_CALLER_VCS_OWNERSHIP = "caller.vcs-ownership"
 # A profile caller's proposal-update that edits labels (#3993): refused whoever
 # owns the proposal (vcs_broker.ProfileLabelsRefused).
 RULE_CALLER_VCS_LABELS = "caller.vcs-labels"
+# A profile caller's permitted write on a branch kept for a schedule's
+# unattended writes (vcs_broker.ScheduleBranchRefused;
+# docs/designs/unattended-write-permit.md, row 7).
+RULE_CALLER_VCS_SCHEDULE_BRANCH = "caller.vcs-schedule-branch"
 # A profile caller's issue-list whose `query` carries a search qualifier
 # (#6247): GitHub composes `query` ahead of its own `repo:` qualifier, so a
 # `repo:` or `org:` in it would widen the search past the managed repository.
@@ -24191,11 +24195,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     try:
                         self.vcs.require_agent_proposal(verb, payload)
                     except vcs_broker.ProposalNotOurs as exc:
-                        rule = (
-                            RULE_CALLER_VCS_LABELS
-                            if isinstance(exc, vcs_broker.ProfileLabelsRefused)
-                            else RULE_CALLER_VCS_OWNERSHIP
-                        )
+                        if isinstance(exc, vcs_broker.ProfileLabelsRefused):
+                            rule = RULE_CALLER_VCS_LABELS
+                        elif isinstance(exc, vcs_broker.ScheduleBranchRefused):
+                            rule = RULE_CALLER_VCS_SCHEDULE_BRANCH
+                        else:
+                            rule = RULE_CALLER_VCS_OWNERSHIP
                         LOGGER.warning(
                             "vcs write refused for a profile caller verb=%s rule=%s reason=%s",
                             _sanitize_for_logging(verb),

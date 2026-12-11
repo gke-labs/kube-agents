@@ -342,6 +342,105 @@ MUTATIONS: list[Mutation] = [
         "the permit says a change was asked for -- though not which one",
     ),
     Mutation(
+        "A3-profile-publish-on-a-schedules-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            if schedule_branch_reserved(branch):\n",
+         "            if False:\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "let a confirmed task publish under platform-agent/schedule, a branch "
+        "under the install's own prefix like any other",
+    ),
+    Mutation(
+        "A3-profile-create-on-a-schedules-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            if schedule_branch_reserved(source):\n",
+         "            if False:\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "open a confirmed task's proposal from a schedule's branch, since "
+        "publish already refused the branch",
+    ),
+    Mutation(
+        "A3-profile-update-on-a-schedules-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            if schedule_branch_reserved(head):\n",
+         "            if False:\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "let a confirmed task retitle a schedule's proposal: the install opened "
+        "it, so the ownership bar passes it",
+    ),
+    Mutation(
+        "A3-a-schedules-branch-under-the-ownership-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                            rule = RULE_CALLER_VCS_SCHEDULE_BRANCH\n",
+         "                            rule = RULE_CALLER_VCS_OWNERSHIP\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "answer a schedule's branch under the ownership rule, one refusal being "
+        "as good as another in the log",
+    ),
+    Mutation(
+        "A3-practice-label-on-a-schedules-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        held = schedule_label_refusal(proposal) if on else None\n",
+         "        held = None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_schedules_proposal",
+        "judge a schedule's proposal for the auto-merge label like any other "
+        "proposal of the install's login",
+    ),
+    Mutation(
+        "A3-risk-label-on-a-schedules-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        held = schedule_label_refusal(proposal) if wants_rules else None\n",
+         "        held = None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_schedules_proposal",
+        "hold the label back in the practice verb alone, though a publish "
+        "reaches the risk verb's label write with no label verb",
+    ),
+    Mutation(
+        "A3-a-schedules-label-on-an-unread-head-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if not name or name.startswith(FULL_REF_PREFIX):\n        return SCHEDULE_HEAD_UNREAD_REASON\n",
+         "    if not name or name.startswith(FULL_REF_PREFIX):\n        return None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_schedules_proposal",
+        "label a proposal whose head branch the forge did not name, an empty "
+        "name or a pull ref being under no schedule's prefix",
+    ),
+    Mutation(
+        "A3-a-schedules-ref-not-normalized",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    name = short_branch(ref.strip()).casefold()\n",
+         "    name = ref.strip().casefold()\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_schedules_proposal",
+        "match the schedule prefix on the ref as written, so a head named with "
+        "refs/heads/ in front is outside it",
+    ),
+    Mutation(
+        "A3-a-schedules-branch-in-another-letter-case",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    name = short_branch(ref.strip()).casefold()\n",
+         "    name = short_branch(ref.strip())\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "match the prefix as git compares refs, byte for byte, though a forge "
+        "or a file system that folds case reads Schedule as schedule",
+    ),
+    Mutation(
+        "A3-a-schedules-branch-with-an-empty-part",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    name = \"/\".join(part for part in name.split(\"/\") if part and part != \".\")\n",
+         "    name = name\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "leave platform-agent//schedule to git, which refuses the refspec "
+        "today, though git's own normal form reads it as the schedule's branch",
+    ),
+    Mutation(
+        "A3-profile-create-into-a-schedules-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            if isinstance(target, str) and schedule_branch_reserved(target):\n",
+         "            if False:\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "hold only the head of a confirmed task's proposal off a schedule's "
+        "branch, though a merge writes the target",
+    ),
+    Mutation(
         "A3-profile-create-claim-token",
         "agents/platform/scripts/credential_proxy.py",
         ("    return verb == PROPOSAL_CREATE_VERB and role != CALLER_ROLE_PROFILE\n",
