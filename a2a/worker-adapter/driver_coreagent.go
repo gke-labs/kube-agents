@@ -299,8 +299,10 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 		// The harness streams the model's text as it arrives, a piece per
 		// line (core-agent-harness observe, a partial event), so a line can
 		// stop partway into the next: Delta lets the adapter hold a step line
-		// still open at its end (chatanswer.HeldStepTail).
-		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: true}}, nil
+		// still open at its end (chatanswer.HeldStepTail). A line marked
+		// Whole is a whole block, sent when no piece carried it, and nothing
+		// follows it to finish a step line.
+		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: !ln.Whole}}, nil
 	case coreagentwire.TypeToolCall:
 		ev := Event{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}
 		if ln.Tool == coreAgentSkillTool {

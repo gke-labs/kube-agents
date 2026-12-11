@@ -109,3 +109,31 @@ func TestATextlessLastResponseLeavesNoPreambleAsTheResult(t *testing.T) {
 		t.Errorf("result text %q, want none: the last response had no text", r.Text)
 	}
 }
+
+// Text from a whole event, which the mapper sends only when no partial carried
+// it, is marked whole on the wire; streamed pieces are not. The adapter holds
+// a step line open at the end of a piece for the next one to finish, and a
+// whole text has no next piece.
+func TestOnlyTextFromAWholeEventIsMarkedWhole(t *testing.T) {
+	var got []coreagentwire.Event
+	m := newMapper(func(e coreagentwire.Event) { got = append(got, e) })
+	m.observe(ev(false, &genai.Part{Text: "Up.\n\n[next: a]"}))
+	m.observe(ev(true, &genai.Part{Text: "More "}))
+	m.observe(ev(true, &genai.Part{Text: "text."}))
+	m.observe(ev(false, &genai.Part{Text: "More text."}))
+	m.observe(ev(false, &genai.Part{Text: "thinking", Thought: true}))
+	want := []coreagentwire.Event{
+		{Type: coreagentwire.TypeText, Text: "Up.\n\n[next: a]", Whole: true},
+		{Type: coreagentwire.TypeText, Text: "More "},
+		{Type: coreagentwire.TypeText, Text: "text."},
+		{Type: coreagentwire.TypeThinking, Text: "thinking", Whole: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("events %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].Type != want[i].Type || got[i].Text != want[i].Text || got[i].Whole != want[i].Whole {
+			t.Errorf("event %d: %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

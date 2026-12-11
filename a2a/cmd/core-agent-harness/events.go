@@ -16,7 +16,7 @@ import (
 //
 // A model response arrives as streamed partial events, then once more
 // whole: text is emitted from the partials, and from a whole event only
-// when no partial carried it. A tool call is emitted the first time its id
+// when no partial carried it, marked Whole. A tool call is emitted the first time its id
 // is seen. Every tool call gets exactly one tool result: its function
 // response, or, when the turn ends without one, a failed result.
 type mapper struct {
@@ -76,7 +76,7 @@ func (m *mapper) observe(ev *session.Event) {
 				m.streamed = true
 				m.emit(coreagentwire.Event{Type: kind, Text: p.Text})
 			} else if !m.streamed {
-				m.emit(coreagentwire.Event{Type: kind, Text: p.Text})
+				m.emit(coreagentwire.Event{Type: kind, Text: p.Text, Whole: true})
 			}
 			if kind == coreagentwire.TypeText && !ev.Partial {
 				whole = append(whole, p.Text)
