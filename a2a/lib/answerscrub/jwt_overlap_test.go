@@ -78,21 +78,39 @@ func TestJWTOverlapIdempotent(t *testing.T) {
 	}
 }
 
-// Chained and repeated starts cost time in proportion to the text.
+// Chained and repeated starts cost time in proportion to the text: four
+// times the input takes well under sixteen times as long. The bound is a
+// ratio, not a wall clock, so a slow or -race run does not fail it.
 func TestJWTOverlapLinear(t *testing.T) {
 	short := "eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + ".eyJ"
-	for _, in := range []string{
-		strings.Repeat(overlapShort, 50_000) + "end",
-		strings.Repeat("x "+overlapShort+overlapJWT+" ", 20_000) + strings.Repeat("y", 200_000),
-		strings.Repeat("x "+overlapShort+overlapJWT+"ya29", 20_000),
-		strings.Repeat(short, 50_000) + "end",
-		"eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + "." + strings.Repeat("eyJ", 300_000),
-		"eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + "." + strings.Repeat("eyJ"+strings.Repeat("C", 12)+".", 50_000),
-	} {
-		start := time.Now()
-		scrubJWTOverlaps(in, nil)
-		if d := time.Since(start); d > 5*time.Second {
-			t.Errorf("scrubJWTOverlaps took %v on %d bytes", d, len(in))
+	shapes := map[string]func(n int) string{
+		"repeated short": func(n int) string { return strings.Repeat(overlapShort, n) + "end" },
+		"chained":        func(n int) string { return strings.Repeat(short, n) + "end" },
+		"many runs": func(n int) string {
+			return strings.Repeat("x "+overlapShort+overlapJWT+" ", n) + strings.Repeat("y", 10*n)
+		},
+		"runs before ya29": func(n int) string { return strings.Repeat("x "+overlapShort+overlapJWT+"ya29", n) },
+		"starts": func(n int) string {
+			return "eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + "." + strings.Repeat("eyJ", 6*n)
+		},
+		"failed parts": func(n int) string {
+			return "eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + "." + strings.Repeat("eyJ"+strings.Repeat("C", 12)+".", n)
+		},
+	}
+	best := func(in string) time.Duration {
+		d := time.Duration(1 << 62)
+		for range 3 {
+			start := time.Now()
+			scrubJWTOverlaps(in, nil)
+			d = min(d, time.Since(start))
+		}
+		return d
+	}
+	const n = 5_000
+	for name, shape := range shapes {
+		small, large := best(shape(n)), best(shape(4*n))
+		if large > 10*small+20*time.Millisecond {
+			t.Errorf("%s: %v at %d, %v at 4x: not linear", name, small, n, large)
 		}
 	}
 }
