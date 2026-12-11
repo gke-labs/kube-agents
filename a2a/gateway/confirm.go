@@ -758,25 +758,24 @@ func proposalTextOK(where, s string) error {
 // proposalAngleLinkRE is Slack's and Chat's <target|label> link markup.
 var proposalAngleLinkRE = regexp.MustCompile(`<[^<>|]+\|[^<>]*>`)
 
-// mixedScriptWord reports a run of letters holding both Latin letters and
-// Cyrillic or Greek ones: the shape of a look-alike (a Cyrillic о in prod).
-// A Greek letter standing alone (π, Δ) or a Russian word beside an English
-// one is no such run.
+// mixedScriptWord reports a token (a run between blank spaces, so a host
+// name, a path or an address is one token whatever its dots, slashes and
+// digits) holding both Latin letters and Cyrillic or Greek ones: the shape of
+// a look-alike, a Cyrillic о in prod or google.сом. A Greek letter standing
+// alone (π, Δ) or a Russian word beside an English one is no such token.
 func mixedScriptWord(s string) bool {
-	latin, other := false, false
-	for _, r := range s + " " {
-		if !unicode.IsLetter(r) {
-			if latin && other {
-				return true
+	for _, tok := range strings.FieldsFunc(s, unicode.IsSpace) {
+		latin, other := false, false
+		for _, r := range tok {
+			switch {
+			case unicode.Is(unicode.Latin, r):
+				latin = true
+			case unicode.Is(unicode.Cyrillic, r) || unicode.Is(unicode.Greek, r):
+				other = true
 			}
-			latin, other = false, false
-			continue
 		}
-		switch {
-		case unicode.Is(unicode.Latin, r):
-			latin = true
-		case unicode.Is(unicode.Cyrillic, r) || unicode.Is(unicode.Greek, r):
-			other = true
+		if latin && other {
+			return true
 		}
 	}
 	return false

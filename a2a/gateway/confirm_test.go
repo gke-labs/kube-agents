@@ -361,6 +361,7 @@ func TestAProposalACardCannotShowAsItIsIsRefused(t *testing.T) {
 		"overlay mark":       `{"spec":{"prompt":"keep` + "\u0336" + `"}}`,
 		"right-to-left":      `{"spec":{"prompt":"run ` + "\u05d0" + ` 12"}}`,
 		"homoglyph":          `{"spec":{"prompt":"pr` + "\u043e" + `d cluster"}}`,
+		"homoglyph host":     `{"spec":{"prompt":"post to https://google.` + "\u0441\u043e\u043c" + `/hook"}}`,
 		"trailing space":     `{"spec":{"prompt":"audit "}}`,
 		"blank value":        `{"spec":{"prompt":"   "}}`,
 		"too large":          `{"spec":{"prompt":"` + strings.Repeat("a ", 9000) + `b"}}`,
