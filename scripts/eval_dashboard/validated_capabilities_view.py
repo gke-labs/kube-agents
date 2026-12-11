@@ -30,6 +30,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 try:
     from . import periodics
@@ -114,13 +115,11 @@ def newest_graded_release(jobs=None, logs_root: str | None = None, runner=subpro
             source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
             if vcl.RELEASE_FILE not in vcl._names_under(f"{source}/", runner):
                 continue
-            proc = vcl._gcloud(["cat", f"{source}/{vcl.RELEASE_FILE}"], runner)
-            if proc.returncode != 0:
-                raise vcl.FetchError(f"could not read {vcl.RELEASE_FILE} of build {build} of {job}: {vcl._first_error_line(proc)}")
-            try:
-                under_test = json.loads(proc.stdout)
-            except ValueError:
-                under_test = None
+            with tempfile.TemporaryDirectory() as scratch:
+                proc = vcl._gcloud(["cp", f"{source}/{vcl.RELEASE_FILE}", scratch], runner)
+                if proc.returncode != 0:
+                    raise vcl.FetchError(f"could not copy {vcl.RELEASE_FILE} of build {build} of {job}: {vcl._first_error_line(proc)}")
+                under_test = vcl._read_json(pathlib.Path(scratch) / vcl.RELEASE_FILE)
             if not isinstance(under_test, dict) or not under_test.get(vcl.KEY_RELEASE):
                 raise vcl.FetchError(f"build {build} of {job} has an unreadable {vcl.RELEASE_FILE}")
             named.setdefault(str(under_test[vcl.KEY_RELEASE]), set()).add(str(under_test.get(vcl.KEY_COMMIT) or ""))
