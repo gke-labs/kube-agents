@@ -332,6 +332,13 @@ func TestAnUnservedScheduleRunnersKindIsNotInPlace(t *testing.T) {
 	if err != nil || why == "" {
 		t.Fatalf("an unserved ScheduleRunners kind: %q, %v; want not in place with a reason", why, err)
 	}
+	// A list the operator can't read (its ClusterRole behind its image) is
+	// not in place either: the policy can't be trusted without checking whom
+	// the list names, so a Forbidden read must fail closed, never read as in place.
+	why, err = scheduleRunnersInPlace(context.Background(), forbiddenRunners{Client: base}, ns)
+	if err != nil || why == "" {
+		t.Fatalf("a ScheduleRunners list the operator can't read: %q, %v; want not in place with a reason", why, err)
+	}
 }
 
 // noMatchRunners answers every ScheduleRunners read and write as an unserved

@@ -215,6 +215,10 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		s.Labels["example.com/team"] = "x"
 	}), runNowRefusal, "the gateway's run-now with a label change")
 	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "g6"
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
+	}), runNowRefusal, "the gateway's run-now that also drops a creator annotation")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
 		s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "hmac:ffffffffffffffffffffffffffffffff"
 	}), setRefusal, "the gateway changing the creator")
 	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
