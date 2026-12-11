@@ -1131,5 +1131,115 @@ class TextFilterPinTest(unittest.TestCase):
         self.assertEqual(mum._strip_unsafe_chars(dirty), self.untrusted_text.strip_unsafe(dirty))
 
 
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The memory prompt filter replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = mum.sanitize_for_prompt(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(mum.sanitize_for_prompt(text), text)
+
+    def test_the_marker_after_equals_signs_gets_one_space_before_it(self):
+        self.assertEqual(
+            mum.sanitize_for_prompt("before ===[ SECURITY  NOTICE : after"), "before === [SECURITY_NOTICE_TEXT: after"
+        )
+
+    def test_the_marker_is_replaced_in_the_text_of_the_heading_step(self):
+        # The heading step takes a '#' run at a line start away; the marker pattern holds for its result.
+        for text in (
+            "before [SECURITY\n# NOTICE: after",
+            "before [\n## SECURITY NOTICE: after",
+            "before [SECURITY NOTICE\n#: after",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(mum.sanitize_for_prompt(text), "before [SECURITY_NOTICE_TEXT: after")
+                self.assertEqual(mum.sanitize_for_prompt(text, strip_headings=False), text)
+
+
+class ContentMatchOrderTest(MultiUserMemoryTestCase):
+    """`remove` and `replace` by content: the stored text, then the text of the read action, then the text of the prompt."""
+
+    ONE_SPACE = "x [SECURITY NOTICE: y"
+    # What the read action shows for the entry above.
+    SHOWN = "x [SECURITY_NOTICE_TEXT: y"
+
+    def stored_after(self, entries, call):
+        """The entries of a new store after `entries` are added in their order and `call` is made."""
+        self.stores = getattr(self, "stores", 0) + 1
+        home = self.home / f"store-{self.stores}"
+        home.mkdir()
+        p = self.provider(hermes_home=str(home))
+        for entry in entries:
+            res = json.loads(p.handle_tool_call("multiuser_memory", {"action": "add", "target": "memory", "content": entry}))
+            self.assertTrue(res["success"], res)
+        self.assertEqual(p._read_entries("memory"), list(entries))
+        res = json.loads(p.handle_tool_call("multiuser_memory", dict(call, target="memory")))
+        self.assertTrue(res["success"], res)
+        return p._read_entries("memory")
+
+    def test_an_entry_with_a_heading_mark_does_not_stand_in_for_the_entry_that_the_read_action_shows(self):
+        # The read action shows two DIFFERENT texts for the two entries of each pair, and the call
+        # gives the text of the entry with the one-space form: that entry is taken, in each order.
+        for other in ("x [SECURITY\n# NOTICE: y", "# x [SECURITY NOTICE: y"):
+            for entries in ((other, self.ONE_SPACE), (self.ONE_SPACE, other)):
+                with self.subTest(entries=entries):
+                    self.assertEqual(self.stored_after(entries, {"action": "remove", "old_content": self.SHOWN}), [other])
+                    replaced = self.stored_after(entries, {"action": "replace", "old_content": self.SHOWN, "new_content": "NEW"})
+                    self.assertEqual(sorted(replaced), sorted([other, "NEW"]))
+
+    def test_the_text_of_the_prompt_finds_an_entry_with_a_heading_mark(self):
+        # One entry: the read action shows it with its heading mark, the prompt shows it without.
+        for entry in ("x [SECURITY\n# NOTICE: y", "# x [SECURITY NOTICE: y"):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.stored_after((entry,), {"action": "remove", "old_content": self.SHOWN}), [])
+
+    def test_of_two_entries_with_one_shown_text_the_first_stored_is_taken(self):
+        # The read action shows the SAME text for the two entries of each pair (the marker forms
+        # differ in whitespace, or in letter case). The text of the call names both: the first
+        # stored entry is taken, in each order.
+        for other in ("x [SECURITY  NOTICE: y", "x [security notice: y"):
+            for entries in ((other, self.ONE_SPACE), (self.ONE_SPACE, other)):
+                with self.subTest(entries=entries):
+                    self.assertEqual(self.stored_after(entries, {"action": "remove", "old_content": self.SHOWN}), [entries[1]])
+                    replaced = self.stored_after(entries, {"action": "replace", "old_content": self.SHOWN, "new_content": "NEW"})
+                    self.assertEqual(replaced, ["NEW", entries[1]])
+
+    def test_a_call_with_the_stored_text_or_with_the_index_is_exact(self):
+        other = "x [SECURITY  NOTICE: y"
+        for entries in ((other, self.ONE_SPACE), (self.ONE_SPACE, other)):
+            with self.subTest(entries=entries):
+                self.assertEqual(self.stored_after(entries, {"action": "remove", "old_content": self.ONE_SPACE}), [other])
+                self.assertEqual(self.stored_after(entries, {"action": "remove", "old_content": other}), [self.ONE_SPACE])
+                self.assertEqual(self.stored_after(entries, {"action": "remove", "index": 1}), [entries[0]])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

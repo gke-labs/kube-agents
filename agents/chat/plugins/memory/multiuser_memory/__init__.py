@@ -91,6 +91,10 @@ SHARED_MEMORY_SECTION_HEADING = "## System & Environment Memory (Shared Facts)"
 # agents/platform/scripts/untrusted_text.py, pinned equal by test_multiuser_memory.py.
 ANSI_ESCAPE_RE = re.compile(r"(?:\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\x9B[0-?]*[ -/]*[@-~])")
 
+# The marker of a security notice, with any whitespace between its parts, and the text that takes its place.
+NOTICE_MARKER_PATTERN = r"\[\s*SECURITY\s+NOTICE\s*:"
+NOTICE_MARKER_REPLACEMENT = "[SECURITY_NOTICE_TEXT:"
+
 
 def _is_safe_char(ch: str) -> bool:
     """Check whether a character is safe from control/zero-width/bidi smuggling."""
@@ -201,8 +205,8 @@ def _neutralize_prompt_injection(text: str) -> str:
         r"</USER_REQUEST>": "[/USER_REQUEST_TAG]",
         r"<TOOL_CALL>": "[TOOL_CALL_TAG]",
         r"</TOOL_CALL>": "[/TOOL_CALL_TAG]",
-        r"===\s*\[SECURITY NOTICE:": "=== [SECURITY_NOTICE_TEXT:",
-        r"\[SECURITY NOTICE:": "[SECURITY_NOTICE_TEXT:",
+        r"===\s*" + NOTICE_MARKER_PATTERN: "=== " + NOTICE_MARKER_REPLACEMENT,
+        NOTICE_MARKER_PATTERN: NOTICE_MARKER_REPLACEMENT,
     }
     for pattern, replacement in replacements.items():
         text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
@@ -247,6 +251,8 @@ def sanitize_for_prompt(text: str, strip_headings: bool = True) -> str:
         # so subsequent hashes cannot become un-neutralized headings. Uses [^\S\n]* rather than \s*
         # to avoid quadratic backtracking across lines of newlines.
         cleaned = re.sub(r"(?m)^([^\S\n]*)#+[# \t]*", r"\1", cleaned)
+        # The marker pattern takes a line break as whitespace, so it runs again on the text of the heading step.
+        cleaned = re.sub(NOTICE_MARKER_PATTERN, NOTICE_MARKER_REPLACEMENT, cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -592,11 +598,14 @@ class MultiUserFileMemoryProvider(MemoryProvider):
                         target_idx = idx
                         break
                 if target_idx is None:
+                    # The text that the read action shows comes first, then the text of the prompt.
                     for idx, entry in enumerate(entries):
-                        if (
-                            sanitize_for_prompt(entry, strip_headings=False) in (old_c, old_rendered_read)
-                            or sanitize_for_prompt(entry, strip_headings=True) in (old_c, old_rendered_prompt)
-                        ):
+                        if sanitize_for_prompt(entry, strip_headings=False) in (old_c, old_rendered_read):
+                            target_idx = idx
+                            break
+                if target_idx is None:
+                    for idx, entry in enumerate(entries):
+                        if sanitize_for_prompt(entry, strip_headings=True) in (old_c, old_rendered_prompt):
                             target_idx = idx
                             break
 
@@ -636,11 +645,14 @@ class MultiUserFileMemoryProvider(MemoryProvider):
                         target_idx = idx
                         break
                 if target_idx is None:
+                    # The text that the read action shows comes first, then the text of the prompt.
                     for idx, entry in enumerate(entries):
-                        if (
-                            sanitize_for_prompt(entry, strip_headings=False) in (old_c, old_rendered_read)
-                            or sanitize_for_prompt(entry, strip_headings=True) in (old_c, old_rendered_prompt)
-                        ):
+                        if sanitize_for_prompt(entry, strip_headings=False) in (old_c, old_rendered_read):
+                            target_idx = idx
+                            break
+                if target_idx is None:
+                    for idx, entry in enumerate(entries):
+                        if sanitize_for_prompt(entry, strip_headings=True) in (old_c, old_rendered_prompt):
                             target_idx = idx
                             break
 

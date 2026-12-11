@@ -4,6 +4,7 @@ temporary repository and Hindsight is a local fake HTTP server.
 A live run against a real Hindsight is opt-in: set DECISION_MEMORY_LIVE_URL.
 """
 
+import ast
 import io
 import json
 import os
@@ -2299,6 +2300,62 @@ class LiveHindsightTests(unittest.TestCase):
             self.assertTrue(any("LES-2026-001" in h.get("text", "") for h in hits), hits)
         finally:
             r.close()
+
+
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The recall filter replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = dm._neutralize_untrusted_memory(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(dm._neutralize_untrusted_memory(text), text)
+
+    def test_the_list_for_a_tree_with_no_shared_module_is_the_shared_list(self):
+        # The script holds a copy of the shared list for a tree where the shared module cannot be
+        # imported. Both are read as source, so the test does not depend on which one is in use.
+        script = Path(dm.__file__).resolve()
+        shared = script.parents[3] / "scripts" / "untrusted_text.py"
+
+        def assigned(tree, name):
+            return [
+                ast.literal_eval(node.value)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name
+                and isinstance(node.value, ast.Tuple)
+            ]
+
+        copies = assigned(ast.parse(script.read_text(encoding="utf-8")), "_SHARED_PROMPT_DELIMITER_TOKENS")
+        sources = assigned(ast.parse(shared.read_text(encoding="utf-8")), "LLM_PROMPT_DELIMITER_TOKENS")
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies, sources)
 
 
 if __name__ == "__main__":

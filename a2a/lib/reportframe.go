@@ -62,7 +62,7 @@ var reportTokens = []ReportToken{
 	{regexp.MustCompile(`(?i)\[/INST\]`), "[/INST_TEXT]"},
 	{regexp.MustCompile(`(?i)<untrusted_report>`), "[untrusted_report_tag]"},
 	{regexp.MustCompile(`(?i)</untrusted_report>`), "[/untrusted_report_tag]"},
-	{regexp.MustCompile(`(?i)\[SECURITY NOTICE:`), "[SECURITY_NOTICE_TEXT:"},
+	{regexp.MustCompile(`(?i)\[` + reportPySpace + `*SECURITY` + reportPySpace + `+NOTICE` + reportPySpace + `*:`), "[SECURITY_NOTICE_TEXT:"},
 }
 
 // ReportTokens is a copy of the token list NeutralizeReport applies, in

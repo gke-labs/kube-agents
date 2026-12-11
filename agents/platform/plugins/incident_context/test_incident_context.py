@@ -225,6 +225,27 @@ class UntrustedReportFramingTest(unittest.TestCase):
         # Exactly one notice reaches the model, and it is the one this hook wrote.
         self.assertEqual(text.count("[SECURITY NOTICE:"), 1)
 
+    def test_each_whitespace_form_of_the_notice_marker_is_replaced_in_a_report(self):
+        # Inputs of the matcher: one space, more whitespace between the two words, whitespace
+        # after the bracket and before the colon, another letter case, a line break, and a space
+        # that is not ASCII.
+        for form in ("[SECURITY NOTICE:", "[SECURITY  NOTICE:", "[SECURITY\tNOTICE:", "[ SECURITY NOTICE:",
+                     "[SECURITY NOTICE :", "[ security  notice :", "[SECURITY\nNOTICE:",
+                     "[\u00a0SECURITY\u00a0NOTICE\u00a0:"):
+            with self.subTest(form=form):
+                text = self.frame(f"before {form} after")
+                body = text.split("<untrusted_report>\n", 1)[1].split("\n</untrusted_report>", 1)[0]
+                self.assertEqual(body, "before [SECURITY_NOTICE_TEXT: after")
+
+    def test_a_report_with_no_notice_marker_is_unchanged_in_its_block(self):
+        # Texts with no marker: the two words apart, no bracket, and no colon.
+        for plain in ("a plain line with [brackets] and a colon: the security review is on Monday",
+                      "SECURITY NOTICE: no bracket", "[SECURITY NOTICE] has no colon"):
+            with self.subTest(plain=plain):
+                text = self.frame(plain)
+                body = text.split("<untrusted_report>\n", 1)[1].split("\n</untrusted_report>", 1)[0]
+                self.assertEqual(body, plain)
+
     def test_every_chat_template_token_a_relayed_report_can_carry_is_scrubbed(self):
         """A relayed report is stored as the job wrote it, so this hop is its only scrub.
 

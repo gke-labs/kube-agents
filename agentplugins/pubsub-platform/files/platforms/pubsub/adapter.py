@@ -124,7 +124,7 @@ ALERT_BLOCK_TOKENS = (
     (r"<\s*/\s*untrusted_memory_data\b[^>]*>", "[/untrusted_memory_data_tag]"),
     (r"<\s*untrusted_memory_data", "[untrusted_memory_data_tag"),
     (r"<\s*/\s*untrusted_memory_data", "[/untrusted_memory_data_tag"),
-    (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+    (r"\[\s*SECURITY\s+NOTICE\s*:", "[SECURITY_NOTICE_TEXT:"),
 )
 ALERT_BLOCK_PATTERNS = tuple(
     (re.compile(pattern, re.IGNORECASE), replacement) for pattern, replacement in ALERT_BLOCK_TOKENS

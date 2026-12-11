@@ -207,7 +207,7 @@ except ImportError:
         (r"###\s*Instruction:", "[INSTRUCTION_TEXT]:"),
         (r"\[INST\]", "[INST_TEXT]"),
         (r"\[/INST\]", "[/INST_TEXT]"),
-        (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+        (r"\[\s*SECURITY\s+NOTICE\s*:", "[SECURITY_NOTICE_TEXT:"),
     )
 
 UNTRUSTED_MEMORY_TOKENS = (

@@ -5696,7 +5696,7 @@ _LABEL_TOKEN_RE = re.compile(
     r"<\|(?:im_start|im_end|endoftext|system|user|assistant)\|>"
     r"|</?untrusted_report>"
     r"|\[/?INST\]"
-    r"|\[SECURITY NOTICE:"
+    r"|\[\s*SECURITY\s+NOTICE\s*:"
     r"|###\s*(?:System|Instruction):",
     re.IGNORECASE,
 )

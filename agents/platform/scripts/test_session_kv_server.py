@@ -7930,6 +7930,25 @@ class TestCronReportLabelSanitisation(unittest.TestCase):
             with self.subTest(hostile=hostile):
                 self.assertIn("[token]", session_kv_server._sanitize_label(hostile))
 
+    def test_each_whitespace_form_of_the_notice_marker_is_replaced(self):
+        # Inputs of the matcher: one space, more whitespace between the two words, whitespace
+        # after the bracket and before the colon, another letter case, a line break, and a space
+        # that is not ASCII.
+        for form in ("[SECURITY NOTICE:", "[SECURITY  NOTICE:", "[SECURITY\tNOTICE:", "[ SECURITY NOTICE:",
+                     "[SECURITY NOTICE :", "[ security  notice :", "[SECURITY\nNOTICE:",
+                     "[\u00a0SECURITY\u00a0NOTICE\u00a0:"):
+            with self.subTest(form=form):
+                cleaned = session_kv_server._sanitize_label(f"before {form} after")
+                self.assertIn("[token]", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper())
+
+    def test_a_label_with_no_notice_marker_is_unchanged(self):
+        # Texts with no marker: the two words apart, no bracket, and no colon.
+        for plain in ("a plain line with [brackets] and a colon: the security review is on Monday",
+                      "SECURITY NOTICE: no bracket", "[SECURITY NOTICE] has no colon"):
+            with self.subTest(plain=plain):
+                self.assertEqual(session_kv_server._sanitize_label(plain), plain)
+
     def test_a_long_label_is_bounded_and_marked(self):
         cleaned = session_kv_server._sanitize_label("x" * 5000)
         self.assertLessEqual(
