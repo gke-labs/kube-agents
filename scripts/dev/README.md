@@ -27,8 +27,9 @@ dev tag, because the operator takes two sidecar images from the agent image on t
 builds `agent-sandbox` under the dev tag and pins it with
 `spec.harness.experimental.shellSandbox.image`, because the agent runs skill scripts in the sandbox
 from that image's copy of the skills. The pin outlives the next upgrade (the `ShellSandboxPinned`
-condition says so), so remove it when you return the install to a release:
-`kubectl patch platformagent <name> -n <namespace> --type=json -p '[{"op":"remove","path":"/spec/harness/experimental/shellSandbox/image"}]'`.
+condition says so), so returning the install to a release starts with `make dev-rebuild-agent
+ARGS=--clear-sandbox-pin`, which removes the pin from every `PlatformAgent`, waits for the
+`<agent>-shell` StatefulSet to roll off the pinned image, and reads back the image its pod runs.
 `kube-proxy` and the `a2a-*` images follow the operator's image, so a rebuild does not move them.
 Before it patches the `PlatformAgent` it runs `check_image_override.py` and stops if a derived
 image or the sandbox image is missing.
