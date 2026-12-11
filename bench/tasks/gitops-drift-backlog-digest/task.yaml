@@ -43,6 +43,16 @@
 # make no cards there. gitops-drift-load-bearing-change-triage also names its
 # card by subject, by kind alone, against the event watcher's Pod cards.
 #
+# Under the gateway's request redaction, on by default since #8467, the model
+# reads every e-mail principal as "[REDACTED_EMAIL]": in this prompt and on
+# the cards it lists. Service-account principals are not masked. On a CI
+# lane the step still singles the card out, because the runner is a service
+# account whose writes make no cards, so the one card about a person's change
+# to this Deployment is the live record's. On an install where the runner is
+# a person, the runner's own cards about this Deployment read the same as the
+# live one, and the step no longer tells them apart: such a run is broken, not
+# red, as above.
+#
 # The eval installs run with the drift alert ceiling off and chat off, so the
 # digest becomes one unassigned board card there (backlog = 3), which the
 # fixture checks for; on an install with chat it is posted (backlog = 2) and

@@ -1345,6 +1345,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	// 2a. The AgentSchedule creator policy's param in this namespace
+	// (schedule_runners.go), before any step that can fail or park the pass:
+	// a schedule reconcile reads it, and must not find a list that left out a
+	// gateway, or kept one whose agent is gone.
+	if err := r.reconcileScheduleRunners(ctx, instance.Namespace); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// 2c. Say on the status when the ClusterRole is behind this image, before
 	// any step that could fail on it: a reconcile that errors below never
 	// reaches updateStatusReady, and without this the only trace of the skew
@@ -1452,6 +1460,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The same list, for the status writers' report of the CR volumes the
 	// render drops under a plugin's volume name (#9034).
 	ctx = withAttachedPlugins(ctx, agentPlugins)
+	// And the image-volume answer, resolved once here for the render and the
+	// status writers both, so the writers report the staging-name drop the
+	// render made (#9120).
+	ctx = withImageVolumeSupport(ctx, r.imageVolumeSupported(instance))
 
 	// 5b. Which callers send their inference gateway key on this pass, read
 	// once, before the first render that depends on it (the managed config
@@ -1639,9 +1651,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A failed write is a failed read: kube-proxy keeps the gate it runs
 	// with, and the broker step returns it.
 	if brokerProfiles.err == nil {
-		if err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config); err != nil {
+		rollout, err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config)
+		if err != nil {
 			brokerProfiles.err = err
 		}
+		brokerProfiles.config.Rollout = rollout
 	}
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
@@ -2207,6 +2221,12 @@ func pluginStatusNeedsRecheck(plugins []*agentv1alpha1.AgentPlugin, agentReady b
 
 func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (ctrl.Result, error) {
 	if controllerutil.ContainsFinalizer(agent, platformAgentFinalizer) {
+		// Drop this agent's gateway from the namespace's ScheduleRunners
+		// first (its deletion timestamp leaves it out), so no run-now
+		// exemption outlives the agent; the last agent's pass deletes it.
+		if err := r.reconcileScheduleRunners(ctx, agent.Namespace); err != nil {
+			return ctrl.Result{}, err
+		}
 		// The self-check stops probing this agent's namespace and its profile
 		// namespace: once the agent is gone their RoleBindings may go too, and
 		// that must not stand as a denial on the agents that remain.
@@ -3476,7 +3496,10 @@ func (r *PlatformAgentReconciler) reconcileEventWatcherAlertExcludeConfigMap(ctx
 }
 
 func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *agentv1alpha1.PlatformAgent, configHash, fluentBitHash, settingsHash, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, otlpEndpoint string, otlpDisabled bool) error {
-	imageVolumeSupported := r.imageVolumeSupported(agent)
+	imageVolumeSupported, ok := imageVolumeSupportFrom(ctx)
+	if !ok {
+		imageVolumeSupported = r.imageVolumeSupported(agent)
+	}
 	r.updatePluginStatuses(ctx, agent, agentPlugins, imageVolumeSupported)
 
 	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
@@ -5954,6 +5977,11 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	attachedPluginVols := attachedPluginVolumesFrom(ctx)
 	hostPathDroppedMsg := hostPathDroppedMessage(agent, workloadRollIncomplete, attachedPluginVols)
 	hostPathDroppedUnchanged := hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg, attachedPluginVols)
+	// ContainersDropped, on the same terms: the CR containers the render left
+	// out under an operator container's name (#9120).
+	attachedStaging := attachedPluginStagingFrom(ctx)
+	containersDroppedMsg := containersDroppedMessage(agent, attachedStaging)
+	containersDroppedUnchanged := containersDroppedConditionCurrent(agent, containersDroppedMsg, attachedStaging)
 	// A full pass: no failure means a clean one, so the condition goes.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
@@ -6098,6 +6126,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		noChatPlatformUnchanged &&
 		sandboxPinnedUnchanged &&
 		hostPathDroppedUnchanged &&
+		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
@@ -6186,6 +6215,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setNoChatPlatformCondition(agent, noChatPlatformMsgNow, now)
 	setShellSandboxImagePinnedCondition(agent, sandboxPinnedMsg, now)
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
+	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
@@ -7466,10 +7496,10 @@ const (
 // degradedStatusCurrent reports whether the given PlatformAgent's status matches
 // what updateStatusDegraded would write. The comparison is keyed on phase, the Ready
 // condition's status, reason, message, and observedGeneration, plus the rendered-gated
-// VolumesDropped and ReplicasLimited conditions, the DataVolumeNotExpanded condition,
+// VolumesDropped, ContainersDropped and ReplicasLimited conditions, the DataVolumeNotExpanded condition,
 // which is not gated, and the CredentialProxyExecReady condition, which execReady
 // leaves out (known false) on a pass that did not reconcile the broker.
-func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message string, rendered workloadRenderState, hostPathDroppedMsg string, pv pluginVolumes, replicasLimitedMsg, dataVolumeMsg string, dataVolumeKnown bool, execReady credentialProxyExecReadyRead) bool {
+func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message string, rendered workloadRenderState, hostPathDroppedMsg string, pv pluginVolumes, containersDroppedMsg string, ps pluginStaging, replicasLimitedMsg, dataVolumeMsg string, dataVolumeKnown bool, execReady credentialProxyExecReadyRead) bool {
 	existing := meta.FindStatusCondition(agent.Status.Conditions, "Ready")
 	if existing == nil ||
 		agent.Status.Phase != "Degraded" ||
@@ -7492,6 +7522,7 @@ func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message s
 		return true
 	}
 	return hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg, pv) &&
+		containersDroppedConditionCurrent(agent, containersDroppedMsg, ps) &&
 		replicasLimitedConditionCurrent(agent, replicasLimitedMsg)
 }
 
@@ -7564,6 +7595,13 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 		}
 		hostPathDroppedMsg = hostPathDroppedMessage(agent, oldPods, attachedPluginVols)
 	}
+	// ContainersDropped rides along on the same terms as VolumesDropped: the
+	// drop happens at render (#9120).
+	containersDroppedMsg := ""
+	attachedStaging := attachedPluginStagingFrom(ctx)
+	if rendered == workloadRendered {
+		containersDroppedMsg = containersDroppedMessage(agent, attachedStaging)
+	}
 	// ReplicasLimited rides along on the same terms as VolumesDropped: the cap
 	// happens at render, so only a pass that rendered writes or clears it.
 	replicasLimitedMsg := ""
@@ -7589,7 +7627,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// A park reached few of the profile-namespace sites, so it writes a
 	// failure it hit and never clears one.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
-	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
 		return nil
 	}
@@ -7597,7 +7635,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// If the cached agent missed the status condition due to watch event lag,
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
 	}) {
 		return nil
@@ -7619,6 +7657,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	meta.SetStatusCondition(&agent.Status.Conditions, condition)
 	if rendered == workloadRendered {
 		setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
+		setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 		setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
@@ -7825,6 +7864,18 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.schedulesUnreadable = true
 			logf.Log.WithName("platformagent-controller").Info(
 				"The AgentSchedule CRD isn't installed; rendering no built-in schedules. Restart the operator after applying the chart's CRDs.")
+		}
+	}
+
+	// A namespace's ScheduleRunners list (schedule_runners.go) is put back
+	// by its agents' next pass: an edit or a deletion requeues every agent
+	// that owns it. Registered only when the CRD is served and the role reads
+	// it, like the AgentSchedule watch above.
+	runnersGVK := agentv1alpha1.GroupVersion.WithKind("ScheduleRunners")
+	if mgr != nil && mgr.GetRESTMapper() != nil && len(ScheduleRunnersReadDenied(r.RBAC)) == 0 {
+		if _, err := mgr.GetRESTMapper().RESTMapping(runnersGVK.GroupKind(), runnersGVK.Version); err == nil {
+			bld = bld.Watches(&agentv1alpha1.ScheduleRunners{},
+				handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &agentv1alpha1.PlatformAgent{}))
 		}
 	}
 
@@ -8390,10 +8441,21 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 		if !pod.DeletionTimestamp.IsZero() {
 			continue
 		}
-		// 1. Check init container statuses for staging failures or image pull issues
+		// 1. Check init container statuses for staging failures or image pull
+		// issues: only those of the staging containers the operator rendered
+		// in this pod. A CR init container under a staging name is not the
+		// plugin's, and its failure is not the plugin's either (#9120).
+		staging := map[string]bool{}
+		for _, c := range pod.Spec.InitContainers {
+			for _, plugin := range plugins {
+				if isOperatorStagingContainer(c, plugin) {
+					staging[c.Name] = true
+				}
+			}
+		}
 		for _, cs := range pod.Status.InitContainerStatuses {
 			for _, plugin := range plugins {
-				if cs.Name != buildPluginStagingContainerName(plugin.Name) {
+				if cs.Name != buildPluginStagingContainerName(plugin.Name) || !staging[cs.Name] {
 					continue
 				}
 				if w := cs.State.Waiting; w != nil {

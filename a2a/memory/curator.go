@@ -387,6 +387,21 @@ func (c *Curator) markSeenLocked(envelopeID string) bool {
 	return false
 }
 
+// respondInReplyNamespace answers a request on a shared memory subject only
+// when its reply subject is in the memory reply namespace
+// (SubjectMemoryReplyPrefix), the one the curator's publish grant names.
+// The server refuses a reply anywhere else today, through the curator's
+// publish grants, which name the memory reply namespace and the project
+// query's server-minted replies. This check doesn't lean on that list
+// staying narrow: without it, a requester could aim a shared-subject reply at
+// any subject a later grant opens.
+func respondInReplyNamespace(msg *nats.Msg, raw []byte) {
+	if msg == nil || !strings.HasPrefix(msg.Reply, SubjectMemoryReplyPrefix) || len(msg.Reply) == len(SubjectMemoryReplyPrefix) {
+		return
+	}
+	_ = msg.Respond(raw)
+}
+
 func isRedirectedJetStreamDelivery(msg *nats.Msg) bool {
 	if msg == nil {
 		return true
@@ -465,6 +480,23 @@ func (c *Curator) Start(ctx context.Context) error {
 			return fmt.Errorf("curator subscribe %s: %w", expectedSubj, qErr)
 		}
 		c.querySubs = append(c.querySubs, qSub)
+	}
+
+	// The project memory query (SubjectProjectQuery), only once the
+	// operator says the curator may answer it (projectQueryEnabled): the
+	// answer goes to a reply subject the server mints in APP (_R_.), which
+	// the curator may publish only once the operator renders that grant,
+	// with the switch. Without it the subscription would take requests it
+	// can't answer.
+	if projectQueryEnabled() {
+		pSub, pErr := c.cfg.Client.SubscribeCore(SubjectProjectQuery, func(msg *nats.Msg) {
+			c.handleProjectQueryMsg(context.Background(), msg)
+		})
+		if pErr != nil {
+			c.Stop()
+			return fmt.Errorf("curator subscribe %s: %w", SubjectProjectQuery, pErr)
+		}
+		c.querySubs = append(c.querySubs, pSub)
 	}
 
 	// Catch up with the latest entry on TOPICS-JOURNAL if present and not yet processed.
@@ -645,7 +677,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 						Schema: MemoryQueryReplySchema,
 						Error:  fmt.Sprintf("invalid index request: %v", err),
 					})
-					_ = msg.Respond(raw)
+					respondInReplyNamespace(msg, raw)
 				}
 				return
 			}
@@ -657,7 +689,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 			resp := c.IndexRepo(idxCtx, idxReq)
 			if msg.Reply != "" {
 				if raw, mErr := json.Marshal(resp); mErr == nil {
-					_ = msg.Respond(raw)
+					respondInReplyNamespace(msg, raw)
 				}
 			}
 			return
@@ -669,7 +701,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 						Schema: MemoryQueryReplySchema,
 						Error:  fmt.Sprintf("invalid dream request: %v", err),
 					})
-					_ = msg.Respond(raw)
+					respondInReplyNamespace(msg, raw)
 				}
 				return
 			}
@@ -681,7 +713,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 			resp := c.HandleDream(dreamCtx, dreamReq)
 			if msg.Reply != "" {
 				if raw, mErr := json.Marshal(resp); mErr == nil {
-					_ = msg.Respond(raw)
+					respondInReplyNamespace(msg, raw)
 				}
 			}
 			return
@@ -729,7 +761,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 				Schema: MemoryQueryReplySchema,
 				Error:  err.Error(),
 			})
-			_ = msg.Respond(raw)
+			respondInReplyNamespace(msg, raw)
 		}
 		return
 	}
@@ -746,7 +778,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 			Bank:    DefaultBankID,
 			Outcome: &res,
 		})
-		_ = msg.Respond(raw)
+		respondInReplyNamespace(msg, raw)
 	}
 }
 
@@ -2819,7 +2851,7 @@ func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSub
 			Error:  fmt.Sprintf("invalid query payload: %v", err),
 		}
 		raw, _ := json.Marshal(resp)
-		_ = msg.Respond(raw)
+		respondInReplyNamespace(msg, raw)
 		return
 	}
 	if strings.EqualFold(strings.TrimSpace(req.Action), "index") || strings.EqualFold(strings.TrimSpace(req.Action), "dream") {
@@ -2828,7 +2860,7 @@ func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSub
 			Error:  fmt.Sprintf("action %q is restricted to %s", req.Action, SubjectCuratorOutcomes),
 		}
 		raw, _ := json.Marshal(resp)
-		_ = msg.Respond(raw)
+		respondInReplyNamespace(msg, raw)
 		return
 	}
 	if (req.Action == "propose" || req.Action == "resolve") && expectedSubj != SubjectMemoryQuery {
@@ -2837,7 +2869,7 @@ func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSub
 			Error:  fmt.Sprintf("action %q is restricted to %s", req.Action, SubjectMemoryQuery),
 		}
 		raw, _ := json.Marshal(resp)
-		_ = msg.Respond(raw)
+		respondInReplyNamespace(msg, raw)
 		return
 	}
 	qCtx, cancel := context.WithTimeout(ctx, queryHandlerTimeout)
@@ -2847,7 +2879,7 @@ func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSub
 	if err != nil {
 		return
 	}
-	_ = msg.Respond(raw)
+	respondInReplyNamespace(msg, raw)
 }
 
 // HandleQuery answers a MemoryQueryRequest against the configured semantic
