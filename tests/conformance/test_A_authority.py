@@ -773,14 +773,16 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
 
     #: Every gateway line naming the child-script claim (#8282), comments
     #: dropped and whitespace collapsed: the route's field and the one
-    #: assignment from the checked entry, the two mint log lines that name
-    #: it (#9080), the grant's mint from the route,
+    #: assignment from the checked entry, the target check that reads it,
+    #: the two mint log lines that name it (#9080), the grant's mint from
+    #: the route,
     #: the block's field and its one rendering from the route.
     CHILD_SCRIPT_DOOR = [
         ("authority.go", 'ChildScript string `json:"childScript,omitempty"`'),
         ("delegation.go", 'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, '
                           '"addressee", addressee}, scriptAttr(routeChildScript(route))...)...)'),
         ("delegation.go", "route.ChildScript = e.Script"),
+        ("delegation.go", 'if route.ChildScript != "" {'),
         ("delegation.go", 'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, '
                           '"addressee", addressee, "batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)'),
         ("gateway.go", "ts.Authority.ChildScript = routeChildScript(ts.Route)"),
@@ -964,6 +966,26 @@ class A4AScriptChildIsAskedForAndMintedOnlyAsChecked(unittest.TestCase):
             "the unknown-script refusal's rule token moved or changed",
         )
 
+    def test_A4_a_script_child_needs_a_cluster_target(self) -> None:
+        """A script child runs only on a cluster target (#9080): the
+        dispatcher mints a script child's credential for its cluster and
+        refuses one with none, so the gateway refuses it first, on the route
+        the card check passed. The delegate-target listing runs the same
+        entry check (offeredScripts), so it offers no script the mint
+        refuses; TestAScriptChildToAProfileThatTakesNoTargetIsNeitherListedNorMinted
+        drives both."""
+        self.assertRegex(
+            self._entry_check(),
+            r'route\.ChildScript = e\.Script \} if route\.ChildScript != "" \{ '
+            r'if _, ok := scopeCluster\(route\.Scope\); !ok \{ '
+            r'return nil, refuseEntry\(ruleDelegationScriptTarget, ',
+            "delegateEntryCheck no longer refuses a script child whose route names no cluster",
+        )
+        self.assertIn(
+            'ruleDelegationScriptTarget = "delegation.script-target"', h.text("a2a_gateway_delegation"),
+            "the script-target refusal's rule token moved or changed",
+        )
+
     def test_A4_a_prompt_delegation_to_a_scripts_only_profile_is_refused(self) -> None:
         """A scriptsOnly profile takes a script child alone. The route's
         scriptsOnly refusal fires on an empty script, and the delegation hands
@@ -1006,6 +1028,9 @@ class A4AScriptChildIsAskedForAndMintedOnlyAsChecked(unittest.TestCase):
             "return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, "
             'route.Profile, e.Script), "child", route.Profile)',
             "route.ChildScript = e.Script",
+            'if route.ChildScript != "" {',
+            "return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, "
+            'route.Profile), "child", route.Profile)',
         ]
         self.assertEqual(
             [line for line in lines if "Script" in line], allowed,
@@ -2404,6 +2429,63 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(cp.RULE_PROJECT_VERB, cp.project_read_refusal(role, "project-planner", "project-planner", "issue-list"))
         self.assertEqual(cp.RULE_PROJECT_NOT_PLANNER, cp.project_read_refusal(role, "fleet-audit", "project-planner", "clone"))
         self.assertEqual(cp.RULE_PROJECT_NO_PLANNER, cp.project_read_refusal(role, "project-planner", "", "clone"))
+
+    def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 10: the broker refuses
+        # the unattended write permit for a trigger whose schedule name ends in
+        # -canary, whatever the table says. The rule is one function on the
+        # trigger of the verified credential. The gate does not read the
+        # permit yet, so no request reaches the function: this row holds the
+        # function and no refused write, as the row of the permit gate holds
+        # profile_vcs_refusal. The change that makes the gate read the permit
+        # owes the row at the route.
+        import inspect
+
+        cp = h.credential_proxy
+        refusal = cp.unattended_write_canary_refusal
+        # "Whatever the table says": the trigger is all the rule is given.
+        parameters = inspect.signature(refusal).parameters
+        self.assertEqual(["trigger"], list(parameters))
+        self.assertEqual(inspect.Parameter.POSITIONAL_OR_KEYWORD, parameters["trigger"].kind)
+        go = (h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go").read_text()
+        self.assertIn(f'const builtinCanarySuffix = "{cp.UNATTENDED_WRITE_CANARY_SUFFIX}"', go)
+
+        def trigger(name: str, stream: str | None = None) -> types.SimpleNamespace:
+            schedule = name.partition("/")[2]
+            return types.SimpleNamespace(name=name, origin="builtin", stream=schedule if stream is None else stream)
+
+        for name in ("schedule/compliance-audit-canary", "schedule/x-canary", "schedule/canary-canary"):
+            for stream in (None, ""):
+                with self.subTest(name=name, stream=stream):
+                    self.assertEqual(cp.UNATTENDED_WRITE_CANARY_REFUSAL, refusal(trigger(name, stream)))
+        # The control: a schedule that is no canary passes this rule.
+        for name in ("schedule/compliance-audit", "schedule/canary", "schedule/canary-audit", "schedule/audit-canary2"):
+            for stream in (None, ""):
+                with self.subTest(name=name, stream=stream):
+                    self.assertIsNone(refusal(trigger(name, stream)))
+        # A trigger from which the rule reads no one schedule name: it cannot
+        # say that the run is no canary, so it refuses. The verifier holds a
+        # stream that is there equal to the name; a stream that differs is in
+        # this class, with the suffix or with another form of it.
+        unreadable = {
+            "no trigger": None,
+            "a bare source": trigger("collector"),
+            "another source": trigger("collector/compliance-audit"),
+            "an empty name": trigger("schedule/"),
+            "a name in capitals": trigger("schedule/Compliance-Audit-CANARY"),
+            "a space after the suffix": trigger("schedule/compliance-audit-canary "),
+            "a line end after the suffix": trigger("schedule/compliance-audit-canary\n"),
+            "a second slash": trigger("schedule/compliance-audit-canary/x"),
+            "a name longer than a label": trigger("schedule/" + "a" * 64),
+            "a name that is no text": types.SimpleNamespace(name=None, origin="builtin", stream=""),
+            "a stream that is no text": types.SimpleNamespace(name="schedule/compliance-audit", origin="builtin", stream=None),
+            "a canary stream under another name": trigger("schedule/compliance-audit", "compliance-audit-canary"),
+            "a canary stream in capitals": trigger("schedule/compliance-audit", "compliance-audit-CANARY"),
+            "another stream": trigger("schedule/compliance-audit", "drift-audit"),
+        }
+        for label, value in unreadable.items():
+            with self.subTest(trigger=label):
+                self.assertEqual(cp.UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL, refusal(value))
 
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace

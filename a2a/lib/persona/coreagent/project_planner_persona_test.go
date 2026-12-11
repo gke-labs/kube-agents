@@ -153,6 +153,52 @@ func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 	}
 }
 
+// A review that couldn't read what it needs says so with its declared failure
+// opening, and is never mistaken for a quiet week: [SILENT] is for a review
+// whose reads all worked. A record proposal, which a chat task follows without
+// the review's steps, locates the script itself.
+func TestTheProjectPlannerReviewSaysWhenItWasBlind(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	text := map[string]string{}
+	for _, s := range p.Skills {
+		for _, f := range s.Files {
+			if persona.IsMarkdown(f.Path) {
+				text[s.Name] += string(f.Data)
+			}
+		}
+	}
+	review := text["project-review"]
+	for _, sentence := range strings.SplitAfter(review, ". ") {
+		blind := strings.Contains(sentence, "refuses any read") || strings.Contains(sentence, "If a clone fails") ||
+			strings.Contains(sentence, "store didn't answer") || strings.Contains(sentence, "couldn't read")
+		if blind && !strings.Contains(review[strings.Index(review, sentence):], "`Project review failed:`") {
+			t.Errorf("project-review sends a blind review nowhere: %q", sentence)
+		}
+	}
+	for _, line := range []string{
+		"If a clone fails, or the forge refuses any read this review makes",
+		"answer with one line that starts `Project review failed:` and names what couldn't be read",
+		"A blind review never answers `[SILENT]`",
+		"If every read worked and there are no items",
+		"answer with one line that starts `Project review failed:` and says the review couldn't read or keep its state",
+	} {
+		if !strings.Contains(review, line) {
+			t.Errorf("project-review no longer says %q", line)
+		}
+	}
+	if strings.Contains(review, "If there are no items, or") {
+		t.Error("project-review answers [SILENT] on no items without asking whether its reads worked")
+	}
+	if !strings.Contains(text["record-proposal"], "set `S` to the absolute path of `../project-review/scripts/planner_state.py`") {
+		t.Error("record-proposal runs \"$S\" without setting it; a chat task never follows the review's steps")
+	}
+	for _, id := range []string{"LES-2026-NNN", "DEC-2026-NNN"} {
+		if strings.Contains(text["record-proposal"], id) {
+			t.Errorf("record-proposal fixes the year in %s; the id takes the year of today's date", id)
+		}
+	}
+}
+
 // The answer contract (persona.yaml's answer.opensWith) and the verdict lines
 // the instructions tell the model to open with are the same set, both ways:
 // a verdict line the contract lacks would have every answer that uses it
