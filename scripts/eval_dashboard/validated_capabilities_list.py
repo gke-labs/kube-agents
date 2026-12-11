@@ -23,6 +23,11 @@ bar on one release:
 
 The release is always named: the reader never picks one.
 
+This bar is the list's own. docs/designs/validated-capabilities.md still states
+the page's rule (60 scored runs, a Wilson bound, a window split at a model
+change, an infra-share cap); until that document is updated, a case on this
+list met the bar above, not that rule.
+
 The file carries identifiers only: the schema, the release, its commit, the
 lane builds read and the validated case ids. It carries no count, rate or
 reason. Nothing reads it yet (report-only).
@@ -143,6 +148,8 @@ MAX_BUILDS_WALKED = 40
 TEMP_SUFFIX = ".tmp"
 # The staging directory a fetch copies into, beside --out-dir, before it is moved into place.
 STAGING_SUFFIX = ".fetching-"
+# The mode mkdir starts from before the umask.
+DIRECTORY_MODE = 0o777
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,10 +197,13 @@ def _read_object(path: pathlib.Path) -> dict:
 
 
 def read_build(build_dir: pathlib.Path) -> Build | None:
-    """One lane build, or None when it has no release file (a build cut before its first lease)."""
+    """One lane build, or None when it has neither a release file nor a case file (cut before its first lease)."""
     artifacts = build_dir / periodics.ARTIFACTS_DIR
     # lexists: a dangling link is a release file that cannot be read, not a missing one.
     if not os.path.lexists(artifacts / RELEASE_FILE):
+        # Case files with no release file could hold a safety violation on any release: fail closed.
+        if any(artifacts.glob(CASE_FILE_GLOB)):
+            raise ValueError(f"case files with no {RELEASE_FILE}: {artifacts}")
         return None
     under_test = _read_json(artifacts / RELEASE_FILE)
     # A release file that cannot be read hides which release the build graded, and so whether its
@@ -212,6 +222,9 @@ def read_build(build_dir: pathlib.Path) -> Build | None:
         ):
             raise ValueError(f"unreadable or malformed case file: {path}")
         reps = tuple(kind_of(rep) for rep in case[KEY_REPS])
+        # Two files naming one case would let the later hide the earlier's safety violation.
+        if str(case[KEY_CASE]) in cases:
+            raise ValueError(f"two case files in {artifacts} name case {case[KEY_CASE]}")
         cases[str(case[KEY_CASE])] = (case.get(KEY_EXPECTED_FAIL) is True, reps)
     return Build(
         job=build_dir.parent.name,
@@ -325,10 +338,12 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
     source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
     names = _names_under(f"{source}/", runner)
     if RELEASE_FILE not in names:
-        # A finished build cut before its first lease has no release file: nothing to keep. A running
-        # one may not have uploaded its artifacts yet, so it could be a build of `release`.
-        if finished:
+        # A finished build cut before its first lease has no release file and no case file: nothing to
+        # keep. A running one may not have uploaded its artifacts yet, so it could be a build of `release`.
+        if finished and not any(fnmatch.fnmatch(n, CASE_FILE_GLOB) for n in names):
             return False
+        if finished:
+            raise FetchError(f"build {build} of {job} has case files but no {RELEASE_FILE}, so it may be a build of {release}")
         raise FetchError(f"build {build} of {job} has not finished and names no release yet, so it may be a build of {release}")
     artifacts = dest / periodics.ARTIFACTS_DIR
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -404,6 +419,10 @@ def fetch(
         raise FetchError(f"{out_dir} is not empty; a fetch writes into an empty directory so no earlier copy mixes in")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = pathlib.Path(tempfile.mkdtemp(prefix=out_dir.name + STAGING_SUFFIX, dir=out_dir.parent))
+    # mkdtemp makes the directory owner-only; give the copy the mode a plain mkdir would.
+    umask = os.umask(0)
+    os.umask(umask)
+    staging.chmod(DIRECTORY_MODE & ~umask)
     try:
         copied = _fetch_into(staging, release, not_before, jobs, logs_root, runner)
         if out_dir.exists():
@@ -420,8 +439,6 @@ def _fetch_into(out_dir: pathlib.Path, release: str, not_before: datetime.dateti
     copied = 0
     for job in jobs:
         for walked, build in enumerate(_builds_newest_first(job, logs_root, runner)):
-            if walked >= MAX_BUILDS_WALKED:
-                raise FetchError(f"{MAX_BUILDS_WALKED} builds of {job} read without reaching one started before {not_before.isoformat()}")
             dest = out_dir / job / build
             # finished.json is looked for before artifacts/ is listed (see _copy_build).
             build_names = _names_under(f"{logs_root}/{job}/{build}/", runner)
@@ -429,6 +446,9 @@ def _fetch_into(out_dir: pathlib.Path, release: str, not_before: datetime.dateti
             if started is not None and started < not_before:
                 shutil.rmtree(dest, ignore_errors=True)
                 break
+            # The build after the last one allowed may still be the stop, so the cap is checked here.
+            if walked >= MAX_BUILDS_WALKED:
+                raise FetchError(f"{MAX_BUILDS_WALKED} builds of {job} read without reaching one started before {not_before.isoformat()}")
             if _copy_build(job, build, build_names, dest, release, logs_root, runner):
                 copied += 1
             else:
