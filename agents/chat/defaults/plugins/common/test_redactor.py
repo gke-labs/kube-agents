@@ -972,6 +972,14 @@ class TestValueGluedToTheNextKey(unittest.TestCase):
 
     V1, V2 = "hunter2SYNTHvalueOne", "AIzaSecretSYNTHvalue2x"
 
+    def test_the_glued_pattern_is_the_kv_pattern_without_its_leading_boundary(self):
+        # Pinned so the two can't drift: the glued form is SECRET_KV_PATTERN's
+        # own source with only the leading `\b` dropped.
+        plain, glued = AuditRedactor.SECRET_KV_PATTERN.pattern, AuditRedactor.SECRET_KV_GLUED_PATTERN.pattern
+        self.assertTrue(plain.startswith("(?i)\\b("), plain[:12])
+        self.assertEqual(plain.replace("(?i)\\b(", "(?i)(", 1), glued)
+        self.assertEqual(AuditRedactor.SECRET_KV_PATTERN.flags, AuditRedactor.SECRET_KV_GLUED_PATTERN.flags)
+
     def test_both_values_are_masked(self):
         for text, expected in (
             (f"api_key: {self.V1}token = {self.V2}", "api_key: [REDACTED_SECRET]token = [REDACTED_SECRET]"),
