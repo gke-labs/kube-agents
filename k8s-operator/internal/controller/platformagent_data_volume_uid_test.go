@@ -112,6 +112,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	teamsInbound := buildA2ATeamsInboundDeployment(withTeamsInboundOn(agent))
 	gatewayStatefulSet := buildStatefulSet(agent, "c", "f", "s", "p", nil, opts)
 	sandbox := buildShellSandboxStatefulSet(agent, agent.Name+"-sandbox-keys", "http://credential-proxy:8080", "s")
+	sandboxAutopilot := buildShellSandboxStatefulSetFor(agent, agent.Name+"-sandbox-keys", "http://credential-proxy:8080", "s", true)
 	nats := buildA2ANATSStatefulSet(agent, "c")
 	provision := buildA2AProvisionJob(agent)
 	provisionThird := a2aProvisionJobForm(agent, true, a2aCapBucketMinAge)
@@ -150,9 +151,10 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildScopePublisherJob", scopePublisher.Name, scopePublisher.Spec.Template.Spec},
 	}
 	for builder, statefulSet := range map[string]*appsv1.StatefulSet{
-		"buildStatefulSet":             gatewayStatefulSet,
-		"buildShellSandboxStatefulSet": sandbox,
-		"buildA2ANATSStatefulSet":      nats,
+		"buildStatefulSet":                gatewayStatefulSet,
+		"buildShellSandboxStatefulSet":    sandbox,
+		"buildShellSandboxStatefulSetFor": sandboxAutopilot,
+		"buildA2ANATSStatefulSet":         nats,
 	} {
 		pods = append(pods, renderedPodTemplate{builder, statefulSet.Name, statefulSet.Spec.Template.Spec})
 	}

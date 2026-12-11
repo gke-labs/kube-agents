@@ -4731,11 +4731,9 @@ func resolveAgentAPIAuthResourcesFor(deployment *agentv1alpha1.DeploymentSpec, a
 	}
 	for name, quantity := range override.Limits {
 		resolved.Limits[name] = quantity.DeepCopy()
-		if _, reqSet := override.Requests[name]; !reqSet {
-			if defReq, ok := resolved.Requests[name]; ok && defReq.Cmp(quantity) > 0 {
-				resolved.Requests[name] = quantity.DeepCopy()
-			}
-		}
+	}
+	if autopilot {
+		clampAutopilotOverrideRequests(&resolved, override)
 	}
 	return resolved
 }

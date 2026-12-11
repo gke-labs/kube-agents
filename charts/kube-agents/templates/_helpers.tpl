@@ -2359,6 +2359,9 @@ true
   {{- /* */ -}}
   {{- $aaRow := include "kube-agents.agentAPIAuthRow" . | fromJson -}}
   {{- $aaReqRow := index $aaRow "requests" -}}
+  {{- if and (include "kube-agents.gkeAutopilot" .) (index $aaRow "autopilotRequests") -}}
+  {{- $aaReqRow = index $aaRow "autopilotRequests" -}}
+  {{- end -}}
   {{- $aaLimRow := index $aaRow "limits" -}}
   {{- $rowCpuReq := include "kube-agents.parseCpuMillis" (index $aaReqRow "cpu") | int64 -}}
   {{- $rowCpuLim := include "kube-agents.parseCpuMillis" (index $aaLimRow "cpu") | int64 -}}

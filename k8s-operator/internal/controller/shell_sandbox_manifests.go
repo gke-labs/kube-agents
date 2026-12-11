@@ -1010,11 +1010,9 @@ func resolveShellSandboxResourcesFor(agent *agentv1alpha1.PlatformAgent, autopil
 	}
 	for name, quantity := range spec.Resources.Limits {
 		resolved.Limits[name] = quantity.DeepCopy()
-		if _, reqSet := spec.Resources.Requests[name]; !reqSet {
-			if defReq, ok := resolved.Requests[name]; ok && defReq.Cmp(quantity) > 0 {
-				resolved.Requests[name] = quantity.DeepCopy()
-			}
-		}
+	}
+	if autopilot {
+		clampAutopilotOverrideRequests(&resolved, spec.Resources)
 	}
 	return resolved
 }

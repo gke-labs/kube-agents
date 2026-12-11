@@ -175,10 +175,13 @@ class FleetShapeCountListParity(unittest.TestCase):
         cluster reads 0 nodes with outcome counted, and nothing else says so."""
         fields = set(GO_DESCRIBED_FIELD.findall(go_source()))
         self.assertTrue(fields, f"{FLEETSHAPE_GO.relative_to(REPO_ROOT)} reads no field off the describe")
+        projected_fields = set(watcher_policy.CLUSTER_FIELDS)
+        if watcher_policy.CLUSTER_NODE_POOL_FIELDS:
+            projected_fields.add("nodePools")
         for field in sorted(fields):
             json_name = field[0].lower() + field[1:]
             self.assertIn(
-                json_name, watcher_policy.CLUSTER_FIELDS,
+                json_name, projected_fields,
                 f"the probe reads described.{field} but the broker's projection drops {json_name!r}; "
                 "through the broker that cluster would read 0 nodes and still count",
             )

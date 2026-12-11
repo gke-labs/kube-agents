@@ -743,13 +743,22 @@ func usageClusterGaugesForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usa
 
 // usageFleetShapeForPoll is the fleet-shape reading this poll projects, on the
 // same rules as usageClusterGaugesForPoll: clears to nil when the watcher is off
-// or down for the event streak, otherwise takes the largest of each figure
-// across gateway replicas that have completed at least one fleet-shape probe.
+// or down for the event streak, or when the watcher is ready with zero
+// registered clusters (so stale fleet* readings and their proactive sizing floor
+// clear once all clusters are removed). Otherwise takes the largest of each
+// figure across gateway replicas that have completed at least one fleet-shape
+// probe.
 func usageFleetShapeForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod, watcherDown bool) (reading *usageFleetShape, known bool) {
 	if !eventWatcherEnabled(agent) || watcherDown {
 		return nil, true
 	}
+	sawClusterGauge := false
+	maxRegistered := int64(0)
 	for _, s := range scraped {
+		if s.Clusters != nil {
+			sawClusterGauge = true
+			maxRegistered = max(maxRegistered, s.Clusters.Registered)
+		}
 		if s.FleetShape == nil {
 			continue
 		}
@@ -761,6 +770,9 @@ func usageFleetShapeForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageS
 		reading.Controllers = max(reading.Controllers, s.FleetShape.Controllers)
 		reading.Pods = max(reading.Pods, s.FleetShape.Pods)
 		reading.MaxClusterPods = max(reading.MaxClusterPods, s.FleetShape.MaxClusterPods)
+	}
+	if reading == nil && sawClusterGauge && maxRegistered == 0 {
+		return nil, true
 	}
 	return reading, reading != nil
 }

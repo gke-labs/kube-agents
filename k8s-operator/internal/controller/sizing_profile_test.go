@@ -335,7 +335,7 @@ func TestResolveSizingTierQuotaGate(t *testing.T) {
 				},
 			}).Build()
 		recorder := record.NewFakeRecorder(8)
-		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system"}
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system", autopilotResolved: true}
 		if err := r.resolveSizingTier(context.Background(), agent); err != nil {
 			t.Fatalf("first pass: %v", err)
 		}
@@ -373,7 +373,7 @@ func TestResolveSizingTierQuotaGate(t *testing.T) {
 				},
 			}).Build()
 		recorder := record.NewFakeRecorder(8)
-		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system"}
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system", autopilotResolved: true}
 		if err := r.resolveSizingTier(context.Background(), agent); err != nil {
 			t.Fatalf("first pass: %v", err)
 		}
@@ -1523,19 +1523,20 @@ func TestSizingReadsTheProxyAtItsRenderedTypeWhileDiscoveryFails(t *testing.T) {
 
 func TestResolveSizingTierCountsTheClampedLimitsOnAutopilot(t *testing.T) {
 	t.Parallel()
-	// Latched small at 25 clusters with one limits.memory quota, 20Gi hard
-	// and 10Gi used. The fleet step's memory limits as the rows write them
-	// add 14Gi (the broker's 2Gi -> 8Gi, the sidecar's 2Gi -> 8Gi, the
-	// shell's 2Gi -> 4Gi). On Autopilot without bursting every limit is
-	// clamped to its request, so admission charges the quota the requests'
-	// movement, the broker's 6Gi alone, and the fleet pods are admitted
-	// against 10Gi free; a step that counted the rows' limits would cap the
-	// tier at medium on a quota the pods would never fill. Where the limits
-	// survive (Standard, or Autopilot with bursting, where the templates
-	// carry the rows' limits), the 14Gi is what admission charges and the
-	// cap on fleet is right.
+	// Latched small at 25 clusters with one limits.memory quota, 26112Mi
+	// (25.5Gi) hard and 10Gi used (15.5Gi = 15872Mi free). The fleet step's
+	// memory limits as the rows write them add 16Gi (16384Mi) with broker surge
+	// (the broker's 8Gi replacement pod, the sidecar's 2Gi -> 8Gi, the shell's
+	// 2Gi -> 4Gi). On Autopilot without bursting every limit is clamped to its
+	// request, so admission charges the quota the requests' movement (8Gi
+	// broker surge + 3712Mi sidecar + 3584Mi shell = 15488Mi ~= 15.125Gi), and
+	// the fleet pods are admitted against 15872Mi free; a step that counted the
+	// rows' limits would cap the tier at medium on a quota the pods would never
+	// fill. Where the limits survive (Standard, or Autopilot with bursting,
+	// where the templates carry the rows' limits), the 16Gi is what admission
+	// charges and the cap on fleet is right.
 	quota := func() *corev1.ResourceQuota {
-		return sizingQuotaOn("platform-baseline-quota", corev1.ResourceLimitsMemory, "20Gi", "10Gi")
+		return sizingQuotaOn("platform-baseline-quota", corev1.ResourceLimitsMemory, "26112Mi", "10Gi")
 	}
 	run := func(t *testing.T, autopilot bool, workloads []client.Object) (*agentv1alpha1.PlatformAgent, *record.FakeRecorder) {
 		t.Helper()
@@ -2167,7 +2168,7 @@ func TestResolveSizingTierLimitRangeGate(t *testing.T) {
 		scheme := setupScheme()
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{agent, podBound}, workloads...)...).WithStatusSubresource(agent).Build()
 		recorder := record.NewFakeRecorder(8)
-		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system"}
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system", autopilotResolved: true}
 		if err := r.resolveSizingTier(context.Background(), agent); err != nil {
 			t.Fatalf("resolveSizingTier: %v", err)
 		}
@@ -2374,7 +2375,7 @@ func TestResolveSizingTierStepsBackFromARefusedRecreate(t *testing.T) {
 		scheme := setupScheme()
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(append([]client.Object{agent}, workloads...), objs...)...).WithStatusSubresource(agent).Build()
 		recorder := record.NewFakeRecorder(8)
-		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system"}
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system", autopilotResolved: true}
 		if err := r.resolveSizingTier(context.Background(), agent); err != nil {
 			t.Fatalf("resolveSizingTier: %v", err)
 		}
@@ -2627,7 +2628,7 @@ func TestResolveSizingTierStepsBackFromARefusedRecreate(t *testing.T) {
 		scheme := setupScheme()
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(append([]client.Object{agent}, workloads...), sizingQuota("platform-baseline-quota", "20Gi", "7Gi"))...).WithStatusSubresource(agent).Build()
 		recorder := record.NewFakeRecorder(8)
-		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system"}
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system", autopilotResolved: true}
 		var logged strings.Builder
 		ctx := logf.IntoContext(context.Background(), funcr.New(func(prefix, args string) { logged.WriteString(args + "\n") }, funcr.Options{}))
 		if err := r.resolveSizingTier(ctx, agent); err != nil {
