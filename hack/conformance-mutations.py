@@ -880,6 +880,24 @@ MUTATIONS: list[Mutation] = [
         "writes schedules long after its turn",
     ),
     Mutation(
+        "A3-schedule-writer-skips-liveness-for-a-task-credential",
+        "a2a/gateway/schedule_writer.go",
+        ("\tconst notLive = \"the credential's turn isn't live\"\n",
+         "\tconst notLive = \"the credential's turn isn't live\"\n\tif !session {\n\t\treturn \"\"\n\t}\n"),
+        "test_A3_a_task_credential_is_verified_and_held_to_its_live_task",
+        "serve a dispatcher's claims-only credential without checking its task "
+        "is live -- a copied profile-worker credential writes after its task ends",
+    ),
+    Mutation(
+        "A3-schedule-writer-reads-a-task-credential-as-a-sessions",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\tif err == nil {\n\t\t\treturn c, false, nil\n\t\t}\n",
+         "\t\tif err == nil {\n\t\t\treturn c, true, nil\n\t\t}\n"),
+        "test_A3_a_task_credential_is_verified_and_held_to_its_live_task",
+        "treat a task credential as a session turn credential -- the checks "
+        "that fit one credential are applied to the other",
+    ),
+    Mutation(
         "A3-schedule-writer-ignores-revocation",
         "a2a/gateway/schedule_writer.go",
         ("\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {\n",

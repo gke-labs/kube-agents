@@ -3914,6 +3914,20 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         ):
             self.assertIn(check, body, f"the writer no longer checks {check}")
 
+    def test_A3_a_task_credential_is_verified_and_held_to_its_live_task(self) -> None:
+        """A dispatcher's claims-only credential gets the same liveness checks as a session's, and only once it verifies."""
+        body = self.body("scheduleTaskRefusal")
+        gate = body.index("if session {")
+        before = body[:gate]
+        for check in ("TerminalObserved", "Canceled", "r.Subject != c.Requester.Subject"):
+            self.assertIn(check, before, f"{check} is checked for session credentials alone")
+        self.assertNotRegex(before, r"if\s+!session\s*\{", "a task credential skips the liveness checks")
+        verify = re.sub(r"\s+", " ", self.body("verifyScheduleCredential"))
+        self.assertIn("c, err := taskcred.Verify(token, g.cfg.TaskSigningPublicKeys, taskcred.AudienceCredentialProxy,", verify)
+        self.assertIn("if err == nil { return c, false, nil }", verify,
+                      "a verified task credential is read as a session's, or returned unverified")
+        self.assertEqual(1, verify.count("return c, false, nil"), "a task credential is returned from more than one place")
+
     def test_A3_the_writer_answers_only_a_schedule_reply_subject(self) -> None:
         """NATS doesn't check reply-to against grants: any other subject could aim the answer elsewhere."""
         body = self.body("startScheduleAsks")
@@ -3964,24 +3978,29 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         self.assertIn("schedule_tool.not_available(", body, "no answer from the relay no longer fails closed")
 
     def test_A3_the_gateway_may_update_and_delete_schedules_never_create_them(self) -> None:
-        """Its Role's AgentSchedule writes are update and delete, under the run-claims switch alone."""
+        """Its Role's AgentSchedule writes are update and delete, only where run claims are on and a broker can relay."""
         body = h.go_function_body(h.text("a2a_gateway_role"), "buildA2AGatewayRole")
         rules = re.findall(r'Resources:\s*\[\]string\{"agentschedules"\},\s*Verbs:\s*\[\]string\{([^}]*)\}', body)
         verbs = sorted({v.strip().strip('"') for r in rules for v in r.split(",") if v.strip()})
         self.assertEqual(["delete", "get", "list", "update", "watch"], verbs, "the gateway's AgentSchedule verbs")
         write = body.index('Verbs:     []string{"update", "delete"}')
-        self.assertIn("runClaimsDecide(agent).on", body[max(0, write - 400):write],
-                      "the gateway's schedule writes are granted without the run-claims switch")
+        self.assertIn("scheduleWriterRendered(agent)", body[max(0, write - 400):write],
+                      "the gateway's schedule writes are granted without the schedule writer's condition")
+        cond = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleWriterRendered"))
+        self.assertIn("return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)", cond,
+                      "the schedule writer's condition no longer needs both run claims and a broker that relays")
 
 
 class A3TheScheduleToolFailsClosed(unittest.TestCase):
-    """The schedule tool's route (scheduling-on-profiles.md §6) grants nothing yet.
+    """The schedule tool's route on the broker (scheduling-on-profiles.md §6) fails closed.
 
-    `POST /v1/mcp/schedule` answers every verb with SCHEDULE_NOT_AVAILABLE and
-    calls nothing behind it; the verified requester and interactive claims ride
-    that route alone; and the worker clients send a claims-only credential
-    there and on the audit-report routes, nowhere else. The gateway as the
-    schedule writer (#4685) replaces SCHEDULE_NOT_AVAILABLE verb by verb.
+    `POST /v1/mcp/schedule` reads no AgentSchedule itself and calls no
+    Kubernetes API or executor: a call it can't relay to the gateway is
+    SCHEDULE_NOT_AVAILABLE. The verified requester and interactive claims ride
+    that route alone, and the worker clients send a claims-only credential
+    there and on the audit-report routes, nowhere else. The gateway's side,
+    which serves the person's own schedules, is
+    A3TheScheduleWriterChecksTheCallerItself.
     """
 
     REQUESTER = types.SimpleNamespace(backend="slack", subject="hmac:0123456789abcdef0123456789abcdef")
