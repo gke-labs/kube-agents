@@ -1566,7 +1566,7 @@
 # infra lock, its stream lock and the audit-chat-report state lock keeping it
 # apart from the other cases on its stream and its stack; priced as that
 # case, its scheduled run unmeasured on the lane.
-# Placed by its name, as a case without a stack is.
+# Placed by its name (main-e), as a case without a stack is.
 ./tasks/fleet-audit-scheduled-ai-security-run-files-the-finding/task.yaml
 
 # The weekly cost analysis, run the way its schedule runs it, stores the
@@ -1598,7 +1598,7 @@
 # infra lock, its stream lock and the audit-chat-report state lock keeping it
 # apart from the other cases on its stream and its stack; priced as that
 # case, its scheduled run unmeasured on the lane.
-# Placed by its name, as a case without a stack is.
+# Placed by its name (main-d), as a case without a stack is.
 ./tasks/fleet-audit-scheduled-gce-compute-run-files-the-finding/task.yaml
 
 # The daily GCP networking fabric audit, run the way its schedule runs it,

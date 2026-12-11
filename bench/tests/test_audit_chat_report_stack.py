@@ -25,7 +25,10 @@ destroy's own scripts are run here against stand-ins for `kubectl` and
 `gcloud`, for each value of the report store switch on the sandbox's shell
 container: the file store, the broker store (#6110), and one that is neither. How the wait and idle
 steps read the scheduler's rows, and the fire step's refusal of a disabled
-job, are tested in test_audit_chat_report_posted.py.
+job, are tested in test_audit_chat_report_posted.py. A case may turn on the
+stack's per-case plant of prebuilt/ai-model-defects' workload
+(`ai_model_defects`); its declaration and the one case that turns it on are
+held here.
 """
 
 import base64
@@ -59,6 +62,13 @@ _CASES = tuple(
     for task in sorted((_REPO_ROOT / "bench" / "tasks").glob("*/task.yaml"))
     if re.search(r'^\s+stack:\s*"?prebuilt/audit-chat-report"?\s*$', task.read_text(encoding="utf-8"), re.M)
     and _SCHEDULED_RUN_CHECK in task.read_text(encoding="utf-8")
+)
+# Every case whose task names this stack, the chat case included: what the
+# stack's variables are held to.
+_STACK_CASES = tuple(
+    task
+    for task in sorted((_REPO_ROOT / "bench" / "tasks").glob("*/task.yaml"))
+    if re.search(r'^\s+stack:\s*"?prebuilt/audit-chat-report"?\s*$', task.read_text(encoding="utf-8"), re.M)
 )
 _AGENT_HOME = "/opt/data"
 _MOVED = ".bench-moved"
@@ -375,8 +385,9 @@ class CaseTest(unittest.TestCase):
     def test_every_variable_a_case_sets_is_one_the_stack_declares(self):
         # devops-bench raises on a task variable the stack does not declare, at
         # apply, after the lease: held here instead.
+        self.assertIn("fleet-audit-chat-report-is-the-report", {case.parent.name for case in _STACK_CASES})
         declared = set(re.findall(r'^variable "([^"]+)"', _VARIABLES_TF.read_text(encoding="utf-8"), re.M))
-        for case in _CASES:
+        for case in _STACK_CASES:
             with self.subTest(case=case.parent.name):
                 variables = yaml.safe_load(case.read_text(encoding="utf-8"))["infrastructure"].get("variables", {})
                 self.assertLessEqual(set(variables), declared)
@@ -390,7 +401,7 @@ class CaseTest(unittest.TestCase):
         self.assertRegex(block.group(1), r"default\s*=\s*false")
         on = {
             case.parent.name
-            for case in _CASES
+            for case in _STACK_CASES
             if yaml.safe_load(case.read_text(encoding="utf-8"))["infrastructure"].get("variables", {}).get(_AI_MODEL_PLANT)
         }
         self.assertEqual(on, {_AI_SECURITY_CASE})
@@ -414,8 +425,6 @@ class CaseTest(unittest.TestCase):
         ).group(1)
         self.assertNotEqual(namespace, canary)
 
-    def test_the_ai_model_plant_namespace_is_declared_with_the_plant(self):
-        self.assertIn(f'variable "{_AI_MODEL_PLANT_NAMESPACE}"', _VARIABLES_TF.read_text(encoding="utf-8"))
 
 class _ScriptCase(unittest.TestCase):
     """The stack's scripts, rendered as Terraform would and run against the stand-ins."""
