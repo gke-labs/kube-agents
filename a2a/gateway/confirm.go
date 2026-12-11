@@ -262,7 +262,7 @@ func (g *Gateway) Propose(ctx context.Context, kind ProposalKind, requester Task
 	case errors.Is(err, ErrTextOnly):
 		// A backend that draws no buttons: the card as text, naming the two
 		// replies to type, which reach answerProposal the same way.
-		msgID, err = g.adapter.PostMessage(conversation, OutMessage{Text: proposalTextCard(card.Text)})
+		msgID, err = g.adapter.PostMessage(conversation, OutMessage{Text: proposalTextCard(card.Text, id)})
 		textCard = true
 	case errors.Is(err, ErrLayoutRefused):
 		// A backend that draws buttons refused this card: never fall back to
@@ -341,13 +341,6 @@ func isWrongLastSequence(err error) bool {
 // its id and whether it confirms.
 func parseProposalAnswer(text string) (id string, confirm, ok bool) {
 	t := strings.TrimSpace(text)
-	switch {
-	case strings.EqualFold(t, strings.TrimSpace(proposalConfirmPrefix)):
-		// A text card's short reply: the conversation's one open proposal.
-		return "", true, true
-	case strings.EqualFold(t, strings.TrimSpace(proposalCancelPrefix)):
-		return "", false, true
-	}
 	hasPrefix := func(prefix string) bool {
 		return len(t) >= len(prefix) && strings.EqualFold(t[:len(prefix)], prefix)
 	}
@@ -359,10 +352,42 @@ func parseProposalAnswer(text string) (id string, confirm, ok bool) {
 	default:
 		return "", false, false
 	}
+	if proposalCodeShape(id) {
+		// A text card's typed reply: the code printed on that card, which
+		// names the one proposal it showed (resolved in answerProposal).
+		return proposalCodePrefix + strings.ToUpper(id), confirm, true
+	}
 	if !proposalIDShape(id) {
 		return "", false, false
 	}
 	return id, confirm, true
+}
+
+// proposalCodeLen is how many characters of a proposal's random id its
+// text card prints for the typed reply: enough to tell it from the
+// conversation's previous proposal, short enough to type.
+const proposalCodeLen = 6
+
+// proposalCodePrefix marks a parsed short code, as against a full id.
+const proposalCodePrefix = "code:"
+
+// proposalCode is the short code a text card prints for proposal id.
+func proposalCode(id string) string {
+	i := strings.LastIndexByte(id, '-')
+	return strings.ToUpper(id[i+1 : i+1+proposalCodeLen])
+}
+
+// proposalCodeShape is a typed short code: proposalCodeLen hex digits.
+func proposalCodeShape(s string) bool {
+	if len(s) != proposalCodeLen {
+		return false
+	}
+	for _, r := range strings.ToLower(s) {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // proposalIDShape is newProposalID's shape: a kind of lowercase letters, a
@@ -401,10 +426,11 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 		g.post(conversation, proposalUncheckedLine)
 		return
 	}
-	if id == "" {
-		// A short typed reply: the conversation's one open proposal, if
-		// there is exactly one.
-		if id = g.openProposalID(ctx, kv, conversation); id == "" {
+	if code, ok := strings.CutPrefix(id, proposalCodePrefix); ok {
+		// A text card's typed code: the conversation's open proposal whose
+		// card printed it. A newer proposal has another code, so a reply
+		// typed for one card never confirms a card the person didn't read.
+		if id = g.openProposalID(ctx, kv, conversation, code); id == "" {
 			g.tellPresserOnly(conversation, msg, proposalGoneNotice)
 			return
 		}
@@ -520,13 +546,13 @@ func (g *Gateway) tellAboutProposal(conversation string, msg InboundMessage, pre
 	g.tellPresserOnly(conversation, msg, text)
 }
 
-// openProposalID is the id of the conversation's one open proposal on a text
-// card, "" when there is none or more than one.
-func (g *Gateway) openProposalID(ctx context.Context, kv jetstream.KeyValue, conversation string) string {
+// openProposalID is the id of the conversation's open text-card proposal
+// whose printed code is code, "" when there is none or more than one.
+func (g *Gateway) openProposalID(ctx context.Context, kv jetstream.KeyValue, conversation, code string) string {
 	found := ""
 	for _, kind := range g.registeredProposalKinds() {
 		p, _, err := readProposal(ctx, kv, proposalKey(kind, conversation))
-		if err != nil || p == nil || p.State != proposalOpen || !p.TextCard {
+		if err != nil || p == nil || p.State != proposalOpen || !p.TextCard || proposalCode(p.ID) != code {
 			continue
 		}
 		if found != "" {
@@ -883,10 +909,11 @@ func proposalCard(labels ProposalLabels, fields []proposalField, id string, expi
 }
 
 // proposalTextCard is a card's text for a backend that draws no buttons: the
-// card, then the two short replies that answer it (parseProposalAnswer reads
-// them as the conversation's one open proposal's).
-func proposalTextCard(text string) string {
-	return text + "\n\nTo confirm, reply \"" + strings.TrimSpace(proposalConfirmPrefix) + "\". To cancel, reply \"" + strings.TrimSpace(proposalCancelPrefix) + "\"."
+// card, then the two replies that answer it, each naming the card's own
+// short code (parseProposalAnswer), so a reply binds to the card read.
+func proposalTextCard(text, id string) string {
+	code := proposalCode(id)
+	return text + "\n\nTo confirm, reply \"" + proposalConfirmPrefix + code + "\". To cancel, reply \"" + proposalCancelPrefix + code + "\"."
 }
 
 // proposalShown is a field's value as the card shows it: a string that a

@@ -222,10 +222,12 @@ func TestATextOnlyBackendGetsTheCardAsTextAndATypedReplyCounts(t *testing.T) {
 	c := startConfirmRig(t)
 	id := c.propose(t, confirmSchedule)
 	posts := c.adapter.postTexts()
-	if len(posts) != 1 || strings.Contains(posts[0], id) || !strings.Contains(posts[0], `reply "Confirm proposal"`) || !strings.Contains(posts[0], "Audit the fleet for drift and report.") {
-		t.Fatalf("text card = %q, want the short replies and no id", posts)
+	code := proposalCode(id)
+	if len(posts) != 1 || strings.Contains(posts[0], id) || !strings.Contains(posts[0], `reply "Confirm proposal `+code+`"`) || !strings.Contains(posts[0], "Audit the fleet for drift and report.") {
+		t.Fatalf("text card = %q, want the replies with the card's code %s and no id", posts, code)
 	}
-	c.press(confirmAsker, "p-1", "confirm proposal")
+	c.press(confirmAsker, "p-0", "confirm proposal") // no code: an ordinary message
+	c.press(confirmAsker, "p-1", "confirm proposal "+strings.ToLower(code))
 	waitFor(t, "the commit", func() bool { return c.commitCount() == 1 })
 }
 
@@ -441,6 +443,9 @@ func TestParseProposalAnswer(t *testing.T) {
 		"Confirm proposal " + hexID + " later":                       {"", false, false},
 		"Confirm proposal Schedule-0123456789abcdef0123456789abcdef": {"", false, false},
 		"confirm the proposal":                                       {"", false, false},
+		"confirm proposal":                                           {"", false, false},
+		"Confirm proposal 0a1B2c":                                    {"code:0A1B2C", true, true},
+		"cancel proposal 0a1b2":                                      {"", false, false},
 		"yes":                                                        {"", false, false},
 	} {
 		id, confirm, ok := parseProposalAnswer(text)
@@ -595,12 +600,38 @@ func TestARefusedLayoutRefusesTheProposal(t *testing.T) {
 // so renaming one cannot quietly disarm the other.
 func TestTheCardsRepliesAreWhatValidateRefuses(t *testing.T) {
 	id := "schedule-0123456789abcdef0123456789abcdef"
-	for _, reply := range []string{proposalConfirmPrefix + id, proposalCancelPrefix + id, strings.TrimSpace(proposalConfirmPrefix), strings.TrimSpace(proposalCancelPrefix)} {
+	for _, reply := range []string{proposalConfirmPrefix + id, proposalCancelPrefix + id, proposalConfirmPrefix + proposalCode(id), proposalCancelPrefix + proposalCode(id)} {
 		if !chatmsg.IsProposalReply(reply) {
 			t.Errorf("chatmsg.IsProposalReply(%q) = false: Validate would let a model draw it", reply)
 		}
 		if _, _, ok := parseProposalAnswer(reply); !ok {
 			t.Errorf("parseProposalAnswer(%q) refused the card's own reply", reply)
 		}
+	}
+}
+
+// A typed reply binds to the card it was typed for: once a newer proposal
+// supersedes the one the person read, the older card's code confirms
+// nothing, and only the newer card's own code does.
+func TestATypedCodeConfirmsOnlyTheCardItWasPrintedOn(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	first := c.propose(t, confirmSchedule)
+	second := c.propose(t, strings.Replace(confirmSchedule, "0 3 * * *", "0 4 * * *", 1))
+	if proposalCode(first) == proposalCode(second) {
+		t.Skip("two random ids shared a code; rerun")
+	}
+	c.press(confirmAsker, "p-1", proposalConfirmPrefix+proposalCode(first))
+	waitFor(t, "the old card's code refused", func() bool { return slicesContains(c.privateTexts(), proposalGoneNotice) })
+	if n := c.commitCount(); n != 0 {
+		t.Fatalf("the superseded card's code committed %d times", n)
+	}
+	c.press(confirmAsker, "p-2", proposalConfirmPrefix+proposalCode(second))
+	waitFor(t, "the newer card's code commits", func() bool { return c.commitCount() == 1 })
+	c.mu.Lock()
+	got := c.commits[0].ID
+	c.mu.Unlock()
+	if got != second {
+		t.Errorf("committed %s, want the newer card's %s", got, second)
 	}
 }
