@@ -48,12 +48,14 @@ spec:
           verbs: ["get", "list", "watch"]
 ```
 
-The operator renders each tier that sets `permissions` into two places, from the same rules:
+The operator renders each tier that sets `permissions` into two ConfigMaps, from the same rules:
 
-- **`tier-permissions.json`**, a key of its own in the `<agent>-a2a-tiers` ConfigMap beside `tiers.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. `tiers.json` itself doesn't change. The broker doesn't read the new key yet.
-- **`<agent>-tier-rbac`**, a ConfigMap with one key per tier (`<tier>.yaml`) holding a ClusterRole named `kubeagents-tier-<tier>` with those rules and the hash in the `kubeagents.x-k8s.io/tier-permissions-hash` annotation. It's there for your own per-cluster provisioning (Config Sync, Terraform, GitOps) to apply to the clusters agents work on. The operator doesn't apply it anywhere, and it renders no binding yet: the ServiceAccount a tier runs as on each cluster comes with a later change.
+- **`<agent>-a2a-tier-permissions`**, key `tier-permissions.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. It's separate from `<agent>-a2a-tiers`, whose `tiers.json` doesn't change. The broker doesn't read it yet.
+- **`<agent>-tier-rbac`**, with one key per tier (`<tier>.yaml`). Each holds a ClusterRole named `kubeagents-tier.<namespace>.<tier>` with those rules and the hash in the `kubeagents.x-k8s.io/tier-permissions-hash` annotation. It's there for your own per-cluster provisioning (Config Sync, Terraform, GitOps) to apply to the clusters agents work on. The operator doesn't apply it anywhere, and it renders no binding yet: the ServiceAccount a tier runs as on each cluster comes with a later change.
 
-The ConfigMap is removed once no tier sets permissions. A tier without `permissions` keeps the install's default read policy.
+Both are removed once no tier sets permissions. A tier without `permissions` keeps the install's default read policy.
+
+**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, so the broker refuses its tasks every read, and it gets no ClusterRole. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers.
 
 The rules are written out in the tier. There's no way to point at an existing ClusterRole by name, since an edit to that role would change the tier without anyone touching it. The API server refuses a rule that:
 

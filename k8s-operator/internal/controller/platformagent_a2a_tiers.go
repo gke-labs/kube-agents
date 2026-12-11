@@ -2,21 +2,15 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -47,161 +41,6 @@ const (
 )
 
 func a2aTiersName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-tiers" }
-
-// The tiers' permission sets (#9329, #9366). They go into a key of their own,
-// tier-permissions.json, beside tiers.json in the same ConfigMap, and never
-// into tiers.json: capability.ParseTierFile reads tiers.json with unknown
-// fields refused, so a verifier, gateway or callout that hasn't rolled yet
-// would reject the whole file and drop every custom tier. The broker reads
-// the new key (#9367). The key is written only when some tier sets
-// permissions, so an install that sets none renders exactly as before.
-//
-// The same rules go, one ClusterRole per tier, into the <agent>-tier-rbac
-// ConfigMap, for the customer's per-cluster provisioning to apply. The
-// operator never writes a ClusterRole with a tier's rules itself, and phase
-// one renders no binding: a binding needs the per-cluster tier
-// ServiceAccount, which isn't designed yet, and a binding to a guessed name
-// would hand the rules to whoever creates that account first.
-const (
-	a2aTierPermissionsKey = "tier-permissions.json"
-	// tierPermissionsHashAnnotation is on each rendered ClusterRole: the
-	// hash of the rules it was rendered from, which the broker compares
-	// against tier-permissions.json once the tier's ServiceAccount exists.
-	tierPermissionsHashAnnotation = "kubeagents.x-k8s.io/tier-permissions-hash"
-	tierPermissionsTierLabel      = "kubeagents.x-k8s.io/tier"
-	tierRBACClusterRolePrefix     = "kubeagents-tier-"
-)
-
-func tierRBACName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-tier-rbac" }
-
-// a2aTierPermissionsFile is tier-permissions.json: each tier that sets
-// permissions, sorted by name, with its rules in canonical order and their
-// hash.
-type a2aTierPermissionsFile struct {
-	Tiers []a2aTierPermissionsEntry `json:"tiers"`
-}
-
-type a2aTierPermissionsEntry struct {
-	Name       string                 `json:"name"`
-	Hash       string                 `json:"hash"`
-	Kubernetes a2aTierKubernetesRules `json:"kubernetes"`
-}
-
-type a2aTierKubernetesRules struct {
-	Rules []a2aTierRule `json:"rules"`
-}
-
-// a2aTierRule is one canonical rule: every list sorted and without repeats.
-type a2aTierRule struct {
-	APIGroups     []string `json:"apiGroups"`
-	Resources     []string `json:"resources"`
-	ResourceNames []string `json:"resourceNames,omitempty"`
-	Verbs         []string `json:"verbs"`
-}
-
-// canonicalTierRules puts rules in one order whatever order they were
-// written in, so the same set always hashes the same: each list sorted and
-// deduplicated, then the rules sorted by their JSON and deduplicated.
-func canonicalTierRules(rules []agentv1alpha1.TierRule) []a2aTierRule {
-	norm := func(in []string) []string {
-		out := slices.Clone(in)
-		sort.Strings(out)
-		return slices.Compact(out)
-	}
-	type keyed struct {
-		key  string
-		rule a2aTierRule
-	}
-	var ks []keyed
-	for _, r := range rules {
-		c := a2aTierRule{APIGroups: norm(r.APIGroups), Resources: norm(r.Resources), Verbs: norm(r.Verbs)}
-		if len(r.ResourceNames) > 0 {
-			c.ResourceNames = norm(r.ResourceNames)
-		}
-		raw, _ := json.Marshal(c)
-		ks = append(ks, keyed{string(raw), c})
-	}
-	sort.Slice(ks, func(i, j int) bool { return ks[i].key < ks[j].key })
-	out := make([]a2aTierRule, 0, len(ks))
-	for i, k := range ks {
-		if i > 0 && k.key == ks[i-1].key {
-			continue
-		}
-		out = append(out, k.rule)
-	}
-	return out
-}
-
-// tierRulesHash is "sha256:" and the hex digest of the canonical rules'
-// JSON, {"rules":[...]}.
-func tierRulesHash(rules []a2aTierRule) string {
-	raw, _ := json.Marshal(a2aTierKubernetesRules{Rules: rules})
-	sum := sha256.Sum256(raw)
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-// tierPermissionsEntries are the tiers that set permissions, not being
-// deleted, sorted by name. A tier deleted while a profile drains it has no
-// entry: its narrowing ends with it, and the broker applies the default
-// policy to the tasks still draining at it.
-func tierPermissionsEntries(tiers []agentv1alpha1.Tier) []a2aTierPermissionsEntry {
-	var out []a2aTierPermissionsEntry
-	for _, t := range tiers {
-		if t.DeletionTimestamp != nil || t.Spec.Permissions == nil || t.Spec.Permissions.Kubernetes == nil {
-			continue
-		}
-		rules := canonicalTierRules(t.Spec.Permissions.Kubernetes.Rules)
-		out = append(out, a2aTierPermissionsEntry{Name: t.Name, Hash: tierRulesHash(rules), Kubernetes: a2aTierKubernetesRules{Rules: rules}})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-// tierClusterRole is a tier's rendered ClusterRole: its canonical rules,
-// with their hash as an annotation.
-func tierClusterRole(e a2aTierPermissionsEntry) *rbacv1.ClusterRole {
-	rules := make([]rbacv1.PolicyRule, 0, len(e.Kubernetes.Rules))
-	for _, r := range e.Kubernetes.Rules {
-		rules = append(rules, rbacv1.PolicyRule{
-			APIGroups: r.APIGroups, Resources: r.Resources, ResourceNames: r.ResourceNames, Verbs: r.Verbs,
-		})
-	}
-	return &rbacv1.ClusterRole{
-		TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRole"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        tierRBACClusterRolePrefix + e.Name,
-			Labels:      map[string]string{"app.kubernetes.io/part-of": "kube-agents", tierPermissionsTierLabel: e.Name},
-			Annotations: map[string]string{tierPermissionsHashAnnotation: e.Hash},
-		},
-		Rules: rules,
-	}
-}
-
-// buildTierRBACConfigMap renders each tier that sets permissions into
-// <agent>-tier-rbac, one key per tier (<tier>.yaml, its ClusterRole), or
-// returns nil when no tier sets any.
-func buildTierRBACConfigMap(agent *agentv1alpha1.PlatformAgent, entries []a2aTierPermissionsEntry) (*corev1.ConfigMap, error) {
-	if len(entries) == 0 {
-		return nil, nil
-	}
-	data := map[string]string{}
-	for _, e := range entries {
-		raw, err := yaml.Marshal(tierClusterRole(e))
-		if err != nil {
-			return nil, err
-		}
-		data[e.Name+".yaml"] = string(raw)
-	}
-	return &corev1.ConfigMap{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      tierRBACName(agent),
-			Namespace: agent.Namespace,
-			Labels:    a2aLabels(agent, "tier-rbac"),
-		},
-		Data: data,
-	}, nil
-}
 
 // a2aTiersFile is the file's shape, which capability.ParseTierFile reads.
 type a2aTiersFile struct {
@@ -241,14 +80,6 @@ func buildA2ATiersConfigMap(agent *agentv1alpha1.PlatformAgent, tiers []agentv1a
 	if err != nil {
 		return nil, err
 	}
-	data := map[string]string{a2aTiersKey: string(raw) + "\n"}
-	if entries := tierPermissionsEntries(tiers); len(entries) > 0 {
-		perms, err := json.MarshalIndent(a2aTierPermissionsFile{Tiers: entries}, "", "  ")
-		if err != nil {
-			return nil, err
-		}
-		data[a2aTierPermissionsKey] = string(perms) + "\n"
-	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -256,7 +87,7 @@ func buildA2ATiersConfigMap(agent *agentv1alpha1.PlatformAgent, tiers []agentv1a
 			Namespace: agent.Namespace,
 			Labels:    a2aLabels(agent, "tiers"),
 		},
-		Data: data,
+		Data: map[string]string{a2aTiersKey: string(raw) + "\n"},
 	}, nil
 }
 
@@ -291,40 +122,13 @@ func (r *PlatformAgentReconciler) applyA2ATiers(ctx context.Context, agent *agen
 	if err := r.applyManaged(ctx, agent, cm); err != nil {
 		return fmt.Errorf("failed to apply the tiers ConfigMap: %w", err)
 	}
-	return r.applyTierRBAC(ctx, agent, list.Items)
-}
-
-// applyTierRBAC applies the <agent>-tier-rbac ConfigMap, or deletes it once
-// no tier sets permissions.
-func (r *PlatformAgentReconciler) applyTierRBAC(ctx context.Context, agent *agentv1alpha1.PlatformAgent, tiers []agentv1alpha1.Tier) error {
-	cm, err := buildTierRBACConfigMap(agent, tierPermissionsEntries(tiers))
-	if err != nil {
-		return err
-	}
-	if cm == nil {
-		// ConfigMaps are cached (the reconciler owns them), so the common
-		// case, an install where no tier ever set permissions, costs no API
-		// call.
-		stale := &corev1.ConfigMap{}
-		err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: tierRBACName(agent)}, stale)
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("failed to read the tier RBAC ConfigMap: %w", err)
-		}
-		if err := r.Delete(ctx, stale); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete the tier RBAC ConfigMap: %w", err)
-		}
+	// With Tiers unreadable the list is empty, which would read as "no tier
+	// sets permissions" and remove every tier's narrowing: leave what was
+	// rendered last in place instead.
+	if r.tiersUnreadable {
 		return nil
 	}
-	if err := ctrl.SetControllerReference(agent, cm, r.Scheme); err != nil {
-		return err
-	}
-	if err := r.applyManaged(ctx, agent, cm); err != nil {
-		return fmt.Errorf("failed to apply the tier RBAC ConfigMap: %w", err)
-	}
-	return nil
+	return r.applyTierPermissions(ctx, agent, list.Items)
 }
 
 // a2aTiersVolumeAndMount is the tiers file's volume and mount. The volume is

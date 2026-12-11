@@ -94,6 +94,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "How the dispatcher's identity-map entry and its config compare with what one shard and one ConfigMap can hold. `WithinBudget` (`True`); `NearBudget` (`True`), past four fifths of either, with a Warning event; `ProfilesRefused` (`False`), with a Warning event: the newest profiles aren't bound and the dispatcher serves the rest; `OverBudget` (`False`), with a Warning event, only from draining profiles: no dispatcher until their drains run out. About 650 profiles at two tiers; the config fills first only for profiles that declare many parameters.",
 	},
 	{
+		Type:    tierPermissionsRenderedCondition,
+		Written: "While any Tier sets spec.permissions",
+		Meaning: "Whether every tier that sets permissions was rendered into `<agent>-a2a-tier-permissions` and its ClusterRole into `<agent>-tier-rbac`. `True`, `AllRendered`. `False`, `OverBudget`: tiers are taken in name order until the space for them (about 700 KiB of each ConfigMap) is spent, and the message names each tier past it. Those tiers render with no rules and an error, so the broker refuses their tasks every read, and they get no ClusterRole. Removed when no tier sets permissions.",
+	},
+	{
 		Type:    a2aIdentityMapAppliedConditionType,
 		Written: "Once the operator renders an identity map",
 		Meaning: "Whether the auth callout took the identity map this operator rendered, read from every Ready callout pod's `/status` by pod IP, again every 30 seconds while unsettled. `True`, `Serving`: every Ready pod answered and serves it. `False`, `Refused`: a pod refused it and serves its previous map, which can be wider; the message quotes the refusal. `False`, `Pending`: a pod is still on an older map or mid-way through its shards. `Unknown`, `StatusUnreadable`: a Ready pod didn't answer and may hold a refusal, so turning to it is a Warning event (a NetworkPolicy on the callout must admit the operator). `Unknown`, `NoReadyCallout`: no pod is Ready. Removed when the A2A stack is off.",
