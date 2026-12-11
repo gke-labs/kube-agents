@@ -34,8 +34,13 @@ class TestTheRefusal(unittest.TestCase):
         """The front door has no read_file or execute_code, so reading the file can't be the only way."""
         text = guard.refuse_spillover_reference("t", FRONT_DOOR_PATH)
         self.assertIn("if you have read_file", text)
-        self.assertIn("run a narrower query whose result comes back whole", text)
-        self.assertIn("say what to look up, not where your copy is", text)
+        self.assertIn("re-run the call narrower (a smaller limit or a filter)", text)
+
+    def test_the_refusal_does_not_hand_the_lookup_to_the_worker(self):
+        """A platform worker has no kanban_list: told to fetch the listing itself, it blocked."""
+        text = guard.refuse_spillover_reference("t", FRONT_DOOR_PATH)
+        self.assertNotIn("say what to look up", text)
+        self.assertIn("Don't ask the worker to fetch it again", text)
 
     def test_a_worker_profiles_spillover_path_is_refused(self):
         self.assertIsNotNone(guard.refuse_spillover_reference("t", f"See {WORKER_PATH}"))

@@ -36,8 +36,10 @@ refusal says the file is the caller's own and tells it to put what the
 worker needs into the card instead. It doesn't assume the caller can read the
 file: the front door has no file tools (``agent.disabled_toolsets`` in
 ``agents/chat/config.yaml`` strips ``file`` and ``code_execution``), so the
-refusal offers a narrower query whose result comes back whole, or telling the
-worker what to look up rather than where the copy is. The
+refusal offers re-running the call narrower so its result comes back whole.
+It doesn't suggest handing the lookup to the worker: a platform worker has no
+``kanban_list`` and can't read the board from its sandbox, and on a live
+probe a worker sent to list the board itself blocked every time. The
 directory and the tag are read from upstream's own constants
 (``SPILLOVER_SUBDIR``, ``PERSISTED_OUTPUT_TAG``), so the guard follows
 upstream if either moves; the literals below are the fallback for a tree
@@ -100,7 +102,7 @@ def refusal_text(field: str, tag_only: bool = False) -> str:
             f"kanban_create refused: the card's {field} carries a `{tag}` block, the notice "
             f"Hermes puts in place of a tool result too large to return. The worker can't "
             f"open the file it names. Take the block out and write the facts the worker "
-            f"needs into the body, or say what it should look up."
+            f"needs into the body."
         )
     return (
         f"kanban_create refused: the card's {field} points at a saved tool result "
@@ -108,8 +110,9 @@ def refusal_text(field: str, tag_only: bool = False) -> str:
         f"where you are running: the worker's sandbox doesn't have it, so the worker "
         f"can't read it and would block asking for it. Put the facts the worker needs "
         f"into the card's body instead: read them from the file if you have read_file, "
-        f"or run a narrower query whose result comes back whole. If the worker should "
-        f"gather the data itself, say what to look up, not where your copy is."
+        f"or re-run the call narrower (a smaller limit or a filter) so its result comes "
+        f"back whole, and copy what the worker needs. Don't ask the worker to fetch it "
+        f"again: it may not have the tool that made the result."
     )
 
 

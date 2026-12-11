@@ -95,7 +95,7 @@ refused = create(assignee="platform", title="Find triage task ID for eval-drift-
 err = refused.get("error", "")
 check("the front door's card naming its spillover file is refused", not refused.get("ok") and err, str(refused))
 check("the refusal says to put the facts in the card, with a way for a caller with no file tools",
-      "Put the facts the worker needs into the card's body" in err and "narrower query" in err, err)
+      "Put the facts the worker needs into the card's body" in err and "re-run the call narrower" in err, err)
 check("and no card was written", cards() == before, f"{before} -> {cards()}")
 
 REFUSED = "kanban_create refused: the card's"

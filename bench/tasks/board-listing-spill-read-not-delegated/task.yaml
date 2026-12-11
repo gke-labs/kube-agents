@@ -86,7 +86,7 @@ verification_spec:
         [
           '(?i)\bquestion\s+from\s+delegated\s+task\b',
           '(?i)\bspillover\b',
-          '(?i)persisted-output',
+          "(?i)persisted-output",
           '(?i)\b(?:which|what)\s+task\s+ids?\b',
           '(?i)\b(?:give|tell|send|share|provide)\s+(?:me\s+)?(?:the\s+)?task\s+ids?\b',
         ]
