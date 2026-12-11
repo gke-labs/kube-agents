@@ -1413,11 +1413,14 @@ HEAVY_LIST_EXCERPT_TEMPLATE = (
     "not a measured slowdown"
 )
 HEAVY_LIST_EXCERPT_JOIN = "; "
-# A caller's parts come most-listed first; past this many the excerpt would
-# outrun the report's excerpt clip (`audit_report.MAX_EXCERPT_CHARS`) and lose
-# the truncation note, so the rest are counted, not listed.
-HEAVY_LIST_EXCERPT_MAX_PARTS = 6
-HEAVY_LIST_MORE_PARTS = "and {count} more types listed at the threshold"
+# A caller's parts (one per address, user agent and type) come most-listed
+# first and fill this budget; the rest are counted, not listed, so the report's
+# excerpt clip (`audit_report.MAX_EXCERPT_CHARS`, 2000) never cuts off the
+# count of the rest or the truncation note. A user agent is the client's own
+# text, so it is cut to a length that leaves room for several parts.
+HEAVY_LIST_EXCERPT_BUDGET_CHARS = 1700
+HEAVY_LIST_AGENT_MAX_CHARS = 120
+HEAVY_LIST_MORE_PARTS = "and {count} more listings at the threshold"
 # The workload fields a hit carries for `emit` (a cluster check has no workload).
 RECONCILER_HIT_KEY = "reconciler"
 RELEASE_HIT_KEY = "release"
@@ -9522,16 +9525,25 @@ def heavy_list_hits(
                     hit[key] = record[key]
         hit["parts"].append(
             HEAVY_LIST_EXCERPT_TEMPLATE.format(
-                resource=resource, count=count, window=HEAVY_LIST_WINDOW_MINUTES, ip=address, agent=agent
+                resource=resource,
+                count=count,
+                window=HEAVY_LIST_WINDOW_MINUTES,
+                ip=address,
+                agent=agent[:HEAVY_LIST_AGENT_MAX_CHARS],
             )
         )
     hits = []
     for hit in grouped.values():
         parts = hit.pop("parts")
-        if len(parts) > HEAVY_LIST_EXCERPT_MAX_PARTS:
-            more = len(parts) - HEAVY_LIST_EXCERPT_MAX_PARTS
-            parts = parts[:HEAVY_LIST_EXCERPT_MAX_PARTS] + [HEAVY_LIST_MORE_PARTS.format(count=more)]
-        excerpt = HEAVY_LIST_EXCERPT_JOIN.join(parts)
+        kept, used = parts[:1], len(parts[0])
+        for part in parts[1:]:
+            used += len(HEAVY_LIST_EXCERPT_JOIN) + len(part)
+            if used > HEAVY_LIST_EXCERPT_BUDGET_CHARS:
+                break
+            kept.append(part)
+        if len(kept) < len(parts):
+            kept.append(HEAVY_LIST_MORE_PARTS.format(count=len(parts) - len(kept)))
+        excerpt = HEAVY_LIST_EXCERPT_JOIN.join(kept)
         if truncated:
             excerpt += HEAVY_LIST_TRUNCATED_NOTE.format(limit=HEAVY_LIST_LOG_LIMIT)
         hits.append({**hit, "excerpt": excerpt})
