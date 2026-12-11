@@ -140,6 +140,11 @@ where the two agree. Passing it explicitly is what lets an image like
 hindsight-postgresql (docker.io/pgvector/pgvector) render correctly under a
 mirror.
 
+The tag may be an integer, which the values schema allows: `--set` gives an
+int64 and a values file a float64, which toString would write as 2.0261201e+07,
+so a float64 is written as the whole number it is (the schema refuses any other
+number).
+
 Takes a dict: {repository, tag, name (optional), root (the root context)}.
 ```
 
