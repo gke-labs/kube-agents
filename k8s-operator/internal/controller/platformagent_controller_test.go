@@ -3827,6 +3827,7 @@ func TestUpdatePluginStatuses_StagingFailureIsReported(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(failingPlugin, healthyPlugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{
@@ -3898,6 +3899,7 @@ func TestUpdatePluginStatuses_StagingFailure_MissingShell(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(plugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{
@@ -3967,6 +3969,7 @@ func TestUpdatePluginStatuses_StagingFailure_RunContainerError_MissingShell(t *t
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(plugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{
