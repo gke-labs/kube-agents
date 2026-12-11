@@ -198,11 +198,16 @@ func readReportStoreToken(path string) (string, error) {
 // stream, and only an envelope the broker stamped as this run's task's is
 // its report (envelopeMismatch).
 //
-// miss says why there is none when the store answered and holds no report
-// of this run's: none at all, or the envelopeMismatch reason, fixed words
-// only. It is "" when a report was found and when nothing is known: a run
-// that reads no store, or a read that failed. A failed read is not an
-// absence, so the caller never fails a run on one (scheduledCauseNoStoredReport).
+// miss says why the store holds nothing this run wrote: no envelope at
+// all, or an envelope that is not the run's (envelopeNotTheRuns), fixed
+// words only. It is "" whenever the run's own envelope is there, chat
+// report or not, and when nothing is known: a run that reads no store, or
+// a read that failed. The run's job is its envelope; the chat report in it
+// is optional (audit_report.py writes the envelope without one when it
+// can't render the text), so an envelope stamped as this run's with no
+// usable report falls back to the result text and is never a miss. A
+// failed read is not an absence either, so the caller never fails a run on
+// one (scheduledCauseNoStoredReport).
 func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []any) (report *storedReport, miss string) {
 	if g.reportStore == nil || ref.TriggerOrigin != lib.TriggerOriginBuiltin || ref.TriggerStream == "" {
 		return nil, ""
@@ -218,7 +223,7 @@ func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []an
 		g.log.Warn("scheduled report: store read failed; posting the run's result", append(logArgs, "err", err)...)
 		return nil, ""
 	}
-	if why := g.envelopeMismatch(env, ref); why != "" {
+	if why := g.envelopeNotTheRuns(env, ref); why != "" {
 		g.log.Info("scheduled report: stored report is not this run's; posting the run's result", append(logArgs, "why", why)...)
 		if strings.HasSuffix(why, shadowNoScheduleWatch) {
 			// The gateway can't tell whether a shadow envelope is this
@@ -226,6 +231,12 @@ func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []an
 			return nil, ""
 		}
 		return nil, why
+	}
+	if why := envelopeReportUnusable(env); why != "" {
+		// The run stored its envelope; only the chat report in it is
+		// missing or empty. Not a miss.
+		g.log.Info("scheduled report: the run's stored envelope has no usable chat report; posting the run's result", append(logArgs, "why", why)...)
+		return nil, ""
 	}
 	out := &storedReport{Text: env.Report.Text, Silent: env.Report.Silent}
 	if out.Silent && strings.TrimSpace(out.Text) == "" {
@@ -261,6 +272,16 @@ const reportStoreNoneMiss = "none in the store"
 // envelope is read from the run's, and the broker's writer stamp below
 // still ties it to this run's task.
 func (g *Gateway) envelopeMismatch(env *reportEnvelope, ref TaskRef) string {
+	if why := g.envelopeNotTheRuns(env, ref); why != "" {
+		return why
+	}
+	return envelopeReportUnusable(env)
+}
+
+// envelopeNotTheRuns says why env was not written by ref's run, "" when it
+// was: it must be this audit's (or this canary's, shadowCanaryMismatch) and
+// carry the broker's stamp for this run's task.
+func (g *Gateway) envelopeNotTheRuns(env *reportEnvelope, ref TaskRef) string {
 	if env.AuditID != ref.TriggerStream {
 		if !env.Shadow {
 			return "another audit's envelope"
@@ -275,6 +296,12 @@ func (g *Gateway) envelopeMismatch(env *reportEnvelope, ref TaskRef) string {
 	if ref.ID == "" || env.Writer != reportStoreWriterSchedule+ref.TriggerStream+":"+ref.ID {
 		return "another run's envelope"
 	}
+	return ""
+}
+
+// envelopeReportUnusable says why the run's own envelope env carries no
+// chat report to post, "" when it does.
+func envelopeReportUnusable(env *reportEnvelope) string {
 	if env.Report == nil || env.Report.Schema != reportStoreSchema {
 		return "no " + reportStoreSchema + " report"
 	}
