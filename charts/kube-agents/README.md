@@ -1981,10 +1981,14 @@ canary sets. `repositoryReads: true` gives its `read` tasks a credential for the
 version-control read verbs alone, and never a write. Set to `false`, the
 planner can read no repository and says so. The weekly review's scheduled
 run reads through the broker's schedule table instead, which lists it on this
-profile for the same read verbs, never a write. The live review
-(`project-review`) ships suspended; turn it on with
+profile for the same read verbs, never a write; to stop those reads, suspend
+both reviews with overrides. The live review (`project-review`) ships
+suspended; turn it on with
 `platformAgent.schedules.overrides: [{name: project-review, suspend: false}]`.
-Its canary (`project-review-canary`) runs whenever the profile is installed. The rendered field needs the
+Its canary (`project-review-canary`) runs while the profile is installed and
+schedules are on. Once the live review is on, suspend the canary with an
+override too, or both run every Monday. A run-now annotation runs either once
+while it is suspended. The rendered field needs the
 current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
 refuses to render it over an older CRD.
 

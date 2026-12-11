@@ -17,7 +17,7 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 
 ## What it needs before it runs
 
-Every version-control verb needs a task credential from the dispatcher, and a consult names no cluster. The profile's `spec.repositoryReads: true` (the chart's default for this profile) has the dispatcher mint its read-tier tasks a repository-read credential: the broker admits it to the version-control read verbs alone, and never to a write. Without the opt-in, every read is refused and the persona says it can't read.
+Every version-control verb needs a task credential from the dispatcher, and a consult names no cluster. The profile's `spec.repositoryReads: true` (the chart's default for this profile) has the dispatcher mint its read-tier tasks a repository-read credential: the broker admits it to the version-control read verbs alone, and never to a write. Without the opt-in, every read a person's question makes is refused and the persona says it can't read. The weekly review's scheduled runs don't use this opt-in: their report credential reaches the same read verbs through the broker's schedule table, which lists `project-review` and `project-review-canary` on this profile. To stop those reads, suspend both schedules with `platformAgent.schedules.overrides`.
 
 ## What it reads, and what it doesn't
 
