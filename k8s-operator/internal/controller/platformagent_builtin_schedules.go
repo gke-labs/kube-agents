@@ -124,7 +124,7 @@ const (
 const (
 	aiSecurityAuditCanaryName     = "ai-security-audit" + builtinCanarySuffix
 	aiSecurityAuditCanarySchedule = "50 8 * * *"
-	aiSecurityAuditCanaryPrompt   = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope."
+	aiSecurityAuditCanaryPrompt   = "Run the fleet audit on every cluster the delegate tool lists as in scope."
 )
 
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
