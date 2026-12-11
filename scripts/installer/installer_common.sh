@@ -6003,15 +6003,24 @@ write_tfvars_from_state() {
   # is refused rather than read as off, which would forward requests
   # unredacted while the file says otherwise. While it is off the other three
   # keys are inert, as they are in the chart, and are neither read nor checked.
+  # Empty is unset, the chart's default (on), and is rendered as no enabled
+  # key at all: the chart reads an explicit true as an opt-in that keeps IP
+  # pseudonymisation when no IP action is set, and the default as IP off.
   local redaction_enabled="${LITELLM_REDACTION_ENABLED:-$DEFAULT_LITELLM_REDACTION_ENABLED}"
-  if ! is_bool_spelling "$redaction_enabled"; then
+  if [ -n "$redaction_enabled" ] && ! is_bool_spelling "$redaction_enabled"; then
     print_error "LITELLM_REDACTION_ENABLED='${redaction_enabled}' is neither true nor false. Fix it in install.env."
     return 1
   fi
+  local redaction_on="false"
+  if [ -z "$redaction_enabled" ] || is_truthy "$redaction_enabled"; then
+    redaction_on="true"
+  fi
   local redaction_ip_action="" redaction_rules="[]"
-  if is_truthy "$redaction_enabled"; then
+  if [ "$redaction_on" = "true" ]; then
     redaction_ip_action="${LITELLM_REDACTION_IP_ACTION:-$DEFAULT_LITELLM_REDACTION_IP_ACTION}"
-    if ! is_valid_redaction_ip_action "$redaction_ip_action"; then
+    # Empty is unset, the chart's default: "off" at the gateway while enabled
+    # is unset, "pseudonym" while it is true.
+    if [ -n "$redaction_ip_action" ] && ! is_valid_redaction_ip_action "$redaction_ip_action"; then
       print_error "LITELLM_REDACTION_IP_ACTION='${redaction_ip_action}' is not one of mask, pseudonym, off. Fix it in install.env."
       return 1
     fi
@@ -6187,12 +6196,17 @@ write_tfvars_from_state() {
     echo "# (PLATFORM_AGENT_SIZING_PROFILE in install.env, default auto)."
     echo "platform_agent_sizing_profile = $(hcl_str "$platform_agent_sizing_profile")"
     echo ""
-    echo "# Gateway redaction (LITELLM_REDACTION_* in install.env). The composition"
-    echo "# renders nothing into the chart while enabled is false."
-    if is_truthy "$redaction_enabled"; then
+    echo "# Gateway redaction (LITELLM_REDACTION_* in install.env), on by default."
+    echo "# An unset ip_action leaves IP literals alone at the gateway, unless"
+    echo "# enabled is set true, which keeps pseudonymising them."
+    if [ "$redaction_on" = "true" ]; then
       echo "litellm_redaction = {"
-      echo "  enabled     = true"
-      echo "  ip_action   = $(hcl_str "$redaction_ip_action")"
+      if [ -n "$redaction_enabled" ]; then
+        echo "  enabled     = true"
+      fi
+      if [ -n "$redaction_ip_action" ]; then
+        echo "  ip_action   = $(hcl_str "$redaction_ip_action")"
+      fi
       echo "  allow_cidrs = $(hcl_csv_list "${LITELLM_REDACTION_IP_ALLOW_CIDRS:-}")"
       echo "  rules       = ${redaction_rules}"
       echo "}"

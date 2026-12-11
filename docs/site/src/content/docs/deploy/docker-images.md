@@ -108,12 +108,12 @@ Tagged with the release version; `:latest` is the newest release.
 
 ### Pulled by an install, built elsewhere
 
-Pinned here so `make mirror-images` and the install ask for the same version.
+Pinned here so `make mirror-images` and the install ask for the same version. Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), so an install that pulls from the upstream registries gets the image the pin names even if the tag later moves. If a digest no longer resolves upstream, set that image's `image.tag` chart value to the tag alone. The Terraform composition gives the cert-manager chart its five pins only when the install is not mirrored and `cert_manager_version` is the version they name. In any other case the chart pulls its own tags, so the ways out for cert-manager are a mirror (`third_party_image_registry`) or another `cert_manager_version`.
 
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
-| `litellm` | `ghcr.io/berriai/litellm` | `v1.108.18` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
-| `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.1` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
+| `litellm` | `ghcr.io/berriai/litellm` | `v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
+| `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
 | `nats` | `docker.io/library/nats` | `2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`&lt;repository&gt;:&lt;version&gt;-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin. |
 | `nats-hop-2-11-17` | `docker.io/library/nats` | `2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
 | `nats-hop-2-12-15` | `docker.io/library/nats` | `2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
@@ -121,14 +121,14 @@ Pinned here so `make mirror-images` and the install ask for the same version.
 | `nats-box` | `docker.io/natsio/nats-box` | `0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
-| `github-token-minter-server` | `us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server` | `v2.7.1-amd64` | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. |
+| `github-token-minter-server` | `us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server` | `v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e` | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. |
 | `hindsight-api` | `ghcr.io/vectorize-io/hindsight-api` | `0.10.3@sha256:f80f304db313cbc8775acd601fda7d094f5854ebf9bc252d8134eb9276d56b40` | `HINDSIGHT_API_IMAGE` | The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path). |
 | `hindsight-postgresql` | `docker.io/pgvector/pgvector` | `0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638` | `HINDSIGHT_POSTGRES_IMAGE` | The chart, alongside the Hindsight API. |
-| `cert-manager-controller` | `quay.io/jetstack/cert-manager-controller` | `v1.21.3` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-cainjector` | `quay.io/jetstack/cert-manager-cainjector` | `v1.21.3` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-webhook` | `quay.io/jetstack/cert-manager-webhook` | `v1.21.3` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-acmesolver` | `quay.io/jetstack/cert-manager-acmesolver` | `v1.21.3` | — | cert-manager's controller, via its --acme-http01-solver-image flag. Never pulled by kube-agents itself; the copy exists so a mirrored cert-manager install can point the flag at it. |
-| `cert-manager-startupapicheck` | `quay.io/jetstack/cert-manager-startupapicheck` | `v1.21.3` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. Runs once per install as a post-install hook Job. |
+| `cert-manager-controller` | `quay.io/jetstack/cert-manager-controller` | `v1.21.3@sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-cainjector` | `quay.io/jetstack/cert-manager-cainjector` | `v1.21.3@sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-webhook` | `quay.io/jetstack/cert-manager-webhook` | `v1.21.3@sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-acmesolver` | `quay.io/jetstack/cert-manager-acmesolver` | `v1.21.3@sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7` | — | cert-manager's controller, via its --acme-http01-solver-image flag. Never pulled by kube-agents itself; the copy exists so a mirrored cert-manager install can point the flag at it. |
+| `cert-manager-startupapicheck` | `quay.io/jetstack/cert-manager-startupapicheck` | `v1.21.3@sha256:1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. Runs once per install as a post-install hook Job. |
 
 ### Base images
 
@@ -138,7 +138,7 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
-| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages. |
+| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages, and deploy/sandbox/Dockerfile (yq-builder stage). |
 | `python` | `docker.io/library/python` | `3.14-slim` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
 | `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages. |
 | `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
@@ -263,13 +263,26 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 
 The agent image does not build on that image's layers. The build copies its files into an empty stage and leaves out GSAP (`/opt/hermes/node_modules/gsap`), an animation library that Hermes' dashboard workspace installs under a licence that is not an open-source one. Hermes' built dashboard does not contain it, and no layer of `platform-agent` holds it; `credential-proxy` holds no Hermes file at all. The Hermes image itself still does, so a mirror of it carries the package.
 
+The copy leaves out pillow-heif as well, the package Hermes uses to decode HEIC and HEIF images. Its wheel bundles three compiled libraries: `libx265` under the GNU GPL, and `libheif` and `libde265` under the GNU LGPL. Hermes requires the package, so the later Python install is told not to bring it back ([`deploy/docker/python-excluded-packages.txt`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/python-excluded-packages.txt)), and the build fails if the package or one of those libraries is anywhere in the image. A mirror of the Hermes image carries this package too.
+
+On this image Hermes does not convert a HEIC or HEIF image, the default format of an iPhone photo. The `vision_analyze` tool returns Hermes' message that no HEIF decoder is available. An image in that format that Hermes attaches to a model request is skipped with a warning in the log, and the model gets the text only. Other image formats, AVIF among them, are read as before.
+
+No chat path of a stock install reaches either one: every stock profile disables the `vision` toolset, and the chat gateway sends the agent the text of a Slack, Google Chat or Teams message and not its files. One path stays open on a stock install: Hermes attaches an image file in the pod that the text of a task card names, and for a HEIC or HEIF file the worker's model gets the text only. A profile that enables `vision`, or a container that runs Hermes' own chat adapters, reaches both.
+
 The copy also leaves out python-telegram-bot, the LGPL-licensed library behind Hermes' Telegram adapter, from the Python environment. The package cache beside it is left out whole. The build removes the library from the list of packages Hermes installs on demand, so configuring Telegram on this image does not fetch it: the Telegram platform reports a missing dependency and stays off. A mirror of the Hermes image carries this package too.
 
 Before the copy, the build upgrades every Debian package in the Hermes files to one pinned day of the Debian archive (`DEBIAN_SNAPSHOT` in the Dockerfile), read from `snapshot.debian.org`. Move that date forward in the Dockerfile to take newer Debian security fixes. A build that cannot reach that host passes a mirror of it with `--build-arg DEBIAN_SNAPSHOT_URL=<root>`, where the root holds the `debian` and `debian-security` archives by day. The same step removes what Hermes installs and these images do not run: `ffmpeg`, the C and C++ compilers with their headers, the Docker CLI, and the headless Chromium with the fonts and X11 libraries it loads. It also removes Debian's `python3-venv`, and with it the `pip` and `setuptools` wheels under `/usr/share/python-wheels`.
 
-`npm` is used only to build `mcp-remote`, in a build stage of its own, and no layer of the image holds it. The copy of the Hermes files leaves out `npm`, `npx` and `corepack`, and the image takes only the built `mcp-remote` from that stage. The upgrade step also moves `uv`, `npm` (for the `mcp-remote` build only) and the Python packages listed in [`deploy/docker/python-security-overrides.txt`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/python-security-overrides.txt) to releases that carry published fixes, and the copy leaves out the `node_modules` trees that only Hermes' own build used. The build fails if that install changes a Python package the file does not list.
+`npm` is used only to build `mcp-remote`, in a build stage of its own, and no layer of the image holds it. The copy of the Hermes files leaves out `npm`, `npx` and `corepack`, and the image takes two things from that stage: the built `mcp-remote`, and the license files of the npm packages that `mcp-remote` loads or includes in its build. The upgrade step also moves `uv`, `npm` (for the `mcp-remote` build only) and the Python packages listed in [`deploy/docker/python-security-overrides.txt`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/python-security-overrides.txt) to releases that carry published fixes, and the copy leaves out the `node_modules` trees that only Hermes' own build used. The build fails if that install changes a Python package the file does not list.
 
-The same step replaces the Node.js binary of the Hermes files, `/usr/local/bin/node`, with the one of a pinned release from `nodejs.org` (`NODE_VERSION` in the Dockerfile). The build checks the download against a SHA-256 digest that the Dockerfile pins for each platform. The pin is a floor: when the Hermes files hold that release or a newer one, the build keeps their binary and does not reach `nodejs.org`. Move `NODE_VERSION` and the two digests in the Dockerfile to take a newer Node.js release.
+The same step replaces the Node.js binary of the Hermes files, `/usr/local/bin/node`, with the one of a pinned release from `nodejs.org` (`NODE_VERSION` in the Dockerfile). The build checks the download against a SHA-256 digest that the Dockerfile pins for each platform. The pin is a floor: when the Hermes files hold that release or a newer one, the build keeps their binary and does not reach `nodejs.org`. It then stops at the license notices, because it has no license file for that binary. Move `NODE_VERSION` and the two digests in the Dockerfile to take a newer Node.js release.
+
+The build also downloads license files that the images ship, and checks each download against a SHA-256 digest that the Dockerfile pins. No build argument points these downloads at a mirror, so the build must reach `dl.k8s.io` and `raw.githubusercontent.com`:
+
+- `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`.
+- `agent-sandbox`: the license files of kubectl, from the same archive on `dl.k8s.io`.
+- `platform-agent`: the two license files of `uv` on `raw.githubusercontent.com`, at the tag of the `uv` version in the image.
+- `a2a-worker`: the license files of kubectl, from the same archive on `dl.k8s.io`.
 
 The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
 
@@ -287,7 +300,15 @@ Bumping Hermes means editing `tags.env` and rebuilding both agent images: the pi
 
 A copy of files does not carry the Hermes image's own configuration, so the Dockerfile declares its `ENV`, `WORKDIR` and `VOLUME` again, and the build compares the `ENV` and `WORKDIR` with the pinned image. A bump that changes either fails the build at that comparison and prints the difference. Nothing compares the `VOLUME` or any other setting.
 
-A bump can also reach a version that `python-security-overrides.txt` raises a package to. The build then fails and names the line; drop that line from the file.
+A bump can also reach a version that `python-security-overrides.txt` raises a package to. The build then fails and names the line; drop that line from the file. The same holds for `python-excluded-packages.txt`: when Hermes stops requiring a package of that file, the build fails and says to drop the line. A bump that puts a file of pillow-heif or of its three libraries at a new place in the Hermes image fails the build at the check that finds the file.
+
+A bump can fail the build at the license notices, and each failure names its cause:
+
+- A Python package in the new Hermes environment carries no license text and has no line in [`hack/licenses/python-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/python-notice-exceptions.txt). Add a line with the package, its version and its license text.
+- A line of that file is stale: the package is gone, has another version, or now carries its own text. Remove the line, or check the text for the new version and move the line to it.
+- An npm package of `mcp-remote` carries no license text and has no line in [`hack/licenses/npm-notice-exceptions.txt`](https://github.com/gke-labs/kube-agents/blob/main/hack/licenses/npm-notice-exceptions.txt), or a line of that file is stale. `mcp-remote` has no lockfile, so a rebuild with no bump can meet this too. Add, move or remove the line.
+- A newer `uv`, from the bump or from `UV_VERSION`, changes one of its two license files. Read the change, then move `UV_LICENSE_APACHE_SHA256` or `UV_LICENSE_MIT_SHA256` in the Dockerfile.
+- The new Hermes image has a Node.js at `NODE_VERSION` or newer. The build keeps that binary and has no license file for it. Move `NODE_VERSION` and its two digests to a release that is newer than the Node.js of the Hermes image.
 
 The tool-call audit trail does not depend on Hermes' log line format: the `tool_call_audit` plugin and the `chat_message_audit` hook write their records to a file of their own that the `fluent-bit` sidecar tails as JSON ([Concepts → Observability](/kube-agents/concepts/observability/#tool-call-audit)). What a bump can still change is the plugin and hook interfaces the two emitters are loaded through. Once a bumped `platform-agent` is running, has made a tool call and has answered a chat turn, query `jsonPayload.audit_event:*` in Logs Explorer. A `tool_call_start` record with a `jsonPayload.file_path` ending in `audit.jsonl` means the plugin still loads and writes, and a `chat_message_start` record means the hook does. None means the plugin or the hook no longer registers, which the agent container's startup output and `agent.log` name.
 
@@ -316,11 +337,13 @@ most:
 - `--dry-run` — print the copy plan and copy nothing.
 
 Destinations are flat, named after the inventory entry's `name`, so
-`quay.io/jetstack/cert-manager-webhook:v1.21.3` lands as
+`quay.io/jetstack/cert-manager-webhook:v1.21.3@sha256:<digest>` lands as
 `<prefix>/cert-manager-webhook:v1.21.3`. The `name`, not the repository's trailing segment —
 they are the same word for almost every entry, but where they differ the name wins, and
 `docker.io/pgvector/pgvector` lands as `<prefix>/hindsight-postgresql`. Every consumer below
 assumes that flat layout.
+
+A copy in the mirror keeps the tag, and a mirrored install pulls it by tag alone.
 
 ### 2. Point the install at it
 
@@ -423,6 +446,25 @@ is frozen at whichever patch it was copied at, and the builder stages run with `
 A later bump of the `go` directive in `k8s-operator/go.mod` past that patch therefore fails the
 rebuild instead of downloading a toolchain: re-mirror, or pass a patch-pinned `GOLANG_VERSION` on
 the same `make` command, for a tag that the mirror holds.
+
+`make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
+The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
+the builder image and not the Go of an upstream release. The binary records the `yq` module and
+its version in its Go build information, so a scanner can compare an advisory for `yq` with that
+version.
+
+That stage downloads the Go module of the pinned `yq` version from `proxy.golang.org`, and checks
+its zip file against a module sum in the Dockerfile. It compares the `go.mod` file that the host
+gives beside the zip file with the `go.mod` file of that module. It downloads the Go modules that
+`yq` links from the same host and checks each against the `go.sum` file of that module. It does
+not read the Go checksum database.
+
+The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
+Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
+`GOLANG_VERSION` at or above it. The other tools of the image are release downloads: `kubectl` from
+`dl.k8s.io`, `helm` from `get.helm.sh`, and `leeway` and `tofu` from `github.com` release assets, which redirect to
+`release-assets.githubusercontent.com`. The build also reads the Debian package archive and PyPI.
+The build needs BuildKit, which is the default builder of current Docker.
 
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge

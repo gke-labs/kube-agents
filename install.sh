@@ -880,12 +880,14 @@ Flags for AI Agents & Automation:
                                 (default: DEFAULT_MODEL_MAX_TOKENS, currently 0:
                                 no max_tokens is rendered)
   --litellm-redaction[=BOOL]    Redact every request body the gateway forwards to the
-                                provider: credentials, IP literals and the rules in
-                                LITELLM_REDACTION_RULES (install.env only)
-                                (default: DEFAULT_LITELLM_REDACTION_ENABLED, currently false)
+                                provider: credentials, IP literals if an IP action is
+                                set, and the rules in LITELLM_REDACTION_RULES
+                                (install.env only)
+                                (default: unset, the chart's default, which is on)
   --litellm-redaction-ip-action=ACTION
                                 What redaction does with IP literals: pseudonym | mask | off
-                                (default: DEFAULT_LITELLM_REDACTION_IP_ACTION, currently pseudonym)
+                                (default: unset, which leaves them alone, or pseudonym
+                                when redaction is set true explicitly)
   --litellm-redaction-ip-allow-cidrs=LIST
                                 Comma- or space-separated networks, in CIDR form, whose
                                 addresses the model still sees
@@ -3154,16 +3156,31 @@ bootstrap_install_env_file() {
       true \
       "every later install.sh run -- and upgrade.sh takes no such flag, regenerating tfvars from the file and from whatever the calling shell still exports, so the file is the only remedy that does not depend on which shell runs the upgrade" \
       true
-    # Gateway redaction: a flag turns it on for this run, and the next
-    # upgrade.sh or --menu apply regenerates from the file.
+    # Gateway redaction: a flag sets it for this run, and the next upgrade.sh
+    # or --menu apply regenerates from the file. On by default (#8467), so an
+    # empty recorded value reads as on, as the generator reads it. =true over
+    # an unrecorded or empty value is undone only in the IP action: an
+    # explicit true pseudonymises IP literals when no action is set, and the
+    # default leaves them alone, so it warns only when no action is set.
+    local redaction_flag_warn=""
+    if [ -n "${PARAM_LITELLM_REDACTION_ENABLED:-}" ] && ! is_truthy "$PARAM_LITELLM_REDACTION_ENABLED"; then
+      redaction_flag_warn="$PARAM_LITELLM_REDACTION_ENABLED"
+    elif [ -n "${PARAM_LITELLM_REDACTION_ENABLED:-}" ] && install_env_records_key "$destination" LITELLM_REDACTION_ENABLED \
+      && [ -n "$(recorded_install_env_value "$destination" LITELLM_REDACTION_ENABLED)" ]; then
+      redaction_flag_warn="$PARAM_LITELLM_REDACTION_ENABLED"
+    elif [ -n "${PARAM_LITELLM_REDACTION_ENABLED:-}" ] && [ -z "${PARAM_LITELLM_REDACTION_IP_ACTION:-}" ] \
+      && [ -z "$(recorded_install_env_value "$destination" LITELLM_REDACTION_IP_ACTION)" ]; then
+      redaction_flag_warn="$PARAM_LITELLM_REDACTION_ENABLED"
+    fi
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_ENABLED --litellm-redaction \
-      "${PARAM_LITELLM_REDACTION_ENABLED:-}" \
-      "A later run without it renders gateway redaction from what the file records, so the next upgrade.sh or --menu apply turns off redaction this run turned on." \
+      "$redaction_flag_warn" \
+      "A later run without it renders gateway redaction from what the file records, on when it records none but then leaving IP literals alone unless the file sets LITELLM_REDACTION_IP_ACTION, so the next upgrade.sh or --menu apply can undo what this run set." \
       true \
-      "every later install.sh run"
+      "every later install.sh run" \
+      true
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_IP_ACTION --litellm-redaction-ip-action \
       "${PARAM_LITELLM_REDACTION_IP_ACTION:-}" \
-      "A later run without it takes the IP action the file records, or pseudonym when it records none." \
+      "A later run without it takes the IP action the file records; when it records none, IP literals are left alone, or pseudonymised if the file records LITELLM_REDACTION_ENABLED=true." \
       false \
       "every later install.sh run"
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_IP_ALLOW_CIDRS --litellm-redaction-ip-allow-cidrs \
@@ -5241,7 +5258,8 @@ validate_model_max_tokens() {
 # installer_common.sh sourced.
 validate_litellm_redaction_ip_action() {
   local value="${PARAM_LITELLM_REDACTION_IP_ACTION:-$DEFAULT_LITELLM_REDACTION_IP_ACTION}"
-  if ! is_valid_redaction_ip_action "$value"; then
+  # Empty is unset, the chart's default: IP literals left alone (#8467).
+  if [ -n "$value" ] && ! is_valid_redaction_ip_action "$value"; then
     print_error "--litellm-redaction-ip-action must be one of pseudonym, mask, off, got '${value}'."
     return 1
   fi
@@ -8412,16 +8430,23 @@ main() {
   # before the rest of the interview rather than after it. A misspelt toggle is
   # refused rather than read as off. While redaction is off the recorded IP
   # action and rules are inert, as in the generator; an IP action typed on this
-  # run is checked either way.
+  # run is checked either way. Empty is unset, the chart's default (on), and
+  # stays empty: the chart reads an explicit true as an opt-in that keeps IP
+  # pseudonymisation when no IP action is set, so the default must not be
+  # recorded or passed as true (#8467).
   local redaction_enabled="${PARAM_LITELLM_REDACTION_ENABLED:-$DEFAULT_LITELLM_REDACTION_ENABLED}"
-  if ! is_bool_spelling "$redaction_enabled"; then
+  if [ -n "$redaction_enabled" ] && ! is_bool_spelling "$redaction_enabled"; then
     print_error "LITELLM_REDACTION_ENABLED='${redaction_enabled}' is neither true nor false. Fix it in install.env."
     exit 1
   fi
-  if is_truthy "$redaction_enabled" || [ "${PARAM_LITELLM_REDACTION_IP_ACTION_PASSED:-false}" = "true" ]; then
+  local redaction_on="false"
+  if [ -z "$redaction_enabled" ] || is_truthy "$redaction_enabled"; then
+    redaction_on="true"
+  fi
+  if [ "$redaction_on" = "true" ] || [ "${PARAM_LITELLM_REDACTION_IP_ACTION_PASSED:-false}" = "true" ]; then
     validate_litellm_redaction_ip_action || exit 1
   fi
-  if is_truthy "$redaction_enabled" && [ -n "${LITELLM_REDACTION_RULES:-}" ]; then
+  if [ "$redaction_on" = "true" ] && [ -n "${LITELLM_REDACTION_RULES:-}" ]; then
     hcl_redaction_rules "$LITELLM_REDACTION_RULES" >/dev/null || exit 1
   fi
   # The scoped service account pool, checked here for the same reason as the

@@ -74,7 +74,7 @@ Topic grants are written without the `a2a.topics.` prefix, as `shared.{topic}` o
 
 ## From the chart's values
 
-The chart renders an `AgentProfile` for each entry of `profiles.custom`, beside its built-in `tse`, `cluster`, `fleet-audit` and `helpers` profiles:
+The chart renders an `AgentProfile` for each entry of `profiles.custom`, beside its built-in `tse`, `cluster`, `fleet-audit`, `helpers` and `helpers-cluster` profiles:
 
 ```yaml
 profiles:
@@ -88,7 +88,7 @@ profiles:
 
 An entry needs `name`, `description` and `persona.image`. It may also set `harness.image`, `harness.model`, `harness.maxTurns`, `allowedTiers` (`read`, `unattended` or both), `parameters`, `lifecycle`, `concurrency` and `resources`; the chart's `values.yaml` lists the defaults. `persona.image` is your image's full reference, with a tag or a digest, and is used as written; `harness.image` is `{repository, tag}`, as for the chart's other images. Any other field of the spec, such as a ServiceAccount, topic grants, tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`, needs an `AgentProfile` manifest applied beside the release.
 
-The chart refuses some entries the resource would take: a name longer than 44 characters, a `persona.image` with no tag or digest, an empty `harness.model`, and more than 32 entries. It also refuses the built-in names `tse`, `cluster`, `fleet-audit`, `helpers` and `project-planner`, beside `platform` and `session`. The entries render only while `platformAgent.enabled` is set.
+The chart refuses some entries the resource would take: a name longer than 44 characters, a `persona.image` with no tag or digest, an empty `harness.model`, and more than 32 entries. It also refuses the built-in names `tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster` and `project-planner`, beside `platform` and `session`. The entries render only while `platformAgent.enabled` is set.
 
 ## What the operator renders
 
@@ -165,9 +165,11 @@ There are at most 16, each with a unique `name` that is a DNS-1123 label. Each `
 
 The gateway refuses a scriptsOnly profile a chat turn, a model child, and a schedule run with a prompt. A schedule's run is answered `invalid`, "accepts scripts only", which the operator doesn't retry.
 
-A scheduled script run may hand it a script child, for a script its `scripts` lists. The profile is on no other delegate target list: not a session's, a wake's, a prompt run's or a person's task's. A script run's list names it with its scripts.
+A scheduled script run may hand it a script child, for a script its `scripts` lists, on a cluster target, when its `allowedTiers` lists both `unattended` and `read`. A scheduled run's child goes only to a profile that lists `unattended`, and the child runs at `read`, so a profile listing either alone refuses it. The profile is on no other delegate target list: not a session's, a wake's, a prompt run's or a person's task's. A script run's list names it with the scripts it would accept there.
 
 Pinned to a cluster, it doesn't take the generic cluster agent's turns for that cluster, which stay with the generic agent. Its `allowedTiers` still bound the cluster's other profiles, as any pin's do, so it lists every tier the cluster's turns use: a scriptsOnly profile pinned with `unattended` alone refuses each `read` turn to the generic agent for that cluster. The dispatcher refuses a task that reaches it anyway, as `scripts-only`.
+
+A profile named `helpers` or `helpers-cluster`, the chart's helper profiles, may list the `unattended` tier only with `scriptsOnly` set: the API server refuses it otherwise, so a scheduled run can hand it a script but never a prompt. The rule refuses a create, or an update that newly breaks it, but not an update to a profile that already did, so one created before the rule keeps taking writes. It goes by the names and by the tier's name: it doesn't hold a profile under another name, or a `Tier` in unattended mode that has another name.
 
 `targetShape`, set to `namespace`, marks a profile for tasks whose target is one namespace of a cluster. The API server then holds the profile to these fields: `description`, `persona`, `harness`, `tools`, `lifecycle`, `queueTimeoutSeconds`, `concurrency`, `allowedTiers`, `parameters` and `resources`. It refuses `clusterRef`, `yieldToPinned`, `delegates`, `repositoryReads`, `scripts`, `scriptsOnly`, `identity.serviceAccountName` and a topic in `bus`. It also refuses the built-in `unattended` tier and a parameter named `project`, `location` or `cluster`, and the profile must declare the parameter `namespace` as required.
 
@@ -181,7 +183,9 @@ Deleting the PlatformAgent removes its quota from that namespace, and the kube-p
 
 Only once that policy is in place does the operator admit the namespace on the bus's and LiteLLM's own policies. The broker admits it on its own policy once a bound profile has a ServiceAccount for it to serve. LiteLLM is reached without a key, so anyone who can create a pod in that namespace can use the install's model credentials. Treat pod create there like pod create in the agent's own namespace.
 
-Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on its policy too. The operator then renders into the namespace a Role and RoleBinding that give that proxy `get` on pods, and a copy of its CA bundle ConfigMap. Changing the set of profiles or their tiers restarts the proxy one replica at a time, which ends the watches and log follows open on the restarting replica. When no profile is bound, the operator removes the Role and RoleBinding. The copy stays until the PlatformAgent is deleted, because a worker pod may still mount it.
+Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on its policy too. The operator then renders into the namespace a Role and RoleBinding that give that proxy `get` on pods, and a copy of its CA bundle ConfigMap. When no profile is bound, the operator removes the Role and RoleBinding. The copy stays until the PlatformAgent is deleted, because a worker pod may still mount it.
+
+Changing the set of profiles or their tiers restarts no replica: the proxy reloads the identity map in place (see below). A change to the gate itself, such as a rotated signing key or the gate turning on or off, restarts the proxy one replica at a time, which ends the watches and log follows open on the restarting replica.
 
 Once those are applied and the proxy has finished restarting, the operator points profile workers' `kubectl` at the proxy, and the worker pools restart once more. The namespace's NetworkPolicy then also lets pods reach the proxy's port. The proxy holds each request to the cluster named in the task's credential, under its read-only policy. `gcloud` still goes through the broker. While the proxy is restarting, or after a failed write in the namespace, existing pods, Job templates and the policy keep what they have. A `KubeProxyProfileRouteWaiting` event on the PlatformAgent says when the operator is waiting for the proxy. A pool or Job template first created in that window starts on the broker and changes when the route turns on.
 
@@ -199,7 +203,11 @@ If a server's reload can't be confirmed within three minutes, the operator resta
 
 It also waits for the credential proxy, and for `<agent>-kube-proxy` where it runs the task credential gate. Both check a worker's ServiceAccount against the profile identity map. Every replica of each, and of the broker's exec tier where it runs, reports the map it has loaded on its metrics port, and the operator reads it there. A newly bound profile is dispatched and its card published only once every replica reports the new map, so no replica still on the older one refuses its worker. A profile already serving keeps serving, through a tier change too.
 
-The PlatformAgent's `ProxyProfileMapLoaded` condition names a replica still on the older map. For a replica that can't report it, from an older image, or one that hasn't within three minutes of the change, the operator waits for that proxy's Deployment to roll onto the map instead, as before. While binding still rolls both proxies, the wait is about as long as the roll.
+Binding or removing a profile, or changing its tiers, restarts neither proxy. Each replica reloads the map from a mounted Secret, usually within a minute, and its open requests carry on. The PlatformAgent's `ProxyProfileMapLoaded` condition names a replica still on the older map.
+
+If a replica still reports the older map three minutes after the change, the operator restarts that pod and records a `ProxyReplicaRestarted` Warning on the PlatformAgent. It restarts one pod at a time, only once the proxy has finished any roll and its other replicas have been Ready for 30 seconds. A request in flight on that pod fails, as on any restart. The credential broker runs one pod, so restarting it takes its routes down for that time, as a roll did.
+
+Some proxies can't report the map: one on an older image, or one the operator can't reach on its metrics port. Such a proxy falls back to rolling on each change, as before, and the operator waits for its Deployment to roll onto the map instead.
 
 The dispatcher has a ceiling, set by whichever of two limits comes first. Its bus identity names every profile's durable and has to fit in one shard of the callout's identity map, which comes to about 650 profiles at two tiers. Its config holds an entry per profile and has to fit in one ConfigMap. Under Job mode, each profile that allows `unattended` keeps its Job template in its own `DispatchJobTemplate`, and the config carries only a reference. So the identity limit usually comes first, though profiles that declare many parameters can fill the config sooner.
 

@@ -13,7 +13,10 @@ import (
 // adapter"). The button is an Action.Submit (teams_chat.go), so the press
 // arrives as a message whose value is the button's data: the reply the
 // choice stands for is the turn's text, exactly as if the presser had typed
-// it, and the gateway checks the presser as it checks a typer.
+// it, and the gateway checks the presser as it checks a typer. An incident
+// option that an earlier release drew still sends its label ahead of its
+// fixed option reply, and its turn is that reply alone
+// (chattext.CutLedOptionReply).
 //
 // Teams acknowledges a Submit with nothing and leaves the buttons pressable
 // for everyone, so the adapter keeps the bookkeeping the Google Chat
@@ -301,6 +304,9 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 	if reply == "" {
 		return InboundMessage{}, "choice press carries no reply"
 	}
+	// A button drawn before an incident option's reply named the option
+	// alone still sends its label ahead of the reply; the turn is the reply.
+	reply = chattext.CutLedOptionReply(reply, press.Label)
 	pressed := strings.TrimSpace(act.ReplyToID)
 	if pressed == "" {
 		return InboundMessage{}, "choice press names no message"
@@ -348,6 +354,7 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 		MessageID:    turn,
 		Text:         reply,
 		Click:        true,
+		Clicked:      pressed,
 	}
 	label := press.Label
 	q, asked := ux.questions[pressed]

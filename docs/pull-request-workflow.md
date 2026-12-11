@@ -271,7 +271,10 @@ fallback, the NATS, NATS exporter and nats-box pins, the A2A `next`-stack image 
 worker repository; the example manifests; the kustomize integrations, which it requires to name a variable the file owns
 rather than a literal; and the `cert_manager_version` default in
 `terraform/examples/full-install/variables.tf`, with its commented copy in the tfvars example,
-against the cert-manager pins. It also reads each Dockerfile of the tree that git does not ignore
+against the tag of the cert-manager pins. It requires each `third-party` entry to pin
+`tag@sha256:<digest>`: read the digest with `crane digest <repository>:<tag>`, which for a
+multi-platform image is the digest of the index. It also reads each Dockerfile of the tree that
+git does not ignore
 (`scripts/check_dockerfile_sources.py`): each base image must be the repository and the pin of a
 `build-time` entry of `images.json`, and each `curl -o` or `wget -O` download must have a
 `sha256sum -c` line for that file after it in the same `RUN`. The script names the lines and the
@@ -282,7 +285,12 @@ example fluent-bit tags in `INSTALL.md`, the commented example in
 `k8s-operator/config/manager/manager.yaml`, and the cert-manager example in the header comment of
 `scripts/mirror_images.sh` are prose. So: bump the pin in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
-version before opening the pull request.
+version before opening the pull request. A bump of a tag reads its digest again with
+`crane digest <repository>:<tag>`: `make images-check` holds the form of a pin and does not compare
+the digest with the tag, so a new tag beside the old digest passes it. The weekly pin report
+(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. An Envoy bump that changes its `LICENSE` or `NOTICE` fails
+the `credential-proxy` build until `ENVOY_LICENSE_SHA256` or `ENVOY_NOTICE_SHA256` in
+`deploy/docker/Dockerfile` moves.
 
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
@@ -315,7 +323,12 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
-Each pin is a version and the sha256 of the download for amd64 and for arm64.
+Each pin is a version and the sha256 of the download for amd64 and for arm64. gh also pins the
+sha256 of the license text that the image ships (`GH_LICENSE_SHA256`). The build reads that text
+from the source repository at the tag of the version. yq is different: the image build compiles it
+from its Go module, so its pin is a version and one module sum (`YQ_MODULE_SUM`). That sum is the
+`h1:` hash of the module in a `go.sum` line. The build stops unless the module it downloads has that
+sum. The image ships the license text of that same module.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
 pin and opens no pull request: its report is the job summary, with one row for each tool. A pin
 moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
@@ -324,15 +337,27 @@ release only when its publish time on GitHub is 7 days old or more. That is the 
 `cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
 two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
 a pin moves, the job downloads the release file of each arch, computes its sha256, and requires
-that sum in the checksum file of the release; a tool with a failed read shows as not checked. The
-run keeps the pins that can move as one patch file, the artifact `tool-pin-patch`. To apply it, run
+that sum in the checksum file of the release; a tool with a failed read shows as not checked. For
+yq, the job downloads the zip file of the module from `proxy.golang.org`, computes the module sum,
+and requires that sum in the answer of the Go checksum database (`sum.golang.org`). The job does not
+verify the signed tree of that answer: the comparison trusts that host and the HTTPS transport. To
+get the sum by hand, run `go mod download -json github.com/mikefarah/yq/v4@v<version>` and read
+`Sum`. The run keeps the pins that can move as one patch file, the artifact `tool-pin-patch`. To apply it, run
 `gh run download <run id> -n tool-pin-patch` and then `git apply tool-pins.patch` in the repository
 root, and open a pull request with the change. A Critical or High security fix does not wait for
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
 on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
 holds each tool with a newer patch release; remove the part of a tool that must wait. kubectl,
 leeway and gcloud stay a bump by hand. kubectl has a copy in each Dockerfile that installs it, and a
-version change measures its cost table again.
+version change measures its cost table again. The Go that compiles yq is not a tool pin: it is the
+Go builder image (`GOLANG_VERSION`), and `YQ_MIN_GO_VERSION` in the Dockerfile is the lowest Go the
+build accepts. Raise that floor, and `_GO_FLOOR` in `tests/test_sandbox_yq_from_source.py`, when a
+later Go patch corrects a finding that a scanner reports for yq. Check first that the mirror the
+presubmit build pulls `golang` from has that patch: a floating tag there can trail Docker Hub, and
+the build fails until it has. A kubectl bump also moves `KUBERNETES_TAR_SHA256` in
+each Dockerfile that has it: the sha256 of the `kubernetes.tar.gz` of that version, from the
+`.sha256` file beside it on `dl.k8s.io`. The build takes the license texts of kubectl from that
+archive.
 
 **New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
 runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.

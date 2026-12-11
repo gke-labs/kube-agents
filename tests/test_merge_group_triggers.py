@@ -9,6 +9,9 @@ This roster is the ten required contexts as of the Tide-to-merge-queue
 migration (gke-labs/kube-agents#1363), less `cla/google`, which is an external
 app's check run rather than a workflow, plus `Run A2A Module Tests`, which
 became required on 2026-10-13, and `Run k8s-api-proxy Tests`, on 2026-10-28.
+`conformance.yml` joined on 2026-12-11, ahead of `Security invariants` becoming
+a required context: the trigger has to be on `main` before the ruleset asks for
+the check, or the queue stops (gke-labs/kube-agents#8715).
 `merge-gate.yml` posts the two checks that stand in for Tide in the queue, and
 is held to the same trigger. Every job in these workflows also sets its own
 `timeout-minutes`, because the queue holds all merges behind a hung required
@@ -27,6 +30,7 @@ _MERGE_GROUP = "merge_group"
 _REQUIRED_CHECK_WORKFLOWS = (
     "a2a-test.yml",
     "actionlint.yml",
+    "conformance.yml",
     "docker-build.yml",
     "docs-check.yml",
     "k8s-operator-test.yml",

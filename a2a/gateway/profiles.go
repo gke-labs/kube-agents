@@ -79,11 +79,15 @@ const (
 	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
 	noticeBelowScheduleSession = "a turn in a chain a schedule started doesn't delegate"
 	// noticeScriptChildParent refuses a script child (#8282) asked for by a
-	// task that isn't a script run.
-	noticeScriptChildParent = "only a scheduled script run can hand a script to another agent"
+	// task that isn't a script run, and says what works instead (chat_ux.md,
+	// "A failure is one plain line").
+	noticeScriptChildParent = "only a scheduled script run can hand a script to another agent; ask for the work in words instead"
 	// noticeUnknownScript refuses a script child whose script the child
 	// profile's card doesn't name.
 	noticeUnknownScript = "%s has no script %s"
+	// noticeScriptNeedsCluster refuses a script child whose target names no
+	// cluster: the dispatcher runs a child script only for one.
+	noticeScriptNeedsCluster = "%s runs a script only on a cluster; name one, or hand the script to an agent whose card lists it and takes a cluster"
 	// noticeWakeNotGranted refuses a delegation from a wake the gateway
 	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
 	// so one arriving anyway is refused.
@@ -112,6 +116,11 @@ const (
 	// noticeConfirmWhileRunning refuses a confirm (IntentConfirm) while
 	// the conversation has a task running, which a steer can't grant.
 	noticeConfirmWhileRunning = "a task is still running here; stop it or wait for it before confirming a change"
+	// noticeOptionClickWhileRunning refuses a click on an incident option
+	// (a fixed option reply, chattext.IsOptionReply) while the conversation
+	// has a task running, or a turn waiting at the session cap: the click
+	// starts nothing then. The clicked message keeps its buttons.
+	noticeOptionClickWhileRunning = "a task is still running here; click the option again once it has finished"
 	// noticeProfileNoCapability refuses a profile task whose grant couldn't
 	// be minted: its grant carries the tier and target the dispatcher checks.
 	noticeProfileNoCapability = "⚠️ not started: could not mint this task's capability"

@@ -50,8 +50,9 @@ RUN CGO_ENABLED=0 GOOS=linux \
 COPY agents/cluster/skills/ /skills/
 RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
-# The license and NOTICE of each Go module in the two binaries, and this
-# repository's LICENSE, for the image to ship (hack/licenses/notices.sh). The
+# The license of each Go module in the two binaries, with the other license
+# and notice files beside it, and this repository's LICENSE, for the image to
+# ship (hack/licenses/notices.sh). The
 # build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE
@@ -108,6 +109,14 @@ WORKDIR /app
 ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
 ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+# kubectl's license files, to /usr/share/licenses/kubectl: the LICENSES tree of
+# kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, which
+# holds Kubernetes' own LICENSE and the license of each module it vendors. The
+# digest is the `.sha256` file beside the archive; it does not differ by
+# architecture, and it moves with every kubectl version. The shell sandbox and
+# credential-proxy ship the same tree, and tests/test_image_tool_notices.py
+# holds the three digests equal.
+ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY deploy/sandbox/kubectl_session_fastpath.py /tmp/kubectl_session_fastpath.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
@@ -151,7 +160,14 @@ RUN apt-get update \
     && echo "${KUBECTL_SHA256}  /usr/local/libexec/kubectl" | sha256sum -c - \
     && chmod 0755 /usr/local/libexec/kubectl \
     && python3 -I /tmp/check_kubectl_base_path.py /usr/local/libexec/kubectl \
-    && rm /tmp/check_kubectl_base_path.py
+    && rm /tmp/check_kubectl_base_path.py \
+    && install -d -m 0755 /usr/share/licenses/kubectl \
+    && curl -sSLf --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" \
+    && echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES \
+    && rm -f /tmp/kubernetes.tar.gz /usr/share/licenses/kubectl/OWNERS \
+    && chmod -R u=rwX,go=rX /usr/share/licenses/kubectl \
+    && test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor
 # Per cost tier, the smallest memory limit at which the admission above can refuse nothing
 # (deploy/sandbox/kubectl_session_fastpath.py); the wrapper runs kubectl directly for every
 # command on a pod at or above its tier's figure.
@@ -353,10 +369,11 @@ COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
 # Licenses for what the image ships: the Go binaries' (from the build stage,
 # whose README also points at the page listing the OS packages), then where
-# kubectl's is. The image has no npm package.
+# kubectl's are (the layer that installs kubectl puts them there). The image
+# has no npm package.
 COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
 RUN printf '%s\n' \
-      "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0, the text in LICENSE; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
+      "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0; its license files, and those of the modules it vendors, in /usr/share/licenses/kubectl; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
       >> /usr/share/licenses/kube-agents/README
 
 # Non-root as the node user created at the top of this stage (UID 1000,

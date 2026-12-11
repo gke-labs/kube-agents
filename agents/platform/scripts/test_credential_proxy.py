@@ -9,6 +9,7 @@ import math
 import os
 import queue
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -30,6 +31,7 @@ from unittest import mock
 import yaml
 
 import credential_proxy
+import forge_budget
 import credential_proxy_client
 
 
@@ -4134,6 +4136,21 @@ class SlackRelayTest(unittest.TestCase):
                 headers={"x-oauth-scopes": "chat:write", "other": "ignored"},
             )
 
+    def test_download_refuses_a_url_that_names_an_ip_literal(self):
+        for url in (
+            "https://[::1%25.slack.com]/files-pri/T123-F1/x",
+            "https://[fe80::1%25x.slack.com]:8443/files-pri/T123-F1/x",
+            "https://[v1.slack.com]/files-pri/T123-F1/x",
+            "https://user@[v1.slack.com]/files-pri/T123-F1/x",
+            "https://[::1]/files-pri/T123-F1/x",
+            "https://files%25.slack.com/files-pri/T123-F1/x",
+        ):
+            with self.subTest(url=url):
+                with mock.patch.object(credential_proxy.urllib.request, "build_opener") as build_opener:
+                    with self.assertRaisesRegex(ValueError, "slack.com host"):
+                        self.relay().download("T123", url)
+                build_opener.assert_not_called()
+
     def relay(self):
         relay = SlackRelay.__new__(SlackRelay)
         relay.primary_client = self.FakeClient()
@@ -4871,7 +4888,12 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
                     self.assertEqual(frozenset({"github.com/acme/infra"}), sweep._managed())
                 with mock.patch.object(credential_proxy, "sweep_transport_for", return_value="transport") as built:
                     self.assertEqual("transport", sweep._transport_for("forge", "acme/infra"))
-                built.assert_called_once_with(CredentialProxyHandler.executor, "forge", "acme/infra")
+                # Counted by the broker's one forge-call budget, the request path's too.
+                self.assertIsInstance(CredentialProxyHandler.vcs.forge_budget, forge_budget.ForgeBudget)
+                self.assertIs(CredentialProxyHandler.metrics.forge_budget, CredentialProxyHandler.vcs.forge_budget)
+                built.assert_called_once_with(
+                    CredentialProxyHandler.executor, "forge", "acme/infra", budget=CredentialProxyHandler.vcs.forge_budget
+                )
 
         proxy = mock.MagicMock()
         with mock.patch.object(credential_proxy, "resolve_role", return_value="api-proxy"), \
@@ -5741,6 +5763,19 @@ class ForgeCliPathTest(unittest.TestCase):
         self.assertEqual(str(self.executor.vcs_root), seen["cwd"])
         self.assertEqual(self.executor.vcs_root, seen["containment_root"])
         self.assertFalse(Path(seen["cwd"], ".git").exists())
+
+    def test_a_body_at_the_output_cap_still_fits_behind_a_printed_head(self):
+        # `gh api --include` prints a status line and headers before the body.
+        cap = self.executor.max_output_bytes
+        allowance = credential_proxy.FORGE_CLI_HEAD_ALLOWANCE_BYTES
+        script = Path(self.temp_dir.name) / "fake-forge-cli"
+        script.write_text('#!/bin/sh\nhead -c "$1" /dev/zero | tr "\\0" a\n', encoding="utf-8")
+        script.chmod(0o755)
+        self.executor.executables["fake-forge-cli"] = str(script)
+        whole = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance)])
+        self.assertEqual(cap + allowance, len(whole.stdout))
+        cut = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance + 1000)])
+        self.assertEqual(cap + allowance, len(cut.stdout))
 
     def test_the_request_body_travels_on_stdin_and_not_in_argv(self):
         # What a caller wrote must not be visible in `ps`, nor reappear in a
@@ -9956,13 +9991,16 @@ class KeepAliveTest(_CredentialedUnixServer):
         # http.client sends headers and body in two writes; when the handler
         # refuses before reading the body, closing with the delayed body still
         # in the receive buffer triggers a TCP reset unless the handler drains
-        # the framed body first.
+        # the framed body before flushing the response (_end_headers or
+        # send_error).
         body = b'{"argv":["kubectl","get","pods"]}'
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token"),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER),
             "404 unknown route": ("POST", "/v1/findings", self.SHELL),
-            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL),
+            "501 unsupported PUT": ("PUT", "/v1/exec", self.SHELL),
+            "501 unsupported DELETE": ("DELETE", "/v1/exec", self.SHELL),
+            "501 unsupported PATCH": ("PATCH", "/v1/exec", self.SHELL),
         }
         for label, (method, path, token) in cases.items():
             with self.subTest(label):
@@ -9971,7 +10009,8 @@ class KeepAliveTest(_CredentialedUnixServer):
                 if token:
                     head.append(f"Authorization: Bearer {token}")
                 sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
-                time.sleep(_DRIP_INTERVAL_SECONDS)
+                readable, _, _ = select.select([sock], [], [], _DRIP_INTERVAL_SECONDS)
+                self.assertEqual([], readable, f"{label}: response flushed before request body was drained")
                 sock.sendall(body)
                 status, headers, _ = self.response(sock)
                 self.assertEqual(int(label.split()[0]), status)
@@ -9981,14 +10020,18 @@ class KeepAliveTest(_CredentialedUnixServer):
     def test_an_unauthenticated_body_over_max_request_bytes_is_not_drained_under_route_caps(self):
         # Before authentication, _unread_body_drain_limit caps the drain at
         # max_request_bytes even on routes with higher authenticated body caps
-        # (such as /v1/vcs/*, /v1/chat/slack/*, or audit-report PUT), so an
-        # unauthenticated caller cannot make a handler thread read up to the
-        # route cap before receiving 401.
+        # (such as /v1/vcs/*, /v1/chat/slack/*, or audit-report PUT) and on
+        # pre-auth send_error(501) paths, so an unauthenticated caller cannot
+        # make a handler thread read past max_request_bytes before receiving 401
+        # or 501.
         over_cap = self.MAX_REQUEST_BYTES + 1
-        for method, path in (
-            ("POST", "/v1/vcs/push"),
-            ("POST", "/v1/chat/slack/events/ack"),
-            ("PUT", "/v1/audit-reports/streams/s/runs/r"),
+        for method, path, expected_status in (
+            ("POST", "/v1/vcs/push", 401),
+            ("POST", "/v1/chat/slack/events/ack", 401),
+            ("PUT", "/v1/audit-reports/streams/s/runs/r", 401),
+            ("PUT", "/v1/exec", 501),
+            ("DELETE", "/v1/exec", 501),
+            ("PATCH", "/v1/exec", 501),
         ):
             with self.subTest(method=method, path=path):
                 sock = self.connect()
@@ -9999,16 +10042,16 @@ class KeepAliveTest(_CredentialedUnixServer):
                     "Authorization: Bearer not-a-token",
                 ]
                 # Send only the headers: if the server tried to drain over_cap
-                # bytes under the route cap, it would block waiting for the
+                # bytes under a higher cap, it would block waiting for the
                 # missing body past _CLOSE_WAIT_SECONDS instead of answering
-                # 401 immediately. Exercise a kept-open connection after an
+                # immediately. Exercise a kept-open connection after an
                 # authenticated request so self.principal from the first request
                 # cannot leak into the second request's drain limit.
                 self.send(sock, "GET", "/v1/findings", self.SHELL)
                 self.assertEqual(404, self.response(sock)[0])
                 sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
                 status, headers, _ = self.response(sock)
-                self.assertEqual(401, status)
+                self.assertEqual(expected_status, status)
                 self.assertEqual("close", headers.get("connection", "").lower(), headers)
                 self.assertTrue(self.closed_by_server(sock))
         for method, path, principal, expected in (
@@ -12826,6 +12869,26 @@ class SweepTransportTest(unittest.TestCase):
         self.assertEqual(credential_proxy.GITHUB_COM_API_URL, "https://api.github.com")
         self.assertEqual(credential_proxy.GITHUB_COM_GRAPHQL_URL, "https://api.github.com/graphql")
 
+    def test_a_search_answer_of_the_sweep_is_kept_under_search_not_under_core(self):
+        """The sweep's transport hands the budget each answer's own quota, as the request path's does."""
+        from test_providers_http_transport import _Response
+
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        reset = 1767225600
+        search = {
+            "X-RateLimit-Limit": "30",
+            "X-RateLimit-Remaining": "28",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "search",
+        }
+        budget = forge_budget.ForgeBudget(clock=lambda: reset - 30.0)
+        opener = self._opener(_Response(b'{"items": []}', headers=search))
+
+        transport = credential_proxy.sweep_transport_for(_SweepExecutor(), forge, "acme/gitops", opener=opener, budget=budget)
+        transport.api("GET", "search/issues")
+
+        self.assertEqual({("github", "search"): (30, 28)}, budget.quotas())
+
     def test_github_enterprise_server_gets_its_own_api_and_graphql(self):
         forge = _forge_class("github")(host="ghe.example.test", mint_write=mock.Mock(side_effect=AssertionError))
         executor = _SweepExecutor()
@@ -13763,6 +13826,19 @@ class TeamsSocketConnectTest(unittest.TestCase):
         )
         self.assertFalse(credential_proxy.is_trusted_teams_service_url("https://amer.botapi.skype.com/"))
 
+    def test_teams_service_url_that_names_an_ip_literal_is_refused(self):
+        self.assertTrue(credential_proxy.is_trusted_teams_service_url("https://smba.trafficmanager.net/teams/"))
+        self.assertTrue(credential_proxy.is_trusted_teams_service_url("https://europe.botframework.com/"))
+        for url in (
+            "https://[::1%25.botframework.com]/",
+            "https://[fe80::1%25x.botframework.com]:8443/teams/",
+            "https://[v1.botframework.com]/",
+            "https://[::1]/",
+            "https://amer%25.botframework.com/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(credential_proxy.is_trusted_teams_service_url(url))
+
     def test_teams_socket_replaces_goes_upstream_as_its_header(self):
         status, _, _, lines, opened = self._post({"geo": "apac", "replaces": self.CONNECTION_ID})
         self.assertEqual(HTTPStatus.OK, status)
@@ -13881,6 +13957,8 @@ class TeamsSocketConnectTest(unittest.TestCase):
             self._answer(url="https://[fe80::1%25x.service.signalr.net]/client/"),
             self._answer(url="https://[::1]/client/"),
             self._answer(url="https://[v1.service.signalr.net]/client/"),
+            # No bracket: only the refused-characters half of the check refuses it.
+            self._answer(url="https://amer%25.service.signalr.net/"),
             # accessToken
             no_token,
             self._answer(accessToken=""),

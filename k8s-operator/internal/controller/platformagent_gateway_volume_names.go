@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -171,27 +172,112 @@ func StorageVolumeNameInvalid(storageName string) bool {
 	return len(validation.IsDNS1123Label(StorageVolumeName(storageName))) > 0
 }
 
+// StorageClaimNameInvalid reports whether a storage's name is not a claim name
+// the API server takes. The claim is named after the storage, without the
+// volume suffix, and a claim name is a DNS-1123 subdomain, which must end with
+// a letter or digit: a name ending in '-' gives a valid volume name and a
+// refused claim. reconcilePVC creates the claims before the Deployment, so
+// such a CR stopped there on every reconcile (#9034).
+func StorageClaimNameInvalid(storageName string) bool {
+	return len(validation.IsDNS1123Subdomain(storageName)) > 0
+}
+
+// StorageNameInvalid reports whether a storage's volume name or its claim name
+// is not one the API server takes.
+func StorageNameInvalid(storageName string) bool {
+	return StorageVolumeNameInvalid(storageName) || StorageClaimNameInvalid(storageName)
+}
+
 // StorageDropped reports whether the render leaves a storage out of the agent
 // Pod: its volume, its mount, its claim template and its claim. The webhook
 // refuses such a storage; this holds where the webhook did not run. No
 // ratchet: a stored storage under such a name gave a Deployment the API server
-// refused (the StatefulSet path, where it would not have been, is unreachable
-// while supportedGatewayReplicas is 1), so it never applied.
+// refused, or a claim it refused before the Deployment (the StatefulSet path,
+// where the first would not have been, is unreachable while
+// supportedGatewayReplicas is 1), so it never applied. The exception is a
+// storage named after platform-agent-scope or platform-agent-resolved-scope
+// on a release before the operator rendered that volume (up to 0.6.0 and
+// 0.29.0): it did apply there, and after a one-step upgrade the webhook refuses
+// updates until it is renamed, as its refusal says.
 func StorageDropped(agent *agentv1alpha1.PlatformAgent, storageName string) bool {
-	return StorageVolumeNameCollides(agent, storageName) || StorageVolumeNameInvalid(storageName)
+	return StorageVolumeNameCollides(agent, storageName) || StorageNameInvalid(storageName)
 }
 
-// renderedStorages is spec.deployment.storages without the ones StorageDropped
-// leaves out, in order. Every storage builder reads it rather than the spec.
+// storageDroppedVolumeNames is the set of volume names of the storages the
+// render leaves out for an invalid name. The CR's mounts naming one go with
+// the storage, since no volume of that name is rendered. A storage whose
+// volume lands on an operator volume is not in it: a CR mount of that name
+// gets the operator's volume, as any other mount of an operator volume does.
+// Nor is a name a volume on the CR's own lists carries: a mount of it gets
+// that volume.
+func storageDroppedVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]bool {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	crVolume := func(name string) bool {
+		for _, list := range [][]corev1.Volume{agent.Spec.Deployment.ExtraVolumes, agent.Spec.Deployment.SidecarVolumes} {
+			if slices.ContainsFunc(list, func(v corev1.Volume) bool { return v.Name == name }) {
+				return true
+			}
+		}
+		return false
+	}
+	var names map[string]bool
+	for _, st := range agent.Spec.Deployment.Storages {
+		if StorageNameInvalid(st.Name) && !crVolume(StorageVolumeName(st.Name)) {
+			if names == nil {
+				names = map[string]bool{}
+			}
+			names[StorageVolumeName(st.Name)] = true
+		}
+	}
+	return names
+}
+
+// renderedStorages is spec.deployment.storages without the ones the render
+// leaves out, in order: those StorageDropped names and those whose claim is a
+// managed claim (managedClaimStorage). Every storage builder reads it rather
+// than the spec, so a dropped storage gets no volume, no mount, no claim and
+// no claim template.
 func renderedStorages(agent *agentv1alpha1.PlatformAgent) []agentv1alpha1.StorageSpec {
 	if agent.Spec.Deployment == nil {
 		return nil
 	}
 	var kept []agentv1alpha1.StorageSpec
 	for _, st := range agent.Spec.Deployment.Storages {
-		if !StorageDropped(agent, st.Name) {
+		if !StorageDropped(agent, st.Name) && !managedClaimStorage(agent, st) {
 			kept = append(kept, st)
 		}
 	}
 	return kept
+}
+
+// volumeMountDroppedEntries names, field and index, each mount on
+// extraVolumeMounts, an init container or a sidecar that names one of names.
+func volumeMountDroppedEntries(agent *agentv1alpha1.PlatformAgent, names map[string]bool) []string {
+	if agent.Spec.Deployment == nil || len(names) == 0 {
+		return nil
+	}
+	var entries []string
+	for i, m := range agent.Spec.Deployment.ExtraVolumeMounts {
+		if names[m.Name] {
+			entries = append(entries, fmt.Sprintf(watcherAudienceDroppedEntryFormat, extraVolumeMountsField, i, m.Name))
+		}
+	}
+	for _, list := range []struct {
+		field      string
+		containers []corev1.Container
+	}{
+		{initContainersField, agent.Spec.Deployment.InitContainers},
+		{sidecarsField, agent.Spec.Deployment.Sidecars},
+	} {
+		for ci, c := range list.containers {
+			for mi, m := range c.VolumeMounts {
+				if names[m.Name] {
+					entries = append(entries, fmt.Sprintf(watcherContainerMountDroppedEntryFormat, list.field, ci, mi, m.Name))
+				}
+			}
+		}
+	}
+	return entries
 }

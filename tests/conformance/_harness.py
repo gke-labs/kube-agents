@@ -57,6 +57,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
+import config_connector_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
@@ -239,6 +240,22 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/task_confinement.py",
         ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
     ),
+    # A3 reads kube-proxy's Config Connector node metadata redaction for its
+    # wiring; the suite runs no Go, so the redaction's behaviour is in
+    # k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go.
+    "k8s_api_proxy_nodemetadata_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("func isKCCNodeMetadataResource(", "func redactKCCObject(", "func redactAnnotations(",
+         "func redactNodeMetadataObject("),
+    ),
+    "k8s_api_proxy_handler_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
+        ("baseRoundTrip := func(", "return cache.roundTrip(req, baseRoundTrip)"),
+    ),
+    "k8s_api_proxy_policy_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
+        ("func (p Policy) Evaluate(",),
+    ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
@@ -274,6 +291,10 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/config/rbac/leader_election_role.yaml",
         ("kind: Role", "leader-election-role"),
     ),
+    "operator_schedule_runners": Source(
+        "k8s-operator/internal/controller/schedule_runners.go",
+        ("func scheduleRunnersUsername", "func a2aGatewayRendered"),
+    ),
     "chart_operator_rbac": Source(
         "charts/kube-agents/templates/operator-rbac.yaml",
         # The end marker bounds the generated block. The leader-election Role
@@ -299,6 +320,17 @@ SOURCES: dict[str, Source] = {
     "chart_gateway_pod_policy": Source(
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
+    ),
+    # C3 reads the AgentProfile CRD's rule holding the chart's helper
+    # profiles to scriptsOnly when they list unattended, in the generated CRD
+    # and the chart's copy.
+    "agentprofile_crd": Source(
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
+    ),
+    "chart_agentprofile_crd": Source(
+        "charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
     ),
     # C1 reads the guard on the hindsight-postgresql NetworkPolicy, the only
     # thing between a passwordless Postgres and the namespace. The template
@@ -783,6 +815,18 @@ SOURCES: dict[str, Source] = {
             "a2aBusUserEnv",
             "a2aAgentBusUser",
             "a2aBridgeUser",
+        ),
+    ),
+    # The broker's one bus identity is built in its own file too: the session
+    # revocation process and the schedule relay (cron epic #4685, piece 4)
+    # share it, since the callout allows one identity per ServiceAccount.
+    "a2a_session_revocations": Source(
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        (
+            "func sessionRevocationsIdentity(",
+            "a2aSessionRevocationsUser",
+            "a2aScheduleAskWildcard",
+            "a2aScheduleReplyWildcard",
         ),
     ),
     # The AgentProfile dispatcher's identity is built in its own file, from the

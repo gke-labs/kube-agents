@@ -231,6 +231,25 @@ func isScheduleConversation(key string) bool {
 	return strings.HasPrefix(key, triggerConversationPrefix+lib.TriggerSourceSchedule+"/")
 }
 
+// deliversRunReport reports whether a top-level run's terminal goes through
+// the scheduled delivery (deliverScheduledReport): every run of a schedule
+// trigger, and an event trigger's run that named a thread delivery, whose
+// conversation is its own (trigger:<source>/<kind>/<token>) and posts
+// nothing by the ordinary paths (unpostableTrigger).
+func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
+	if isScheduleConversation(rec.Key) {
+		return true
+	}
+	if !strings.HasPrefix(rec.Key, triggerConversationPrefix) {
+		return false
+	}
+	d := ref.Delivery
+	if d == nil {
+		d = rec.Delivery
+	}
+	return d != nil && d.Mode == lib.ScheduleDeliveryThread
+}
+
 // scheduledStatusFor is a new record's status for delivery d and whether the
 // run was clean.
 func scheduledStatusFor(d *lib.ScheduleDelivery, silent bool) string {
@@ -280,6 +299,8 @@ type homePost struct {
 type homeReporter interface {
 	homeChannel() string
 	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error)
+	// Backend is the route's platform, lib's NotifyPlatform name.
+	Backend() string
 }
 
 // SetHomeReporters points scheduled reports at this term's chat.notify
@@ -290,6 +311,13 @@ func (g *Gateway) SetHomeReporters(routes ...*Notifier) {
 	for _, n := range routes {
 		if n != nil && n.poster != nil {
 			reporters = append(reporters, n)
+			// The threads its keyed home posts open, for a thread
+			// delivery to name (notify_threads.go): only on an install
+			// that takes the mode from some source, so the rest write
+			// nothing and need no bucket.
+			if len(g.cfg.TriggerThreadSources) > 0 {
+				n.setThreadRecorder(g.recordNotifyThread)
+			}
 		}
 	}
 	g.setHomeReporters(reporters...)
@@ -308,6 +336,25 @@ func (g *Gateway) homeReporter() (homeReporter, string) {
 	reporters := append([]homeReporter(nil), g.homeReporters...)
 	g.homeReportersMu.Unlock()
 	for _, r := range reporters {
+		if home := r.homeChannel(); home != "" {
+			return r, home
+		}
+	}
+	return nil, ""
+}
+
+// homeReporterFor is the route serving platform and its home channel, or
+// nil when no route serves it or it has no home channel. A thread delivery
+// names its platform, so it posts through that platform's route whatever
+// route a plain report would take first (homeReporter).
+func (g *Gateway) homeReporterFor(platform string) (homeReporter, string) {
+	g.homeReportersMu.Lock()
+	reporters := append([]homeReporter(nil), g.homeReporters...)
+	g.homeReportersMu.Unlock()
+	for _, r := range reporters {
+		if r.Backend() != platform {
+			continue
+		}
 		if home := r.homeChannel(); home != "" {
 			return r, home
 		}
@@ -416,7 +463,12 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	var reporter homeReporter
 	var home string
 	if report.Status == scheduledPosting {
-		if reporter, home = g.homeReporter(); reporter == nil {
+		if d.Mode == lib.ScheduleDeliveryThread {
+			reporter, home = g.homeReporterFor(d.Platform)
+		} else {
+			reporter, home = g.homeReporter()
+		}
+		if reporter == nil {
 			report.Status = scheduledStoredNoHome
 		}
 	}
@@ -453,10 +505,17 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	}
 
 	// Into the schedule's thread for the UTC day, or a new one
-	// (schedule_threads.go).
+	// (schedule_threads.go); a thread delivery into the thread it names
+	// (notify_threads.go).
 	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
-	canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
-	post, postErr := g.postScheduledReport(postCtx, reporter, home, report, canWait)
+	var post homePost
+	var postErr error
+	if d.Mode == lib.ScheduleDeliveryThread {
+		post, postErr = g.postThreadDelivery(postCtx, reporter, home, *d, report)
+	} else {
+		canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
+		post, postErr = g.postScheduledReport(postCtx, reporter, home, report, canWait)
+	}
 	cancel()
 	report.Attempts++
 	report.PostStartedAt = time.Time{}
@@ -965,7 +1024,7 @@ func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
 		return
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, "", text)
+		keeper.KeepReport(conversation, "", r.MessageID, text)
 	}
 }
 

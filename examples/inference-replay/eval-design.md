@@ -569,7 +569,8 @@ those). It's never shared with dev installs or customer installs, because the sa
 details about our test clusters.
 
 **The proxy has to remove secrets itself.** It sees every request before anything is cleaned up.
-LiteLLM does have a redaction plugin, but it's off by default and CI doesn't turn it on. So before
+LiteLLM does have a redaction plugin, on by default since #8467, but it masks credential patterns
+and e-mail addresses only, and rewrites only the request. So before
 the proxy stores anything, it runs the same cleanup that `worker_trajectory.py` already uses (the
 install's `AuditRedactor`, then the rules in `worker_transcript.py`). That cleanup already runs on the
 full tool output in today's eval records, but only the first 2,000 characters of each result are
@@ -842,7 +843,9 @@ The lane loads only answers that a graded run of a night inside its 30-hour wind
 (older-layout answers aside). A night's record lists the answers its graded runs gave, so an older
 object that a later night only found already in the bucket never comes in on that night's record.
 The record also counts how many requests from graded runs got each answer, and the lane adds the
-counts of the nights in its window.
+counts of the nights in its window, except that a night that ran most of the anchor night's shards
+but lacks a conversation root the anchor night has (a prompt changed between them) gives, at a key the anchor produced, only the answers the
+anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
 
 ### Prompts change often
 
@@ -852,7 +855,8 @@ request from the affected agents miss. If only the nightly saved answers, the ca
 date for most of the day. The merge copy fixes that: the pull request that changed the prompt has
 already run the affected cases on the new prompt, so its answers go into the cache the moment it
 merges, and the pull requests after it get hits. The nightly fills in cases no recent pull request
-ran.
+ran. Until the merge copy exists, the lane keeps a run on the newest night's recorded chain when two
+nights' prompts differ, rather than drawing an older night's answer that leads off it.
 
 ### How we keep testing the model's randomness
 
@@ -914,7 +918,10 @@ before stage 3 of the rollout (turning replay on):
   original run. So the eval record's token numbers, and rung 3's check that the run really called a
   model, both act as if the model was called. To show real savings per run, we match the proxy's log
   to runs the same way as above (card and task IDs) and add the replayed-token count to each run's
-  record afterwards.
+  record afterwards. Done for record and replay runs: each one's record carries its served and live
+  prompt tokens, matched by cards, then the `eval_run` tag, then the conversation, or says why it
+  has none; a shadow-mode run gets no counts
+  ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#in-ci)).
 
 ## Rollout
 
