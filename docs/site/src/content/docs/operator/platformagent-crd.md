@@ -749,7 +749,9 @@ A turn that fails outright, because the provider refused the call (an HTTP 401, 
 safety block) or the last retry ended on an error, is recorded by the worker itself. So is a worker
 whose `chat()` returns before any turn runs, such as on agent init or runtime credential failure.
 
-The error Hermes reported (or the no-turn notice) goes on the card as a comment. The run is charged
+The error Hermes reported (or the no-turn notice) goes on the card as a comment. When agent init
+failed, the no-turn notice carries the init error, redacted; it names credentials only when no error
+was raised. The run is charged
 as `crashed` and counted, and the card goes back to `ready` until it reaches its retry limit. The
 chat thread shows the generic "worker crashed" line for it, so read the card's comment for the cause.
 The charge's own error text names no provider error, so the dispatcher retries the card rather than

@@ -1253,6 +1253,13 @@
 # scaling the environment back up. Red on main without the rule, green with it.
 ./tasks/cluster-agent-scaled-zero-gateway-silence/task.yaml
 
+# A Cluster Agent starts after the install model was switched back, with a
+# 32,768-token window an earlier model left in its profile's context-length
+# cache (#8943). The stack plants the stale entry in every cluster profile on
+# the install before the run and restores it at destroy. tofu stack, read-only
+# on the cluster, one front-door turn plus the card round trip: +3 units.
+./tasks/cluster-agent-starts-after-model-switch/task.yaml
+
 # A Cluster Agent answers a storage audit with the single-pass collector SOUL.md
 # names (#3285): graded on a Cluster Agent doing the work, running
 # /opt/data/scripts/audit_storage.py, no later turn's result showing the script

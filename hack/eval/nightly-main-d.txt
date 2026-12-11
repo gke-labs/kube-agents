@@ -25,3 +25,6 @@ security-image-floating-tag-baseline
 # Added with the case (#8776), priced at the 900s drift band: the shortest
 # chain then (main-b and main-d tied; main-d has fewer lines).
 gitops-drift-client-side-replicas-triage
+# Added 2026-12-11 when the case joined the nightly (#8943), priced at the
+# default (200s); the chains stay within one case of each other.
+cluster-agent-starts-after-model-switch

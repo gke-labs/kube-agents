@@ -9,8 +9,10 @@ touching the board.
 """
 
 import ast
+import contextlib
 import importlib
 import importlib.util
+import io
 import os
 import re
 import sqlite3
@@ -32,7 +34,9 @@ from apply_kanban_guardrail_exit import (
     FINALIZER_ANCHOR,
     FINALIZER_RELATIVE,
     HALT_ANCHOR,
+    INIT_ERROR_ANCHOR,
     RECORD_RUN_ANCHOR,
+    SETUP_RELATIVE,
     TOOL_ROUND_RELATIVE,
     apply,
 )
@@ -1209,6 +1213,71 @@ class RecordFailedTurnTest(unittest.TestCase):
         self.assertIn("Run 28 ended before any turn ran", comment)
         self.assertIn("exited with code 1", comment)
 
+    def test_no_turn_comment_names_the_init_error_not_credentials(self):
+        error = ValueError(
+            "Model model-default has a context window of 32,768\ntokens, which is below "
+            "the minimum 64,000 required by Hermes Agent."
+        )
+        comment = kge.no_turn_comment(run_id=28, exit_code=1, init_error=error, redact=lambda t: t)
+        self.assertIn("Run 28 ended before any turn ran: the agent failed to initialize: Model model-default", comment)
+        self.assertIn("32,768 tokens, which is below the minimum 64,000", comment)
+        self.assertNotIn("credentials", comment)
+        self.assertIn("exited with code 1", comment)
+
+    def test_no_turn_comment_redacts_a_secret_in_the_init_error(self):
+        """The default redactor is upstream's, forced on; a stand-in that masks
+        the key proves the comment takes the redacted text, never the raw one."""
+        key = "sk-ant-api03-" + "A" * 40
+        token = "ghp_" + "b" * 36
+        error = RuntimeError(f"auth failed with api_key={key} and token {token}")
+
+        def redact(text):
+            return text.replace(key, "sk-ant...AAAA").replace(token, "ghp_...bbbb")
+
+        comment = kge.no_turn_comment(run_id=3, exit_code=1, init_error=error, redact=redact)
+        self.assertNotIn(key, comment)
+        self.assertNotIn(token, comment)
+        self.assertIn("sk-ant...AAAA", comment)
+
+    def test_no_turn_comment_drops_the_reason_when_redaction_fails(self):
+        def broken(text):
+            raise ImportError("agent.redact")
+
+        error = RuntimeError("token ghp_" + "c" * 36)
+        comment = kge.no_turn_comment(run_id=3, exit_code=1, init_error=error, redact=broken)
+        self.assertNotIn("ghp_", comment)
+        self.assertEqual(comment, kge.no_turn_comment(run_id=3, exit_code=1))
+
+    def test_no_turn_comment_clips_a_long_init_error(self):
+        error = RuntimeError("x" * (kge.INIT_ERROR_MAX_CHARS * 3))
+        reason = kge.init_error_text(error, redact=lambda t: t)
+        self.assertEqual(len(reason), kge.INIT_ERROR_MAX_CHARS)
+        self.assertTrue(reason.endswith(kge.INIT_ERROR_ELLIPSIS))
+
+    def test_no_turn_comment_without_an_init_error_keeps_the_generic_text(self):
+        for error in (None, RuntimeError(""), RuntimeError("  \n ")):
+            self.assertEqual(
+                kge.no_turn_comment(run_id=5, exit_code=1, init_error=error, redact=lambda t: t),
+                kge.no_turn_comment(run_id=5, exit_code=1),
+            )
+
+    def test_close_no_turn_chat_comments_the_init_error(self):
+        conn = ClosableConn(board([("t_80ff98c9", "running", 28)]))
+        com, rec = CommentRecorder(), Recorder()
+        code = kge.close_no_turn_chat(
+            connect=lambda: conn,
+            add_comment=com,
+            record_failure=rec,
+            environ={"HERMES_KANBAN_TASK": "t_80ff98c9", "HERMES_KANBAN_RUN_ID": "28"},
+            goal_mode=False,
+            cron_run=False,
+            delegated_child=False,
+            init_error=ValueError("context window of 32,768 tokens"),
+            redact=lambda t: t,
+        )
+        self.assertEqual(code, kge.NO_TURN_EXIT_CODE)
+        self.assertIn("context window of 32,768 tokens", com.calls[0][2])
+
     def test_close_no_turn_chat_non_kanban_returns_none(self):
         code = kge.close_no_turn_chat(environ={"HERMES_KANBAN_TASK": ""})
         self.assertIsNone(code)
@@ -1872,6 +1941,22 @@ class CLIChatTurnMixin:
             print("billing")
 '''
 
+SETUP_STUB = '''class ChatConsole:
+    def print(self, text):
+        print(text)
+
+
+class CLIAgentSetupMixin:
+    def _init_agent(self):
+        try:
+            self.agent = self._build()
+            return True
+        except Exception as e:
+            console = ChatConsole()
+            console.print(f"[bold red]Failed to initialize agent: {e}[/]")
+            return False
+'''
+
 FINALIZER_STUB = '''import os
 
 
@@ -1946,6 +2031,7 @@ def stage_tree():
     (root / CLI_RELATIVE).write_text(CLI_STUB)
     (root / CHAT_RELATIVE).write_text(CHAT_STUB)
     (root / DISPATCH_RELATIVE).write_text(DISPATCH_STUB)
+    (root / SETUP_RELATIVE).write_text(SETUP_STUB)
     return root
 
 
@@ -1990,6 +2076,7 @@ class ApplierTest(unittest.TestCase):
             "cli": (root / CLI_RELATIVE).read_text(),
             "chat": (root / CHAT_RELATIVE).read_text(),
             "dispatch": (root / DISPATCH_RELATIVE).read_text(),
+            "setup": (root / SETUP_RELATIVE).read_text(),
         }
 
     def test_all_files_are_patched_and_stay_parseable(self):
@@ -2482,8 +2569,31 @@ class ApplierTest(unittest.TestCase):
         )
         self.assertEqual(cli.count("sys.exit(_kube_no_turn_code)"), 1)
 
+    def test_init_agent_keeps_the_exception_it_printed(self):
+        """Run the miniature: a refused init leaves the exception on the CLI."""
+        root = stage_tree()
+        apply(root)
+        setup = (root / SETUP_RELATIVE).read_text()
+        self.assertEqual(setup.count(INIT_ERROR_ANCHOR), 1)
+        self.assertLess(setup.index(INIT_ERROR_ANCHOR), setup.index("self._kube_agent_init_error = e"))
+        spec = importlib.util.spec_from_file_location("patched_setup", root / SETUP_RELATIVE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        error = ValueError("context window of 32,768 tokens")
+
+        class Cli(module.CLIAgentSetupMixin):
+            def _build(self):
+                raise error
+
+        cli = Cli()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(cli._init_agent())
+        self.assertIs(getattr(cli, kge.INIT_ERROR_ATTR), error)
+
     def test_the_inserts_and_the_module_agree_on_the_attribute(self):
         files = self._apply_all()
+        self.assertIn(f"self.{kge.INIT_ERROR_ATTR} = e", files["setup"])
+        self.assertIn(f'init_error=getattr(cli, "{kge.INIT_ERROR_ATTR}", None)', files["cli"])
         self.assertIn(f"self.{kge.EXIT_CODE_ATTR} = ", files["chat"])
         self.assertIn(f"self.{kge.TURN_SEEN_ATTR} = ", files["chat"])
         self.assertIn(f'getattr(cli, "{kge.EXIT_CODE_ATTR}", None)', files["cli"])

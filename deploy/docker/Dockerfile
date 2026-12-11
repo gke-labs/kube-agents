@@ -2040,7 +2040,11 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # 1800s read timeout and no non-stream stale detector, and always local-server
 # probes the gateway 404s and an uncached /models fetch. Kubernetes service DNS
 # (.svc, .cluster.local) now classifies as a cloud endpoint; a real .local host
-# stays local. The configs' providers.custom block sets the timeouts. See the module docstring in
+# stays local. The configs' providers.custom block sets the timeouts. The
+# patch's second edit stops the persistent context-length cache returning a
+# window for service DNS: Hermes re-probes a cached window only for a local
+# endpoint, so a window cached under the gateway alias outlived a switch of the
+# install's model and kept workers from starting. See the module docstring in
 # deploy/docker/patches/apply_cluster_dns_not_local.py.
 #
 # cgroup_memory_sample rides it too: sample_memory() read the node's
