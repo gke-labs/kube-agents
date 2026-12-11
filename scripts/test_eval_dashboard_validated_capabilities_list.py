@@ -263,6 +263,8 @@ class FakeBucket:
         self.fail_ls = set()
         self.fail_cp = set()
         self.calls = []
+        # (job, build, file name) -> the text cp writes instead of the file's usual body.
+        self.raw = {}
 
     def add(self, job, build, release, cases=None, finished=True, started=SATURDAY, verdict=VERDICT_FULL):
         """started: epoch seconds, None for a build with no started.json, or BAD_STARTED.
@@ -314,7 +316,9 @@ class FakeBucket:
             name = rest[-1]
             release, cases, finished, started, verdict = self.builds[job][build]
             dest.mkdir(parents=True, exist_ok=True)
-            if name == "started.json":
+            if (job, build, name) in self.raw:
+                (dest / name).write_text(self.raw[(job, build, name)])
+            elif name == "started.json":
                 body = {"timestamp": started} if started != BAD_STARTED else {"repo-commit": COMMIT}
                 (dest / name).write_text(json.dumps(body))
             elif name == "finished.json":
@@ -335,7 +339,16 @@ class FetchTest(unittest.TestCase):
         self.bucket = FakeBucket()
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.out = pathlib.Path(self._tmp.name)
+        self.out = pathlib.Path(self._tmp.name) / "lane"
+        self.out.mkdir()
+
+    def staging_left(self):
+        """Whatever a fetch staged beside the copy directory and did not clean up."""
+        return sorted(p.name for p in self.out.parent.iterdir() if p.name != self.out.name and p.name.startswith(self.out.name))
+
+    def assertUntouched(self):
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(self.staging_left(), [])
 
     def _tmp_reset(self):
         """A fresh, empty copy directory for the next subtest."""
@@ -530,9 +543,60 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.bucket.calls, [])
 
     def test_a_fetch_into_an_absent_directory_is_fine(self):
-        self.out = self.out / "new"
+        self.out = self.out.parent / "new"
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
         self.assertEqual(self.fetch(), 1)
+        self.assertEqual(self.listed()["builds"], ["12"])
+        self.assertEqual(self.staging_left(), [])
+
+    def test_a_fetch_into_an_empty_directory_leaves_the_copy_there_and_nothing_beside_it(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(5)})
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(5)})
+        self.assertEqual(self.fetch(), 2)
+        self.assertEqual(self.listed(), {"schema": 1, "release": RELEASE, "commit": COMMIT, "builds": ["12", "13"], "cases": ["a"]})
+        self.assertEqual(self.staging_left(), [])
+
+    def test_a_release_file_that_is_not_a_json_object_fails_and_leaves_nothing(self):
+        # Build 13 is copied first; build 12 holds the veto and a release file write cannot read.
+        for body in ('"v1"', '["0.47.0"]'):
+            with self.subTest(body=body):
+                self.bucket.builds.clear()
+                self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+                self.bucket.add(JOB, 12, RELEASE, {"a": [SAFETY_VIOLATION]})
+                self.bucket.raw = {(JOB, "12", "release-under-test.json"): body}
+                with self.assertRaises(vcl.FetchError):
+                    self.fetch()
+                self.assertUntouched()
+
+    def test_a_started_json_that_is_not_an_object_is_an_error(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, {"a": [SAFETY_VIOLATION]})
+        self.bucket.raw = {(JOB, "12", "started.json"): '"v1"'}
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+        self.assertUntouched()
+
+    def test_a_finished_json_that_is_not_an_object_is_not_a_finished_build(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, {"a": [SAFETY_VIOLATION]})
+        self.bucket.raw = {(JOB, "12", "finished.json"): '"v1"'}
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+        self.assertUntouched()
+
+    def test_any_error_mid_walk_propagates_and_leaves_nothing(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, {"a": [SAFETY_VIOLATION]})
+
+        def runner(cmd, **kw):
+            # Build 13 is copied whole; the first copy out of build 12 is interrupted.
+            if cmd[2] == "cp" and any(arg.startswith(f"{LOGS}/{JOB}/12/") for arg in cmd[3:]):
+                raise RuntimeError("interrupted")
+            return self.bucket(cmd, **kw)
+
+        with self.assertRaises(RuntimeError):
+            vcl.fetch(self.out, RELEASE, NOT_BEFORE, jobs=(JOB,), logs_root=LOGS, runner=runner)
+        self.assertUntouched()
 
     def test_a_build_of_another_release_with_no_verdict_is_not_an_error(self):
         self.bucket.add(JOB, 13, RELEASE, {"a": passes(3)})
