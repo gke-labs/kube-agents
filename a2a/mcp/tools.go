@@ -646,13 +646,14 @@ func writeNotices(sb *strings.Builder, notices []string) {
 	}
 }
 
-// writeTask renders a task's state and, once it has one, its answer. The
-// answer is the agents' own markdown, shown as written: it is what the
-// caller asked for. Progress shows while the task runs.
 // waitingAnswer is a get's answer for a task with nothing on its stream yet
-// (err is ErrTaskNotFound): "no events yet" and the gateway's waiting line,
-// quoted (#9081). ok is false when err is another error or no waiting line is
-// known, and the caller returns err as before.
+// (err is ErrTaskNotFound) whose status line says it waits (#9081): the task
+// as queued and still running, then the gateway's line, quoted. The first
+// line keeps the "Task `<ref>`: **<state>** (still running" shape a running
+// task's get has, which the workstation bridge reads to keep the task's
+// owner, so a later stop by task id still reaches it. ok is false when err is
+// another error or no waiting line is known, and the caller returns err as
+// before.
 func waitingAnswer(convs *Conversations, ref TaskRef, err error) (string, bool) {
 	if !errors.Is(err, ErrTaskNotFound) || convs == nil {
 		return "", false
@@ -661,19 +662,23 @@ func waitingAnswer(convs *Conversations, ref TaskRef, err error) (string, bool) 
 	if line == "" || !waitingLine(line) {
 		return "", false
 	}
-	var sb strings.Builder
-	writeTask(&sb, ref, nil)
-	sb.WriteString("\n" + quoteLines(line) + "\n")
-	return sb.String(), true
+	return fmt.Sprintf(waitingTaskHeader, ref) + quoteLines(line) + "\n", true
 }
+
+// waitingTaskHeader opens waitingAnswer: %s is the task's reference.
+const waitingTaskHeader = "Task `%s`: **queued** (still running: it hasn't started yet; read it again with task_control get)\n\n"
 
 // quoteLines quotes every line of text with "> ", as a step quotes a gateway
 // notice (writeNotices), so text the gateway shows can't read as the tool's
-// own output.
+// own output. A trailing newline is dropped first, so no empty quote ends it.
 func quoteLines(text string) string {
+	text = strings.TrimRight(text, "\n")
 	return "> " + strings.ReplaceAll(text, "\n", "\n> ")
 }
 
+// writeTask renders a task's state and, once it has one, its answer. The
+// answer is the agents' own markdown, shown as written: it is what the
+// caller asked for. Progress shows while the task runs.
 func writeTask(sb *strings.Builder, ref TaskRef, t *lib.Task) {
 	if t == nil {
 		fmt.Fprintf(sb, "Task `%s`: no events yet.\n", ref)

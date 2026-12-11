@@ -233,7 +233,7 @@ func TestARepeatedFirstFrameChangesNothing(t *testing.T) {
 }
 
 // A plain task_control get of a profile turn's task that has nothing on its
-// stream yet answers with the gateway's waiting line, under "no events yet",
+// stream yet answers with the gateway's waiting line, as a queued task,
 // instead of the bare not-found; another turn's line on the conversation
 // isn't shown for it, and a working line isn't shown at all (#9081).
 func TestAPlainGetOfAWaitingTaskShowsItsLine(t *testing.T) {
@@ -266,7 +266,11 @@ func TestAPlainGetOfAWaitingTaskShowsItsLine(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	mustContain(t, got, "no events yet")
+	// The bridge's running-task shape (mcpbridge runningTaskRefRegex), so it
+	// keeps the task's owner and a stop by task id reaches it.
+	if !strings.HasPrefix(got, "Task `cluster/task-root1`: **queued** (still running") {
+		t.Fatalf("answer %q doesn't open as a running task's get", got)
+	}
 	mustNotContain(t, got, "the other turn's line")
 	// A line that doesn't say waiting adds nothing: the get is the bare
 	// not-found again.
@@ -358,13 +362,13 @@ func getUntil(t *testing.T, s *Server, args map[string]any, want string) string 
 }
 
 // A streamed get of a held task with no turn behind it answers as a plain
-// get does: "no events yet" and the quoted waiting line (#9081).
+// get does: the task as queued and the quoted waiting line (#9081).
 func TestAStreamedGetOfAHeldTaskShowsItsLine(t *testing.T) {
 	queued := "⏳ **queued** — the cluster agent is busy with other requests"
 	s, js, _, _ := turnServer(t, gatewayScenario{profileHeld: true})
 	heldTurn(t, s, js, queued)
 	got := getUntil(t, s, map[string]any{"action": "get", "task": "cluster/task-root1", "stream_steps": true}, queued)
-	mustContain(t, got, "no events yet", "> "+queued)
+	mustContain(t, got, "**queued** (still running", "> "+queued)
 }
 
 // Through task_control, a running profile task's step and its plain get both
@@ -391,5 +395,20 @@ func TestASendWindowNoticeIsNotShownAgain(t *testing.T) {
 	got := b.statusNoticesLocked(st, TaskRef{Addressee: "cluster", TaskID: "task-a"})
 	if len(got) != 1 || strings.Contains(got[0], "steering sent") {
 		t.Fatalf("step notices = %q, want only the one the send window didn't return", got)
+	}
+}
+
+// quoteLines drops a trailing newline before quoting, and the send-window
+// check compares trimmed text, as noticeText trims what the window kept.
+func TestQuotingAndTheTrimmedSendWindowCheck(t *testing.T) {
+	if got := quoteLines("⏳ a\nb\n"); got != "> ⏳ a\n> b" {
+		t.Fatalf("quoteLines = %q", got)
+	}
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	st := &taskStepState{token: "tok", notices: []string{"✏️ steering sent — task task-a"}}
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-1", Text: "  ✏️ steering sent — task task-a\n"})
+	if got := b.statusNoticesLocked(st, TaskRef{Addressee: "cluster", TaskID: "task-a"}); len(got) != 0 {
+		t.Fatalf("a send-window notice with surrounding space showed again: %q", got)
 	}
 }
