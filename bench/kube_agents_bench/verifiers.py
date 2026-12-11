@@ -11809,7 +11809,9 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         stream = self._stream()
         expected = {**self.required_envelope, **self._forced_envelope()}
         # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
-        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if self.required_gap_phrases else ()))))
+        # Held twin only (diagnostic): a shadow check always keeps the gaps, so a missing finding's reason names them.
+        gaps_read = self.required_gap_phrases or getattr(type(self), "DIAGNOSTIC_GAPS", False)
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()))))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
@@ -11893,7 +11895,13 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     + ", ".join(f"{key} is {actual!r}, not {expected[key]!r}" for key, actual in wrong.items())
                 )
             elif missing:
-                failures.append(f"{envelope.get('repo')}: no finding in its document has an id containing {missing}")
+                # Held twin only (diagnostic): what the document did hold.
+                gaps = [str(g)[:300] for g in envelope.get(_COVERAGE_GAPS_KEY) or []]
+                failures.append(
+                    f"{envelope.get('repo')}: no finding in its document has an id containing {missing}"
+                    f" [diagnostic: status {envelope.get('status')!r}; {len(ids)} finding id(s): {sorted(ids)[:60]};"
+                    f" {len(gaps)} coverage gap(s): {gaps[:20]}]"
+                )
             elif present:
                 failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
             elif unevidenced:

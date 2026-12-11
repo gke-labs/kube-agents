@@ -12,14 +12,18 @@ from the same shapes.
 
 import argparse
 import copy
+import base64
 import errno
 import inspect
 import io
 import json
+import secrets
+import shlex
 import shutil
 import os
 import re
 import stat
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -2438,6 +2442,51 @@ class BrokerStateTest(unittest.TestCase):
             self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
         lock.assert_not_called()
 
+    def canary(self):
+        return ur.BrokerState(self.store, ur.AUDIT_ID + ur.CANARY_STREAM_SUFFIX, "acme/fleet", self.run_id, True)
+
+    def main_with(self, state, argv, collect=None, merge=None, discover=None):
+        err = io.StringIO()
+        with mock.patch.object(ur, "broker_state", return_value=state), \
+                mock.patch.object(ur, "discover_fleet", side_effect=discover or (lambda *a, **k: mock.Mock())), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                mock.patch.object(ur, "collect", side_effect=collect or AssertionError("the plain pass ran")), \
+                mock.patch.object(ur, "merge_reviews", side_effect=merge or AssertionError("the merge ran")), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()) as out:
+            code = ur.main(["--scope-projects", PROJECT, *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_canary_parents_plain_pass_is_refused_and_writes_nothing(self):
+        # Its parent reaches no cluster: a plain pass would save an empty
+        # state record, and the merge's own state would then be refused.
+        for argv in (["--full"], ["--full", "--dry-run"], []):
+            with self.subTest(argv=argv):
+                code, out, err = self.main_with(self.canary(), argv)
+                self.assertEqual(ur.EXIT_USAGE, code)
+                self.assertIn(ur.CANARY_PLAIN_PASS_TEXT, err)
+                self.assertEqual({}, self.store.records)
+
+    def test_the_base_audits_plain_pass_still_saves_its_state(self):
+        real, real_discover = ur.collect, ur.discover_fleet
+
+        def real_collect(a, **k):
+            return real(a, run=FakeFleet(), now=NOW, session=FakeSession())
+
+        code, _, err = self.main_with(self.state(), ["--full"], collect=real_collect, discover=lambda *a, **k: real_discover(*a, **{**k, "run": FakeFleet()}))
+        self.assertEqual(0, code, err)
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, self.run_id)
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+
+    def test_slices_and_the_merge_under_the_canary_are_not_refused(self):
+        code, out, err = self.main_with(self.canary(), ["--full", "--slices", SEEDED])
+        self.assertEqual(0, code, err)
+        self.assertTrue(out.startswith(SEEDED + " " + ur.STATE_SLICE_PREFIX), out)
+        result = self.home / "result.txt"
+        result.write_text("no record\n")
+        merged = []
+        code, _, err = self.main_with(self.canary(), ["--full", "--merge-reviews", f"{SEEDED}={result}"], merge=lambda *a, **k: merged.append(1) or {"report": ""})
+        self.assertEqual((0, [1]), (code, merged), err)
+
     def seed_files(self):
         ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, {**ur.empty_ledger(), "clusters": {SEEDED: {"control_plane": "1.35"}}})
         ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
@@ -3356,14 +3405,17 @@ class LedgerAndGuardsTest(unittest.TestCase):
         finally:
             held_by_us.close()
         marker.unlink()
-        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED]):
+        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED],
+                     # The profile modes are mode flags too: beside a single-mode flag, refused rather than one of the two dropped.
+                     ["--probe-lock", "--slices", SEEDED], ["--probe-lock", "--cluster-review", SEEDED, "--slice-file", "-"], ["--probe-lock", "--merge-reviews", f"{SEEDED}=r.txt"], ["--probe-lock", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
                 self.assertIn(ur.PROBE_LOCK_WITH_OTHERS_TEXT, err.getvalue())
         # The reset is the same kind of flag: a run-mode flag beside it is refused rather than ignored,
         # before any lock or archive; --dry-run, --ledger and --guards are its own.
-        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")]):
+        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")],
+                     ["--reset-ledger", "--slices", SEEDED], ["--reset-ledger", "--cluster-review", SEEDED, "--slice-file", "-"], ["--reset-ledger", "--merge-reviews", f"{SEEDED}=r.txt"], ["--reset-ledger", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
@@ -7399,3 +7451,896 @@ class RecordedReadsUnderTheCommandCapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CanaryCasePhraseTest(unittest.TestCase):
+    """The canary case's finding phrase is matched against finding ids, which
+    the id code cuts to a cap (`audit_report._shorten_id`). A phrase written
+    as the budget's full name never matched any id (#8367's first twin runs),
+    so the case's phrase is held to the ids the code makes for the budget."""
+
+    CASE = Path(__file__).resolve().parents[5] / "bench/tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml"
+    CHECKS = (ur.CHECK_OPERATION_FAILED, ur.CHECK_BROKE_WORKLOAD, ur.CHECK_NODE_BROKEN, ur.CHECK_SYMPTOM_TENTATIVE, ur.CHECK_SYMPTOM_UNCLASSIFIED, ur.CHECK_SYMPTOM_PREDATES)
+
+    def test_the_cases_phrase_survives_in_the_budgets_id_under_every_check(self):
+        if not self.CASE.is_file():
+            self.skipTest("the bench case is not beside these scripts")
+        import audit_report  # noqa: PLC0415 -- a sibling script
+
+        found = re.search(r"required_finding_phrases: \[(.*)\]", self.CASE.read_text())
+        phrases = json.loads(f"[{found.group(1)}]")
+        self.assertTrue(phrases)
+        # The fleet stack's seeded-b (bench/tf/fleet): zonal, in an eval pool project.
+        for project in ("kube-agents-evals-5", "kube-agents-evals-46", "kube-agents-evals-123"):
+            for zone in ("us-central1-a", "us-central1-b"):
+                for check in self.CHECKS:
+                    finding = {"check": check, "cluster": f"{project}/{zone}/seeded-b", "namespace": "seeded-upgrade", "object": "PodDisruptionBudget/pinned-batch-runner"}
+                    fid = audit_report.derive_finding_id(finding)
+                    if len(fid) > audit_report.MAX_FINDING_ID:
+                        fid = audit_report._shorten_id(fid)
+                    with self.subTest(project=project, zone=zone, check=check):
+                        for phrase in phrases:
+                            self.assertIn(phrase, fid)
+
+
+class SlicesNextStepTest(unittest.TestCase):
+    """The slices command's last line is the parent's next step (#8843); the
+    canary's prompt names the line by its prefix, so the two stay in step."""
+
+    PROMPT = Path(__file__).resolve().parents[5] / "k8s-operator/internal/controller/platformagent_builtin_schedules.go"
+
+    def test_the_prompt_names_the_next_step_lines_prefix(self):
+        if not self.PROMPT.is_file():
+            self.skipTest("the operator source is not beside these scripts")
+        self.assertIn(f"a last line starting {ur.SLICES_NEXT_STEP_PREFIX}, which is your next step:", self.PROMPT.read_text())
+
+    def test_the_next_step_delegates_before_any_read(self):
+        text = ur.SLICES_NEXT_STEP_FORMAT.format(count=5)
+        self.assertTrue(text.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+        for part in ("delegate now", "5 cluster task(s)", "exactly as printed", "Read nothing and run nothing else until every result is in"):
+            self.assertIn(part, text)
+        self.assertNotIn("\n", text)
+
+
+class ClusterReviewMergeTest(unittest.TestCase):
+    """Profile work (#5620): each cluster child reviews its one cluster over
+    the parent's slice of the state (`cluster_review`), and the parent runs
+    the collector again with its reads answered from the records
+    (`merge_reviews`). The merge must be the run that reads; a record that is
+    changed, cut, misnamed, over the cap or made over another slice is that
+    cluster's gap, its ledger entry and guards kept."""
+
+    VOLATILE = ("refused_reviews",)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        self.env.start()
+        self.err = redirect_stderr(io.StringIO())
+        self.err.__enter__()
+
+    def tearDown(self):
+        self.err.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def state(self):
+        ledger = ur.load_json(self.home / ur.LEDGER_FILENAME, ur.empty_ledger())
+        guards = ur.load_json(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
+        return ledger, guards
+
+    def results(self, fleet_factory, now, targets=(SEEDED, GEMMA)):
+        ledger, guards = self.state()
+        flags = ur.run_flags(args())
+        out = []
+        for target in targets:
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, flags))
+            body = ur.cluster_review(target, text, run=fleet_factory(), now=now, session_factory=FakeSession)
+            out.append((target, "the child said:\n" + ur.seal_review(body) + "\n"))
+        return out
+
+    def slice_for(self, target):
+        ledger, guards = self.state()
+        return ur.slice_digest(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+
+    def both(self, fleet_factory, now):
+        direct = ur.collect_fleet(args(dry_run=True), run=fleet_factory(), now=now, session_factory=FakeSession, max_workers=1)
+        merged = ur.merge_reviews(args(dry_run=True), self.results(fleet_factory, now), now=now)
+        return direct, merged
+
+    def comparable(self, result):
+        return {k: v for k, v in result.items() if k not in self.VOLATILE}
+
+    def test_a_first_run_from_records_is_the_run_that_reads(self):
+        direct, merged = self.both(FakeFleet, NOW)
+        self.assertTrue(direct["reviews"], "the fleet must have reviews for this to mean anything")
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_later_run_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        direct, merged = self.both(FakeFleet, later)
+        self.assertTrue(direct["unchanged"] or direct["reviews"])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_merge_off_its_childrens_second_reports_what_a_same_second_merge_does(self):
+        # The children and the parent read their own clocks, so the parent
+        # merges a second or more off the second its children reviewed in.
+        # The guards a child files this run are this run's, whatever the
+        # skew: never a second "not reviewed this run" block for a cluster
+        # the run reviewed.
+        for first_run in (True, False):
+            with self.subTest(first_run=first_run):
+                self.tearDown()
+                self.setUp()
+                if not first_run:
+                    ur.collect(args(), run=FakeFleet(), now=NOW - timedelta(days=7), session=FakeSession())
+                results = self.results(FakeFleet, NOW)
+                same = ur.merge_reviews(args(dry_run=True), results, now=NOW)
+                self.assertTrue(same["sections"]["errors"], "the fleet must file failure findings for this to mean anything")
+                for skew in (timedelta(seconds=1), timedelta(seconds=-1), timedelta(minutes=5)):
+                    with self.subTest(skew=skew):
+                        off = ur.merge_reviews(args(dry_run=True), results, now=NOW + skew)
+                        self.assertEqual(off["refused_reviews"], {})
+                        # The parent's own stamp and its own operations window
+                        # move with its second; past those, the report must be
+                        # the same-second merge's.
+                        def at_now(part, skew=skew):
+                            text = json.dumps(part)
+                            for at in (lambda t: t, lambda t: ur.parse_since(args().since, t)):
+                                text = text.replace(ur.fmt_ts(at(NOW + skew)), ur.fmt_ts(at(NOW)))
+                            return json.loads(text)
+
+                        self.assertEqual(at_now(off["sections"]), same["sections"])
+                        self.assertEqual(at_now(off["reviews"]), same["reviews"])
+
+    def test_a_record_outside_the_merges_projects_is_refused_on_record(self):
+        # A merge handed other projects than it delegated must not report a
+        # clean, empty run: each record is refused, a failed read, and the
+        # manifest is partial with the cluster gate-failed.
+        results = self.results(FakeFleet, NOW)
+        # The merge's own projects keep their records.
+        same = ur.merge_reviews(args(dry_run=True, scope_projects=PROJECT), results, now=NOW)
+        self.assertEqual(same["refused_reviews"], {})
+        out = {"manifest_file": str(self.home / "m.json"), "output": str(self.home / "out.json"), "report": str(self.home / "r.md")}
+        merged = ur.merge_reviews(args(scope_projects="other-project", **out), results, now=NOW)
+        self.assertEqual(merged["refused_reviews"], {SEEDED: ur.OUTSIDE_MERGE_SCOPE_TEXT, GEMMA: ur.OUTSIDE_MERGE_SCOPE_TEXT})
+        self.assertEqual(merged["reviews"], [])
+        for target in (SEEDED, GEMMA):
+            self.assertIn(ur.CHILD_RECORD_MISSING_TEXT.format(cluster=target, reason=ur.OUTSIDE_MERGE_SCOPE_TEXT), merged["failed_reads"])
+        self.assertTrue(merged["manifest"]["partial"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertEqual({entries[t]["outcome"] for t in (SEEDED, GEMMA)}, {ur.MANIFEST_OUTCOME_GATE_FAILED})
+
+    def test_a_cluster_the_declared_scope_excludes_is_left_out_of_the_merge(self):
+        # As a run that reads leaves it out of the listing, whether or not a
+        # child's record for it reached the parent.
+        results = self.results(FakeFleet, NOW)
+        direct = ur.collect_fleet(args(dry_run=True, scope_exclude_clusters=SEEDED), run=FakeFleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+        self.assertEqual([r["cluster"] for r in direct["reviews"]], [GEMMA])
+        for handed in (results, [r for r in results if r[0] != SEEDED]):
+            with self.subTest(records=[t for t, _ in handed]):
+                merged = ur.merge_reviews(args(dry_run=True, scope_exclude_clusters=SEEDED), handed, now=NOW)
+                self.assertEqual(merged["refused_reviews"], {})
+                self.assertEqual(self.comparable(merged), self.comparable(direct))
+
+    def test_a_refused_forced_cluster_of_another_project_is_one_failed_read(self):
+        # `--project` with `--cluster` of another project: the forced
+        # cluster's project is swept, so its refusal reaches the run through
+        # that project's listing alone, not a second line of its own.
+        results = self.results(FakeFleet, NOW)
+        merged = ur.merge_reviews(args(dry_run=True, scope_projects=None, project="other-project", cluster=[SEEDED]), [(SEEDED, "I could not reach it."), results[1]], now=NOW)
+        self.assertIn(SEEDED, merged["refused_reviews"])
+        own_line = ur.CHILD_RECORD_MISSING_TEXT.format(cluster=SEEDED, reason=merged["refused_reviews"][SEEDED])
+        self.assertNotIn(own_line, merged["failed_reads"])
+        self.assertTrue(any(line.startswith(PROJECT + ": ") and own_line in line for line in merged["failed_reads"]))
+
+    def test_a_run_after_one_cluster_upgraded_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+
+        def upgraded():
+            clusters = [cluster_doc("seeded-a"), cluster_doc("gemma-gpu-upgraded")]
+            clusters[1]["currentMasterVersion"] = "1.36.4-gke.1247000"
+            return FakeFleet(clusters=clusters)
+
+        direct, merged = self.both(upgraded, later)
+        self.assertIn(GEMMA, [r["cluster"] for r in direct["reviews"]])
+        self.assertIn(SEEDED, [u["cluster"] for u in direct["unchanged"]])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_each_record_fits_a_childs_result(self):
+        for _, text in self.results(FakeFleet, NOW):
+            line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+            self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+            self.assertNotIn("clusterCaCertificate", line)
+            self.assertNotIn('"error":"the review is', line)
+
+    def test_each_slice_fits_a_delegate_task(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        for target in (SEEDED, GEMMA):
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+            self.assertLess(len(text.encode()), ur.STATE_SLICE_MAX_BYTES, target)
+
+    def merged_with(self, results, now=NOW):
+        return ur.merge_reviews(args(dry_run=True), results, now=now)
+
+    def assert_held(self, merged, target, reason):
+        self.assertIn(target, merged["refused_reviews"])
+        self.assertIn(reason, merged["refused_reviews"][target])
+        self.assertNotIn(target, [r["cluster"] for r in merged["reviews"]])
+        self.assertTrue(any(target in line for line in merged["failed_reads"]), merged["failed_reads"])
+
+    def test_a_refused_record_is_its_clusters_gap_and_the_rest_still_merge(self):
+        good = self.results(FakeFleet, NOW)
+        # One character changed on the way: in a sealed field, and in the
+        # encoded reads (which no longer decode, or decode to other reads).
+        at = good[1][1].index('"checks_revision":"') + len('"checks_revision":"')
+        bad_line = good[1][1][:at] + ("0" if good[1][1][at] != "0" else "1") + good[1][1][at + 1:]
+        at = good[1][1].index('"calls":"') + len('"calls":"') + 40
+        bad_reads = good[1][1][:at] + ("A" if good[1][1][at] != "A" else "B") + good[1][1][at + 1:]
+        cases = {
+            "changed": ((GEMMA, bad_line), "digest"),
+            "changed reads": ((GEMMA, bad_reads), "the review's reads"),
+            "cut short": ((GEMMA, good[1][1][: len(good[1][1]) // 2]), "not JSON"),
+            "missing": ((GEMMA, "I could not reach it."), "no review"),
+            "another cluster's": ((GEMMA, good[0][1]), "another cluster"),
+            "two reviews": ((GEMMA, good[1][1] + good[1][1]), "2 reviews"),
+        }
+        for name, (pair, reason) in cases.items():
+            with self.subTest(case=name):
+                merged = self.merged_with([good[0], pair])
+                self.assert_held(merged, GEMMA, reason)
+                self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_a_record_over_another_slice_is_refused(self):
+        stale = self.results(FakeFleet, NOW)
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        merged = self.merged_with(stale, now=NOW + timedelta(days=7))
+        self.assert_held(merged, SEEDED, "another state slice")
+
+    def test_a_held_cluster_keeps_its_ledger_entry_and_guards(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        with mock.patch.dict(os.environ, {}):
+            merged = ur.merge_reviews(args(), [good[0], (GEMMA, "no record")], now=later)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        after, after_guards = self.state()
+        self.assertEqual(after["clusters"][GEMMA], ledger["clusters"][GEMMA])
+        self.assertEqual([g for g in after_guards["guards"] if g["cluster"] == GEMMA], [g for g in guards["guards"] if g["cluster"] == GEMMA])
+
+    def test_a_review_whose_json_is_over_the_cap_fits_encoded_and_round_trips(self):
+        # A live lane cluster's reads came to 66 KB as JSON (12-05); the
+        # listing's node pools and the review repeat their keys.
+        pools = [{"name": f"nap-{i}", "config": {"machineType": "e2-standard-4", "diskSizeGb": 100, "imageType": "COS_CONTAINERD",
+                  "oauthScopes": ["https://www.googleapis.com/auth/cloud-platform"], "shieldedInstanceConfig": {"enableIntegrityMonitoring": True}},
+                  "version": "1.33.5-gke.1000", "status": "RUNNING", "autoscaling": {"enabled": True, "autoprovisioned": True}} for i in range(200)]
+        calls = {"review": {"cluster": SEEDED, "pools": pools}}
+        self.assertGreater(len(json.dumps(calls)), ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        self.assertIsNone(sealed["error"])
+        self.assertEqual(ur._decode_calls(sealed["calls"]), calls)
+
+    def test_reads_that_dont_decode_are_refused_not_read(self):
+        def encoded(raw: bytes) -> str:
+            return base64.b64encode(raw).decode()
+
+        whole = zlib.compress(b'{"review":{}}')
+        cases = {
+            "not a string": {"review": {}},
+            "not base64": "!!not base64!!",
+            "base64 of nothing compressed": encoded(b"plain text"),
+            "a cut-short stream": encoded(whole[: len(whole) // 2]),
+            "data after the stream": encoded(whole + b"tail"),
+            "past the decompressed cap": encoded(zlib.compress(b"0" * (ur.REVIEW_CALLS_DECODED_MAX_BYTES + 10))),
+            "not JSON": encoded(zlib.compress(b"{not json")),
+            "nested past the interpreter": encoded(zlib.compress(b"[" * 200000 + b"]" * 200000)),
+            "nested past the depth cap": encoded(zlib.compress(b'{"a":' * (ur.REVIEW_CALLS_MAX_DEPTH + 1) + b"1" + b"}" * (ur.REVIEW_CALLS_MAX_DEPTH + 1))),
+        }
+        for name, value in cases.items():
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                ur._decode_calls(value)
+        # Through parse_review: a record around a small zlib bomb (a few KB
+        # that inflate past the cap) is refused with the reason, never
+        # truncated and merged.
+        bomb = cases["past the decompressed cap"]
+        self.assertLess(len(bomb), 4096)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": bomb, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("past the cap", reason)
+
+    def test_a_resealed_record_from_another_collector_revision_is_refused(self):
+        # A mixed rollout: the child's image runs another collector revision,
+        # and its record is sealed whole, so only the revision check stands
+        # between it and the merge. It is held with that reason; the sibling
+        # still merges.
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        body = ur.cluster_review(GEMMA, text, run=FakeFleet(), now=NOW, session_factory=FakeSession)
+        other = "f" * 64 if ur.CHECKS_REVISION != "f" * 64 else "e" * 64
+        resealed = "the child said:\n" + ur.seal_review({**body, "checks_revision": other}) + "\n"
+        parsed, reason = ur.parse_review(resealed, GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("collector revision", reason)
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, resealed)])
+        self.assert_held(merged, GEMMA, "collector revision")
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_a_refused_record_for_a_cluster_new_to_the_ledger_has_its_own_manifest_entry(self):
+        # A first run: no ledger cluster, so no listing line names GEMMA, and
+        # its sibling's accepted record already carries the project. The
+        # manifest still holds GEMMA, with the refusal as its error, so
+        # `finish` requires it in the document's scope.
+        self.assertFalse(self.state()[0].get("clusters"))
+        good = self.results(FakeFleet, NOW)
+        manifest_path = self.home / "m.json"
+        merged = ur.merge_reviews(args(manifest_file=str(manifest_path), output=str(self.home / "out.json"), report=str(self.home / "r.md")), [good[0], (GEMMA, "I could not reach it.")], now=NOW)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertIn(SEEDED, entries)
+        self.assertIn(GEMMA, entries)
+        self.assertEqual(entries[GEMMA]["outcome"], ur.MANIFEST_OUTCOME_GATE_FAILED)
+        self.assertIn("the child's review was not used", entries[GEMMA]["error"])
+        self.assertIn("no review", entries[GEMMA]["error"])
+
+    def test_a_record_nested_deep_is_refused_not_a_crash(self):
+        # Deep enough that re-encoding it for the digest would overflow the
+        # interpreter, small enough to pass the size caps.
+        deep = b"[" * 20000 + b"]" * 20000
+        calls = base64.b64encode(zlib.compress(deep, 9)).decode()
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("nest deeper", reason)
+        # Its peers still merge.
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, "the child said:\n" + ur.CLUSTER_REVIEW_PREFIX + ur._canonical({**body, "target": GEMMA}) + "\n")])
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_the_decode_cap_is_the_parents_own_state_cap(self):
+        import report_status  # noqa: PLC0415
+        self.assertLessEqual(ur.REVIEW_CALLS_DECODED_MAX_BYTES, report_status.STATE_MAX_BYTES)
+
+    def test_the_digest_covers_the_decoded_reads(self):
+        good = self.results(FakeFleet, NOW)
+        line = next(l for l in good[1][1].splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        calls = ur._decode_calls(sealed["calls"])
+        # The same reads compressed another way keep the seal.
+        recompressed = {**sealed, "calls": base64.b64encode(zlib.compress(ur._canonical(calls).encode(), 1)).decode()}
+        self.assertNotEqual(recompressed["calls"], sealed["calls"])
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(recompressed), GEMMA, self.slice_for(GEMMA))
+        self.assertEqual(reason, "")
+        self.assertEqual(parsed["calls"], calls)
+        # Other reads under the same digest are refused.
+        changed = copy.deepcopy(calls)
+        changed["enumerate"][0][0]["status"] = "STOPPING"
+        swapped = {**sealed, "calls": ur._encode_calls(changed)}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(swapped), GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("digest", reason)
+
+    def test_an_oversized_review_is_replaced_by_one_naming_the_cap(self):
+        # Hex doesn't compress below half its length, so this is over the cap encoded.
+        pad = secrets.token_hex(ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": {"review": {"cluster": SEEDED, "pad": pad}}, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        parsed, reason = ur.parse_review(line, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("over the", reason)
+
+    def test_a_slice_for_another_cluster_or_with_another_clusters_state_is_refused(self):
+        ledger, guards = ur.empty_ledger(), ur.empty_guards()
+        flags = ur.run_flags(args())
+        other = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, flags))
+        body = ur.cluster_review(SEEDED, other, run=FakeFleet(), now=NOW)
+        self.assertIn("not " + SEEDED, body["error"])
+        widened = ur.state_slice(SEEDED, ledger, guards, flags)
+        widened["guards"]["guards"] = [{"cluster": GEMMA, "id": "g"}]
+        body = ur.cluster_review(SEEDED, ur.seal_slice(widened), run=FakeFleet(), now=NOW)
+        self.assertIn("another cluster", body["error"])
+
+    def test_the_parent_runs_no_command(self):
+        results = self.results(FakeFleet, NOW)
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with mock.patch.object(ur, "default_run", no_commands):
+            merged = self.merged_with(results)
+        self.assertEqual(merged["refused_reviews"], {})
+
+    def test_the_cli_round_trips_slices_reviews_and_the_merge(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED, GEMMA]), 0)
+        lines = out.getvalue().splitlines()
+        # The parent's next step comes last, after every slice line (#8843).
+        self.assertEqual(lines[-1], ur.SLICES_NEXT_STEP_FORMAT.format(count=2))
+        slices = dict(line.split(" ", 1) for line in lines[:-1])
+        self.assertEqual(sorted(slices), sorted([SEEDED, GEMMA]))
+        pairs = []
+        for target in (SEEDED, GEMMA):
+            slice_path = self.home / f"slice-{target.replace('/', '_')}"
+            slice_path.write_text("the parent's slice:\n" + slices[target] + "\n")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(ur, "default_run", FakeFleet()), mock.patch.object(ur, "default_monitoring_session", FakeSession):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", str(slice_path)]), 0)
+            result_path = self.home / f"result-{target.replace('/', '_')}"
+            result_path.write_text(out.getvalue())
+            pairs.append(f"{target}={result_path}")
+        out = io.StringIO()
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with redirect_stdout(out), mock.patch.object(ur, "default_run", no_commands), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--dry-run", "--merge-reviews", *pairs]), 0)
+        self.assertIn("unchanged", out.getvalue().lower())
+
+    def test_the_cli_refuses_a_malformed_pair_or_a_stray_slice_file(self):
+        for argv in (["--merge-reviews", "results.txt"], ["--merge-reviews", f"{SEEDED}="], ["--slice-file", "x"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, *argv]), ur.EXIT_USAGE)
+
+    def _resealed(self, text, mutate):
+        line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        body = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        body.pop("digest")
+        body["calls"] = ur._decode_calls(body["calls"])
+        mutate(body["calls"])
+        return ur.seal_review(body)
+
+    def test_a_record_cannot_reach_another_clusters_state(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        _, guards = self.state()
+        gemma_guard = next(g["id"] for g in guards["guards"] if g["cluster"] == GEMMA)
+
+        def clear_a_peers_guard(calls):
+            calls["recheck"]["cleared"] = list(calls["recheck"]["cleared"]) + [gemma_guard]
+
+        def other_server_config(calls):
+            calls["server_config"][0]["defaultClusterVersion"] = "9.9.9-gke.1"
+
+        good = self.results(FakeFleet, later)
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], clear_a_peers_guard)), good[1]], now=later)
+        self.assert_held(merged, SEEDED, "outside its cluster")
+        self.assertIn(gemma_guard, [g["id"] for g in merged["guards"]])
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], other_server_config)), good[1]], now=later)
+        self.assertTrue(any("disagree on its server config" in line for line in merged["failed_reads"]), merged["failed_reads"])
+        self.assertNotIn("9.9.9", json.dumps(merged["unchanged"]))
+
+        def guard_with_a_peers_id(calls):
+            calls["recheck"]["refreshed"] = [gemma_guard]
+
+        def guards_not_a_list(calls):
+            calls["recheck"]["cleared"] = {"x": 1}
+
+        for mutate, reason in ((guard_with_a_peers_id, "outside its cluster"), (guards_not_a_list, "not lists of guard ids")):
+            merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+            self.assert_held(merged, SEEDED, reason)
+
+    def test_a_resealed_record_of_the_wrong_shape_is_held_never_a_crash(self):
+        # A child that recomputes the digest can send any shape. Each one
+        # below broke the merge for every cluster before it was checked: now
+        # it holds its own cluster and its peer merges.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+
+        def setter(part, value):
+            def mutate(calls):
+                calls[part] = value
+            return mutate
+
+        def op_field(calls):
+            calls["operations"] = [[{"name": "op-1", "targetLink": 5}], None]
+
+        shapes = {
+            "enumerate not a pair": setter("enumerate", 5),
+            "enumerate one element": setter("enumerate", [[{"project": PROJECT}]]),
+            "operations an object": setter("operations", {"a": 1}),
+            "operations three elements": setter("operations", [[], None, 1]),
+            "operation link a number": op_field,
+            "enumerate error a number": setter("enumerate", [[], 5]),
+            "server config a number": setter("server_config", 5),
+        }
+        for name, mutate in shapes.items():
+            with self.subTest(shape=name):
+                merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+                self.assertIn(SEEDED, merged["refused_reviews"])
+                self.assertNotIn(GEMMA, merged["refused_reviews"])
+
+    def test_records_that_still_break_the_merge_hold_every_cluster_and_the_manifest_prints(self):
+        # Records that pass every check but still raise inside the run (a
+        # shape no check foresaw): the safety net runs it again with every
+        # record refused. The first run is made to raise here.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real, calls = ur.collect_fleet, []
+
+        def first_raises(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyError("project")
+            return real(*a, **k)
+
+        with mock.patch.object(ur, "collect_fleet", side_effect=first_raises):
+            merged = self.merged_with(good, now=later)
+        self.assertEqual(len(calls), 2)
+        for cluster in (SEEDED, GEMMA):
+            self.assertIn("the merge could not use the children's reviews", merged["refused_reviews"].get(cluster, ""))
+        self.assertIn("report", merged)
+
+    def test_the_safety_net_never_reruns_a_state_error_or_a_run_that_began_writing(self):
+        # Neither is the children's records: a second run would replace the
+        # real cause with the crash record the first one set aside, or write
+        # the store's state again after it was saved.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real = ur.collect_fleet
+        raises = {
+            "a state error": lambda *a, **k: (_ for _ in ()).throw(ur.StateUnreadable("the real cause")),
+            "a store path it may not use": lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+            "after a write began": lambda *a, **k: (k["on_write"](), (_ for _ in ()).throw(KeyError("project")))[1],
+        }
+        for name, first in raises.items():
+            calls = []
+
+            def counted(*a, first=first, **k):
+                calls.append(1)
+                return first(*a, **k) if len(calls) == 1 else real(*a, **k)
+
+            with self.subTest(case=name), mock.patch.object(ur, "collect_fleet", side_effect=counted):
+                with self.assertRaises((ur.StateUnreadable, PermissionError, KeyError)) as caught:
+                    ur.merge_reviews(args(), good, now=later)
+                self.assertEqual(len(calls), 1)
+                if name == "a state error":
+                    self.assertEqual(str(caught.exception), "the real cause")
+
+    def test_the_write_hook_fires_before_the_first_write_and_never_on_a_dry_run(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        for dry_run in (True, False):
+            told = []
+            real = ur.collect_fleet
+
+            def watched(*a, **k):
+                inner = k["on_write"]
+
+                def hook():
+                    told.append((ur.LEDGER_FILENAME, json.loads((self.home / ur.LEDGER_FILENAME).read_text())["clusters"]))
+                    inner()
+                k["on_write"] = hook
+                return real(*a, **k)
+
+            before = json.loads((self.home / ur.LEDGER_FILENAME).read_text())["clusters"]
+            with self.subTest(dry_run=dry_run), mock.patch.object(ur, "collect_fleet", side_effect=watched):
+                ur.merge_reviews(args(dry_run=dry_run), good, now=later)
+                self.assertEqual(len(told), 0 if dry_run else 1)
+                if told:
+                    self.assertEqual(told[0][1], before)
+
+    def test_slices_refuse_the_states_the_collector_refuses(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.home / ur.LEDGER_FILENAME, self.home / ur.GUARDS_FILENAME
+
+        def slices():
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(err), mock.patch.object(ur, "broker_state", return_value=None):
+                code = ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED])
+            return code, out.getvalue(), err.getvalue()
+
+        saved = guards.read_bytes()
+        guards.unlink()
+        code, out, err = slices()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("is absent beside a live", err)
+        guards.write_bytes(saved)
+        # A ledger set aside by an earlier run: with guards beside no
+        # ledger, only the crash-record check stands between the slices
+        # and an empty baseline.
+        crash = self.home / (ur.LEDGER_FILENAME + ".unreadable-20261208T000000Z")
+        ledger.rename(crash)
+        code, out, err = slices()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("a crash record", err)
+        crash.rename(ledger)
+        self.assertEqual(slices()[0], 0)
+        link = self.home.parent / (self.home.name + "-link")
+        link.symlink_to(self.home)
+        try:
+            with mock.patch.object(ur, "data_dir", return_value=link):
+                code, out, err = slices()
+        finally:
+            link.unlink()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("is a symbolic link", err)
+
+    def test_a_result_nested_past_the_interpreter_is_refused_not_a_crash(self):
+        # Under the line cap, and deep enough that json.loads raises
+        # RecursionError on the interpreters the worker image may carry.
+        deep = ur.CLUSTER_REVIEW_PREFIX + "[" * 30000 + "]" * 30000
+        parsed, reason = ur.parse_review(deep, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertTrue(reason)
+        with mock.patch.object(ur.json, "loads", side_effect=RecursionError):
+            parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + "{}", SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("not JSON", reason)
+
+    def test_an_operation_guard_is_answered_by_its_own_clusters_operation_alone(self):
+        guard = {"id": f"{SEEDED}#failure#op#operation/op-1", "cluster": SEEDED, "entry": ur.ENTRY_OPERATION, "object": "operation/op-1"}
+        peer_op = {"project": PROJECT, "name": "op-1", "operationType": "UPGRADE_MASTER", "status": "DONE", "targetLink": f"https://container.googleapis.com/v1/projects/{PROJECT}/locations/{LOCATION}/clusters/gemma-gpu-upgraded", "startTime": "2026-10-08T00:00:00Z", "endTime": "2026-10-08T01:00:00Z"}
+        out = ur.recheck_operation_guards([guard], [peer_op], {PROJECT}, set(), "2026-10-09T00:00:00Z")
+        self.assertNotIn(guard["id"], [c["id"] for c in out["cleared"]])
+        self.assertIn(guard["id"], [c["id"] for c in out["unlisted"]])
+
+
+class TaskFilesTest(unittest.TestCase):
+    """Task files (#8843, #9058): on a worker that names its delegate task
+    directory, --slices writes each child's whole task text,
+    carrying its slice, goes to a private file in the worker's delegate task
+    directory, and the parent's delegate call names the file (text_file)
+    instead of carrying the slice. The text is the inline task's, byte for
+    byte; the call shrinks to a path per cluster; a refusal writes no file and
+    prints no line to delegate from."""
+
+    # A delegate call's entry for one cluster, as the NEXT STEP line asks for
+    # it, must stay under this: the point is that the call carries no slice.
+    ENTRY_MAX_BYTES = 512
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.task_dir = self.home / "scratch" / "delegate-tasks"
+        (self.home / "scratch").mkdir(mode=0o700)
+        self.env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name, ur.DELEGATE_TASK_DIR_ENV: str(self.task_dir)})
+        self.env.start()
+        self.err = io.StringIO()
+        self.err_cm = redirect_stderr(self.err)
+        self.err_cm.__enter__()
+        self.state_mock = mock.patch.object(ur, "broker_state", return_value=None)
+        self.state_mock.start()
+
+    def tearDown(self):
+        self.state_mock.stop()
+        self.err_cm.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def run_slices(self, *targets, task_files=True):
+        """--slices as a worker runs it: with the task directory named, as a
+        delegating turn on an adapter that reads text_file is told it, or
+        without, as on an older adapter."""
+        out = io.StringIO()
+        env = {} if task_files else {ur.DELEGATE_TASK_DIR_ENV: ""}
+        with redirect_stdout(out), mock.patch.dict(os.environ, env):
+            if not task_files:
+                del os.environ[ur.DELEGATE_TASK_DIR_ENV]
+            code = ur.main(["--scope-projects", PROJECT, "--full", "--slices", *targets])
+        return code, out.getvalue().splitlines()
+
+    def saved_runs(self, count):
+        for week in range(count):
+            ur.collect(args(), run=FakeFleet(), now=NOW + timedelta(days=7 * week), session=FakeSession())
+
+    def files(self):
+        return sorted(self.task_dir.iterdir()) if self.task_dir.exists() else []
+
+    def test_each_file_holds_the_inline_task_and_the_lines_name_them(self):
+        self.saved_runs(1)
+        code, inline = self.run_slices(SEEDED, GEMMA, task_files=False)
+        self.assertEqual(code, 0)
+        slices = dict(line.split(" ", 1) for line in inline[:-1])
+        code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, 0, self.err.getvalue())
+        self.assertEqual(lines[-1], ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=2))
+        printed = dict(line.split(" ", 1) for line in lines[:-1])
+        self.assertEqual(sorted(printed), sorted([SEEDED, GEMMA]))
+        for target, path in printed.items():
+            with self.subTest(target=target):
+                p = Path(path)
+                self.assertEqual(p.parent, self.task_dir)
+                self.assertRegex(p.name, ur.DELEGATE_TASK_FILE_NAME)
+                self.assertEqual(p.read_text(), ur.child_task_text(target, slices[target]))
+                st = p.lstat()
+                self.assertTrue(stat.S_ISREG(st.st_mode))
+                self.assertEqual(st.st_mode & 0o777, 0o400)
+                self.assertEqual(st.st_uid, os.geteuid())
+        self.assertEqual(self.task_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_a_second_batch_gets_new_files_and_leaves_the_first(self):
+        self.saved_runs(1)
+        _, first = self.run_slices(SEEDED)
+        _, second = self.run_slices(SEEDED)
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(len(self.files()), 2)
+
+    def test_the_child_task_runs_the_review_over_the_slice_and_the_merge_takes_it(self):
+        self.saved_runs(1)
+        _, lines = self.run_slices(SEEDED, GEMMA)
+        pairs = []
+        for target, path in (line.split(" ", 1) for line in lines[:-1]):
+            text = Path(path).read_text()
+            command = text.splitlines()[2]
+            self.assertEqual(shlex.split(command.removesuffix(" <<'SLICE'")), ["python3", ur.INSTALLED_COLLECTOR, "--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", "-"])
+            # What the heredoc hands the command on stdin: the lines between
+            # it and the closing SLICE line.
+            body = text.split(command + "\n", 1)[1].split("\nSLICE\n", 1)[0] + "\n"
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO(body)), mock.patch.object(ur, "default_run", FakeFleet()), mock.patch.object(ur, "default_monitoring_session", FakeSession):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", "-"]), 0)
+            result = self.home / f"result-{target.replace('/', '_')}"
+            result.write_text(out.getvalue())
+            pairs.append(f"{target}={result}")
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(ur, "default_run", no_commands):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--dry-run", "--merge-reviews", *pairs]), 0)
+        self.assertNotIn("not used", out.getvalue())
+
+    def test_after_several_saved_runs_the_call_carries_a_path_not_the_slice(self):
+        # Several weekly runs' ledger and guards: the state a slice carries
+        # grows with them, and the delegate call must not.
+        self.saved_runs(4)
+        _, inline = self.run_slices(SEEDED, GEMMA, task_files=False)
+        slices = dict(line.split(" ", 1) for line in inline[:-1])
+        _, lines = self.run_slices(SEEDED, GEMMA)
+        for target, path in (line.split(" ", 1) for line in lines[:-1]):
+            project, location, cluster = target.split("/")
+            entry = {"addressee": "cluster", "text_file": path, "parameters": {"project": project, "location": location, "cluster": cluster}}
+            size = len(json.dumps(entry).encode())
+            with self.subTest(target=target):
+                self.assertLessEqual(size, self.ENTRY_MAX_BYTES)
+                self.assertGreater(len(slices[target].encode()), 4 * size, "the slice must be big enough for this to mean anything")
+                self.assertEqual(Path(path).read_text(), ur.child_task_text(target, slices[target]))
+                self.assertLessEqual(len(Path(path).read_bytes()), ur.DELEGATE_TEXT_CAP)
+
+    def test_the_longest_task_fits_the_delegation_cap(self):
+        # A slice at its cap, for the longest target the names allow, still
+        # fits a delegation with the command around it.
+        target = f"{'p' * 30}/{'l' * 30}/{'c' * 40}"
+        text = ur.child_task_text(target, "x" * ur.STATE_SLICE_MAX_BYTES)
+        self.assertLessEqual(len(text.encode()), ur.DELEGATE_TEXT_CAP)
+
+    def test_a_task_over_the_cap_writes_no_file_for_any_cluster(self):
+        self.saved_runs(1)
+        with mock.patch.object(ur, "DELEGATE_TEXT_CAP", 600):
+            code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual(self.files(), [])
+        self.assertIn("over the delegation cap", self.err.getvalue())
+
+    def test_a_symlinked_or_shared_directory_is_refused(self):
+        self.saved_runs(1)
+        elsewhere = self.home / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        cases = {
+            "symlinked directory": lambda: self.task_dir.symlink_to(elsewhere),
+            "symlinked parent": lambda: (shutil.rmtree(self.home / "scratch"), (self.home / "scratch").symlink_to(elsewhere)),
+            "group-writable directory": lambda: (self.task_dir.mkdir(), self.task_dir.chmod(0o770)),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                code, lines = self.run_slices(SEEDED)
+                self.assertEqual(code, ur.EXIT_USAGE)
+                self.assertEqual(lines, [])
+                self.assertEqual(list(elsewhere.iterdir()), [])
+                self.assertIn("can't be used", self.err.getvalue())
+                for p in (self.task_dir, self.home / "scratch"):
+                    if p.is_symlink():
+                        p.unlink()
+                    elif p.is_dir() and p == self.task_dir:
+                        shutil.rmtree(p)
+                (self.home / "scratch").mkdir(mode=0o700, exist_ok=True)
+
+    def test_an_existing_name_is_never_replaced_or_followed(self):
+        self.saved_runs(1)
+        self.task_dir.mkdir(mode=0o700, parents=True)
+        target_file = self.home / "victim"
+        target_file.write_text("keep")
+        name = f"{SEEDED.replace('/', '_')}-00000000.task"
+        (self.task_dir / name).symlink_to(target_file)
+        with mock.patch.object(ur.os, "urandom", return_value=b"\0\0\0\0"):
+            code, lines = self.run_slices(SEEDED)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual(target_file.read_text(), "keep")
+
+    def test_a_failure_partway_leaves_no_file(self):
+        self.saved_runs(1)
+        self.task_dir.mkdir(mode=0o700, parents=True)
+        (self.task_dir / f"{GEMMA.replace('/', '_')}-00000000.task").write_text("in the way")
+        with mock.patch.object(ur.os, "urandom", return_value=b"\0\0\0\0"):
+            code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual([p.name for p in self.files()], [f"{GEMMA.replace('/', '_')}-00000000.task"])
+
+    def test_a_directory_another_run_made_first_is_used(self):
+        self.saved_runs(1)
+        real_mkdir = os.mkdir
+
+        def racing_mkdir(name, mode=0o777, *, dir_fd=None):
+            real_mkdir(name, 0o700, dir_fd=dir_fd)
+            raise FileExistsError(name)
+
+        with mock.patch.object(ur.os, "mkdir", racing_mkdir):
+            code, lines = self.run_slices(SEEDED)
+        self.assertEqual(code, 0, self.err.getvalue())
+        self.assertEqual(len(self.files()), 1)
+
+    def test_the_worker_decides_the_form_both_ways(self):
+        # Skew (#9058): the prompt passes no flag, so an operator of any
+        # release works with either worker image. Without the task directory
+        # named (an adapter that doesn't read text_file, or a turn with no
+        # delegate tool) the slices print inline, as before, and no file is
+        # written; with it, files, and the next step names text_file.
+        self.saved_runs(1)
+        code, lines = self.run_slices(SEEDED, GEMMA, task_files=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1], ur.SLICES_NEXT_STEP_FORMAT.format(count=2))
+        for line in lines[:-1]:
+            self.assertTrue(line.split(" ", 1)[1].startswith(ur.STATE_SLICE_PREFIX), line[:80])
+        self.assertEqual(self.files(), [])
+        code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1], ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=2))
+        self.assertEqual([Path(line.split(" ", 1)[1]).parent for line in lines[:-1]], [self.task_dir] * 2)
+        self.assertNotIn("text_file", ur.SLICES_NEXT_STEP_FORMAT)
+
+    def test_an_empty_task_directory_name_is_the_inline_form(self):
+        self.saved_runs(1)
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.dict(os.environ, {ur.DELEGATE_TASK_DIR_ENV: ""}):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED]), 0)
+        self.assertTrue(out.getvalue().splitlines()[0].split(" ", 1)[1].startswith(ur.STATE_SLICE_PREFIX))
+
+    def test_the_next_step_names_text_file_and_no_text(self):
+        text = ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=3)
+        self.assertTrue(text.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+        for part in ("delegate now", "3 cluster task(s)", "text_file the path on that line, exactly as printed", "with no text", "Read nothing and run nothing else until every result is in"):
+            self.assertIn(part, text)
+
+    def test_the_names_and_paths_match_the_worker_adapters(self):
+        adapter = Path(__file__).resolve().parents[5] / "a2a/worker-adapter/delegatetaskfile.go"
+        prompt = SlicesNextStepTest.PROMPT
+        if not adapter.is_file() or not prompt.is_file():
+            self.skipTest("the Go sources are not beside these scripts")
+        go = adapter.read_text()
+        self.assertIn(f'EnvDelegateTaskDir     = "{ur.DELEGATE_TASK_DIR_ENV}"', go)
+        self.assertIn(f'DefaultDelegateTaskDir = "{ur.DELEGATE_TASK_DIR_DEFAULT}"', go)
+        self.assertIn("regexp.MustCompile(`^" + ur.DELEGATE_TASK_FILE_NAME.pattern.removeprefix("\\A").removesuffix("\\Z") + "$`)", go)
+        self.assertIn(f'upgradeRetroCollector      = "{ur.INSTALLED_COLLECTOR}"', prompt.read_text())
+        self.assertNotIn("--task-files", prompt.read_text())
+        self.assertIn("either the path of a file holding that cluster's whole task or that cluster's slice line", prompt.read_text())
+        # The adapter names the directory to a delegating turn's tool
+        # children: the collector's sign that text_file is read.
+        self.assertIn("EnvDelegateTaskDir,", (adapter.parent / "childenv.go").read_text())
+        payload = adapter.parents[1] / "lib/payload.go"
+        self.assertIn(f"const DelegateTextCap = {ur.DELEGATE_TEXT_CAP // 1024} * 1024", payload.read_text())

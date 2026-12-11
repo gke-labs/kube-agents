@@ -80,7 +80,7 @@ import re
 import shlex
 import subprocess
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Literal
+from typing import Any, Callable, ClassVar, Literal
 
 from devops_bench.verification.base import VERIFIERS, VerificationStatus
 from pydantic import Field, field_validator, model_validator
@@ -387,6 +387,9 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
     that is unreadable or names no task, or a run with no start time is
     ``status="error"``.
     """
+
+    # Held twin only (diagnostic): read the gaps so a missing finding's reason names them.
+    DIAGNOSTIC_GAPS: ClassVar[bool] = True
 
     type: Literal["shadow_report_stored"]
     audit: AuditId

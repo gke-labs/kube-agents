@@ -525,6 +525,9 @@ def test_the_named_finding_must_be_in_the_shadow_document(root):
     result = _shadow()
     assert result.status == "fail"
     assert "debug-binding" in result.reason
+    # Held twin only (diagnostic): the reason names what the document held.
+    assert "1 finding id(s): ['something-else']" in result.reason, result.reason
+    assert "coverage gap(s)" in result.reason, result.reason
 
 
 def test_a_shadow_report_from_before_the_fire_fails(root):

@@ -2944,11 +2944,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             '"script"', schema,
             "the model's delegate tool offers a script; only a script run asks for a script child",
         )
+        # text_file is the schema's one property beyond the wire's: the
+        # delegate tool reads it into text before anything is forwarded
+        # (A4's test_A4_a_delegate_calls_text_file_reads_only_the_task_directory),
+        # so the call's own type is the wire's tags plus text_file. The call
+        # still carries a script it is sent, so the adapter's refusal of a
+        # script on the model's path sees it.
         self.assertEqual(
-            [t for t in entry_tags if t != "script"],
+            sorted([t for t in entry_tags if t != "script"] + ["text_file"]),
             properties,
-            "the tool schema's task properties no longer match lib.DelegateRequest's json tags",
+            "the tool schema's task properties no longer match lib.DelegateRequest's json tags and text_file",
         )
+        call = h.text("a2a_worker_adapter_delegatetaskfile")
+        for struct_name, wire_tags in (("delegateCall", all_tags), ("delegateCallTask", entry_tags)):
+            body = call.split(f"type {struct_name} struct {{")[1].split("\n}")[0]
+            self.assertEqual(
+                sorted(wire_tags + ["text_file"]),
+                sorted(re.findall(r'`json:"(\w+)[,"]', body)),
+                f"{struct_name}'s fields are no longer lib.DelegateRequest's and text_file",
+            )
         self.assertRegex(
             schema,
             r'props\["tasks"\]\s*=\s*map\[string\]any\{\s*"type":\s*"array"',
@@ -2960,15 +2974,18 @@ class C1IsolationIsStructural(unittest.TestCase):
             "a batch item's properties are no longer one task's",
         )
         # `parameters` is optional on both sides: platform takes none, and the
-        # wire struct's tag is omitempty.
+        # wire struct's tag is omitempty. `text` is required of the request,
+        # but the schema can't say "text or text_file", so it requires
+        # neither and the adapter refuses a request with no text.
         required_block = re.search(r'required\s*:=\s*\[\]string\{([^}]*)\}', schema)
         self.assertIsNotNone(required_block, "delegateToolSchema's required list moved or changed shape")
         required = sorted(re.findall(r'"(\w+)"', required_block.group(1)))
         self.assertEqual(
-            [t for t in entry_tags if t not in ("parameters", "script")],
+            [t for t in entry_tags if t not in ("parameters", "text", "script")],
             required,
             "the tool schema's required list no longer matches lib.DelegateRequest's json tags",
         )
+        self.assertIn('return "text is required"', h.text("a2a_worker_adapter_delegate"))
 
     def test_C1_the_worker_adapter_refuses_a_script_on_the_model_path(self) -> None:
         """A model's delegation names an agent and text, never a script.

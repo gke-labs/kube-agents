@@ -75,6 +75,13 @@ var delegationFileID = regexp.MustCompile(`^task-[0-9a-f]{8,64}$`)
 // the worker's own and grant nothing to group or others. The returned
 // descriptor is what the files are created through.
 func openDelegationDir(dir string) (int, error) {
+	return openPrivateDir(dir, true)
+}
+
+// openPrivateDir opens dir as openDelegationDir describes, creating the last
+// component only when create is set: a reader (readDelegateTaskFile) never
+// makes the directory it reads from.
+func openPrivateDir(dir string, create bool) (int, error) {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.ContainsFunc(dir, unicode.IsControl) {
 		return -1, fmt.Errorf("delegation directory %q is not a clean absolute path", dir)
 	}
@@ -86,7 +93,7 @@ func openDelegationDir(dir string) (int, error) {
 	parts := strings.Split(strings.TrimPrefix(dir, "/"), "/")
 	for i, name := range parts {
 		next, err := unix.Openat(fd, name, flags, 0)
-		if errors.Is(err, unix.ENOENT) && i == len(parts)-1 {
+		if create && errors.Is(err, unix.ENOENT) && i == len(parts)-1 {
 			if err = unix.Mkdirat(fd, name, delegationDirMode); err == nil {
 				next, err = unix.Openat(fd, name, flags, 0)
 			}

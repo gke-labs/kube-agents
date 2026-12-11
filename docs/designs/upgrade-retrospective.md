@@ -958,6 +958,29 @@ volume retires, seeds the live stream's `state-seed` and `report-seed` from the 
 the lock. The seed is never pruned. A stream whose runs published without saving a record, and
 that has no seed, stops with nothing written rather than starting from an empty state.
 
+On the fleet-audit profile's canary (`upgrade-retrospective-canary`, #5620) the run is split, because
+the parent holds the state and reaches no cluster, and a child reaches its one cluster and holds no
+state. The parent prints each cluster's slice of the state (`--slices`). On a worker
+whose delegate tool takes a task's text from a file (the adapter names its delegate task
+directory to a delegating turn), the collector writes each child's whole task text, its command
+and the slice, to a private file there and prints the file's path instead; the
+parent's delegate call names the file (`text_file`), and the worker's delegate tool reads it and
+sends its text as the task's, so the parent never copies a slice into its call (#9058). Each `cluster` child
+reviews its cluster over its slice and prints one sealed record (`--cluster-review`). The parent
+then runs over the whole state with every read answered from the records (`--merge-reviews`),
+reading no cluster. A record line is at most 60 KiB; its reads, compressed in the record, decode to
+at most 1 MiB and nest at most 64 levels; its digest covers the decoded record; and its
+`checks_revision` must be this collector's. A record that is missing, refused or from another
+revision holds its cluster: its state is kept and the cluster is named as not reviewed. A held
+cluster also leaves its project's listing and operations read incomplete, so nothing in that
+project is pruned and its operation guards are held that week. A record reaches the merge only
+as the file the worker saves for each child's result (#8359), never as the model's copy of it,
+which a long record doesn't survive. A report with no saved file, as on a worker from before
+#8359, leaves its cluster held. On the child's side the record skips the model too: the
+collector's `--cluster-review` command is on the worker's verbatim-record allowlist (#8653), so
+the child's worker returns the record line as the command printed it. The canary is not yet compared with the Hermes `upgrade-retrospective`
+job.
+
 ### 3.7 What the run may not do
 
 Read only. The collector runs `gcloud … list|describe` and `kubectl get`; the SOP's only writes are

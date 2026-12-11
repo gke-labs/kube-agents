@@ -34,7 +34,7 @@ A run that a schedule starts never has the first: the trigger ingress passes a f
 scheduled audit cannot publish a fix proposal. This is the scheduled-audit part of blocker 12 of
 [`platform-as-profile-inventory.md`](platform-as-profile-inventory.md).
 
-Two built-in schedule rows ship, the compliance-audit and fleet drift canaries (#5620), and neither reaches a forge
+Three built-in schedule rows ship, the compliance-audit, fleet drift and upgrade-retrospective canaries (#5620), and none reaches a forge
 write path: each parent's credential is a report-only one the broker takes on the audit-report
 routes alone, and their delegated children run at read with no permit. So no unattended profile run
 reaches a forge write path yet. The audits of today run through the agent's own role, which this design does not change.
@@ -176,7 +176,7 @@ gets today's report credential and no permit. Row 17 proposes the three steps wi
 A run that the inject door starts cannot show this permit: its requester is not a trigger, so it
 holds no trigger claim. The proof is a run that a built-in schedule starts.
 
-- The row. The rows that ship, the compliance-audit and fleet drift canaries (#5620), are not write rows, and
+- The row. The rows that ship, the compliance-audit, fleet drift and upgrade-retrospective canaries (#5620), are not write rows, and
   neither is the run-now-only onboarding row (#5623) that the schedule design also names, so the
   proof needs a row of its own: row 18.
 - The lane. The proof needs one CI lane. Schedules are on by default (#5617), so it sets no

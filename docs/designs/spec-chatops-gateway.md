@@ -544,7 +544,11 @@ even seen the request. `A2A_DELEGATE_TOOL=off` is the tool's own switch, read wh
 is advertised or served, and it governs the tool even over an explicit `A2A_ALLOWED_TOOLS`
 override, so an operator overriding the harness's tool list does not have to re-name it to keep
 it off; `A2A_DELEGATE_SOCKET` names the unix socket the tool and the adapter agree on (a path in
-the pod's scratch volume by default). A call reaching the adapter after the turn has already
+the pod's scratch volume by default). The tool also takes `text_file` in place of `text`: a `.task`
+file directly in `A2A_DELEGATE_TASK_DIR` (default `/scratch/delegate-tasks`, a fresh sibling of it
+per turn on a reused pod), which the adapter names only on a turn that can delegate. The tool
+server reads the file into `text` before anything is forwarded and refuses the call if the file
+fails its checks, so the artifact on the wire is unchanged. A call reaching the adapter after the turn has already
 ended - the deadline hit, the adapter received a `stop`'s cancel, or an earlier call this turn
 already delegated - is refused there, inside the same turn, and never reaches the gateway. The
 adapter knows of a `stop` only once its cancel arrives, so a call that raced the cancel, or an
