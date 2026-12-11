@@ -181,6 +181,19 @@ operator:
   # chart cannot see and the hint would fight it.
   topologySpread:
     enabled: true
+  # Pod placement onto specific node pools — the canonical home for these three
+  # knobs; litellm, litellm.replayShadow, hindsight.api, hindsight.postgresql,
+  # githubMinter, platformAgent.cleanupHook and webConsole defer here. Empty
+  # values omit each field from the rendered PodSpec, so a default render adds
+  # no scheduling constraints. Neither the installer nor the chart's quota
+  # preflight checks node-pool labels, taints, or per-node schedulable capacity
+  # against custom placement rules. Avoid a key-less `operator: Exists`
+  # toleration or the GKE Sandbox taint toleration on control-plane and
+  # credentialed pods, or they can schedule onto a dedicated `gvisor-pool` meant
+  # only for sandboxed execution pods.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # The MCP server (<agent>-a2a-mcp), a Model Context Protocol endpoint that lets
   # an external coding agent or IDE talk to the install over its message bus.
   # Rendered beside every PlatformAgent the operator manages: Deployment,
@@ -673,6 +686,9 @@ litellm:
     # Renders maxSkew: 1 over kubernetes.io/hostname at the default
     # replicaCount of 2, same rationale as operator.topologySpread.
     enabled: true
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # The memory request is sized from this gateway's Cloud Monitoring history,
   # not from a round number. A week on the reference install put it at p50
   # 870Mi, p95 978Mi, peak 1098Mi per replica; thirty days across six more
@@ -725,9 +741,9 @@ litellm:
   # litellm-monitoring when the cluster serves monitoring.googleapis.com/v1/PodMonitoring
   # and nothing elsewhere; true forces it on (fails apply without the CRD); false disables.
   podMonitoring: null
-  # Redaction of every request body the gateway forwards to a provider. Off by
-  # default: on, the ConfigMap also carries the shared redactor module and the
-  # redaction pre-call hook, mounted beside /app/config.yaml, and the hook runs
+  # Redaction of every request body the gateway forwards to a provider. On by
+  # default; false turns it off. On, the ConfigMap also carries the shared
+  # redactor module and the redaction pre-call hook, mounted beside /app/config.yaml, and the hook runs
   # the built-in credential patterns plus the rules below over messages,
   # tool-call arguments, embeddings input and completion prompts before the
   # provider sees them.
@@ -738,16 +754,24 @@ litellm:
   # concepts/inference-gateway page on the site owns the model, including why
   # a pseudonymised identifier is one the agent can no longer act on.
   redaction:
-    enabled: false
-    # IPv4 and IPv6 literals. action: pseudonym replaces each with a stable
-    # [ip:<12 hex>] token salted from SESSION_KV_SALT in the credentials
-    # Secret (a missing salt still redacts, with a per-pod salt); mask
-    # replaces each with [REDACTED_IP]; "off" leaves IP literals alone. Quote
-    # off: YAML reads the bare word as a boolean, and the chart refuses that
-    # rather than guessing. allowCidrs lists networks the model must still
-    # see, in CIDR form.
+    # Unset (the default) is on; false turns it off. Left unset here so the
+    # chart can tell the default from an explicit true: an explicit true with
+    # ip.action unset keeps IP pseudonymisation as before (see ip.action).
+    # enabled: true
+    # IPv4 and IPv6 literals. Unset action is "off" when enabled is unset and
+    # "pseudonym" when enabled is set true explicitly; an explicit action
+    # always wins. With "off" from that default the gateway and the agent pod
+    # leave IP literals alone and redact credential patterns only, while the
+    # trace log below still pseudonymises them. action:
+    # pseudonym replaces each with a stable [ip:<12 hex>] token salted from
+    # SESSION_KV_SALT in the credentials Secret (a missing salt still
+    # redacts, with a per-pod salt); mask replaces each with [REDACTED_IP];
+    # "off" leaves IP literals alone. Set, it applies to the trace log too.
+    # Quote off: YAML reads the bare word as a boolean, and the chart refuses
+    # that rather than guessing. allowCidrs lists networks the model must
+    # still see, in CIDR form.
     ip:
-      action: pseudonym
+      # action: pseudonym
       allowCidrs: []
     # Operator rules, applied in order after the IP rules. Each has a name
     # (starting with a letter or digit, then letters, digits, `_`, `.`, `-`),
@@ -769,8 +793,9 @@ litellm:
   # credential patterns, Secret data blocks, sensitive keys, emails, and IP
   # literals, plus any operator rules when redaction.enabled is also true) and
   # appended as one JSONL record to traceLogPath. IP literals are pseudonymised
-  # by default; with redaction.enabled they follow redaction.ip instead ("off"
-  # writes them verbatim, mask masks them, allowCidrs addresses pass through).
+  # by default, redaction on or off; with redaction.enabled and
+  # redaction.ip.action set, they follow redaction.ip instead ("off" writes
+  # them verbatim, mask masks them, allowCidrs addresses pass through).
   # The file rotates at 5 MiB across 3 backups (.1-.3) under an flock on
   # <path>.lock; a record over 1 MiB keeps its metadata and drops messages,
   # tools and response behind a truncated marker, caller-chosen strings are
@@ -850,6 +875,9 @@ litellm:
         cpu: "1"
         memory: 2Gi
         ephemeral-storage: 2304Mi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
 
 # The Hindsight memory store: the API the agents call for long-term memory,
 # the Postgres/pgvector StatefulSet behind it, NetworkPolicies isolating the
@@ -933,6 +961,9 @@ hindsight:
       #     - to: [{ cidr: "10.200.0.0/16" }]
       #       ports: [{ protocol: TCP, port: 443 }]
       additionalEgress: []
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   postgresql:
     # Keep in step with images.json (`make mirror-images` copies from it), where
     # the entry is named hindsight-postgresql and carries the constraints on
@@ -962,6 +993,9 @@ hindsight:
     # its install notes when the store renders without it.
     networkPolicy:
       enabled: true
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   # The umbrella over both Hindsight NetworkPolicies: false renders neither,
   # whatever api.networkPolicy.enabled and postgresql.networkPolicy.enabled
   # say. When litellm.enabled=false and api.networkPolicy.additionalEgress is
@@ -1047,6 +1081,9 @@ githubMinter:
     # Renders maxSkew: 1 over kubernetes.io/hostname at the default
     # replicaCount of 2, same rationale as operator.topologySpread.
     enabled: true
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # The logging sidecar the operator injects into every agent pod. The chart
 # never renders this container itself — it passes the reference to the
@@ -1304,7 +1341,8 @@ platformAgent:
   # Namespace where Prometheus Operator or VictoriaMetrics scrapers run.
   # When set, the chart renders NetworkPolicies admitting ingress on the agent's
   # metrics ports (9095, 9097, 8766, 9096) from this namespace. The gateway
-  # admitting policy also carries baseline rules for the agent API (8642/8643),
+  # admitting policy also carries baseline rules for the agent API door (8643,
+  # from the web console and networkPolicy.agentAPIClients below),
   # the GMP collector in gke-gmp-system (9095/9097), and the operator poller
   # (9095/9097 assuming operator.enabled: true in the chart release namespace),
   # isolating inbound traffic on the gateway pod to this explicit peer set when
@@ -1622,6 +1660,15 @@ platformAgent:
       # want to isolate the gateway pod itself (which pins Hermes' SQLite
       # databases to DELETE journal mode; the session KV store stays in WAL).
       runtimeClassName: ""
+      # Pod placement forwarded to spec.deployment.availability on the
+      # PlatformAgent CR when non-empty. The operator applies these three
+      # fields to <agent>-gateway, <agent>-credential-proxy,
+      # <agent>-credential-proxy-exec-tier (when credentialProxy.exec.replicas
+      # is above 0), and <agent>-kube-proxy; they do not reach <agent>-shell,
+      # the A2A stack pods, AgentProfile workers, or the Teams inbound receiver.
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
     # Extra environment for the agent container, applied after the operator's own
     # values so it overrides them. Telemetry is the case this exists for, though
     # a cluster with no collector no longer needs it: when discovery completes
@@ -1922,6 +1969,9 @@ platformAgent:
     # Bounds the Job itself (image pull, scheduling) above the combined
     # agentProfileTimeout + timeout waits.
     activeDeadlineSeconds: 300
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   security:
     # Kubernetes ServiceAccount the credential broker pod runs as; the agent
     # gateway pod runs as its own unannotated `<name>-gateway-agent`, which the
@@ -2134,6 +2184,9 @@ platformAgent:
   #     additionalEgress:
   #       - to: [{ cidr: "10.200.0.0/16" }]
   #         ports: [{ protocol: TCP, port: 5432 }]
+  #     agentAPIClients:           # in-namespace pods, besides the web console,
+  #       - podLabels:             # admitted to the agent API on 8643; the API
+  #           app: my-client       # key is still required
   #
   # Reference: docs/site/src/content/docs/operator/platformagent-crd.md
   networkPolicy: {}
@@ -2581,6 +2634,9 @@ webConsole:
     capabilities:
       drop:
         - ALL
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # Optional built-in specialist AgentProfiles deployed into the cluster.
 # `profiles.cluster` is the generic cluster agent, described at its key below.
@@ -2771,9 +2827,11 @@ profiles:
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
   # required). Nothing sends it those tasks yet.
-  # Its tier is read and it is always scriptsOnly, neither a value: the
-  # gateway refuses a prompt task on it, and no chat session sees it as a
-  # delegate target. It can't run anything yet: it ships with an empty
+  # Its tiers are read and unattended and it is always scriptsOnly, none a
+  # value: the gateway refuses a prompt task on it, and no chat session sees
+  # it as a delegate target. Unattended is what lets a scheduled run hand it
+  # a child, and the AgentProfile CRD refuses unattended on it without
+  # scriptsOnly. It can't run anything yet: it ships with an empty
   # allowlist. At read the dispatcher runs only a script child, in Job mode,
   # on a cluster target (#8282), and nothing sends this profile one yet.
   # Tool images mounted on this profile alone (leeway, #5622) assume every

@@ -981,6 +981,24 @@ topologySpreadConstraints:
 {{- end }}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentspodscheduling */}}
+{{- define "kube-agents.podScheduling" -}}
+{{- $v := . | default dict -}}
+{{- $out := dict -}}
+{{- with $v.nodeSelector -}}
+{{- $_ := set $out "nodeSelector" . -}}
+{{- end -}}
+{{- with $v.tolerations -}}
+{{- $_ := set $out "tolerations" . -}}
+{{- end -}}
+{{- with $v.affinity -}}
+{{- $_ := set $out "affinity" . -}}
+{{- end -}}
+{{- if $out -}}
+{{- toYaml $out -}}
+{{- end -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentsreplayshadowselectorlabels */}}
 {{- define "kube-agents.replayShadowSelectorLabels" -}}
 app: litellm

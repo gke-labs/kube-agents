@@ -350,8 +350,8 @@ a rollout drops the only Pod before its replacement is ready, so LiteLLM is
 unreachable for up to the three minutes its `startupProbe` allows. `values.yaml`
 states the trade in full.
 
-`litellm.redaction.enabled=true` makes the gateway redact every request body
-before it reaches the provider: the ConfigMap gains the shared redactor module,
+`litellm.redaction.enabled` (on by default; `false` turns it off) makes the
+gateway redact every request body before it reaches the provider: the ConfigMap gains the shared redactor module,
 the redaction pre-call hook and a `redaction.yaml` rule file, all mounted beside
 `/app/config.yaml`, and the gateway container gets `KUBE_AGENTS_REDACTION_CONFIG`
 plus an optional `SESSION_KV_SALT` from the credentials Secret to salt the
@@ -359,14 +359,17 @@ pseudonyms. The PlatformAgent CR gains a read-only projection of `redaction.yaml
 that ConfigMap at `/etc/kube-agents-redaction/redaction.yaml`, the fixed path
 the agent image looks for, so the image applies the rules to what it writes to
 its volume as well. `litellm.redaction.ip.action` (`pseudonym`, `mask`, `"off"` — quoted,
-because YAML reads the bare word as a boolean and the render refuses it) and
+because YAML reads the bare word as a boolean and the render refuses it; unset,
+the default, leaves IP literals alone at the gateway and in the agent pod, but
+an install that sets `enabled: true` explicitly keeps IP pseudonymisation
+unless it sets an action) and
 `litellm.redaction.ip.allowCidrs` govern IP literals; `litellm.redaction.rules`
 adds named `literal` or `pattern` rules with a `mask` or `pseudonym` action, and
-a name, action or source the chart does not accept fails the render. Off by
-default, and the rendered config is unchanged while it is. `install.sh` sets it
+a name, action or source the chart does not accept fails the render.
+`install.sh` sets it
 from the `LITELLM_REDACTION_*` keys in `install.env`, through the Terraform
 example's `litellm_redaction` variable; the kustomize dev base carries no
-redaction, so with it on the gateway diverges from that base. The site's
+redaction, so by default the gateway diverges from that base. The site's
 [inference gateway page](../../docs/site/src/content/docs/concepts/inference-gateway.md)
 owns what is redacted, what is not (responses, chat egress) and why a
 pseudonymised identifier is one the agent cannot act on; the site's
@@ -388,7 +391,7 @@ token usage, and latency) is redacted through `AuditRedactor` (credentials, Secr
 data blocks, sensitive keys, emails, and IP literals, plus operator rules when
 `litellm.redaction.enabled` is also set) before being appended as one JSONL line to
 the path. IP literals are pseudonymised by default; with `litellm.redaction.enabled`
-set, they follow `litellm.redaction.ip` instead: `"off"` writes them verbatim,
+on and `litellm.redaction.ip.action` set, they follow `litellm.redaction.ip` instead: `"off"` writes them verbatim,
 `mask` masks them, and addresses in `allowCidrs` pass through. The trace file
 rotates at `5 MiB` across `3` backups (`.1`–`.3`) under an `flock` on `<path>.lock`;
 a record over `1 MiB` keeps its metadata and drops `messages`, `tools` and
@@ -805,7 +808,7 @@ regardless and fails at apply time where the CRD is absent; `false` never render
 `--api-versions monitoring.coreos.com/v1/ServiceMonitor`, or `--api-versions operator.victoriametrics.com/v1beta1/VMPodScrape`
 to see the default render.
 
-On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, and 9096, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API (8642/8643 from within the namespace), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766) and A2A gateway (9096) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
+On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, and 9096, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API door (8643 from the web console and `platformAgent.networkPolicy.agentAPIClients`), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766) and A2A gateway (9096) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
 
 When deploying via GitOps tools like ArgoCD, `helm template` passes the destination cluster's discovered API versions by default when connected to the target cluster. If default detection does not pick up your CRDs or if running disconnected templates, explicitly set `platformAgent.serviceMonitor: true` or `platformAgent.vmPodScrape: true` in your Helm values.
 
@@ -1155,7 +1158,7 @@ is canonical for the behaviour.
 `platformAgent.deployment.availability`
 expose the remaining PlatformAgent CR fields, so a chart install can reach every
 field of the CR without editing it by hand. Each one defaults
-to `null`/`""`, which **omits** the field and lets the CRD's own default apply
+to `null`/`""` (or `{}`/`[]` for the scheduling fields under `deployment.availability`), which **omits** the field and lets the CRD's own default apply
 — setting `false` is therefore distinct from leaving it unset, and `replicas: 0`
 means zero rather than unset. Setting `platformAgent.harness.universeDomain` fails
 `helm upgrade` on an install whose served `PlatformAgent` CRD predates
@@ -1387,6 +1390,31 @@ These knobs need context beyond the chart:
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
   you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
   databases to `DELETE` journal mode; the session KV store stays in WAL).
+- `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
+  `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
+  `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
+  `platformAgent.cleanupHook`, and `webConsole` steer pods onto specific node
+  pools. Each defaults to empty (`{}`, `[]`), which omits the key from the
+  rendered manifest so default installs add no scheduling constraints. The eight
+  chart-managed blocks render onto their own `PodSpec`s
+  (`Deployment/<release>-controller-manager`, `Deployment/litellm`,
+  `Deployment/inference-replay-shadow`, `Deployment/hindsight-api`,
+  `StatefulSet/hindsight-postgresql`, `Deployment/github-token-minter`,
+  `Job/<release>-cr-cleanup`, and `Deployment/<release>-web-console`). The
+  `platformAgent.deployment.availability` block forwards non-empty fields into
+  `spec.deployment.availability` on the `PlatformAgent` CR, which the operator
+  applies only to `<agent>-gateway`, `<agent>-credential-proxy`,
+  `<agent>-credential-proxy-exec-tier` (when `credentialProxy.exec.replicas` is
+  above 0), and `<agent>-kube-proxy`; the shell sandbox (`<agent>-shell`), the
+  A2A stack pods, `AgentProfile` workers, and the Teams inbound receiver are not
+  placed by it and need schedulable room on an untainted pool (see the
+  [`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)).
+  Do not set a key-less `operator: Exists` toleration or the GKE Sandbox taint
+  toleration on control-plane or credentialed workloads (`platformAgent.deployment.availability`,
+  `githubMinter`, `operator`, `litellm`, or `hindsight`), or those pods can land
+  on the `gvisor-pool` meant only for sandboxed execution pods. Neither the
+  installer nor `quotaPreflight` evaluates node-pool labels, taints, or per-node
+  schedulable capacity against custom placement rules.
 - `harness.experimental.shellSandbox.resources` sizes the shell container; see
   the sizing-override paragraph above.
 - `security.workloadIdentityFederation` needs a Workload Identity pool and
@@ -1924,10 +1952,12 @@ the install's deterministic helper scripts that read one target cluster, as
 script-run tasks. It is meant for a helper that reads every cluster in scope, as
 one task per cluster, each confined to the cluster it names; nothing sends it
 those tasks yet. Its parameters are that
-target, `project`, `cluster` and `location`, all required. Its one tier is
-`read`, and `spec.scriptsOnly` is always set; neither is a value. So the gateway
-refuses a prompt task sent to it, and no chat session sees it as a delegate
-target. It can't run anything yet: it ships with an empty allowlist. At `read`
+target, `project`, `cluster` and `location`, all required. Its tiers are
+`read` and `unattended`, and `spec.scriptsOnly` is always set; none is a value.
+So the gateway refuses a prompt task sent to it, and no chat session sees it as
+a delegate target. `unattended` is what lets a scheduled run hand it a child,
+and the AgentProfile CRD refuses that tier on `helpers` or `helpers-cluster`
+without `spec.scriptsOnly`. It can't run anything yet: it ships with an empty allowlist. At `read`
 the dispatcher runs only a script child, in Job mode, on a cluster target
 (#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its
 persona is the `persona-helpers-cluster` image, built from
@@ -2109,9 +2139,11 @@ helm uninstall kube-agents -n kubeagents-system
 
 - **CRDs** live in `crds/` and are installed by Helm on first install but never
   upgraded (a Helm limitation) — apply `k8s-operator/config/crd/bases/`
-  manually when upgrading across CRD changes. Automating this (pre-upgrade
-  hook) is deliberate follow-up scope; it first matters when upgrading between
-  two published releases.
+  manually when upgrading across CRD changes. From a release before 0.32.0, set
+  `spec.mode` first, as
+  [Moving to the A2A stack](https://gke-labs.github.io/kube-agents/install/upgrade/#moving-to-the-a2a-stack)
+  says. Automating this (pre-upgrade hook) is deliberate follow-up scope; it
+  first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated
   copies of `k8s-operator/config/` — edit the source and run `make chart-sync`
   (CI enforces this via `make chart-check`). `make chart-check` also renders
