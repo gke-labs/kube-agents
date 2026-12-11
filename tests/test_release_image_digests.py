@@ -39,6 +39,12 @@ case "${img}" in
   *":${FAKE_DOCKER_PROMOTED_TAG:-__none__}") salt="${FAKE_DOCKER_SALT:-}" ;;
   *) salt="" ;;
 esac
+if [ -n "${FAKE_DOCKER_SALT_PREFIX:-}" ]; then
+  case "${img}" in
+    "${FAKE_DOCKER_SALT_PREFIX}"/*) salt="-other-registry" ;;
+    *) salt="" ;;
+  esac
+fi
 case " ${FAKE_DOCKER_FAIL:-} " in
   *" ${name} "*) exit 1 ;;
 esac
@@ -53,7 +59,9 @@ case " $* " in
     fi ;;
   *)
     [ -n "${FAKE_DOCKER_NO_FORMAT:-}" ] && exit 1
-    if [ "${name}" = "${FAKE_DOCKER_SHORT:-}" ]; then echo "sha256:abc"; else echo "${digest}"; fi ;;
+    if [ "${name}" = "${FAKE_DOCKER_SHORT:-}" ]; then echo "sha256:abc"
+    elif [ "${name}" = "${FAKE_DOCKER_TWO_LINES:-}" ]; then printf '%s\nsha256:not-a-digest\n' "${digest}"
+    else echo "${digest}"; fi ;;
 esac
 """
 
@@ -149,6 +157,39 @@ class ReleaseImageDigestsTest(unittest.TestCase):
         self.assertIn("which is not sha256:<64 hex>", proc.stderr)
         self.assertNotIn(MOCK_TARGET_RELEASE_TAG, self.git("tag", "--list").stdout.split())
 
+    def test_a_lookup_with_a_valid_first_line_and_more_fails_the_stamp(self):
+        proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true", FAKE_DOCKER_TWO_LINES="persona-tse")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("which is not sha256:<64 hex>", proc.stderr)
+        self.assertNotIn(MOCK_TARGET_RELEASE_TAG, self.git("tag", "--list").stdout.split())
+
+    def test_a_resumed_release_reuses_a_tag_that_carries_the_digests(self):
+        self.assertEqual(self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true").returncode, 0)
+        first = self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip()
+        proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(first, self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip())
+
+    def test_a_resumed_release_refuses_a_stamped_tag_without_digests(self):
+        # A release tagged before the stamp recorded digests, resumed after.
+        self.assertEqual(self._tag().returncode, 0)
+        stale = self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip()
+        proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("stale tag", proc.stderr)
+        self.assertEqual(stale, self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip())
+
+    def test_a_resumed_release_refuses_a_tag_on_the_candidate_without_digests(self):
+        self.git("tag", MOCK_TARGET_RELEASE_TAG, self.head)
+        proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("stale tag", proc.stderr)
+
+    def test_without_the_switch_a_tag_without_digests_is_still_reused(self):
+        self.assertEqual(self._tag().returncode, 0)
+        proc = self._tag()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_the_stamp_takes_only_the_registry_named_digest(self):
         # The registry answers the raw manifest but not .Manifest.Digest: a hash
         # of the raw text may name nothing pullable, so the stamp refuses.
@@ -186,6 +227,17 @@ class ReleaseImageDigestsTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("lists sha256:", proc.stdout)
+
+    def test_the_verify_step_checks_every_release_registry(self):
+        self.assertEqual(self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true").returncode, 0)
+        commit = self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip()
+        extra = "registry.example.test/kube-agents"
+        same = self._verify(commit, ADDITIONAL_RELEASE_REGISTRY_PREFIX=extra)
+        self.assertEqual(same.returncode, 0, same.stderr)
+        self.assertIn(f"{extra}/a2a-worker:{MOCK_TARGET_RELEASE_TAG} is sha256:", same.stdout)
+        moved = self._verify(commit, ADDITIONAL_RELEASE_REGISTRY_PREFIX=extra, FAKE_DOCKER_SALT_PREFIX=extra)
+        self.assertNotEqual(moved.returncode, 0)
+        self.assertIn(f"{extra}/a2a-worker:{MOCK_TARGET_RELEASE_TAG} is 'sha256:", moved.stderr)
 
     def test_the_verify_step_fails_for_another_versions_digest_file(self):
         self.assertEqual(self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true").returncode, 0)
