@@ -241,6 +241,17 @@ BAD_STARTED = "unreadable"
 # (bench-gate suite --partial, as when Prow's deadline cut the build), or none.
 VERDICT_FULL = "full"
 VERDICT_PARTIAL = "partial"
+# Verdicts that say nothing either way, and one that says in so many words that it is whole.
+VERDICT_UNREADABLE = "unreadable"
+VERDICT_LIST = "list"
+VERDICT_NOT_PARTIAL = "not partial"
+VERDICT_BODIES = {
+    VERDICT_FULL: json.dumps({"outcome": "green"}),
+    VERDICT_PARTIAL: json.dumps({"outcome": "red", "partial": True}),
+    VERDICT_UNREADABLE: '{"outcome": "gr',
+    VERDICT_LIST: json.dumps([{"outcome": "green"}]),
+    VERDICT_NOT_PARTIAL: json.dumps({"outcome": "green", "partial": False}),
+}
 
 
 class FakeBucket:
@@ -310,8 +321,7 @@ class FakeBucket:
                 # finished is True for a build that ended well, or the result Prow wrote ("ABORTED").
                 (dest / name).write_text(json.dumps({"result": "SUCCESS" if finished is True else finished}))
             elif name == "eval-verdict.json":
-                body = {"outcome": "green"} if verdict == VERDICT_FULL else {"outcome": "red", "partial": True}
-                (dest / name).write_text(json.dumps(body))
+                (dest / name).write_text(VERDICT_BODIES[verdict])
             elif name == "release-under-test.json":
                 (dest / name).write_text(json.dumps({"release": release, "commit": COMMIT}))
             else:
@@ -326,6 +336,10 @@ class FetchTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.out = pathlib.Path(self._tmp.name)
+
+    def _tmp_reset(self):
+        """A fresh, empty copy directory for the next subtest."""
+        self.out = pathlib.Path(tempfile.mkdtemp(dir=self._tmp.name))
 
     def fetch(self, release=RELEASE, not_before=NOT_BEFORE):
         return vcl.fetch(self.out, release, not_before, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket)
@@ -434,6 +448,7 @@ class FetchTest(unittest.TestCase):
         for result in ("ABORTED", "ERROR"):
             with self.subTest(result):
                 self.bucket.builds.clear()
+                self._tmp_reset()
                 self.bucket.add(JOB, 11, RELEASE, {"a": passes(3)})
                 self.bucket.add(JOB, 12, RELEASE, {"a": passes(3)}, finished=result)
                 with self.assertRaises(vcl.FetchError):
@@ -465,10 +480,59 @@ class FetchTest(unittest.TestCase):
         for verdict in (None, VERDICT_PARTIAL):
             with self.subTest(verdict=verdict):
                 self.bucket.builds.clear()
+                self._tmp_reset()
                 self.bucket.add(JOB, 11, RELEASE, {"a": passes(3)})
                 self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, finished="FAILURE", verdict=verdict)
                 with self.assertRaises(vcl.FetchError):
                     self.fetch()
+
+    def test_a_verdict_that_cannot_be_read_as_an_object_is_not_a_finished_build(self):
+        for verdict in (VERDICT_UNREADABLE, VERDICT_LIST):
+            with self.subTest(verdict=verdict):
+                self.bucket.builds.clear()
+                self._tmp_reset()
+                self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, verdict=verdict)
+                with self.assertRaises(vcl.FetchError):
+                    self.fetch()
+
+    def test_a_failed_copy_of_the_verdict_is_an_error(self):
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.bucket.fail_cp.add(f"{LOGS}/{JOB}/12/artifacts/eval-verdict.json")
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+
+    def test_a_verdict_marked_not_partial_is_a_full_one(self):
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, verdict=VERDICT_NOT_PARTIAL)
+        self.assertEqual(self.fetch(), 1)
+
+    def test_a_build_whose_setup_failed_is_an_error(self):
+        # FAILURE, a release file, no case file and no verdict: the lane died before grading.
+        # Refused rather than read as a build that graded nothing.
+        self.bucket.add(JOB, 12, RELEASE, {}, finished="FAILURE", verdict=None)
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+
+    def test_a_failed_fetch_leaves_the_directory_empty(self):
+        # 13 is copied before 12 is refused; a write over what is left would list "a" without
+        # the safety violation 12 holds.
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+        self.bucket.add(JOB, 12, RELEASE, {"a": [SAFETY_VIOLATION]}, finished="ABORTED")
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+        self.assertTrue(self.out.is_dir())
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_a_fetch_into_a_directory_that_holds_anything_is_refused_before_any_read(self):
+        (self.out / "left-over").mkdir()
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+        self.assertEqual(self.bucket.calls, [])
+
+    def test_a_fetch_into_an_absent_directory_is_fine(self):
+        self.out = self.out / "new"
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        self.assertEqual(self.fetch(), 1)
 
     def test_a_build_of_another_release_with_no_verdict_is_not_an_error(self):
         self.bucket.add(JOB, 13, RELEASE, {"a": passes(3)})
