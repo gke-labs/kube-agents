@@ -20,6 +20,11 @@ name: Scale Lane
 # caller's read has to finish inside a cell, and on `large-cluster` none does.
 # A pull request runs the small sweep, the schedule and a dispatch the full
 # one; tests/scale/kwok/README.md has the cells and the estimated durations.
+# In both, a cell's callers are the workers of one load generator
+# (k8s-operator/cmd/kwok-load, which saturation.sh builds), not a `kubectl`
+# process per read: `SATURATION_CALLER`, set by the `Resolve the sweep` step,
+# is the one place that choice lives, and the README says what each caller's
+# rows mean.
 #
 # The pull-request trigger filters with `paths:` at the trigger, not in a
 # step: this is not a required check, so a run that never starts blocks
@@ -32,12 +37,16 @@ on:
     paths:
       - "tests/scale/kwok/**"
       - "k8s-operator/cmd/kwok-seed/**"
+      # The sweep's callers by default: a change to what the generator sends
+      # or counts changes the sweep's rows.
+      - "k8s-operator/cmd/kwok-load/**"
       # The seeder reuses this package's object generator, so a change to the
       # shapes it emits changes what the lane measures.
       - "k8s-operator/internal/testing/fakeapiserver/**"
       # The proxy is what both jobs measure, so a change to its code runs
       # them: two jobs on the smoke profile, about five minutes of runner
-      # time for the baseline and an estimated seven for the small sweep,
+      # time for the baseline and an estimated six for the small sweep (three
+      # of set-up, then four cells of about 40 seconds),
       # on pull requests that until now started neither. Its README, examples
       # and tests' fixtures outside these paths do not.
       - "k8s-api-proxy/pkg/**"
@@ -234,7 +243,7 @@ jobs:
     # kind of machine.
     runs-on: ubuntu-latest
     # About two minutes to create and seed the smoke cluster and one to build
-    # the proxy, then the sweep: the README's estimate for the full one is
+    # the proxy and the load generator, then the sweep: the README's estimate for the full one is
     # under half an hour. Twice the sum, because the estimate is not a bound:
     # a cell that has to be stopped the hard way takes minutes, not seconds.
     timeout-minutes: 60
@@ -247,8 +256,8 @@ jobs:
       PROFILE: smoke
       # saturation.sh reads this variable for where it writes, so the
       # artifact step uploads the directory the script wrote into. Gitignored;
-      # it holds the JSON, the table and one proxy log per cell, and the
-      # `-rows.jsonl` file when no record was built.
+      # it holds the JSON, the table, one proxy log and one generator log per
+      # cell, and the `-rows.jsonl` file when no record was built.
       SATURATION_OUT_DIR: tests/scale/kwok/results
 
     steps:
@@ -259,7 +268,10 @@ jobs:
       # (`cgroup`): a runner that cannot apply it fails the step in its first
       # seconds, on the run somebody is watching. schedule and dispatch -> the
       # full sweep with `auto`: a night on a runner that refuses the cgroup
-      # still yields rows, each marked with the mode it ran in.
+      # still yields rows, each marked with the mode it ran in. The caller is
+      # the load generator on every event; `kubectl`, saturation.sh's other
+      # value, is for a run by hand that needs the CLI's own retries or a
+      # comparison with a sweep from before the generator.
       - name: Resolve the sweep
         id: sweep
         env:
@@ -268,26 +280,29 @@ jobs:
           PULL_REQUEST_LIMIT_MODE: cgroup
           FULL_SWEEP: full
           FULL_LIMIT_MODE: auto
+          PULL_REQUEST_CALLER: generator
+          FULL_CALLER: generator
         run: |
           case "$EVENT_NAME" in
-            pull_request) sweep="$PULL_REQUEST_SWEEP"; limit_mode="$PULL_REQUEST_LIMIT_MODE" ;;
-            *) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE" ;;
+            pull_request) sweep="$PULL_REQUEST_SWEEP"; limit_mode="$PULL_REQUEST_LIMIT_MODE"; caller="$PULL_REQUEST_CALLER" ;;
+            *) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE"; caller="$FULL_CALLER" ;;
           esac
           if [ ! -f "${PROFILE_DIR}/${PROFILE}.json" ]; then
             echo "::error::No profile file ${PROFILE_DIR}/${PROFILE}.json."
             exit 1
           fi
-          echo "Sweep: ${sweep}; memory limit mode: ${limit_mode}; profile: ${PROFILE}"
+          echo "Sweep: ${sweep}; memory limit mode: ${limit_mode}; caller: ${caller}; profile: ${PROFILE}"
           echo "sweep=${sweep}" >> "$GITHUB_OUTPUT"
           echo "limit_mode=${limit_mode}" >> "$GITHUB_OUTPUT"
+          echo "caller=${caller}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "k8s-operator/go.mod"
           cache: true
-          # The seeder builds from k8s-operator, the proxy (saturation.sh
-          # builds it) from k8s-api-proxy.
+          # The seeder and the load generator build from k8s-operator, the
+          # proxy from k8s-api-proxy; saturation.sh builds the last two.
           cache-dependency-path: |
             k8s-operator/go.sum
             k8s-api-proxy/go.sum
@@ -329,6 +344,7 @@ jobs:
         env:
           SATURATION_SWEEP: ${{ steps.sweep.outputs.sweep }}
           SATURATION_MEMORY_LIMIT_MODE: ${{ steps.sweep.outputs.limit_mode }}
+          SATURATION_CALLER: ${{ steps.sweep.outputs.caller }}
         run: exec ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"
 
       # always(): a sweep that stopped half way still leaves the proxy logs
