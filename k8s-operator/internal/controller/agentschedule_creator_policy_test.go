@@ -212,7 +212,9 @@ func TestALoosenedCreatorPolicyIsNotInPlace(t *testing.T) {
 		{"a rule removed", func(x pb) { x.p.Spec.Validations = x.p.Spec.Validations[:1] }},
 		{"a variable changed", func(x pb) { x.p.Spec.Variables[0].Expression = "[]" }},
 		{"a variable renamed", func(x pb) { x.p.Spec.Variables[3].Name = "unused" }},
-		{"params", func(x pb) { x.p.Spec.ParamKind = &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"} }},
+		{"params", func(x pb) {
+			x.p.Spec.ParamKind = &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"}
+		}},
 		{"binding names another policy", func(x pb) { x.b.Spec.PolicyName = "something-else" }},
 		{"binding warns only", func(x pb) {
 			x.b.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn}
@@ -317,7 +319,6 @@ type failingReader struct {
 func (r failingReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
 	return r.err
 }
-
 
 // A creator counts only if it was written under the creator admission policy
 // in force (decided on #5624, 2026-12-01): its provenance names the live

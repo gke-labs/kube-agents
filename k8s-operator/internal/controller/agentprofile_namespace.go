@@ -489,10 +489,12 @@ func (r *PlatformAgentReconciler) reconcileProfileQuota(ctx context.Context, age
 // profileQuotaReleaseAfter has passed since the deletion; the answer is how
 // long to wait before the next try, zero to go on releasing. Past the bound
 // it releases with a Warning naming the quota it left, so a deletion never
-// hangs on the profile namespace. The fence is left for the chart's
-// uninstall: the bus fence that admits the namespace is garbage-collected
-// after the PlatformAgent, and removing the profile fence first would admit
-// an unfenced namespace in between.
+// hangs on the profile namespace. A lone agent's fence is left for the
+// chart's uninstall: the bus fence that admits the namespace is
+// garbage-collected after the PlatformAgent, and removing the profile fence
+// first would admit an unfenced namespace in between. Beside another agent
+// whose own profile fence is in place, handleDeletion removes it
+// (deleteProfileFenceBesideAnotherAgent).
 func (r *PlatformAgentReconciler) removeProfileQuotaOnDeletion(ctx context.Context, agent *agentv1alpha1.PlatformAgent, now time.Time) time.Duration {
 	err := r.deleteProfileQuota(ctx, agent)
 	if err == nil {

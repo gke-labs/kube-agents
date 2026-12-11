@@ -2267,6 +2267,14 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 			return ctrl.Result{}, err
 		}
+		// With another agent in the namespace, this one's profile fence goes
+		// too, once that agent's own profile fence is in place: it selects
+		// every pod in the profile namespace, so left behind it widens the
+		// remaining agent's fence (platformagent_park.go). A lone agent's is
+		// left for the chart's uninstall (removeProfileQuotaOnDeletion).
+		if err := r.deleteProfileFenceBesideAnotherAgent(ctx, agent); err != nil {
+			return ctrl.Result{}, err
+		}
 
 		// The auth callout's ClusterRoleBinding, which nothing else reclaims.
 		//

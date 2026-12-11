@@ -368,3 +368,22 @@ func (r *PlatformAgentReconciler) forgetParked(uid types.UID) {
 	defer r.parkedMu.Unlock()
 	delete(r.parkedSince, uid)
 }
+
+// deleteProfileFenceBesideAnotherAgent deletes agent's profile fence on its
+// deletion when another PlatformAgent remains in the namespace and that
+// agent's own profile fence is in place (deleteParkedProfileFence's terms).
+// A failed list keeps the fence.
+func (r *PlatformAgentReconciler) deleteProfileFenceBesideAnotherAgent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	var agents agentv1alpha1.PlatformAgentList
+	if err := r.a2aReader().List(ctx, &agents, client.InNamespace(agent.Namespace)); err != nil {
+		logf.FromContext(ctx).Info("could not list the namespace's PlatformAgents; keeping this agent's profile fence", "error", err.Error())
+		return nil
+	}
+	others := make([]agentv1alpha1.PlatformAgent, 0, len(agents.Items))
+	for i := range agents.Items {
+		if agents.Items[i].UID != agent.UID || agents.Items[i].Name != agent.Name {
+			others = append(others, agents.Items[i])
+		}
+	}
+	return r.deleteParkedProfileFence(ctx, agent, activeAgentOf(others), others)
+}

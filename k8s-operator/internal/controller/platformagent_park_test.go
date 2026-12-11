@@ -514,7 +514,6 @@ func TestOnlyTheActiveAgentIsActive(t *testing.T) {
 	}
 }
 
-
 // Creating a parked agent beside a running one changes nothing of the running
 // one's: every object it rendered keeps its resourceVersion through the
 // parked agent's passes, wind-down included.
@@ -643,6 +642,45 @@ func TestAParkedAgentKeepsItsFencesUntilTheActiveAgentsAreInPlace(t *testing.T) 
 				if gone := !parkObjExists(t, cl, client.ObjectKeyFromObject(f), &networkingv1.NetworkPolicy{}); gone != tc.wantGone {
 					t.Errorf("%s gone = %v, want %v", f.Name, gone, tc.wantGone)
 				}
+			}
+		})
+	}
+}
+
+// On deletion, an agent's profile fence goes when another agent remains whose
+// own profile fence is in place, and stays for a lone agent (the chart's
+// uninstall removes it) or while the other agent has none.
+func TestADeletedAgentsProfileFenceGoesOnlyBesideAnotherAgentsFence(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		otherAgent    bool
+		otherHasFence bool
+		wantFenceGone bool
+	}{
+		{"beside an agent with its own fence", true, true, true},
+		{"beside an agent without one", true, false, false},
+		{"a lone agent", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			older, newer := parkPair("b-agent")
+			newer.DeletionTimestamp = ptr.To(metav1.NewTime(parkT0.Add(time.Hour)))
+			fence := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+				Name: profileNetpolName(newer), Namespace: profileNamespaceName(newer),
+				Labels: map[string]string{labelInstance: instanceLabel(newer.Namespace, newer.Name)},
+			}}
+			objs := []client.Object{fence}
+			if tc.otherAgent {
+				objs = append(objs, older)
+			}
+			if tc.otherHasFence {
+				objs = append(objs, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: profileNetpolName(older), Namespace: profileNamespaceName(older)}})
+			}
+			r, cl := newSplitReconciler(t, newer, objs...)
+			if err := r.deleteProfileFenceBesideAnotherAgent(context.Background(), newer); err != nil {
+				t.Fatal(err)
+			}
+			if gone := !parkObjExists(t, cl, client.ObjectKeyFromObject(fence), &networkingv1.NetworkPolicy{}); gone != tc.wantFenceGone {
+				t.Errorf("fence gone = %v, want %v", gone, tc.wantFenceGone)
 			}
 		})
 	}
