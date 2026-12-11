@@ -1174,7 +1174,21 @@ var emailShapedPattern = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(
 // end, as wrappedTokenNextLine reads them on every later line (#9003). The
 // whole match, line break included, becomes one marker, but only where
 // wrappedTokenRedacted says the run is the value's rest.
-var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)[ \t]*\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)[ \t]*\r?\n[ \t]*([A-Za-z0-9][` + wrappedRunBytes + `]*)`)
+
+// wrappedRunBytes is the bytes of a wrapped value's run past its first: the
+// union of the classes a token's body takes in inlineTokenValuePattern, and
+// what a rest line holds (wrappedTokenPattern, wrappedContinuationPattern).
+const wrappedRunBytes = `A-Za-z0-9_.-`
+
+// wrappedRunByte says whether a byte is in wrappedRunBytes.
+var wrappedRunByte = func() (in [256]bool) {
+	re := regexp.MustCompile(`^[` + wrappedRunBytes + `]$`)
+	for b := 0; b < 256; b++ {
+		in[b] = re.MatchString(string([]byte{byte(b)}))
+	}
+	return in
+}()
 
 // wrappedRestProsePattern is proseSecretPattern anchored at the run's
 // start, the noun led by no word but one joined to it ("db.password",
@@ -1257,7 +1271,7 @@ func wrappedRestTaken(s string, start, end int) bool {
 
 // wrappedContinuationPattern reads the next line's run after a wrapped
 // value's rest that ends in a joiner alone on its line (wrappedTokenNextLine).
-var wrappedContinuationPattern = regexp.MustCompile(`\A\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+var wrappedContinuationPattern = regexp.MustCompile(`\A\r?\n[ \t]*([A-Za-z0-9][` + wrappedRunBytes + `]*)`)
 
 // wrappedTokenNextLine extends a wrapped value past its rest when the value
 // was wrapped more than once: the rest, ending at end, ends in a joiner and
@@ -1296,6 +1310,26 @@ func wrappedTokenNextLine(s string, end int) (int, int) {
 		return -1, -1
 	}
 	return start, stop
+}
+
+// wrappedRestEnd is where a value ending at end stops when it is a wrapped
+// value's head: past each line that is its rest (wrappedTokenNextLine) when
+// a line break follows the head at once, as wrappedTokenPattern reads a
+// head, else end. Seen.Redact reads a tracked value's rest with it.
+func wrappedRestEnd(s string, end int) int {
+	// Blanks before the break are still the line's end (#9003), as
+	// wrappedTokenPattern and wrappedTokenNextLine read them.
+	nl := end + len(s[end:]) - len(strings.TrimLeft(s[end:], " \t"))
+	if nl >= len(s) || (s[nl] != '\n' && s[nl] != '\r') {
+		return end
+	}
+	for {
+		start, stop := wrappedTokenNextLine(s, end)
+		if start < 0 {
+			return end
+		}
+		end = stop
+	}
 }
 
 // scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole,

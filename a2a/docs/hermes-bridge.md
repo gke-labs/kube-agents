@@ -866,7 +866,10 @@ a status message is the bridge's own text. There are two passes:
 1. **Seen values.** The bridge keeps a per-task set of secret values from the task's tool results,
    and exact-matches them out of the answer in both plain and base64 form. This catches a secret
    with no shape of its own, such as a value decoded from a Secret and repeated in the answer or
-   in a card's report. The set has two pools:
+   in a card's report. Where a tracked value's run continues to a joiner directly before a line
+   break, the run's tail and the wrapped rest after it, by the shape rules' wrapped-value rule,
+   are replaced with it. This applies to any tracked value, token-shaped or not. The set has two
+   pools:
    - **Secret data.** Every `data` value (the base64 as given, and the decoded value when it is
      text) and every `stringData` value of an object whose kind is `Secret`. It reads JSON at any
      depth, including JSON text inside a result's strings (a terminal result is JSON whose output
@@ -923,7 +926,8 @@ a status message is the bridge's own text. There are two passes:
    after a joiner (`-`, `_` or `.`) at the end of the line (spaces or tabs may follow it), across
    any number of lines
    (`scrubWrappedTokens`). Each further line must be one run alone on its line, and the last may
-   end at its line's end or a closing bracket. The limit: a value folded at a fixed width, such as
+   end at its line's end or a closing bracket. The seen-values pass reads a rest after a tracked
+   value by the same rule. The limit: a value folded at a fixed width, such as
    base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
    joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
    token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,

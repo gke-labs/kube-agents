@@ -1252,6 +1252,17 @@ class C1IsolationIsStructural(unittest.TestCase):
     _REPORT_STORE_PORT_NAME = "report-store"
 
     @staticmethod
+    def _isolates_ingress(policy: dict) -> bool:
+        """Whether a policy governs ingress to the pods it selects.
+
+        A policy with no policyTypes always governs ingress (Kubernetes sets
+        Ingress by default, and Egress only when it has egress rules), so a
+        policy that leaves the field out still admits through its ingress rules.
+        """
+        types = policy["spec"].get("policyTypes")
+        return not types or "Ingress" in types
+
+    @staticmethod
     def _rule_reaches(rule: dict, port: int, port_name: str) -> bool:
         """Whether an ingress rule admits TCP to `port` (or its name) at all.
 
@@ -1351,7 +1362,7 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         isolating = [
             p for p in h.objects_of_kind(documents, "NetworkPolicy")
-            if selects_gateway(p) and "Ingress" in (p["spec"].get("policyTypes") or [])
+            if selects_gateway(p) and self._isolates_ingress(p)
         ]
         self.assertTrue(isolating, "nothing isolates the gateway pod for ingress, so every pod reaches the store")
         reaching = []
@@ -1374,6 +1385,74 @@ class C1IsolationIsStructural(unittest.TestCase):
                 self.assertEqual(
                     peers, [{"podSelector": {"matchLabels": broker_selector}}],
                     "a rule reaching the store's port admits a peer other than the broker's pods",
+                )
+
+    # The agent API door (#4235): agent-api-auth's listener, the port the
+    # agent's Service targets.
+    _AGENT_API_PORT = 8643
+    _AGENT_API_PORT_NAME = "proxy-api"
+
+    def test_C1_only_the_web_console_reaches_the_agent_api_door_by_default(self) -> None:
+        """The agent API port on the gateway pod admits the web console's pods alone.
+
+        The door checks one shared key and proxies every route of the agent
+        API, so on the pod network only the callers that need it should reach
+        it. The web console is the one in-namespace caller the project ships;
+        bench and install scripts come through port-forwards and execs, which
+        no NetworkPolicy governs. A CR names any other client in
+        spec.networkPolicy.agentAPIClients, and no golden does, so on every
+        golden each rule that reaches the port, in every policy isolating the
+        gateway pod for ingress, admits exactly the web console's selector.
+        NetworkPolicies are additive, so one wider rule anywhere is the door
+        open to every pod beside it.
+        """
+        for fixture, documents in h.golden_documents().items():
+            with self.subTest(fixture=fixture):
+                self._assert_only_the_web_console_reaches_the_door(documents)
+
+    def _assert_only_the_web_console_reaches_the_door(self, documents: tuple[dict, ...]) -> None:
+        port, port_name = self._AGENT_API_PORT, self._AGENT_API_PORT_NAME
+        gateways = [
+            d for d in h.objects_of_kind(documents, "Deployment")
+            if any(c["name"] == "agent-api-auth" for c in h.containers_of(d))
+        ]
+        self.assertEqual(len(gateways), 1, "the golden does not render one pod carrying agent-api-auth")
+        gateway = gateways[0]
+        pod_labels = gateway["spec"]["template"]["metadata"]["labels"]
+        # Every port entry on the door's number or carrying its name: a second
+        # name on 8643 would let a rule admitting that name reach the door unseen.
+        declared = [
+            (c["name"], p.get("name"), p.get("containerPort"))
+            for c in h.containers_of(gateway)
+            for p in c.get("ports") or []
+            if p.get("name") == port_name or p.get("containerPort") == port
+        ]
+        self.assertEqual(
+            declared, [("agent-api-auth", port_name, port)], "the agent API port is not agent-api-auth's alone"
+        )
+
+        def selects_gateway(policy: dict) -> bool:
+            chosen = policy["spec"].get("podSelector") or {}
+            self.assertFalse(
+                chosen.get("matchExpressions"),
+                f"{policy['metadata']['name']} uses matchExpressions, which this check does not evaluate",
+            )
+            labels = chosen.get("matchLabels") or {}
+            return labels == {k: pod_labels.get(k) for k in labels}
+
+        reaching = [
+            (policy["metadata"]["name"], rule.get("from"))
+            for policy in h.objects_of_kind(documents, "NetworkPolicy")
+            if selects_gateway(policy) and self._isolates_ingress(policy)
+            for rule in policy["spec"].get("ingress") or []
+            if self._rule_reaches(rule, port, port_name)
+        ]
+        self.assertTrue(reaching, "no rule admits anyone to the agent API, so the web console cannot reach it")
+        for name, peers in reaching:
+            with self.subTest(policy=name):
+                self.assertEqual(
+                    peers, [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "web-console"}}}],
+                    "a rule reaching the agent API port admits a peer other than the web console's pods",
                 )
 
     def test_C1_the_report_store_listener_reads_only_reserved_env(self) -> None:
@@ -4823,6 +4902,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("coordination.k8s.io", "leases"),
         ("kubeagents.x-k8s.io", "agentschedules"),
         ("kubeagents.x-k8s.io", "dispatchjobtemplates"),
+        ("kubeagents.x-k8s.io", "schedulerunners"),
         ("networking.gke.io", "fqdnnetworkpolicies"),
         ("networking.k8s.io", "networkpolicies"),
         ("policy", "poddisruptionbudgets"),

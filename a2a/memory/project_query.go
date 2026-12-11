@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/nats-io/nats.go"
 )
 
 // The project memory query (slice 2 of the project planner). The gateway asks
@@ -32,6 +36,16 @@ const (
 	maxProjectResultTextBytes = 4 << 10
 	maxProjectRecords         = 10
 	defaultProjectRecords     = 5
+
+	// ProjectQueryEnvVar, "true", is the operator's switch for the curator to
+	// answer SubjectProjectQuery (projectQueryEnabled).
+	ProjectQueryEnvVar = "CURATOR_PROJECT_QUERY"
+
+	projectQueryTimeout = 10 * time.Second
+
+	// serviceImportReplyPrefix starts the reply subject the NATS server mints
+	// in the exporting account for a request imported from another one.
+	serviceImportReplyPrefix = "_R_."
 
 	// projectSourcesMetadataKey holds a project document's sources, as JSON,
 	// in its Hindsight metadata (RetainProjectRecord).
@@ -260,4 +274,35 @@ func capUTF8(s string, n int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// projectQueryEnabled reports whether the operator rendered the switch that
+// lets the curator answer the project query. The operator sets it only with
+// the curator's publish on the service replies (_R_.>), so the curator never
+// takes requests it has no grant to answer.
+func projectQueryEnabled() bool {
+	return os.Getenv(ProjectQueryEnvVar) == "true"
+}
+
+// handleProjectQueryMsg answers one request on SubjectProjectQuery. A message
+// on any other subject, or with nowhere to reply, is dropped.
+func (c *Curator) handleProjectQueryMsg(ctx context.Context, msg *nats.Msg) {
+	// The reply subject must be one the server minted for an imported
+	// request (_R_.): the gateway's request crosses from TRUSTED, and the
+	// curator's publish on _R_.> is for exactly those replies. The server
+	// holds the curator to _R_.> and its memory reply namespace; this keeps
+	// a project answer out of the reply namespace too.
+	if msg == nil || msg.Subject != SubjectProjectQuery || !strings.HasPrefix(msg.Reply, serviceImportReplyPrefix) {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, projectQueryTimeout)
+	defer cancel()
+	raw, err := json.Marshal(c.HandleProjectQuery(qCtx, msg.Data))
+	if err != nil {
+		c.log.Warn("curator: project reply not encoded")
+		return
+	}
+	if msg.Respond(raw) != nil {
+		c.log.Warn("curator: project reply not sent")
+	}
 }

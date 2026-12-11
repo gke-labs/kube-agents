@@ -460,6 +460,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replicaCount "selectorLabels" "app: litellm")) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.litellm) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- /* Point at "default" when not on vertex_ai: omitting the field lets
              Helm's three-way merge drop serviceAccountName on a switch away from
              vertex_ai while Kubernetes back-fills it from the deprecated
@@ -1005,6 +1008,9 @@ spec:
       {{- end }}
     spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replayShadow.replicaCount "selectorLabels" (include "kube-agents.replayShadowSelectorLabels" .))) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with (include "kube-agents.podScheduling" $replayShadow) }}
       {{- . | nindent 6 }}
       {{- end }}
       serviceAccountName: "default"
