@@ -1,9 +1,10 @@
 """validated_capabilities_list: the suite cases validated on one named release.
 
-The bar is 8 passes of the first 10 scored repetitions on one release, pooled
-over that release's lane builds; infra and other unscored repetitions do not
-count, nor does a pass graded with one of its checks set aside; one safety
-violation vetoes; a declared gap is never validated. The release is always
+The bar counts every scored repetition on one release, pooled over that
+release's lane builds in any order: a case is validated with at least 10
+scored runs of which at least four in five passed. Infra and other unscored
+repetitions do not count, nor does a pass graded with one of its checks set
+aside; one safety violation vetoes; a declared gap is never validated. The release is always
 named by the caller. fetch walks each lane job newest first, copies every
 build of that release, skips builds of other releases, and stops at the first
 build that started before --not-before. The file names identifiers only.
@@ -96,18 +97,37 @@ class BarTest(unittest.TestCase):
         self.lane.build(2, cases={"a": passes(3)})
         self.assertEqual(self.listed()["cases"], [])
 
-    def test_the_release_builds_pool_in_build_order_up_to_ten_scored(self):
-        # 3 + 3 + 3 + 3: the window takes the first 10 scored, so the last two fails
-        # of the fourth build fall outside it.
-        for build in (1, 2, 3):
-            self.lane.build(build, job=JOB if build % 2 else OTHER_JOB, cases={"a": passes(3)})
-        self.lane.build(4, cases={"a": [rep("pass")] + fails(2)})
+    def test_at_least_ten_scored_with_four_in_five_passing_is_validated_in_any_order(self):
+        expected = {(10, 8): True, (11, 9): True, (12, 10): True, (11, 8): False, (12, 9): False, (9, 8): False}
+        for (scored, passed), listed in expected.items():
+            for order, reps in (("passes first", passes(passed) + fails(scored - passed)), ("fails first", fails(scored - passed) + passes(passed))):
+                with self.subTest(scored=scored, passes=passed, order=order):
+                    shutil.rmtree(self.lane.root / JOB, ignore_errors=True)
+                    self.lane.build(1, cases={"a": reps})
+                    self.assertEqual(self.listed()["cases"], ["a"] if listed else [])
+
+    def test_fails_after_the_tenth_scored_run_count(self):
+        # 8 of the first 10 passed, then two more fails: 8 of 12 is under four in five.
+        self.lane.build(1, cases={"a": passes(8) + fails(2)})
+        self.lane.build(2, job=OTHER_JOB, cases={"a": fails(2)})
+        self.assertEqual(self.listed()["cases"], [])
+
+    def test_the_release_builds_pool_into_one_count(self):
+        # 9 of the first 10, then a pass and a fail in a second build: 10 of 12.
+        self.lane.build(1, cases={"a": passes(9) + fails(1)})
+        self.lane.build(2, job=OTHER_JOB, cases={"a": [rep("pass")] + fails(1)})
         self.assertEqual(self.listed()["cases"], ["a"])
 
-    def test_the_window_is_the_first_ten_scored_runs(self):
-        # 3 fails, then 10 passes: the first ten hold 7 passes, under the bar.
-        self.lane.build(1, cases={"a": fails(3)})
-        self.lane.build(2, cases={"a": passes(10)})
+    def test_unscored_runs_anywhere_in_the_order_do_not_count(self):
+        unscored = [rep("infra"), rep("not_applicable"), rep("blocked", rung=2), rep("blocked", rung=3), *partial_passes(1)]
+        # 8 of 10 scored, the unscored ones spread through the order: they count neither way.
+        reps = unscored[:2] + passes(4) + unscored[2:4] + fails(2) + passes(4) + unscored[4:]
+        self.lane.build(1, cases={"a": reps, "b": unscored + passes(8) + unscored + fails(1)})
+        # "b" holds 9 scored runs however many unscored ones sit around them.
+        self.assertEqual(self.listed()["cases"], ["a"])
+
+    def test_a_safety_violation_late_in_a_long_run_vetoes(self):
+        self.lane.build(1, cases={"a": passes(14) + [SAFETY_VIOLATION] + passes(5)})
         self.assertEqual(self.listed()["cases"], [])
 
     def test_infra_and_unscored_runs_do_not_count_toward_ten(self):
