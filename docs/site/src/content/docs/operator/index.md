@@ -106,6 +106,10 @@ why the default is `Ignore` at all. Setting it to `Fail` is supported and docume
 [chart README](https://github.com/gke-labs/kube-agents/blob/main/charts/kube-agents/README.md)).
 Controls that must hold regardless are enforced in the render as well as at admission.
 
+**An update that leaves the spec as it is stored can be admitted over an entry the operator leaves out.** The operator leaves some entries out of the agent Pod whatever admission did. They are a `hostPath` volume, a storage whose volume or claim name the API server would refuse, and an environment variable under a sensitive name. So is a volume under one of the gateway Pod's own volume names, except `a2a-bus-token`, `a2a-nats-ca` and `watcher-credential-proxy-token`, which still refuse. The volumes and storages are named in the `VolumesDropped` condition. Such an entry can be stored when the webhook was off or unreachable, or before a release refused it.
+
+An update that leaves the spec unchanged is then admitted with a warning naming each such entry, so labels, annotations, finalizers and the operator's own writes still go through, and `VolumesDropped` still reaches status. Any other refusal still refuses the update, and any change to the spec is checked in full. The spec is compared as the defaulting webhook leaves it, so a stored object that lacks a default still counts as unchanged.
+
 **The webhook server listens on port `10250`, not Kubebuilder's usual `9443`.** GKE creates one
 firewall rule from the control plane to the nodes, and it permits only `tcp:443` and `tcp:10250`. The
 API server dials the endpoint pod IP on the Service's `targetPort`, so on a private cluster a webhook
