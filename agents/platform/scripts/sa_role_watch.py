@@ -406,11 +406,14 @@ def read_only_as_mapped(key: str, watch: dict[str, Watched], base_projects: set[
 def chat_account(agent: dict) -> tuple[str, str]:
     """The Google Chat account the broker impersonates and the project it
     lives in, when Chat is switched on and in a project of its own (the CR
-    carries the account only then); ("", "") otherwise."""
+    carries the account only then); ("", "") otherwise, and for an account
+    that doesn't match ACCOUNT_EMAIL_PATTERN, which is neither checked nor
+    named in chat."""
     chat = ((agent.get("spec") or {}).get("integration") or {}).get("googleChat") or {}
-    if not chat.get("enabled") or not chat.get("serviceAccountEmail"):
+    email = str(chat.get("serviceAccountEmail") or "").strip()
+    if not chat.get("enabled") or not email or not ACCOUNT_EMAIL_PATTERN.match(email):
         return "", ""
-    return str(chat["serviceAccountEmail"]).strip(), str(chat.get("projectId") or "").strip()
+    return email, str(chat.get("projectId") or "").strip()
 
 
 def read_other_identities(ns: str, agent: dict, agent_account: str, management: str) -> dict[str, Watched]:

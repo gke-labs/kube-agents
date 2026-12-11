@@ -651,6 +651,14 @@ class EveryAgentIdentity(WatchTest):
         lines = self.tick(FakeSandbox(agents=agents, policies={MANAGEMENT: read_only_policy(), "chat-proj": {"bindings": []}}))
         self.assertFalse(any("Google Chat account" in line for line in lines), lines)
 
+    def test_a_chat_account_that_is_not_an_email_is_neither_checked_nor_named(self):
+        # The CRD takes any string there; a backtick would leave the note's code span.
+        bad = "chat`\nbot@example.iam.gserviceaccount.com"
+        agents = [platform_agent(chat={"enabled": True, "projectId": "chat-proj", "serviceAccountEmail": bad})]
+        lines = self.tick(FakeSandbox(agents=agents, policies={MANAGEMENT: read_only_policy()}))
+        self.assertFalse(any("Google Chat account" in line or "chat`" in line for line in lines), lines)
+        self.assertEqual(("", ""), sa_role_watch.chat_account(agents[0]))
+
     def test_a_switched_off_chat_account_is_not_checked(self):
         mgmt = read_only_policy()
         mgmt["bindings"].append(binding("roles/pubsub.admin", CHAT_GSA))
