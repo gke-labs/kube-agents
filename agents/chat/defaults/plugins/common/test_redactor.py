@@ -1012,14 +1012,18 @@ class TestValueGluedToTheNextKey(unittest.TestCase):
         # hide that key's value: the value is masked whole instead, as on main,
         # and the later pair keeps its own mask.
         v3 = "laterSYNTHvalue3"
-        for text in (
-            f"secret-key: {self.V1}apikey='{self.V2} | x Token='{v3}' end",
-            f'{{"a": "b", "c": "{self.V1}apikey=\'{self.V2}\', d access_key": {v3}"}}',
+        # The first value sits under a credential key in the first text; under
+        # `"c"` it is no credential to any rule, on main too, so only the later
+        # pair counts there.
+        for text, first_under_a_key in (
+            (f"secret-key: {self.V1}apikey='{self.V2} | x Token='{v3}' end", True),
+            (f'{{"a": "b", "c": "{self.V1}apikey=\'{self.V2}\', d access_key": {v3}"}}', False),
         ):
             with self.subTest(text=text[:30]):
                 out = AuditRedactor.redact_text(text)
                 self.assertNotIn(v3, out)
-                self.assertNotIn(self.V1, out)
+                if first_under_a_key:
+                    self.assertNotIn(self.V1, out)
 
     def test_the_first_part_is_masked_whenever_the_whole_value_was(self):
         # Alone, `none` is no credential; the whole value was one, so it stays masked.
