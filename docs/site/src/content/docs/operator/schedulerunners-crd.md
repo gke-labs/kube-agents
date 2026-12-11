@@ -1,0 +1,27 @@
+---
+title: ScheduleRunners CRD
+description: The operator's list of the gateways that may run a person's schedule now, one per namespace.
+sidebar:
+  order: 14
+---
+
+A `ScheduleRunners` object lists the A2A gateways that may run a person's AgentSchedule now in its namespace. The operator writes one in each namespace that holds a PlatformAgent, named `kube-agents-schedule-runners`, and keeps it current as agents arrive and leave:
+
+```yaml
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: ScheduleRunners
+metadata:
+  name: kube-agents-schedule-runners
+  namespace: kubeagents-system
+spec:
+  usernames:
+    - system:serviceaccount:kubeagents-system:platform-agent-gateway-agent
+```
+
+**Nothing reads it yet.** In the next release, the AgentSchedule creator admission policy takes it as its param. A schedule that names a creator runs at the creator's tier, so today only the operator and a cluster admin may ask it to run now. With the param, the gateway it lists may too, by a change to the run-now annotation alone, which is how a person's run from chat reaches the schedule.
+
+## Who may write one
+
+Only the operator. Its ClusterRole grants the kind, and no aggregated role does, so a namespace's admin can't list another identity. The operator puts back any other edit on its next pass. It owns the object through an owner reference to each PlatformAgent in the namespace, so the object goes when the last of them does.
+
+[ScheduleRunners fields](/kube-agents/operator/schedulerunners-fields/) lists the field and its limits.

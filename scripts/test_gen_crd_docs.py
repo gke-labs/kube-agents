@@ -41,6 +41,7 @@ CRD_FILES = {
     "Tier": CRD_DIR / "kubeagents.x-k8s.io_tiers.yaml",
     "AgentSchedule": CRD_DIR / "kubeagents.x-k8s.io_agentschedules.yaml",
     "TeamBinding": CRD_DIR / "kubeagents.x-k8s.io_teambindings.yaml",
+    "ScheduleRunners": CRD_DIR / "kubeagents.x-k8s.io_schedulerunners.yaml",
 }
 
 FIXTURE = textwrap.dedent(
