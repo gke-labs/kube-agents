@@ -347,8 +347,9 @@ func TestALateAnswerToAnEarlierAskIsUsed(t *testing.T) {
 
 // dropOnceProxy sits in front of upstreamURL and drops the client connection
 // the first time the client sends a chunk containing marker, holding back any
-// server response on that connection.
-func dropOnceProxy(t *testing.T, upstreamURL string, marker []byte) (string, *atomic.Int64) {
+// server response on that connection and invoking onDrop (if non-nil) once the
+// sockets are closed.
+func dropOnceProxy(t *testing.T, upstreamURL string, marker []byte, onDrop ...func()) (string, *atomic.Int64) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -404,6 +405,11 @@ func dropOnceProxy(t *testing.T, upstreamURL string, marker []byte) (string, *at
 							hold.Store(true)
 							cl.Close()
 							up.Close()
+							for _, fn := range onDrop {
+								if fn != nil {
+									fn()
+								}
+							}
 							return
 						}
 						_, _ = up.Write(chunk)
@@ -516,8 +522,8 @@ func TestKVStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *test
 	if dropped.Load() != 1 {
 		t.Fatalf("the proxy dropped %d KV get requests, want 1", dropped.Load())
 	}
-	if elapsed >= storeGetTimeout {
-		t.Fatalf("GetRevision took %s across a mid-request drop, want under storeGetTimeout (%s)", elapsed, storeGetTimeout)
+	if elapsed >= storeGetAttemptTimeout {
+		t.Fatalf("GetRevision took %s across a mid-request drop, want under storeGetAttemptTimeout (%s)", elapsed, storeGetAttemptTimeout)
 	}
 
 	// Deterministic local key-validation errors return ErrNotFound immediately
@@ -532,11 +538,46 @@ func TestKVStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *test
 		t.Fatalf("GetRevision on an invalid key took %s, want immediate return under %s", invalidElapsed, promptly+slack)
 	}
 
-	// A permanently closed connection will not reconnect, so GetRevision fails
-	// fast without waiting out storeGetAttemptTimeout.
-	storeNC.Close()
+	// When the connection closes permanently while a GetRevision request is in
+	// flight, watchConnDrop aborts the attempt and GetRevision returns
+	// ErrConnectionClosed without waiting out storeGetAttemptTimeout.
+	var closeOnDropNC atomic.Pointer[nats.Conn]
+	closeProxyURL, closeDropped := dropOnceProxy(t, srv.ClientURL(), []byte(".GET."+Stream), func() {
+		if nc := closeOnDropNC.Load(); nc != nil {
+			nc.Close()
+		}
+	})
+	closingNC, err := nats.Connect(closeProxyURL, nats.ReconnectWait(50*time.Millisecond), nats.ReconnectJitter(0, 0), nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatalf("closing store connect: %v", err)
+	}
+	t.Cleanup(closingNC.Close)
+	closeOnDropNC.Store(closingNC)
+	closingJS, err := jetstream.New(closingNC)
+	if err != nil {
+		t.Fatalf("closing store jetstream: %v", err)
+	}
+	closingStore, err := NewStore(ctx, closingJS)
+	if err != nil {
+		t.Fatalf("closing NewStore: %v", err)
+	}
+
+	midCloseStart := time.Now()
+	_, err = closingStore.GetRevision(ctx, ref.Key, ref.Revision)
+	midCloseElapsed := time.Since(midCloseStart)
+	if !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatalf("GetRevision across a mid-request close returned %v, want ErrConnectionClosed", err)
+	}
+	if closeDropped.Load() != 1 {
+		t.Fatalf("the close proxy dropped %d KV get requests, want 1", closeDropped.Load())
+	}
+	if midCloseElapsed >= storeGetAttemptTimeout {
+		t.Fatalf("GetRevision across a mid-request close took %s, want under storeGetAttemptTimeout (%s)", midCloseElapsed, storeGetAttemptTimeout)
+	}
+
+	// An already-closed connection also fails immediately without retrying.
 	closedStart := time.Now()
-	_, err = store.GetRevision(ctx, ref.Key, ref.Revision)
+	_, err = closingStore.GetRevision(ctx, ref.Key, ref.Revision)
 	closedElapsed := time.Since(closedStart)
 	if !errors.Is(err, nats.ErrConnectionClosed) {
 		t.Fatalf("GetRevision on a closed connection returned %v, want ErrConnectionClosed", err)

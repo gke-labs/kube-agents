@@ -77,8 +77,8 @@ func (s kvStore) GetRevision(ctx context.Context, key string, revision uint64) (
 	ctx, cancel := context.WithTimeout(ctx, storeGetTimeout)
 	defer cancel()
 	backoff := reachBackoffInitial
-	for attempt := 1; ; attempt++ {
-		e, err := s.getRevisionAttempt(ctx, key, revision, attempt > 1)
+	for {
+		e, err := s.getRevisionAttempt(ctx, key, revision)
 		switch {
 		case err == nil:
 			return e.Value(), nil
@@ -100,11 +100,11 @@ func (s kvStore) GetRevision(ctx context.Context, key string, revision uint64) (
 	}
 }
 
-func (s kvStore) getRevisionAttempt(ctx context.Context, key string, revision uint64, waitConnected bool) (jetstream.KeyValueEntry, error) {
+func (s kvStore) getRevisionAttempt(ctx context.Context, key string, revision uint64) (jetstream.KeyValueEntry, error) {
 	if s.nc != nil && s.nc.IsClosed() {
 		return nil, nats.ErrConnectionClosed
 	}
-	if waitConnected && s.nc != nil && !s.nc.IsConnected() {
+	if s.nc != nil && !s.nc.IsConnected() {
 		tick := time.NewTicker(askConnPoll)
 		defer tick.Stop()
 		for !s.nc.IsConnected() {
@@ -120,32 +120,8 @@ func (s kvStore) getRevisionAttempt(ctx context.Context, key string, revision ui
 	}
 	attemptCtx, cancelAttempt := context.WithTimeout(ctx, storeGetAttemptTimeout)
 	defer cancelAttempt()
-	var dropped atomic.Bool
-	if s.nc != nil {
-		reconnects := s.nc.Stats().Reconnects
-		watched := make(chan struct{})
-		go func() {
-			defer close(watched)
-			tick := time.NewTicker(askConnPoll)
-			defer tick.Stop()
-			for {
-				select {
-				case <-attemptCtx.Done():
-					return
-				case <-tick.C:
-					if !s.nc.IsConnected() || s.nc.Stats().Reconnects != reconnects {
-						dropped.Store(true)
-						cancelAttempt()
-						return
-					}
-				}
-			}
-		}()
-		defer func() {
-			cancelAttempt()
-			<-watched
-		}()
-	}
+	stopWatch, dropped := watchConnDrop(attemptCtx, s.nc, cancelAttempt)
+	defer stopWatch()
 	e, err := s.kv.GetRevision(attemptCtx, key, revision)
 	if err != nil && dropped.Load() {
 		if s.nc != nil && s.nc.IsClosed() {
@@ -154,6 +130,38 @@ func (s kvStore) getRevisionAttempt(ctx context.Context, key string, revision ui
 		return nil, errStoreConnDropped
 	}
 	return e, err
+}
+
+// watchConnDrop polls nc at askConnPoll while ctx is live and calls cancel as
+// soon as nc disconnects or its reconnect counter advances.
+func watchConnDrop(ctx context.Context, nc *nats.Conn, cancel context.CancelFunc) (func(), *atomic.Bool) {
+	var dropped atomic.Bool
+	if nc == nil {
+		return cancel, &dropped
+	}
+	reconnects := nc.Stats().Reconnects
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		tick := time.NewTicker(askConnPoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if !nc.IsConnected() || nc.Stats().Reconnects != reconnects {
+					dropped.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-watched
+	}, &dropped
 }
 
 func isTransientStoreErr(err error) bool {
