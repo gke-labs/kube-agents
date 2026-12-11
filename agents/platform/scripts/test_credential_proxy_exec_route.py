@@ -1016,6 +1016,256 @@ class ExecResponseRedactionTest(unittest.TestCase):
         response, redacted = credential_proxy.exec_response(self.result(stdout=text), credential_proxy.CALLER_ROLE_SESSION)
         self.assertEqual((text, 0), (response["stdout"], redacted))
 
+    # The encodings of the test text with NUL characters.
+    NUL_ENCODINGS = ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be")
+    STREAMS = ("stdout", "stderr")
+    REDACTED_ROLES = (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION)
+
+    @staticmethod
+    def as_captured(text, encoding):
+        """`text` in `encoding`, as the executor hands a command's bytes on (`_bounded_text`)."""
+        raw = text.encode(encoding)
+        captured, cut = credential_proxy._bounded_text(raw, len(raw) * 4)
+        assert not cut
+        return captured
+
+    @staticmethod
+    def note(stream):
+        return credential_proxy.EXEC_OUTPUT_WITHHELD.format(stream=stream)
+
+    def test_a_stream_with_nul_characters_and_a_shape_under_them_is_the_note(self):
+        text = f"data:\n  token: {_REDACT_GITHUB_TOKEN}\n  region: us-central1\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                other = next(name for name in self.STREAMS if name != stream)
+                for encoding in self.NUL_ENCODINGS:
+                    with self.subTest(role=role, stream=stream, encoding=encoding):
+                        captured = self.as_captured(text, encoding)
+                        self.assertIn(credential_proxy.EXEC_OUTPUT_NUL, captured)
+                        result = self.result(**{stream: captured, other: "ok\n"})
+                        response, redacted = credential_proxy.exec_response(result, role)
+                        self.assertEqual((self.note(stream), "ok\n", 1), (response[stream], response[other], redacted))
+
+    def test_the_same_text_in_utf8_is_redacted_in_place(self):
+        text = f"data:\n  token: {_REDACT_GITHUB_TOKEN}\n  region: us-central1\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                with self.subTest(role=role, stream=stream):
+                    result = self.result(**{stream: self.as_captured(text, "utf-8")})
+                    response, redacted = credential_proxy.exec_response(result, role)
+                    self.assertEqual(("data:\n  token: [REDACTED]\n  region: us-central1\n", 1), (response[stream], redacted))
+
+    def test_a_stream_with_nul_characters_and_no_shape_under_them_is_as_it_came(self):
+        binary = credential_proxy._bounded_text(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00>\x00", 64)[0]
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for name, captured in (
+                    ("binary output", binary),
+                    ("UTF-16 text", self.as_captured("pod web-0 started\nready 1/1\n", "utf-16")),
+                    ("UTF-32 text", self.as_captured("pod web-0 started\n", "utf-32-be")),
+                ):
+                    with self.subTest(role=role, stream=stream, output=name):
+                        self.assertIn(credential_proxy.EXEC_OUTPUT_NUL, captured)
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: captured}), role)
+                        self.assertEqual((captured, 0), (response[stream], redacted))
+
+    def test_a_stream_with_a_nul_character_and_a_shape_in_the_text_as_it_is_is_the_note(self):
+        # For this text the copy without the NUL characters holds the shape
+        # too, so the stream is the note and not the text with the shape replaced.
+        text = "\x00\x00\x00\x01header\ntoken: " + _REDACT_GITHUB_TOKEN + "\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                with self.subTest(role=role, stream=stream):
+                    response, redacted = credential_proxy.exec_response(self.result(**{stream: text}), role)
+                    self.assertEqual((self.note(stream), 1), (response[stream], redacted))
+
+    def test_a_shape_that_shows_with_the_nul_characters_alone_is_redacted_in_place(self):
+        # NUL characters as separators around a shape that starts and ends on
+        # a word boundary: the text as it is holds the shape, and the copy,
+        # where the words run on to it, holds none. The stream keeps the read
+        # of the text as it is.
+        text = "id\x00" + "AKIA" + "ABCDEFGHIJKLMNOP" + "\x00next\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                with self.subTest(role=role, stream=stream):
+                    response, redacted = credential_proxy.exec_response(self.result(**{stream: text}), role)
+                    self.assertEqual(("id\x00[REDACTED]\x00next\n", 1), (response[stream], redacted))
+
+    # The two escapes of a NUL character that the reply reads, by the form of the test text.
+    NUL_ESCAPES = {"json": "\\u0000", "yaml": "\\0"}
+    ESCAPED_ENCODINGS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+
+    @classmethod
+    def as_printed(cls, value, printer):
+        """`value` in a JSON object or in a YAML double-quoted scalar, with each NUL character as its escape."""
+        if printer == "json":
+            return json.dumps({"data": {"app": value}}, indent=4) + "\n"
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return 'data:\n  app: "' + escaped.replace(credential_proxy.EXEC_OUTPUT_NUL, cls.NUL_ESCAPES["yaml"]) + '"\n'
+
+    def test_a_stream_with_escaped_nul_characters_and_a_shape_under_them_is_the_note(self):
+        text = f"token: {_REDACT_GITHUB_TOKEN}\n"
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for printer in self.NUL_ESCAPES:
+                    for encoding in self.ESCAPED_ENCODINGS:
+                        with self.subTest(role=role, stream=stream, printer=printer, encoding=encoding):
+                            printed = self.as_printed(self.as_captured(text, encoding), printer)
+                            self.assertNotIn(credential_proxy.EXEC_OUTPUT_NUL, printed)
+                            self.assertIn(self.NUL_ESCAPES[printer], printed)
+                            response, redacted = credential_proxy.exec_response(self.result(**{stream: printed}), role)
+                            self.assertEqual((self.note(stream), 1), (response[stream], redacted))
+
+    def test_a_stream_with_escaped_nul_characters_and_no_shape_under_them_is_as_it_came(self):
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for printer in self.NUL_ESCAPES:
+                    with self.subTest(role=role, stream=stream, printer=printer):
+                        printed = self.as_printed(self.as_captured("pod web-0 started\nready 1/1\n", "utf-16-le"), printer)
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: printed}), role)
+                        self.assertEqual((printed, 0), (response[stream], redacted))
+
+    def test_a_printed_value_in_utf8_is_redacted_in_place(self):
+        for printer in self.NUL_ESCAPES:
+            with self.subTest(printer=printer):
+                printed = self.as_printed(f"token: {_REDACT_GITHUB_TOKEN}\n", printer)
+                response, redacted = credential_proxy.exec_response(
+                    self.result(stdout=printed), credential_proxy.CALLER_ROLE_PROFILE
+                )
+                self.assertEqual((printed.replace(_REDACT_GITHUB_TOKEN, "[REDACTED]"), 1), (response["stdout"], redacted))
+
+    # The column after which the folded test text takes a line break at a space.
+    FOLD_COLUMN = 80
+    FOLD_INDENT = "    "
+
+    @classmethod
+    def as_folded_yaml(cls, value):
+        """`value` in a YAML double-quoted scalar with the escape `\\0`, and a line break with an indent in the place of a space of a long line."""
+        escape = cls.NUL_ESCAPES["yaml"]
+        lines, line = [], 'app: "'
+        for char in value:
+            if char == " " and len(line) > cls.FOLD_COLUMN:
+                lines.append(line)
+                line = cls.FOLD_INDENT
+            elif char == credential_proxy.EXEC_OUTPUT_NUL:
+                line += escape
+            else:
+                line += {"\n": "\\n", '"': '\\"', "\\": "\\\\"}.get(char, char)
+        return "data:\n  " + "\n".join([*lines, line]) + '"\n'
+
+    def test_a_line_break_in_the_place_of_a_space_before_the_escape_counts_as_the_space(self):
+        key_block = (
+            "tls.key: -----BEGIN PRIVATE KEY-----\n" + "MIIEsyntheticKeyBody0123\n" * 3 + "-----END PRIVATE KEY-----\n"
+        )
+        words = "the first words of a long line of plain text with spaces in it, then the value token: "
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for encoding in self.ESCAPED_ENCODINGS:
+                    for name, text in (("a key block", key_block), ("a token", words + _REDACT_GITHUB_TOKEN + "\n")):
+                        with self.subTest(role=role, stream=stream, encoding=encoding, shape=name):
+                            folded = self.as_folded_yaml(self.as_captured(text, encoding))
+                            self.assertIn("\n" + self.FOLD_INDENT + self.NUL_ESCAPES["yaml"], folded)
+                            response, redacted = credential_proxy.exec_response(self.result(**{stream: folded}), role)
+                            self.assertEqual((self.note(stream), 1), (response[stream], redacted))
+                    with self.subTest(role=role, stream=stream, encoding=encoding, shape="none"):
+                        folded = self.as_folded_yaml(self.as_captured(words + "and more words after them\n", encoding))
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: folded}), role)
+                        self.assertEqual((folded, 0), (response[stream], redacted))
+
+    def test_a_plain_stream_with_a_shape_and_a_nul_escape_in_its_text_is_the_note(self):
+        # One of the two escapes as plain characters of the text is a form of
+        # a NUL character, so the stream with a shape is the note, whole.
+        for role in self.REDACTED_ROLES:
+            for stream in self.STREAMS:
+                for printer, escape in self.NUL_ESCAPES.items():
+                    with self.subTest(role=role, stream=stream, escape=printer):
+                        text = f'separator: "{escape}"\ntoken: {_REDACT_GITHUB_TOKEN}\n'
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: text}), role)
+                        self.assertEqual((self.note(stream), 1), (response[stream], redacted))
+                        plain = f'separator: "{escape}"\nregion: us-central1\n'
+                        response, redacted = credential_proxy.exec_response(self.result(**{stream: plain}), role)
+                        self.assertEqual((plain, 0), (response[stream], redacted))
+
+    def test_a_cut_at_or_inside_an_escaped_nul_character_is_read_across_the_cut(self):
+        # The cut can fall after an escape, inside one, or before it; the copy
+        # ends where the command's text does, so a shape cut short shows there.
+        value = self.as_captured("value: " + _REDACT_GITHUB_TOKEN[:12], "utf-16-le")
+        for role in self.REDACTED_ROLES:
+            for printer, escape in self.NUL_ESCAPES.items():
+                whole = 'app: "' + value.replace(credential_proxy.EXEC_OUTPUT_NUL, escape)
+                self.assertTrue(whole.endswith(escape))
+                for dropped in range(len(escape) + 1):
+                    cut = whole[: len(whole) - dropped]
+                    with self.subTest(role=role, printer=printer, ends=cut[-len(escape) - 1:]):
+                        result = self.result(stdout=cut, truncated=True, stdout_truncated=True)
+                        response, redacted = credential_proxy.exec_response(result, role)
+                        self.assertEqual((self.note("stdout"), 1), (response["stdout"], redacted))
+                        # The same text with no cut is no shape: it passes as it came.
+                        response, redacted = credential_proxy.exec_response(self.result(stdout=cut), role)
+                        self.assertEqual((cut, 0), (response["stdout"], redacted))
+
+    def test_a_cut_stdout_with_nul_characters_is_read_across_the_cut(self):
+        # The cut is carried to its place in the copy: a shape the cap or a
+        # timeout cut short, and a private key with no END line, show there.
+        short = self.as_captured("value: " + _REDACT_GITHUB_TOKEN[:12], "utf-16-le")
+        key = self.as_captured("tls.key: -----BEGIN PRIVATE KEY-----\n" + "MIIEsyntheticCutKeyBody0123\n" * 40, "utf-32-le")
+        for role in self.REDACTED_ROLES:
+            for name, result in (
+                ("the cap", self.result(stdout=short, truncated=True, stdout_truncated=True)),
+                ("the cap, at an odd byte", self.result(stdout=short[:-1], truncated=True, stdout_truncated=True)),
+                ("a timeout", self.result(exit_code=124, stdout=short, timed_out=True)),
+                ("an explicit offset", self.result(exit_code=124, stdout=short, timed_out=True, stdout_cut_at=len(short))),
+                ("a private key", self.result(stdout=key, truncated=True, stdout_truncated=True)),
+            ):
+                with self.subTest(role=role, cut=name):
+                    response, redacted = credential_proxy.exec_response(result, role)
+                    self.assertEqual((self.note("stdout"), 1), (response["stdout"], redacted))
+        # The same text with no cut is no shape: it passes as it came.
+        response, redacted = credential_proxy.exec_response(self.result(stdout=short), credential_proxy.CALLER_ROLE_PROFILE)
+        self.assertEqual((short, 0), (response["stdout"], redacted))
+
+    def test_a_cut_stderr_with_nul_characters_is_the_note_with_the_brokers_note(self):
+        # The note stands for the command's output; the broker's own note
+        # after the cut stays behind it.
+        cut = self.as_captured("error from server: " + _REDACT_GITHUB_TOKEN[:15], "utf-16-be")
+        broker_note = "\n[credential-proxy] kubectl command timed out after 5s (ambient cluster target)\n"
+        result = self.result(exit_code=124, stderr=cut + broker_note, truncated=True, stderr_cut_at=len(cut), timed_out=True)
+        for role in self.REDACTED_ROLES:
+            with self.subTest(role=role):
+                response, redacted = credential_proxy.exec_response(result, role)
+                self.assertEqual(self.note("stderr") + broker_note, response["stderr"])
+                self.assertEqual((1, 124, True), (redacted, response["exitCode"], response["timedOut"]))
+
+    def test_both_streams_can_be_the_note_and_the_count_is_their_sum(self):
+        stdout = self.as_captured(f"a: {_REDACT_GITHUB_TOKEN}\nb: {_REDACT_GITHUB_TOKEN}\n", "utf-16-le")
+        stderr = self.as_captured(f"error: token {_REDACT_GITHUB_TOKEN} rejected\n", "utf-32-le")
+        response, redacted = credential_proxy.exec_response(
+            self.result(stdout=stdout, stderr=stderr), credential_proxy.CALLER_ROLE_PROFILE
+        )
+        self.assertEqual((self.note("stdout"), self.note("stderr"), 3), (response["stdout"], response["stderr"], redacted))
+
+    def test_the_other_fields_of_the_reply_stand_beside_the_note(self):
+        captured = self.as_captured("token: " + _REDACT_GITHUB_TOKEN + "\n", "utf-16-le")
+        fields = dict(
+            exit_code=3, duration_ms=7, truncated=True, stdout_truncated=True,
+            stdout_bytes=len(captured), output_limit=len(captured),
+        )
+        response, _ = credential_proxy.exec_response(self.result(stdout=captured, **fields), credential_proxy.CALLER_ROLE_SESSION)
+        plain, _ = credential_proxy.exec_response(self.result(stdout="ok", **fields), credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual(self.note("stdout"), response["stdout"])
+        self.assertEqual({**plain, "stdout": response["stdout"]}, response)
+        self.assertEqual((3, len(captured), True, True), (
+            response["exitCode"], response["bytesWritten"], response["truncated"], response["stdoutTruncated"],
+        ))
+
+    def test_a_role_outside_the_set_gets_a_stream_with_nul_characters_as_it_came(self):
+        captured = self.as_captured("token: " + _REDACT_GITHUB_TOKEN + "\n", "utf-16")
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SCOPE):
+            for stream in self.STREAMS:
+                with self.subTest(role=role, stream=stream):
+                    response, redacted = credential_proxy.exec_response(self.result(**{stream: captured}), role)
+                    self.assertEqual((captured, 0), (response[stream], redacted))
+
     def test_the_reply_keys_are_the_same_for_every_role(self):
         result = self.result(stdout="ok", kubeconfig="apiVersion: v1\n")
         keys = {

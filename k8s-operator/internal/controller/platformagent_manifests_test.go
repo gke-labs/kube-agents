@@ -996,8 +996,8 @@ func TestBuildDeployment(t *testing.T) {
 	if fbContainer.Name != "fluent-bit" {
 		t.Errorf("expected container name fluent-bit, got %s", fbContainer.Name)
 	}
-	if fbContainer.Image != "fluent/fluent-bit:5.2.1" {
-		t.Errorf("expected fluent-bit image fluent/fluent-bit:5.2.1, got %s", fbContainer.Image)
+	if fbContainer.Image != "fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d" {
+		t.Errorf("expected fluent-bit image fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d, got %s", fbContainer.Image)
 	}
 	if fbContainer.SecurityContext == nil || fbContainer.SecurityContext.ReadOnlyRootFilesystem == nil || !*fbContainer.SecurityContext.ReadOnlyRootFilesystem {
 		t.Errorf("expected SecurityContext.ReadOnlyRootFilesystem true on fluent-bit container")
@@ -2255,7 +2255,7 @@ func TestImageEnvOverrides(t *testing.T) {
 }
 
 func TestFluentBitImageEnvOverride(t *testing.T) {
-	if got := fluentBitImage(); got != "fluent/fluent-bit:5.2.1" {
+	if got := fluentBitImage(); got != "fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d" {
 		t.Fatalf("unexpected default fluent-bit image: %s", got)
 	}
 	t.Setenv("FLUENT_BIT_IMAGE", "registry.corp/mirror/fluent-bit:5.2.1")
@@ -4551,7 +4551,7 @@ func TestRWOStoragePerReplica(t *testing.T) {
 		t.Errorf("expected 1 standalone PVC on the capped Deployment, got %d", len(pvcs))
 	}
 
-	vols := buildCustomStorageVolumes(agent)
+	vols := buildCustomStorageVolumes(agent, noPluginVolumes)
 	if len(vols) != 1 {
 		t.Errorf("expected 1 custom storage volume in the capped pod spec, got %d", len(vols))
 	}

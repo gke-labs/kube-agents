@@ -32,8 +32,11 @@ A line belongs to a run by `join`: the one run its own cards name
 repetition its `eval_run` tag names exactly, when its cards name no other run
 (Attribution.disagrees); else the run its conversation's other lines name,
 when they name exactly one. A line none of these name (an untagged auxiliary call,
-a retried attempt's tag) counts toward no run. lane_report.py counts its lane
-runs with the same join, without the tag.
+a retried attempt's tag) counts toward no run. A line with no `ts`, or one
+that is not a finite number, joins no conversation, since conversations are
+grouped in `ts` order; it still counts toward the run its own cards or tag
+name, and annotate's log says how many there were (`undated_lines`).
+lane_report.py counts its lane runs with the same join, without the tag.
 
 Writing is idempotent: each call replaces the five fields and keeps every
 other field of the record. collect_shadow.py calls `annotate` in its last pass
@@ -47,11 +50,12 @@ grade_case) in each `copy_dirs` directory that holds one.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import analyze_replay
 import publish_cache as P
@@ -82,6 +86,7 @@ STAT_RUNS = "runs"
 STAT_COUNTED = "counted"
 STAT_ABSENT = "absent"
 STAT_WRITTEN = "written"
+STAT_UNDATED = "undated_lines"
 TMP_SUFFIX = ".tmp"
 # The proxy modes whose lines join conversations for the fallback in `join`.
 # lane_report.py groups replay lines only; the run records group a recording
@@ -101,6 +106,8 @@ class Join:
     run_of: Dict[str, Optional[str]]
     per_run: Dict[str, Dict[str, Any]]
     unattributed_tokens: int
+    # Request lines left out of the conversation grouping for want of a numeric `ts`.
+    undated_lines: int = 0
 
 
 def segments(keep_dir: str) -> List[str]:
@@ -119,10 +126,26 @@ def line_run(attribution: RA.Attribution, line: RA.Line, by_tag: bool) -> Option
     return tagged
 
 
-def load_lines(paths: Iterable[str], modes: Iterable[str]) -> List[analyze_replay.Line]:
-    """analyze_replay.load's request lines, for every mode in `modes` rather than replay alone."""
+def dated(entry: Dict[str, Any]) -> bool:
+    """Whether a proxy line's `ts` is a finite number, which the conversation grouping orders by."""
+    ts = entry.get(F.TS)
+    if isinstance(ts, bool):
+        return False
+    try:
+        return math.isfinite(float(ts))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def load_lines(paths: Iterable[str], modes: Iterable[str]) -> Tuple[List[analyze_replay.Line], int]:
+    """analyze_replay.load's request lines, for every mode in `modes` rather than replay alone.
+
+    Returns them in `ts` order, and how many request lines of those modes were
+    left out for want of a numeric `ts`.
+    """
     wanted = set(modes)
     lines = []
+    undated = 0
     for path in paths:
         with open(path, encoding=TEXT_ENCODING) as handle:
             for raw in handle:
@@ -132,9 +155,12 @@ def load_lines(paths: Iterable[str], modes: Iterable[str]) -> List[analyze_repla
                     continue
                 if (isinstance(entry, dict) and entry.get(F.EVENT) == F.REQUEST_EVENT
                         and entry.get(F.MODE) in wanted):
+                    if not dated(entry):
+                        undated += 1
+                        continue
                     lines.append(analyze_replay.Line.from_entry(entry))
     lines.sort(key=lambda line: line.ts)
-    return lines
+    return lines, undated
 
 
 def join(keep_dir: str, runs: List[RA.Run], by_tag: bool = False, modes: Iterable[str] = LANE_MODES) -> Join:
@@ -149,7 +175,7 @@ def join(keep_dir: str, runs: List[RA.Run], by_tag: bool = False, modes: Iterabl
     # lines name (a front door's opening names no card; its continuation does).
     # These are counts for the report, never a decision to publish anything.
     own = {line.request_id: line_run(attribution, line, by_tag) for line in logs.lines}
-    lines = load_lines(paths, modes)
+    lines, undated = load_lines(paths, modes)
     convs = analyze_replay.conversations([l for l in lines if not l.lost])
     run_of: Dict[str, Optional[str]] = dict(own)
     for conv in convs:
@@ -173,7 +199,7 @@ def join(keep_dir: str, runs: List[RA.Run], by_tag: bool = False, modes: Iterabl
             row[ROW_SERVED_TOKENS] += line.prompt_tokens
             if line.served_from_build:
                 row[ROW_SERVED_FROM].add(line.served_from_build)
-    return Join(logs, convs, run_of, per_run, unattributed_tokens)
+    return Join(logs, convs, run_of, per_run, unattributed_tokens, undated)
 
 
 def run_fields(joined: Join, run: RA.Run) -> Dict[str, Any]:
@@ -246,7 +272,8 @@ def annotate(keep_dir: str, verdicts_dir: str, copy_dirs: Iterable[str] = (),
     copy_dirs = list(copy_dirs)
     runs = RA.load_runs(verdicts_dir)
     joined = None if absent_reason else join(keep_dir, runs, by_tag=True, modes=RECORD_MODES)
-    stats = {STAT_RUNS: len(runs), STAT_COUNTED: 0, STAT_ABSENT: 0, STAT_WRITTEN: 0}
+    stats = {STAT_RUNS: len(runs), STAT_COUNTED: 0, STAT_ABSENT: 0, STAT_WRITTEN: 0,
+             STAT_UNDATED: joined.undated_lines if joined is not None else 0}
     for run in runs:
         fields = {FIELD_ABSENT: absent_reason} if joined is None else run_fields(joined, run)
         stats[STAT_ABSENT if FIELD_ABSENT in fields else STAT_COUNTED] += 1

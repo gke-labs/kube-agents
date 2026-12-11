@@ -290,7 +290,7 @@ def create_minimal_tools_bin(temp_dir_path, exclude=()):
     bin_dir = pathlib.Path(temp_dir_path) / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     essential_tools = [
-        "bash", "sh", "git", "tr", "cut", "sed", "awk", "grep",
+        "bash", "sh", "git", "tr", "cut", "sed", "awk", "grep", "cmp",
         "cat", "dirname", "basename", "echo", "mkdir", "rm", "cp", "mv",
         "chmod", "date", "sort", "tee",
         "mktemp", "touch", "ls", "head", "tail", "find", "tar", "gzip",
