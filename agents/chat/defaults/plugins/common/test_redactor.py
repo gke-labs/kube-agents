@@ -928,6 +928,57 @@ class TestLinearSecretKv(unittest.TestCase):
                 self.assertTrue(finishes_within(8.0, AuditRedactor._redact_kv_pairs, fill(unit)), "not linear")
 
 
+class TestValueGluedToTheNextKey(unittest.TestCase):
+    """#9277: a bare value with a credential key glued onto its end, and the
+    key's separator after it, ends at that key, so both values are masked."""
+
+    V1, V2 = "hunter2SYNTHvalueOne", "AIzaSecretSYNTHvalue2x"
+
+    def test_both_values_are_masked(self):
+        for text, expected in (
+            (f"api_key: {self.V1}token = {self.V2}", "api_key: [REDACTED_SECRET]token = [REDACTED_SECRET]"),
+            (f"password={self.V1}token={self.V2}", "password=[REDACTED_SECRET]token=[REDACTED_SECRET]"),
+            # The split is at the credential word: a prefix before it stays in
+            # the first value's mask.
+            (f"password: {self.V1}db_password: {self.V2}", "password: [REDACTED_SECRET]password: [REDACTED_SECRET]"),
+        ):
+            with self.subTest(text=text):
+                out = AuditRedactor.redact_text(text)
+                self.assertEqual(expected, out)
+                self.assertEqual(out, AuditRedactor.redact_text(out), "a second pass changed the output")
+
+    def test_a_quoted_value_is_left_to_its_quote(self):
+        text = f'password: "{self.V1}token={self.V2}"'
+        self.assertEqual('password: "[REDACTED_SECRET]"', AuditRedactor.redact_text(text))
+
+    def test_a_query_string_value_is_still_masked_whole(self):
+        # A split only turns one mask into two: nothing of either value stays.
+        for text in (f"password={self.V1}&token={self.V2}", f"url_token={self.V1}&api_key={self.V2}&x=1"):
+            with self.subTest(text=text):
+                out = AuditRedactor.redact_text(text)
+                self.assertNotIn(self.V1, out)
+                self.assertNotIn(self.V2, out)
+
+    def test_a_value_with_no_glued_key_is_masked_as_before(self):
+        for text in (f"token: {self.V1}", f"password={self.V1}==", f"secret: {self.V1} token = other"):
+            with self.subTest(text=text):
+                self.assertNotIn(self.V1, AuditRedactor.redact_text(text))
+        self.assertEqual("secret: [REDACTED_SECRET] token = [REDACTED_SECRET]", AuditRedactor.redact_text(f"secret: {self.V1} token = other"))
+
+    def test_many_glued_keys_in_one_value_are_read_in_linear_time(self):
+        # One bare value holding a long run of glued credential words, each
+        # with a separator after it, and the same run with no separators.
+        for text in (
+            "password=" + "atoken=" * 40000 + "z",
+            "password=" + "atoken" * 40000 + " = z",
+            "password=" + "atoken" * 40000,
+        ):
+            with self.subTest(size=len(text), tail=text[-4:]):
+                start = time.perf_counter()
+                AuditRedactor.redact_text(text)
+                self.assertLess(time.perf_counter() - start, 4.0)
+
+
 class TestGluedKey(unittest.TestCase):
     """#8714: a credential key glued to a ya29. token's end. The token's mask
     takes the key's letters, so the key/value rule ran out of keys and left

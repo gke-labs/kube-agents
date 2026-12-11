@@ -404,6 +404,10 @@ class AuditRedactor:
     #   reads them, with no value: reading the value here would read it
     #   again from every word inside it, which is quadratic on a long one;
     # - one character of the prefix's alphabet, for the walk back.
+    # SECRET_KV_PATTERN read from a key glued straight onto the value before
+    # it (#9277): the same grammar without the leading `\b`, which a glued key
+    # has no word boundary for. Used only where `_glued_next_key` split a value.
+    SECRET_KV_GLUED_PATTERN = re.compile(SECRET_KV_PATTERN.pattern.replace(r"(?i)\b(", "(?i)(", 1))
     SECRET_KV_NAME_START_PATTERN = re.compile(r"(?i)(?=" + CREDENTIAL_NAME_WORDS + r")")
     SECRET_KV_SEPARATOR_PATTERN = re.compile(r"(?i)" + CREDENTIAL_NAME_WORDS + r"\b[\"']?[ \t]*[:=]")
     SECRET_KV_NAME_CHAR_PATTERN = re.compile(r"[\w.\-]")
@@ -1285,25 +1289,60 @@ class AuditRedactor:
         """
         out: List[str] = []
         last = 0
+        glued_at = -1
         for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text):
             word = found.start()
             if word < last or cls.SECRET_KV_SEPARATOR_PATTERN.match(text, word) is None:
                 continue
-            floor, start = max(last, word - cls.SECRET_KV_PREFIX_MAX), word
-            while start > floor and cls.SECRET_KV_NAME_CHAR_PATTERN.match(text, start - 1):
-                start -= 1
-            while start <= word and not cls.WORD_BOUNDARY_PATTERN.match(text, start):
-                start += 1
-            match = cls.SECRET_KV_PATTERN.match(text, start) if start <= word else None
+            if word == glued_at:
+                # The key a split left glued to the value before it.
+                match = cls.SECRET_KV_GLUED_PATTERN.match(text, word)
+            else:
+                floor, start = max(last, word - cls.SECRET_KV_PREFIX_MAX), word
+                while start > floor and cls.SECRET_KV_NAME_CHAR_PATTERN.match(text, start - 1):
+                    start -= 1
+                while start <= word and not cls.WORD_BOUNDARY_PATTERN.match(text, start):
+                    start += 1
+                match = cls.SECRET_KV_PATTERN.match(text, start) if start <= word else None
             if match is None:
                 continue
             out.append(text[last:match.start()])
-            out.append(cls._mask_kv_value(match))
-            last = match.end()
+            split = cls._glued_next_key(text, match) if match.group("bare") is not None else None
+            if split is None:
+                out.append(cls._mask_kv_value(match))
+                last = match.end()
+                continue
+            # The bare value runs into the next credential key (#9277): mask
+            # it up to that key, and read the key and its value from there.
+            value_start = match.start("bare")
+            value = text[value_start:split]
+            out.append(text[match.start():value_start])
+            out.append(REDACTED_SECRET_MARKER if cls._is_credential_value(value) else value)
+            last = glued_at = split
         if not out:
             return text
         out.append(text[last:])
         return "".join(out)
+
+    @classmethod
+    def _glued_next_key(cls, text: str, match: "re.Match[str]") -> Optional[int]:
+        """Where a credential key glued onto a bare value's end starts, or None (#9277).
+
+        A bare value runs to whitespace, a quote or a bracket, so a key glued
+        straight onto it with no separator between them (`v1token = v2`) is
+        read as part of the value, and the next pair has no key left. The
+        value ends at the rightmost credential-name word inside it, after at
+        least one value character, that the key separator follows
+        (SECRET_KV_SEPARATOR_PATTERN, read past the value's end). A split
+        only turns one mask into two. The value is read once, and the loop
+        resumes forward from the split, so the pass stays linear.
+        """
+        value_start, value_end = match.start("bare"), match.end("bare")
+        split = None
+        for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, value_start + 1, value_end):
+            if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
+                split = found.start()
+        return split
 
     @classmethod
     def _redact_emails(cls, text: str) -> str:
