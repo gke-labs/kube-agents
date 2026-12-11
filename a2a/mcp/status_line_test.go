@@ -376,3 +376,35 @@ func TestAChildsLineNeverSetsTheTurnsTask(t *testing.T) {
 		t.Fatalf("the turn's own line wasn't taken: %+v %v", ref, ok)
 	}
 }
+
+// A plain task_control get of a delegated child that has nothing on its
+// stream answers with the child's waiting line, learned from the line in the
+// shape the gateway sends it (#9238).
+func TestAPlainGetOfAWaitingChildShowsItsLine(t *testing.T) {
+	waiting := "⏳ **waiting** — the cluster agent hasn't started on this yet"
+	s, js, _, _ := turnServer(t, gatewayScenario{profileHeld: true})
+	res := callTool(t, s, ToolSendMessage, map[string]any{"text": "check the cluster", "addressee": "cluster", "wait_seconds": 2})
+	if res.IsError {
+		t.Fatalf("send = %+v", res)
+	}
+	m := regexp.MustCompile("token `(mcp[0-9a-f]+)`").FindStringSubmatch(res.Content[0].Text)
+	if m == nil {
+		t.Fatalf("no token in %q", res.Content[0].Text)
+	}
+	subj := fmt.Sprintf(consoleOutSubject, m[1])
+	nc := js.Conn()
+	_ = nc.Publish(subj, mustJSON(t, childLineFrame("line-child", "task-child1", "⏳ submitted…")))
+	_ = nc.Publish(subj, mustJSON(t, ConsoleOutFrame{MessageID: "line-child", Text: waiting, Edit: true}))
+	_ = nc.Flush()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		r := callTool(t, s, ToolTaskControl, map[string]any{"action": "get", "task": "cluster/task-child1"})
+		if !r.IsError && strings.Contains(r.Content[0].Text, waiting) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a plain get of the child never showed its line; last = %+v", r)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
