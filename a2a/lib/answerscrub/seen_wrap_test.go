@@ -292,6 +292,23 @@ func TestSeenRedactKeepsItsMatchRules(t *testing.T) {
 	}
 }
 
+// A tracked value that starts inside a rest already taken and ends past it
+// in a joiner at a line break takes its own wrapped rest too: the rest after
+// the first value stops at ")", the second value's match straddles that end.
+func TestSeenRedactTakesTheRestOfAValueThatStartsInsideATakenRest(t *testing.T) {
+	var s Seen
+	gen := s.newGen()
+	for _, v := range []string{"HEADSYNTH1-", "REST1)fooSYNTH2-"} {
+		s.addPlain(v, true, gen)
+	}
+	if got, want := s.Redact("HEADSYNTH1-\nREST1)fooSYNTH2-\nMORE"), "[redacted]"; got != want {
+		t.Errorf("Redact = %q, want %q", got, want)
+	}
+	if got, want := s.Redact("HEADSYNTH1-\nREST1)fooSYNTH2-\nMORE\nnext line"), "[redacted]\nnext line"; got != want {
+		t.Errorf("Redact = %q, want %q", got, want)
+	}
+}
+
 // Linear time: a tracked head followed by many rest lines (one long value),
 // many matches inside one long run of joiners, and many tracked heads whose
 // rest is broken by a line that is not one run.
