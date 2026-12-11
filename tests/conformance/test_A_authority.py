@@ -4095,6 +4095,157 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual((403, h.task_confinement.RULE_PROFILE_LOG_READ), (replies[0][0], replies[0][1]["rule"]))
 
 
+class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
+    """A3: a gke MCP read of a Config Connector GKE cluster or node pool
+    returns no node metadata value, for every caller.
+
+    docs/designs/config-connector-node-metadata.md holds the rule, which
+    kube-proxy applies to kubectl. The broker applies it to the gke server's
+    get_k8s_resource and describe_k8s_resource (config_connector_metadata).
+    These rows hold the spellings that reach the two kinds, the refused
+    forms, each reply shape, a reply it can't read, and the two hooks in the
+    MCP relay.
+    """
+
+    PLANTED = "planted-node-metadata-value"
+
+    @staticmethod
+    def _call(tool: str = "get_k8s_resource", **arguments: object) -> dict:
+        arguments.setdefault("parent", "projects/p/locations/l/clusters/c")
+        return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+
+    @staticmethod
+    def _reply(response: dict) -> bytes:
+        return json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(response)}], "structuredContent": response}}).encode()
+
+    def _object(self, kind: str) -> dict:
+        return {
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": kind,
+            "metadata": {"name": "x", "annotations": {
+                "cnrm.cloud.google.com/project-id": "p",
+                "kubectl.kubernetes.io/last-applied-configuration": self.PLANTED,
+            }},
+            "spec": {"nodeConfig": {"metadata": {"k": self.PLANTED}}},
+        }
+
+    def test_A3_every_spelling_of_the_two_kinds_reaches_the_rule(self) -> None:
+        ccm = h.config_connector_metadata
+        for word in ("containercluster", "containerclusters", "gcpcontainercluster", "gcpcontainerclusters",
+                     "containernodepool", "containernodepools", "gcpcontainernodepool", "gcpcontainernodepools",
+                     "gcp", "all"):
+            for spelling in (word, word.upper(), f"{word}.container.cnrm.cloud.google.com", f"pod,{word}", f"{word}/x"):
+                with self.subTest(spelling=spelling):
+                    self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": spelling})))
+        self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({})))
+        # Go lowercases U+0130 to i, so a spelling outside ASCII may resolve to them.
+        self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": "conta\u0130nerclusters"})))
+        self.assertFalse(ccm.reaches_by_arguments(ccm._arguments({"resourceType": "pod"})))
+        # The argument names in each spelling the server may read them in.
+        for key in ("resourceType", "ResourceType", "resource_type", "RESOURCE_TYPE"):
+            with self.subTest(key=key):
+                self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({key: "containercluster"})))
+        self.assertEqual(ccm.REFUSED_ARGUMENTS, ccm.check_call(
+            "gke", self._call(resourceType="pod", resource_type="containercluster")))
+
+    def test_A3_describe_and_custom_columns_of_the_two_kinds_are_refused(self) -> None:
+        ccm = h.config_connector_metadata
+        self.assertEqual(ccm.RULE, ccm.check_call("gke", self._call("describe_k8s_resource", resourceType="containercluster"))[0])
+        self.assertEqual(ccm.RULE, ccm.check_call("gke", self._call(resourceType="containernodepool", customColumns="A:.spec"))[0])
+        self.assertEqual(ccm.RULE, ccm.check_call("gke", self._call(resourceType="containernodepool", custom_columns="A:.spec"))[0])
+        self.assertIsNone(ccm.check_call("gke", self._call(resourceType="containercluster", outputFormat="yaml")))
+        # A template format prints whatever field it names, for any kind.
+        self.assertEqual(ccm.REFUSED_FORMAT, ccm.check_call("gke", self._call(resourceType="pod", outputFormat="jsonpath={.spec}")))
+
+    def test_A3_each_reply_shape_comes_back_with_no_node_metadata_value(self) -> None:
+        ccm = h.config_connector_metadata
+        import yaml
+
+        cluster, pool = self._object("ContainerCluster"), self._object("ContainerNodePool")
+        table = "NAME   AGE   READY   STATUS     STATUS AGE\nx      5m    True    UpToDate   5m\n"
+        for message, response in (
+            (self._call(resourceType="containercluster", outputFormat="yaml"), {"output": yaml.safe_dump(cluster)}),
+            (self._call(resourceType="containernodepools", outputFormat="json"),
+             {"output": json.dumps({"apiVersion": "v1", "kind": "List", "items": [pool]})}),
+            (self._call(resourceType="gcp", outputFormat="yaml"), {"output": yaml.safe_dump_all([cluster, pool])}),
+            (self._call(resourceType="containercluster"), {"output": table}),
+            (self._call(resourceType="containercluster", outputFormat="json"),
+             {"output": "", "errors": [{"code": 5, "message": self.PLANTED}]}),
+            # A spelling the argument test misses, caught by the reply's group.
+            (self._call(resourceType="unknown-alias", outputFormat="yaml"), {"output": yaml.safe_dump(pool)}),
+            # A key the module doesn't know is dropped.
+            (self._call(resourceType="containercluster", outputFormat="yaml"),
+             {"output": yaml.safe_dump(cluster), "raw": self.PLANTED}),
+        ):
+            with self.subTest(message=message):
+                out = ccm.redact_reply("gke", message, self._reply(response))
+                self.assertIsNotNone(out)
+                assert out is not None
+                self.assertNotIn(self.PLANTED.encode(), out[0])
+                if "project-id" in response["output"]:
+                    self.assertIn(b"cnrm.cloud.google.com/project-id", out[0])
+        # The server's own JSON-RPC error keeps its code alone.
+        error = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": self.PLANTED, "data": self.PLANTED}})
+        out = ccm.redact_reply("gke", self._call(resourceType="containercluster", outputFormat="json"), error.encode())
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertNotIn(self.PLANTED.encode(), out[0])
+
+    def test_A3_a_reply_the_rule_cant_vouch_for_is_refused(self) -> None:
+        ccm = h.config_connector_metadata
+        for message, response in (
+            (self._call(resourceType="containercluster"), {"output": "NAME   STARTUP\nx      " + self.PLANTED + "\n"}),
+            (self._call(resourceType="containercluster"), {"output": "NAME   AGE   STATUS\nx             ok       " + self.PLANTED + "\n"}),
+            (self._call(resourceType="containercluster"), {"output": "NAME   AGE   STATUS\nx      5m " + self.PLANTED + " ok\n"}),
+            (self._call(resourceType="containercluster"), {"output": "NAME   AGE   STATUS\nx      5m    ok " + self.PLANTED + "\n"}),
+            (self._call(resourceType="containercluster"), {"output": "NAME   AGE   STATUS\nx" + self.PLANTED + "\n"}),
+            (self._call(resourceType="containercluster", outputFormat="yaml"), {"output": "spec: [" + self.PLANTED}),
+            (self._call(resourceType="containercluster", outputFormat="csv"), {"output": self.PLANTED}),
+            (self._call(resourceType="containercluster", outputFormat="json"), {"output": json.dumps(
+                {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerCluster",
+                 "spec": {"nodeConfig": {"metadata": {"k": self.PLANTED}}}})[:-1] + ', "apiVersion": "v1"}'}),
+            (self._call("describe_k8s_resource", resourceType="unknown-alias"), {"description":
+                "API Version:  container.cnrm.cloud.google.com/v1beta1\nKind:         ContainerCluster\n" + self.PLANTED}),
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(ccm.redact_reply("gke", message, self._reply(response)))
+        # A batch of replies.
+        batch = json.dumps([json.loads(self._reply({"output": self.PLANTED}))]).encode()
+        self.assertIsNone(ccm.redact_reply("gke", self._call(resourceType="containercluster"), batch))
+
+    def test_A3_the_mcp_relay_applies_the_rule_for_every_caller(self) -> None:
+        source = h.text("credential_proxy")
+        handler = source[source.index("    def _handle_mcp_relay"):]
+        handler = handler[: handler.index("\n    def ", 1)]
+        # At call time, ahead of the upstream request, whatever the caller.
+        refusal = handler.index("node_refusal = config_connector_metadata.check_call(server_name, message)\n")
+        self.assertIn(
+            "            if node_refusal is not None:\n"
+            "                decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])\n",
+            handler,
+        )
+        self.assertLess(refusal, handler.index("        if not decision.allowed:\n"))
+        # On the reply, ahead of the write; an unreadable reply is refused.
+        step = handler.index("node_reply = config_connector_metadata.redact_reply(server_name, message, reply_body)\n")
+        self.assertIn(
+            "            if node_reply is None:\n                refused = config_connector_metadata.REFUSED_REPLY\n"
+            "            else:\n                reply_body, node_reached = node_reply\n",
+            handler,
+        )
+        self.assertLess(step, handler.index("self.wfile.write(reply_body)"))
+        # Neither step is held to a role.
+        self.assertIn(
+            "        if decision.allowed:\n"
+            "            # A Config Connector cluster or node pool read in a form the broker\n",
+            handler,
+        )
+        self.assertIn(
+            "        if refused is None:\n"
+            "            # A gke Kubernetes read that reaches Config Connector clusters or\n",
+            handler,
+        )
+
+
 class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
     """The creator policy's run-now exemption names whoever a namespace's
     ScheduleRunners lists (#9233), so only the operator may write that list.

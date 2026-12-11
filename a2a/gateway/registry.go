@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -1074,6 +1075,47 @@ func (rec *SessionRecord) handOffEnd(taskID string, state lib.TaskState) (lib.Ta
 	}
 	return lib.StateFailed, ref.DelegationEnd, true
 }
+
+// handOffOnly reports whether a completed turn's result is only its hand-off
+// line, already said elsewhere in the room: the turn minted children, each
+// child has a status line in the room (which names the delegation, "(delegated
+// to platform)"), and the turn's text is what the worker writes when a turn
+// ends on a delegation ("delegated to <addressee>", or "delegated N tasks to
+// …" for a batch). The room doesn't get that line as an answer (#8908). A
+// turn that wrote anything else keeps its post, and so does one with a child
+// that has no line: a Lineless child (a backend that shows task status itself
+// gives it none) is minted with no line id, and so is one whose placeholder
+// post failed; there the hand-off line is the room's only sign of the
+// delegation.
+func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok || ref.Tier != "" || len(ref.Children) == 0 || !handOffLine.MatchString(strings.TrimSpace(result)) {
+		return false
+	}
+	for _, id := range ref.Children {
+		child, ok := rec.TaskRefFor(id)
+		if !ok {
+			return false
+		}
+		// The child's line id: the active task's for a single child, the
+		// child's own entry's for a batch child (started KeepActive, which
+		// never holds the active slot). None means its placeholder post failed
+		// or the child gave up the slot before this terminal, so the room may
+		// have seen nothing of it, and the hand-off line posts.
+		line := child.StatusMsgID
+		if rec.ActiveTask != nil && rec.ActiveTask.TaskID == id {
+			line = rec.ActiveTask.StatusMsgID
+		}
+		if line == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// handOffLine is the worker's hand-off text exactly (worker-adapter
+// delegatedTo): one addressee, or a count and the distinct addressees.
+var handOffLine = regexp.MustCompile(`^delegated (?:to [A-Za-z0-9._-]+|[0-9]+ tasks to [A-Za-z0-9._-]+(?:, [A-Za-z0-9._-]+)*)$`)
 
 // markDelegationEnd records why the task's delegate request minted no child,
 // keeping the first reason recorded.

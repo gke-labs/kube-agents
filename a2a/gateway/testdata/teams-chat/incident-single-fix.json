@@ -9,7 +9,7 @@
           "choice": 0,
           "kageAction": "choice",
           "label": "Lower the node pool max",
-          "reply": "Lower the node pool max — apply"
+          "reply": "apply"
         },
         "style": "positive",
         "title": "Lower the node pool max",

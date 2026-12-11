@@ -117,6 +117,10 @@ With that credential the profile role also reaches the MCP relay, for the Develo
 
 The broker replaces credential-shaped strings with `[REDACTED]` in this role's MCP relay replies, audit-report reads and forge-text version-control reads, as it does in its command output. It does the same to the MCP relay replies for the gateway's chat role, which the gateway's Hermes runtime presents to MCP servers. A UTF-8 reply with none passes byte for byte. The broker reads an MCP relay reply and an audit-report read as UTF-8 text: a reply that is not valid UTF-8, or that has a zero byte, gets a 502 from the broker with none of its content. A `clone` answer, a git bundle, is not changed.
 
+For every caller, the broker applies the [Config Connector node metadata rule](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/config-connector-node-metadata.md) to the gke MCP server's `get_k8s_resource` replies for `ContainerCluster` and `ContainerNodePool`: each node metadata value comes back as `[REDACTED]`, as it does through `<name>-kube-proxy`. It refuses `describe_k8s_resource` for these two kinds, and `get_k8s_resource` with `customColumns`, because it can't redact them. For any kind, it refuses a `get_k8s_resource` `outputFormat` other than `table`, `wide`, `yaml` or `json`. A reply it can't read gets a 502 with none of its content.
+
+A gke read reply that reaches these two kinds, or names their group, is rewritten even when nothing in it was redacted. Keys the broker doesn't read are dropped and error messages are withheld, so such a reply doesn't pass byte for byte.
+
 With `spec.integration.teams.inbound` enabled, it names the Teams inbound receiver's ServiceAccount too, bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`.
 
 The profile role also reaches the version-control routes, and every verb there needs that credential. It may read the managed repository: clone it, and view and list its pull requests and issues.
