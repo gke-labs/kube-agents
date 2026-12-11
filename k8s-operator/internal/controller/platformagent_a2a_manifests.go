@@ -1788,6 +1788,29 @@ func a2aInjectNotifyImportLines() string {
 	return b.String()
 }
 
+// a2aMemoryProjectExportLines is APP's export of the project memory query to
+// TRUSTED as a service, and a2aMemoryProjectImportLines is TRUSTED's import
+// of it, both under A2A_CURATOR alone (no curator, nobody answers), ""
+// otherwise. A service, not a stream: the requester's reply subject is
+// minted per request by the server in APP (a2aServiceReplySubjects), so
+// nothing in APP holds a grant on a TRUSTED subject. It is APP's only service
+// export, which is what keeps every _R_ reply in APP the project query's.
+// Inert until a TRUSTED user may publish the subject (the gateway's grant
+// ships separately).
+func a2aMemoryProjectExportLines() string {
+	if !a2aCuratorEnabled() {
+		return ""
+	}
+	return fmt.Sprintf("      { service: %q, accounts: [ TRUSTED ] }\n", a2aMemoryProjectSubject)
+}
+
+func a2aMemoryProjectImportLines() string {
+	if !a2aCuratorEnabled() {
+		return ""
+	}
+	return fmt.Sprintf("      { service: { account: APP, subject: %q } }\n", a2aMemoryProjectSubject)
+}
+
 // a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
 // serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
@@ -3093,7 +3116,7 @@ accounts {
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
-` + a2aInjectNotifyImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+` + a2aInjectNotifyImportLines() + a2aMemoryProjectImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
       { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
     ]
     users [
@@ -3133,7 +3156,7 @@ accounts {
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
-` + a2aInjectNotifyExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+` + a2aInjectNotifyExportLines() + a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
       { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
     ]
     imports [

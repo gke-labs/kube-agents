@@ -1115,6 +1115,59 @@ MUTATIONS: list[Mutation] = [
         "hit then passes as a project one",
     ),
     Mutation(
+        "A3-app-exports-second-service",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }',
+         'a2aMemoryProjectExportLines() + `      { service: "a2a.memory.query", accounts: [ TRUSTED ] }\n'
+         '      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }'),
+        "test_A3_app_exports_one_service_the_project_query",
+        "export a second service from APP -- its requesters' replies land under "
+        "_R_. too, where the curator's grant reaches them",
+    ),
+    Mutation(
+        "A3-curator-publishes-a-chat-subject",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects)",
+         "publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects, a2aNotifySubjectSlack)"),
+        "test_A3_a_steered_project_reply_is_refused_by_the_server",
+        "let the curator publish a chat subject -- a request naming it as the "
+        "reply steers the curator's answer into a chat",
+    ),
+    Mutation(
+        "A3-project-reply-any-subject",
+        "a2a/memory/project_query.go",
+        (" || !strings.HasPrefix(msg.Reply, serviceImportReplyPrefix) {", " {"),
+        "test_A3_a_steered_project_reply_is_refused_by_the_server",
+        "answer the project query onto any reply -- only the server then keeps "
+        "it out of the curator's memory reply namespace",
+    ),
+    Mutation(
+        "A3-shared-reply-any-subject",
+        "a2a/memory/curator.go",
+        ("if msg == nil || !strings.HasPrefix(msg.Reply, SubjectMemoryReplyPrefix) || len(msg.Reply) == len(SubjectMemoryReplyPrefix) {",
+         "if msg == nil {"),
+        "test_A3_a_steered_project_reply_is_refused_by_the_server",
+        "answer a shared query onto any reply -- the curator's answer then goes "
+        "wherever the asker names, up to what the server allows",
+    ),
+    Mutation(
+        "A3-app-principal-hears-service-replies",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\t\t\ta2aNotifyReplySubjects,\n\t\t\t"_INBOX." + a2aAgentBusUser + ".>",\n',
+         '\t\t\ta2aNotifyReplySubjects,\n\t\t\ta2aServiceReplySubjects,\n\t\t\t"_INBOX." + a2aAgentBusUser + ".>",\n'),
+        "test_A3_a_forged_service_reply_reaches_no_one",
+        "let the agent subscribe the service replies -- it then hears every "
+        "project answer the curator sends, the gateway's included",
+    ),
+    Mutation(
+        "A3-browser-reads-the-project-query",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tdeny = append(deny, a2aMemoryProjectSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
+        "test_A3_no_browser_reads_the_project_query",
+        "drop the project query from the browsers' deny list -- web's static "
+        "password then reads every planner query that crosses into APP",
+    ),
+    Mutation(
         "A3-project-list-in-worker-copy",
         "k8s-operator/internal/controller/agentprofile_pool.go",
         ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",
