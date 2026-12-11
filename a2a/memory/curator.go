@@ -390,10 +390,11 @@ func (c *Curator) markSeenLocked(envelopeID string) bool {
 // respondInReplyNamespace answers a request on a shared memory subject only
 // when its reply subject is in the memory reply namespace
 // (SubjectMemoryReplyPrefix), the one the curator's publish grant names.
-// The server refuses a reply anywhere else today, but the curator's response
-// permission (for the project query, an exported service) lets it answer any
-// request it receives once: without this check, a requester could aim a
-// shared-subject reply at any subject in the account.
+// The server refuses a reply anywhere else today, through the curator's
+// publish grants, which name the memory reply namespace and the project
+// query's server-minted replies. This check doesn't lean on that list
+// staying narrow: without it, a requester could aim a shared-subject reply at
+// any subject a later grant opens.
 func respondInReplyNamespace(msg *nats.Msg, raw []byte) {
 	if msg == nil || !strings.HasPrefix(msg.Reply, SubjectMemoryReplyPrefix) || len(msg.Reply) == len(SubjectMemoryReplyPrefix) {
 		return

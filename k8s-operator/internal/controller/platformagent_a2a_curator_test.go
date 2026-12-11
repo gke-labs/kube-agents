@@ -339,6 +339,11 @@ func TestTheProjectQueryRendersWholeWithTheCurator(t *testing.T) {
 				t.Errorf("TRUSTED's project query import appears %d times", got)
 			}
 			if !on {
+				// Nothing sends the query, and the browsers' grants are as
+				// before, so the bus config doesn't change.
+				if slices.Contains(a2aBrowserSubscribeDeny(), a2aMemoryProjectSubject) {
+					t.Errorf("with the curator off the browsers' deny list names %s", a2aMemoryProjectSubject)
+				}
 				return
 			}
 			doc, err := renderA2AAuthMap(agent, nil)
@@ -350,10 +355,28 @@ func TestTheProjectQueryRendersWholeWithTheCurator(t *testing.T) {
 				if has != (id.User == a2aCuratorUser) {
 					t.Errorf("%s publish on %s = %v, want the curator alone", id.User, a2aServiceReplySubjects, has)
 				}
-				for _, g := range append(append([]string{}, id.Grants.Subscribe...), id.Grants.Publish...) {
-					if id.User != a2aCuratorUser && (g == ">" || strings.HasPrefix(g, "_R_")) {
-						t.Errorf("%s holds %q: an APP principal reaching the service replies", id.User, g)
+			}
+			// Every principal, static or behind the callout: none but the
+			// curator reaches a service reply by any grant, a wildcard
+			// included, and none in APP but the curator reads the project
+			// query, which crosses into APP and reaches every subscriber on
+			// its subject there.
+			for _, id := range a2aIdentities(agent) {
+				if id.user == a2aCuratorUser {
+					continue
+				}
+				for _, g := range append(append([]string{}, id.subscribe...), id.publish...) {
+					if subjectMatches(g, "_R_.x.y") {
+						t.Errorf("%s holds %q: a principal reaching the service replies", id.user, g)
 					}
+				}
+				if id.account != a2aAccountApp {
+					continue
+				}
+				reads := slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, a2aMemoryProjectSubject) })
+				denied := slices.ContainsFunc(id.denySubscribe, func(g string) bool { return subjectMatches(g, a2aMemoryProjectSubject) })
+				if reads && !denied {
+					t.Errorf("%s may read %s: every project query in APP reaches it", id.user, a2aMemoryProjectSubject)
 				}
 			}
 			var env []corev1.EnvVar

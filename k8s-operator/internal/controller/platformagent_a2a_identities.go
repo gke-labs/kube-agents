@@ -1523,7 +1523,7 @@ func webIdentity() a2aIdentity {
 		// credential and per-offer nonce. The stop records
 		// (`a2a.stop.>`) are no browser's either: each names a task being
 		// cancelled.
-		denySubscribe: a2aBrowserSubscribeDeny,
+		denySubscribe: a2aBrowserSubscribeDeny(),
 		// Off the TASKS durables the provision Job pre-creates (#4173).
 		denyPublish: withTasksFixedDurableDeny(nil),
 	}
@@ -1531,8 +1531,19 @@ func webIdentity() a2aIdentity {
 
 // a2aBrowserSubscribeDeny is what web, console and console-mcp may not read
 // under their `a2a.>`: the verifier's subjects (see webIdentity), the
-// dispatcher's hand-off, and the stop records.
-var a2aBrowserSubscribeDeny = []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">"}
+// dispatcher's hand-off, the stop records, and, with the curator on, the
+// project memory query. A project query crosses APP's service export into
+// APP, where every APP subscriber on its subject receives it: the planner's
+// query text, its task id and the reply the server minted. Only the curator
+// may read it. With the curator off nothing sends it, and the list is as
+// before, so those installs' bus config doesn't change.
+func a2aBrowserSubscribeDeny() []string {
+	deny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">"}
+	if a2aCuratorEnabled() {
+		deny = append(deny, a2aMemoryProjectSubject)
+	}
+	return deny
+}
 
 // console: the retired A2A console page's credential (#8701). nats.conf
 // renders no login for it (consoleLoginWithheld); it stays in a2aIdentities
@@ -1605,7 +1616,7 @@ func consoleIdentity() a2aIdentity {
 		// verifier's request subject, and any subscriber may join its
 		// queue group and swallow a share of every verify request. This
 		// password is handed to a browser too (console.go's /config.json).
-		denySubscribe: a2aBrowserSubscribeDeny,
+		denySubscribe: a2aBrowserSubscribeDeny(),
 		// Off the TASKS durables the provision Job pre-creates (#4173).
 		denyPublish: withTasksFixedDurableDeny(nil),
 	}
@@ -1655,7 +1666,7 @@ func consoleMCPIdentity() a2aIdentity {
 			"chat.console.*.out",
 			"_INBOX." + a2aConsoleMCPUser + ".>",
 		},
-		denySubscribe: a2aBrowserSubscribeDeny,
+		denySubscribe: a2aBrowserSubscribeDeny(),
 		// Off the TASKS durables the provision Job pre-creates (#4173).
 		denyPublish: withTasksFixedDurableDeny(nil),
 	}
