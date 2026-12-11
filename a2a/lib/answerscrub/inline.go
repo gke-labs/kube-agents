@@ -900,11 +900,13 @@ var markerTailPairPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\-]*[=:]`)
 // emailShapedPattern is an email address, as a word after a marker may be.
 var emailShapedPattern = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+$`)
 
-// wrappedTokenPattern is a token-shaped value, a line break, the next line's
-// indent, and the run that starts that line (#8092): a value an answer
-// wrapped. The whole match, line break included, becomes one marker, but
-// only where wrappedTokenRedacted says the run is the value's rest.
-var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+// wrappedTokenPattern is a token-shaped value, any spaces or tabs, a line
+// break, the next line's indent, and the run that starts that line (#8092):
+// a value an answer wrapped. Blanks before the break are still the line's
+// end, as wrappedTokenNextLine reads them on every later line (#9003). The
+// whole match, line break included, becomes one marker, but only where
+// wrappedTokenRedacted says the run is the value's rest.
+var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)[ \t]*\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
 
 // wrappedRestProsePattern is proseSecretPattern anchored at the run's
 // start, the noun led by no word but one joined to it ("db.password",
