@@ -226,7 +226,7 @@ completes. `python3 -m unittest tests.test_docs_deploy_retry` checks the shape.
 `tests/test_third_party_download_retry.py` gates more than the flags. It also runs the envtest retry loop in `k8s-operator/Makefile`,
 the `go install` retry behind setup-envtest, controller-gen and kustomize, `a2a-test.yml`'s
 nats CLI install step, `python-tests.yml`'s operator module download steps and the `terraform init`
-retry in `validate.yml`'s Terraform step against stubs, and
+retry in `validate.yml`'s Terraform steps against stubs, pins `make terraform-test`'s `terraform init` retry schedule (`TERRAFORM_TEST_INIT_ATTEMPTS` and `TERRAFORM_TEST_RETRY_DELAY_SECONDS`) to `k8s-operator/Makefile`'s (`tests/test_terraform_module_tests.py` runs that loop against stubs), and
 reads the envtest cache steps in `k8s-operator-test.yml` and `a2a-test.yml` —
 one shared key, restored everywhere and saved only on main — so editing the macro or dropping a
 cache step fails it too. Run it with `python3 -m unittest tests.test_third_party_download_retry`.
@@ -246,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the gateway package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
 default 10 minutes under `-race`). The conformance suite starts an embedded
 JetStream server, so no cluster or credentials are needed. The CI job additionally installs the
 envtest binaries and the `nats` CLI; without them the auth callout's API-server and CLI cases skip
@@ -271,12 +271,81 @@ fallback, the NATS, NATS exporter and nats-box pins, the A2A `next`-stack image 
 worker repository; the example manifests; the kustomize integrations, which it requires to name a variable the file owns
 rather than a literal; and the `cert_manager_version` default in
 `terraform/examples/full-install/variables.tf`, with its commented copy in the tfvars example,
-against the cert-manager pins. Copies it does not reach, where a stale pin passes every check: the
+against the cert-manager pins. It also reads each Dockerfile of the tree that git does not ignore
+(`scripts/check_dockerfile_sources.py`): each base image must be the repository and the pin of a
+`build-time` entry of `images.json`, and each `curl -o` or `wget -O` download must have a
+`sha256sum -c` line for that file after it in the same `RUN`. The script names the lines and the
+files that it lets pass, each with a reason, and its docstring lists the downloads that it does not
+see. To approve a new base image, add a `build-time` entry to `images.json`. Copies it does not
+reach, where a stale pin passes every check: the
 example fluent-bit tags in `INSTALL.md`, the commented example in
 `k8s-operator/config/manager/manager.yaml`, and the cert-manager example in the header comment of
 `scripts/mirror_images.sh` are prose. So: bump the pin in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
 version before opening the pull request.
+
+**Refresh cadence.** The owners of the area "Container images and runtime assets" in
+[`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
+of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
+value, and the owners change it to the number that fits their work. A refresh looks at each such
+pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
+digest, and leaves a pin that is current.
+[`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
+its job summary the age of each pin, a newer patch release or release line where the registry has
+one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
+than the cadence, with something newer upstream. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
+holds its release line, since it pins a version the bus upgrade steps through, so the report reads
+only its patch releases and digest. The report changes no pin and opens no pull
+request. It does not read the release date of a tag, so it also shows a release that is only some
+days old.
+
+The same run can keep one tracking issue current with the pins that are due, so that the owners do
+not have to open the run. The issue has the label `images:pin-refresh`. The run opens the issue when
+a pin is due, with the primary owner of the area as its assignee. While the issue is open, each run
+replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
+pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
+say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
+and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
+that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
+run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
+refuses a ref that is not `main`.
+[`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
+the issue.
+
+**Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
+Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
+Each pin is a version and the sha256 of the download for amd64 and for arm64. yq also pins the
+sha256 of the license text that the image ships (`YQ_LICENSE_SHA256`). The build reads that text
+from the source repository at the tag of the version.
+[`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
+pin and opens no pull request: its report is the job summary, with one row for each tool. A pin
+moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
+is in the table for a person, who decides that bump. The cooldown is 7 days: a pin moves to a
+release only when its publish time on GitHub is 7 days old or more. That is the same number as the
+`cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
+two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
+a pin moves, the job downloads the release file of each arch, computes its sha256, and requires
+that sum in the checksum file of the release; a tool with a failed read shows as not checked. The
+job also computes the sha256 of the license text at the new tag. That line is in the patch only
+when the text changed; read the change before you apply it. The
+run keeps the pins that can move as one patch file, the artifact `tool-pin-patch`. To apply it, run
+`gh run download <run id> -n tool-pin-patch` and then `git apply tool-pins.patch` in the repository
+root, and open a pull request with the change. A Critical or High security fix does not wait for
+the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
+on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
+holds each tool with a newer patch release; remove the part of a tool that must wait. kubectl,
+leeway and gcloud stay a bump by hand. kubectl has a copy in each Dockerfile that installs it, and a
+version change measures its cost table again. A kubectl bump also moves `KUBERNETES_TAR_SHA256` in
+each Dockerfile that has it: the sha256 of the `kubernetes.tar.gz` of that version, from the
+`.sha256` file beside it on `dl.k8s.io`. The build takes the license texts of kubectl from that
+archive.
+
+**New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
+runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
+[`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
+the report cannot read. `BASE=<ref>` names another base than `upstream/main`, and
+`GITHUB_TOKEN="$(gh auth token)"` raises the request limit of the GitHub Actions lookups.
 
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
@@ -329,11 +398,24 @@ names the source the flagged line was reached from; the after run reports none. 
 **Testing**. The pack `--download` resolves can differ from the one the hosted analysis ran, so the
 code-scanning tab on the merged head is still the final check.
 
+**Image vulnerability scan.** [`image-scan.yml`](../.github/workflows/image-scan.yml) scans the
+images that an install pulls for known vulnerabilities and for the licenses of their packages, at the
+pins of the newest release. The license part counts each license category for each image, names each
+package with a forbidden license, and keeps the license list of each image as an artifact. It is a
+report, and it stops no merge and no release: its job is not a required check, and the release
+workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
+fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
+request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
+release that ships it. A scheduled run compares with the last scheduled or manual run on `main` that sent
+its result to code scanning: a Critical or High finding is new when that run had the image and not the
+finding. A run for a release compares with that same result, and the runs on `main` do not compare with the
+result of a run for a release. A run of a pull request reads no earlier result, so it reports no finding as
+new. The header of `image-scan.yml` says what a run reports and where.
+
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
 `terraform/modules/` and `terraform/examples/` that has a `tftests/`, against mocked providers, so it
-needs no credentials and makes no cloud call (`terraform init` still fetches the providers on a cold
-plugin cache); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
+needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and fetches the providers on a cold plugin cache, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
 why), above the 1.5 floor the modules and the installer declare, and the `validate` job runs it on
 the version it pins. Suites go in `tftests/`, for the reason
 [`testing-map.md`](testing-map.md#the-trap-that-spans-every-tier) gives. `make verify` below includes it.
@@ -716,7 +798,11 @@ The two labels are the two people:
   the inject lane's exclusions and safeguards under `hack/eval/`, and `hack/replay-proxy/`, with [`OWNERS_ALIASES`](../OWNERS_ALIASES) expanding `eval-crew`. The last names only
   `eval-crew` and sets `no_parent_owners`, so a root approver's `/approve` does not clear a change
   to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)); the nightly file and the case directories under
-  `bench/tasks/` fall through to the root approvers (#1546). An approver's
+  `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
+  is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
+  ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
+  `security-approvers` alias; the rule and the alias themselves change with a root approver's approval, as the `eval-crew` ones do. The rest of `scripts/`, the pool verifier and the rest of `scripts/release/` included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
   change from someone in `OWNERS` starts with the `approved` half already satisfied and waits only
@@ -958,13 +1044,18 @@ the run's page or with `gh run rerun <run-id> --failed`. Either re-run is also a
 of the checks it watches every fifteen minutes, and when a run's latest attempt passed on the same
 commit an earlier attempt failed on, it opens a `ci:flaky` issue per failing test class
 (or Go test, or pytest file) the failed attempts' logs name, falling back to one per failing job and
-step when they name none or name more than a handful, or adds a row to the issue that class already
+step when they name none or name more than a handful (a join job beside its failed shards gets none), or adds a row to the issue that class already
 has. The tree did not change
 between the attempts, so the code was not the cause; the issue is where the occurrences accumulate
 until someone
 reads them together. It never closes an issue, because every green run of a flaky check looks like a
 fix from the outside; close it when the cause is fixed, and a recurrence opens a new one that links
-back. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
+back. The issue list can trail a write by more than an hour, so the tracker does not find its
+issues through the list alone: it keeps their numbers in an index file that the workflow carries
+between runs in the Actions cache, and reads each indexed issue by number, which is current. Two
+issues for one class can still happen while the list trails, for example when a `run_id` dispatch
+runs beside a sweep; the script and the workflow comments list the other cases. Close the later
+issue as a duplicate. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
 `Validate PR Title` and `Security Scanning` are left off. The sweep reads runs created in the last
 few days (`SWEEP_WINDOW_DAYS` in the script); a re-run later than that is recorded by dispatching
 the workflow with the run's id and `dry_run` off.
@@ -1104,11 +1195,14 @@ leave the draw. A change that needs only `lgtm`, with everyone it routes to away
 default reviewers who are here. Where nobody here on the roster can approve a file, or nobody on it
 is here at all, the script asks the person back soonest, at random among those back the same day,
 in place of nobody; a file someone here can approve still gets that person. A request already
-made stays with its reviewer. A maintainer sets the list, and each set replaces all of it. Keep the
-value on one line: GitHub masks a secret in the log one line at a time.
+made stays with its reviewer. Time away starts at 17:00 Toronto time on the last weekday before
+`from`: someone out on a Monday is not asked on the Friday evening or over the weekend. The script
+knows no public holidays. When the weekday before the first day away is a holiday, give that
+holiday as `from`. A maintainer sets the list, and each set replaces all of it. Keep the value on
+one line: GitHub masks a secret in the log one line at a time.
 
 ```bash
-# `back` is the first day the person reviews again; `from` is optional. Dates are UTC.
+# `back` is the first day the person reviews again; `from` is optional. Dates are Toronto time.
 gh secret set REVIEWERS_AWAY --repo gke-labs/kube-agents \
   --body '[{"login":"<login>","from":"2026-12-21","back":"2027-01-05"}]'
 # Nobody away: delete it. A list that is empty or does not parse also reads as nobody away.

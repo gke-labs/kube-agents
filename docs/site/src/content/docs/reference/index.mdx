@@ -45,7 +45,7 @@ import { CardGrid, LinkCard } from "@astrojs/starlight/components";
   />
   <LinkCard
     title="User interfaces"
-    description="The browser pages beside chat: the A2A console an install that enforces NetworkPolicy serves, the opt-in web console and Hermes dashboard, and the local admin console, with port and switch for each."
+    description="The browser pages beside chat: the opt-in web console and Hermes dashboard, and the local admin console, with port and switch for each."
     href="/kube-agents/reference/user-interfaces/"
   />
   <LinkCard
@@ -62,5 +62,10 @@ import { CardGrid, LinkCard } from "@astrojs/starlight/components";
     title="Resource labels"
     description="The app.kubernetes.io labels on every Kubernetes object kube-agents installs, and how to select on them."
     href="/kube-agents/reference/resource-labels/"
+  />
+  <LinkCard
+    title="Third-party software in the images"
+    description="Where each container image lists its operating system packages, where the license files of its other third-party software are, and where the source code is published."
+    href="/kube-agents/reference/third-party-software/"
   />
 </CardGrid>

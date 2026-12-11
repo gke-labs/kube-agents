@@ -31,7 +31,7 @@ while [ "$n" -le "$rounds" ]; do
   waitfor "$dir/asked.$n"
   echo "OK handed out round $n"
   while read -r -t 60 l; do
-    case "$l" in "That is everything"*) printf '%%s' "$l" > "$dir/close.$n"; break;; esac
+    case "$l" in "That is everything"*) printf '%%s' "$l" > "$dir/close.$n.tmp" && mv "$dir/close.$n.tmp" "$dir/close.$n"; break;; esac
   done
   n=$((n+1))
 done
@@ -48,6 +48,10 @@ func touchFile(t *testing.T, path string) {
 	}
 }
 
+// readClose waits for round n's close line. The stub writes it to a temp
+// file and renames it into place, so the file is whole once it exists: a
+// plain redirect creates it empty before the line is written, and a reader
+// that saw it in between read "".
 func readClose(t *testing.T, dir string, n int) string {
 	t.Helper()
 	path := filepath.Join(dir, fmt.Sprintf("close.%d", n))
@@ -322,6 +326,11 @@ func TestASecondRoundsWaitIsDeliveredByTheReserve(t *testing.T) {
 	if out.err != nil || out.res.State != lib.StateCompleted {
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
 	}
+	// Each round's wait closed once, and says which round (#7904).
+	w := waitClosedParts(t, url, addressee, taskID)
+	if len(w) != 2 || w[0].Round != 0 || w[1].Round != 2 {
+		t.Errorf("wait-closed parts = %+v, want round one's, then round two's", w)
+	}
 }
 
 // With its rounds used and the last round's delivery held for the turn's
@@ -422,6 +431,14 @@ func TestABusyRefusalEndsItsRoundsWaitAndUsesNoRound(t *testing.T) {
 	}
 	if r := artifactText(foldTask(t, c, addressee, taskID), lib.ArtifactResult); r != "the report" {
 		t.Fatalf("result %q, want the answer after the last delivery", r)
+	}
+	// The busy refusal closed no round: round two was given back and
+	// retried under the same number, so closing it would have told the
+	// gateway to post the retried round's answers as well as the parent's
+	// (#7904). Round one's delivery and the retried round two's close theirs.
+	w := waitClosedParts(t, url, addressee, taskID)
+	if len(w) != 2 || w[0].Round != 0 || w[1].Round != 2 {
+		t.Errorf("wait-closed parts = %+v, want round one's, then the retried round two's", w)
 	}
 }
 

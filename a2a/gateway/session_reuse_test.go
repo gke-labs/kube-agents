@@ -842,6 +842,58 @@ func TestAReusedPodIsSpawnedWithTheFlagTheLifetimeAndThePerTaskTool(t *testing.T
 	}
 }
 
+// Reusable reads the pod and judges it against this gateway's own harness:
+// on an install that names none, that's core-agent, the worker's default.
+// A pod stamped core-agent is reusable, and one with no stamp (from before
+// the stamp, so claude-code) or another harness's stamp is not. Passing the
+// install's raw setting instead of the effective harness would make no pod
+// reusable on a default install; this catches that.
+func TestReusableJudgesThePodAgainstTheGatewaysEffectiveHarness(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		stamp  string
+		named  string
+		reused bool
+	}{
+		{"default install, core-agent pod", "core-agent", "", true},
+		{"default install, unstamped pod", "", "", false},
+		{"default install, another harness's pod", "antigravity", "", false},
+		{"install naming core-agent, core-agent pod", "core-agent", "core-agent", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := k8sfake.NewSimpleClientset()
+			cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session",
+				TaskDeadline: 15 * time.Minute, NATSURL: "nats://bus:4222", SessionHarness: tc.named}
+			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
+			annos := map[string]string{annoReuse: reuseValue, annoBusTransport: s.busTransport()}
+			if tc.stamp != "" {
+				annos[annoSessionHarness] = tc.stamp
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "chat-otter-r3us", Namespace: "test-ns", Annotations: annos},
+				Spec:       corev1.PodSpec{ActiveDeadlineSeconds: ptr.To(int64((4 * time.Hour) / time.Second))},
+				Status: corev1.PodStatus{
+					Phase:     corev1.PodRunning,
+					StartTime: &metav1.Time{Time: time.Now().Add(-time.Minute)},
+					ContainerStatuses: []corev1.ContainerStatus{{Name: workerContainer,
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+				},
+			}
+			if _, err := cs.CoreV1().Pods("test-ns").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.Reusable(context.Background(), pod.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.reused {
+				t.Errorf("Reusable = %v, want %v", got, tc.reused)
+			}
+		})
+	}
+}
+
 // Reusable vouches only for a pod that can run a whole task: spawned for
 // reuse, running with its worker up, not being deleted, and with the task's
 // bound left in its lifetime.
@@ -850,7 +902,7 @@ func TestPodReusable(t *testing.T) {
 	const deadline = 30 * time.Minute
 	base := func() *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "p", Annotations: map[string]string{annoReuse: reuseValue, annoBusTransport: "tls-1"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "p", Annotations: map[string]string{annoReuse: reuseValue, annoBusTransport: "tls-1", annoSessionHarness: "core-agent"}},
 			Spec:       corev1.PodSpec{ActiveDeadlineSeconds: ptr.To(int64((4 * time.Hour) / time.Second))},
 			Status: corev1.PodStatus{
 				Phase:     corev1.PodRunning,
@@ -895,11 +947,17 @@ func TestPodReusable(t *testing.T) {
 		{"unsandboxed pod refused under gvisor", gvisorRuntimeClass, func(*corev1.Pod) {}, false},
 		{"gvisor pod refused when runtime cleared", "", func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClass) }, false},
 		{"other runtime pod refused under gvisor", gvisorRuntimeClass, func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(otherRuntimeClass) }, false},
+		// A reused pod keeps the harness it started with. After the session
+		// harness changes, an upgrade from Claude Code among them, a pod
+		// stamped with another harness, or with none (from before the stamp,
+		// when every session pod ran claude-code), is not handed a task.
+		{"no harness stamp, so claude-code", "", func(p *corev1.Pod) { delete(p.Annotations, annoSessionHarness) }, false},
+		{"stamped with another harness", "", func(p *corev1.Pod) { p.Annotations[annoSessionHarness] = "antigravity" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := base()
 			tc.mutate(p)
-			if got := podReusable(p, "tls-1", tc.runtimeClass, deadline, now); got != tc.want {
+			if got := podReusable(p, "tls-1", tc.runtimeClass, "core-agent", deadline, now); got != tc.want {
 				t.Errorf("podReusable = %v, want %v", got, tc.want)
 			}
 		})

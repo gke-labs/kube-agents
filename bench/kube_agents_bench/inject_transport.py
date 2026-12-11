@@ -211,9 +211,10 @@ ENTRY_ANSWER_TO_FIELD = "answerTo"
 # landing between one task's marker and the next is not graded as the answer.
 ENTRY_REPORT_FIELD = "report"
 ENTRY_REPLY_TO_FIELD = "replyTo"
-# On a relayed entry, the one post the gateway keeps under its root for the
-# next human turn: the card's settled report, not a progress line.
-ENTRY_KEPT_FIELD = "kept"
+#: A post entry's mark that it continues the message posted just before it:
+#: a chunk after the first of one long message (gateway InjectEntry.Continues,
+#: #9076).
+ENTRY_CONTINUES_FIELD = "continues"
 
 # Trajectory entry names this transport records. The relay never posts
 # `activity` artifacts to a conversation (they are debug and audit views), so
@@ -316,6 +317,13 @@ ROUTE_ENTRY = "harness_door_route"
 # task the door could not find, and absent on an older door, which reads as
 # ``None``, "can't say", never as zero (``delegated_to`` errors on it).
 PROBE_CHILD_COUNT_KEY = "childCount"
+# Each child task the chain delegated, as the door read its stream: only on a
+# read that asks for the chain (``usage=chain``, :meth:`InjectTask._read_usage`),
+# ``[]`` when nothing was delegated, absent on every other read and on a door
+# older than the field (#8119). It says what each child returned, not what the
+# room was shown; the harness folds a child's text into what it grades only
+# where the room was shown it (``harness._session_child_sections``).
+PROBE_CHILDREN_KEY = "children"
 USAGE_READ_ATTEMPTS = 2
 # How the usage read went, on ``Fold.usage_read``, so a result with null
 # buckets can say why (``tokens_note`` on the harness's result): no read was made (the
@@ -802,6 +810,63 @@ def _child_addressees(raw: Any) -> list[str] | None:
     return list(raw)
 
 
+@dataclass(frozen=True)
+class ProbeChild:
+    """One delegated child on the read route (:data:`PROBE_CHILDREN_KEY`).
+
+    ``state`` is ``""`` when its stream holds no events, and ``unread`` says
+    the door could not read the stream, so only the id and addressee are
+    known. ``result`` is its result's text, ``reason`` its terminal message's,
+    ``question`` the ask of a child paused input-required. ``terminal_source``
+    is whose word a final child's end is, ``"executor"`` or ``"supervisor"``
+    (the gateway or dispatcher wrote it), and ``""`` until it is final or on
+    a door older than the field. Read it with ``state``: an executor that
+    failed on its own account still reads ``"executor"``. The bench's fold of
+    a child into a delegated section doesn't read it; a case may.
+    """
+
+    task_id: str
+    addressee: str = ""
+    state: str = ""
+    final: bool = False
+    unread: bool = False
+    result: str = ""
+    reason: str = ""
+    question: str = ""
+    terminal_source: str = ""
+
+
+def _children(raw: Any) -> tuple[ProbeChild, ...] | None:
+    """The probe's ``children``, or ``None`` when it sent no list. An entry
+    that is no object or names no task id is dropped: it can't be folded
+    under a header, and the rest still can."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(entry.get("taskId"), str) or not entry["taskId"]:
+            continue
+
+        def text(key: str, entry: dict[str, Any] = entry) -> str:
+            value = entry.get(key)
+            return value if isinstance(value, str) else ""
+
+        out.append(
+            ProbeChild(
+                task_id=entry["taskId"],
+                addressee=text("addressee"),
+                state=text("executorState"),
+                final=entry.get("final") is True,
+                unread=entry.get("unread") is True,
+                result=text("result"),
+                reason=text("reason"),
+                question=text("question"),
+                terminal_source=text("terminalSource"),
+            )
+        )
+    return tuple(out)
+
+
 def _child_count(raw: Any) -> int | None:
     """The probe's ``childCount``, or ``None`` when it can't say: absent, null,
     a bool, a float, or negative. A bad value is never read as zero, which
@@ -968,6 +1033,10 @@ class Fold:
     # from the same reads as ``child_addressees``; ``None`` until one answers
     # with it.
     child_count: int | None = None
+    # Each delegated child as the chain read after the terminal reported it
+    # (:data:`PROBE_CHILDREN_KEY`); ``None`` until a read answers with it,
+    # which only that read does.
+    children: tuple[ProbeChild, ...] | None = None
     # The door's front door and the session pod that ran this task
     # (:data:`PROBE_SESSION_POD_KEY`), from the latest read about it that
     # carried them; ``session_pod_reported`` stays false on a door older than
@@ -1197,7 +1266,40 @@ class Fold:
         """
         if self.stream_result:
             return self.stream_result
-        return "".join(post["text"] for post in self.window_posts if post["messageId"] not in self.edited)
+        return self.shown
+
+    @property
+    def shown(self) -> str:
+        """What the room was shown for this task: its window's posts that
+        nothing rewrote, reassembled as :attr:`deliverable` joins them, with
+        no fallback to the stream's result, which the relay never posted. On
+        the session route the window holds the delegated children's posts
+        too, which is what decides whether a child's text was seen
+        (``harness._session_child_sections``)."""
+        return "".join(self.shown_posts)
+
+    @property
+    def shown_posts(self) -> list[str]:
+        """The texts of :attr:`shown`, one per post, in order: a relayed
+        child's answer is posts of its own, which the session's answer only
+        quotes inside its own (``harness._session_child_sections``).
+
+        A post that starts a new message, after a post that ended without a
+        line break, carries one at its start, so the join keeps the two
+        messages on separate lines, as a chat shows them (#9076). A post the
+        door marked as continuing the one before (a chunk after the first of
+        one long message, ``continues``) carries none, so the join rebuilds
+        that message byte for byte, as the gateway split it."""
+        texts: list[str] = []
+        for post in self.window_posts:
+            if post["messageId"] in self.edited:
+                continue
+            text = post["text"]
+            if (texts and not post.get("continues") and texts[-1] and not texts[-1].endswith("\n")
+                    and text and not text.startswith("\n")):
+                text = "\n" + text
+            texts.append(text)
+        return texts
 
     @property
     def answer_chat(self) -> dict[str, Any] | None:
@@ -1351,7 +1453,6 @@ class Fold:
             self.reports.append({
                 "kind": kind, "messageId": entry_message_id, "text": text,
                 "replyTo": str(entry.get(ENTRY_REPLY_TO_FIELD) or ""), "inWindow": self.in_window,
-                "kept": entry.get(ENTRY_KEPT_FIELD) is True,
                 "seq": entry["seq"],
             })
             self._record(EVENT_ENTRY_POST if kind == ENTRY_POST else EVENT_ENTRY_EDIT,
@@ -1366,7 +1467,8 @@ class Fold:
         elif kind == ENTRY_POST:
             self.posts.append(
                 {"messageId": entry_message_id, "text": text, "inWindow": self.in_window,
-                 "seq": entry["seq"], "recovered": entry.get("recovered") is True}
+                 "seq": entry["seq"], "recovered": entry.get("recovered") is True,
+                 "continues": entry.get(ENTRY_CONTINUES_FIELD) is True}
             )
             self._record(EVENT_ENTRY_POST, {"messageId": entry_message_id}, text)
         elif kind == ENTRY_EDIT:
@@ -1485,6 +1587,9 @@ class Probe:
     # The body's ``childCount`` (:data:`PROBE_CHILD_COUNT_KEY`): ``None`` when
     # the key was absent, null, or not a non-negative integer.
     child_count: int | None = None
+    # The body's ``children`` (:data:`PROBE_CHILDREN_KEY`): ``None`` when the
+    # key was absent or not a list.
+    children: tuple[ProbeChild, ...] | None = None
     # The body's ``route`` (:data:`PROBE_ROUTE_KEY`), ``""`` when absent, and
     # its ``sessionPod``: ``session_pod_reported`` says the key was there at
     # all, and ``session_pod`` is its value, ``None`` for null.
@@ -1556,6 +1661,7 @@ class Probe:
             usage_partial=raw.get(PROBE_USAGE_PARTIAL_KEY) is True,
             child_addressees=_child_addressees(raw.get(PROBE_CHILD_ADDRESSEES_KEY)),
             child_count=_child_count(raw.get(PROBE_CHILD_COUNT_KEY)),
+            children=_children(raw.get(PROBE_CHILDREN_KEY)),
             route=str(raw.get(PROBE_ROUTE_KEY) or ""),
             session_pod_reported=PROBE_SESSION_POD_KEY in raw,
             session_pod=raw[PROBE_SESSION_POD_KEY] if isinstance(raw.get(PROBE_SESSION_POD_KEY), str) else None,
@@ -1935,39 +2041,6 @@ class InjectTask:
             )
         return self.task_id
 
-    def await_relayed_report(self, root: str, deadline: float) -> dict[str, Any] | None:
-        """Read the conversation until a relayed report post about ``root`` lands.
-
-        A post the door marks ``report`` (:data:`ENTRY_REPORT_FIELD`, kept
-        apart in :attr:`Fold.reports`) whose ``replyTo`` names ``root``: the
-        task whose turn filed the work, which is the root the gateway keeps
-        the report by for the next human turn on the conversation. An edit
-        is not one (it rewrites a post already relayed), and neither is a
-        relayed post about another task or a post on another conversation:
-        the read route serves this conversation's transcript alone.
-
-        Returns that report (:attr:`Fold.reports`' shape, with its ``seq``),
-        or ``None`` when none landed by ``deadline`` (``time.monotonic()``).
-        The reads are unprobed and name no task, so they start nothing and
-        ask the record nothing; the transcript is read from its start.
-
-        Raises:
-            InjectUnavailable: The gateway could not be reached or was lost.
-        """
-        fold = Fold(self.task_id)
-        after = 0
-        while True:
-            for report in fold.reports:
-                if report["kind"] == ENTRY_POST and report["kept"] and report["replyTo"] == root:
-                    return report
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            body = self._poll("", after, remaining, probe=False)
-            after, fresh = self._absorb(fold, body, after)
-            if not fresh:
-                time.sleep(min(POLL_PAUSE_SECONDS, max(0.0, deadline - time.monotonic())))
-
     def leave_line(self) -> bool:
         """Take a turn the gateway queued at the session cap out of its line.
 
@@ -2280,6 +2353,8 @@ class InjectTask:
                 fold.child_addressees = answered.child_addressees
             if answered.child_count is not None:
                 fold.child_count = answered.child_count
+            if answered.children is not None:
+                fold.children = answered.children
             if answered.route:
                 fold.route = answered.route
             if answered.session_pod_reported:

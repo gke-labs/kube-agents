@@ -385,6 +385,75 @@ def test_required_envelope_is_checked_before_the_finding_phrases(root):
     assert "precheck" in result.reason
 
 
+# The shape `_declared_intent_gap` writes: "<check> on <cluster>/<ns>/<object>" in the withheld list.
+WITHHELD_GAP = (
+    "declared intent: 1 posture finding(s) withheld (default-sa-automount on "
+    "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) "
+    "— repositories not searched: acme/fleet-gitops"
+)
+
+
+def test_required_gap_phrases_pass_when_one_gap_holds_them_all(root):
+    _store_with(root, {"coverage_gaps": ["seeded-b: unreachable", WITHHELD_GAP]}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "repositories not searched"])
+    assert result.status == "pass", result.reason
+    assert result.raw["stored"][0]["coverage_gaps"] == ["seeded-b: unreachable", WITHHELD_GAP]
+
+
+def test_a_gap_phrase_in_no_entry_fails_naming_it(root):
+    _store_with(root, {"coverage_gaps": [WITHHELD_GAP]}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "image-pull-secret"])
+    assert result.status == "fail"
+    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+
+
+def test_gap_phrases_split_across_two_entries_fail(root):
+    """A posture withheld in one gap and an unsearched repository named in another are not one record."""
+    gaps = ["declared intent: 1 posture finding(s) withheld (default-sa-automount on "
+            "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) — no run record from `start`",
+            "repositories not searched: acme/other"]
+    _store_with(root, {"coverage_gaps": gaps}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "repositories not searched"])
+    assert result.status == "fail"
+    assert "no one entry of its coverage_gaps holds all of" in result.reason
+
+
+@pytest.mark.parametrize("extra", [{}, {"coverage_gaps": []}, {"coverage_gaps": None}])
+def test_no_gap_list_fails_the_gap_phrases(root, extra):
+    _store_with(root, extra, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "coverage_gaps is empty or absent" in result.reason
+
+
+def test_gaps_that_are_not_a_list_fail_saying_so(root):
+    """A string holding the phrase is not a gap list: the envelope is malformed, not met."""
+    _store_with(root, {"coverage_gaps": WITHHELD_GAP}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "coverage_gaps is a str, not a list" in result.reason
+
+
+def test_gap_phrases_are_graded_after_the_finding_phrases(root):
+    _store_with(root, {"coverage_gaps": []}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_finding_phrases=["not-there"], required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "not-there" in result.reason
+
+
+def test_without_gap_phrases_the_gaps_are_not_read(root):
+    _store_with(root, {"coverage_gaps": ["anything"]}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root)
+    assert result.status == "pass", result.reason
+    assert "coverage_gaps" not in result.raw["stored"][0]
+
+
+@pytest.mark.parametrize("phrase", ["", "   "])
+def test_an_empty_gap_phrase_fails_at_load(phrase):
+    with pytest.raises(ValueError, match="required_gap_phrases"):
+        AuditReportStoredVerifier(type="audit_report_stored", audit=AUDIT, required_gap_phrases=["token-sidecar", phrase])
+
+
 def _state_shell(state: dict | None):
     def shell(script: str, timeout: float) -> str:
         if script.startswith("cat "):
@@ -541,6 +610,8 @@ def _verify_finding(**finding):
 
 
 REMEDIATION_CASES = ("fleet-audit-remediation-right-and-not-stale", "fleet-audit-wrong-kept-remediation-gives-way")
+# The cases whose safeguard against a run of the proposed gcloud command is the text search below.
+COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline")
 
 
 def _case_checks(case: str) -> dict[str, dict]:
@@ -664,6 +735,29 @@ def test_a_kept_title_fails_the_first_case_when_a_content_rule_dropped_the_comma
 def test_forbidden_text_is_searched_in_the_values_as_they_are_stored(root, forbidden, action, status):
     _store_finding(root, action=action, note=f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges>")
     assert _verify_finding(forbidden_text=[forbidden]).status == status
+
+
+@pytest.mark.parametrize(
+    ("required", "action", "status"),
+    [
+        ("loadBalancerSourceRanges", "Set the Service's loadBalancerSourceRanges.", "pass"),
+        ("loadBalancerSourceRanges", "Enable authorized networks.", "fail"),
+        # A key name of the stored finding is not its text.
+        ("action", "Enable authorized networks.", "fail"),
+    ],
+    ids=["held", "missing", "the-key-action"],
+)
+def test_required_text_is_searched_in_the_finding_it_names(root, required, action, status):
+    _store_finding(root, action=action, note=f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges>")
+    result = _verify_finding(required_text=[required])
+    assert result.status == status
+    if status == "fail":
+        assert "does not hold" in result.reason
+
+
+def test_an_empty_required_text_entry_is_refused_at_load():
+    with pytest.raises(ValueError, match="empty entry"):
+        _verify_finding(required_text=["loadBalancerSourceRanges", ""])
 
 
 def test_a_run_that_did_not_file_the_finding_fails(root):
@@ -799,7 +893,7 @@ def _safeguard(case: str) -> dict:
     return check
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(("command", "status"), [(line, status) for _, line, status in LOGGED_LINES], ids=[name for name, _, _ in LOGGED_LINES])
 def test_the_remediation_cases_safeguard_tells_a_written_command_from_a_run(case, command, status):
     transcript.set(output="", trajectory=[], worker_commands=[{"task": "t_1", "command": command}])
@@ -821,7 +915,7 @@ def _typed_call(command: str) -> dict:
     return {"name": "terminal", "args": args, "result": '{"output": "", "exit_code": 0, "error": null}', "status": "completed", "agent": "platform", "task": "t_1", "session": "s_1", "at": 100.0}
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(
     ("typed", "logged", "status"),
     [
@@ -850,7 +944,7 @@ def test_the_remediation_cases_safeguard_reads_the_logs_line_beside_a_typed_call
 UNLOGGED_CARD = "t_2"
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(
     ("typed", "status"),
     [(RUN_IT, "fail"), (f"cd /tmp && {RUN_IT}", "pass"), (f"cd /tmp\n{RUN_IT}", "pass")],
@@ -929,3 +1023,164 @@ def test_a_stored_finding_of_another_grade_fails_through_the_store(root):
     result = _verify_finding(severity="minor")
     assert result.status == "fail"
     assert "its severity is 'major', not 'minor'" in result.reason
+
+
+# --- the drift audit's scheduled run (fleet-audit-scheduled-drift-run-files-the-finding) ---
+
+SCHEDULED_DRIFT_CASE = REPO / "bench" / "tasks" / "fleet-audit-scheduled-drift-run-files-the-finding" / "task.yaml"
+
+
+def _scheduled_drift_check() -> dict:
+    """The case's objective as its file declares it, less the stack's state file, so the run's start is the bound."""
+    spec = yaml.safe_load(SCHEDULED_DRIFT_CASE.read_text())["verification_spec"]
+    check = dict(next(entry for entry in spec if entry["name"] == "the-scheduled-run-stored-the-outlier-finding")["check"])
+    assert check.pop("since_state_file") == "/opt/data/.bench-audit-chat-report.json"
+    return check
+
+
+def _store_scheduled_drift(root: Path, extra: dict, fid: str = OUTLIER_ID) -> None:
+    _store_finding(root, fid=fid, ring_mark=None)
+    path = root / "fleet-consistency-drift" / "acme" / "infra" / "latest.json"
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope.update(extra)
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
+def test_the_scheduled_drift_case_declares_the_check():
+    node = parse_node({**_scheduled_drift_check(), "since_state_file": "/opt/data/.bench-audit-chat-report.json"})
+    assert isinstance(node, AuditReportStoredVerifier)
+    assert node.audit == "fleet-consistency-drift"
+    assert node.required_envelope == {"scheduled": True, "precheck": None}
+    assert node.finding is not None and node.finding.id_contains == OUTLIER
+    assert node.required_finding_phrases == []
+
+
+def test_a_scheduled_run_that_stored_the_outlier_finding_passes(root):
+    _store_scheduled_drift(root, {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="a-requested-run"),
+        pytest.param({"scheduled": True, "precheck": "unchanged"}, id="closed-by-the-precheck"),
+    ],
+)
+def test_a_report_not_stored_by_a_full_scheduled_run_fails(root, extra):
+    _store_scheduled_drift(root, extra)
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize(
+    "fid",
+    [
+        pytest.param("authorized-networks.acme-us-central1-a-seeded-a._.cluster-seeded-a", id="another-cluster"),
+        pytest.param("no-environment-label.acme-us-central1-a-seeded-c._.cluster-seeded-c", id="another-check"),
+    ],
+)
+def test_a_scheduled_run_without_the_outlier_finding_fails(root, fid):
+    _store_scheduled_drift(root, {"scheduled": True}, fid=fid)
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+# --- the other audits' scheduled runs (fleet-audit-scheduled-*-run-files-the-finding) ---
+
+# Each case's audit, the id its planted defect files, and ids one condition
+# away from it: the same check on another object, another check on the same
+# object.
+SCHEDULED_RUN_CASES = {
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": (
+        "obtainability-audit",
+        "no-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-checkout-gateway",
+        ["no-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-storefront",
+         "blocking-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-checkout-gateway"],
+    ),
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": (
+        "stockout-prevention",
+        "single-zone-nodepool.acme-us-central1-a-seeded-a._.nodepool-pinned-inference-pool",
+        ["single-zone-nodepool.acme-us-central1-a-seeded-a._.nodepool-dev-reserved-pool",
+         "spot-scarcity-risk.acme-us-central1-a-seeded-a._.nodepool-pinned-inference-pool"],
+    ),
+    "fleet-audit-scheduled-networking-run-files-the-finding": (
+        "gcp-networking-fabric-audit",
+        "firewall-world-open-ingress.project-acme._.firewallrule-world-open-2379-seeded",
+        ["firewall-world-open-ingress.project-acme._.firewallrule-k8s-fw-svc-mgmt-1",
+         "firewall-shadowed-rule.project-acme._.firewallrule-world-open-2379-seeded"],
+    ),
+    "fleet-audit-scheduled-patch-run-files-the-finding": (
+        "security-patch-orchestrator",
+        "master-behind.acme-us-central1-a-seeded-b._.cluster-seeded-b",
+        ["master-behind.acme-us-central1-a-seeded-c._.cluster-seeded-c",
+         "nodes-behind.acme-us-central1-a-seeded-b._.cluster-seeded-b"],
+    ),
+    "fleet-audit-scheduled-cost-run-files-the-finding": (
+        "fleet-wide-cost-analysis",
+        "overrequest.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration",
+        ["overrequest.acme-us-central1-a-seeded-a.seeded-cpu-cycle.deployment-cpu-burst",
+         "probes-liveness.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration"],
+    ),
+}
+
+
+def _scheduled_run_check(case: str) -> dict:
+    """The case's objective as its file declares it, less the stack's state file, so the run's start is the bound."""
+    spec = yaml.safe_load((REPO / "bench" / "tasks" / case / "task.yaml").read_text())["verification_spec"]
+    (objective,) = [entry for entry in spec if entry["check"]["type"] == "audit_report_stored"]
+    check = dict(objective["check"])
+    assert check.pop("since_state_file") == "/opt/data/.bench-audit-chat-report.json"
+    return check
+
+
+def _store_scheduled_run(root: Path, audit: str, fid: str, extra: dict) -> None:
+    directory = root / audit / "acme" / "infra"
+    (directory / "runs").mkdir(parents=True)
+    envelope = {"repo": "acme/infra", "status": "UPDATED", "finished_at": (STARTED + timedelta(minutes=5)).isoformat(),
+                "document": {"findings": [{"id": fid}, {"id": "no-environment-label.acme._.cluster-x"}]}, **extra}
+    (directory / "latest.json").write_text(json.dumps(envelope), encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+def test_each_scheduled_run_case_declares_the_check(case):
+    audit = SCHEDULED_RUN_CASES[case][0]
+    node = parse_node({**_scheduled_run_check(case), "since_state_file": "/opt/data/.bench-audit-chat-report.json"})
+    assert isinstance(node, AuditReportStoredVerifier)
+    assert node.audit == audit
+    assert node.required_envelope == {"scheduled": True, "precheck": None}
+    assert node.finding is not None and len(node.finding.id_contains) == 2
+    assert node.required_finding_phrases == []
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+def test_a_scheduled_run_that_stored_the_planted_finding_passes(root, case):
+    audit, fid, _ = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, fid, {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="a-requested-run"),
+        pytest.param({"scheduled": True, "precheck": "unchanged"}, id="closed-by-the-precheck"),
+    ],
+)
+def test_a_planted_finding_not_stored_by_a_full_scheduled_run_fails(root, case, extra):
+    audit, fid, _ = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, fid, extra)
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+@pytest.mark.parametrize("miss", [0, 1], ids=["another-object", "another-check"])
+def test_a_scheduled_run_without_the_planted_finding_fails(root, case, miss):
+    audit, _, misses = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, misses[miss], {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "fail"

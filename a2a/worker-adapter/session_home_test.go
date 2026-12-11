@@ -8,14 +8,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 )
 
 func writeSessionHome(t *testing.T, withManifest bool) string {
 	t.Helper()
 	dir := t.TempDir()
-	files := map[string][]byte{"CLAUDE.md": []byte("persona\n"), "skills/triage/SKILL.md": []byte("---\nname: triage\n---\n")}
+	files := map[string][]byte{coreagent.InstructionsFile: []byte("persona\n"), "skills/triage/SKILL.md": []byte("---\nname: triage\n---\n")}
 	for rel, data := range files {
 		p := filepath.Join(dir, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -25,6 +25,11 @@ func writeSessionHome(t *testing.T, withManifest bool) string {
 			t.Fatal(err)
 		}
 	}
+	// Harness state beside the persona: outside the scope, so the manifest
+	// doesn't list it and the check doesn't read it.
+	if err := os.WriteFile(filepath.Join(dir, "hooks.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if withManifest {
 		if err := os.WriteFile(filepath.Join(dir, persona.IntegrityManifestFile), persona.FormatIntegrityManifest(files), 0o644); err != nil {
 			t.Fatal(err)
@@ -33,14 +38,13 @@ func writeSessionHome(t *testing.T, withManifest bool) string {
 	return dir
 }
 
-// Another harness's persona is checked against that harness's scope: here
-// one whose persona is instructions.md and skills. A changed file in the scope is
-// refused.
+// The check uses the scope it's given, not core-agent's: here a persona of
+// persona.md and tools/. A changed file in that scope is refused.
 func TestCheckSessionHomeUsesTheHarnessScope(t *testing.T) {
 	scope := func(rel string) bool {
-		return rel == "instructions.md" || rel == "skills" || strings.HasPrefix(rel, "skills/")
+		return rel == "persona.md" || rel == "tools" || strings.HasPrefix(rel, "tools/")
 	}
-	files := map[string][]byte{"instructions.md": []byte("persona\n"), "skills/triage/SKILL.md": []byte("---\nname: triage\n---\n")}
+	files := map[string][]byte{"persona.md": []byte("persona\n"), "tools/triage/SKILL.md": []byte("---\nname: triage\n---\n")}
 	dir := t.TempDir()
 	for rel, data := range files {
 		p := filepath.Join(dir, rel)
@@ -58,17 +62,17 @@ func TestCheckSessionHomeUsesTheHarnessScope(t *testing.T) {
 	if err := CheckSessionHome(dir, scope, log); err != nil {
 		t.Fatalf("an unchanged persona: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "instructions.md"), []byte("changed\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "persona.md"), []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckSessionHome(dir, scope, log); err == nil || !strings.Contains(err.Error(), "instructions.md") {
-		t.Errorf("a changed instructions.md: err = %v, want it named", err)
+	if err := CheckSessionHome(dir, scope, log); err == nil || !strings.Contains(err.Error(), "persona.md") {
+		t.Errorf("a changed persona.md: err = %v, want it named", err)
 	}
 }
 
 func TestAMissingPersonaDirectoryIsLoggedAsMissing(t *testing.T) {
 	var buf bytes.Buffer
-	if err := CheckSessionHome(filepath.Join(t.TempDir(), "absent"), lib.SessionHomeCovers, slog.New(slog.NewTextHandler(&buf, nil))); err != nil {
+	if err := CheckSessionHome(filepath.Join(t.TempDir(), "absent"), coreagent.Covers, slog.New(slog.NewTextHandler(&buf, nil))); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(buf.String(), "the persona directory is missing") {
@@ -96,7 +100,7 @@ func TestCheckSessionHome(t *testing.T) {
 				}
 			}
 			var buf bytes.Buffer
-			err := CheckSessionHome(dir, lib.SessionHomeCovers, slog.New(slog.NewTextHandler(&buf, nil)))
+			err := CheckSessionHome(dir, coreagent.Covers, slog.New(slog.NewTextHandler(&buf, nil)))
 			if tc.wantErr {
 				if err == nil || !strings.Contains(err.Error(), "skills/triage/SKILL.md") {
 					t.Errorf("err = %v, want the changed skill named", err)

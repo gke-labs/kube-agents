@@ -1,0 +1,241 @@
+name: Bus nats-server Version Tests
+
+# The operator's Go tests link nats-server from its go.mod, which is newer
+# than the version installs run (defaultA2ANATSImage), and newer than each
+# hop the bus upgrade steps through (images.json's A2A_NATS_HOP_IMAGES
+# entries; until those are listed the matrix is the pin alone). A bug that only shows on the shipped version can't fail them:
+# #8057's restore race failed on 2.11.17 and never on the linked version.
+# This workflow runs a small set of bus tests against the real binary of each
+# of those versions, through internal/bustest (#8350):
+#
+#   - busmigrate's one-to-three restore (the #8057 shape) and its subject
+#     append, on a real server;
+#   - the rendered nats.conf forming a cluster over verified routes, and its
+#     retry when the seed route port is taken;
+#   - bustest's own cluster check, a restart keeping the server's address and
+#     streams, and, in each module, a check that the server the tests reach
+#     is the named binary at its version (#8660);
+#   - Kill sending SIGKILL and no graceful stop: version-independent (a fake
+#     server), run here because the #7104 shape needs an abrupt loss;
+#   - the bus version walk's gate reading three real servers' /varz and
+#     /jsz (#8445). That one has no embedded form: it skips unless the
+#     binary is set, so this workflow is the only place it runs.
+#   - in a2a, through its copy of bustest (#8505): an ephemeral consumer
+#     create with one of three servers killed (the #7104 shape, which can hang
+#     on any version before 2.14.8 without lib's bounded retry), a server
+#     restart and a no-gap reconnect, the cross-route held hand-back, and the
+#     gateway's people desk following its KV bucket across a restart.
+#
+# The binary comes from the pinned image by digest, through
+# hack/nats-server-bin.sh: no container runtime, every blob checked against
+# its digest, read through mirror.gcr.io (Docker Hub's anonymous limit is per
+# runner IP, #7033), and cached by digest so most runs fetch nothing.
+#
+# tests/test_bus_version_workflow_run_names.py fails when a name in either
+# step's -run list matches no test, since go test runs nothing for it and
+# passes. Each test runs three times (-count=3): #8057's race showed in about half
+# the runs, so one pass proves little.
+#
+# The pin row is the one meant to be a required check, once it has run green
+# for a while; a hop row reports but does not block until the upgrade walk
+# under #8031 lands, since a hop failing today is information for the next
+# upgrade, not a regression in the pull request. The workflow runs on every
+# pull request and skips its steps when nothing it covers changed, so the pin
+# row always reports.
+
+on:
+  pull_request:
+    branches: [main, "release/**"]
+  merge_group:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - "k8s-operator/internal/bustest/**"
+      - "k8s-operator/internal/busmigrate/**"
+      - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+      - "k8s-operator/go.mod"
+      - "k8s-operator/go.sum"
+      - "a2a/internal/bustest/**"
+      - "a2a/lib/**"
+      - "a2a/gateway/people*.go"
+      - "a2a/gateway/gateway.go"
+      - "a2a/gateway/gateway_test.go"
+      - "a2a/gateway/console_test.go"
+      - "a2a/go.mod"
+      - "a2a/go.sum"
+      - "hack/nats-server-bin.sh"
+      - "images.json"
+      - ".github/workflows/bus-nats-server-versions.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+
+jobs:
+  versions:
+    name: List the bus nats-server versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      changed: ${{ steps.changed.outputs.changed == 'true' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect changes
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ""
+          filters: |
+            bus:
+              - "k8s-operator/internal/bustest/**"
+              - "k8s-operator/internal/busmigrate/**"
+              - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+              - "k8s-operator/go.mod"
+              - "k8s-operator/go.sum"
+              - "a2a/internal/bustest/**"
+              - "a2a/lib/**"
+              - "a2a/gateway/people*.go"
+              - "a2a/gateway/gateway.go"
+              - "a2a/gateway/gateway_test.go"
+              - "a2a/gateway/console_test.go"
+              - "a2a/go.mod"
+              - "a2a/go.sum"
+              - "hack/nats-server-bin.sh"
+              - "images.json"
+              - ".github/workflows/bus-nats-server-versions.yml"
+
+      # A step gated on the filter's own key, as
+      # tests/test_push_paths_match_change_filter.py holds every paired
+      # workflow to; the test job reads its output.
+      - name: Note that the bus changed
+        id: changed
+        if: steps.filter.outputs.bus == 'true' || github.event_name == 'workflow_dispatch'
+        run: echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # The pin and every hop, read from the tree, so a pin bump or a new hop
+      # changes the matrix with no edit here.
+      - name: List the versions
+        id: matrix
+        # Assigned first: a failing substitution inside echo's arguments would
+        # not fail the step.
+        run: |
+          matrix="$(hack/nats-server-bin.sh --matrix)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Bus tests on nats-server ${{ matrix.label }}
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.versions.outputs.matrix) }}
+    env:
+      RUN: ${{ needs.versions.outputs.changed }}
+      NATS_SERVER_BIN_CACHE: ${{ github.workspace }}/.nats-server-cache
+      NATS_SERVER_BIN_REGISTRY: mirror.gcr.io
+    steps:
+      - name: Checkout code
+        if: env.RUN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        if: env.RUN == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "k8s-operator/go.mod"
+          cache: true
+          cache-dependency-path: |
+            k8s-operator/go.sum
+            a2a/go.sum
+
+      # Pinned by version and by the sha256 of its archive, as in
+      # image-pin-report.yml.
+      - name: Install crane
+        if: env.RUN == 'true'
+        env:
+          CRANE_VERSION: v0.22.1
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          archive="go-containerregistry_Linux_x86_64.tar.gz"
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/${archive}"
+          echo "${CRANE_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" crane
+          sudo install -m 0755 "$RUNNER_TEMP/crane" /usr/local/bin/crane
+          crane version
+
+      # Keyed by the image digest and the script: a cached binary is the one
+      # that digest names, the script checks every blob before it writes one
+      # and re-hashes it on a hit, and a change to the script fetches afresh.
+      - name: Restore the nats-server binary
+        if: env.RUN == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .nats-server-cache
+          key: nats-server-${{ matrix.digest }}-linux-amd64-${{ hashFiles('hack/nats-server-bin.sh') }}
+
+      - name: Fetch nats-server ${{ matrix.version }}
+        id: fetch
+        if: env.RUN == 'true'
+        env:
+          REF: ${{ matrix.ref }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          bin="$(hack/nats-server-bin.sh "$REF")"
+          "$bin" --version
+          {
+            echo "A2A_BUS_NATS_SERVER_BIN=$bin"
+            echo "A2A_BUS_NATS_SERVER_VERSION=$VERSION"
+          } >> "$GITHUB_ENV"
+
+      - name: Run the operator's bus tests
+        if: env.RUN == 'true'
+        working-directory: k8s-operator
+        env:
+          # Set here, not with the binary above, so a step that stops
+          # exporting the binary fails the real-server-only test instead of
+          # letting it skip while the job stays green (#8614).
+          A2A_BUS_REAL_SERVER_REQUIRED: "1"
+        run: |
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion)$' \
+            ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
+
+      # Runs after a red operator step too, so one run shows both modules, but
+      # never without the binary: these tests would run embedded instead.
+      - name: Run a2a's bus tests
+        if: env.RUN == 'true' && !cancelled() && steps.fetch.outcome == 'success'
+        working-directory: a2a
+        run: |
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait|TestAssertion19_SurvivesServerRestart|TestAssertion20_ReconnectNoGapDedupHolds|TestHeldStopHandsBackAtOnceAcrossAClusterRoute|TestThePeopleMapFollowsTheBucketAcrossAServerRestart)$' \
+            ./internal/bustest/ ./lib/ ./gateway/
+
+      - name: Nothing the bus tests cover changed
+        if: env.RUN != 'true'
+        run: echo "No bus test, bus package, nats pin or hop changed; skipped."

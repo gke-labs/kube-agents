@@ -15,6 +15,7 @@
         "a2a.kubeagents.dev/context-id": "ctx",
         "a2a.kubeagents.dev/correlation-id": "",
         "a2a.kubeagents.dev/rehydration-primer": "",
+        "a2a.kubeagents.dev/session-harness": "core-agent",
         "a2a.kubeagents.dev/session-key": "fixture:plain",
         "a2a.kubeagents.dev/task-id": "task-1"
       }
@@ -188,6 +189,7 @@
         "a2a.kubeagents.dev/context-id": "ctx",
         "a2a.kubeagents.dev/correlation-id": "",
         "a2a.kubeagents.dev/rehydration-primer": "",
+        "a2a.kubeagents.dev/session-harness": "core-agent",
         "a2a.kubeagents.dev/session-key": "fixture:bus-ca",
         "a2a.kubeagents.dev/task-id": "task-1"
       }
@@ -383,6 +385,7 @@
         "a2a.kubeagents.dev/context-id": "ctx",
         "a2a.kubeagents.dev/correlation-id": "",
         "a2a.kubeagents.dev/rehydration-primer": "",
+        "a2a.kubeagents.dev/session-harness": "core-agent",
         "a2a.kubeagents.dev/session-key": "fixture:reused",
         "a2a.kubeagents.dev/session-reuse": "true",
         "a2a.kubeagents.dev/task-id": "task-1"
@@ -561,6 +564,7 @@
         "a2a.kubeagents.dev/context-id": "ctx",
         "a2a.kubeagents.dev/correlation-id": "",
         "a2a.kubeagents.dev/rehydration-primer": "",
+        "a2a.kubeagents.dev/session-harness": "core-agent",
         "a2a.kubeagents.dev/session-key": "fixture:cluster-view",
         "a2a.kubeagents.dev/task-id": "task-1"
       }
@@ -721,6 +725,16 @@
               "value": "default"
             },
             {
+              "name": "SANDBOX_MEMORY_LIMIT_BYTES",
+              "valueFrom": {
+                "resourceFieldRef": {
+                  "containerName": "worker",
+                  "resource": "limits.memory",
+                  "divisor": "0"
+                }
+              }
+            },
+            {
               "name": "KUBE_PROXY_CA_FILE",
               "value": "/var/run/secrets/kubeagents/kube-proxy-ca/ca.crt"
             }
@@ -818,6 +832,7 @@
         "a2a.kubeagents.dev/context-id": "ctx",
         "a2a.kubeagents.dev/correlation-id": "",
         "a2a.kubeagents.dev/rehydration-primer": "",
+        "a2a.kubeagents.dev/session-harness": "core-agent",
         "a2a.kubeagents.dev/session-key": "fixture:harness",
         "a2a.kubeagents.dev/task-id": "task-1"
       }
@@ -910,7 +925,7 @@
             },
             {
               "name": "A2A_HARNESS",
-              "value": "claude-code"
+              "value": "core-agent"
             },
             {
               "name": "A2A_HARNESS_UNISOLATED"
@@ -995,6 +1010,7 @@
         "a2a.kubeagents.dev/context-id": "ctx",
         "a2a.kubeagents.dev/correlation-id": "",
         "a2a.kubeagents.dev/rehydration-primer": "",
+        "a2a.kubeagents.dev/session-harness": "core-agent",
         "a2a.kubeagents.dev/session-key": "fixture:gvisor",
         "a2a.kubeagents.dev/task-id": "task-1"
       }
@@ -1166,6 +1182,7 @@
       "annotations": {
         "a2a.kubeagents.dev/addressee": "warm",
         "a2a.kubeagents.dev/bus-transport": "01ba4719c80b6fe9",
+        "a2a.kubeagents.dev/session-harness": "core-agent",
         "a2a.kubeagents.dev/session-reuse": "true",
         "a2a.kubeagents.dev/warm": "true",
         "a2a.kubeagents.dev/warm-shape": "19068ae9ba6578c5"

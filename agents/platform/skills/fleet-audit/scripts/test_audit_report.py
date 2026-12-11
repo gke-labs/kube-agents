@@ -143,6 +143,8 @@ PRECHECK_STREAMS = frozenset(
         "stockout-prevention",
     }
 )
+# The script that writes the two SOP numbers of a cron prompt, in the checkout.
+SOP_GEOGRAPHY_SCRIPT = Path(__file__).resolve().parents[5] / "scripts" / "generate_sop_geography.py"
 SOP_FILENAMES = {
     "compliance-audit": "compliance_audit_sop.md",
     "security-patch-orchestrator": "security_patch_orchestrator_sop.md",
@@ -276,6 +278,7 @@ NUMBER_WORDS = {
             "thirty-two",
             "thirty-three",
             "thirty-four",
+            "thirty-five",
         )
     )
 }
@@ -3573,8 +3576,16 @@ class TestAuditCatalogue(unittest.TestCase):
         # same anchoring as test_check_rosters_match_the_sops, and same reason.
         trailing = re.compile(r"\((((?:`[^`]+`)(?:,\s*)?)+)\)\s*$")
         token = re.compile(r"`([^`]+)`")
+        # A prompt may hold a placeholder for each of the two numbers, which the
+        # image build replaces (`generate_sop_geography.py --fill`). Grade the
+        # text that the image ships: the fill writes the numbers, and the
+        # assertions below measure the SOP on their own. The fill does not read
+        # a prompt that states numbers.
+        generator = importlib.util.spec_from_file_location("generate_sop_geography", SOP_GEOGRAPHY_SCRIPT)
+        fill = importlib.util.module_from_spec(generator)
+        generator.loader.exec_module(fill)
         for audit_id, spec in audit_report.AUDITS.items():
-            prompt = jobs[audit_id]["prompt"]
+            prompt = fill.rewrite_prompt_line(jobs[audit_id]["prompt"], sop_dir, fill=True)
             name = SOP_FILENAMES[audit_id]
             lines = (sop_dir / name).read_text(encoding="utf-8").splitlines()
             with self.subTest(audit=audit_id):
@@ -33304,6 +33315,22 @@ class TestReportStore(HarnessTestCase):
         self.assertEqual(self.stdout_json()["status"], "OPENED")
         self.assert_the_envelope_keeps_its_runs_start(self.stored(), own)
 
+    def test_an_envelope_the_chat_report_would_push_over_the_cap_is_stored_without_it(self):
+        """The chat report is optional: an envelope it would push past the
+        store's body cap is written without it, never refused."""
+        envelope = self.envelope()
+        envelope["ledger_body"] = "x" * (audit_report.STORE_BODY_MAX_BYTES - 1000)
+        envelope[audit_report.ENVELOPE_REPORT_KEY] = audit_report.envelope_chat_report("y" * 4000, False)
+        self.assertTrue(audit_report.write_report(AUDIT, envelope, NOW))
+        stored = self.stored()
+        self.assertNotIn(audit_report.ENVELOPE_REPORT_KEY, stored)
+        self.assertEqual(stored["current_ids"], ["a", "b"])
+        # One under the cap keeps its report.
+        small = self.envelope()
+        small[audit_report.ENVELOPE_REPORT_KEY] = audit_report.envelope_chat_report("short", False)
+        self.assertTrue(audit_report.write_report(AUDIT, small, NOW.replace(minute=31)))
+        self.assertIn(audit_report.ENVELOPE_REPORT_KEY, self.stored())
+
     def test_a_written_report_is_read_back_for_the_same_ledger(self):
         audit_report.write_report(AUDIT, self.envelope(), NOW)
         memory = audit_report.read_report_memory(AUDIT, 42, "acme/fleet")
@@ -35277,6 +35304,24 @@ class TestNoForge(BaseTestCase):
         self.assertEqual(len(latest["document"]["findings"]), 4)
         self.assertEqual(self.recorder.calls, [])
 
+    def test_the_stored_envelope_carries_the_summary_as_its_chat_report(self):
+        """#5618: the A2A gateway posts the envelope's report, the words the chat record holds."""
+        out = self.finish(make_doc(findings=THREE_SEVERITIES))
+        report = json.loads((self.store() / "latest.json").read_text(encoding="utf-8"))[audit_report.ENVELOPE_REPORT_KEY]
+        self.assertEqual(report["schema"], "kube-agents.report/v1")
+        self.assertEqual(report["text"], out["summary"])
+        self.assertFalse(report["silent"])
+        # No card until its builder reaches the sandbox (#6162).
+        self.assertNotIn("card", report)
+
+    def test_a_lone_surrogate_in_the_findings_still_stores_the_run(self):
+        """A broken emoji escape (`"\\ud83d"`) survives json.loads; the report must not fail `finish`."""
+        out = self.finish(make_doc(findings=[make_finding(fid="s", title="Namespace \ud83d has no NetworkPolicy", obj="crit-\ud83d")]))
+        latest = json.loads((self.store() / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["status"], audit_report.NO_FORGE_STATUS)
+        self.assertNotIn("\ud83d", latest[audit_report.ENVELOPE_REPORT_KEY]["text"])
+        self.assertTrue(out["summary"])
+
     def test_a_later_start_while_this_run_publishes_does_not_stamp_its_envelope(self):
         """#4268: `finish` reads its run's start before its checks. A later
         `start` that rewrites the run record as soon as `findings_predate_run`
@@ -35818,6 +35863,39 @@ class TestChatReport(HarnessTestCase):
         self.assertEqual(lines[-1], "Ledger: https://github.com/acme/fleet/issues/7")
         self.assertNotIn("chat_report", self.stdout_json())
 
+    def test_the_stored_envelope_carries_the_ledger_report_as_its_chat_report(self):
+        """#5618: the A2A gateway posts the envelope's report in place of the run's final message."""
+        self.harness.replies = {
+            "issue-list": {"issues": []},
+            "issue-create": created("issue", "https://github.com/acme/fleet/issues/7"),
+        }
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        self.assertEqual(self.run_finish(make_doc()), 0)
+        [(_, text)] = self.entries()
+        latest = json.loads((self.store_dir() / "latest.json").read_text(encoding="utf-8"))
+        report = latest[audit_report.ENVELOPE_REPORT_KEY]
+        self.assertEqual(
+            (report["schema"], report["text"], report["silent"]), ("kube-agents.report/v1", text, False)
+        )
+        self.assertNotIn("card", report)
+
+    def test_a_chat_text_that_fails_to_render_still_lands_the_store_write(self):
+        """The render fails before the write too, but only after it does the run fail, as before the report."""
+        self.harness.replies = {
+            "issue-list": {"issues": []},
+            "issue-create": created("issue", "https://github.com/acme/fleet/issues/7"),
+        }
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("render failed")
+
+        self.patch_attr("render_chat_report", boom)
+        self.assertNotEqual(self.run_finish(make_doc()), 0)
+        latest = json.loads((self.store_dir() / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["issue_number"], 7)
+        self.assertNotIn(audit_report.ENVELOPE_REPORT_KEY, latest)
+
     def test_detail_lines_sit_between_the_audit_line_and_the_ledger_url(self):
         payload = {"status": "UPDATED", "issue_url": "https://github.com/acme/fleet/issues/7",
                    "new": 2, "resolved": 1, "prs_opened": ["https://github.com/acme/fleet/pull/9"],
@@ -35929,6 +36007,10 @@ class TestChatReport(HarnessTestCase):
         self.assertEqual(repo, "acme/fleet")
         self.assertTrue(text.splitlines()[0].startswith(f"{audit_report.audit_name(AUDIT)}: "))
         self.assertTrue(text.splitlines()[-1].startswith("Ledger: "))
+        # #5618: the stored envelope carries the same words for the A2A gateway.
+        latest = json.loads((self.store_dir() / "latest.json").read_text(encoding="utf-8"))
+        report = latest[audit_report.ENVELOPE_REPORT_KEY]
+        self.assertEqual((report["text"], report["silent"]), (text, bool(self.stdout_json()["silent_ok"])))
 
     def test_a_finish_with_no_start_does_not_join_a_stale_record(self):
         audit_report.open_chat_report(AUDIT, "acme/a", NOW)
@@ -36654,6 +36736,13 @@ class TestShadowRun(BaseTestCase):
         self.append_chat_report.assert_not_called()
         self.save_chat_verdict.assert_not_called()
 
+    def test_a_shadow_runs_envelope_carries_no_chat_report_to_post(self):
+        """The gateway posts an envelope's `report`; a shadow run's is kept, never posted (#5618)."""
+        self.finish(make_doc(findings=THREE_SEVERITIES))
+        latest = json.loads((self.shadow_store() / "latest.json").read_text())
+        self.assertTrue(latest[audit_report.SHADOW_KEY])
+        self.assertNotIn(audit_report.ENVELOPE_REPORT_KEY, latest)
+
     def test_a_shadow_start_writes_no_run_start_record(self):
         # A shadow run's report goes to its own stream, so a run-start record
         # under the live audit would show a shadow run that died as an
@@ -36826,6 +36915,256 @@ class TestShadowRun(BaseTestCase):
     def test_several_repositories_with_none_chosen_write_under_no_forge(self):
         with patch.object(audit_report, "resolve_repo_or_no_forge", side_effect=audit_report.NoGitOpsRepo("several")):
             self.assertEqual(audit_report.shadow_store_repo(AUDIT), audit_report.NO_FORGE_REPO)
+
+    def test_a_delegated_search_start_reads_no_repository_and_records_the_search_owed(self):
+        # A fleet-audit profile task's credential reads no repository (#7950):
+        # its start searches nothing, and its record and output say the
+        # search is owed by another task, so finish withholds rather than
+        # reading an empty `searched` as a search that found nothing.
+        with patch.object(audit_report, "discover_declarations") as discover, patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            out = self.start(audit_report.STORE_ONLY_FLAG)
+        discover.assert_not_called()
+        self.assertEqual(self.only_search_clones(), [])
+        # Nothing new reaches the model: the mark is the run record's alone,
+        # and start's output reads as a run whose search found no repository.
+        self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, out)
+        self.assertEqual(out[audit_report.DECLARED_INTENT_SEARCHED_KEY], [])
+        self.assertIn("acme/gitops", out[audit_report.DECLARED_INTENT_REPOS_KEY])
+        raw = json.loads(Path(audit_report.run_record_path_for(AUDIT)).read_text(encoding="utf-8"))
+        self.assertTrue(raw[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        self.assertEqual(raw[audit_report.RUN_RECORD_SEARCHED_KEY], [])
+        record = audit_report.read_run_record(AUDIT)
+        self.assertIsNotNone(record)
+        self.assertEqual(record[audit_report.RUN_RECORD_SEARCHED_KEY], [])
+        declarations = json.loads(Path(out[audit_report.DECLARATIONS_PATH_KEY]).read_text(encoding="utf-8"))
+        self.assertEqual(declarations[audit_report.DECLARATIONS_KEY], [])
+
+    def delegated_store(self, run_id="task-1", fails=None):
+        store = mock.MagicMock()
+        self.patch_attr("shadow_store_repo", lambda audit_id: "acme/gitops")
+        if fails is not None:
+            store.request_declared.side_effect = fails
+        self.patch_attr("_report_store_client", lambda: store)
+        status = audit_report._report_status()
+        patcher = patch.object(status, "task_id_from_credential", return_value=run_id)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return store
+
+    def test_a_delegated_start_asks_the_broker_for_its_record_on_its_own_stream(self):
+        # The broker computes the record (#7950): start asks once, with no
+        # body, on the run's own stream and under its own task id.
+        store = self.delegated_store()
+        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            self.start(audit_report.STORE_ONLY_FLAG)
+        store.request_declared.assert_called_once_with(f"{AUDIT}-canary", "acme/gitops", "task-1")
+
+    def test_a_delegated_start_whose_request_fails_still_starts_and_withholds(self):
+        self.delegated_store(fails=RuntimeError("HTTP 502"))
+        lines: list[str] = []
+        real_log = audit_report.log
+        with patch.object(audit_report, "log", side_effect=lambda msg: (lines.append(msg), real_log(msg))), patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            out = self.start(audit_report.STORE_ONLY_FLAG)
+        self.assertIsNotNone(out)
+        self.assertTrue(audit_report.read_run_record(AUDIT)[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        self.assertTrue(any("computed no record" in line and "withheld" in line for line in lines), lines)
+        # Fixed text only: the exception's type, never its message.
+        self.assertTrue(any("(RuntimeError)" in line for line in lines), lines)
+        self.assertFalse(any("HTTP 502" in line for line in lines), lines)
+
+    def test_the_task_decides_whether_the_search_is_delegated(self):
+        # Decided as shadow mode is, not by the model: only a shadow run
+        # dispatched from a schedule delegates; a shadow run started by hand
+        # (no trigger) and a live run search for themselves.
+        for stream, shadow, want in (
+            (f"{AUDIT}-canary", True, True),
+            (f"{AUDIT}-canary", False, False),
+            ("", True, False),
+            ("", False, False),
+            ("  ", True, False),
+        ):
+            with self.subTest(stream=stream, shadow=shadow):
+                with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: stream}):
+                    self.assertEqual(want, audit_report.search_is_delegated(shadow))
+
+    def test_a_delegated_start_on_an_install_with_no_repository_asks_nothing(self):
+        # Nothing to search, so nothing is owed: no request the broker would
+        # only refuse, and a log line that says so, not "withheld".
+        store = self.delegated_store()
+        self.patch_attr("shadow_store_repo", lambda audit_id: audit_report.NO_FORGE_REPO)
+        lines: list[str] = []
+        real_log = audit_report.log
+        with patch.object(audit_report, "log", side_effect=lambda msg: (lines.append(msg), real_log(msg))), \
+                patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            self.assertFalse(audit_report.request_delegated_search(AUDIT))
+        store.request_declared.assert_not_called()
+        self.assertTrue(any("no repository to search" in line for line in lines), lines)
+        self.assertFalse(any("withheld" in line for line in lines), lines)
+
+    def test_a_hand_started_shadow_start_asks_no_broker(self):
+        store = self.delegated_store()
+        with patch.object(audit_report, "discover_declarations", return_value=([], [], [])):
+            self.start(audit_report.STORE_ONLY_FLAG)
+        store.request_declared.assert_not_called()
+
+    def test_a_hand_started_shadow_start_still_searches(self):
+        with patch.object(audit_report, "discover_declarations", return_value=([], [], [])) as discover:
+            out = self.start(audit_report.STORE_ONLY_FLAG)
+        discover.assert_called_once()
+        self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, out)
+        raw = json.loads(Path(audit_report.run_record_path_for(AUDIT)).read_text(encoding="utf-8"))
+        self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, raw)
+
+    def delegated_record(self, **edit):
+        """A run record for a delegated search on acme/gitops, as a scheduled shadow run's `start` writes one."""
+        record = {"repo": "acme/gitops", "context_repos": [], audit_report.RUN_RECORD_SEARCHED_KEY: [],
+                  audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY: True}
+        record.update(edit)
+        return record
+
+    def stored_declared(self, raw, run_id="task-1"):
+        """Patch the broker store client to answer `raw` for this run's declared-intent record."""
+        store = mock.MagicMock()
+        self.patch_attr("shadow_store_repo", lambda audit_id: "acme/gitops")
+        store.read_declared.return_value = raw
+        self.patch_attr("_report_store_client", lambda: store)
+        status = audit_report._report_status()
+        patcher = patch.object(status, "task_id_from_credential", return_value=run_id)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return store
+
+    def delegated_doc(self):
+        api = make_finding(fid="api", severity="major", obj="Deployment/api", check="default-sa-automount",
+                           namespace="payments", cluster="prod-us-east", command="kubectl get sa default -n payments",
+                           remediation={"kind": "manifest", "path": "clusters/prod-us-east/payments/sa.yaml", "note": "x"})
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        audit_report.write_declarations(AUDIT, "acme/gitops", [])
+        return audit_report.validate_findings(make_doc(findings=[api], audit=AUDIT), AUDIT)
+
+    def test_finish_folds_the_brokers_record_and_declares_the_posture_it_covers(self):
+        # Through the join `finish` runs: the broker's record credits the
+        # publish repository's search and its declaration moves the finding.
+        self.stored_declared(json.dumps({
+            "run_id": "task-1", "repo": "acme/gitops", audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/gitops@0123abc"],
+            audit_report.DECLARATIONS_KEY: [{"check": "default-sa-automount", "namespace": "payments",
+                                             "object": "Deployment/api", "repo": "acme/gitops",
+                                             "path": "knowledge/api.md", "excerpt": "why"}],
+        }).encode())
+        doc = self.delegated_doc()
+        with contextlib.redirect_stderr(io.StringIO()):
+            declared_ids, _, _ = audit_report.join_harness_declarations(doc, self.delegated_record(), AUDIT, "acme/gitops")
+        self.assertEqual(["Deployment/api"], [e["object"] for e in doc["declared"]])
+        self.assertEqual([], doc["findings"])
+        self.assertEqual(1, len(declared_ids))
+        self.assertIn("acme/gitops@0123abc", doc.get(audit_report.DECLARED_INTENT_SEARCHED_KEY, []))
+
+    def test_finish_with_no_broker_record_declares_nothing_and_says_so(self):
+        # No record: nothing is declared and no search is credited, so the
+        # withhold takes the posture out; the reason is logged, never silent.
+        self.stored_declared(None)
+        doc = self.delegated_doc()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            declared_ids, _, _ = audit_report.join_harness_declarations(doc, self.delegated_record(), AUDIT, "acme/gitops")
+        self.assertEqual(([], []), (declared_ids, doc.get("declared", [])))
+        self.assertFalse(
+            [e for e in doc.get(audit_report.DECLARED_INTENT_SEARCHED_KEY, []) if e.startswith("acme/gitops@")]
+        )
+        self.assertIn("wrote no record for this run; withheld", err.getvalue())
+
+    def test_an_install_with_no_store_repository_reads_no_delegated_record(self):
+        store = self.stored_declared(b"{}")
+        self.patch_attr("shadow_store_repo", lambda audit_id: audit_report.NO_FORGE_REPO)
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+        store.read_declared.assert_not_called()
+
+    def test_a_delegated_searchs_record_is_read_for_this_run_and_repository(self):
+        good = {"check": "default-sa-automount", "namespace": "payments ", "object": "Deployment / checkout",
+                "repo": "acme/gitops", "path": "knowledge/checkout.md", "excerpt": "why", "extra": "dropped"}
+        store = self.stored_declared(json.dumps({
+            "run_id": "task-1", "repo": "acme/gitops",
+            audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/gitops@0123abc", "acme/other@0123abc", "acme/gitops@nothex"],
+            audit_report.DECLARATIONS_KEY: [good, "not a dict"],
+        }).encode())
+        # Read from the run's own stream: a canary's trigger names it.
+        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            searched, declarations = audit_report.delegated_search_result(AUDIT, self.delegated_record())
+        store.read_declared.assert_called_once_with(f"{AUDIT}-canary", "acme/gitops", "task-1")
+        # Only the record's own repository, with a commit, is credited.
+        self.assertEqual(["acme/gitops@0123abc"], searched)
+        # Rebuilt through the parser: canonical fields, nothing extra.
+        self.assertEqual([{"check": "default-sa-automount", "namespace": "payments", "object": "Deployment/checkout",
+                           "repo": "acme/gitops", "path": "knowledge/checkout.md", "excerpt": "why"}], declarations)
+
+    def test_a_delegated_searchs_declarations_are_held_to_the_parsers_rules(self):
+        base = {"check": "default-sa-automount", "namespace": "payments", "object": "Deployment/checkout",
+                "repo": "acme/gitops", "path": "knowledge/checkout.md"}
+        for name, edit in (
+            ("another repository", {"repo": "acme/other"}),
+            ("no repository", {"repo": None}),
+            ("another stream's check", {"check": "no-pdb"}),
+            ("an unknown check", {"check": "anything"}),
+            ("no Kind/name", {"object": "checkout"}),
+            ("a kind the check never names", {"check": "wi-gsa-iam-binding-unverifiable", "object": "Deployment/checkout"}),
+            ("an absolute path", {"path": "/etc/passwd"}),
+            ("a path out of the repository", {"path": "../x.md"}),
+            ("no path", {"path": ""}),
+            ("a blank cluster", {"cluster": " "}),
+            ("a bad expiry", {"expires": "soon"}),
+            ("a non-string namespace", {"namespace": 3}),
+        ):
+            with self.subTest(name=name):
+                entry = dict(base, **edit)
+                self.stored_declared(json.dumps({"run_id": "task-1", "repo": "acme/gitops",
+                                                 audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/gitops@0123abc"],
+                                                 audit_report.DECLARATIONS_KEY: [entry]}).encode())
+                self.assertEqual([], audit_report.delegated_search_result(AUDIT, self.delegated_record())[1])
+
+    def test_a_delegated_record_crediting_no_search_joins_no_declaration(self):
+        good = {"check": "default-sa-automount", "namespace": "payments", "object": "Deployment/checkout",
+                "repo": "acme/gitops", "path": "knowledge/checkout.md"}
+        self.stored_declared(json.dumps({"run_id": "task-1", "repo": "acme/gitops",
+                                         audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/other@0123abc"],
+                                         audit_report.DECLARATIONS_KEY: [good]}).encode())
+        self.assertEqual(([], []), audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+
+    def test_a_delegated_searchs_record_for_another_run_or_repository_is_no_record(self):
+        for name, body in (
+            ("another run", {"run_id": "task-2", "repo": "acme/gitops"}),
+            ("another repository", {"run_id": "task-1", "repo": "acme/other"}),
+            ("no repository", {"run_id": "task-1"}),
+            ("a list", []),
+        ):
+            with self.subTest(name=name):
+                self.stored_declared(json.dumps(body).encode())
+                self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+        self.stored_declared(b"{not json")
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+        self.stored_declared(None)
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+
+    def test_a_search_that_was_not_delegated_reads_no_record(self):
+        store = self.stored_declared(json.dumps({"run_id": "task-1", "repo": "acme/gitops"}).encode())
+        for record in (None, self.delegated_record(**{audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY: False})):
+            with self.subTest(record=record):
+                self.assertIsNone(audit_report.delegated_search_result(AUDIT, record))
+        store.read_declared.assert_not_called()
+
+    def test_a_delegated_search_with_no_store_or_run_id_reads_no_record(self):
+        self.patch_attr("_report_store_client", lambda: None)
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+        self.stored_declared(b"{}", run_id=None)
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+
+    def test_a_delegated_start_records_the_mark_finish_reads(self):
+        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            self.start(audit_report.STORE_ONLY_FLAG)
+        record = audit_report.read_run_record(AUDIT)
+        self.assertTrue(record[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        audit_report.release_in_flight(AUDIT)
+        self.start(audit_report.STORE_ONLY_FLAG)
+        self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, audit_report.read_run_record(AUDIT))
 
     def test_a_shadow_start_owes_the_gitops_repositorys_declared_intent_search(self):
         out = self.start(audit_report.STORE_ONLY_FLAG)
@@ -38180,6 +38519,17 @@ class TestStoreLedger(HarnessTestCase):
         own = self.a_later_start_lands_after_the_staleness_check()
         self.assertEqual(self.finish(make_doc()), 0, self.err)
         self.assert_the_envelope_keeps_its_runs_start(self.latest(), own)
+
+    def test_the_store_ledger_envelope_carries_the_summary_as_its_chat_report(self):
+        """#5618: as stored, the envelope's report is the summary the chat record holds."""
+        self.start()
+        self.touch(self.NETPOL)
+        self.assertEqual(self.finish(make_doc()), 0, self.err)
+        out = self.stdout_json()
+        report = self.latest()[audit_report.ENVELOPE_REPORT_KEY]
+        self.assertEqual(report["schema"], "kube-agents.report/v1")
+        self.assertEqual(report["text"], out["summary"])
+        self.assertEqual(report["silent"], bool(out["silent_ok"]))
 
     # -- the decision ----------------------------------------------------------
 
@@ -41786,6 +42136,40 @@ class TestRemediateWritesTheGeneratedBudget(HarnessTestCase):
         finding["remediation"] = {"kind": "manifest", "path": "clusters/prod-us-east/payments/own-pdb.yaml", "note": "x"}
         manifest = json.loads(pathlib.Path(self.manifest_file()).read_text())
         self.assertEqual(audit_report.requested_generated_fixes([finding], manifest, [str(finding["id"])]), {})
+
+
+class TestEnvelopeChatReport(unittest.TestCase):
+    """#5618: the envelope's `report` object, bounded and redacted."""
+
+    def test_the_text_is_cut_to_its_cap_as_written(self):
+        """Measured as `write_report` writes it: a non-ASCII or control character costs its escape."""
+        for char in ("é", "\x01", "a"):
+            with self.subTest(char=repr(char)):
+                text = char * audit_report.ENVELOPE_REPORT_TEXT_MAX
+                cut = audit_report.envelope_chat_report(text, False)["text"]
+                self.assertLessEqual(len(json.dumps(cut)) - 2, audit_report.ENVELOPE_REPORT_TEXT_MAX)
+                self.assertGreater(len(json.dumps(cut + char)) - 2, audit_report.ENVELOPE_REPORT_TEXT_MAX)
+                self.assertTrue(text.startswith(cut))
+
+    def test_the_text_gets_the_bodys_redaction_backstop(self):
+        secret = "ghp_" + "a" * 36
+        report = audit_report.envelope_chat_report(f"Token {secret} leaked.", True)
+        self.assertNotIn(secret, report["text"])
+        self.assertTrue(report["silent"])
+
+    def test_a_lone_surrogate_does_not_fail_the_report(self):
+        """A broken emoji escape in the findings has no UTF-8 form: it becomes "?"."""
+        report = audit_report.envelope_chat_report("Payments \ud83d namespace.", False)
+        self.assertEqual(report["text"], "Payments ? namespace.")
+
+    def test_a_report_that_cannot_build_leaves_the_envelope_without_one(self):
+        envelope = {"audit_id": "x"}
+
+        def boom():
+            raise RuntimeError("render failed")
+
+        self.assertIsNone(audit_report.attach_chat_report(envelope, boom, False))
+        self.assertEqual(envelope, {"audit_id": "x"})
 
 
 class ComplianceWiGsaUnverifiableDeclarableTests(unittest.TestCase):

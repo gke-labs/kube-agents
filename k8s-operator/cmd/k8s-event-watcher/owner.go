@@ -26,7 +26,6 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
 
@@ -83,7 +82,7 @@ var errNoRESTClient = errors.New("the cluster client has no REST transport")
 // workload into one incident on it (_fold_key). One per cluster, beside that
 // cluster's dispatcher, reading through the cluster's own client.
 type ownerResolver struct {
-	client  kubernetes.Interface
+	client  coreV1Client
 	timeout time.Duration
 	now     func() time.Time
 
@@ -96,7 +95,7 @@ type ownerResolver struct {
 	skipUntil time.Time
 }
 
-func newOwnerResolver(client kubernetes.Interface) *ownerResolver {
+func newOwnerResolver(client coreV1Client) *ownerResolver {
 	return &ownerResolver{
 		client:  client,
 		timeout: ownerLookupTimeout,

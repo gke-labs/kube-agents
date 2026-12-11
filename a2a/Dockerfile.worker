@@ -20,8 +20,8 @@
 # the bases like any other.
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27-alpine
-ARG NODE_IMAGE=node
-ARG NODE_VERSION=24-slim
+ARG DEBIAN_IMAGE=debian
+ARG DEBIAN_VERSION=trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # --- adapter build stage ---
 FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
@@ -30,40 +30,58 @@ FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
 # fetches a newer one instead of failing the build (#1138).
 ENV GOTOOLCHAIN=local
 WORKDIR /src
+# go-licenses at the version hack/licenses/go.mod pins, built ahead of the
+# module so its layer caches.
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY a2a/go.mod a2a/go.sum ./
 RUN go mod download
 COPY a2a/ .
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags="-w -s" -o /out/worker-adapter ./cmd/worker-adapter
 # The core-agent harness runner, which the worker adapter starts once per
-# turn when a pod selects the core-agent harness (A2A_HARNESS=core-agent).
+# turn. core-agent is the worker's harness: an unset A2A_HARNESS selects it.
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags="-w -s" -o /out/core-agent-harness ./cmd/core-agent-harness
-# The session agent's Claude Code home: the persona as CLAUDE.md and the
-# cluster agent's read-only skills as skills/<name>/SKILL.md, adapted for a
-# session by cmd/session-persona. agents/cluster/skills stays the one source
+# The session agent's persona and the cluster agent's read-only skills, in
+# the core-agent harness's layout (instructions.md and skills/), adapted for
+# a session by cmd/session-persona. agents/cluster/skills stays the one source
 # of the skills; the build fails if one of them stops parsing as a skill.
 COPY agents/cluster/skills/ /skills/
-# The persona and skills in the core-agent harness's layout (instructions.md
-# and skills/), for a core-agent session pod. That tree names core-agent's
-# tools where the Claude Code tree names Claude Code's.
-RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md -out /out/claude \
+RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
+# The license and NOTICE of each Go module in the two binaries, and this
+# repository's LICENSE, for the image to ship (hack/licenses/notices.sh). The
+# build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
+COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
+COPY LICENSE /licenses/LICENSE
+RUN GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness
 
 # --- runtime ---
-FROM ${NODE_IMAGE}:${NODE_VERSION}
+FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION}
+
+# The worker's user. Debian, not the node image the worker used to be built
+# on: nothing in the image runs Node (the worker adapter and the core-agent
+# harness are Go binaries, and each MCP server the harness starts is the worker
+# adapter itself), so the image carries no Node runtime and no npm. That image
+# supplied this user, and the name, the ids and the home are kept as it had
+# them: the session spawner runs the pod as UID 1000 (a2a/gateway/spawn.go,
+# workerRunAsUser), and the operator runs profile workers as 1000 with a volume
+# at /home/node (k8s-operator/internal/controller/agentprofile_pool.go). The
+# home's mode is set because Debian 13's useradd makes it 0700, where the
+# image before this one had 0755.
+RUN groupadd --gid 1000 node \
+    && useradd --uid 1000 --gid node --shell /bin/bash --create-home node \
+    && chmod 0755 /home/node \
+    && test "$(id -u node):$(id -g node)" = 1000:1000 \
+    && test "$(getent passwd node | cut -d: -f6)" = /home/node \
+    && test "$(stat -c '%U:%G %a' /home/node)" = 'node:node 755'
 
 WORKDIR /app
-# The agent SDK's platform package carries the harness as a native binary at
-# node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude, the path
-# DefaultHarnessPath in worker-adapter/harness.go names. Pinned to the
-# version these stream-json shapes were proved against, and installed from the
-# committed lockfile in a2a/worker-harness with `npm ci`, so the SDK's own
-# dependencies are the reviewed set rather than whatever the registry serves at
-# build time (#6948). Dependabot proposes bumps to that directory.
-COPY a2a/worker-harness/package.json a2a/worker-harness/package-lock.json ./
-RUN npm ci \
-    && npm cache clean --force
+# The image's agent harness is core-agent (core-agent-harness, copied in
+# below), which an unset harness selector means. The prototype Claude Agent
+# SDK harness was removed (#6707), and a pod that names claude-code is refused.
 
 # The temporary cluster view (on by default on the session route, or the
 # operator flag A2A_SESSION_CLUSTER_VIEW): stock
@@ -87,9 +105,9 @@ RUN npm ci \
 # broker's session role refuses them anyway, and the forge is reached through
 # the version-control verbs. The forwarder itself lives under libexec, off
 # PATH, so the only shim on PATH is gcloud.
-ARG KUBECTL_VERSION=1.35.10
-ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea6d83b6327
-ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
+ARG KUBECTL_VERSION=1.36.8
+ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY deploy/sandbox/kubectl_session_fastpath.py /tmp/kubectl_session_fastpath.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
@@ -100,7 +118,9 @@ COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexe
 # deploy/sandbox/kubectl-admit.py: its state in a directory the node user owns, the guard as a
 # library (nothing starts it as a daemon here; the worker adapter is PID 1), and a command that
 # finds the pod busy run as before, never refused, so its only refusal is a read larger than
-# the pod can ever hold. No limit file is written, so the limit is the cgroup's memory.max.
+# the pod can ever hold. No limit file is written: the limit is SANDBOX_MEMORY_LIMIT_BYTES, which
+# the gateway sets from the container's limit through the Downward API, else the cgroup's
+# memory.max, else (under gVisor with neither) a fail-closed figure (#8100).
 COPY --chmod=0644 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-admit
 COPY --chmod=0644 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-memory-guard
 # The table's directory first, so it's 0755: a COPY --chmod creates every
@@ -111,7 +131,11 @@ COPY --chmod=0644 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-
 # keeps its mode; the RUN after the table checks it as that user.
 RUN mkdir -p /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
+# The upgrade takes the fixes Debian has published since the base image was
+# built. The base is pinned by digest, so without it the image keeps that
+# build's package versions until the pin moves.
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -c 'import yaml' \
@@ -137,13 +161,25 @@ RUN python3 -I -B /tmp/kubectl_session_fastpath.py /usr/local/libexec/kubectl-ad
     && chmod 0644 /usr/local/share/kube-agents/kubectl-session-fastpath \
     && test -s /usr/local/share/kube-agents/kubectl-session-fastpath \
     && rm /tmp/kubectl_session_fastpath.py
-# The worker's user reads both files: the admission's table, and the wrapper's
-# fast-path figures. Root reads through any mode, so only this check sees one
-# the user can't (the 0644 directory above).
-RUN su node -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-session-fastpath'
+# kubectl's preferences file (deploy/sandbox/kubectl-kuberc.yaml), which the wrapper below
+# names in KUBERC on every call: its one entry defaults `describe` to --show-events=true,
+# because kubectl 1.36 prints no Events for a describe that matches more than one object.
+# Root-owned and 0644, so the worker's user reads it and cannot change it. The sandbox
+# image's Dockerfile says what the file may hold and what --kuberc does here.
+COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agents/kubectl-kuberc.yaml
+# The worker's user reads all three files: the admission's table, the wrapper's
+# fast-path figures and kubectl's preferences. Root reads through any mode, so only
+# this check sees one the user can't (the 0644 directory above), or one it can write.
+RUN su node -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-session-fastpath && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents'
 # The kubectl wrapper: deploy/sandbox/session-kubectl.sh says what it does on
 # each kind of pod.
 COPY --chmod=0755 deploy/sandbox/session-kubectl.sh /usr/local/bin/kubectl
+# kubectl exits 1 on every command when the file KUBERC names is missing, unreadable or
+# not a preferences document it knows, so this runs the installed kubectl through the
+# wrapper as the worker's user: `describe --help` needs no server, and fails on a file
+# kubectl cannot decode, an option `describe` does not have, or a value it does not
+# take. Nothing else in this image's build runs kubectl against the installed file.
+RUN su node -s /bin/sh -c '/usr/local/bin/kubectl describe --help >/dev/null'
 # credential-proxy-exec is a launcher that imports the client as a module, so
 # Python loads the client from bytecode compiled here and does not compile its
 # source at every brokered call (deploy/sandbox/Dockerfile says more).
@@ -202,7 +238,17 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/scripts/fleet_scope_args.py \
      agents/platform/scripts/collector_run.py \
      agents/platform/scripts/broker_admission.py \
+     agents/platform/scripts/declared_intent_search.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
      /opt/kube-agents/scripts/fleet-audit/
+# The collector commands whose record a delegated child's worker returns as the
+# command printed it, not as its model retyped it (#5620,
+# a2a/worker-adapter/verbatimresult.go): read once at the worker's start, under
+# the script root and held to the script mode's file check, so neither a prompt
+# nor the agent can add one. tests/test_worker_fleet_audit_scripts.py holds each
+# entry to a collector this image ships, its flag and its record prefix.
+COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.json \
+     /opt/kube-agents/scripts/fleet-audit/verbatim-results.json
 # The compliance audit's collector (collect.py and its closure, #5623): each
 # fan-out child runs it for its one cluster (--project with --cluster),
 # read-only, on its confined
@@ -210,6 +256,10 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
 # Its webhook check imports the fleet-upgrade-verification readiness modules
 # from parents[2]/fleet-upgrade-verification/scripts, relative to collect.py,
 # so they go there as in the skill's own layout. Same tests and drift check.
+# The fleet consistency drift collector (fleet_drift.py, #5620) needs nothing
+# beyond collect.py's closure: each cluster child prints its cluster's record
+# (--cluster-record) and the parent votes over them (--vote-records), which
+# reads no cluster.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
@@ -224,9 +274,10 @@ COPY agents/platform/skills/fleet-upgrade-verification/scripts/readiness_rules/ 
 # deploy/docker/test_script_root_ownership.py can't vouch for.
 RUN chmod -R u=rwX,go=rX /opt/kube-agents/fleet-upgrade-verification
 RUN cd /opt/kube-agents/scripts/fleet-audit \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, audit_report, collect; assert collect._upgrade_readiness() is not None" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect; assert collect._upgrade_readiness() is not None" \
     && PYTHONDONTWRITEBYTECODE=1 python3 audit_report.py finish --help | grep -q -- --dry-run \
     && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
@@ -288,28 +339,33 @@ RUN mkdir -p /opt/credential-proxy/bin \
            echo "unexpected credential-aware CLI in the worker image: ${binary}" >&2; exit 1; \
          fi; \
        done
+# No Node runtime and no JavaScript package manager, checked after every
+# package install above: none of them may bring one in as a dependency.
+# tests/test_worker_image_base.py holds this RUN, its place and its list.
+RUN for program in node nodejs npm npx pnpm pnpx yarn yarnpkg corepack bun bunx deno; do \
+      if command -v "${program}" >/dev/null 2>&1; then \
+        echo "unexpected JavaScript runtime or package manager in the worker image: ${program}" >&2; exit 1; \
+      fi; \
+    done
 ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
+# Licenses for what the image ships: the Go binaries' (from the build stage,
+# whose README also points at the page listing the OS packages), then where
+# kubectl's is. The image has no npm package.
+COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
+RUN printf '%s\n' \
+      "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0, the text in LICENSE; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
+      >> /usr/share/licenses/kube-agents/README
 
-# Non-root as the stock node user (UID 1000, matching the spawner's
-# runAsUser); the harness keeps its state under a writable HOME.
-RUN mkdir -p /home/node/.claude /scratch \
+# Non-root as the node user created at the top of this stage (UID 1000,
+# matching the spawner's runAsUser); the harness keeps its state under a
+# writable HOME.
+RUN mkdir -p /scratch \
     && chown -R node:node /home/node /app /scratch
-# The persona and skills land where Claude Code reads user memory and user
-# skills: CLAUDE_CONFIG_DIR below, which nothing in the session pod's spec
-# mounts over. Copied after the chown so they stay root-owned: the harness
-# reads them and cannot edit one in place. It does own /home/node/.claude, so
-# it could move skills/ aside and write its own; this keeps the shipped text
-# from being changed by accident, and is not a boundary against the harness.
-COPY --from=build /out/claude/CLAUDE.md /home/node/.claude/CLAUDE.md
-COPY --from=build /out/claude/skills/ /home/node/.claude/skills/
-# The build-time content manifest of the two above; the worker checks them
-# against it at start (worker-adapter CheckSessionHome).
-COPY --from=build /out/claude/skills_manifest.sha256 /home/node/.claude/skills_manifest.sha256
-# A core-agent session pod's persona: the tree above in core-agent's layout,
-# with its own content manifest, at the path the worker passes as
+# A core-agent session pod's persona: the session persona and skills, with
+# their content manifest, at the path the worker passes as
 # --persona-dir on a session pod (cmd/worker-adapter, coreAgentSessionPersonaDir).
 # Root-owned with every write bit cleared, which the harness's required-persona
 # check (coreagent.VerifyRendering) insists on. A profile pod never reads it:
@@ -317,13 +373,15 @@ COPY --from=build /out/claude/skills_manifest.sha256 /home/node/.claude/skills_m
 COPY --from=build /out/core-agent-session/ /usr/share/kube-agents/persona/session/
 RUN chmod -R a-w /usr/share/kube-agents/persona/session
 USER node
+# The build this image came from, carried in worker-adapter mcp-relay's
+# User-Agent header (matching deploy/docker/Dockerfile).
+ARG KUBE_AGENTS_VERSION=dev
 # vcs_client's git and working copies: the image's git, and the worker's
 # scratch volume, which the worker empties after every task (the root
 # filesystem is read-only on a profile worker).
 ENV HOME=/home/node \
-    CLAUDE_CONFIG_DIR=/home/node/.claude \
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
     KUBE_AGENTS_LOCAL_GIT=/usr/bin/git \
-    KUBE_AGENTS_VCS_ROOT=/scratch/vcs
+    KUBE_AGENTS_VCS_ROOT=/scratch/vcs \
+    KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 
 ENTRYPOINT ["/usr/local/bin/worker-adapter"]

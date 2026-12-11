@@ -37,51 +37,41 @@ thread: the thread's status line needs a Slack scope the app may not have and
 fails silently without it, so the heartbeat is the one sign of life that always
 arrives. ``off`` stays off.
 
-**The gateway's lifecycle notices.** A restart or shutdown tells the chats it
-interrupts, the home channel and each interrupted cron job's owner about it in
-Hermes' own terms (``⚠️ Gateway restarting — Your current task will be
-interrupted.``). On Slack the shutdown, restarting and interrupted-cron notices
-are reworded in the agent's first person: a user whose question was cut off
-needs to know. They reach Slack through ``SlackAdapter.send`` like the replies
-below, so ``system_text`` rewords them. The two that only announce the gateway
-is back, ``♻ Gateway restarted successfully.`` to the chat that asked for the
+**The back-online notices.** After a restart Hermes announces that the gateway
+is back: ``♻ Gateway restarted successfully.`` to the chat that asked for the
 restart and ``♻️ Gateway online — Hermes is back and ready.`` to the home
-channel, are not sent to Slack at all: ``drop_notice`` gates both call sites.
+channel. Neither is sent to Slack: ``drop_notice`` gates both call sites. The
+session-database warnings with their ``hermes doctor`` commands are not
+broadcast to a Slack home channel either; the gateway already logs the
+underlying error. The one-time busy-input hint about Hermes' queue/interrupt
+setting is not appended on Slack (so it is not marked seen either, and another
+platform still gets it).
 
-**The rest of the gateway's system replies.** Busy acks, drain and restart
-refusals, the ``/restart``, ``/stop`` and ``/steer`` replies, the force-stop
-reply, the background-task update and the provider error replies reach Slack
-through ``SlackAdapter.send``, or ``SlackAdapter.edit_message`` when they
-arrive as a streamed or edited message. Both pass them through
-``system_text``: each known one is reworded in plain voice, with no emoji, no
-"Gateway" or "agent", no console command, tool name or iteration count, and no
-exception text (that is logged instead). The two replies built around an
-exception, the ``/steer`` failure and the provider authentication failure, are
-replaced where they are built: ``error_reply`` returns the plain reply on Slack,
-so no exception of any length or shape reaches it. Their patterns in
-``SYSTEM_REWORDS`` are the fallback for text that arrives some other way, and
-match one bounded line only, so an agent reply that opens the same way is left
-alone. The background-task update is the
-exception: it keeps the command and its recent output, which is what the user
-asked to see. The ``/restart`` and ``/stop``
-replies come from Hermes' English catalog (``locales/en.yaml``); an install
-set to another language gets upstream's translation. Two go entirely: the
-one-time busy-input hint about Hermes' queue/interrupt setting is not appended
-on Slack (so it is not marked seen either, and another platform still gets
-it), and the session-database warnings with their ``hermes doctor`` commands
-are not broadcast to a Slack home channel; the gateway already logs the
-underlying error.
+**The two replies built around an exception.** The ``/steer`` failure and the
+provider authentication failure are replaced where they are built:
+``error_reply`` returns the plain reply for a Slack source, so no exception of
+any length or shape reaches it, and logs the exception instead. On an operator
+install a turn with a Slack source is a card wake's turn; a user's own turn
+runs through the API server, which builds its own reply and is not patched
+here.
 
-Text this module does not recognise, a later upstream rewording included,
-passes through unchanged; ``verify_slack_boilerplate.py`` renders every reply
-and notice from the built tree so that such a rewording fails the image build.
+What it leaves alone
+--------------------
+Every other system reply the gateway words itself: the busy acks, the drain and
+restart refusals, the ``/restart``, ``/stop`` and ``/steer`` replies, the
+shutdown and restarting notices, and the provider error replies built after a
+turn has started. This module does not touch ``SlackAdapter.send`` or
+``SlackAdapter.edit_message``, Hermes' own Slack adapter. An operator install
+does not run that adapter: the A2A gateway holds the Slack connection, and a
+turn's text leaves the agent through the bridge or the kanban notifier's
+stand-in adapter, neither of which is a ``SlackAdapter``. Those replies carry
+upstream's wording on those paths.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import re
 from collections.abc import Callable
 from typing import Any
 
@@ -107,132 +97,6 @@ PLATFORM = "slack"
 MODE_RAW = "raw"
 MODE_GENERIC = "generic"
 MODE_OFF = "off"
-
-#: ``_notify_interrupted_cron_jobs``'s notice in plain voice, and its action words.
-CRON_INTERRUPTED_REWORD = (
-    "I had to stop the scheduled job '{name}' before it finished because I was {why}, "
-    "so there's no result from this run."
-)
-CRON_INTERRUPTED_WHY = {"restarting": "restarting", "shutting down": "going offline"}
-
-#: What Slack is told after ``/stop``, whether or not the turn had started.
-STOPPED = "Stopped. Send me a message whenever you want to carry on."
-
-#: The longest exception text a reworded error reply may carry: one line, this
-#: long. An agent reply that happens to open with the same prefix and runs on
-#: past a line or this length is not the gateway's, and passes through.
-ERROR_TEXT_MAX = 500
-
-#: ``/steer``'s preview: the first 60 characters of the steer, plus "...".
-STEER_PREVIEW_MAX = 63
-
-#: ``_status_action_gerund()``'s values, as the drain replies say them on Slack.
-DRAIN_WHO = {"restarting": "I'm restarting", "shutting down": "I'm going offline for a moment"}
-
-#: A command refused mid-turn, as Slack hears it.
-BUSY_RETRY = "I'm in the middle of something — try `{command}` again once I've answered."
-#: Each of ``_BUSY_REJECT_TEXT``'s endings (gateway/run.py) and the command it refuses.
-BUSY_REJECT_COMMANDS = {"switch models": "/model", "change runtime": "/codex-runtime", "run /moa": "/moa"}
-
-#: The gateway's other system replies, each matched whole, and what Slack is
-#: sent instead. A callable gets the match; a string is sent as it stands.
-SYSTEM_REWORDS: tuple[tuple[re.Pattern, Any], ...] = (
-    # The interrupting notices a restart or shutdown sends (gateway/run_shutdown.py).
-    (re.compile(r"⚠️ Gateway shutting down — Your current task will be interrupted\."),
-     "I'm going offline for a moment, so I've had to stop what I was working on."),
-    (re.compile(r"⚠️ Gateway restarting — Your current task will be interrupted\. "
-                r"Send any message after restart and I'll try to resume where you left off\."),
-     "I'm restarting, so I've had to stop what I was working on. "
-     "Send me a message in a minute and I'll pick up where I left off."),
-    (re.compile(r"⚠️ Cron job '(?P<name>.*)' was interrupted — the gateway is "
-                r"(?P<action>restarting|shutting down) and killed the run before it finished\. "
-                r"No result was produced for this run\.", re.DOTALL),
-     lambda m: CRON_INTERRUPTED_REWORD.format(name=m["name"], why=CRON_INTERRUPTED_WHY[m["action"]])),
-    # /restart and /stop, from locales/en.yaml (gateway.draining,
-    # gateway.restart.*, gateway.stop.*). No console command, and no promise of
-    # a back-online notice, which Slack is not sent.
-    (re.compile(r"⏳ Draining \d+ active agent\(s\) before restart\.\.\."),
-     "I'll restart as soon as the work in progress finishes."),
-    (re.compile(r"⏳ Gateway restart already in progress\.\.\."),
-     "I'm already restarting — give me a minute."),
-    (re.compile(r"♻ Restarting gateway\. If you aren't notified within 60 seconds, restart from the console "
-                r"with `hermes gateway restart`\."),
-     "Restarting now. Send me a message in a minute or two."),
-    (re.compile(r"⚡ Stopped\. (?:The agent hadn't started yet — y|Y)ou can continue this session\."),
-     STOPPED),
-    # A slash command sent mid-turn, and /steer (gateway/run_busy.py).
-    (re.compile(r"⏳ Agent is running — `(?P<command>/[^`\n]+)` can't run mid-turn\. "
-                r"Wait for the current response or `/stop` first\."),
-     lambda m: BUSY_RETRY.format(command=m["command"])),
-    # The commands with their own mid-turn refusal: /model, /codex-runtime and
-    # /moa (gateway/run.py), /goal and /loop (gateway/run_busy.py), /refine and
-    # /review (gateway/slash_commands_goals.py).
-    (re.compile(r"Agent is running — wait or /stop first, then (?P<action>switch models|change runtime|run /moa)\."),
-     lambda m: BUSY_RETRY.format(command=BUSY_REJECT_COMMANDS[m["action"]])),
-    (re.compile(r"Agent is running — wait for the turn to finish, then (?P<command>/(?:refine|review))\."),
-     lambda m: BUSY_RETRY.format(command=m["command"])),
-    (re.compile(r"Agent is running — use /goal status / pause / clear / wait mid-run, "
-                r"or /stop before setting a new goal\."),
-     ("I'm in the middle of something — `/goal status`, `pause`, `clear` and `wait` work now; "
-      "set a new goal once I've answered.")),
-    (re.compile(r"Agent is running — use /loop status / pause / stop mid-run, or /stop before setting a new loop\."),
-     ("I'm in the middle of something — `/loop status`, `pause` and `stop` work now; "
-      "start a new loop once I've answered.")),
-    (re.compile(rf"⏩ Steer queued — arrives after the next tool call: '.{{0,{STEER_PREVIEW_MAX}}}'", re.DOTALL),
-     "Got it — I'll fold this into what I'm working on now."),
-    (re.compile(r"(?:Agent still starting|No active agent) — /steer queued for the next turn\."),
-     "Got it — I'll pick this up next."),
-    (re.compile(rf"⚠️ Steer failed: (?P<error>[^\n]{{1,{ERROR_TEXT_MAX}}})"),
-     # run_busy already logs the exception before replying.
-     lambda m: STEER_FAILED),
-    (re.compile(r"⏳ Queued for the next turn(?: \([^\n]*\))?\. I'll respond once the current task finishes\."),
-     "Got it — I'll pick this up when I finish the current one."),
-    # The interrupt ends the reply in progress, not the work: a card filed on an
-    # earlier turn keeps running, so "stopping" read as abandoned work.
-    (re.compile(r"⚡ Interrupting current task(?: \([^\n]*\))?\. I'll respond to your message shortly\."),
-     "Got it — looking at this now."),
-    (re.compile(r"⏩ Steered into current run(?: \([^\n]*\))?\. Your message arrives after the next tool call\."),
-     "Got it — I'll fold this into what I'm working on now."),
-    (re.compile(r"↪ Redirected current run(?: \([^\n]*\))?\. I'll adjust using your correction\."),
-     "Got it — changing course with your correction."),
-    # Both queue the message behind work that cannot be interrupted; the
-    # subagent and compression detail is internals, so Slack hears neither.
-    (re.compile(r"⏳ (?:Subagent working|Compressing context)(?: \([^\n]*\))? — your message is queued for "
-                r"when it finishes \(use /stop to cancel everything\)\."),
-     "Got it — I'll pick this up when the current work finishes."),
-    (re.compile(r"⏳ Gateway (?P<action>restarting|shutting down) — queued for the next turn after it comes back\."),
-     lambda m: f"{DRAIN_WHO[m['action']]} — I'll pick this up when I'm back."),
-    (re.compile(r"⏳ Gateway is (?P<action>restarting|shutting down) and is not accepting "
-                r"(?:another turn|new work) right now\."),
-     lambda m: f"{DRAIN_WHO[m['action']]} — send that again in a minute."),
-    (re.compile(r"⏳ This agent is draining for a maintenance action and isn't accepting new turns right now\. "
-                r"It'll be back in a moment — please resend shortly\."),
-     "I'm finishing some maintenance — try again in a minute."),
-    (re.compile(r"⏳ Another turn is still running on this session\. To protect the transcript, this message "
-                r"was not processed\. Wait for the active turn to finish, then resend it\."),
-     "Still working on your last message — send this again once I've answered."),
-    (re.compile(r"⚡ Force-stopped\. The agent was still starting — session unlocked\."),
-     "Stopped."),
-    (re.compile(r"⏳ Background task still running(?: — (?P<cmd>`[^\n]*`))?(?P<rest>\n\nRecent output:\n.*)?",
-                re.DOTALL),
-     lambda m: (f"Still running {m['cmd']}." if m["cmd"] else "Still running.") + (m["rest"] or "")),
-    (re.compile(rf"⚠️ Provider authentication failed: (?P<error>[^\n]{{1,{ERROR_TEXT_MAX}}})"),
-     lambda m: _logged(AUTH_FAILED_LOG, m["error"], AUTH_FAILED)),
-    (re.compile(r"⚠️ Provider authentication failed\. Check the configured credentials; "
-                r"raw provider details are in the gateway logs\."),
-     lambda m: AUTH_FAILED),
-    (re.compile(r"⚠️ The model provider rejected the request\. I kept the raw provider error out of chat; "
-                r"check gateway logs for details or try rephrasing\."),
-     "The model provider turned that request down. Try rephrasing it, or ask whoever runs me to check the logs."),
-    (re.compile(r"⏱️ The model provider is rate-limiting requests\. Please wait a moment and try again\."),
-     "I'm being rate-limited. Give me a minute and try again."),
-    (re.compile(r"⚠️ The model server is not responding — it looks like the configured model endpoint is not "
-                r"running or is unreachable\."),
-     "I can't reach the model right now. Try again in a minute."),
-    (re.compile(r"⚠️ The model provider failed after retries\. I kept raw provider details out of chat; "
-                r"check gateway logs for diagnostics\."),
-     "Something went wrong on my side. Try again?"),
-)
 
 #: What Slack is told when the model provider refuses the turn's credentials,
 #: and what the log line says the exception it replaces was.
@@ -323,20 +187,3 @@ def error_reply(
     if what is not None:
         return _logged(what, str(error), plain)
     return plain
-
-
-def system_text(text: Any) -> Any:
-    """A gateway system reply as the Slack adapter sends it: reworded when known.
-
-    Called from ``SlackAdapter.send`` and ``SlackAdapter.edit_message`` only,
-    so the platform is always Slack.
-    Flag off, or for any text not matched whole, the input object comes back.
-    """
-    if not isinstance(text, str) or not enabled():
-        return text
-    for pattern, reword in SYSTEM_REWORDS:
-        match = pattern.fullmatch(text)
-        if match:
-            return reword(match) if callable(reword) else reword
-    return text
-

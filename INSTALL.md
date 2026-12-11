@@ -649,8 +649,7 @@ KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh apply
   `--third-party-registry-prefix`) as well; cert-manager is separate (see the composition README).
 
 - **The A2A stack**: every install runs it. The operator renders the NATS bus, the A2A gateway,
-  the auth callout, the capability verifier, the A2A console (which requires NetworkPolicy
-  enforcement, so an install recorded as `network-policy-enforcement: absent-accepted` runs none), the MCP server, the profile
+  the auth callout, the capability verifier, the MCP server, the profile
   dispatcher and the `hermes-bridge` container in front of the agent, whatever the
   `PlatformAgent`'s deprecated `spec.mode` says
   ([the upgrade guide](docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack)
@@ -907,7 +906,7 @@ The App and its key belong to one GitHub host, so a switch needs the App on the 
   --github-app-id="12" --github-pem-path="/path/to/ghes-app.pem" --kms-key="github-token-minter-key-ghes"
 ```
 
-To switch back to github.com, use `--gitops-host=github.com` with the github.com App and its key (`--github-app-id`, `--github-pem-path` and another new `--kms-key`, or the key that already holds that App's private key). The applied run rewrites `GITOPS_FORGE`, `GITOPS_HOST`, `GITOPS_CA_SECRET`, `GITOPS_ORG`, `GITOPS_REPO`, `GITHUB_APP_ID`, `KMS_KEYRING`, `KMS_KEY` and `GITHUB_PEM_PATH` (the path that `--github-pem-path` gives; a move does not keep the old App's path, and a switch that gives no `--github-pem-path` removes the line; a `GITHUB_PEM_PATH` exported for the run counts as given when `install.env` records no path) in `install.env`, and a switch to github.com removes the first three. Apply the new `charts/kube-agents/crds/` first when you switch an install of an earlier release: the CRD of an earlier release refuses `caBundleRef` on a `github` forge (`install.sh` applies them on a re-run onto an existing cluster). The install then serves only the new host: repositories registered on the other host are skipped. With Terraform alone, you can instead import the new key into the existing key and set `githubMinter = { kms = { keyVersion = "N" } }` in `extra_helm_values` (see the next section).
+To switch back to github.com, use `--gitops-host=github.com` with the github.com App and its key (`--github-app-id`, `--github-pem-path` and another new `--kms-key`, or the key that already holds that App's private key). The applied run rewrites `GITOPS_FORGE`, `GITOPS_HOST`, `GITOPS_CA_SECRET`, `GITOPS_ORG`, `GITOPS_REPO`, `GITHUB_APP_ID`, `KMS_KEYRING`, `KMS_KEY` and `GITHUB_PEM_PATH` (the path that `--github-pem-path` gives; a move does not keep the old App's path, and a switch that gives no `--github-pem-path` removes the line; a `GITHUB_PEM_PATH` exported for the run counts as given when `install.env` records no path) in `install.env`, and a switch to github.com removes the first three. Apply the new `charts/kube-agents/crds/` first when you switch an install of an earlier release: the CRD of an earlier release refuses `caBundleRef` on a `github` forge (`install.sh` applies them on a re-run onto an existing cluster). From a release before 0.32.0, set `spec.mode` before the CRDs, as [Moving to the A2A stack](docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack) says. The install then serves only the new host: repositories registered on the other host are skipped. With Terraform alone, you can instead import the new key into the existing key and set `githubMinter = { kms = { keyVersion = "N" } }` in `extra_helm_values` (see the next section).
 
 After the switch, the `platform-agent-gitops-state` ConfigMap still lists the repositories of the old host: the operator adds the repositories that the new forge declares, and it never removes an entry. After a switch to an instance, the agent and the token minter skip the old github.com entries, and each `submit-suggestion` call prints a `Skipping managed_repos repository '<url>'` line for each of them. After a switch back to github.com, the token minter cannot read an entry on the instance: it prunes no policy while the entry is listed, and the PlatformAgent reports `Degraded` with the reason `MinterPruningHeld`. In both directions, read the two lists, and write them back without the GitHub entries of the old host:
 
@@ -918,7 +917,7 @@ kubectl patch configmap platform-agent-gitops-state -n kubeagents-system --type 
   -p '{"data":{"managed_repos":"[{\"type\":\"github\",\"url\":\"https://ghe.example.com/acme/infra\"}]","context_repos":"[]"}}'
 ```
 
-Keep the GitOps repository first in `managed_repos`, and keep each context repository on the new host in `context_repos`.
+Keep the GitOps repository first in `managed_repos`, and keep each context repository on the new host in `context_repos`. A `project_repos` list, on an install that has one, takes the same edit.
 
 #### Terraform + Helm, without `install.sh`
 
@@ -952,7 +951,7 @@ The composition declares the github forge at `gitops_host` in `spec.integration.
 
 2. **On an existing cluster** (`create_cluster = false`), create the CA Secret now, if a private CA signed the certificate, so that the first rollout reads it (create the namespace `kubeagents-system` first if it does not exist yet): `kubectl create secret generic github-forge-ca -n kubeagents-system --from-file=ca.crt=/path/to/ca.pem`.
 3. **Apply** from `terraform/examples/full-install` with `KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh apply`. `lifecycle.sh` adopts a key ring and key that already exist; a bare `terraform apply` does not. On a new cluster, create the CA Secret after the apply, and restart the minter: `kubectl rollout restart deployment/github-token-minter -n kubeagents-system`.
-4. **Check the install** as above. To upgrade, move the checkout to the new release, apply `charts/kube-agents/crds/`, and apply again. To remove it, run `KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh destroy`.
+4. **Check the install** as above. To upgrade, move the checkout to the new release, apply `charts/kube-agents/crds/`, and apply again. From a release before 0.32.0, set `spec.mode` before the CRDs, as [Moving to the A2A stack](docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack) says. To remove it, run `KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh destroy`.
 
 With Helm alone (no Terraform), put the forge in `platformAgent.integration.forges` and `repositories` in your values file (`provider: github`, `host`, `namespace`, and `caBundleRef`), with `githubMinter.enabled`, `githubMinter.org`, `githubMinter.repo` and `githubMinter.appId`, and provision the minter's Google Cloud resources with the [`github-minter`](terraform/modules/github-minter) module. [Path 3: Helm with no installer](docs/site/src/content/docs/deploy/token-minter.md#path-3-helm-with-no-installer) in the token minter guide lists each item in order. The manual kustomize path (`make deploy-github`, Method 2) does not set the minter's API URL or CA.
 
@@ -1212,13 +1211,23 @@ kubectl apply -f config/admission/agent-rbac-policy.yaml
 kubectl apply -f config/admission/a2a-gateway-pod-policy.yaml
 kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
+kubectl apply -f config/admission/agentschedule-creator-policy.yaml
+kubectl apply -f config/admission/operator-rbac-policy.yaml
+# Names no principal as shipped, so it refuses each create and each change of a TeamBinding.
+# First put the user names that may write one into the `principals` variable, as a CEL list in
+# the quoted YAML value: expression: "['ana@example.com']". A later apply of the unchanged file
+# puts the empty list back.
+kubectl apply -f config/admission/teambinding-policy.yaml
 ```
+
+The operator admits no user `AgentSchedule` until the creator policy is in place and its Deployment sets `A2A_AGENTSCHEDULE_CREATOR_POLICY=true`. On this path nothing sets that variable: add it to the operator Deployment yourself, or every user schedule reads `Accepted=False` (`CreatorPolicyMissing`). The chart sets it for you.
 
 [Method 1](#method-1-the-install-engine--terraform--helm) gets these from the chart and needs no
 such step. On a manual Method 2 upgrade (or a shared cluster with multiple installs), re-apply
 `config/admission/a2a-gateway-pod-policy.yaml` **before** rolling the operator or setting
 `shellSandbox.runtimeClassName: gvisor` so the cluster-singleton policy admits gVisor A2A session
-pods. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
+pods. Re-apply `config/admission/operator-rbac-policy.yaml` too, which holds the operator's own RBAC
+writes to the objects it renders. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
 pods the A2A gateway creates free to run as any ServiceAccount in the
 namespace. The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
 an operator feature that needs the second policy stays off. Likewise `A2A_DISPATCHER_JOB_POLICY`:
@@ -1235,7 +1244,7 @@ injects into every agent pod — so nothing else sets them:
 ```bash
 kubectl set env deployment/kubeagents-controller-manager -n kubeagents-system \
   PLATFORM_AGENT_IMAGE=registry.example.com/kube-agents/platform-agent:latest \
-  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.1.5
+  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.2.1
 ```
 
 The Helm chart does this for you when a registry prefix
@@ -1575,7 +1584,7 @@ make uninstall
 
 ### 4. Agent Pod Crashlooping, or CLIs Reporting `credential proxy unavailable`
 
-- `gcloud`/`kubectl` in the shell sandbox are wrappers around the credential proxy, which runs in a Pod of its own, so a failed proxy looks like broken tooling rather than a failed container. Read the proxy's log first:
+- `gcloud` in the shell sandbox is a wrapper around the credential proxy, which runs in a Pod of its own, so a failed proxy looks like broken tooling rather than a failed container (`kubectl` there does not use it: it goes to the `platform-agent-kube-proxy` Deployment). Read the proxy's log first:
   ```bash
   kubectl logs -n kubeagents-system deploy/platform-agent-credential-proxy
   ```
@@ -1653,7 +1662,7 @@ When the checks in the entry above pass and a message still gets no reply, follo
 
 On Google Chat the gateway posts a status line for every task ([what a task looks like](docs/site/src/content/docs/concepts/chatops.md#what-a-task-looks-like)); where it stops says what went wrong. Slack keeps no status line, so there a task with no answer shows Working… on the thread until it ends; read the checks below by the bridge's and the gateway's logs.
 
-- **It stays at `⏳ submitted…`.** Nothing has taken the task. (A line reading `⏳ **queued** — N requests are ahead of yours` is waiting its turn behind other conversations' tasks, which is not this.) Tasks on the `platform` route are run by the `hermes-bridge` container in the agent's pod, which logs `hermes bridge consuming` when it starts and `task accepted` for each task:
+- **It stays at `⏳ submitted…`.** Nothing has taken the task. (A line reading `⏳ **queued** — N requests are ahead of yours` is waiting its turn behind other conversations' tasks, which is not this. A line reading `⏳ **queued** — the <agent> agent is busy with other requests` or `… isn't starting new work right now` is an AgentProfile at capacity; the second means its breaker is open, a hand-off failed or its pool has no ready pod, and `kubectl logs -n kubeagents-system deploy/platform-agent-a2a-dispatcher` says which.) Tasks on the `platform` route are run by the `hermes-bridge` container in the agent's pod, which logs `hermes bridge consuming` when it starts and `task accepted` for each task:
   ```bash
   kubectl logs -n kubeagents-system deploy/platform-agent-gateway -c hermes-bridge | tail -n 50
   ```
@@ -1667,7 +1676,7 @@ On Google Chat the gateway posts a status line for every task ([what a task look
      kubectl logs -n kubeagents-system deploy/platform-agent-a2a-gateway | grep -E 'chat.notify|notify'
      ```
      `notify refused` with `not a live conversation with that context` means the gateway has no session record for the conversation the report named, the record carries another context, or the record doesn't decode (logged first as `notify: session record unreadable`). A record that couldn't be read in time gets `the conversation's record couldn't be read in time; not posted` instead, which the sender retries.
-  2. The bridge recorded where the conversation is. If it could not, it logs `conversation route not recorded; a card this task files cannot report back`, and the answer carries `I couldn't save this conversation's details, so the result of any work I started that's still running won't be posted here on its own. If you need it, ask me about it later.` The bridge retries the session store for two minutes when it isn't listening, so `connection refused` in that line means session-kv, a background process in the `platform-agent` container, wasn't listening for longer. Nothing restarts it, so it can be gone while the container shows no restarts: check its log, `/opt/data/logs/session_kv_server.log`, with `kubectl exec` as in step 3, and the container's restarts. When the bridge gives up on the store it logs `the session store refused connections for the whole retry window`. With the agent's API server answering, session-kv is gone while the container runs on, and each later request tries once until the bridge logs `the session store is answering again`. With the API server refusing too, the container is restarting: the line says so, and the next request retries in full (`the agent container is restarting; retrying the session store`). `grep -E 'conversation route|session store'` shows them all.
+  2. The bridge recorded where the conversation is. If it could not, it logs `conversation route not recorded; a card this task files cannot report back`, and the answer of a task that filed a card carries `I couldn't save this conversation's details, so the result of any work I started that's still running won't be posted here on its own. If you need it, ask me about it later.` The bridge retries the session store for two minutes when it isn't listening, so `connection refused` in that line means session-kv, a background process in the `platform-agent` container, wasn't listening for longer. Nothing restarts it, so it can be gone while the container shows no restarts: check its log, `/opt/data/logs/session_kv_server.log`, with `kubectl exec` as in step 3, and the container's restarts. When the bridge gives up on the store it logs `the session store refused connections for the whole retry window`. With the agent's API server answering, session-kv is gone while the container runs on, and each later request tries once until the bridge logs `the session store is answering again`. With the API server refusing too, the container is restarting: the line says so, and the next request retries in full (`the agent container is restarting; retrying the session store`). `grep -E 'conversation route|session store'` shows them all.
      ```bash
      kubectl logs -n kubeagents-system deploy/platform-agent-gateway -c hermes-bridge | grep 'conversation route'
      ```

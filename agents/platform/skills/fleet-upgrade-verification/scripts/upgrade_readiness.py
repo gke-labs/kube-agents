@@ -49,8 +49,10 @@ from readiness_rules import (
     capacity,
     cgroup_v2_runtime,
     changed_defaults,
+    check_compute_class_pool_taint,
     client_addon_skew,
     cluster_status_age,
+    compute_class_pool_taint,
     container_runtime,
     control_plane_upgrade_history,
     dataplane,
@@ -462,6 +464,7 @@ EXTRA_RULES = [
     client_addon_skew,  # entry 10
     zonal_control_plane,  # entry 11
     removed_node_label,  # entry 12
+    compute_class_pool_taint,  # entry 12: untainted pool carrying cloud.google.com/compute-class on GKE 1.35
     container_runtime,  # entry 13
     cgroup_v2_runtime,  # entry 14
     group_oom_kill,  # entry 15
@@ -589,6 +592,19 @@ DIAGNOSIS_INSIGHT_NOTE_PREFIX = "diagnosis-insights: "
 DIAGNOSIS_INSIGHT_LIMITATION_PREFIX = "diagnosis-insights not read: "
 DIAGNOSIS_INSIGHT_NOTE_ITEM_FORMAT = "{subtype} ({category}; {name})"
 DIAGNOSIS_INSIGHT_NOTE_SEPARATOR = ", "
+
+# Per-node-pool readiness breakdown (`members[].readiness.node_pools`).
+POOL_FINDING_KEY = "pool"
+POOL_NAME_FIELD = "name"
+POOL_VERSION_FIELD = "version"
+POOL_LIST_KEYS = ("pools", "pools_crossing", "pools_below_target", "node_pools")
+POOL_NAME_KEYS = ("pool", "name")
+POOL_TEXT_KEYS = (TEXT_KEY, DETAIL_KEY, REASON_KEY)
+POOL_PREFIX = "pool "
+POOL_HYPHEN = "-"
+POOL_TOKEN_BOUNDARY_FORMAT = r"(?<![A-Za-z0-9_-]){name}(?![A-Za-z0-9_-])"
+POOL_EXPLICIT_REF_FORMAT = r"(?:\bpool(?:\(s\))?\s+(?:[A-Za-z0-9_-]+(?:\s*\([^)]*\))?,\s+)*|^(?:[a-z0-9-]+:\s+)?){name}(?![A-Za-z0-9_-])"
+POOL_NOTE_SEPARATOR = "; "
 
 
 # ---------------------------------------------------------------------------- PDBs
@@ -2147,3 +2163,173 @@ def format_diagnosis_insight_note(insights: list[dict]) -> str | None:
         for item in insights
     ]
     return DIAGNOSIS_INSIGHT_NOTE_PREFIX + DIAGNOSIS_INSIGHT_NOTE_SEPARATOR.join(parts)
+
+
+# --------------------------------------------------------------- per-pool readiness
+
+
+def _normalize_pool_name(raw, known_set: set[str]) -> str | None:
+    """Resolve `raw` (a pool name or `'pool <name>'`) against `known_set`."""
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    if candidate in known_set:
+        return candidate
+    if candidate.startswith(POOL_PREFIX):
+        stripped = candidate[len(POOL_PREFIX) :].strip()
+        if stripped in known_set:
+            return stripped
+    return None
+
+
+def _finding_pools(entry, known_pools: list[str]) -> list[str]:
+    """The cluster node pools `entry` (a finding dict, an unknown dict, or a note string)
+    applies to: structured pool fields first (`pool`, `pools`, `pools_crossing`,
+    `pools_below_target`, `node_pools`), then token-bounded pool-name mentions in
+    `text`, `detail`, `reason` or a note string."""
+    if not known_pools:
+        return []
+    known_set = set(known_pools)
+    matched: list[str] = []
+    if isinstance(entry, dict):
+        single = _normalize_pool_name(entry.get(POOL_FINDING_KEY), known_set)
+        if single is not None:
+            matched.append(single)
+        for key in POOL_LIST_KEYS:
+            items = entry.get(key)
+            if not isinstance(items, (list, tuple)):
+                continue
+            for item in items:
+                if isinstance(item, dict):
+                    for subkey in POOL_NAME_KEYS:
+                        norm = _normalize_pool_name(item.get(subkey), known_set)
+                        if norm is not None:
+                            if norm not in matched:
+                                matched.append(norm)
+                            break
+                else:
+                    norm = _normalize_pool_name(item, known_set)
+                    if norm is not None and norm not in matched:
+                        matched.append(norm)
+        if matched:
+            return matched
+        if POOL_FINDING_KEY in entry and entry.get(POOL_FINDING_KEY) is None:
+            return []
+        if any(isinstance(entry.get(key), (list, tuple)) and not entry.get(key) for key in POOL_LIST_KEYS):
+            return []
+        texts = [str(entry[key]) for key in POOL_TEXT_KEYS if isinstance(entry.get(key), str) and entry.get(key)]
+    elif isinstance(entry, str):
+        texts = [entry]
+    else:
+        texts = []
+    if not texts:
+        return []
+    for pool_name in known_pools:
+        fmt = POOL_TOKEN_BOUNDARY_FORMAT if POOL_HYPHEN in pool_name else POOL_EXPLICIT_REF_FORMAT
+        pattern = re.compile(fmt.format(name=re.escape(pool_name)))
+        if any(pattern.search(text) for text in texts) and pool_name not in matched:
+            matched.append(pool_name)
+    return matched
+
+
+def evaluate_node_pool_readiness(pools: list[dict], skew: dict, rules: dict | None = None) -> list[dict]:
+    """Per-node-pool readiness rows (`members[].readiness.node_pools`): one row per pool in
+    `pools`, attributing its version skew and any `EXTRA_RULES` blocking, risk, unknown or
+    note entries that target that pool."""
+    known_pools: list[str] = []
+    for pool in pools or []:
+        if isinstance(pool, dict):
+            name = str(pool.get(POOL_NAME_FIELD) or "")
+            if name and name not in known_pools:
+                known_pools.append(name)
+    skew_dict = skew if isinstance(skew, dict) else {}
+    skew_applicable = bool(skew_dict.get("applicable", True))
+    skew_reason = skew_dict.get("reason")
+    skew_by_pool = {
+        str(p.get(POOL_NAME_FIELD) or ""): p
+        for p in (skew_dict.get("pools") or [])
+        if isinstance(p, dict) and str(p.get(POOL_NAME_FIELD) or "")
+    }
+    skew_unknown = {str(name) for name in (skew_dict.get("unknown") or []) if name}
+
+    rules_dict = rules if isinstance(rules, dict) else {}
+    blocking_by_pool: dict[str, list[dict]] = {name: [] for name in known_pools}
+    risks_by_pool: dict[str, list[dict]] = {name: [] for name in known_pools}
+    unknown_by_pool: dict[str, list[dict]] = {name: [] for name in known_pools}
+    notes_by_pool: dict[str, list[str]] = {name: [] for name in known_pools}
+
+    for item in rules_dict.get("blocking") or []:
+        for pool_name in _finding_pools(item, known_pools):
+            blocking_by_pool[pool_name].append(item)
+    for item in rules_dict.get("risks") or []:
+        for pool_name in _finding_pools(item, known_pools):
+            risks_by_pool[pool_name].append(item)
+    for item in rules_dict.get("unknown") or []:
+        for pool_name in _finding_pools(item, known_pools):
+            unknown_by_pool[pool_name].append(item)
+    for item in rules_dict.get("notes") or []:
+        for pool_name in _finding_pools(item, known_pools):
+            notes_by_pool[pool_name].append(item)
+
+    rows: list[dict] = []
+    for pool in pools or []:
+        if not isinstance(pool, dict):
+            continue
+        name = str(pool.get(POOL_NAME_FIELD) or "")
+        version = pool.get(POOL_VERSION_FIELD)
+        if not skew_applicable:
+            pool_skew = {
+                "verdict": SKEW_NOT_APPLICABLE,
+                "minors_behind_target": None,
+                "detail": str(skew_reason or SKEW_AUTOPILOT_REASON),
+            }
+        elif name in skew_by_pool:
+            raw_skew = skew_by_pool[name]
+            pool_skew = {
+                "verdict": raw_skew.get("verdict", SKEW_UNKNOWN),
+                "minors_behind_target": raw_skew.get("minors_behind_target"),
+                "detail": str(raw_skew.get("detail") or ""),
+            }
+        elif name in skew_unknown or skew_reason:
+            pool_skew = {
+                "verdict": SKEW_UNKNOWN,
+                "minors_behind_target": None,
+                "detail": str(skew_reason or ""),
+            }
+        else:
+            pool_skew = {
+                "verdict": SKEW_OK,
+                "minors_behind_target": 0,
+                "detail": "",
+            }
+        pool_blocking = list(blocking_by_pool.get(name, []))
+        pool_risks = list(risks_by_pool.get(name, []))
+        pool_unknown = list(unknown_by_pool.get(name, []))
+        pool_rule_notes = list(notes_by_pool.get(name, []))
+        if pool_skew["verdict"] == SKEW_BLOCKS or pool_blocking:
+            pool_status = READINESS_BLOCKED
+        elif pool_skew["verdict"] == SKEW_UNKNOWN or any(_unknown_moves_verdict(item) for item in pool_unknown):
+            pool_status = READINESS_UNKNOWN
+        else:
+            pool_status = READINESS_READY
+        note_parts = [
+            item[TEXT_KEY]
+            for item in pool_unknown
+            if isinstance(item, dict) and isinstance(item.get(TEXT_KEY), str) and item[TEXT_KEY]
+        ] + pool_rule_notes
+        rows.append(
+            {
+                "name": name,
+                "version": version,
+                "status": pool_status,
+                "skew": pool_skew,
+                "blocking": pool_blocking,
+                "risks": pool_risks,
+                "unknown": pool_unknown,
+                "notes": pool_rule_notes,
+                "note": POOL_NOTE_SEPARATOR.join(n for n in note_parts if n),
+            }
+        )
+    return rows

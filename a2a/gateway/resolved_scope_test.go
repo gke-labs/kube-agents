@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -197,11 +198,11 @@ func TestProfileRouteForConfirmsAFolderMemberAgainstTheResolvedScope(t *testing.
 	g := &Gateway{cfg: &Config{ScopeFile: scopeFile, Namespace: "ns"}, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		profiles: testDirectory(), resolvedScope: src}
 
-	route, err := g.profileRouteFor("cluster", targetParams("p1", "us-east1", "dev"), "", "")
+	route, err := g.profileRouteFor("cluster", targetParams("p1", "us-east1", "dev"), "", "", routeAuthors{})
 	if err != nil || route.Params["project"] != "p1" {
 		t.Fatalf("a resolved folder member: route=%+v err=%v", route, err)
 	}
-	if _, err := g.profileRouteFor("cluster", targetParams("p2", "us-east1", "dev"), "", ""); err == nil ||
+	if _, err := g.profileRouteFor("cluster", targetParams("p2", "us-east1", "dev"), "", "", routeAuthors{}); err == nil ||
 		!strings.Contains(err.Error(), "can't confirm p2/us-east1/dev is in this install's scope yet") {
 		t.Fatalf("a project the resolved scope does not list: %v", err)
 	}
@@ -336,5 +337,71 @@ func TestConfigMapResolvedScope_EmptyObjectIsNoDocument(t *testing.T) {
 	_, err := newConfigMapResolvedScope(client, "ns", "pa-resolved-scope").load(context.Background())
 	if !errors.Is(err, errNoResolvedScope) {
 		t.Fatalf("err = %v, want errNoResolvedScope", err)
+	}
+}
+
+// #7106: the scope publisher now runs for a scope of explicit projects alone,
+// or no scope block, so those installs gain a resolved-scope document. The
+// gateway's verdict there must not depend on it: whatever the document says
+// (absent, unreadable, stale, for another membership, or current), each
+// target gets the verdict it gets with no document at all.
+func TestAnExplicitOnlyScopesVerdictsDoNotDependOnTheResolvedScope(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	now := time.Now().UTC()
+	stamp := now.Format(time.RFC3339)
+	old := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	for _, scope := range []struct{ name, decl string }{
+		{"explicit projects only", `{"present":true,"projects":["p0","p1"],"exclude":{"projects":["legacy"],"clusters":[{"projectId":"p1","location":"l","clusterName":"gone"}]}}`},
+		{"explicit projects with a number exclusion", `{"present":true,"projects":["p0"],"exclude":{"projects":["123456"]}}`},
+		{"no scope block", `{"present":false}`},
+	} {
+		decl := scopeFrom(t, scope.decl)
+		targets := []clusterTarget{
+			{Project: "p0", Location: "l", Cluster: "c"},
+			{Project: "p1", Location: "l", Cluster: "c"},
+			{Project: "p1", Location: "l", Cluster: "gone"},
+			{Project: "mgmt", Location: "l", Cluster: "c"},
+			{Project: "legacy", Location: "l", Cluster: "c"},
+			{Project: "elsewhere", Location: "l", Cluster: "c"},
+		}
+		noDoc := &Gateway{cfg: &Config{ManagementProject: "mgmt"}, log: logger}
+		want := make([]string, len(targets))
+		for i, target := range targets {
+			want[i] = fmt.Sprint(noDoc.checkScope(decl, target))
+		}
+		sources := map[string]*fakeResolvedSource{
+			"absent":     {},
+			"unreadable": {err: errors.New("forbidden")},
+			"stale": {doc: &resolvedScope{V: 1, ResolvedAt: old, MemberHash: memberHash(decl), State: "ok",
+				Projects: []resolvedRow{{ID: "elsewhere", Outcome: "ok", ConfirmedAt: old}}}},
+			"another membership": {doc: &resolvedScope{V: 1, ResolvedAt: stamp, MemberHash: "sha256:other", State: "ok"}},
+			"current, listing an out-of-scope project": {doc: &resolvedScope{V: 1, ResolvedAt: stamp, MemberHash: memberHash(decl),
+				State: "ok", Projects: []resolvedRow{{ID: "elsewhere", Outcome: "ok", ConfirmedAt: stamp}}}},
+		}
+		for name, src := range sources {
+			t.Run(scope.name+", document "+name, func(t *testing.T) {
+				g := &Gateway{cfg: &Config{ManagementProject: "mgmt"}, log: logger, resolvedScope: src}
+				// The indexed path too, which the delegate tool's page and
+				// the delegation checks use.
+				verdict := g.scopeVerdict(decl, newResolvedIndex(src.doc, decl), true, now)
+				for i, target := range targets {
+					if got := fmt.Sprint(g.checkScope(decl, target)); got != want[i] {
+						t.Errorf("%s: %s with the document, %s without", target, got, want[i])
+					}
+					if got := fmt.Sprint(verdict(target)); got != want[i] {
+						t.Errorf("%s: indexed verdict %s with the document, %s without", target, got, want[i])
+					}
+				}
+			})
+		}
+		// The admitted ones are admitted: the explicit projects and the
+		// management project, as before.
+		if scope.name == "explicit projects only" {
+			for _, i := range []int{0, 1, 3} {
+				if want[i] != "<nil>" {
+					t.Errorf("%s refused with no document: %s", targets[i], want[i])
+				}
+			}
+		}
 	}
 }

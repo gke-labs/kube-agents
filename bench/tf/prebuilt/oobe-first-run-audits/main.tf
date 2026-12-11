@@ -69,8 +69,11 @@ locals {
   own_b64    = base64encode(file("${path.module}/own_stage.py"))
   # How long the apply waits for the install's own first-run stage. On the 2026-11-10
   # presubmits a fresh install's chain ended 52-115 minutes after the fan-out (median 69,
-  # 105 of 138 builds past an hour), and this case launches first. The runner holds the
-  # onboarding state lock while this waits, and hack/ci-eval-pr.sh sizes that lock's
+  # 105 of 138 builds past an hour). In the base nightly this case launches first and the
+  # runner holds the onboarding state lock while this waits; in the presubmit it is deferred
+  # (deferred_case_rep_seconds in hack/ci-eval-pr.sh), launches once the stage is done, and
+  # gives up at EVAL_DEFERRED_STAGE_WAIT_SECONDS, which equals this. The runner holds that lock
+  # while this waits, and hack/ci-eval-pr.sh sizes that lock's
   # deadline from own_wait plus chain_wait (STATE_LOCK_HOLD_SECONDS), so a change here
   # changes that too.
   own_wait = 7800

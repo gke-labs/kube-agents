@@ -115,6 +115,10 @@ const (
 	// Read by agents/platform/scripts/fleet_scope_args.py; always set, so that a
 	// value a plugin or an operator env override supplied is never the only one.
 	envScopeDeclared = "KUBEAGENTS_SCOPE_DECLARED"
+	// profileWorkerScopeDeclared is envScopeDeclared's value on an
+	// AgentProfile worker pod: "true" on the sandbox means the install
+	// declares a scope; this means a profile task, whose scope is its task's.
+	profileWorkerScopeDeclared = "profile-task"
 	// The fleet audits' automatic remediation sweep, off when the value is
 	// "false": audit_report.py's finish then opens no pull request nobody asked
 	// for (an explicit /remediate still does). An operator sets it in

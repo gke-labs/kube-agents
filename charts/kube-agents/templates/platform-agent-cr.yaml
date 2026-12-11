@@ -275,7 +275,7 @@ spec:
       dropped (kube-agents.resourcesOverrideQuantities). */}}
     {{- include "kube-agents.sessionResourcesCheck" (dict "resources" $tuning.sessionResources "prefix" "platformAgent.harness.tuning.sessionResources") }}
     {{- $sessionQuantities := include "kube-agents.resourcesOverrideQuantities" $tuning.sessionResources | fromJson }}
-    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
+    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
     tuning:
       {{- if hasKey $tuning "maxInProgress" }}
       maxInProgress: {{ $tuning.maxInProgress }}
@@ -387,6 +387,25 @@ spec:
       {{- end }}
       {{ $key }}: {{ index $tuning $key | int }}
       {{- end }}
+      {{- end }}
+      {{- /*
+        The run claims switch (spec.harness.tuning.runClaims). A CRD that
+        predates it prunes it on write, as for the idle times above.
+      */}}
+      {{- if hasKey $tuning "runClaims" }}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps "runClaims") }}
+      {{- fail "platformAgent.harness.tuning.runClaims is set, but the installed PlatformAgent CRD predates spec.harness.tuning.runClaims and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      runClaims: {{ $tuning.runClaims | toString | eq "true" }}
       {{- end }}
       {{- with $tuning.default }}
       default:
@@ -1120,6 +1139,16 @@ spec:
   schedules:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- /*
+    The project planner is the one profile the credential broker lets clone
+    a project repository. Named only while that profile is enabled, so
+    an install without it renders no field and its pods don't roll.
+  */}}
+  {{- if and .Values.profiles .Values.profiles.projectPlanner .Values.profiles.projectPlanner.enabled }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "profiles.projectPlanner.enabled" "path" (list) "field" "projectPlanner") }}
+  projectPlanner:
+    profile: project-planner
+  {{- end }}
   {{- $integ := .Values.platformAgent.integration }}
   {{- /* Runs the forge checks, and fails, before anything is written. */}}
   {{- $providers := include "kube-agents.forgeProviders" . }}
@@ -1265,7 +1294,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- $doorDelegates := dig "a2aDoor" "delegateAllowedUsers" list $integ }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $doorDelegates }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $doorDelegates }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1448,6 +1477,10 @@ spec:
       {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.enabled" "path" (list "integration" "teams") "field" "inbound") }}
       inbound:
         enabled: true
+        {{- with dig "inbound" "delivery" "" $integ.teams }}
+        {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.delivery" "path" (list "integration" "teams" "inbound") "field" "delivery") }}
+        delivery: {{ . | quote }}
+        {{- end }}
       {{- end }}
     {{- end }}
     {{- with $doorDelegates }}
@@ -1455,6 +1488,16 @@ spec:
     a2aDoor:
       delegateAllowedUsers:
         {{- toYaml . | nindent 8 }}
+    {{- end }}
+    {{- /* The read-only billing export queries
+           (docs/designs/billing-export-queries.md). The block is the
+           install's own facts, rendered as written; the CRD's schema refuses
+           what it must (a raw export with no acknowledgement, a limit below
+           BigQuery's minimum bill, text that is not a plain identifier). */}}
+    {{- with $integ.billingExport }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.billingExport" "path" (list "integration") "field" "billingExport") }}
+    billingExport:
+      {{- toYaml . | nindent 6 }}
     {{- end }}
   {{- end }}
 {{- end }}

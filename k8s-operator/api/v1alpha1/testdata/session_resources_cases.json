@@ -1,5 +1,5 @@
 {
-  "comment": "Shared by session_resources_parity_test.go (ResolveSessionResources) and tests/test_quota_preflight.py (the chart's kube-agents.quotaSessionShare), so the two resolve every override alike. Figures are millicores and bytes.",
+  "comment": "Shared by session_resources_parity_test.go (ResolveSessionResources) and tests/test_quota_preflight.py (the chart's kube-agents.quotaSessionShare), so the two resolve every override alike. Figures are millicores and bytes. A case's tier, when set, is the install's kubectl cost tier (KUBEAGENTS_KUBECTL_COST_TIER): the fleet tier's memory limit defaults to 6Gi.",
   "cases": [
     {
       "name": "no override",
@@ -122,6 +122,73 @@
         "cpuLimitMillis": 3000,
         "memoryRequestBytes": 335544320,
         "memoryLimitBytes": 2147483648
+      }
+    },
+    {
+      "name": "fleet tier raises the default memory limit only",
+      "tier": "fleet",
+      "override": {},
+      "want": {
+        "cpuRequestMillis": 150,
+        "cpuLimitMillis": 2000,
+        "memoryRequestBytes": 335544320,
+        "memoryLimitBytes": 6442450944
+      }
+    },
+    {
+      "name": "another tier keeps the default limit",
+      "tier": "default",
+      "override": {},
+      "want": {
+        "cpuRequestMillis": 150,
+        "cpuLimitMillis": 2000,
+        "memoryRequestBytes": 335544320,
+        "memoryLimitBytes": 2147483648
+      }
+    },
+    {
+      "name": "fleet tier: a limit override wins",
+      "tier": "fleet",
+      "override": {
+        "limits": {
+          "memory": "3Gi"
+        }
+      },
+      "want": {
+        "cpuRequestMillis": 150,
+        "cpuLimitMillis": 2000,
+        "memoryRequestBytes": 335544320,
+        "memoryLimitBytes": 3221225472
+      }
+    },
+    {
+      "name": "fleet tier: a request alone under the fleet limit keeps it",
+      "tier": "fleet",
+      "override": {
+        "requests": {
+          "memory": "4Gi"
+        }
+      },
+      "want": {
+        "cpuRequestMillis": 150,
+        "cpuLimitMillis": 2000,
+        "memoryRequestBytes": 4294967296,
+        "memoryLimitBytes": 6442450944
+      }
+    },
+    {
+      "name": "fleet tier: a request alone above the fleet limit raises it",
+      "tier": "fleet",
+      "override": {
+        "requests": {
+          "memory": "8Gi"
+        }
+      },
+      "want": {
+        "cpuRequestMillis": 150,
+        "cpuLimitMillis": 2000,
+        "memoryRequestBytes": 8589934592,
+        "memoryLimitBytes": 8589934592
       }
     }
   ]

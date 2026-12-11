@@ -27,10 +27,10 @@
 // package stops at the configuration every client type is built from. Both
 // fleet-wide binaries go through DiscoverAndBuild, which owns the failure
 // policy and the skip logging and calls the caller's build function per
-// cluster: the event watcher builds an informer-backed kubernetes.Interface and
-// the drift detector a dynamic.Interface (cmd/drift-detector/cluster.go). The
-// detector's scope also lists the identities alone, through ReadIdentities,
-// without addressing anything.
+// cluster: the event watcher builds an informer-backed client
+// (cmd/k8s-event-watcher/main.go) and the drift detector a dynamic.Interface
+// (cmd/drift-detector/cluster.go). The detector's scope also lists the
+// identities alone, through ReadIdentities, without addressing anything.
 package clusterprofiles
 
 import (

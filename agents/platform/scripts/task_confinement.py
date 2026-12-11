@@ -180,6 +180,8 @@ GCLOUD_IDENTITY_FLAGS = frozenset({
 # Scopes above a project. A read naming one has no project to hold to the
 # target, so it is refused rather than given --project.
 GCLOUD_ORG_SCOPE_FLAGS = frozenset({"--organization", "--folder", "--billing-account"})
+# A quota consumer selector: projects/<id>, folders/<id> or organizations/<id>.
+GCLOUD_QUOTA_CONSUMER_FLAG = "--consumer"
 
 # The location and cluster flags a gcloud read may carry. Each value must be
 # the target's.
@@ -240,8 +242,11 @@ GCLOUD_CONTAINER_CLUSTER_GROUPS = frozenset({"node-pools"})
 GCLOUD_LOCAL_FLAGS = frozenset({"--help", "-h"})
 # Single-dash gcloud flags, spelt long in the canonical argv.
 GCLOUD_LONG_NAMES = {"-h": "--help", "-z": "--zone", "-q": "--quiet"}
-# The values a boolean flag written `--flag=value` counts as set by. Anything
-# else (`--help=false`) is not the flag, so it doesn't make a command local.
+# The values a boolean flag written `--flag=value` counts as set by. Another
+# value (`--help=false`) does not set the flag. A gcloud command is local when
+# a help flag has one of these values. For kubectl the last value of the help
+# flag decides (_kubectl_asks_for_help), because kubectl takes the last value
+# of a flag that is given more than once.
 TRUE_VALUES = (None, "true")
 
 # How a confined gcloud read names a project, for GCLOUD_CONFINED_COMMANDS.
@@ -518,8 +523,22 @@ def _is_local_only(
     return True
 
 
+def _kubectl_asks_for_help(flags: list[tuple[str, str | None]]) -> bool:
+    """Whether kubectl reads the call as a help query.
+
+    kubectl takes the last value of a flag that is given more than once
+    (measured: ``--help --help=false`` runs the command, and the other order
+    prints help), so the last help flag decides here too. ``-h`` is the same
+    flag, reported by its long name. A value that kubectl alone reads as true
+    (``--help=1``) is not help here (TRUE_VALUES): the call is then held as
+    the command it names, which is the strict side.
+    """
+    values = [value for name, value in flags if name in KUBECTL_HELP_FLAGS]
+    return bool(values) and values[-1] in TRUE_VALUES
+
+
 def _kubectl_is_local(flags: list[tuple[str, str | None]], words: list[str]) -> bool:
-    if words and any(name in KUBECTL_HELP_FLAGS and value in TRUE_VALUES for name, value in flags):
+    if words and _kubectl_asks_for_help(flags):
         return True
     if words[:1] == ["config"]:
         return len(words) > 1 and words[1] in KUBECTL_CONFIG_READ_VERBS
@@ -736,6 +755,17 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Clu
             raise ConfinementRefusal(
                 f"{name} names a scope above a project; a profile task reaches only its own project"
             )
+    # A quota consumer is a project, a folder or an organization. Only a project
+    # consumer can be the task's, and that one is checked below as every
+    # embedded `projects/<id>` is; the other two are scopes above a project.
+    # The policy's own pattern, so a longer path behind the project is refused
+    # here too.
+    for name, value in flags:
+        if name == GCLOUD_QUOTA_CONSUMER_FLAG and not command_policy.QUOTA_PROJECT_CONSUMER_RE.match(value or ""):
+            raise ConfinementRefusal(
+                f"{name} must name a project (projects/<id>); a folder or organization consumer is a scope "
+                "above a project, and a profile task reaches only its own project"
+            )
     if surface[:1] == ["config"] and len(surface) > 1 and surface[1] not in GCLOUD_CONFIG_READ_VERBS:
         raise ConfinementRefusal(
             f"gcloud config {surface[1][:32]} changes the configuration a later command reads its project, "
@@ -898,15 +928,21 @@ def check_log_namespaces(argv: list[str], namespaces: frozenset[str] | None) -> 
     is refused. The namespace of a call is each value of ``--namespace`` (``-n``
     is reported by that name), or kubectl's default when the call names none.
     ``--all-namespaces`` is refused in each form. A ``--help`` query reads
-    nothing and passes; so does each other verb: ``describe`` and ``get`` return
+    nothing and passes (_kubectl_asks_for_help, as the local-only decision
+    reads it); so does each other verb: ``describe`` and ``get`` return
     no container log, and the raw-path rule admits no ``/log`` subresource.
+    A call with a flag the walk can't read is not taken as a help query: the
+    walk's read of such a call is not kubectl's, so it is held as a log read
+    here, and confinement refuses the flag after this check.
     """
     if not argv or argv[0] != "kubectl":
         return
     flags, words, _ = _kubectl_walk(argv)
     if words[:1] != [KUBECTL_LOGS_VERB]:
         return
-    if any(name in KUBECTL_HELP_FLAGS and value in TRUE_VALUES for name, value in flags):
+    value_flags, boolean_flags, _ = _kubectl_tables()
+    readable = all(name in value_flags or name in boolean_flags for name, _ in flags)
+    if readable and _kubectl_asks_for_help(flags):
         return
     if not namespaces:
         raise ConfinementRefusal(LOG_NAMESPACES_UNKNOWN, rule=RULE_PROFILE_LOG_READ)

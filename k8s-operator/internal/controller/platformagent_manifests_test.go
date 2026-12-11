@@ -996,8 +996,8 @@ func TestBuildDeployment(t *testing.T) {
 	if fbContainer.Name != "fluent-bit" {
 		t.Errorf("expected container name fluent-bit, got %s", fbContainer.Name)
 	}
-	if fbContainer.Image != "fluent/fluent-bit:5.1.5" {
-		t.Errorf("expected fluent-bit image fluent/fluent-bit:5.1.5, got %s", fbContainer.Image)
+	if fbContainer.Image != "fluent/fluent-bit:5.2.1" {
+		t.Errorf("expected fluent-bit image fluent/fluent-bit:5.2.1, got %s", fbContainer.Image)
 	}
 	if fbContainer.SecurityContext == nil || fbContainer.SecurityContext.ReadOnlyRootFilesystem == nil || !*fbContainer.SecurityContext.ReadOnlyRootFilesystem {
 		t.Errorf("expected SecurityContext.ReadOnlyRootFilesystem true on fluent-bit container")
@@ -2255,10 +2255,10 @@ func TestImageEnvOverrides(t *testing.T) {
 }
 
 func TestFluentBitImageEnvOverride(t *testing.T) {
-	if got := fluentBitImage(); got != "fluent/fluent-bit:5.1.5" {
+	if got := fluentBitImage(); got != "fluent/fluent-bit:5.2.1" {
 		t.Fatalf("unexpected default fluent-bit image: %s", got)
 	}
-	t.Setenv("FLUENT_BIT_IMAGE", "registry.corp/mirror/fluent-bit:5.1.5")
+	t.Setenv("FLUENT_BIT_IMAGE", "registry.corp/mirror/fluent-bit:5.2.1")
 
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-agent", Namespace: "my-ns"},
@@ -2268,7 +2268,7 @@ func TestFluentBitImageEnvOverride(t *testing.T) {
 	for _, c := range dep.Spec.Template.Spec.Containers {
 		if c.Name == "fluent-bit" {
 			found = true
-			if c.Image != "registry.corp/mirror/fluent-bit:5.1.5" {
+			if c.Image != "registry.corp/mirror/fluent-bit:5.2.1" {
 				t.Fatalf("expected FLUENT_BIT_IMAGE override on sidecar, got %s", c.Image)
 			}
 		}
@@ -2287,7 +2287,7 @@ func TestFluentBitImageEnvOverride(t *testing.T) {
 func TestNoPublicRegistryWhenMirrored(t *testing.T) {
 	const mirror = "registry.corp/mirror"
 	t.Setenv("PLATFORM_AGENT_IMAGE", mirror+"/platform-agent:v1.2.3")
-	t.Setenv("FLUENT_BIT_IMAGE", mirror+"/fluent-bit:5.1.5")
+	t.Setenv("FLUENT_BIT_IMAGE", mirror+"/fluent-bit:5.2.1")
 	// CREDENTIAL_PROXY_IMAGE deliberately left unset: the sidecar must derive
 	// its registry from PLATFORM_AGENT_IMAGE, not fall back to ghcr.io.
 
@@ -3513,7 +3513,8 @@ func TestBuildMinimalPlatformRole(t *testing.T) {
 		t.Errorf("expected APIGroups [''], got %v", ruleCore.APIGroups)
 	}
 
-	expectedCoreResources := []string{"nodes", "namespaces", "pods", "pods/log", "services", "endpoints", "events", "persistentvolumes", "persistentvolumeclaims", "resourcequotas", "limitranges", "configmaps", "serviceaccounts", "secrets"}
+	// DisallowSecretsRead unset omits secrets, matching the new-install default.
+	expectedCoreResources := []string{"nodes", "namespaces", "pods", "pods/log", "services", "endpoints", "events", "persistentvolumes", "persistentvolumeclaims", "resourcequotas", "limitranges", "configmaps", "serviceaccounts"}
 	if !slices.Equal(ruleCore.Resources, expectedCoreResources) {
 		t.Errorf("expected Resources %v, got %v", expectedCoreResources, ruleCore.Resources)
 	}
@@ -6589,9 +6590,10 @@ func agentWithDriftDetector(drift *agentv1alpha1.DriftDetectorSpec) *agentv1alph
 // and for a reason the watcher does not have: the detector reads a Pub/Sub
 // subscription that only exists where the drift-pubsub Terraform module was
 // applied. A resolver that read absence as on would start, on every install
-// without one, a process that never exits and never reports a change: the
-// subscription is not checked at startup and the failing pull is retried for the
-// life of the pod, on a pod that stays Ready throughout.
+// without one, a process that never reports a change: the subscription is not
+// checked at startup, the failing pull is retried until the first-pull deadline,
+// and the detector then exits and is restarted for the life of the pod, on a pod
+// that stays Ready throughout.
 func TestDriftDetectorDefaultsOffWhenUnspecified(t *testing.T) {
 	if driftDetectorEnabled(newTestPlatformAgent()) {
 		t.Error("an agent with no harness at all must not run the detector")
@@ -6797,7 +6799,7 @@ func TestCredentialProxyNamesTheOwnReleaseFromTheHelmAnnotations(t *testing.T) {
 // harness triple under five more names on every credential proxy in the fleet
 // for a process that is not started.
 //
-// The CR supplies all seven here to make the second half a real assertion rather
+// The CR supplies all eight here to make the second half a real assertion rather
 // than an observation about a fixture: the names are reserved in
 // mergeCredentialProxyEnv whether or not the operator writes them, so an entry
 // the operator skips has to be dropped, not passed through.
@@ -6812,6 +6814,7 @@ func TestCredentialProxyDisablesTheDriftDetectorWhenUnconfigured(t *testing.T) {
 			{Name: "DRIFT_DETECTOR_SUBSCRIPTION", Value: "cr-supplied"},
 			{Name: "DRIFT_DETECTOR_GITOPS_MANAGERS", Value: "cr-supplied"},
 			{Name: "DRIFT_DETECTOR_OWN_RELEASE", Value: "cr-supplied"},
+			{Name: "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES", Value: "1"},
 		},
 	}
 
@@ -6836,7 +6839,7 @@ func TestCredentialProxyDisablesTheDriftDetectorWhenUnconfigured(t *testing.T) {
 // Same property as the watcher's switch, and the same failure mode if it breaks:
 // `containers[].env` is a listType=map keyed on name, so a duplicate makes the
 // Deployment unappliable and the operator stops reconciling altogether. The
-// operator appends these seven after mergeCredentialProxyEnv runs, so the only
+// operator appends these eight after mergeCredentialProxyEnv runs, so the only
 // thing standing between a CR naming one of them and a frozen reconcile is the
 // reserved list.
 func TestDeploymentEnvCannotOverrideTheDriftDetectorEnvironment(t *testing.T) {
@@ -6848,6 +6851,7 @@ func TestDeploymentEnvCannotOverrideTheDriftDetectorEnvironment(t *testing.T) {
 		"DRIFT_DETECTOR_SUBSCRIPTION",
 		"DRIFT_DETECTOR_GITOPS_MANAGERS",
 		"DRIFT_DETECTOR_OWN_RELEASE",
+		"DRIFT_DETECTOR_MEMORY_LIMIT_BYTES",
 	}
 
 	agent := agentWithDriftDetector(&agentv1alpha1.DriftDetectorSpec{Enabled: ptr.To(true)})
@@ -8583,5 +8587,33 @@ func TestAPluginMountedUnderTheHomeHasItsParentMadeFirst(t *testing.T) {
 		if len(cleanup.Args) != 1 || strings.Contains(cleanup.Args[0], "mkdir") {
 			t.Errorf("%s: the cleanup container makes a folder: %q", name, cleanup.Args)
 		}
+	}
+}
+
+// TestDriftDetectorMemoryLimitIsTheContainersOwn: an enabled detector reads its
+// GOMEMLIMIT from DRIFT_DETECTOR_MEMORY_LIMIT_BYTES (#1934), a Downward API ref
+// on this container's limits.memory, exactly once, so a limits.memory override
+// moves it and a CR entry of the same name cannot sit beside it.
+func TestDriftDetectorMemoryLimitIsTheContainersOwn(t *testing.T) {
+	agent := agentWithDriftDetector(&agentv1alpha1.DriftDetectorSpec{Enabled: ptr.To(true)})
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Env: []corev1.EnvVar{{Name: "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES", Value: "1"}},
+	}
+	var found []corev1.EnvVar
+	for _, e := range buildAgentAPIAuthSidecar(agent, "/opt/data").Env {
+		if e.Name == "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES" {
+			found = append(found, e)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES appears %d times, want exactly once: %+v", len(found), found)
+	}
+	ref := found[0].ValueFrom
+	if found[0].Value != "" || ref == nil || ref.ResourceFieldRef == nil {
+		t.Fatalf("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES is not a Downward API resource ref: %+v", found[0])
+	}
+	if ref.ResourceFieldRef.ContainerName != agentAPIAuthContainerName || ref.ResourceFieldRef.Resource != "limits.memory" {
+		t.Errorf("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES reads %s of %q, want limits.memory of %q",
+			ref.ResourceFieldRef.Resource, ref.ResourceFieldRef.ContainerName, agentAPIAuthContainerName)
 	}
 }

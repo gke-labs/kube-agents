@@ -16,9 +16,12 @@
 # tests/e2e/requirements.txt, neither of which pulls in anything below.
 #
 # Deliberately unpinned apart from the one constraint that matters. These stand
-# in for what the runtime image gets transitively from hermes-agent
+# in for what the agent image gets transitively from hermes-agent
 # (deploy/docker/Dockerfile), which is far too heavy to install for a unit-test
 # run, so pinning them here would be pinning a fiction rather than what ships.
+# The credential-proxy image is the other runtime, and its packages are pinned:
+# deploy/docker/credential-proxy-requirements.txt. This file does not install
+# that lock, so a test of the broker here runs on these versions, not on those.
 #
 # For mcp that stand-in is checked rather than assumed, and it holds on the
 # major line only: the floor below keeps this file on the same 2.x line as
@@ -53,10 +56,11 @@ jsonschema
 # agent_common_server.py, platform_mcp_server.py and router_server.py all do
 # `from mcp.server import MCPServer`, and 1.x has no such module -- there it is
 # `mcp.server.fastmcp.FastMCP`. mcp reaches /opt/hermes/.venv from the
-# digest-pinned Hermes base in tags.env; deploy/docker/Dockerfile names no mcp
-# requirement of its own, and the unpinned `uv pip install "hermes-agent[...]"`
-# into that venv is a resolution step that leaves an already-satisfied mcp
-# where it is. That base ships 2.0.0 on Python 3.13.5, and hermes-agent's own
+# digest-pinned Hermes base in tags.env, and the image build then raises it to
+# the version on the `mcp==` line of deploy/docker/python-security-overrides.txt
+# while that file has one; the later `uv pip install "hermes-agent[...]"` into
+# that venv takes the same file as an override, so it leaves that mcp where it
+# is. The base ships 2.0.0 on Python 3.13.5, and hermes-agent's own
 # code imports the same module (mcp_serve.py,
 # agent/transports/hermes_tools_mcp_server.py), so downgrading the venv breaks
 # the harness and not just our three scripts. Those last facts are read out of
@@ -76,17 +80,17 @@ pyyaml
 # tests/test_chat_client_uses_the_proxy.py sends a request through the
 # credential broker's Google Chat transport (google-api-python-client on
 # httplib2) to a proxy on loopback. PySocks is what makes httplib2 use a proxy
-# at all; the image installs the three by name (deploy/docker/Dockerfile), and
-# without them here that test skips on every runner.
+# at all; the credential-proxy image installs the three from
+# deploy/docker/credential-proxy-requirements.in, and without them here that
+# test skips on every runner.
 google-api-python-client
 google-auth-httplib2
 pysocks
 
 # agents/platform/scripts/task_credential.py verifies the dispatcher's task
-# credentials (Ed25519) for the credential broker's profile role. The broker
-# runs on the Hermes venv, which carries it through hermes-agent's own
-# dependencies; listed here so the test sweep has it without leaning on mcp's
-# transitive pull.
+# credentials (Ed25519) for the credential broker's profile role. The broker's
+# image installs it from deploy/docker/credential-proxy-requirements.in; listed
+# here so the test sweep has it without leaning on mcp's transitive pull.
 cryptography
 
 # tests/test_skill_inline_commands.py parses SKILL.md with markdown-it-py;

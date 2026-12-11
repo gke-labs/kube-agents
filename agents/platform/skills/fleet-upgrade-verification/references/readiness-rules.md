@@ -1,7 +1,7 @@
 # Readiness rules, one per catalogue entry
 
 The per-entry rules `fleet_upgrade_report.py --readiness` runs after the PodDisruptionBudget,
-webhook, maintenance and skew rules: one module per entry of the repository's upgrade-failure
+webhook, maintenance and skew rules: one or more modules per entry of the repository's upgrade-failure
 catalogue (its design document names the twenty-six; entries 21 to 26 are the support-case rules, each reading a list the report makes once per project or per location) under `scripts/readiness_rules/`, registered in
 `EXTRA_RULES` in `scripts/upgrade_readiness.py` in catalogue-entry order, which is the order the
 table and the JSON list their findings in. The package docstring in
@@ -58,7 +58,9 @@ numbered rule, and is listed last here.
   `N2_CPUS`, etc.; for Spot/Preemptible pools, `PREEMPTIBLE_<FAMILY>_CPUS` when `limit > 0`, else
   `PREEMPTIBLE_CPUS` when `limit > 0`, else the base metric, never falling back to N1/E2 `CPUS`),
   GPU family quotas, boot disk quotas (`SSD_TOTAL_GB`, `DISKS_TOTAL_GB`, or Hyperdisk), and
-  `IN_USE_ADDRESSES` when nodes are not private. Any shortfall blocks; a failed `region_quotas`
+  `IN_USE_ADDRESSES` when nodes are not private. N4, C4 and the other families whose CPU limit is a
+  Service Usage per-family bucket have no `<FAMILY>_CPUS` metric there, so such a pool's CPUs are a
+  note saying they went unchecked, never a pass. Any shortfall blocks; a failed `region_quotas`
   read or unreadable nodes for a blue-green pool is `unknown`; `RECONCILING`/`PROVISIONING` pools
   and Autopilot clusters are skipped. Action: Keep `maxSurge` at least 1 and `maxUnavailable` 0
   with one node of headroom, or give the stranded pods a node they may schedule on. For a short Pod
@@ -153,6 +155,25 @@ numbered rule, and is listed last here.
   Autopilot, nor for a pool that is empty today and scales from zero (a note), and it is `unknown`
   when the Node read failed. Action: Replace the label in the selector with its GA name
   (`kubernetes.io/arch`, `topology.kubernetes.io/zone`) before the pool crosses the drop.
+- `compute-class-pool-taint` (Untainted ComputeClass node pool), entry 12, risk. Reads: Every node
+  pool in `cluster.nodePools` (`context["pools"]`) carrying a non-default
+  `cloud.google.com/compute-class` in its labels (`cloud.google.com/compute-class=default`, the
+  cluster-level default ComputeClass, is exempt per the ComputeClass concepts documentation) without
+  a matching `cloud.google.com/compute-class=<class>` `NoSchedule` or `NoExecute` taint when the
+  target minor is 1.35 or later (or when no target is resolved and the pool's or control plane's
+  running minor is 1.35 or later; GKE marks a non-default ComputeClass naming an untainted pool
+  `NodepoolMisconfigured` / `TaintMissing`, and on GKE 1.35.6 and later Cluster Autoscaler
+  pre-filtering skips untainted compute-class pools for pods that do not select the class in
+  `nodeSelector` or required `nodeAffinity`, blocking scale-up). Autopilot members are not graded.
+  Action: When no other untainted node pool without a `cloud.google.com/compute-class` label exists
+  on the cluster, remove the `cloud.google.com/compute-class` label from the pool or first ensure an
+  untainted general node pool exists before adding taint
+  `cloud.google.com/compute-class=<class>:NoSchedule` and selecting
+  `cloud.google.com/compute-class: <class>` in workload `nodeSelector` or required `nodeAffinity`
+  (GKE automatically adds the matching compute-class `NoSchedule` toleration to pods that select the
+  class); when another untainted general pool already exists, add taint
+  `cloud.google.com/compute-class=<class>:NoSchedule` and select the class on workloads, or remove
+  the label.
 - `container-runtime` (Container runtime), entry 13, risk. Reads: For each pool below the target,
   the containerd major its nodes report (`status.nodeInfo.containerRuntimeVersion`, or the table by
   the pool's minor when the nodes were not read or no node of the pool reports a runtime, saying

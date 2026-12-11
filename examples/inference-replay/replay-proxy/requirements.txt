@@ -1,0 +1,8 @@
+# The replay proxy image's direct dependencies, each at one exact version: the
+# versions the released image carried when the pins were added. Dependabot
+# proposes bumps (.github/dependabot.yml). Their own dependencies are not
+# listed and are not pinned: pip resolves those at build time, so a rebuild can
+# take a newer starlette, pydantic or httpcore.
+fastapi==0.165.1
+httpx==0.29.0
+uvicorn==0.55.0

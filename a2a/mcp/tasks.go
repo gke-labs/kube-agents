@@ -134,7 +134,7 @@ func (b *NATSBus) ReadTask(ctx context.Context, ref TaskRef) (*lib.Task, error) 
 			return nil, err
 		}
 	}
-	if len(w.events) == 0 && w.dropped > 0 {
+	if w.empty() && (w.dropped > 0 || len(w.events) > 0) {
 		// Nothing on the task but what the cutoff refused: no events, as
 		// lib's replay answers it.
 		return nil, ErrTaskNotFound
@@ -175,14 +175,14 @@ func (b *NATSBus) waitForTask(ctx context.Context, ref TaskRef, wait time.Durati
 		}
 		if err := w.next(ctx); err != nil {
 			if ctx.Err() != nil {
-				if len(w.events) == 0 {
+				if w.empty() {
 					return nil, ErrTaskNotFound
 				}
 				return w.fold()
 			}
 			return nil, err
 		}
-		if !submitted && w.pending == 0 && len(w.events) == 0 && w.dropped > 0 {
+		if !submitted && w.pending == 0 && w.empty() && (w.dropped > 0 || len(w.events) > 0) {
 			// Everything the task had was refused by the cutoff: not found
 			// at once, as ReadTask answers it, rather than holding a reader
 			// for the rest of the wait. The refusal is decided from the
@@ -209,6 +209,15 @@ type taskWatch struct {
 	// finalUnfolded is a final status-update taken since ended last folded.
 	finalUnfolded bool
 	dropped       int
+	// started counts the admitted events that are not the dispatcher's hold
+	// notice, which says the task is queued, not started (#4362).
+	started int
+	// lastFold is what foldOnChange last folded, and lastFoldEvents how many
+	// events it folded; lastFoldDone says one was made, since a fold of
+	// events that do not make a task is nil.
+	lastFold       *lib.Task
+	lastFoldEvents int
+	lastFoldDone   bool
 }
 
 func (b *NATSBus) watchTask(ctx context.Context, ref TaskRef) (*taskWatch, error) {
@@ -247,8 +256,16 @@ func (w *taskWatch) admit(subject string, storedAt time.Time, env *lib.Envelope)
 		return
 	}
 	w.events = append(w.events, env)
+	if !lib.IsDispatcherHoldNoticeEnvelope(subject, env) {
+		w.started++
+	}
 	w.noteTaken(env)
 }
+
+// empty is whether the watch has taken no event of the task's own: none, or
+// only the dispatcher's hold notice. A held task reads as one with no events,
+// as lib's replay reads it.
+func (w *taskWatch) empty() bool { return w.started == 0 }
 
 // noteTaken records, for ended, that an event the watch took is a final
 // status-update.
@@ -329,6 +346,25 @@ func (w *taskWatch) nextWait(ctx context.Context, maxWait time.Duration) error {
 }
 
 func (w *taskWatch) fold() (*lib.Task, error) { return lib.FoldTask(w.ref.TaskID, w.events) }
+
+// foldOnChange is fold for a caller that looks at the task again and again
+// (a streamed poll): it folds only when the watch has taken an event since
+// its last fold, and answers that fold otherwise, nil where the fold failed.
+// The watch only ever appends events, so the same count is the same events.
+// A fold parses every payload read so far, so folding a task near
+// readMaxBytes on each look cost a streamed poll seconds per look on a loaded
+// runner, and the task it reads again unchanged was most of them.
+func (w *taskWatch) foldOnChange() *lib.Task {
+	if w.lastFoldDone && w.lastFoldEvents == len(w.events) {
+		return w.lastFold
+	}
+	t, err := w.fold()
+	if err != nil {
+		t = nil
+	}
+	w.lastFold, w.lastFoldEvents, w.lastFoldDone = t, len(w.events), true
+	return t
+}
 
 // ended reports a final task, one time for each final status-update taken: it
 // folds only when one has been taken since the last fold, because nothing

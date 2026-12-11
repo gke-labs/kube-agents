@@ -150,12 +150,12 @@ Totals by install profile, as the chart's quota preflight sums them (the operato
 
 | Profile | Pods | CPU requests | Memory requests | CPU limits | Memory limits | Ephemeral storage requests / limits | Claims | `requests.storage` | Session quota `pods` |
 | ------- | ---- | ------------ | --------------- | ---------- | ------------- | ----------------------------------- | ------ | ------------------ | -------------------- |
-| GKE Standard | 33 | 6086m | 18576Mi | 43750m | 54560Mi | 26560Mi / 26560Mi | 7 | 228Gi | 41 |
-| GKE Autopilot | 33 | 8586m | 21520Mi | 43750m | 54560Mi | 26560Mi / 26560Mi | 7 | 228Gi | 41 |
-| One NATS server, GKE Standard | 31 | 5466m | 17328Mi | 40650m | 52064Mi | 26304Mi / 26304Mi | 5 | 148Gi | 39 |
-| Hindsight and the GitHub minter, GKE Standard | 37 | 6936m | 21008Mi | 49750m | 60192Mi | 27712Mi / 27712Mi | 8 | 236Gi | 47 |
+| GKE Standard | 33 | 6036m | 18640Mi | 43750m | 54816Mi | 26560Mi / 26560Mi | 7 | 228Gi | 40 |
+| GKE Autopilot | 33 | 8736m | 21904Mi | 43750m | 54816Mi | 26560Mi / 26560Mi | 7 | 228Gi | 40 |
+| One NATS server, GKE Standard | 31 | 5416m | 17392Mi | 40650m | 52320Mi | 26304Mi / 26304Mi | 5 | 148Gi | 38 |
+| Hindsight and the GitHub minter, GKE Standard | 37 | 6886m | 21072Mi | 49750m | 60448Mi | 27712Mi / 27712Mi | 8 | 236Gi | 46 |
 
-Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them).
+Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them). On an install whose `KUBEAGENTS_KUBECTL_COST_TIER` is `fleet`, each session pod's memory limit defaults to 6Gi instead, with the request unchanged, so its cluster-wide `kubectl` lists fit the kubectl admission ([What each pod needs](/kube-agents/deploy/fleet-sizing/#what-each-pod-needs)); the quota preflight counts that limit.
 
 The session quota is `spec.harness.tuning.maxSessions` (10 by default) plus the pods the operator runs for the agent, the chart's pods in the namespace with their rollout surges (5 when the operator cannot read the chart's count), and a margin of 8 for the operator's rollout surges, its Jobs and the gateway's transient overshoot at the cap.
 
@@ -167,14 +167,13 @@ The A2A stack, per pod:
 | Auth callout | 2 | 50m | 64Mi | 500m | 256Mi | — | Standing |
 | Capability verifier | 2 | 50m | 64Mi | 500m | 256Mi | — | Standing |
 | A2A gateway | 2 | 50m | 64Mi | 500m | 512Mi | — | Standing; one fewer with the operator's `A2A_GATEWAY_ELECTION=false` |
-| Console | 1 | 100m | 128Mi | 500m | 256Mi | — | Standing |
 | Profile dispatcher | 1 | 50m | 64Mi | 500m | 256Mi | 64Mi / 64Mi | Standing, unless `operator.profileDispatcher.enabled` is `false`, when the quota check still counts it |
 | MCP server | 1 | 100m | 128Mi | 500m | 256Mi | 64Mi / 64Mi | Standing, unless `operator.mcpServer.enabled` is `false`, when the quota check still counts it |
 | Bus provisioning Job | 1 | 50m | 64Mi | 200m | 256Mi | 128Mi / 128Mi | At install, again whenever its spec changes, and about daily |
 | Session-state compact Job | 1 | 50m | 128Mi | 200m | 768Mi | 128Mi / 128Mi | Hourly, for at most five minutes, once the bus is provisioned |
-| `hermes-bridge` container | in the agent pod | 250m | 512Mi | 1 | 1Gi | — | Under the default `api` executor; `A2A_BRIDGE_EXECUTOR=cli` raises it to 1 CPU and 4Gi memory (limits 3 and 8Gi), and `A2A_BRIDGE_RESOURCES` overrides either |
+| `hermes-bridge` container | in the agent pod | 250m | 512Mi | 1 | 1Gi | — | `A2A_BRIDGE_RESOURCES` overrides it |
 | OKF memory curator | 1 | 50m | 64Mi | 500m | 256Mi | 128Mi / 128Mi | With the operator's `A2A_CURATOR=true` |
-| Scope publisher Job | 1 | 50m | 192Mi | 500m | 512Mi | — | One pod at a time, every 15 minutes, where `platformAgent.scope` names a folder, organization, Shared VPC host or Metrics Scope |
+| Scope publisher Job | 1 | 50m | 192Mi | 500m | 512Mi | — | One pod at a time, every 15 minutes, wherever the gateway pod admission policy is on |
 | `a2a-worker` session pod | up to `maxSessions` | 150m | 320Mi | 2 | 2Gi | 1088Mi / 1088Mi | One per `delegate:` from chat and per conversation moved to `/session` |
 
 <!-- prettier-ignore-end -->
@@ -184,9 +183,9 @@ The A2A stack, per pod:
 
 `--accept-no-network-policy` installs onto a cluster that has neither Dataplane V2 nor the Calico addon
 without modifying it (unavailable when `--enable-web-console` / `WEB_CONSOLE_ENABLED=true` is enabled,
-because the web console requires NetworkPolicy enforcement to confine access to `kubectl port-forward`). The A2A console isn't run on such an install either (below).
+because the web console requires NetworkPolicy enforcement to confine access to `kubectl port-forward`).
 The install works: every NetworkPolicy it ships is accepted by the API server
-and enforced by nothing, so nothing crashes, and apart from the A2A console nothing degrades functionally. What is lost is
+and enforced by nothing, so nothing crashes, and nothing degrades functionally. What is lost is
 confinement, and it is the confinement of kube-agents' own workloads rather than yours:
 
 - The agent pod's ingress restriction and its egress confinement. Enforced, external egress is port
@@ -205,12 +204,10 @@ and the `PlatformAgent` carries the annotation
 composition from what it read on the cluster and dropped on the next apply once the cluster
 enforces. The pre-flight summary shows the choice as `NetworkPolicy Enforcement: Absent, accepted`.
 
-The A2A console requires NetworkPolicy enforcement too. On a `PlatformAgent` carrying that
-annotation, the operator runs no `<agent>-a2a-console`, and the `PlatformAgent` reports the
-`A2AConsole` condition as `False` with the reason `NetworkPolicyNotEnforced`. Once the cluster enforces and the installer has run again, which removes the annotation (or, on a direct Helm install that set it, once you remove it), the console comes back on the next reconcile. A direct Helm install, or a kind cluster, runs no enforcement check and stamps no
-annotation: on a cluster that enforces no NetworkPolicy, set
-`platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement"=absent-accepted` yourself,
-so that the operator holds the A2A console back there too.
+A direct Helm install, or a kind cluster, runs no enforcement check and stamps no annotation: on a
+cluster that enforces no NetworkPolicy, you can set
+`platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement"=absent-accepted` yourself
+to record the same choice.
 
 The choice has to survive the run. `install.sh` writes `ACCEPT_NO_NETWORK_POLICY=true` into the
 `install.env` it creates; if you already had one, add the key yourself, as the installer tells you
@@ -289,7 +286,7 @@ The manifest cannot move the leader-election Leases: it writes them to `kube-sys
 ## Chat platform
 
 - **Google Chat** (opt-in, but the interactive installer pre-selects it): a GCP project with the Chat API enabled and a Chat app configured to publish events to Pub/Sub. The composition's [`chat-pubsub` module](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/chat-pubsub) creates the topic and subscription (`enable_google_chat = true`, or the installer's `--enable-google-chat`); you configure the Chat app itself in the [Chat API console](https://console.cloud.google.com/apis/api/chat.googleapis.com).
-- **Microsoft Teams** (opt-in): a Microsoft Entra tenant where you can register an app and a bot, and a public HTTPS address you can route to the install. [Microsoft Teams app setup](/kube-agents/install/teams-app/) covers both. The interactive installer does not ask about Teams; you turn it on after the install.
+- **Microsoft Teams** (opt-in): a Microsoft Entra tenant where you can register an app and a bot, and a public HTTPS address you can route to the install. [Microsoft Teams app setup](/kube-agents/install/teams-app/) covers both, and a preview that needs no public address. The interactive installer does not ask about Teams; you turn it on after the install.
 - **Slack** (opt-in): a Slack workspace where you can install a bot app and generate bot + app tokens. Many workspaces need an admin to approve a new app, so arrange that first. [Slack app setup](/kube-agents/install/slack-app/) covers the app. Slack is configured only if you enable it in the installer's chat menu or with `--enable-slack` (or set `enable_slack = true` in `terraform.tfvars`).
 
 **A GCP project holds one Chat app.** Google's rule is that "each Google Chat app that you create
@@ -331,7 +328,7 @@ This section is for a GitOps repository on GitHub only. For GitLab, see [GitOps 
 The declarative workflow routes infrastructure mutations through pull requests via the GitHub token minter (Minty). When GitOps is enabled, prepare:
 
 - **GitHub Organization:** A GitHub repo **owned by an organization**. Minty queries `/orgs/{org}/installation`, so personal accounts fail token minting with HTTP 404 — see [Token minter](/kube-agents/deploy/token-minter/). A free organization is sufficient.
-- **GitHub App:** A GitHub App with `contents:write`, `pull_requests:write`, and `issues:write` permissions, installed on that repo, on each managed repository, and on any repository you later register under `context_repos` (see upstream [`abcxyz/github-token-minter`](https://github.com/abcxyz/github-token-minter#readme) and [Read-only tokens for context repositories](/kube-agents/deploy/token-minter/#read-only-tokens-for-context-repositories)).
+- **GitHub App:** A GitHub App with `contents:write`, `pull_requests:write`, and `issues:write` permissions, installed on that repo, on each managed repository, and on any repository you later register under `context_repos` or `project_repos` (see upstream [`abcxyz/github-token-minter`](https://github.com/abcxyz/github-token-minter#readme) and [Read-only tokens for context repositories](/kube-agents/deploy/token-minter/#read-only-tokens-for-context-repositories)).
 - **GitHub App ID:** Numeric ID of the created App.
 - **Cloud KMS Key & Private Key Import:** The App's private key imported into a Cloud KMS asymmetric signing key in your cluster's region (default on a new install `<cluster>-minter-keyring` / `<cluster>-minter-key`). Because Cloud KMS keys cannot be deleted in GCP, this import is a permanent one-time step.
   - **Option 1 (Automated import via `install.sh`):** Provide `--github-pem-path="/path/to/app-private-key.pem"` during install. `install.sh` creates the KMS key, runs the Minty CLI to import the key, and you can delete the local `.pem` file immediately after. Needs Go 1.21+ on the installer host — the Minty CLI asks for Go 1.24, and 1.21 onwards downloads that toolchain on demand. Distribution packages are often older (Debian 12 ships 1.19, Ubuntu 22.04 ships 1.18); `install.sh` checks before it builds and tells you if yours cannot work. This is unrelated to the Go version needed to build the operator.

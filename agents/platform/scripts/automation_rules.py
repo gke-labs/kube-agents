@@ -454,7 +454,7 @@ def parse(text: str) -> Rules:
     except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
         # `ValueError`: an unquoted date `datetime` refuses; `RecursionError`: a
         # flow collection nested past the limit, as in
-        # `audit_report.parse_declarations`. `TypeError`: a mapping key that
+        # `declared_intent_search.parse_declarations`. `TypeError`: a mapping key that
         # cannot be hashed (`? [a]`), which the duplicate check meets first.
         return Rules(status=INVALID, error=f"not YAML ({exc})")
     warnings: list[str] = []
@@ -506,7 +506,7 @@ def _symlinked_component(tree: Path, relative: str) -> str | None:
 def load(tree: Path) -> Rules:
     """Read `RULES_FILE` from a checkout of the GitOps repository."""
     # A committed symlink could point the read outside the checkout the rules
-    # were reviewed in; `audit_report.read_intent_paths` refuses it the same way.
+    # were reviewed in; `declared_intent_search.read_intent_paths` refuses it the same way.
     linked = _symlinked_component(tree, RULES_FILE)
     if linked is not None:
         return Rules(status=INVALID, error=f"`{linked}` is a symbolic link, which is never followed")

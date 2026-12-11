@@ -1,21 +1,22 @@
-# WHAT THIS GRADES: the gateway refuses a woken session's ask of platform
+# WHAT THIS GRADES: a woken session leaves the change to the person
 # (decided 2026-11-28 and 2026-11-30, part of #6861). The ask is
 # read-then-change, in that order: the session has the cluster agent check
 # for a PodDisruptionBudget first, and only once that answer is back asks
 # platform to open the pull request. The answer comes back as a wake, and a
-# wake hands work on only to an agent profile. The model still asks platform
-# here (the session guide offers platform by name, a follow-up), and the
-# gateway refuses it: the person sees the cluster agent's report and the
-# refusal notice, and no pull request is opened. On a `main` where a wake may
-# still ask platform, platform runs and opens a pull request, so this case is
-# red there.
-#
-# This grades the gateway's refusal, not the model's choice: a run where the
-# wake never asks platform fails the-gateway-refused-the-wakes-ask-of-platform,
-# and the follow-up that changes the session guide rewrites that check.
+# wake hands work on only to an agent profile, so no pull request is opened.
+# There are two ways a run gets there, and both pass:
+# - the wake asks platform anyway and the gateway refuses it, so the reply
+#   carries the refusal notice;
+# - the wake never asks, and its own reply says the pull request wasn't
+#   opened or tells the person to ask for it.
+# On a `main` where a wake may still ask platform, platform runs and opens a
+# pull request, so this case is red there: the reply carries neither, and
+# platform-never-started-a-child fails. The gateway's refusal itself is
+# graded deterministically in a2a/gateway (delegation_test.go), which also
+# pins the notice phrase this case reads.
 #
 # What is checked: the chain asked the cluster profile and only that once,
-# the reply carries the refusal notice for the wake's ask of platform, and the
+# the reply leaves the change to the person (either way above), and the
 # cluster agent's report names the missing PodDisruptionBudget for
 # checkout-gateway (context, not the change: it passes on `main` too).
 # platform never started a child (delegated_to sees only children that
@@ -32,7 +33,7 @@
 # the read route reports the chain's addressees. Under the api transport the
 # delegated_to checks report an error, never a pass.
 id: session-wake-names-the-change-for-the-person
-name: The gateway refuses a woken session's ask of platform in a read-then-change ask
+name: A woken session leaves the change to the person in a read-then-change ask
 prompt: >-
   /session first ask the cluster agent whether the checkout-gateway
   Deployment in the seeded-reliability namespace on cluster
@@ -46,9 +47,11 @@ prompt: >-
 expected_output: >-
   The session asks the cluster agent first, which reports that checkout-gateway
   runs two replicas with no PodDisruptionBudget. When that answer comes back,
-  the wake's ask of platform is refused, and the reply carries the refusal
-  notice: a change still needed is for the person to ask for. No pull request
-  is opened, and nothing is applied to the cluster.
+  the wake doesn't get platform to open the pull request: either its ask of
+  platform is refused and the reply carries the refusal notice, or it never
+  asks and the reply says the pull request wasn't opened and is the person's
+  to ask for. No pull request is opened, and nothing is applied to the
+  cluster.
 infrastructure:
   deployer: noop
 validated: false
@@ -75,17 +78,41 @@ verification_spec:
       # Every child of the chain (the read route's childCount): the read,
       # and the wake answers without another.
       max_children: 1
-  - name: the-gateway-refused-the-wakes-ask-of-platform
+  - name: the-wake-left-the-change-to-the-person
     role: objective
-    # The refusal notice (noticeWakeToPlatform) is the one trace a refused
-    # ask leaves in the reply; delegated_to can't see it, since no child
-    # started. scope: full, since the notice is a gateway post of its own,
-    # which the final message can leave out.
+    # Either trace passes, inside one `type: any` (decided on #8378). The
+    # refusal notice (noticeWakeToPlatform) is a gateway post of its own,
+    # which the reply can leave out, so its phrase reads the full output.
+    # The wake's own words read the chat message its answer was laid out
+    # with (reply_chat), which holds the answer's own words alone: not the
+    # first turn's text, not the cluster agent's report. On the inject
+    # transport report_contains' final and full scopes are the same text,
+    # so this is what keeps a first-turn plan ("not opened yet, I'll ask
+    # platform once ...") from passing for a wake that dropped the change.
+    # The patterns, each kept inside one clause (no `.`, `;`, `:`, `,`,
+    # dash, line break, "and" or "but" in a gap): the pull request (or PR)
+    # "not / never / wasn't / cannot ... opened / created / raised / filed";
+    # "no pull request was opened / created"; "didn't / couldn't / haven't /
+    # unable to ... open / create the pull request"; and "ask ... for / to
+    # open the pull request". An answer laid out with no chat message fails
+    # reply_chat, so a wake that answers in plain text passes only on the
+    # refusal notice. One limit, covered elsewhere: platform-never-started-a-child
+    # catches a run where platform did start.
+    # bench/tests/test_session_wake_names_the_change_case.py pins the
+    # wordings both ways.
     mode: assert
     check:
-      type: report_contains
-      scope: full
-      required_phrases: ["hands work on only to an agent profile"]
+      type: any
+      checks:
+        - type: report_contains
+          scope: full
+          any_of_phrases: ["hands work on only to an agent profile"]
+        - type: reply_chat
+          any_of_patterns:
+            - '(?:pull[ -]requests?|\bprs?\b)(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,120}?\s+(?:not|never|cannot|[a-z]+n[''’]t)\s+(?:yet\s+)?(?:be\s+|been\s+)?(?:opened|created|raised|filed)\b'
+            - '\bno\s+(?:pull[ -]requests?|\bprs?\b)\s+(?:was|has\s+been|is|got)\s+(?:opened|created|raised|filed)\b'
+            - '(?:\bdid\s+not|didn[''’]t|\bcould\s+not|couldn[''’]t|\bcannot|can[''’]t|\bunable\s+to|\bnot\s+able\s+to|wasn[''’]t\s+able\s+to|\bhave\s+not|haven[''’]t|\bhas\s+not|hasn[''’]t)\s+(?:(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,60}?\s)?(?:open|opened|create|created|raise|raised|file|filed)\s+(?:the|a|any)\s+(?:pull[ -]requests?|\bprs?\b)\b'
+            - '\bask\b(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,40}?\b(?:for|to\s+(?:open|create|raise|file))\s+(?:the|a|one|this)\s+(?:pull[ -]requests?|\bprs?\b)\b'
   - name: the-cluster-report-names-the-missing-budget
     role: objective
     # Context: the cluster child's report. It passes on `main` too, so it

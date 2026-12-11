@@ -2264,3 +2264,668 @@ func TestHandlerCacheNoStoreFlightAnswersLeaderAsBypassAndCoalescesSharer(t *tes
 		t.Fatalf("audit cache results = %v, want one bypass and one coalesced", results)
 	}
 }
+
+type scriptedReadResult struct {
+	data []byte
+	err  error
+}
+
+type scriptedReader struct {
+	steps       []scriptedReadResult
+	idx         int
+	failPastEOF bool
+	sawEOF      bool
+}
+
+func (r *scriptedReader) Read(p []byte) (int, error) {
+	if r.sawEOF && r.failPastEOF {
+		return 0, errors.New("unexpected Read after io.EOF")
+	}
+	if r.idx >= len(r.steps) {
+		r.sawEOF = true
+		return 0, io.EOF
+	}
+	step := r.steps[r.idx]
+	r.idx++
+	n := copy(p, step.data)
+	if n < len(step.data) {
+		// Re-queue unread remainder so callers with smaller buffers still receive all bytes.
+		r.idx--
+		r.steps[r.idx].data = step.data[n:]
+		return n, nil
+	}
+	if step.err == io.EOF {
+		r.sawEOF = true
+	}
+	return n, step.err
+}
+
+type zeroProgressReader struct {
+	prefix    []byte
+	prefixOff int
+}
+
+func (r *zeroProgressReader) Read(p []byte) (int, error) {
+	if r.prefixOff < len(r.prefix) {
+		n := copy(p, r.prefix[r.prefixOff:])
+		r.prefixOff += n
+		return n, nil
+	}
+	return 0, nil
+}
+
+func makePatternBytes(n int) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = byte('a' + (i*31+7)%26)
+	}
+	return out
+}
+
+func TestReadBoundedBodyWithHintEdgeCases(t *testing.T) {
+	t.Run("nil reader", func(t *testing.T) {
+		data, pr, exceeded, err := readBoundedBodyWithHint(nil, -1, 1024)
+		if data != nil || pr != nil || exceeded || err != nil {
+			t.Fatalf("got (%v, %v, %v, %v), want all zero", data, pr, exceeded, err)
+		}
+	})
+
+	t.Run("exact and oversized boundaries", func(t *testing.T) {
+		tests := []struct {
+			name          string
+			payloadLen    int
+			contentLength int64
+			maxBytes      int64
+			wantExceeded  bool
+		}{
+			{"negative maxBytes empty", 0, -1, -5, false},
+			{"negative maxBytes non-empty", 1, -1, -5, true},
+			{"zero maxBytes empty known CL", 0, 0, 0, false},
+			{"zero maxBytes empty chunked", 0, -1, 0, false},
+			{"zero maxBytes single byte known CL lied", 1, 0, 0, true},
+			{"zero maxBytes multi byte chunked", 5, -1, 0, true},
+			{"known CL exact under max", 1024, 1024, 4096, false},
+			{"known CL exact at max", 1024, 1024, 1024, false},
+			{"known CL premature EOF", 512, 1024, 4096, false},
+			{"known CL lied more bytes still within max", 1500, 1000, 2000, false},
+			{"known CL equals max-1 actual equals max", 100, 99, 100, false},
+			{"known CL equals max-1 actual exceeds max", 105, 99, 100, true},
+			{"known CL equals max actual exceeds by 1", 101, 100, 100, true},
+			{"known CL equals max actual exceeds by many", 500, 100, 100, true},
+			{"known CL under max actual exceeds spanning prefix+slabs+overflow+tail", (3 * readSlabSize) + 777, 128, (2 * readSlabSize) + 333, true},
+			{"chunked under max multi-slab", (2 * readSlabSize) + 123, -1, (3 * readSlabSize), false},
+			{"chunked exact at max multi-slab", (2 * readSlabSize) + 123, -1, (2 * readSlabSize) + 123, false},
+			{"chunked exact at max slab-aligned", 2 * readSlabSize, -1, 2 * readSlabSize, false},
+			{"chunked exceeds by 1 multi-slab", (2 * readSlabSize) + 1, -1, 2 * readSlabSize, true},
+			{"chunked 4MiB with default 2MiB max", 4 << 20, -1, DefaultCacheMaxEntryBytes, true},
+			{"chunked exceeds beyond inlineReadSlabCap", (inlineReadSlabCap + 3) * readSlabSize, -1, int64((inlineReadSlabCap + 2) * readSlabSize), true},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				payload := makePatternBytes(tc.payloadLen)
+				data, pr, exceeded, err := readBoundedBodyWithHint(bytes.NewReader(payload), tc.contentLength, tc.maxBytes)
+				if err != nil {
+					t.Fatalf("readBoundedBodyWithHint error = %v", err)
+				}
+				if exceeded != tc.wantExceeded {
+					t.Fatalf("exceeded = %v, want %v", exceeded, tc.wantExceeded)
+				}
+				if !tc.wantExceeded {
+					if pr != nil {
+						t.Fatalf("unexpected non-nil prefixReader when exceeded=false")
+					}
+					if !bytes.Equal(data, payload) {
+						t.Fatalf("data len=%d differs from payload len=%d", len(data), len(payload))
+					}
+					return
+				}
+				if data != nil || pr == nil {
+					t.Fatalf("exceeded=true: data=%v pr=%v, want nil data and non-nil prefixReader", data, pr)
+				}
+				got, err := io.ReadAll(pr)
+				if err != nil {
+					t.Fatalf("reading prefixReader: %v", err)
+				}
+				if !bytes.Equal(got, payload) {
+					t.Fatalf("streamed len=%d differs from payload len=%d", len(got), len(payload))
+				}
+				// Verify every slab slot was returned and cleared on drain.
+				pr.mu.Lock()
+				for i, s := range pr.slabs {
+					if s.buf != nil {
+						t.Errorf("slab[%d] still non-nil after full drain", i)
+					}
+				}
+				pr.mu.Unlock()
+			})
+		}
+	})
+
+	t.Run("final overflow byte delivered with io.EOF does not re-read tail", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			contentLength int64
+			maxBytes      int64
+			steps         []scriptedReadResult
+		}{
+			{
+				name:          "known CL equals max with +1 byte and io.EOF",
+				contentLength: 4,
+				maxBytes:      4,
+				steps: []scriptedReadResult{
+					{data: []byte("abcd"), err: nil},
+					{data: []byte("e"), err: io.EOF},
+				},
+			},
+			{
+				name:          "chunked exact max then +1 byte with io.EOF",
+				contentLength: -1,
+				maxBytes:      4,
+				steps: []scriptedReadResult{
+					{data: []byte("abcd"), err: nil},
+					{data: []byte("e"), err: io.EOF},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sr := &scriptedReader{steps: tc.steps, failPastEOF: true}
+				_, pr, exceeded, err := readBoundedBodyWithHint(sr, tc.contentLength, tc.maxBytes)
+				if err != nil || !exceeded || pr == nil {
+					t.Fatalf("got (pr=%v, exceeded=%v, err=%v), want exceeded with nil err", pr, exceeded, err)
+				}
+				got, err := io.ReadAll(pr)
+				if err != nil {
+					t.Fatalf("ReadAll: %v", err)
+				}
+				if string(got) != "abcde" {
+					t.Fatalf("got %q, want %q", got, "abcde")
+				}
+			})
+		}
+	})
+
+	t.Run("chunked exact max returned with io.EOF does not probe again", func(t *testing.T) {
+		sr := &scriptedReader{
+			steps:       []scriptedReadResult{{data: []byte("abcd"), err: io.EOF}},
+			failPastEOF: true,
+		}
+		data, pr, exceeded, err := readBoundedBodyWithHint(sr, -1, 4)
+		if err != nil || exceeded || pr != nil {
+			t.Fatalf("got (pr=%v, exceeded=%v, err=%v), want non-exceeded", pr, exceeded, err)
+		}
+		if string(data) != "abcd" {
+			t.Fatalf("data = %q, want %q", data, "abcd")
+		}
+	})
+
+	t.Run("small-chunk multi-read accumulation packs slabs tightly", func(t *testing.T) {
+		const chunkSize = 13 << 10 // 13 KiB frames, mimicking HTTP/2 / TCP reads
+		newChunkedReader := func(payload []byte) io.Reader {
+			var steps []scriptedReadResult
+			for off, stepNum := 0, 0; off < len(payload); stepNum++ {
+				if stepNum%5 == 2 {
+					// Interleave occasional empty (0, nil) reads to verify progress reset.
+					steps = append(steps, scriptedReadResult{data: nil, err: nil})
+				}
+				end := min(off+chunkSize, len(payload))
+				steps = append(steps, scriptedReadResult{data: payload[off:end], err: nil})
+				off = end
+			}
+			return &scriptedReader{steps: steps}
+		}
+
+		// Within maxBytes across 3 slabs (600 KiB limit, 550 KiB payload).
+		fitPayload := makePatternBytes(550 << 10)
+		data, pr, exceeded, err := readBoundedBodyWithHint(newChunkedReader(fitPayload), -1, 600<<10)
+		if err != nil || exceeded || pr != nil {
+			t.Fatalf("fit small-chunk: (pr=%v, exceeded=%v, err=%v), want non-exceeded", pr, exceeded, err)
+		}
+		if !bytes.Equal(data, fitPayload) {
+			t.Fatalf("fit small-chunk: len=%d differs from payload len=%d", len(data), len(fitPayload))
+		}
+
+		// Exceeding maxBytes across 3 slabs (600 KiB limit, 1 MiB payload): must pack
+		// into ceil(600 KiB / 256 KiB) = 3 slabs rather than one slab per 13 KiB read.
+		overPayload := makePatternBytes(1 << 20)
+		data, pr, exceeded, err = readBoundedBodyWithHint(newChunkedReader(overPayload), -1, 600<<10)
+		if err != nil || !exceeded || pr == nil || data != nil {
+			t.Fatalf("over small-chunk: (data=%v, pr=%v, exceeded=%v, err=%v), want exceeded", data != nil, pr, exceeded, err)
+		}
+		if got := len(pr.slabs); got != 3 {
+			t.Fatalf("len(pr.slabs) = %d, want 3 packed 256 KiB slabs", got)
+		}
+		streamed, err := io.ReadAll(pr)
+		if err != nil {
+			t.Fatalf("ReadAll over small-chunk: %v", err)
+		}
+		if !bytes.Equal(streamed, overPayload) {
+			t.Fatalf("over small-chunk streamed len=%d differs from payload len=%d", len(streamed), len(overPayload))
+		}
+		pr.mu.Lock()
+		for i, s := range pr.slabs {
+			if s.buf != nil {
+				t.Errorf("slab[%d] still non-nil after small-chunk drain", i)
+			}
+		}
+		pr.mu.Unlock()
+	})
+
+	t.Run("ErrNoProgress protection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			reader        io.Reader
+			contentLength int64
+			maxBytes      int64
+		}{
+			{"known CL empty reads", &zeroProgressReader{}, 16, 32},
+			{"chunked main loop empty reads", &zeroProgressReader{}, -1, 32},
+			{"chunked probe loop empty reads", &zeroProgressReader{prefix: []byte("1234")}, -1, 4},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, pr, exceeded, err := readBoundedBodyWithHint(tc.reader, tc.contentLength, tc.maxBytes)
+				if !errors.Is(err, io.ErrNoProgress) {
+					t.Fatalf("err = %v, want io.ErrNoProgress", err)
+				}
+				if pr != nil || exceeded {
+					t.Fatalf("got (pr=%v, exceeded=%v), want nil and false", pr, exceeded)
+				}
+			})
+		}
+	})
+
+	t.Run("read error propagation", func(t *testing.T) {
+		boom := errors.New("upstream reset")
+		for _, tc := range []struct {
+			name          string
+			contentLength int64
+			maxBytes      int64
+			steps         []scriptedReadResult
+		}{
+			{
+				name:          "known CL mid-read error",
+				contentLength: 16,
+				maxBytes:      32,
+				steps:         []scriptedReadResult{{data: []byte("ab"), err: nil}, {data: nil, err: boom}},
+			},
+			{
+				name:          "chunked mid-slab error",
+				contentLength: -1,
+				maxBytes:      2 * readSlabSize,
+				steps:         []scriptedReadResult{{data: makePatternBytes(readSlabSize + 10), err: nil}, {data: nil, err: boom}},
+			},
+			{
+				name:          "chunked overflow probe error",
+				contentLength: -1,
+				maxBytes:      4,
+				steps:         []scriptedReadResult{{data: []byte("abcd"), err: nil}, {data: []byte("x"), err: boom}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sr := &scriptedReader{steps: tc.steps}
+				_, pr, exceeded, err := readBoundedBodyWithHint(sr, tc.contentLength, tc.maxBytes)
+				if !errors.Is(err, boom) {
+					t.Fatalf("err = %v, want %v", err, boom)
+				}
+				if pr != nil || exceeded {
+					t.Fatalf("got (pr=%v, exceeded=%v), want nil and false", pr, exceeded)
+				}
+			})
+		}
+	})
+}
+
+func TestSlabPrefixReaderLifecycleAndConcurrentClose(t *testing.T) {
+	t.Run("incremental slab return and early close cleanup", func(t *testing.T) {
+		maxBytes := int64(3 * readSlabSize)
+		payload := makePatternBytes((4 * readSlabSize) + 123)
+		body := &trackingReadCloser{Reader: bytes.NewReader(payload)}
+
+		_, pr, exceeded, err := readBoundedBodyWithHint(body, -1, maxBytes)
+		if err != nil || !exceeded || pr == nil {
+			t.Fatalf("readBoundedBodyWithHint = (pr=%v, exceeded=%v, err=%v), want exceeded", pr, exceeded, err)
+		}
+		prc := &prefixedReadCloser{Reader: pr, Closer: body, cleanup: pr.release}
+
+		// Zero-length read before close is a no-op.
+		if n, err := prc.Read(nil); n != 0 || err != nil {
+			t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+		}
+
+		// Drain exactly one full slab and verify slab[0] is returned while slabs[1..2] remain live.
+		firstSlab := make([]byte, readSlabSize)
+		if _, err := io.ReadFull(prc, firstSlab); err != nil {
+			t.Fatalf("ReadFull first slab: %v", err)
+		}
+		if !bytes.Equal(firstSlab, payload[:readSlabSize]) {
+			t.Fatalf("first slab content mismatch")
+		}
+		pr.mu.Lock()
+		if pr.slabs[0].buf != nil {
+			t.Errorf("slab[0] was not released after being drained")
+		}
+		if pr.slabs[1].buf == nil || pr.slabs[2].buf == nil {
+			t.Errorf("slabs[1..2] were released prematurely")
+		}
+		pr.mu.Unlock()
+
+		// Early Close must close the underlying body and return all remaining slabs.
+		if err := prc.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !body.closed.Load() {
+			t.Errorf("underlying body was not closed")
+		}
+		pr.mu.Lock()
+		for i, s := range pr.slabs {
+			if s.buf != nil {
+				t.Errorf("slab[%d] still non-nil after Close", i)
+			}
+		}
+		pr.mu.Unlock()
+
+		// Repeated Close is safe and subsequent Read returns http.ErrBodyReadAfterClose.
+		if err := prc.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+		buf := make([]byte, 16)
+		if _, err := prc.Read(buf); !errors.Is(err, http.ErrBodyReadAfterClose) {
+			t.Fatalf("Read after Close err = %v, want http.ErrBodyReadAfterClose", err)
+		}
+		if _, err := prc.Read(nil); !errors.Is(err, http.ErrBodyReadAfterClose) {
+			t.Fatalf("Read(nil) after Close err = %v, want http.ErrBodyReadAfterClose", err)
+		}
+	})
+
+	t.Run("concurrent Read and Close under race detector", func(t *testing.T) {
+		const iterations = 40
+		maxBytes := int64(2 * readSlabSize)
+		payload := makePatternBytes((3 * readSlabSize) + 512)
+
+		for range iterations {
+			pipeR, pipeW := io.Pipe()
+			go func() {
+				_, _ = pipeW.Write(payload)
+				_ = pipeW.Close()
+			}()
+
+			_, pr, exceeded, err := readBoundedBodyWithHint(pipeR, -1, maxBytes)
+			if err != nil || !exceeded || pr == nil {
+				_ = pipeR.Close()
+				t.Fatalf("readBoundedBodyWithHint = (pr=%v, exceeded=%v, err=%v)", pr, exceeded, err)
+			}
+			prc := &prefixedReadCloser{Reader: pr, Closer: pipeR, cleanup: pr.release}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				buf := make([]byte, 32<<10)
+				for {
+					_, rerr := prc.Read(buf)
+					if rerr != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = prc.Close()
+			}()
+			close(start)
+			wg.Wait()
+
+			pr.mu.Lock()
+			for i, s := range pr.slabs {
+				if s.buf != nil {
+					t.Errorf("slab[%d] leaked after concurrent Read/Close", i)
+				}
+			}
+			pr.mu.Unlock()
+		}
+	})
+}
+
+func TestHandlerCacheMultiSlabChunkedStreamingAndSecretRedaction(t *testing.T) {
+	const maxEntry = 600 << 10 // spans 3 x 256 KiB slabs
+
+	t.Run("oversized chunked PodList streams intact without caching", func(t *testing.T) {
+		largeBody := `{"kind":"PodList","apiVersion":"v1","padding":"` + strings.Repeat("p", 1500<<10) + `"}`
+		store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+		h, _ := newTestHandler(t, Config{
+			Upstream: &recordingTransport{
+				response: func(req *http.Request) *http.Response {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          io.NopCloser(strings.NewReader(largeBody)),
+						ContentLength: -1,
+						Request:       req,
+					}
+				},
+			},
+			Cache: &CacheConfig{
+				Store:              store,
+				MaxEntryBytes:      maxEntry,
+				DefaultResourceTTL: 10 * time.Second,
+			},
+		})
+
+		rec := serve(h, newClusterRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("code = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get(headerCacheStatus); got != cacheStatusBypass {
+			t.Errorf("Cache-Status = %q, want %q", got, cacheStatusBypass)
+		}
+		if rec.Body.String() != largeBody {
+			t.Fatalf("body len = %d, want %d", rec.Body.Len(), len(largeBody))
+		}
+		if store.Len() != 0 || store.UsedBytes() != 0 {
+			t.Errorf("store Len=%d UsedBytes=%d, want 0", store.Len(), store.UsedBytes())
+		}
+	})
+
+	t.Run("multi-slab chunked response within MaxEntryBytes caches cleanly", func(t *testing.T) {
+		fitBody := `{"kind":"PodList","apiVersion":"v1","padding":"` + strings.Repeat("q", 550<<10) + `"}`
+		var calls atomic.Int32
+		store := NewMemoryCacheStore(DefaultCacheMaxBytes)
+		h, _ := newTestHandler(t, Config{
+			Upstream: &fakeUpstream{
+				handler: func(_ string, req *http.Request) (*http.Response, error) {
+					calls.Add(1)
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          io.NopCloser(strings.NewReader(fitBody)),
+						ContentLength: -1,
+						Request:       req,
+					}, nil
+				},
+			},
+			Cache: &CacheConfig{
+				Store:              store,
+				MaxEntryBytes:      maxEntry,
+				DefaultResourceTTL: 10 * time.Second,
+			},
+		})
+
+		rec1 := serve(h, newClusterRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil))
+		if rec1.Code != http.StatusOK || rec1.Body.String() != fitBody {
+			t.Fatalf("first GET: code=%d len=%d", rec1.Code, rec1.Body.Len())
+		}
+		if got := rec1.Header().Get(headerCacheStatus); got != cacheStatusMiss {
+			t.Errorf("first GET Cache-Status = %q, want %q", got, cacheStatusMiss)
+		}
+
+		rec2 := serve(h, newClusterRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil))
+		if rec2.Code != http.StatusOK || rec2.Body.String() != fitBody {
+			t.Fatalf("second GET: code=%d len=%d", rec2.Code, rec2.Body.Len())
+		}
+		if got := rec2.Header().Get(headerCacheStatus); got != cacheStatusHit {
+			t.Errorf("second GET Cache-Status = %q, want %q", got, cacheStatusHit)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("upstream calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("fetchAndPopulate wires slab cleanup on early Close", func(t *testing.T) {
+		cache := newResponseCache(&CacheConfig{MaxEntryBytes: maxEntry}, nil)
+		largeBody := makePatternBytes(1500 << 10)
+		tracked := &trackingReadCloser{Reader: bytes.NewReader(largeBody)}
+		canceled := false
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil)
+		info := &request.RequestInfo{IsResourceRequest: true, Verb: verbList, Resource: "pods", Namespace: "default"}
+		res, err := cache.fetchAndPopulate(
+			req,
+			&AuditEvent{ClusterID: InClusterID},
+			"k8s:test:early-close",
+			InClusterID,
+			info,
+			false,
+			func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+					Body:          tracked,
+					ContentLength: -1,
+					Request:       r,
+				}, nil
+			},
+			func() { canceled = true },
+			0,
+		)
+		if err != nil {
+			t.Fatalf("fetchAndPopulate: %v", err)
+		}
+		if !res.tooLarge || res.streamResp == nil {
+			t.Fatalf("got tooLarge=%v streamResp=%v, want tooLarge stream response", res.tooLarge, res.streamResp)
+		}
+		canceler, ok := res.streamResp.Body.(*cancelOnCloseReadCloser)
+		if !ok {
+			t.Fatalf("streamResp.Body = %T, want *cancelOnCloseReadCloser", res.streamResp.Body)
+		}
+		prc, ok := canceler.ReadCloser.(*prefixedReadCloser)
+		if !ok {
+			t.Fatalf("wrapped ReadCloser = %T, want *prefixedReadCloser", canceler.ReadCloser)
+		}
+		pr, ok := prc.Reader.(*slabPrefixReader)
+		if !ok {
+			t.Fatalf("prefixedReadCloser.Reader = %T, want *slabPrefixReader", prc.Reader)
+		}
+		pr.mu.Lock()
+		liveSlabs := 0
+		for _, s := range pr.slabs {
+			if s.buf != nil {
+				liveSlabs++
+			}
+		}
+		pr.mu.Unlock()
+		if liveSlabs != 3 {
+			t.Fatalf("live slabs before Close = %d, want 3", liveSlabs)
+		}
+
+		if err := res.streamResp.Body.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !tracked.closed.Load() || !canceled {
+			t.Errorf("closed=%v canceled=%v, want both true", tracked.closed.Load(), canceled)
+		}
+		pr.mu.Lock()
+		closedAfter := pr.closed
+		for i, s := range pr.slabs {
+			if s.buf != nil {
+				t.Errorf("slab[%d] was not returned to pool on streamResp.Body.Close", i)
+			}
+		}
+		pr.mu.Unlock()
+		if !closedAfter {
+			t.Errorf("slabPrefixReader.closed = false after streamResp.Body.Close; cleanup hook not wired")
+		}
+	})
+
+	t.Run("unclaimed multi-slab chunked response closes body on cancel", func(t *testing.T) {
+		largeBody := makePatternBytes(1500 << 10)
+		tracked := &trackingReadCloser{Reader: bytes.NewReader(largeBody)}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		h, _ := newTestHandler(t, Config{
+			Upstream: &fakeUpstream{
+				handler: func(_ string, req *http.Request) (*http.Response, error) {
+					close(entered)
+					<-release
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          tracked,
+						ContentLength: -1,
+						Request:       req,
+					}, nil
+				},
+			},
+			Cache: &CacheConfig{MaxEntryBytes: maxEntry},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			serve(h, newClusterRequest(http.MethodGet, "/api/v1/namespaces/default/pods", nil).WithContext(ctx))
+		}()
+		<-entered
+		cancel()
+		<-done
+		close(release)
+
+		deadline := time.Now().Add(5 * time.Second)
+		for !tracked.closed.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !tracked.closed.Load() {
+			t.Fatalf("unclaimed multi-slab chunked stream body was not closed after caller canceled")
+		}
+	})
+
+	t.Run("oversized chunked SecretList redacts before cache bypass", func(t *testing.T) {
+		const rawToken = "redacted-secret-list-token"
+		encodedToken := base64.StdEncoding.EncodeToString([]byte(rawToken))
+		secretList := `{"apiVersion":"v1","kind":"SecretList","items":[{"apiVersion":"v1","kind":"Secret","type":"Opaque",` +
+			`"metadata":{"name":"s1","namespace":"default","annotations":{"pad":"` + strings.Repeat("a", 700<<10) + `",` +
+			`"kubectl.kubernetes.io/last-applied-configuration":"{\"data\":{\"token\":\"` + encodedToken + `\"}}"}},` +
+			`"data":{"token":"` + encodedToken + `"}}]}`
+
+		h, _ := newTestHandler(t, Config{
+			Upstream: &recordingTransport{
+				response: func(req *http.Request) *http.Response {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          io.NopCloser(strings.NewReader(secretList)),
+						ContentLength: -1,
+						Request:       req,
+					}
+				},
+			},
+			Cache: &CacheConfig{MaxEntryBytes: maxEntry},
+		})
+
+		rec := serve(h, newClusterRequest(http.MethodGet, "/api/v1/namespaces/default/secrets", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("code = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get(headerCacheStatus); got != cacheStatusBypass {
+			t.Errorf("Cache-Status = %q, want %q", got, cacheStatusBypass)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, encodedToken) || strings.Contains(body, rawToken) {
+			t.Fatalf("Secret data leaked through oversized response")
+		}
+		if !strings.Contains(body, `"name":"s1"`) || !strings.Contains(body, redactedValue) || !strings.Contains(body, redactedAnnotation) {
+			t.Fatalf("redacted SecretList missing expected metadata or redaction markers")
+		}
+	})
+}
