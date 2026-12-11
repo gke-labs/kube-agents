@@ -1,0 +1,87 @@
+# Admission control on who sets a tier's permissions: one ValidatingAdmissionPolicy and its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/tier-permissions-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. Like the other policies beside it, it is not in
+# config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
+# hand.
+#
+# WHY. A Tier's spec.permissions is a set of RBAC rules the operator renders into the tier's
+# ClusterRole (#9329, #9366). Kubernetes refuses a role write that grants more than the writer
+# holds, unless the writer has the escalate verb on roles. A Tier is a role by another name,
+# written by one principal and rendered by another, so without the same check a Tier writer
+# could have rules rendered that they couldn't grant themselves. This policy asks for the same
+# thing Kubernetes would: escalate on clusterroles.
+#
+# WHAT IT CHECKS, for a CREATE of a Tier that sets spec.permissions, an UPDATE that adds, changes
+# or removes them, or a DELETE of a Tier that has them. A tier without permissions keeps the
+# install's default read policy, which can be wider than an explicit set, so a removal can widen
+# what the tier gets, and deleting a tier then creating it again without them is a removal too:
+#
+#   1. The requester may escalate clusterroles (rbac.authorization.k8s.io), as the API server's
+#      authorizer answers for them. In practice that is a cluster administrator.
+#
+# A Tier created with no permissions, and an update that leaves them as they were, are not checked:
+# the chart's own read and unattended tiers carry none.
+#
+# A DELETE in a namespace that is being deleted is not checked either. Nothing can be created there
+# again, and without this the namespace controller (which holds no escalate) couldn't empty it, so
+# the namespace would stay Terminating. The garbage collector has no such exemption: a Tier that
+# has permissions shouldn't carry an owner reference, since a delete through one is refused like
+# any other, and an owner reference is something a writer without escalate may add.
+#
+# WHAT IT DOES NOT CHECK. The limits on the rules themselves (read verbs only, no wildcards, no
+# Secrets, no proxy, exec, attach or portforward subresource, no node subresource) are in the Tier
+# CRD's own validation,
+# so they hold with this policy off too. Who may
+# write a Tier at all is RBAC's: no agent role holds a verb on tiers.
+#
+# tier_permissions_policy_envtest_test.go runs this file in a real API server.
+#
+# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-tier-permissions
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["tiers"]
+  matchConditions:
+    # Only a write that sets, changes or removes the permissions. A DELETE of a tier that has them
+    # counts as a removal: deleting it and creating it again without them would otherwise do what
+    # an update may not.
+    - name: touches-permissions
+      expression: >-
+        request.operation == 'DELETE' ? has(oldObject.spec.permissions) :
+        request.operation == 'CREATE' ? has(object.spec.permissions) :
+        has(object.spec.permissions) != has(oldObject.spec.permissions) ||
+        (has(object.spec.permissions) && oldObject.spec.permissions != object.spec.permissions)
+  validations:
+    # A DELETE in a namespace being deleted passes: nothing can be created there again. (This is in
+    # the validation, not the match condition, since the API server gives match conditions no
+    # namespaceObject.)
+    - expression: >-
+        (request.operation == 'DELETE' && namespaceObject != null &&
+        has(namespaceObject.metadata.deletionTimestamp)) ||
+        authorizer.group('rbac.authorization.k8s.io').resource('clusterroles').check('escalate').allowed()
+      message: "setting, changing or removing a tier's permissions, or deleting a tier that has them, needs the escalate verb on clusterroles, as writing the role it renders into would"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-tier-permissions
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-tier-permissions
+  validationActions: ["Deny"]
