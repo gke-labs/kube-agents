@@ -283,7 +283,9 @@ func hasFormat(s string) bool {
 // validateChoices holds the choice rules, the interactive-command one
 // included: a click posts the choice's reply (or text) as the clicker's own
 // message, so one the gateway would act on as a command, on any route and
-// in any task state, is refused.
+// in any task state, is refused. A reply holds its choice's text; the one
+// reply that may leave the text out is a fixed option reply
+// (chattext.IsOptionReply), which names the option and holds no other text.
 func validateChoices(choices []Choice) error {
 	if len(choices) > choicesMax {
 		return broke("choices", "%d choices, at most %d", len(choices), choicesMax)
@@ -321,7 +323,7 @@ func validateChoices(choices []Choice) error {
 		if hasFormat(ch.Reply) {
 			return broke(field+".reply", "holds a format character (zero-width or bidirectional control)")
 		}
-		if !strings.Contains(ch.Reply, ch.Text) {
+		if !strings.Contains(ch.Reply, ch.Text) && !chattext.IsOptionReply(ch.Reply) {
 			return broke(field+".reply", "does not contain the choice's text %q", ch.Text)
 		}
 		if chattext.IsCommand(ch.Reply) {

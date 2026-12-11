@@ -423,14 +423,28 @@ class ModesTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("/litellm/replayShadow/mode", res.stderr)
 
+    def test_serve_cases_render_in_replay_mode_only_and_only_when_listed(self):
+        cases = "litellm.replayShadow.serveCases={case-a,case.b_2}"
+        self.assertEqual(_proxy_env([*_REPLAY, cases])["REPLAY_SERVE_CASES"], "case-a,case.b_2")
+        for sets in (_REPLAY, [*_RECORD, cases], [*_ON, cases]):
+            with self.subTest(sets=sets[-1]):
+                self.assertNotIn("REPLAY_SERVE_CASES", _proxy_env(sets))
+
+    def test_a_serve_case_that_is_not_a_case_id_is_refused(self):
+        for cases in ("{has space}", "{-dash}", "{a/b}", "{case-a,case-a}"):
+            with self.subTest(cases=cases):
+                res = _render([*_REPLAY, f"litellm.replayShadow.serveCases={cases}"])
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("/litellm/replayShadow/serveCases", res.stderr)
+
 
 class ModeValuesTextTest(unittest.TestCase):
     """What values.yaml ships, read without helm: the default never serves."""
 
     def test_the_defaults_are_shadow_and_no_serving(self):
         values = yaml.safe_load((_CHART / "values.yaml").read_text())["litellm"]["replayShadow"]
-        self.assertEqual((values["mode"], values["allowServe"], values["cacheDir"]),
-                         ("shadow", False, "/data/replay-cache"))
+        self.assertEqual((values["mode"], values["allowServe"], values["cacheDir"], values["serveCases"]),
+                         ("shadow", False, "/data/replay-cache", []))
         cache_dir = re.search(r'readonly REPLAY_CACHE_POD_DIR="/data/\$\{REPLAY_CACHE_SUBDIR\}"', _CI_ENV.read_text())
         self.assertIsNotNone(cache_dir, "hack/ci-env.sh sets the same cache directory the chart defaults to")
         self.assertIn('readonly REPLAY_CACHE_SUBDIR="replay-cache"', _CI_ENV.read_text())

@@ -1,0 +1,24 @@
+Subject: say which gke reads of Config Connector clusters the broker refuses
+
+Why: the credential broker redacts node metadata values in gke MCP reads of Config Connector clusters and node pools and refuses describe_k8s_resource and customColumns on them (#9229). The skill tells the agent which reads to use instead, so it doesn't retry a refused form.
+Local-Issue: #9196
+Eval-Case: none (a deterministic guard in the broker; no model behaviour changes)
+Retire-When: never; the broker rule is specific to this repository
+
+diff --git a/references/mcp-usage.md b/references/mcp-usage.md
+--- a/references/mcp-usage.md
++++ b/references/mcp-usage.md
+@@ -47,6 +47,13 @@ Use `locations/-` to match all regions when listing.
+ | `describe_k8s_resource`  | READ | Detailed info with events and conditions                   |
+ | `list_k8s_api_resources` | READ | Discover available resource types                          |
+ 
++Config Connector clusters and node pools (`containercluster`,
++`containernodepool`) come back with their node metadata values replaced by
++`[REDACTED]`. For these two kinds, `describe_k8s_resource` and
++`get_k8s_resource` with `customColumns` are refused. Use `get_k8s_resource` with
++`outputFormat` `yaml` or `json`, or the default table. For any kind,
++`get_k8s_resource` takes only `table`, `wide`, `yaml` or `json` as `outputFormat`.
++
+ ### Diagnostics & Observability
+ 
+ | Tool                     | Mode | Purpose                                               |

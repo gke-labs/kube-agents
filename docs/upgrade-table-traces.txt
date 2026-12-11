@@ -51,3 +51,4 @@ dbfe9a5b7ad95b1054d2b0c47d096be4b5ae46df sidecars can no longer mount the operat
 db81adc7c74b5793ceed351a0274332281b46c17 a TeamBinding member's `user` with Unicode white space is refused
 b99543f65074f2ac5bdedf79c7c8b3f31cae20bf only a named principal may create or change a TeamBinding
 e2c94c823dae1e8c307331b75cedcecc43556c01 Microsoft Teams can receive messages without a public address (preview)
+63420fc21dbfb930a3fe33c1cc69e1e583ae8b45 the warm pool of a profile with `spec.targetShape: namespace` restarts its worker after each task

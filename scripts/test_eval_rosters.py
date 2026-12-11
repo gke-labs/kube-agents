@@ -947,6 +947,10 @@ INJECT_LANE_REQUESTING = [
     # objective's pull_request_opened leaf allows one.
     "platform-agent-pdb-pull-request",
     "rca-remediation-pr",
+    # remediation-triage-option-reply-opens-that-option: a reply of
+    # `apply Option B` under a stored triage report opens the pull request
+    # for that option; its pull_request_opened leaf allows one.
+    "remediation-triage-option-reply-opens-that-option",
     # runbook-lookup-applies-and-cites-pr: follows the active runbook in
     # knowledge/runbook/order-api-pdb.md and submits the PDB pull request
     # citing the runbook (#5044); its pull_request_opened leaf allows one.
