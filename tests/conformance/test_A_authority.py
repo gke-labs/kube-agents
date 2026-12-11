@@ -4064,6 +4064,12 @@ class A3TheScheduleToolFailsClosed(unittest.TestCase):
                     raise Refused("does not verify")
                 return claims
 
+            # STUB: binding is stubbed out here (bind always passes), so this
+            # row says nothing about binding. That the claims are returned only
+            # after the credential is bound to the caller's pod, UID, profile
+            # and tier is covered by agents/platform/scripts/test_schedule_tool.py
+            # (ProfileBindingRefusalTest, SessionBindingRefusalTest). Moving the
+            # claims ahead of bind(), or skipping bind_session(), fails them.
             gate = cp.ProfileTaskGate.__new__(cp.ProfileTaskGate)
             gate._verifier = types.SimpleNamespace(verify=verify, bind=lambda *a, **k: None, TaskCredentialError=Refused)
             gate.trusted, gate.identities, gate.clock = (), {}, lambda: 0.0
