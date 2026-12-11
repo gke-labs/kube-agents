@@ -7,6 +7,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -265,5 +266,71 @@ func TestUsageFleetShapeForPoll(t *testing.T) {
 	if !knownDown || cleared != nil {
 		t.Fatalf("watcherDown usageFleetShapeForPoll = (%v, %v), want (nil, true)", cleared, knownDown)
 	}
+	zeroClusters := []usageScrapedPod{{Clusters: &usageClusterGauges{Registered: 0, Monitored: 0}}}
+	clearedZero, knownZero := usageFleetShapeForPoll(agent, zeroClusters, false)
+	if !knownZero || clearedZero != nil {
+		t.Fatalf("zero-cluster usageFleetShapeForPoll = (%v, %v), want (nil, true)", clearedZero, knownZero)
+	}
+	pendingProbe := []usageScrapedPod{{Clusters: &usageClusterGauges{Registered: 3, Monitored: 3}}}
+	held, knownPending := usageFleetShapeForPoll(agent, pendingProbe, false)
+	if knownPending || held != nil {
+		t.Fatalf("pending-probe usageFleetShapeForPoll = (%v, %v), want (nil, false)", held, knownPending)
+	}
+}
+
+func TestSizingAutopilotOverrideBandAndStandardRefusal(t *testing.T) {
+	t.Parallel()
+	// Standard: setting limits.memory below the default request without
+	// requests.memory must not silently lower the request; validation refuses it.
+	stdAuth := sizingAgent(sizingProfileAuto, sizingProfileFleet, nil, nil)
+	stdAuth.Spec.Deployment.AgentAPIAuth = &agentv1alpha1.AgentAPIAuthSpec{
+		Resources: &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")},
+		},
+	}
+	if errs, _ := ValidateAgentAPIAuthResources(stdAuth, agentAPIAuthResourcesPath); len(errs) == 0 {
+		t.Fatalf("ValidateAgentAPIAuthResources accepted limits.memory=256Mi below Standard default request")
+	}
+
+	stdShell := sizingAgent(sizingProfileAuto, sizingProfileFleet, nil, nil)
+	stdShell.Spec.Harness = &agentv1alpha1.HarnessSpec{
+		Experimental: &agentv1alpha1.ExperimentalSpec{
+			ShellSandbox: &agentv1alpha1.ShellSandboxSpec{
+				Resources: &corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+			},
+		},
+	}
+	if errs, _ := ValidateShellSandboxResources(stdShell, shellSandboxResourcesPath); len(errs) == 0 {
+		t.Fatalf("ValidateShellSandboxResources accepted limits.memory=256Mi below Standard default request")
+	}
+
+	// Autopilot fleet (1 CPU / 4Gi): lowering limits.memory to 512Mi without
+	// setting requests lowers requests.memory to 512Mi and clamps requests.cpu
+	// from 1 down to 500m to stay inside Autopilot's 1 GiB/vCPU band floor.
+	apAuth := sizingAgent(sizingProfileAuto, sizingProfileFleet, nil, nil)
+	apAuth.Spec.Deployment.AgentAPIAuth = &agentv1alpha1.AgentAPIAuthSpec{
+		Resources: &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+		},
+	}
+	gotAuth := resolveAgentAPIAuthResourcesFor(apAuth.Spec.Deployment, true, sizingTierFleet)
+	assertQuantity(t, gotAuth.Requests, corev1.ResourceMemory, "512Mi")
+	assertQuantity(t, gotAuth.Requests, corev1.ResourceCPU, "500m")
+
+	apShell := sizingAgent(sizingProfileAuto, sizingProfileFleet, nil, nil)
+	apShell.Spec.Harness = &agentv1alpha1.HarnessSpec{
+		Experimental: &agentv1alpha1.ExperimentalSpec{
+			ShellSandbox: &agentv1alpha1.ShellSandboxSpec{
+				Resources: &corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+				},
+			},
+		},
+	}
+	gotShell := resolveShellSandboxResourcesFor(apShell, true, sizingTierFleet)
+	assertQuantity(t, gotShell.Requests, corev1.ResourceMemory, "512Mi")
+	assertQuantity(t, gotShell.Requests, corev1.ResourceCPU, "500m")
 }
 

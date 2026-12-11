@@ -245,7 +245,7 @@ var managedClaimBuilders = map[string]string{
 	"buildSystemPVC":               "the agent's own system-metadata claim",
 	"buildCustomPVCInstance":       "a storage's claim, named by the CR",
 	"buildRWOVolumeClaimTemplates": "a storage's claim template, named by the CR",
-	"buildShellSandboxStatefulSet": "managed: rendered above",
+	"buildShellSandboxStatefulSetFor": "managed: rendered above",
 	"buildA2ANATSStatefulSet":      "managed: rendered above",
 	"buildBusStagePVC":             "managed: rendered above",
 	"buildStatefulSet":             "the gateway's claim templates, from buildRWOVolumeClaimTemplates",

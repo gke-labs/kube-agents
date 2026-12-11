@@ -438,18 +438,42 @@ func resolveCredentialProxyResourcesFor(deployment *agentv1alpha1.DeploymentSpec
 	// it, past the figure the CR set. The value is rounded down to a multiple
 	// of 250m (250m at least), because Autopilot rounds a request up to one,
 	// and a request rounded up would cross the floor again.
-	if _, setCPURequest := override.Requests[corev1.ResourceCPU]; autopilot && !setCPURequest {
-		memory := resolved.Requests[corev1.ResourceMemory]
-		cpu := resolved.Requests[corev1.ResourceCPU]
-		// floor(bytes × 1000 / the band floor), split so the product cannot overflow.
-		bytes := memory.Value()
-		bandMilli := bytes/autopilotMinMemoryBytesPerVCPU*credentialProxyMilliPerCore + bytes%autopilotMinMemoryBytesPerVCPU*credentialProxyMilliPerCore/autopilotMinMemoryBytesPerVCPU
-		bandMilli = max(bandMilli/credentialProxyAutopilotCPUStepMilli*credentialProxyAutopilotCPUStepMilli, credentialProxyAutopilotCPUStepMilli)
-		if cpu.MilliValue() > bandMilli {
-			resolved.Requests[corev1.ResourceCPU] = *resource.NewMilliQuantity(bandMilli, resource.DecimalSI)
-		}
+	if autopilot {
+		clampAutopilotCPURequestToMemory(&resolved, override)
 	}
 	return resolved
+}
+
+// clampAutopilotOverrideRequests adjusts an Autopilot tier's default requests
+// when the CR's override sets a lower cpu/memory limit without its matching
+// request, and keeps an unset CPU request inside Autopilot's 1 GiB/vCPU band
+// floor (rounded down to a multiple of 250m, 250m minimum).
+func clampAutopilotOverrideRequests(resolved *corev1.ResourceRequirements, override *corev1.ResourceRequirements) {
+	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		limit, setLimit := override.Limits[name]
+		if _, setRequest := override.Requests[name]; !setLimit || setRequest {
+			continue
+		}
+		if request := resolved.Requests[name]; limit.Sign() > 0 && limit.Cmp(request) < 0 {
+			resolved.Requests[name] = limit.DeepCopy()
+		}
+	}
+	clampAutopilotCPURequestToMemory(resolved, override)
+}
+
+func clampAutopilotCPURequestToMemory(resolved *corev1.ResourceRequirements, override *corev1.ResourceRequirements) {
+	if _, setCPURequest := override.Requests[corev1.ResourceCPU]; setCPURequest {
+		return
+	}
+	memory := resolved.Requests[corev1.ResourceMemory]
+	cpu := resolved.Requests[corev1.ResourceCPU]
+	// floor(bytes × 1000 / the band floor), split so the product cannot overflow.
+	bytes := memory.Value()
+	bandMilli := bytes/autopilotMinMemoryBytesPerVCPU*credentialProxyMilliPerCore + bytes%autopilotMinMemoryBytesPerVCPU*credentialProxyMilliPerCore/autopilotMinMemoryBytesPerVCPU
+	bandMilli = max(bandMilli/credentialProxyAutopilotCPUStepMilli*credentialProxyAutopilotCPUStepMilli, credentialProxyAutopilotCPUStepMilli)
+	if cpu.MilliValue() > bandMilli {
+		resolved.Requests[corev1.ResourceCPU] = *resource.NewMilliQuantity(bandMilli, resource.DecimalSI)
+	}
 }
 
 // credentialProxyFederation returns the federation config when it is complete.
