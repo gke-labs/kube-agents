@@ -939,6 +939,8 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 # ─── 2. Configuration Environment Variables ───────────────────────────────────
+# TWIN ONLY (DO NOT MERGE, #9331 live check): the fleet-audit lane's install config.
+export EVAL_FLEET_AUDIT_LANE=true EVAL_TIER=nightly EVAL_NIGHTLY_PART=main-c
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/ci-env.sh"
 source "${SCRIPT_DIR}/../tags.env"

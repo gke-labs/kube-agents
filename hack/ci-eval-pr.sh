@@ -22,6 +22,10 @@
 
 set -euo pipefail
 
+# TWIN ONLY (DO NOT MERGE, #9331 live check): the fleet-audit lane on main-c,
+# its compliance canary alone.
+export EVAL_TIER=nightly EVAL_NIGHTLY_PART=main-c EVAL_FLEET_AUDIT_LANE=true
+
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what
 # the nightly adds, and what the GitLab lane runs on a pull request (#2394).
@@ -4979,6 +4983,16 @@ if [ "${EVAL_TIER}" = "nightly" ]; then
   fi
   echo "${NIGHTLY_PART_LINE}"
 fi
+
+# TWIN ONLY: the lane's compliance canary alone.
+TWIN_KEPT=()
+for TWIN_E in "${TASKS[@]}"; do
+  case "${TWIN_E}" in
+    ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml) TWIN_KEPT+=("${TWIN_E}") ;;
+  esac
+done
+TASKS=("${TWIN_KEPT[@]}")
+echo "TWIN ONLY: ${#TASKS[@]} task(s): ${TASKS[*]}"
 
 # Floor for VerificationCorrectness on a repetition of a task that declares a
 # verification_spec. 1.0 while every declared objective is meant to hold
