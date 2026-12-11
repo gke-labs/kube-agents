@@ -289,6 +289,16 @@ SCHEDULED_REPORT_MARKER = "[scheduled]"
 SCHEDULED_SESSION_SOURCE = "api_server"
 STATE_DB_WRITE_TIMEOUT_S = 10.0
 MESSAGES_PER_SCHEDULED_REPORT = 2
+API_SERVER_ENABLED_ENV = "API_SERVER_ENABLED"
+TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+CHAT_CONFIGURED_ENV_KEYS = (
+    "GOOGLE_CHAT_HOME_CHANNEL",
+    "SLACK_HOME_CHANNEL",
+    "TEAMS_HOME_CHANNEL",
+    "GOOGLE_CHAT_RELAY_URL",
+    "SLACK_RELAY_URL",
+    "SLACK_BOT_TOKEN",
+)
 # Fail-closed placeholder returned for every worker step kind (`thinking`,
 # `tool_call`, `tool_result`, `reply`) and card text field whenever
 # `AuditRedactor` cannot be loaded or structural recursion exceeds Python's limit.
@@ -6818,6 +6828,21 @@ def _record_failure_posted(profile: str, job_id: str, reason: str | None) -> Non
         logger.error(f"Relay for {profile}/{job_id}: posted failure not recorded: {exc!r}")
 
 
+def _is_web_console_only_install() -> bool:
+    """True when the gateway serves the Web Console API with no chat platform configured.
+
+    Distinguishes an intentional chat-less Web Console install from a chat-enabled
+    install whose ``homeChannel`` failed validation: if any gateway chat backend
+    or chat configuration env var is present, scheduled delivery must still
+    surface ``_no_chat_route_error()`` so ``chat_delivery_watch`` catches it.
+    """
+    if os.environ.get(API_SERVER_ENABLED_ENV, "").strip().lower() not in TRUTHY_ENV_VALUES:
+        return False
+    if chat_notify.gateway_platforms():
+        return False
+    return not any(os.environ.get(k, "").strip() for k in CHAT_CONFIGURED_ENV_KEYS)
+
+
 def _gateway_state_db_path() -> Optional[Path]:
     """Return the gateway's ``state.db`` path, honouring ``HERMES_GATEWAY_PROFILE``."""
     data_root = _feed_data_root()
@@ -6971,7 +6996,8 @@ def relay_cron_report(
     """
     if _chat_platforms_disabled():
         console_body = truncation_notice + report
-        if _persist_cron_report_to_state_db(session_id, title or job_id, console_body):
+        persisted = _persist_cron_report_to_state_db(session_id, title or job_id, console_body)
+        if persisted and _is_web_console_only_install():
             logger.info(
                 f"Relay for {profile}/{job_id}: persisted scheduled report to "
                 f"{session_id} for web console (#scheduled)"
