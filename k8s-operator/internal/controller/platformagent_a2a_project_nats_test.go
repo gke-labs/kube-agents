@@ -41,14 +41,18 @@ func TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer(t *testing.T) 
 	if !strings.Contains(conf, `{ service: "`+a2aMemoryProjectSubject+`", accounts: [ TRUSTED ] }`) {
 		t.Fatal("the render with the curator on has no project query export")
 	}
-	conf = a2aWithAccountTestUser(t, conf, a2aAccountApp,
-		`{ user: "project-answerer", password: "t", permissions: { publish: { allow: ["`+a2aServiceReplySubjects+`"] }, subscribe: { allow: ["`+a2aMemoryProjectSubject+`"] } } }`)
 	// A browser's read grants, as web renders them: `a2a.>` less its deny
 	// list. It must never receive the query that crosses into APP.
 	web := webIdentity()
 	quoted := func(subjects []string) string {
 		return `["` + strings.Join(subjects, `", "`) + `"]`
 	}
+	// The answerer holds the curator's rendered grants, so the query is
+	// answered only while the curator may both subscribe the project subject
+	// and publish the service replies.
+	cur := curatorIdentity(agent, agent.Namespace)
+	conf = a2aWithAccountTestUser(t, conf, a2aAccountApp,
+		`{ user: "project-answerer", password: "t", permissions: { publish: { allow: `+quoted(cur.publish)+` }, subscribe: { allow: `+quoted(cur.subscribe)+` } } }`)
 	conf = a2aWithAccountTestUser(t, conf, a2aAccountApp,
 		`{ user: "project-browser", password: "t", permissions: { subscribe: { allow: `+quoted(web.subscribe)+`, deny: `+quoted(web.denySubscribe)+` } } }`)
 	conf = a2aWithAccountTestUser(t, conf, a2aAccountControl,
