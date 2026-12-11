@@ -1884,16 +1884,36 @@ class CronRiskGateTest(unittest.TestCase):
                 self.assertFalse(block["approved"])
 
     def test_variable_expansion_evasion_guards(self):
+        # A read-only utility takes a variable: no word of it selects a write.
         allowed = [
-            "kubectl get pods -l app=$APP",
-            "kubectl get pods -n $NAMESPACE",
-            "kubectl describe pod $POD_NAME",
+            "echo $HOME",
+            "cat $FILE",
+            "kubectl get pods -n prod | grep $NAME",
+            "printf '%s\\n' value",
         ]
         for cmd in allowed:
             with self.subTest(cmd=cmd):
                 self.assertIsNone(cron_command_policy_block(cmd, "high"), f"{cmd} should be approved")
 
         refused = [
+            # The shell splits the value of a variable into words after the
+            # gate has read the line, so a tool segment with one is refused.
+            "kubectl get pods -l app=$APP",
+            "kubectl get pods -n $NAMESPACE",
+            "kubectl get pods -n ${NAMESPACE}",
+            'kubectl get pods -n "$NAMESPACE" -l "app=$APP"',
+            "kubectl describe pod $POD_NAME",
+            "printf -v X 'default delete pod x'; kubectl -n $X get pods",
+            "printf -v X 'o/r close 5'; gh pr -R $X list",
+            'X=a; kubectl get "--$X"',
+            'kubectl get "--a$X"',
+            "gcloud container clusters list --project $PROJECT",
+            "helm list -n $NAMESPACE",
+            "gh pr list -R $REPOSITORY",
+            # `printf -v` sets a variable for a later command of the line.
+            "printf -v X value",
+            "printf -vX value",
+            "printf -- -v X value",
             "$COMMAND get pods",
             "kubectl $VERB pods",
             "kubectl ${VERB} pods",
@@ -2147,9 +2167,6 @@ class CronRiskGateTest(unittest.TestCase):
             "kubectl get pods#x",
             "kubectl get pods -l 'app=a#b'",
             "kubectl get pods # one\nkubectl get nodes # two",
-            "kubectl get pods -n $NAMESPACE",
-            "kubectl get pods -n ${NAMESPACE}",
-            'kubectl get pods -n "$NAMESPACE" -l "app=$APP"',
             "kubectl get pods | grep 'Running$'",
             'kubectl get pods | grep "Running$"',
             "kubectl get pods -o jsonpath='{.items[*].metadata.name}'",

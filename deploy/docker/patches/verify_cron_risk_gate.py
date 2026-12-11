@@ -58,11 +58,13 @@ HIDDEN_WRITES = (
     ("impersonation", "kubectl get pods --as system:admin"),
     ("a preferences file", "kubectl get pods --kuberc /tmp/k"),
     ("a chosen server", "kubectl get pods -As https://127.0.0.1:8443"),
+    ("a variable among the words of a tool", "printf -v X 'default delete pod x'; kubectl -n $X get pods"),
+    ("a plain variable in an argument of a tool", "kubectl get pods -n $NAMESPACE"),
 )
 #: Reads beside them that must keep running.
 PLAIN_READS = (
     ("a read with a trailing comment", "kubectl get pods -n prod # --dry-run=client"),
-    ("a read with a plain variable", "kubectl get pods -n $NAMESPACE"),
+    ("a read past a variable in a text utility", "kubectl get pods -n prod | grep $NAME"),
     ("rollout status past a namespace", "kubectl rollout -n prod status deployment/x"),
     ("helm list past a namespace", "helm -n prod list"),
     ("gh pr list in a named repository", "gh pr list -R o/r --state open"),

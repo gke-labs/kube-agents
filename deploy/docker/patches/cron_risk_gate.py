@@ -152,6 +152,12 @@ _READ_ONLY_TOOLS = frozenset({
     "rev", "echo", "printf", "date", "hostname", "pwd", "true", "test",
 })
 
+#: `printf -v NAME` sets a shell variable, which a later command of the line
+#: can then expand into words the gate never read. The flag is refused
+#: wherever it stands among the arguments.
+_PRINTF = "printf"
+_PRINTF_ASSIGN_FLAG = "-v"
+
 #: Wrappers / interpreters whose presence makes a segment unanalyzable -> refuse.
 _INDIRECTION = frozenset({
     "sh", "bash", "zsh", "ash", "dash", "ksh", "python", "python3", "perl",
@@ -1138,13 +1144,20 @@ def _segment_is_read_only(tokens: list[str], expands: bool = False) -> bool:
     if exe in _INDIRECTION:
         return False
     if exe in _READ_ONLY_TOOLS:
-        return True
+        assigns = exe == _PRINTF and any(word.startswith(_PRINTF_ASSIGN_FLAG) for word in cleaned[1:])
+        return not assigns
 
     read = _TOOL_READ_VERBS.get(exe)
     if read is None:
         return False
 
     rest = cleaned[1:]
+    # The shell replaces a parameter at run time and splits the result into
+    # words, so `-n $X get pods` can run `-n default delete pod x get pods`.
+    # Every rule below reads the word as written; a tool segment with a
+    # parameter in any word is one the gate cannot follow.
+    if any(_SHELL_PARAMETER in word for word in rest):
+        return False
     if exe in _KUBECTL_FAMILY:
         # Without the broker's reading there is no canonical spelling to judge.
         if not _BROKER_KUBECTL_READING:
