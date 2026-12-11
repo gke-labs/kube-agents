@@ -551,7 +551,9 @@ For #6669:
   `post_merge_records` are in #6673.
 - No existing findings data is lost: the data did not move, or a migration test shows the move.
 - The findings routes have a second listener of the same form as the listener of the report
-  store (question 2).
+  store (question 2), and the condition of that answer is met
+  ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
+  "the path check can't be the whole boundary, since that listener's key reaches the install switches and the admin list. Scope the key to the findings routes, or add a method-plus-path allowlist with a conformance mutation that probes those routes."
 - A person's accept, snooze and dismiss of a finding, given in chat, reach the queue after the
   findings tools move, with a test. This holds for each answer to question 6.
 

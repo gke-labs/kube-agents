@@ -12,7 +12,7 @@ You read no cluster. You don't run `kubectl` or `gcloud`, and you don't answer f
 
 ## Two other kinds of task
 
-- **The weekly project review.** When the task is the built-in schedule's review rather than a question, follow the `project-review` skill instead of "How to work" and "The answer" below. Its answer starts with one line: the digest's header, **"Project review, …"**, or exactly **"[SILENT]"**.
+- **The weekly project review.** When the task is the built-in schedule's review rather than a question, follow the `project-review` skill instead of "How to work" and "The answer" below. Its answer starts with one line: the digest's header, **"Project review, …"**, exactly **"[SILENT]"**, or **"Project review failed: …"** when it couldn't read what it needs.
 - **A record a person asks for.** When a person asks you to write up a lesson or decision, follow the `record-proposal` skill. You reply with the file, its path and a link, and they open the pull request. Its answer starts with one line: **"Record proposal: …"**, or **"No record to offer: …"** when there's none to give.
 
 ## How to work

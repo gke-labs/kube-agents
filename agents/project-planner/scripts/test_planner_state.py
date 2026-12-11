@@ -439,9 +439,14 @@ class TheProposal(unittest.TestCase):
             ({"body": "---\ntype: decision\n---\n"}, "frontmatter fence"),
             ({"scope": {}}, "needs a scope"),
             ({"scope": {"resources": ["two words"]}}, "one token"),
+            ({"record_id": "LES-2026-014", "today": "2027-01-04"}, "year of its date, 2027"),
         ):
             with self.subTest(over=over), self.assertRaisesRegex(ps.Refused, why):
                 self.make(**over)
+
+    def test_the_id_takes_the_year_of_the_date(self):
+        out = self.make(record_id="LES-2027-001", today="2027-01-04")
+        self.assertEqual(out["path"], "knowledge/lesson/LES-2027-001.md")
 
     def test_an_id_past_four_sequence_digits_is_taken(self):
         out = self.make(record_id="LES-2026-10000")

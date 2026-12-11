@@ -3507,6 +3507,58 @@ def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
     return None
 
 
+# The end of a canary row's schedule name: the operator's builtinCanarySuffix
+# and declared_intent_search.CANARY_STREAM_SUFFIX. Spelled here; a test holds
+# the three equal.
+UNATTENDED_WRITE_CANARY_SUFFIX = "-canary"
+
+# A schedule name is a DNS-1123 label of at most this many characters
+# (task_credential.MAX_LABEL; a test holds the two equal).
+UNATTENDED_WRITE_SCHEDULE_NAME_MAX = 63
+
+UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL = (
+    "the unattended write permit is for a run that a built-in schedule started, "
+    "and the broker reads no one schedule name from this credential's trigger"
+)
+UNATTENDED_WRITE_CANARY_REFUSAL = (
+    f"a schedule whose name ends in {UNATTENDED_WRITE_CANARY_SUFFIX} is a canary, "
+    "and a canary never gets the unattended write permit"
+)
+
+
+def unattended_write_canary_refusal(trigger: Any) -> str | None:
+    """Why ``trigger`` may not hold the unattended write permit under the canary rule, or None.
+
+    Row 10 of docs/designs/unattended-write-permit.md: the broker refuses the
+    permit for a trigger whose schedule name ends in ``-canary``, whatever the
+    table says. So this reads the trigger of the verified task credential and
+    nothing else: no table, no opt-in. The schedule name is the part of the
+    trigger's name after ``schedule/``, and a name that ends in the suffix
+    refuses. A trigger from which this reads no one schedule name is refused
+    too, because the rule cannot say that such a run is no canary: a name that
+    is no label after ``schedule/``, or a stream that is there and is not that
+    name. The verifier admits neither.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this first.
+    """
+    name = getattr(trigger, "name", None)
+    stream = getattr(trigger, "stream", "")
+    source, _, schedule = name.partition("/") if isinstance(name, str) else ("", "", "")
+    if (
+        source != REPORT_TRIGGER_SCHEDULE_SOURCE
+        or not re.fullmatch(_REPORT_AUDIT_ID, schedule)
+        or len(schedule) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        or not isinstance(stream, str)
+        or (stream and stream != schedule)
+    ):
+        return UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL
+    if schedule.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
+        return UNATTENDED_WRITE_CANARY_REFUSAL
+    return None
+
+
 def mints_claim_token(role: str, verb: str) -> bool:
     """Whether a ``POST /v1/vcs/<verb>`` answer to ``role`` gets a claim token.
 

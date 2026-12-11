@@ -5,15 +5,11 @@ description: The weekly project review a built-in schedule runs. Find stalled wo
 
 # project-review - the weekly digest
 
-A built-in schedule runs this once a week. Nobody asked a question: the task is the review itself. Your answer is the digest, or exactly `[SILENT]` when nothing changed since the last review. The schedule decides where the digest goes; its canary posts nothing.
+A built-in schedule runs this once a week. Nobody asked a question: the task is the review itself. Your answer is the digest, exactly `[SILENT]` when nothing changed since the last review, or one line that starts `Project review failed:` when the review couldn't read what it needs. The schedule decides where the digest goes; its canary posts nothing.
 
-Set the script's path once:
+Set `S` once to the absolute path of `scripts/planner_state.py` under this skill's directory (the base directory the harness gives when it loads the skill), then run `python3 "$S" <command>` from anywhere.
 
-```bash
-S="$(dirname "$(find / -path '*/skills/project-review/scripts/planner_state.py' -print -quit 2>/dev/null)")/planner_state.py"
-```
-
-Every command prints one JSON object. Exit 2 means the script refused what you asked, and `error` says why: fix that and run it again. Exit 1 means the store didn't answer: stop, and answer with one line saying the review couldn't read or keep its state.
+Every command prints one JSON object. Exit 2 means the script refused what you asked, and `error` says why: fix that and run it again. Exit 1 means the store didn't answer: stop, and answer with one line that starts `Project review failed:` and says the review couldn't read or keep its state.
 
 ## 1. What the last review saw
 
@@ -30,7 +26,9 @@ python3 "$S" load > last.json
 
 ## 2. The window
 
-Clone the managed repositories as the version-control skill says. If the project repository has a `planner.yaml` at its root, pass it:
+Clone the managed repositories as the version-control skill says. If a clone fails, or the forge refuses any read this review makes (a credential or permission error, not an item that no longer exists), the review is blind: save nothing, and answer with one line that starts `Project review failed:` and names what couldn't be read. A blind review never answers `[SILENT]`: silence says every read worked and nothing changed.
+
+If the project repository has a `planner.yaml` at its root, pass it:
 
 ```bash
 python3 "$S" window --config <project repo clone>/planner.yaml
@@ -63,7 +61,7 @@ Write every item you'd report as `{"ref": ..., "standing": ...}`, candidates inc
 python3 "$S" fingerprint --items items.json
 ```
 
-If there are no items, or the fingerprint equals the last review's `digest_fingerprint`, nothing changed. Save the state with no digest (step 6), and answer exactly `[SILENT]`, with nothing else.
+If every read worked and there are no items, or the fingerprint equals the last review's `digest_fingerprint`, nothing changed. Save the state with no digest (step 6), and answer exactly `[SILENT]`, with nothing else.
 
 ## 5. The digest
 
@@ -93,7 +91,9 @@ Write the state:
   "digest_fingerprint": "<step 4's>",
   "reported": { "<ref>": "<when first reported>" },
   "named": { "<sorted links joined by one space>": "<when first named>" },
-  "recorded": ["<every named key that a record in the project repository now cites>"],
+  "recorded": [
+    "<every named key that a record in the project repository now cites>"
+  ],
   "closed": ["<every reported ref whose item is now closed or merged>"]
 }
 ```

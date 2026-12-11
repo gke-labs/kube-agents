@@ -53,6 +53,42 @@ admissionPolicy:
   # finalizer. templates/teambinding-admission-policy.yaml has the details.
   teamBindingPrincipals: []
 
+# The TeamBindings of the install: the chart renders one TeamBinding for each
+# entry, in the release namespace (templates/teambindings.yaml). An entry has
+# a name, the people of the team (members) and the team's namespaces on its
+# clusters (clusters), in the form of the kind's spec:
+#
+#   teamBindings:
+#     - name: payments
+#       members:
+#         - backend: slack
+#           user: U0ABC123
+#       clusters:
+#         - name: prod
+#           cluster:
+#             projectId: your-project
+#             location: us-central1
+#             clusterName: prod-cluster
+#           namespaces:
+#             - payments
+#
+# The chart refuses to render with an entry here while
+# admissionPolicy.teamBindingPrincipals names no principal. Where the
+# admission policy of the kind is in force, the API server checks each create
+# and each change of a binding against the list that the policy in the
+# cluster has at that time. So name the principals in one upgrade and add the
+# entries in the next one, and name the principal that applies this chart.
+# With Helm 3.22, one `helm upgrade` that brings the first name and an entry
+# together fails at the binding, and the policy keeps its empty list.
+# A binding from this list is an object of the Helm release: an entry that
+# leaves the list, and an uninstall, delete it. Its labels do not change with
+# the chart version, so another version of the chart renders the same binding
+# for the same entry.
+# A `helm upgrade` applies no CRD: on an install from before the kind, apply
+# the chart's crds/ first, or an upgrade with an entry fails on the unknown
+# kind.
+teamBindings: []
+
 # Preflight ResourceQuota validation at chart render time (#749).
 # When enabled and running against a live cluster (`helm install` or `helm upgrade`),
 # the chart queries namespace ResourceQuotas via `lookup`. If any un-scoped quota lacks
@@ -853,6 +889,10 @@ litellm:
     mode: shadow
     cacheDir: /data/replay-cache
     allowServe: false
+    # Replay mode only: the eval case ids whose requests may be served
+    # (REPLAY_SERVE_CASES). A request whose eval run tag names another case,
+    # carries none or is malformed goes to the model. Empty serves every request.
+    serveCases: []
     # Stamped on every log line (REPLAY_JOB_*). kind is nightly,
     # nightly-untrusted, presubmit or replay-lane (hack/ci-env.sh,
     # resolve_replay_shadow), and is required when the proxy is on: an
@@ -1319,6 +1359,12 @@ platformAgent:
       # How long the A2A gateway's Slack connection reads down before the
       # alert fires; with Slack only.
       slackDisconnectedFor: 5m
+      # The share of one profile's task ends in a day that the dispatcher
+      # failed (a lost worker, a passed deadline, no worker for a Job, a queue
+      # timeout), and
+      # the ends a day must have before that share is read.
+      profileTasksFailedRatio: 0.2
+      profileTasksFailedMinTasks: 5
       # Friction
       stalledOnboardingDays: 5
       stalledOnboardingSilentDays: 30
@@ -1340,7 +1386,7 @@ platformAgent:
       ratiosFor: 1h
   # Namespace where Prometheus Operator or VictoriaMetrics scrapers run.
   # When set, the chart renders NetworkPolicies admitting ingress on the agent's
-  # metrics ports (9095, 9097, 8766, 9096) from this namespace. The gateway
+  # metrics ports (9095, 9097, 8766, 9096, 9098) from this namespace. The gateway
   # admitting policy also carries baseline rules for the agent API door (8643,
   # from the web console and networkPolicy.agentAPIClients below),
   # the GMP collector in gke-gmp-system (9095/9097), and the operator poller
@@ -2890,10 +2936,10 @@ profiles:
       model: model-default
       maxTurns: 90
     # A person's question runs at read. The read tier also makes the profile a
-    # delegate target of every chat session. The weekly project review runs
-    # at unattended, the tier every scheduled task takes; its credential is
-    # the report-only one, which reaches the version-control read verbs only
-    # through the broker's schedule table, and never a write.
+    # delegate target of every chat session. unattended is the tier every
+    # scheduled task takes, for the weekly project review's schedule. That
+    # tier's credential is the report-only one: it reads a repository only
+    # once the broker's schedule table lists the schedule, and never writes.
     allowedTiers:
       - read
       - unattended
