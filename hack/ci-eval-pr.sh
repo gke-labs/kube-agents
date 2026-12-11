@@ -1091,6 +1091,9 @@ profile_and_dump_on_exit() {
   collect_litellm_log
   collect_credential_proxy_evidence
   wait_replay_shadow_collector
+  # A collector that kept the lines (record, replay) wrote each run's replay counts into its results.json in
+  # its last pass (hack/replay-proxy/replay_records.py), after collect_bench_results above copied the records.
+  [ -z "${REPLAY_KEEP_DIR:-}" ] || collect_bench_results
   # Defined further down; a run that died before then paused nothing. The watch
   # stops first, and a pass of it under way finishes, so none pauses after the
   # resume what the resume would lift.
@@ -3941,6 +3944,46 @@ check_case_entries() {
   done
 }
 
+# entry_case_name <entry>: the case name of a matrix entry, into
+# ENTRY_CASE_NAME: the string `basename "$(dirname "$1")"` gives. Two loops
+# ran those two programs once for each entry they read: the inject lane's
+# exclusions and the nightly part. For an entry of the shape
+# check_case_entries holds every entry to, shell expansion gives the same
+# string with no program. The programs still answer for every other string,
+# for an entry with a newline in it, and where the expansion comes out empty
+# (a doubled slash before task.yaml).
+entry_case_name() {
+  ENTRY_CASE_NAME=""
+  case "$1" in
+    *$'\n'*) ;; # a command substitution drops a trailing newline; the programs answer
+    ./tasks/*/task.yaml)
+      ENTRY_CASE_NAME="${1%/*}"
+      ENTRY_CASE_NAME="${ENTRY_CASE_NAME##*/}"
+      ;;
+  esac
+  if [ -z "${ENTRY_CASE_NAME}" ]; then
+    ENTRY_CASE_NAME="$(basename "$(dirname "$1")")"
+  fi
+}
+
+# list_has_line <list> <line>: whether one line of the newline-separated list
+# is exactly <line>, the answer of `grep -qxF -- "$2" <<< "$1"`. Two loops
+# ran that grep once for each entry they read: the nightly tier's duplicate
+# check and the inject lane's exclusions. A <line> of one line starts no
+# program. grep reads a <line> with a newline in it as two patterns, so grep
+# answers for one.
+list_has_line() {
+  case "$2" in
+    *$'\n'*) grep -qxF -- "$2" <<< "$1" ;;
+    *)
+      case $'\n'"$1"$'\n' in
+        *$'\n'"$2"$'\n'*) return 0 ;;
+      esac
+      return 1
+      ;;
+  esac
+}
+
 # The presubmit matrix. The file's order is the gate's REPORTING order;
 # execution order is the fan-out's cost-hinted queue below (longest units
 # first), so a Prow deadline kills whatever is still in flight rather than
@@ -3993,7 +4036,7 @@ if [ "${#NIGHTLY_TASKS[@]}" -eq 0 ]; then
 fi
 check_case_entries "${NIGHTLY_CASES_FILE}" "${NIGHTLY_TASKS[@]}"
 for ENTRY in "${NIGHTLY_TASKS[@]}"; do
-  if grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"; then
+  if list_has_line "${PRESUBMIT_ENTRIES}" "${ENTRY}"; then
     echo "ERROR: ${NIGHTLY_CASES_FILE}: '${ENTRY}' is also in ${PRESUBMIT_CASES_FILE}; a nightly would run it twice, six repetitions graded as two cases of one name." >&2
     exit 1
   fi
@@ -4424,8 +4467,9 @@ done <<< "${INJECT_LANE_EXCLUDED}"
 if [ -n "${INJECT_LANE_EXCLUDED}" ]; then
   INJECT_LANE_KEPT=()
   for ENTRY in "${TASKS[@]}"; do
-    NAME="$(basename "$(dirname "${ENTRY}")")"
-    if grep -qxF -- "${NAME}" <<< "${INJECT_LANE_EXCLUDED}"; then
+    entry_case_name "${ENTRY}"
+    NAME="${ENTRY_CASE_NAME}"
+    if list_has_line "${INJECT_LANE_EXCLUDED}" "${NAME}"; then
       echo "AGENT_TRANSPORT=${AGENT_TRANSPORT:-inject}: ${NAME} leaves the matrix -- excluded on this lane; the reason is in ${EVAL_INJECT_LANE_EXCLUSIONS_FILE}"
       INJECT_LANE_DROPPED="${INJECT_LANE_DROPPED}${NAME}
 "
@@ -4874,7 +4918,8 @@ if [ "${EVAL_TIER}" = "nightly" ]; then
     esac
     NIGHTLY_PART_KEPT=()
     for ENTRY in "${TASKS[@]}"; do
-      NAME="$(basename "$(dirname "${ENTRY}")")"
+      entry_case_name "${ENTRY}"
+      NAME="${ENTRY_CASE_NAME}"
       case ",${INJECT_LANE_REQUESTING},${STOPPED_ASK_CASES:-},${WRITES_ALONE_CASES:-}," in
         *",${NAME},"*) ENTRY_PART="writers" ;;
         *) ENTRY_PART="main" ;;
@@ -5681,6 +5726,10 @@ unit_cost_hint() {
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
     security-image-floating-tag-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Role and RoleBinding in its own namespace on the host. A repetition
+    # on a dev install took 10 to 14 minutes, over three.
+    security-wildcard-rbac-baseline) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.

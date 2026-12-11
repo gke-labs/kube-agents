@@ -3864,6 +3864,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"chat.incident.reply.gateway.>",
 		// Session pods' asks for their turn's credential (#7878), read only.
 		"credential.session.turn.*",
+		// The broker's schedule tool asks (cron epic #4685, piece 4), read only.
+		"credential.schedule.ask.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3901,6 +3903,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// The answer to a session pod's ask for its turn's credential, in
 		// the turn-credential reply namespace; the gateway is its one writer.
 		"credential.session.turnreply.>",
+		// The answer to the broker's schedule tool ask, in its own reply
+		// namespace; the gateway is its one writer.
+		"credential.schedule.reply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -4393,9 +4398,9 @@ type a2aGrantRow struct {
 	// accountLevel is the $JS.API discovery the principal may make with no
 	// stream in the subject.
 	accountLevel []string
-	// noReplies is a principal that publishes nothing and so waits on no
-	// reply: its subscribe list holds no inbox. The broker's revocation
-	// process, whose publish allow is held off whole by a deny of `>`.
+	// noReplies is a principal that waits on no reply in its inbox: its
+	// subscribe list holds no inbox. The broker's one identity, which reads
+	// the schedule answers in a namespace of their own.
 	noReplies bool
 	// wholesale records a principal that holds $JS.API.>. No row sets it
 	// any more -- seed came off the wildcard in #1306, worker in #1393 and
@@ -4772,8 +4777,10 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			streams: map[string][]string{kvCap: {"STREAM.INFO", "DIRECT.GET", "STREAM.MSG.GET"}},
 		},
 		a2aSessionRevocationsUser: {
-			// The broker's revocation process: one core subscription,
-			// no stream verb and no account-level JetStream subject.
+			// The broker's one identity: core subscriptions (the turn-end
+			// subject, the schedule answers) and one core publish (the
+			// schedule asks) beside its own inbox, no inbox subscription, no
+			// stream verb and no account-level JetStream subject.
 			callout:   true,
 			noReplies: true,
 		},
@@ -5077,6 +5084,11 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aSessionTurnCredentialAskWildcard || g == a2aSessionTurnCredentialReplyWildcard {
 		return true
 	}
+	// The broker's schedule asks and the gateway's answers (cron epic #4685,
+	// piece 4), admitted as two exact subjects for the same reason.
+	if g == a2aScheduleAskWildcard || g == a2aScheduleReplyWildcard {
+		return true
+	}
 	first, _, _ := strings.Cut(g, ".")
 	return slices.Contains([]string{"a2a", "agents", "$JS", "$KV", "_INBOX"}, first)
 }
@@ -5111,10 +5123,15 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		// grow one: a sibling backend, a sibling verb, a suffix under a
 		// door subject, and the namespace wildcard.
 		{"chat.gchat.>", false},
-		// credential.* admits the three exact credential subjects alone.
+		// credential.* admits the five exact credential subjects alone.
 		{"credential.session.turnend", true},
 		{"credential.session.turn.*", true},
 		{"credential.session.turnreply.>", true},
+		{"credential.schedule.ask.*", true},
+		{"credential.schedule.reply.>", true},
+		{"credential.schedule.>", false},
+		{"credential.schedule.ask.>", false},
+		{"credential.schedule.reply.*", false},
 		{"credential.>", false},
 		{"credential.session.>", false},
 		{"credential.session.turn.>", false},

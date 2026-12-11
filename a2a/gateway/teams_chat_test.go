@@ -637,3 +637,80 @@ func TestTeamsFailedTextEditKeepsTheQuestion(t *testing.T) {
 		t.Fatalf("the question was forgotten by an edit that never landed: %s", reason)
 	}
 }
+
+// A gateway-owned choice (chatmsg.Choice.Gateway, #8959) carries
+// `gateway: true` in its press data, and a press on it is the presser's
+// message and nothing more. Nothing is claimed, so a bystander's press and
+// then the asker's both reach the gateway. The card isn't drawn answered,
+// whatever the verdict, and a typed reply isn't read as its answer. The
+// data rides in the press, so it is no authority: a forged one only sends
+// the press to the gateway as text.
+func TestTeamsGatewayOwnedPressPassesThroughUnclaimed(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	prompt := &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Start a fresh conversation?",
+		Choices: []chatmsg.Choice{{Text: "Start fresh", Primary: true, Gateway: true}, {Text: "Keep this conversation", Gateway: true}}}
+	if _, err := a.PostMessage("teams:"+testTeamsChannel, OutMessage{Text: "fallback", Chat: prompt}); err != nil {
+		t.Fatal(err)
+	}
+	owned := 0
+	for _, action := range teamsCallActions(t, relay, 0) {
+		if data, _ := action["data"].(map[string]any); data[teamsPressGatewayKey] == true {
+			owned++
+		}
+	}
+	if owned != 2 {
+		t.Errorf("%d buttons carry the gateway mark, want both", owned)
+	}
+	a.mu.Lock()
+	open := a.uxLocked().open["teams:"+testTeamsChannel]
+	a.mu.Unlock()
+	if open != "" {
+		t.Errorf("a gateway-owned card is the conversation's open question %q: a typed reply would answer it", open)
+	}
+
+	press := func(id, oid, reply string, index int) InboundMessage {
+		t.Helper()
+		data := teamsChoice(reply, index, reply)
+		data[teamsPressGatewayKey] = true
+		act := testTeamsPress(id, testTeamsPosted, data)
+		act["from"] = map[string]any{"id": "29:" + oid, "aadObjectId": oid, "name": oid}
+		msg, reason := a.classify(decodeTeamsActivity(t, act))
+		if reason != "" {
+			t.Fatalf("press %s by %s was not a turn: %s", id, oid, reason)
+		}
+		return msg
+	}
+	bystander := press("f:40", "00000000-0000-0000-0000-00000000b0b0", "Start fresh", 0)
+	if bystander.AuthorID != "00000000-0000-0000-0000-00000000b0b0" || bystander.Text != "Start fresh" || !bystander.Click ||
+		bystander.Conversation != "teams:"+testTeamsChannel {
+		t.Errorf("bystander's press: %+v", bystander)
+	}
+	a.InboundVerified(bystander.Conversation, bystander.MessageID, true)
+	asker := press("f:41", testTeamsUser, "Keep this conversation", 1)
+	a.InboundVerified(asker.Conversation, asker.MessageID, false)
+	a.InboundVerified(asker.Conversation, asker.MessageID, true)
+	// A press whose data lost its mark is still the gateway's: who owns the
+	// card is the adapter's record, not the press's word.
+	stripped, reason := a.classify(decodeTeamsActivity(t, testTeamsPress("f:42", testTeamsPosted, teamsChoice("Start fresh", 0, "Start fresh"))))
+	if reason != "" {
+		t.Fatalf("a stripped press on a gateway-owned card: %s", reason)
+	}
+	a.InboundVerified(stripped.Conversation, stripped.MessageID, true)
+	a.rewrites.Wait()
+	if n := teamsCallCount(relay); n != 1 {
+		t.Errorf("%d calls, want the post alone: the adapter edited a gateway-owned card", n)
+	}
+	data := teamsChoice("Start fresh", 0, "Start fresh")
+	data[teamsPressGatewayKey] = true
+	if _, reason := a.classify(decodeTeamsActivity(t, testTeamsPress("f:41", testTeamsPosted, data))); !strings.Contains(reason, "duplicate") {
+		t.Errorf("a redelivered gateway-owned press: %q", reason)
+	}
+
+	// A message whose choices are partly the gateway's has two owners: not drawn.
+	mixed := &chatmsg.Message{Schema: chatmsg.Schema, Headline: "h",
+		Choices: []chatmsg.Choice{{Text: "Yes", Gateway: true}, {Text: "No"}}}
+	if _, err := a.PostMessage("teams:"+testTeamsChannel, OutMessage{Text: "fallback", Chat: mixed}); !errors.Is(err, ErrLayoutRefused) {
+		t.Errorf("mixed choices: post error %v, want a refused layout", err)
+	}
+}
