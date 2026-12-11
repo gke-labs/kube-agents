@@ -964,7 +964,7 @@ def _explained(res: Any) -> bool:
     """A board whose tick spawned nothing for a reason this module knows."""
     if getattr(res, "saturation", None) is not None:
         return True
-    if getattr(res, "skipped_reserved", None):
+    if getattr(res, "skipped_reserved", None) or getattr(res, "skipped_cluster_cap", None):
         return True
     return getattr(res, "ready_left", None) == 0
 
@@ -981,7 +981,7 @@ def saturation_of(results: Optional[list]) -> Optional[dict]:
         return None
     merged = dict(sats[0])
     merged["cards"] = [card for sat in sats for card in sat.get("cards", ())][:CARDS_SHOWN]
-    for key in ("user_waiting", "background_waiting", "reserved", "reserved_user", "reserved_background"):
+    for key in ("user_waiting", "background_waiting", "reserved", "reserved_user", "reserved_background", "reserved_cluster_cap"):
         merged[key] = sum(int(sat.get(key, 0) or 0) for sat in sats)
     return merged
 
