@@ -451,10 +451,10 @@ func (s *Seen) Redact(text string) string {
 type valueTrie struct{ nodes []trieNode }
 
 type trieNode struct {
-	prefix string  // bytes after the parent's edge byte, common to the node's values
-	term   bool    // a value ends after prefix
-	edges  []byte  // the next byte of each child, ascending
-	kids   []int32 // the child at each edge
+	prefix string // bytes after the parent's edge byte, common to the node's values
+	term   bool   // a value ends after prefix
+	edges  []byte // the next byte of each child, ascending
+	kids   []int  // the child at each edge
 }
 
 // newValueTrie builds the trie over vals; empty values are left out.
@@ -477,13 +477,13 @@ func newValueTrie(vals []string) *valueTrie {
 // build adds the node for vals (sorted, distinct, non-empty past depth
 // unless one ends there) whose first depth bytes are already read, and
 // returns its index.
-func (t *valueTrie) build(vals []string, depth int) int32 {
+func (t *valueTrie) build(vals []string, depth int) int {
 	first, lastV := vals[0], vals[len(vals)-1]
 	cp := depth
 	for cp < len(first) && cp < len(lastV) && first[cp] == lastV[cp] {
 		cp++
 	}
-	id := int32(len(t.nodes))
+	id := len(t.nodes)
 	t.nodes = append(t.nodes, trieNode{prefix: first[depth:cp]})
 	if len(first) == cp {
 		t.nodes[id].term = true
