@@ -28,6 +28,9 @@ Reported:
   it is counted apart and left out of every rate and first-miss table above. A
   conversation that mixes listed and unlisted lines (a listed case's request
   that went out untagged) stays in, and that line can be its first miss.
+- undated requests: replay lines whose `ts` is missing or not a finite number
+  (`dated`). Conversations are grouped in `ts` order, so these join none and
+  are counted apart, in no rate above.
 
 Usage: python3 analyze_replay.py LOG [LOG ...] [--verdicts VERDICTS.json] [--top N] [--json]
 VERDICTS.json maps a build ID to "pass" or "fail".
@@ -37,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -130,8 +134,25 @@ class Conversation:
         return next((line.served_from_build for line in self.lines if line.served_from_build), None)
 
 
+def dated(entry: Dict[str, Any]) -> bool:
+    """Whether a proxy line's `ts` is a finite number, which the conversation grouping orders by."""
+    ts = entry.get(F.TS)
+    if isinstance(ts, bool):
+        return False
+    try:
+        return math.isfinite(float(ts))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def load(paths: Iterable[str]) -> List[Line]:
+    return load_counted(paths)[0]
+
+
+def load_counted(paths: Iterable[str]) -> Tuple[List[Line], int]:
+    """The replay-mode request lines in `ts` order, and how many were left out for want of a numeric `ts`."""
     lines = []
+    undated = 0
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for raw in handle:
@@ -142,9 +163,12 @@ def load(paths: Iterable[str]) -> List[Line]:
                 # Lost lines too: they carry `mode` and `served`, and are counted apart.
                 if (isinstance(entry, dict) and entry.get(F.EVENT) == F.REQUEST_EVENT
                         and entry.get(F.MODE) == F.MODE_REPLAY):
+                    if not dated(entry):
+                        undated += 1
+                        continue
                     lines.append(Line.from_entry(entry))
     lines.sort(key=lambda line: line.ts)
-    return lines
+    return lines, undated
 
 
 def conversations(lines: List[Line]) -> List[Conversation]:
@@ -219,7 +243,9 @@ def outside_serve_cases(line: Line) -> bool:
     return line.miss.get(F.MISS_ROLE) == F.MISS_ROLE_CASE_NOT_SERVED
 
 
-def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top: int = DEFAULT_TOP) -> Dict[str, Any]:
+def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top: int = DEFAULT_TOP,
+              undated: int = 0) -> Dict[str, Any]:
+    """The report over `lines`; `undated` is load_counted's count of lines it left out."""
     lost_lines = [line for line in lines if line.lost]
     # A conversation every line of which REPLAY_SERVE_CASES sent live (an
     # unlisted case) is counted apart. One that mixes listed and unlisted lines
@@ -271,6 +297,7 @@ def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top:
         "lost_requests_not_served": sum(1 for line in lost_lines if not line.served),
         "case_not_served_requests": len(not_served_by_case),
         "case_not_served_prompt_tokens": sum(line.prompt_tokens for line in not_served_by_case),
+        "undated_requests": undated,
         "prompt_tokens": total,
         "served_token_percent": percent(served, total),
         "served_via_answer_slots_token_percent": percent(via_slots, total),
@@ -305,6 +332,7 @@ def render(report: Dict[str, Any]) -> str:
         f" ({report['lost_requests_served']} served, {report['lost_requests_not_served']} not served)",
         f"left out by REPLAY_SERVE_CASES (unlisted cases, sent live; in no rate above):"
         f" {report['case_not_served_requests']} requests, {report['case_not_served_prompt_tokens']} prompt tokens",
+        f"undated requests (no finite ts; in no conversation): {report['undated_requests']}",
         f"first-miss tokens lost by role: {report['first_miss_tokens_lost_by_role']}",
         "first-miss signatures (tokens lost, role, signature):",
     ]
@@ -330,7 +358,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.verdicts:
         with open(args.verdicts, encoding="utf-8") as handle:
             verdicts = {str(k): str(v) for k, v in json.load(handle).items()}
-    report = summarize(load(args.logs), verdicts, args.top)
+    lines, undated = load_counted(args.logs)
+    report = summarize(lines, verdicts, args.top, undated)
     print(json.dumps(report, indent=2, sort_keys=True) if args.json else render(report))
     return 0
 

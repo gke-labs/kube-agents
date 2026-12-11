@@ -156,6 +156,26 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("left out by REPLAY_SERVE_CASES", text)
         self.assertIn("1 requests, 400 prompt tokens", text)
 
+    def test_an_undated_line_is_counted_apart_and_never_crashes_the_report(self):
+        for name, value in (("missing", None), ("text", "not-a-time"), ("boolean", True), ("nan", "nan"),
+                            ("infinite", float("inf")), ("overflow", int("9" * 400))):
+            with self.subTest(ts=name):
+                undated = line("u1", 0, ["s", "u"], True, tokens=900)
+                if value is None:
+                    del undated["ts"]
+                else:
+                    undated["ts"] = value
+                # json.dumps writes inf as Infinity and a huge int whole; both read back as written.
+                handle = write(entries() + [undated])
+                lines, count = analyze_replay.load_counted([handle])
+                self.assertEqual(count, 1)
+                self.assertNotIn("u1", [l.request_id for l in lines])
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(analyze_replay.main([handle, "--json"]), 0)
+                report = json.loads(out.getvalue())
+                self.assertEqual((report["undated_requests"], report["prompt_tokens"]), (1, 1000))
+
     def test_a_hit_after_the_first_miss_counts_as_served_but_not_before_it(self):
         report = analyze_replay.summarize(analyze_replay.load([write([
             line("a1", 1, ["s", "u"], False, miss=MISS_USER),
