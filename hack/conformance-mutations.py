@@ -422,6 +422,41 @@ MUTATIONS: list[Mutation] = [
         "caller with no task, so a stale credential degrades instead of failing",
     ),
     Mutation(
+        "A3-unattended-permit-on-a-label-text-forge",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if forge.text_sets_labels is not False:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "drop the label question from the forge rule of the unattended permit, "
+        "as a rule would that takes each adapter of the image for the same kind "
+        "of forge",
+    ),
+    Mutation(
+        "A3-unattended-permit-with-a-label-answer-that-is-no-plain-no",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "read the label answer of a forge for its truth, the usual form of such "
+        "a test. An adapter whose answer is absent or empty then passes as one "
+        "that says no",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-an-unknown-forge-kind",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge) not in providers.AVAILABLE:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "leave the kind of the forge to the label question alone. A stub for a "
+        "host with no credential has the base class's answer to it, and passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-subclass-of-a-known-forge",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge) not in providers.AVAILABLE:\n", "    if not isinstance(forge, providers.AVAILABLE):\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "test the forge with isinstance, the usual form of a class test. A "
+        "subclass of an adapter then counts as the adapter, with its own answer "
+        "to the label question",
+    ),
+    Mutation(
         "A3-task-credential-key-untrusted",
         "agents/platform/scripts/task_credential.py",
         ("    public = keys.get(issuer)\n",

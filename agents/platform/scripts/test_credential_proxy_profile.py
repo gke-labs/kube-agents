@@ -3592,6 +3592,86 @@ class NamespaceCredentialTest(unittest.TestCase):
         self.assertIn(credential_proxy.NAMESPACE_CREDENTIAL_MCP_SERVER, credential_proxy.mcp_policy.PROFILE_SERVER_TOOLS)
 
 
+class UnattendedWriteForgeRulesTest(unittest.TestCase):
+    """The forge half of row 13 of docs/designs/unattended-write-permit.md.
+
+    ``unattended_write_forge_refusal`` reads the forge of a repository and
+    nothing else. A forge here is an object of an adapter class with no
+    ``__init__`` run: the rule reads the class of the object and one attribute.
+    """
+
+    refusal = staticmethod(credential_proxy.unattended_write_forge_refusal)
+    providers = credential_proxy.providers
+    unknown = credential_proxy.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
+    label_text = credential_proxy.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
+
+    def adapters(self):
+        return [(cls, cls.__new__(cls)) for cls in self.providers.AVAILABLE]
+
+    def test_an_adapter_kind_passes_unless_text_sets_a_label_there(self):
+        refused = []
+        for cls, forge in self.adapters():
+            with self.subTest(kind=cls.name):
+                want = self.label_text if cls.text_sets_labels else None
+                self.assertEqual(want, self.refusal(forge))
+                if want is not None:
+                    refused.append(cls.name)
+        # Today one adapter says that text sets a label there. A second one
+        # changes this line on purpose.
+        self.assertEqual(["gitlab"], refused)
+        self.assertNotEqual(self.unknown, self.label_text)
+
+    def test_a_stub_is_a_forge_kind_that_the_broker_does_not_know(self):
+        # The registry gives a stub for a host that it has a name for and no
+        # credential. The stub has the base class's answer to the label
+        # question, so the label question alone would pass it.
+        for name in sorted(cls.name for cls in self.providers.AVAILABLE):
+            with self.subTest(name=name):
+                stub = self.providers.StubForge(name, (f"{name}.example",), "pull request", ["a credential"])
+                self.assertIs(False, stub.text_sets_labels)
+                self.assertEqual(self.unknown, self.refusal(stub))
+
+    def test_what_is_no_adapter_object_is_refused(self):
+        subclasses = [type(f"Local{cls.__name__}", (cls,), {}) for cls in self.providers.AVAILABLE]
+        not_known = [
+            None,
+            object(),
+            mock.Mock(),
+            mock.Mock(text_sets_labels=False),
+            self.providers.Forge,
+            self.providers.Forge.__new__(self.providers.Forge),
+            *self.providers.AVAILABLE,
+            *(sub.__new__(sub) for sub in subclasses),
+            # A stand-in that gives an adapter class as its __class__.
+            *(mock.Mock(spec=cls, text_sets_labels=False) for cls in self.providers.AVAILABLE),
+        ]
+        for forge in not_known:
+            with self.subTest(forge=repr(forge)):
+                self.assertEqual(self.unknown, self.refusal(forge))
+
+    def test_only_a_plain_no_to_the_label_question_passes(self):
+        for cls, forge in self.adapters():
+            if cls.text_sets_labels is not False:
+                continue
+            self.assertIsNone(self.refusal(forge))
+            for answer in (True, None, 0, "", "no", mock.Mock()):
+                with self.subTest(kind=cls.name, answer=repr(answer)):
+                    forge.text_sets_labels = answer
+                    self.assertEqual(self.label_text, self.refusal(forge))
+            forge.text_sets_labels = False
+            self.assertIsNone(self.refusal(forge))
+
+    def test_nothing_calls_the_rule_yet(self):
+        # A count of the call text in these two modules: a comment with that
+        # text counts too. The change that makes the gate read the permit adds
+        # the first call. It removes this test, and it changes the words "no
+        # route calls the rule yet" of the two conformance rows and of their
+        # README cells.
+        call = "unattended_write_forge_refusal("
+        self.assertEqual(1, inspect.getsource(credential_proxy).count(call))
+        self.assertEqual(0, inspect.getsource(vcs_broker).count(call))
+
+
 UNATTENDED = CASES["the unattended permit, a builtin schedule trigger with a stream"]
 UNATTENDED_REPORT = CASES["the unattended permit on a report credential"]
 

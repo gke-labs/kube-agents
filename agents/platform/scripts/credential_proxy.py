@@ -3484,6 +3484,53 @@ def withhold_own_logs(argv: list[str], workload: str, environ: Mapping[str, str]
         ) from exc
 
 
+UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL = (
+    "the unattended write permit is only for a repository on a kind of forge that this install "
+    "serves through one of the broker's adapters, and it serves the forge of this repository through none"
+)
+UNATTENDED_WRITE_LABEL_TEXT_REFUSAL = (
+    "on this forge a comment or a description can set a label, so no label is the broker's "
+    "alone, and a repository there never takes a write under the unattended write permit"
+)
+
+
+def unattended_write_forge_refusal(forge: Any) -> str | None:
+    """Why a repository on ``forge`` takes no write under the unattended write permit, or None.
+
+    The forge half of row 13 of docs/designs/unattended-write-permit.md, two
+    rules that read the forge of the repository and nothing else: no table, no
+    opt-in, no trigger.
+
+    The broker refuses a forge kind that it does not know. A kind that it
+    knows is one of the adapter classes this image ships
+    (``providers.AVAILABLE``), the list that the registry holds a configured
+    provider to. So the class of ``forge`` must be one of them, exactly: a
+    stub for a host that the install has no credential for, a stand-in, a
+    subclass and no forge at all are refused. The rule is necessary because a
+    stub has the base class's answer to the next one. It comes first so that
+    an object with no such attribute gets a refusal and not an AttributeError.
+
+    The broker refuses a forge where text can set a label
+    (``text_sets_labels``, the attribute that the label rules of
+    ``vcs_broker`` read). There a line in a proposal's body sets a label
+    under the install's credential, so no label is the broker's alone. Only
+    the answer ``False`` passes; an answer that is no plain "no" refuses.
+
+    Row 13 also names the command bots of a repository. That is a rule on the
+    repository, not on its forge, and it is not decided here.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this for the forge of the
+    repository that the write names.
+    """
+    if type(forge) not in providers.AVAILABLE:
+        return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
+    if forge.text_sets_labels is not False:
+        return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
+    return None
+
+
 def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
     """Why a profile caller may not reach ``POST /v1/vcs/<verb>``, or None.
 
