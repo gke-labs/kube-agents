@@ -2900,10 +2900,8 @@ profiles:
     # Its read tasks, naming no cluster, get a credential for the
     # version-control read verbs alone (spec.repositoryReads): who am I,
     # clone, issue and pull request list and view, branch view. Never a
-    # write. False, a person's question can read nothing and the persona says
-    # so. The weekly review's scheduled runs still read through the broker's
-    # schedule table; to stop them, suspend both reviews with
-    # platformAgent.schedules.overrides.
+    # write. False, the persona can read nothing and says so, and neither
+    # weekly review schedule renders.
     repositoryReads: true
     lifecycle:
       activeDeadlineSeconds: 1800

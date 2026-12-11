@@ -1979,10 +1979,9 @@ chat sessions, and `unattended`, which the weekly project review's schedule
 needs. It takes one optional parameter, `dry_run`, which that schedule's
 canary sets. `repositoryReads: true` gives its `read` tasks a credential for the
 version-control read verbs alone, and never a write. Set to `false`, the
-planner can read no repository and says so. The weekly review's scheduled
-run reads through the broker's schedule table instead, which lists it on this
-profile for the same read verbs, never a write; to stop those reads, suspend
-both reviews with overrides. The live review (`project-review`) ships
+planner can read no repository and says so, and neither weekly review
+schedule renders: their runs read through the broker's schedule table, which
+lists them on this profile for the same read verbs, never a write. The live review (`project-review`) ships
 suspended; turn it on with
 `platformAgent.schedules.overrides: [{name: project-review, suspend: false}]`.
 Its canary (`project-review-canary`) runs while the profile is installed and
