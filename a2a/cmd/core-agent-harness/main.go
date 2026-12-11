@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/session"
@@ -139,8 +140,11 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	if env.MaxTurns < 0 {
 		return fmt.Errorf("max_turns %d is negative", env.MaxTurns)
 	}
-	if env.MaxTurns > 0 {
-		capPlugin, err := turnCapPlugin(env.MaxTurns)
+	if env.DeadlineSeconds < 0 {
+		return fmt.Errorf("deadline_seconds %d is negative", env.DeadlineSeconds)
+	}
+	if env.MaxTurns > 0 || env.DeadlineSeconds > 0 {
+		capPlugin, err := turnCapPlugin(env.MaxTurns, time.Duration(env.DeadlineSeconds)*time.Second)
 		if err != nil {
 			return fmt.Errorf("turn cap: %w", err)
 		}
@@ -189,6 +193,9 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	// after the persona, in the instruction layer: never in the history,
 	// which the envelope carries back on the next turn.
 	for _, line := range env.Instructions {
+		opts = append(opts, agent.WithExtraInstruction(line))
+	}
+	if line := budgetInstruction(env.MaxTurns, env.DeadlineSeconds); line != "" {
 		opts = append(opts, agent.WithExtraInstruction(line))
 	}
 	a, err := agent.New(llm, opts...)

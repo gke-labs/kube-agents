@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
@@ -59,9 +60,10 @@ type coreAgentDriver struct {
 // coreAgentConversations is each conversation's history and the id the
 // next turn resumes.
 type coreAgentConversations struct {
-	mu      sync.Mutex
-	history map[string][]json.RawMessage
-	resume  string
+	mu              sync.Mutex
+	history         map[string][]json.RawMessage
+	resume          string
+	deadlineSeconds int
 }
 
 func newCoreAgentDriver() coreAgentDriver {
@@ -183,6 +185,7 @@ func (d coreAgentDriver) EncodeUser(text string) ([]byte, error) {
 		d.conv.mu.Lock()
 		env.Session = d.conv.resume
 		env.History = append([]json.RawMessage(nil), d.conv.history[d.conv.resume]...)
+		env.DeadlineSeconds = d.conv.deadlineSeconds
 		d.conv.mu.Unlock()
 	}
 	b, err := json.Marshal(env)
@@ -211,6 +214,22 @@ func (d coreAgentDriver) WithResume(argv []string, id string) []string {
 				delete(d.conv.history, k)
 			}
 		}
+		d.conv.mu.Unlock()
+	}
+	return argv
+}
+
+// WithTurnBudget records the remaining wall-clock budget for the next turn's
+// envelope (DeadlineSeconds). core-agent-harness reads turn parameters from
+// stdin rather than argv, so argv is returned unchanged.
+func (d coreAgentDriver) WithTurnBudget(argv []string, left time.Duration) []string {
+	if d.conv != nil {
+		secs := int(left.Seconds())
+		if secs < 0 {
+			secs = 0
+		}
+		d.conv.mu.Lock()
+		d.conv.deadlineSeconds = secs
 		d.conv.mu.Unlock()
 	}
 	return argv
