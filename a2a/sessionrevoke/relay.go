@@ -103,10 +103,16 @@ func (r *ScheduleRelay) Ask(ctx context.Context, pod string, ask []byte) ([]byte
 	if err != nil {
 		return nil, errScheduleNoAnswer
 	}
-	if msg.Subject != reply {
+	if msg.Subject != reply || isStatusReply(msg) {
 		return nil, errScheduleNoAnswer
 	}
 	return msg.Data, nil
+}
+
+// isStatusReply is a server status message on the reply subject (no
+// responders, and the like) or an empty one: no gateway answer either way.
+func isStatusReply(msg *nats.Msg) bool {
+	return len(msg.Data) == 0 || (msg.Header != nil && msg.Header.Get("Status") != "")
 }
 
 // scheduleRelayRequest is the broker's body on POST /schedule.

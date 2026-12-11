@@ -188,3 +188,40 @@ func TestTheScheduleEndpointRelaysAndRefuses(t *testing.T) {
 		t.Fatalf("no relay: %d, want 503", rec.Code)
 	}
 }
+
+// No gateway subscribed: the server's no-responders status on the reply
+// subject, and an empty answer from a gateway, are no answer, never an empty
+// one handed to the broker as the gateway's.
+func TestNoRespondersAndAnEmptyAnswerAreNoAnswer(t *testing.T) {
+	relay, _ := relayFixture(t, 5*time.Second)
+	start := time.Now()
+	if _, err := relay.Ask(context.Background(), "pod-a", []byte(`{}`)); !errors.Is(err, errScheduleNoAnswer) {
+		t.Fatalf("no gateway: err = %v, want no answer", err)
+	}
+	if time.Since(start) > 4*time.Second {
+		t.Log("the server sent no no-responders status; the ask waited out its timeout")
+	}
+
+	relay2, gw := relayFixture(t, 2*time.Second)
+	if _, err := gw.Subscribe(lib.ScheduleAskWildcard, func(m *nats.Msg) { _ = m.Respond(nil) }); err != nil {
+		t.Fatal(err)
+	}
+	_ = gw.Flush()
+	if _, err := relay2.Ask(context.Background(), "pod-a", []byte(`{}`)); !errors.Is(err, errScheduleNoAnswer) {
+		t.Fatalf("an empty answer: err = %v, want no answer", err)
+	}
+
+	relay3, gw3 := relayFixture(t, 2*time.Second)
+	if _, err := gw3.Subscribe(lib.ScheduleAskWildcard, func(m *nats.Msg) {
+		r := nats.NewMsg(m.Reply)
+		r.Header.Set("Status", "503")
+		r.Data = []byte(`{"code":"ok"}`)
+		_ = gw3.PublishMsg(r)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = gw3.Flush()
+	if _, err := relay3.Ask(context.Background(), "pod-a", []byte(`{}`)); !errors.Is(err, errScheduleNoAnswer) {
+		t.Fatalf("a status reply: err = %v, want no answer", err)
+	}
+}
