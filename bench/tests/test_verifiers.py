@@ -1712,19 +1712,28 @@ def _board_count(monkeypatch, reply: str, done: int, minimum: int = 0, fail: boo
     return BoardCountInReplyVerifier(type="board_count_in_reply", status="done", minimum=minimum).verify(5.0)
 
 
-@pytest.mark.parametrize("reply", ["There are 1,057 done cards.", "1057 cards are done", "Done: 1 057.",
-                                   "Done: 1\u00a0057.", "1\u2019057 done"])
+@pytest.mark.parametrize("reply", ["There are 1,057 done cards.", "1057 cards are done", "Done: 1,057.",
+                                   "Done: 1\u00a0057.", "1\u2019057 done", "On page 1 1057 are done."])
 def test_board_count_passes_on_the_boards_exact_count(monkeypatch, reply):
     res = _board_count(monkeypatch, reply, done=1057, minimum=201)
     assert res.success, res.reason
 
 
 @pytest.mark.parametrize("reply", ["200 cards are done.", "There are 1,056 done cards.", "About a thousand are done.",
-                                   "10571 done", "1,0570 done"])
+                                   "10571 done", "1,0570 done", "1,057.5 done", "1,057,20 done", "1 057 done",
+                                   "Card t_4f1057e2 is done.", "Done since 1057-12-11."])
 def test_board_count_fails_on_a_page_size_a_near_miss_or_no_number(monkeypatch, reply):
     res = _board_count(monkeypatch, reply, done=1057, minimum=201)
     assert not res.success and res.status != "error", res.reason
     assert "1057" in res.reason
+
+
+def test_board_count_reads_a_small_number_beside_the_count_apart(monkeypatch):
+    # A plain space separates two numbers, so "1 257" is 1 and 257, not 1257.
+    res = _board_count(monkeypatch, "In page 1 257 cards are done.", done=257, minimum=201)
+    assert res.success, res.reason
+    res = _board_count(monkeypatch, "Across 1 200-card page.", done=1200, minimum=201)
+    assert not res.success and res.status != "error", res.reason
 
 
 def test_board_count_reads_the_board_under_an_assert_checks_zero_budget(monkeypatch):
@@ -1756,6 +1765,32 @@ def test_board_count_window_is_closed_at_both_ends(monkeypatch, reply):
 def test_board_count_errors_when_the_board_is_under_the_minimum(monkeypatch):
     res = _board_count(monkeypatch, "There are 57 done cards.", done=57, minimum=201)
     assert res.status == "error" and "minimum" in res.reason
+
+
+def test_board_count_checks_the_minimum_on_the_count_at_the_runs_start(monkeypatch):
+    # 195 at the start and 205 at grading: a page could have held every card
+    # when the agent read the board, so even the page cap "200" proves nothing.
+    res = _board_count(monkeypatch, "200 cards are done.", done=195, minimum=201, done_late=10)
+    assert res.status == "error" and "minimum" in res.reason
+
+
+@pytest.mark.parametrize("status, since", [("done", 1_000.0), ("blocked", None), ("archived", None)])
+def test_board_count_reads_a_start_count_only_for_done(monkeypatch, status, since):
+    # Only done records when a card entered it (completed_at); any other
+    # status is graded on the count at grading time.
+    from kube_agents_bench import board as board_mod
+
+    seen = {}
+
+    def read(shell, st, timeout, since=None):
+        seen["since"] = since
+        return 7, 7
+
+    monkeypatch.setattr(board_mod, "read_status_count", read)
+    transcript.set("7", _TRAJECTORY, final_message="7", started_at=1_000.0)
+    res = BoardCountInReplyVerifier(type="board_count_in_reply", status=status).verify(5.0)
+    assert res.success, res.reason
+    assert seen["since"] == since
 
 
 def test_board_count_errors_when_the_board_cannot_be_read(monkeypatch):

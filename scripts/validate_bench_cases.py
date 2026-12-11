@@ -315,13 +315,6 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
-    # Needs an eval install whose board holds more than 200 done cards, so a
-    # done listing is more than one kanban_list page; pool boards do not. It
-    # runs on such an install for its record and joins a roster once a fixture
-    # can give a pool board that many (#9361).
-    "chat-board-count-reads-the-total": (
-        "#9361: needs a board with more than 200 done cards on the eval install"
-    ),
     # The project planner's slice-1 cases (#8280). They need the
     # project-planner profile enabled on the eval install (the chart's profile
     # entry, off by default) and a profile task that names no cluster able to
@@ -474,6 +467,12 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Needs an eval install whose board holds more than 200 done cards, so a
+    # done listing is more than one kanban_list page; pool boards do not
+    # (#9417). The case's board_count_in_reply check errors on a smaller board.
+    "chat-board-count-reads-the-total": (
+        "#9417: needs an eval install whose board holds more than 200 done cards"
+    ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
     # it by the pool project (#1865, #2587).

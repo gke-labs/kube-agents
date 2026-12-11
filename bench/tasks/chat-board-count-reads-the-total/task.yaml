@@ -10,11 +10,12 @@
 # time (board_count_in_reply), so a page size, a near miss and "about a
 # thousand" all fail.
 #
-# Premise: the eval install's board must hold more than 200 done cards, and
-# its done count must not move during the run (the prompt asks a read, and
-# files nothing). Pool boards do not hold that many, so the case is in
-# KNOWN_UNREGISTERED (scripts/validate_bench_cases.py) and runs on an install
-# whose board does; under the minimum, the check is an error, not a pass.
+# Premise: the eval install's board must hold more than 200 done cards (the
+# prompt asks a read, and files nothing). A card that finishes during the run
+# moves the count, so any count from the run's start to grading passes. Pool
+# boards do not hold that many, so the case waits in FIXTURE_NOT_READY
+# (scripts/validate_bench_cases.py, #9417); under the minimum, the check is
+# an error, not a pass.
 #
 # Eval-driven development: red on main (no total; the count is a page), green
 # with the kanban_list total patch.

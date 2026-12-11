@@ -5415,9 +5415,20 @@ class ReplayCardVerifier(BaseVerifier):
         )
 
 
-# A whole number in a reply, thousands separators allowed ("1,057", "1 057").
-_REPLY_NUMBER_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:[, \u00a0\u202f\u2019']\d{3})+(?![\d])|(?<![\d.,])\d+(?![\d])")
+# A whole number in a reply, thousands separators allowed ("1,057", "1\u00a0057",
+# "1\u2019057"). A plain space is not a separator: prose puts one between two
+# numbers ("page 1 257 cards"). A number glued to a decimal or a further
+# group ("1,057.5", "1,057,20"), or inside a word, an id or a date
+# ("t_4f1057e2", "2026-12-11"), is not a count and is not read.
+_REPLY_NUMBER_SEPARATORS = ",\u00a0\u202f\u2019'"
+_REPLY_NUMBER_RE = re.compile(
+    rf"(?<![\w.,-])\d{{1,3}}(?:[{_REPLY_NUMBER_SEPARATORS}]\d{{3}})+(?![\w-]|[.,]\d)"
+    r"|(?<![\w.,-])\d+(?![\w-]|[.,]\d)"
+)
 _BOARD_COUNT_UNREAD_REASON = "the board's count could not be read from the agent container"
+# The one status that records when a card entered it (completed_at), so the
+# only one whose count at the run's start can be read back.
+_BOARD_COUNT_WINDOW_STATUS = "done"
 
 
 @VERIFIERS.register("board_count_in_reply")
@@ -5430,8 +5441,11 @@ class BoardCountInReplyVerifier(BaseVerifier):
     number appears as a whole number in the run's final reply, with or without
     thousands separators. A card that reaches ``status`` while the run is going
     moves the count, so any number from the cards already in ``status`` when the
-    run started (by ``completed_at``) to those there at grading time passes. ``minimum`` guards the case's premise: a board whose
-    count is below it (a page could hold every card) is ``status="error"``,
+    run started (by ``completed_at``) to those there at grading time passes.
+    Only ``done`` has that window: no other status records when a card
+    entered it, so any other status is graded on the count at grading time.
+    ``minimum`` guards the case's premise: a board whose count at the run's
+    start is below it (a page could hold every card) is ``status="error"``,
     not a pass. An unreadable board is ``status="error"`` too.
 
     """
@@ -5447,17 +5461,18 @@ class BoardCountInReplyVerifier(BaseVerifier):
             return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
                                       reason=_NO_TRANSCRIPT_REASON)
         read_timeout = min(single_call_timeout(timeout_sec), _BOARD_COUNT_READ_TIMEOUT_SEC)
-        counts = board.read_status_count(onboarding.agent_shell, self.status, read_timeout,
-                                         since=snap.started_at or None)
+        since = (snap.started_at or None) if self.status == _BOARD_COUNT_WINDOW_STATUS else None
+        counts = board.read_status_count(onboarding.agent_shell, self.status, read_timeout, since=since)
         if counts is None:
             return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
                                       reason=_BOARD_COUNT_UNREAD_REASON)
         before, count = counts
-        if count < self.minimum:
+        if before < self.minimum:
             return VerificationResult(
                 success=False, status="error", elapsed_time=time.monotonic() - start,
-                reason=f"the board holds {count} {self.status} card(s), under the case's minimum of {self.minimum}")
-        stated = {int(re.sub(r"[, \u00a0\u202f\u2019']", "", m.group(0)))
+                reason=f"the board held {before} {self.status} card(s) at the run's start, "
+                       f"under the case's minimum of {self.minimum}")
+        stated = {int(re.sub(f"[{_REPLY_NUMBER_SEPARATORS}]", "", m.group(0)))
                   for m in _REPLY_NUMBER_RE.finditer(snap.final_message)}
         hits = sorted(n for n in stated if before <= n <= count)
         window = str(count) if before == count else f"{before} to {count}"

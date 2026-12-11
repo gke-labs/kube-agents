@@ -555,8 +555,8 @@ record names a cap and either the capture recorded gaps or the workers' captured
 more, are all withheld or absent, is `status: "error"`; any other run in which no record names a
 cap is a fail),
 `board_count_in_reply` (the final reply states, as a whole number, how many cards the board holds in `status`, counted
-read-only in the agent container at grading time, any count from the run's start by `completed_at` to grading passing;
-a board under `minimum`, or one that cannot be read, is `status: "error"`), `replay_card` (the status and comments of the card a
+read-only in the agent container at grading time, any count from the run's start by `completed_at` to grading passing
+for `done`; a board under `minimum` at the run's start, or one that cannot be read, is `status: "error"`), `replay_card` (the status and comments of the card a
 card-wake replay planted, read before the harness archives it), `reply_is_silent`
 (whether the gateway would post the closing message, or with `reply: answer` a question
 replay's reply to the answer turn, at all, by its own silence rule), and
