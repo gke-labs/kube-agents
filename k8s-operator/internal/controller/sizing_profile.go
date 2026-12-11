@@ -2416,7 +2416,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 							}
 							quotaFmt := sizingCappedByQuotaMessageFormat
 							rangeFmt := sizingCappedByLimitRangeMessageFormat
-							if !(countKnown && floor >= desired) {
+							if !(floorKnown && floor >= desired) {
 								quotaFmt = sizingCappedByUtilizationQuotaMessageFormat
 								rangeFmt = sizingCappedByUtilizationLimitRangeMessageFormat
 							}
@@ -2451,7 +2451,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					if _, heldBack := r.sizingStepBackHeld(agent); heldBack {
 						capped = sizingCappedCondition(agent)
 					}
-					if (countKnown || sample.HasAnyData()) && agent.Status.Sizing == nil && prevStatus == nil && !sample.HasAnyData() && sizingCappedConditionCurrent(agent, capped) && agent.Status.EffectiveSizingTier == tier.String() {
+					if (floorKnown || sample.HasAnyData()) && agent.Status.Sizing == nil && prevStatus == nil && !sample.HasAnyData() && sizingCappedConditionCurrent(agent, capped) && agent.Status.EffectiveSizingTier == tier.String() {
 						// Settled legacy/seeded CR with no utilization data yet: do not force a spurious Status write.
 						nextSizing = nil
 					}
