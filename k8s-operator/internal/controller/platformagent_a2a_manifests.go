@@ -7338,12 +7338,29 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 	// describes. Rendered with the
 	// reconciler that submits them (AgentSchedulesEnabled), so the grant
 	// never outlives its caller. A Role, so no other namespace's schedules.
+	//
+	// Update and delete for the schedule tool's writer (cron epic #4685,
+	// piece 4; a2a/gateway/schedule_writer.go), which acts as this account
+	// on a person's own schedules: pause and resume (spec.suspend), run (the
+	// run-now annotation), and delete. Never create, and never the status.
+	// The creator admission policy (kube-agents-agentschedule-creator) still
+	// refuses this account a run-now on a schedule that names a creator, as
+	// it refuses everyone but the operator and an admin, so run is refused at
+	// admission until the policy gains an exemption for the writer. Rendered while the gateway mints run
+	// claims (runClaimsDecide), the only time the writer serves a call.
 	if AgentSchedulesEnabled() {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups: []string{agentv1alpha1.GroupVersion.Group},
 			Resources: []string{"agentschedules"},
 			Verbs:     []string{"get", "list", "watch"},
 		})
+		if runClaimsDecide(agent).on {
+			role.Rules = append(role.Rules, rbacv1.PolicyRule{
+				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+				Resources: []string{"agentschedules"},
+				Verbs:     []string{"update", "delete"},
+			})
+		}
 	}
 	// The resolved scope under mode next, one named ConfigMap, read only:
 	// the scope publisher writes it, for the gateway's admission check to
@@ -9462,6 +9479,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// applied (calloutGeneration, below) its only error direction is a false
 	// negative that gatewayHeld's requeue clears.
 	dep := buildA2AGatewayDeployment(agent)
+	withA2AGatewayTaskSigningKeys(agent, dep, taskSigningKey.Public)
 	if err := ctrl.SetControllerReference(agent, dep, r.Scheme); err != nil {
 		return state, err
 	}
@@ -10691,4 +10709,24 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 		r.recordEvent(agent, "Warning", sessionHarnessReasonNotSupported, msg)
 	}
 	return nil
+}
+
+// withA2AGatewayTaskSigningKeys hands the gateway the task-signing public key
+// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while it mints run
+// claims (runClaimsDecide): the schedule tool's writer verifies a dispatcher's
+// claims-only credential with it (a2a/gateway/schedule_writer.go). The public
+// half only, as the callout and the broker get it. Off, or with no key, the
+// gateway gets nothing, renders the Deployment it had, and verifies session
+// turn credentials alone.
+func withA2AGatewayTaskSigningKeys(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment, public string) {
+	if public == "" || !runClaimsDecide(agent).on {
+		return
+	}
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		if c.Name != a2aGatewayContainerName {
+			continue
+		}
+		c.Env = append(c.Env, corev1.EnvVar{Name: a2aCalloutTaskSigningKeysEnvVar, Value: public})
+	}
 }

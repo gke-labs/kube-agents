@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,7 +82,11 @@ const (
 
 // scheduleConfirmNotAvailableText is create's and update's answer until the
 // confirm control lands.
-const scheduleConfirmNotAvailableText = "creating or changing a schedule needs your explicit confirm of the exact schedule, and that confirm control isn't available yet; nothing was written. Listing, running, pausing, resuming and deleting your own schedules work now."
+const scheduleConfirmNotAvailableText = "creating or changing a schedule needs your explicit confirm of the exact schedule, and that confirm control isn't available yet; nothing was written. Listing, pausing, resuming and deleting your own schedules work now."
+
+// scheduleRunNotEnabledText is run's answer when admission refuses the
+// run-now write: the creator policy has no exemption for the writer yet.
+const scheduleRunNotEnabledText = "running a schedule from chat isn't enabled on this install yet; it runs at its next scheduled time. Pausing, resuming and deleting work now."
 
 // scheduleNotYoursText is the one answer for a schedule that doesn't exist, a
 // built-in, and another person's: the caller learns nothing about which.
@@ -492,6 +497,12 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		a[agentScheduleRunNowAnnotation] = token
 		u.SetAnnotations(a)
 		if err := g.scheduleStore.Update(ctx, u); err != nil {
+			if apierrors.IsForbidden(err) {
+				// The creator admission policy holds a run-now on a
+				// schedule that names a creator to the operator and an
+				// admin; it has no exemption for this writer yet.
+				return scheduleRefused(lib.ScheduleCodeNotAvailable, scheduleRunNotEnabledText)
+			}
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the run could not be started; the schedule may have changed, so look again")
 		}
 		return scheduleOK("a run was asked for", map[string]string{"name": u.GetName(), "runNow": token})

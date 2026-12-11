@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,10 +23,11 @@ import (
 
 // fakeScheduleStore is scheduleStore in memory, recording every write.
 type fakeScheduleStore struct {
-	mu      sync.Mutex
-	items   map[string]*unstructured.Unstructured
-	writes  []string
-	failGet bool
+	mu        sync.Mutex
+	items     map[string]*unstructured.Unstructured
+	writes    []string
+	failGet   bool
+	updateErr error
 }
 
 func newFakeScheduleStore(items ...*unstructured.Unstructured) *fakeScheduleStore {
@@ -61,6 +64,9 @@ func (s *fakeScheduleStore) Get(_ context.Context, name string) (*unstructured.U
 func (s *fakeScheduleStore) Update(_ context.Context, u *unstructured.Unstructured) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.updateErr != nil {
+		return s.updateErr
+	}
 	s.items[u.GetName()] = u.DeepCopy()
 	s.writes = append(s.writes, "update "+u.GetName())
 	return nil
@@ -381,5 +387,18 @@ func TestScheduleAsk_AnsweredOnAScheduleReplySubjectAlone(t *testing.T) {
 	})
 	if ans.Code != lib.ScheduleCodeOK {
 		t.Fatalf("own reply subject answered %+v", ans)
+	}
+}
+
+// The creator admission policy refuses the writer a run-now on a schedule
+// that names a creator; the answer says run isn't enabled yet.
+func TestScheduleAsk_ARunAdmissionRefusesSaysRunIsNotEnabled(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-run-denied", "chat-otter-0208", schedule("mine", &mine, false))
+	r.store.updateErr = apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, "mine", errors.New("denied by the creator policy"))
+	ans := r.call(t, r.pod, "run", "mine")
+	if ans.Code != lib.ScheduleCodeNotAvailable || ans.Text != scheduleRunNotEnabledText {
+		t.Fatalf("= %+v, want run not enabled", ans)
 	}
 }

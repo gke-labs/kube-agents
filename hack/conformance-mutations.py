@@ -855,6 +855,91 @@ MUTATIONS: list[Mutation] = [
         "which the Python client withholds",
     ),
     Mutation(
+        "A3-schedule-writer-takes-any-credential",
+        "a2a/gateway/schedule_writer.go",
+        ("\tcase !c.ClaimsOnly():\n", "\tcase false:\n"),
+        "test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential",
+        "take a targeted, report or child's credential as a person's own turn "
+        "-- an agent below the turn, or an unattended run, writes schedules",
+    ),
+    Mutation(
+        "A3-schedule-writer-ignores-the-pod",
+        "a2a/gateway/schedule_writer.go",
+        ("\tcase c.Pod == \"\" || c.Pod != pod:\n", "\tcase c.Pod == \"\":\n"),
+        "test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential",
+        "answer an ask whose subject names another pod than the credential's "
+        "-- a credential lifted from one pod is used from another",
+    ),
+    Mutation(
+        "A3-schedule-writer-skips-the-live-task-check",
+        "a2a/gateway/schedule_writer.go",
+        ("\tif i < 0 || rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled {\n",
+         "\tif i < 0 {\n"),
+        "test_A3_the_writer_holds_the_task_live_and_the_credential_unrevoked",
+        "accept a credential whose task has ended -- a copied credential "
+        "writes schedules long after its turn",
+    ),
+    Mutation(
+        "A3-schedule-writer-ignores-revocation",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {\n",
+         "\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil {\n"),
+        "test_A3_the_writer_holds_the_task_live_and_the_credential_unrevoked",
+        "accept a session credential the turn no longer holds -- a revoked "
+        "credential still writes",
+    ),
+    Mutation(
+        "A3-schedule-writer-answers-any-reply-subject",
+        "a2a/gateway/schedule_writer.go",
+        ("\t\t\t\tif err != nil || !lib.ValidScheduleReplySubject(m.Reply) {\n",
+         "\t\t\t\tif err != nil {\n"),
+        "test_A3_the_writer_answers_only_a_schedule_reply_subject",
+        "answer on whatever reply subject the ask names -- the broker steers "
+        "the gateway's answer onto a subject its wider grants reach",
+    ),
+    Mutation(
+        "A3-schedule-writer-creates-without-a-confirm",
+        "a2a/gateway/schedule_writer.go",
+        ("\tcase scheduleActionCreate, scheduleActionUpdate:\n\t\treturn scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, scheduleConfirmNotAvailableText)\n",
+         "\tcase scheduleActionCreate, scheduleActionUpdate:\n\t\t_ = g.scheduleStore.Update(ctx, nil)\n\t\treturn scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, scheduleConfirmNotAvailableText)\n"),
+        "test_A3_create_and_update_are_refused_and_write_nothing",
+        "write on create or update before the person's confirm exists",
+    ),
+    Mutation(
+        "A3-schedule-writer-touches-another-persons-schedule",
+        "a2a/gateway/schedule_writer.go",
+        ("\ta := u.GetAnnotations()\n\treturn requester.Backend != \"\" && requester.Subject != \"\" &&\n\t\ta[agentScheduleCreatedByBackendAnnotation] == requester.Backend &&\n\t\ta[agentScheduleCreatedBySubjectAnnotation] == requester.Subject\n",
+         "\treturn true\n"),
+        "test_A3_the_writer_acts_on_the_requesters_own_user_schedules_alone",
+        "treat every user schedule as the requester's -- one person pauses, "
+        "runs or deletes another's",
+    ),
+    Mutation(
+        "A3-schedule-writer-reads-a-creator-from-the-call",
+        "a2a/gateway/schedule_writer.go",
+        ("type scheduleArguments struct {\n\tName string `json:\"name\"`\n}\n",
+         "type scheduleArguments struct {\n\tName    string `json:\"name\"`\n\tCreator string `json:\"creator\"`\n}\n"),
+        "test_A3_the_creator_is_never_taken_from_the_call",
+        "read a creator from the call -- the agent names whose tier a run goes at",
+    ),
+    Mutation(
+        "A3-schedule-broker-relays-a-non-interactive-call",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims is None or claims.interactive is not True or claims.requester is None or not principal.pod:\n",
+         "        if claims is None or not principal.pod:\n"),
+        "test_A3_the_broker_relays_only_a_persons_own_turn",
+        "relay a call whose credential isn't a person's own turn -- the gateway "
+        "is left as the only check",
+    ),
+    Mutation(
+        "A3-schedule-gateway-may-create-schedules",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\t\t\t\tVerbs:     []string{\"update\", \"delete\"},\n",
+         "\t\t\t\tVerbs:     []string{\"update\", \"delete\", \"create\"},\n"),
+        "test_A3_the_gateway_may_update_and_delete_schedules_never_create_them",
+        "let the gateway create AgentSchedules -- a write path with no confirm",
+    ),
+    Mutation(
         "A3-other-targetless-credential-admitted",
         "agents/platform/scripts/credential_proxy.py",
         ("        if claims.target is None:\n            # The verifier admits no other targetless shape;",

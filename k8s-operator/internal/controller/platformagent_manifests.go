@@ -5546,6 +5546,9 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// One that could set the revocation switch would start the
 		// revocation process on a broker the operator did not arm for it.
 		credentialProxySessionRevocationsEnvVar,
+		// The schedule tool's switch on the broker: one that could set it
+		// would offer the tool where no run claims are minted.
+		a2aMintRunClaimsEnvVar,
 		// The revocation process's bus client reads these too: one that
 		// could set the TLS server name would point its certificate check at
 		// a name the bus does not carry, and one that could set the token
