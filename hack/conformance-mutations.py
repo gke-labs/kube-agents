@@ -5266,6 +5266,20 @@ Mutation(
         "looks for the old one",
     ),
     Mutation(
+        "C1-agent-api-door-opened-by-a-policy-without-policy-types",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n",
+         "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n"
+         "  name: platformagent-extra\n  namespace: kubeagents-system\nspec:\n  podSelector:\n"
+         "    matchLabels:\n      app: platformagent-gateway\n  ingress:\n"
+         "    - ports:\n        - port: 8643\n          protocol: TCP\n"
+         "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "add a policy over the gateway pod that leaves policyTypes out, since "
+        "it reads as egress-only at a glance -- Kubernetes treats it as "
+        "ingress, so its peerless rule opens the door to every source",
+    ),
+    Mutation(
         "C1-report-store-range-takes-in-8700",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("      ports:\n        - port: 8700\n          protocol: TCP\n",

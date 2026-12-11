@@ -1152,6 +1152,17 @@ class C1IsolationIsStructural(unittest.TestCase):
     _REPORT_STORE_PORT_NAME = "report-store"
 
     @staticmethod
+    def _isolates_ingress(policy: dict) -> bool:
+        """Whether a policy governs ingress to the pods it selects.
+
+        A policy with no policyTypes always governs ingress (Kubernetes sets
+        Ingress by default, and Egress only when it has egress rules), so a
+        policy that leaves the field out still admits through its ingress rules.
+        """
+        types = policy["spec"].get("policyTypes")
+        return not types or "Ingress" in types
+
+    @staticmethod
     def _rule_reaches(rule: dict, port: int, port_name: str) -> bool:
         """Whether an ingress rule admits TCP to `port` (or its name) at all.
 
@@ -1251,7 +1262,7 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         isolating = [
             p for p in h.objects_of_kind(documents, "NetworkPolicy")
-            if selects_gateway(p) and "Ingress" in (p["spec"].get("policyTypes") or [])
+            if selects_gateway(p) and self._isolates_ingress(p)
         ]
         self.assertTrue(isolating, "nothing isolates the gateway pod for ingress, so every pod reaches the store")
         reaching = []
@@ -1332,7 +1343,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         reaching = [
             (policy["metadata"]["name"], rule.get("from"))
             for policy in h.objects_of_kind(documents, "NetworkPolicy")
-            if selects_gateway(policy) and "Ingress" in (policy["spec"].get("policyTypes") or [])
+            if selects_gateway(policy) and self._isolates_ingress(policy)
             for rule in policy["spec"].get("ingress") or []
             if self._rule_reaches(rule, port, port_name)
         ]
