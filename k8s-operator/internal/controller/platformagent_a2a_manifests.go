@@ -7347,14 +7347,14 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 	// refuses this account a run-now on a schedule that names a creator, as
 	// it refuses everyone but the operator and an admin, so run is refused at
 	// admission until the policy gains an exemption for the writer. Rendered while the gateway mints run
-	// claims (runClaimsDecide), the only time the writer serves a call.
+	// claims and the broker can relay a call (scheduleWriterRendered).
 	if AgentSchedulesEnabled() {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups: []string{agentv1alpha1.GroupVersion.Group},
 			Resources: []string{"agentschedules"},
 			Verbs:     []string{"get", "list", "watch"},
 		})
-		if runClaimsDecide(agent).on {
+		if scheduleWriterRendered(agent) {
 			role.Rules = append(role.Rules, rbacv1.PolicyRule{
 				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
 				Resources: []string{"agentschedules"},
@@ -10711,6 +10711,17 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 	return nil
 }
 
+// scheduleWriterRendered says the schedule tool's writer can serve a call:
+// the gateway mints run claims (runClaimsDecide), and the broker runs the
+// revocation process that relays the tool's calls, which it does under the
+// session pods' cluster view (credentialProxySessionRevocationsEnabled; the
+// session-signing key is ensured and rendered whenever that view is on). The
+// gateway's AgentSchedule writes and its task-signing key follow this, so
+// neither is granted where no broker can relay a call.
+func scheduleWriterRendered(agent *agentv1alpha1.PlatformAgent) bool {
+	return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)
+}
+
 // withA2AGatewayTaskSigningKeys hands the gateway the task-signing public key
 // (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while it mints run
 // claims (runClaimsDecide): the schedule tool's writer verifies a dispatcher's
@@ -10719,7 +10730,7 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 // gateway gets nothing, renders the Deployment it had, and verifies session
 // turn credentials alone.
 func withA2AGatewayTaskSigningKeys(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment, public string) {
-	if public == "" || !runClaimsDecide(agent).on {
+	if public == "" || !scheduleWriterRendered(agent) {
 		return
 	}
 	for i := range dep.Spec.Template.Spec.Containers {

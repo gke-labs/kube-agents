@@ -35,15 +35,20 @@ func gatewayScheduleWriteVerbs(agent *agentv1alpha1.PlatformAgent) []string {
 func TestTheScheduleWriterRendersOnlyWithRunClaims(t *testing.T) {
 	runClaimsTestEnv(t, runClaimsTestOperator)
 	t.Setenv(AgentSchedulesEnvVar, "true")
+	// The gateway's writes and key need a broker that can relay a call: run
+	// claims on and the session pods' cluster view (scheduleWriterRendered).
 	for name, c := range map[string]struct {
-		agent *agentv1alpha1.PlatformAgent
-		on    bool
+		agent       *agentv1alpha1.PlatformAgent
+		clusterView string
+		claims, on  bool
 	}{
-		"off":   {runClaimsTestAgent(nil), false},
-		"false": {runClaimsTestAgent(ptr.To(false)), false},
-		"on":    {runClaimsTestAgent(ptr.To(true)), true},
+		"off":                {runClaimsTestAgent(nil), "true", false, false},
+		"false":              {runClaimsTestAgent(ptr.To(false)), "true", false, false},
+		"on":                 {runClaimsTestAgent(ptr.To(true)), "true", true, true},
+		"on, no clusterview": {runClaimsTestAgent(ptr.To(true)), "false", true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv(a2aSessionClusterViewEnvVar, c.clusterView)
 			verbs := gatewayScheduleWriteVerbs(c.agent)
 			want := []string(nil)
 			if c.on {
@@ -52,9 +57,11 @@ func TestTheScheduleWriterRendersOnlyWithRunClaims(t *testing.T) {
 			if !slices.Equal(verbs, want) {
 				t.Errorf("gateway AgentSchedule write verbs %v, want %v", verbs, want)
 			}
+			// The broker renders its revocation env only under the cluster
+			// view; within it, the switch follows run claims.
 			v, n := envValueCount(credentialProxySessionRevocationsEnv(c.agent), a2aMintRunClaimsEnvVar)
-			if c.on != (n == 1 && v == "true") || n > 1 {
-				t.Errorf("broker %s %q x%d, want on=%v", a2aMintRunClaimsEnvVar, v, n, c.on)
+			if c.claims != (n == 1 && v == "true") || n > 1 {
+				t.Errorf("broker %s %q x%d, want on=%v", a2aMintRunClaimsEnvVar, v, n, c.claims)
 			}
 			dep := buildA2AGatewayDeployment(c.agent)
 			withA2AGatewayTaskSigningKeys(c.agent, dep, "PUBKEY")
@@ -85,4 +92,35 @@ func gatewayContainer(t *testing.T, dep *appsv1.Deployment) *corev1.Container {
 	}
 	t.Fatal("no gateway container")
 	return nil
+}
+
+// A CR can't set the broker's schedule switch: mergeCredentialProxyEnv
+// reserves it, so a custom value is dropped and the operator's value, when
+// it renders one, is the one that stands.
+func TestACRCannotSetTheBrokersScheduleSwitch(t *testing.T) {
+	custom := []corev1.EnvVar{{Name: a2aMintRunClaimsEnvVar, Value: "true"}, {Name: "SOME_PLUGIN_SETTING", Value: "x"}}
+	got := mergeCredentialProxyEnv(nil, custom)
+	if _, n := envValueCount(got, a2aMintRunClaimsEnvVar); n != 0 {
+		t.Fatalf("a CR's %s survived the merge: %+v", a2aMintRunClaimsEnvVar, got)
+	}
+	if _, n := envValueCount(got, "SOME_PLUGIN_SETTING"); n != 1 {
+		t.Fatalf("an ordinary setting was dropped too: %+v", got)
+	}
+}
+
+// The exec tier, built from a broker that carries the schedule switch, drops
+// it: its calls relay through the revocation process, which an exec pod
+// doesn't run.
+func TestTheExecTierDropsTheBrokersScheduleSwitch(t *testing.T) {
+	agent, dep := brokerWithSessionCredentials(t, "UPUBLICKEY")
+	c := &dep.Spec.Template.Spec.Containers[0]
+	if _, n := envValueCount(c.Env, a2aMintRunClaimsEnvVar); n == 0 {
+		c.Env = append(c.Env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
+	}
+	exec := buildCredentialProxyExecTierDeployment(agent, dep.DeepCopy()).Spec.Template.Spec
+	for _, ec := range exec.Containers {
+		if _, n := envValueCount(ec.Env, a2aMintRunClaimsEnvVar); n != 0 {
+			t.Errorf("the exec tier's %s keeps %s", ec.Name, a2aMintRunClaimsEnvVar)
+		}
+	}
 }
