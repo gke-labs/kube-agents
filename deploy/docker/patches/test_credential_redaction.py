@@ -1046,6 +1046,38 @@ def block_task(
 '''
 
 
+UPSTREAM_MCP_CONFIG = '''\
+import os
+import sys
+import threading
+from typing import Any, Dict
+
+_mcp_stderr_log_fh: Dict[str, Any] = {}  # profile home key -> handle
+_mcp_stderr_log_lock = threading.Lock()
+
+
+def _get_mcp_stderr_log() -> Any:
+    """Shared append-mode handle for MCP subprocess stderr."""
+    from hermes_constants import get_hermes_home, hermes_home_key
+    home_key = hermes_home_key()
+    with _mcp_stderr_log_lock:
+        fh = _mcp_stderr_log_fh.get(home_key)
+        if fh is None:
+            try:
+                log_dir = get_hermes_home() / "logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                # Line-buffered so output lands promptly; errors="replace" tolerates garbled binary.
+                fh = open(log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1)
+                fh.fileno()  # confirm a real fd before committing
+            except Exception as exc:  # pragma: no cover
+                try:
+                    fh = open(os.devnull, "w", encoding="utf-8")
+                except Exception:
+                    fh = sys.stderr
+            _mcp_stderr_log_fh[home_key] = fh
+        return fh
+'''
+
 UPSTREAM_REDACT = '''\
 import logging
 
@@ -1137,6 +1169,7 @@ class ApplierTest(unittest.TestCase):
             (apply_credential_redaction.MAIN_RELATIVE, UPSTREAM_MAIN),
             (apply_credential_redaction.STATE_RELATIVE, UPSTREAM_STATE),
             (apply_credential_redaction.KANBAN_RELATIVE, UPSTREAM_KANBAN),
+            (apply_credential_redaction.MCP_CONFIG_RELATIVE, UPSTREAM_MCP_CONFIG),
         ):
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1361,6 +1394,164 @@ class ApplierTest(unittest.TestCase):
         ast.parse(patched)
         self.assertIn('\n  """Main entry point for hermes CLI."""\n  # kube-agents patch:', patched)
         self.assertIn("\n  try:\n      from agent.credential_redaction import (", patched)
+
+
+class MCPStderrApplierTest(unittest.TestCase):
+    write_tree = ApplierTest.write_tree
+    read = ApplierTest.read
+
+    def test_the_log_open_becomes_the_masked_pipe_inside_upstreams_try(self):
+        root = self.write_tree()
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            apply_credential_redaction.apply(root)
+        patched = self.read(root, apply_credential_redaction.MCP_CONFIG_RELATIVE)
+        tree = ast.parse(patched)
+        func = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_get_mcp_stderr_log"][0]
+        tries = [n for n in ast.walk(func) if isinstance(n, ast.Try)]
+        opener = tries[0]
+        body = "\n".join(ast.unparse(stmt) for stmt in opener.body)
+        self.assertIn("from agent.credential_redaction import open_masked_log", body)
+        self.assertIn("fh = _kube_agents_open_masked_log(log_dir / 'mcp-stderr.log')", body)
+        self.assertNotIn('"mcp-stderr.log", "a"', patched)
+        # Upstream's fallback is still what a failure reaches.
+        self.assertIn("os.devnull", ast.unparse(opener.handlers[0]))
+
+    def test_an_open_outside_the_function_fails_before_writing(self):
+        root = self.write_tree()
+        target = root / apply_credential_redaction.MCP_CONFIG_RELATIVE
+        moved = UPSTREAM_MCP_CONFIG.replace(
+            '                fh = open(log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1)\n',
+            '                fh = _open_log(log_dir)\n',
+        ) + (
+            "\n\ndef _open_log(log_dir):\n    if True:\n        if True:\n            if True:\n"
+            '                fh = open(log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1)\n'
+            "    return fh\n"
+        )
+        target.write_text(moved)
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as ctx:
+                apply_credential_redaction.apply(root)
+        self.assertIn("not inside _get_mcp_stderr_log", str(ctx.exception))
+        self.assertNotIn("_kube_agents_open_masked_log", target.read_text())
+
+
+def failing_redact(text: str) -> str:
+    raise RuntimeError("redactor broke")
+
+
+class MaskingLineWriterTest(unittest.TestCase):
+    def setUp(self):
+        self.sink = FakeStream()
+        self.writer = cr.MaskingLineWriter(self.sink, stub_redact)
+
+    def test_a_token_split_across_feeds_is_masked_whole(self):
+        self.writer.feed("auth " + TOKEN[:10])
+        self.assertEqual(self.sink.getvalue(), "")
+        self.writer.feed(TOKEN[10:] + " done\nnext")
+        self.assertEqual(self.sink.getvalue(), "auth ya29.A...AAAA done\n")
+        self.writer.close()
+        self.assertEqual(self.sink.getvalue(), "auth ya29.A...AAAA done\nnext")
+
+    def test_a_line_with_no_newline_is_written_in_capped_pieces(self):
+        self.writer.feed("x" * (cr.MAX_PENDING_CHARS * 2 + 5))
+        self.assertEqual(len(self.sink.getvalue()), cr.MAX_PENDING_CHARS * 2)
+        self.assertLessEqual(len(self.writer._pending), cr.MAX_PENDING_CHARS)
+
+    def test_a_private_key_block_split_over_lines_is_dropped(self):
+        body = "".join("MIIB" + "Q" * 60 + "\n" for _ in range(5))
+        self.writer.feed("key follows: -----BEGIN RSA PRIVATE KEY-----\n")
+        self.writer.feed(body[:30])
+        self.writer.feed(body[30:] + "-----END RSA PRIVATE KEY----- tail " + TOKEN + "\nafter\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertEqual(
+            out,
+            "key follows: [REDACTED PRIVATE KEY]\n tail ya29.A...AAAA\nafter\n",
+        )
+
+    def test_a_begin_with_no_end_stops_dropping_after_the_cap(self):
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("".join(f"line {i}\n" for i in range(cr.PEM_MAX_LINES + 3)))
+        out = self.sink.getvalue()
+        self.assertTrue(out.startswith("[REDACTED PRIVATE KEY]\n"))
+        self.assertNotIn(f"line {cr.PEM_MAX_LINES - 1}\n", out)
+        self.assertIn(f"line {cr.PEM_MAX_LINES}\n", out)
+
+    def test_a_whole_block_in_one_line_is_replaced(self):
+        self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
+        self.assertEqual(self.sink.getvalue(), "a [REDACTED PRIVATE KEY] b\n")
+
+
+class PumpMaskedTest(unittest.TestCase):
+    def pump(self, payload: bytes, redact=stub_redact) -> str:
+        read_fd, write_fd = os.pipe()
+        sink = io.StringIO()
+        writer = __import__("threading").Thread(target=lambda: (os.write(write_fd, payload), os.close(write_fd)))
+        writer.start()
+        cr.pump_masked(read_fd, sink, redact)
+        writer.join()
+        os.close(read_fd)
+        return sink.getvalue()
+
+    def test_masks_to_end_of_file_and_writes_the_last_partial_line(self):
+        out = self.pump(("one " + TOKEN + "\ntwo " + TOKEN).encode())
+        self.assertEqual(out, "one ya29.A...AAAA\ntwo ya29.A...AAAA")
+
+    def test_undecodable_bytes_are_replaced_not_fatal(self):
+        out = self.pump(b"bad \xff byte " + TOKEN.encode() + b"\n")
+        self.assertEqual(out, "bad � byte ya29.A...AAAA\n")
+
+    def test_a_failing_redactor_drops_with_one_line_and_keeps_draining(self):
+        # Far more than a pipe holds: the writer finishes only if the pump keeps reading.
+        payload = (TOKEN + "\n").encode() * 50000
+        with self.assertLogs(cr.__name__, "WARNING"):
+            out = self.pump(payload, failing_redact)
+        self.assertEqual(out, cr.PUMP_DROPPING_LINE)
+        self.assertNotIn("ya29", out)
+
+    def test_a_failing_sink_keeps_draining(self):
+        class BrokenSink(io.StringIO):
+            def write(self, text):
+                raise OSError("disk full")
+
+        read_fd, write_fd = os.pipe()
+        payload = b"x\n" * 200000
+        writer = __import__("threading").Thread(target=lambda: (os.write(write_fd, payload), os.close(write_fd)))
+        writer.start()
+        with self.assertLogs(cr.__name__, "WARNING"):
+            cr.pump_masked(read_fd, BrokenSink(), stub_redact)
+        writer.join(10)
+        self.assertFalse(writer.is_alive())
+        os.close(read_fd)
+
+
+class OpenMaskedLogTest(unittest.TestCase):
+    def test_a_child_writing_to_the_handle_lands_masked(self):
+        import subprocess
+
+        log = Path(tempfile.mkdtemp()) / "mcp-stderr.log"
+        log.write_text("earlier\n")
+        handle = cr.open_masked_log(log, stub_redact)
+        self.assertIsInstance(handle.fileno(), int)
+        handle.write("===== header =====\n")
+        handle.flush()
+        subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.stderr.write('child {TOKEN}\\n')"],
+            stderr=handle,
+            check=True,
+        )
+        handle.close()  # the last write end: the pump reaches end of file
+        deadline = time.monotonic() + 5
+        while "child" not in log.read_text() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(log.read_text(), "earlier\n===== header =====\nchild ya29.A...AAAA\n")
+
+    def test_a_setup_failure_warns_and_raises(self):
+        log = Path(tempfile.mkdtemp()) / "missing-dir" / "mcp-stderr.log"
+        with self.assertLogs(cr.__name__, "WARNING") as logs:
+            with self.assertRaises(OSError):
+                cr.open_masked_log(log, stub_redact)
+        self.assertIn(cr.PUMP_SETUP_FAILURE_PREFIX, logs.output[0])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,2 @@
+change: "the MCP servers' stderr log and the session store's log are written masked"
+meets: "Every install. `logs/mcp-stderr.log` (each profile's) and `logs/session_kv_server.log` took the output of the stdio MCP servers and of the session store's server as written; each line now passes through the masking `agent.log` uses, and a private key block is written as `[REDACTED PRIVATE KEY]`. Lines already in the files are not rewritten. A rollback writes the output unmasked again."

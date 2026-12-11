@@ -2336,7 +2336,14 @@ if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] && [ -f "$TARGET_DIR/scripts/session_kv_ser
     # container — reaches it over the shared pod network namespace, so nothing
     # needs it published on the pod IP. It carries chat identifiers, so the
     # narrower bind is the correct default.
-    PYTHONPATH="$TARGET_DIR/scripts" "$INSTALL_DIR/.venv/bin/python3" -m uvicorn scripts.session_kv_server:app --app-dir "$TARGET_DIR" --host 127.0.0.1 --port 8699 >"$TARGET_DIR/logs/session_kv_server.log" 2>&1 &
+    # Its output reaches the log through masked_log.py, which masks each line
+    # with the redactor agent.log uses and lives as long as the server does.
+    # The image's copy, like the other helpers above, not the data volume's.
+    # The wrapper writes nothing of the server's to its own stdout or stderr,
+    # so those stay on the container's, where a wrapper that fails to start
+    # shows up.
+    PYTHONPATH="$TARGET_DIR/scripts" "$INSTALL_DIR/.venv/bin/python3" /opt/defaults/scripts/masked_log.py "$TARGET_DIR/logs/session_kv_server.log" -- \
+        "$INSTALL_DIR/.venv/bin/python3" -m uvicorn scripts.session_kv_server:app --app-dir "$TARGET_DIR" --host 127.0.0.1 --port 8699 </dev/null &
 fi
 
 # 5.5. The default kubectl context is NOT established here. There is no `gcloud`

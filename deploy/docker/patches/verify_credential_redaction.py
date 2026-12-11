@@ -516,6 +516,35 @@ with tempfile.TemporaryDirectory() as bad_home:
     bad_env.update({"HERMES_HOME": bad_home, "KUBE_AGENTS_REDACTION_CONFIG": str(bad_file), "KUBE_AGENTS_REDACTOR_MODULE": REDACTOR_MODULE})
     bad = subprocess.run([sys.executable, "-c", "import agent.redact"], capture_output=True, text=True, env=bad_env, cwd=os.getcwd(), timeout=CHILD_TIMEOUT_SECONDS)
 check("a rule file that does not parse stops the import", bad.returncode != 0 and "KUBE_AGENTS_REDACTION_CONFIG" in bad.stderr, bad.stderr[-TAIL_CHARS:])
+
+# The patched tools/mcp_tool_config.py: an MCP server's stderr, written by a
+# real child onto the handle upstream gives it, reaches mcp-stderr.log through
+# the real redactor. The key body is split over lines, as a server prints one.
+PEM_BODY = "MIIEv" + "Qk9" * 20
+MCP_STDERR_CHILD = """
+import os, stat, subprocess, sys, time
+from pathlib import Path
+from tools.mcp_tool_config import _get_mcp_stderr_log
+from hermes_constants import get_hermes_home
+fh = _get_mcp_stderr_log()
+print("handle fifo", stat.S_ISFIFO(os.fstat(fh.fileno()).st_mode))
+token, pem = sys.argv[1], sys.argv[2]
+child = ("import sys; w = sys.stderr.write; w('server token ' + sys.argv[1] + chr(10)); "
+         "w('-----BEGIN PRIVATE KEY-----' + chr(10) + sys.argv[2] + chr(10) + sys.argv[2] + chr(10) + '-----END PRIVATE KEY-----' + chr(10)); w('server done' + chr(10))")
+subprocess.run([sys.executable, "-c", child, token, pem], stderr=fh, check=True)
+log = get_hermes_home() / "logs" / "mcp-stderr.log"
+deadline = time.monotonic() + 10
+while "server done" not in log.read_text() and time.monotonic() < deadline:
+    time.sleep(0.05)
+print("log=" + log.read_text().replace(chr(10), "|"))
+"""
+with tempfile.TemporaryDirectory() as mcp_home:
+    mcp_out = run_child(MCP_STDERR_CHILD, TOKEN, PEM_BODY, env_extra={"HERMES_HOME": mcp_home})
+mcp_log = next((line for line in mcp_out.splitlines() if line.startswith("log=")), "")
+check("the MCP stderr handle is a pipe with a real descriptor", "handle fifo True" in mcp_out, mcp_out[-TAIL_CHARS:])
+check("mcp-stderr.log got the server's output", "server token" in mcp_log and "server done" in mcp_log, mcp_log[:DETAIL_CHARS])
+check("mcp-stderr.log holds no 20+ character ya29 run", mcp_log and not leaked(mcp_log), mcp_log[:DETAIL_CHARS])
+check("mcp-stderr.log holds no line of a private key", PEM_BODY not in mcp_log and "[REDACTED PRIVATE KEY]" in mcp_log, mcp_log[:DETAIL_CHARS])
 print()
 
 if FAILURES:
