@@ -1,26 +1,27 @@
 package dispatch
 
 import (
+	"encoding/json"
 	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
-// sample finds the series of family name with the task labels, nil when
-// none.
-func sample(t *testing.T, m *Metrics, name, profile, tier, kind, end string) *dto.Metric {
+// series finds the series of family name with exactly these label values
+// among its labels, nil when none: a missing series, not a zero.
+func series(t *testing.T, m *Metrics, name string, want map[string]string) *dto.Metric {
 	t.Helper()
 	families, err := m.registry.Gather()
 	if err != nil {
 		t.Fatalf("gather: %v", err)
 	}
-	want := map[string]string{"profile": profile, "tier": tier, "kind": kind, "end": end}
 	for _, f := range families {
 		if f.GetName() != metricsNamespace+"_"+metricsSubsystem+"_"+name {
 			continue
@@ -36,6 +37,12 @@ func sample(t *testing.T, m *Metrics, name, profile, tier, kind, end string) *dt
 		}
 	}
 	return nil
+}
+
+// sample finds one series of a task-end family by its four labels.
+func sample(t *testing.T, m *Metrics, name, profile, tier, kind, end string) *dto.Metric {
+	t.Helper()
+	return series(t, m, name, map[string]string{"profile": profile, "tier": tier, "kind": kind, "end": end})
 }
 
 // endsOf reads one series of the task counter.
@@ -132,9 +139,8 @@ func TestMetricsHandlerServesTheSeries(t *testing.T) {
 	}
 }
 
-// A task its worker finishes is counted once as finished, with a duration:
-// the worker's final renewal carries no state, so the end says only that it
-// ended.
+// A task its worker finishes is counted once as finished, with a duration,
+// and the state its final renewal names is counted apart as the worker's word.
 func TestAFinishedTaskIsCountedOnce(t *testing.T) {
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
@@ -281,29 +287,10 @@ func TestTheCounterSeriesStartAtZero(t *testing.T) {
 	}
 }
 
-// workerStatesOf reads one series of the worker-state counter.
+// workerStatesOf reads one series of the worker-state counter, 0 when none.
 func workerStatesOf(t *testing.T, m *Metrics, profile, tier, kind, state string) float64 {
 	t.Helper()
-	families, err := m.registry.Gather()
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
-	want := map[string]string{"profile": profile, "tier": tier, "kind": kind, "worker_state": state}
-	for _, f := range families {
-		if f.GetName() != metricsNamespace+"_"+metricsSubsystem+"_"+workerStatesName {
-			continue
-		}
-	metric:
-		for _, s := range f.GetMetric() {
-			for _, l := range s.GetLabel() {
-				if want[l.GetName()] != l.GetValue() {
-					continue metric
-				}
-			}
-			return s.GetCounter().GetValue()
-		}
-	}
-	return 0
+	return workerStateSample(t, m, profile, tier, kind, state).GetCounter().GetValue()
 }
 
 // The worker-state label takes the terminal states a worker publishes; any
@@ -342,24 +329,51 @@ func TestOnlyAFinishedTaskCountsAWorkerState(t *testing.T) {
 // none: unlike workerStatesOf it tells a missing series from a zero.
 func workerStateSample(t *testing.T, m *Metrics, profile, tier, kind, state string) *dto.Metric {
 	t.Helper()
-	families, err := m.registry.Gather()
+	return series(t, m, workerStatesName, map[string]string{"profile": profile, "tier": tier, "kind": kind, "worker_state": state})
+}
+
+// A worker's state text is bounded where the dispatcher reads it: a
+// terminal state stays, none stays none, and any other text, however long,
+// becomes the word other before a log, the holding or the released map sees it.
+func TestAWorkersStateTextIsBoundedToItsLabel(t *testing.T) {
+	long := lib.TaskState(strings.Repeat("x", 100*1024))
+	for in, want := range map[lib.TaskState]lib.TaskState{
+		lib.StateCompleted: lib.StateCompleted,
+		lib.StateFailed:    lib.StateFailed,
+		"":                 "",
+		lib.StateWorking:   lib.TaskState(metricsLabelOther),
+		long:               lib.TaskState(metricsLabelOther),
+	} {
+		if got := workerStateOf(in); got != want {
+			t.Errorf("workerStateOf(%.20q) = %q, want %q", in, got, want)
+		}
+	}
+	// Through onRenewal: an orphan final with long text is remembered as other.
+	b := newBus(t, "tse-0")
+	ti := oneProfile("tse", 2, "tse-0")
+	d, err := New(testConfig(), b.connect("dispatcher"), ti.src, ti.pool, &fakeVerifier{}, quietLog())
 	if err != nil {
-		t.Fatalf("gather: %v", err)
+		t.Fatal(err)
 	}
-	want := map[string]string{"profile": profile, "tier": tier, "kind": kind, "worker_state": state}
-	for _, f := range families {
-		if f.GetName() != metricsNamespace+"_"+metricsSubsystem+"_"+workerStatesName {
-			continue
-		}
-	metric:
-		for _, s := range f.GetMetric() {
-			for _, l := range s.GetLabel() {
-				if want[l.GetName()] != l.GetValue() {
-					continue metric
-				}
-			}
-			return s
-		}
+	key := lib.ProfileLeaseKey("tse", "read", "tse-0", "task-1")
+	now := time.Now()
+	rec, _ := json.Marshal(lib.LeaseRecord{TaskID: "task-1", Pod: "tse-0", Kind: lib.SubmitKindTop,
+		ConfirmedAt: now, RenewedAt: now, ExpiresAt: now.Add(time.Hour)})
+	if _, err := b.js.Publish(b.ctx, "$KV."+lib.ProfileLeaseBucket+"."+key, rec); err != nil {
+		t.Fatal(err)
 	}
-	return nil
+	data, _ := json.Marshal(lib.LeaseRenewal{TaskID: "task-1", Final: true, State: long})
+	d.onRenewal(&nats.Msg{Subject: lib.DispatchLeaseSubject("tse", "read", "tse-0"), Data: data})
+	waitFor(t, 10*time.Second, "the final remembered", func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		_, ok := d.released[key]
+		return ok
+	})
+	d.mu.Lock()
+	got := d.released[key].state
+	d.mu.Unlock()
+	if got != lib.TaskState(metricsLabelOther) {
+		t.Errorf("released state %.20q (%d bytes), want other", got, len(got))
+	}
 }

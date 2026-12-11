@@ -2148,6 +2148,10 @@ func (d *Dispatcher) onRenewal(msg *nats.Msg) {
 		}
 		return
 	}
+	// The state is the worker's text: bounded to its label here, once, so
+	// what the log, the holding and the released map carry is never more
+	// than a word (workerStateOf).
+	r.State = workerStateOf(r.State)
 	d.mu.Lock()
 	h := d.heldOnLocked(profile, tier, pod, r.TaskID)
 	elsewhere := h == nil && d.heldAnywhereLocked(profile, tier, r.TaskID)

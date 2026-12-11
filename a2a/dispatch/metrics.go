@@ -157,6 +157,18 @@ func (m *Metrics) seed(profile, tier, kind string) {
 	}
 }
 
+// workerStateOf bounds a worker's stated state to the label's closed list:
+// a terminal state as itself, any other text as other, none as none. The
+// dispatcher applies it where it reads the renewal, so a worker's text never
+// reaches a log line or a map unbounded.
+func workerStateOf(state lib.TaskState) lib.TaskState {
+	switch {
+	case state == "", state.Terminal():
+		return state
+	}
+	return lib.TaskState(metricsLabelOther)
+}
+
 // workerStated counts the state a finished task's worker named. A state
 // outside the closed list counts as other, none as unstated.
 func (m *Metrics) workerStated(profile, tier, kind string, state lib.TaskState) {
