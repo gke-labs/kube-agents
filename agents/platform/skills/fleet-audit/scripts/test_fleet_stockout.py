@@ -3617,7 +3617,13 @@ class CollectClusterTest(unittest.TestCase):
         self.assertEqual(candidate["object"], "NodePool/gpu")
         self.assertEqual(candidate["severity"], "major")
         self.assertIn("80% zonal capacity skew", candidate["excerpt"])
-        self.assertIn(fs.GPU_ZONAL_CAPACITY_SKEW, {c["check"] for c in entry["commands"]})
+        skew_cmd_rec = next(c for c in entry["commands"] if c["check"] == fs.GPU_ZONAL_CAPACITY_SKEW)
+        self.assertIn("node-pools", skew_cmd_rec["command"])
+        self.assertIn("'/api/v1/nodes?limit=100'", skew_cmd_rec["command"])
+        self.assertEqual(
+            skew_cmd_rec["command"],
+            audit_report.validate_check_command(skew_cmd_rec["command"], "clusters[0]", fs.GPU_ZONAL_CAPACITY_SKEW),
+        )
 
         ap_entry = self.run_with(cluster={**self.CLUSTER, "autopilot": True})
         ap_declared = {e["check"]: e["reason"] for e in ap_entry.get("checks_not_applicable") or []}
@@ -10461,6 +10467,16 @@ class GpuZonalCapacitySkewTest(unittest.TestCase):
         self.assertIn("g4-standard-48, 1 x nvidia-rtx-pro-6000", hit["excerpt"])
         self.assertIn("66.7% zonal capacity skew", hit["excerpt"])
 
+        for machine_type, expected_accel in (
+            ("g4-standard-6", ("nvidia-rtx-pro-6000", 1)),
+            ("g4-standard-24", ("nvidia-rtx-pro-6000", 1)),
+            ("g4-standard-48", ("nvidia-rtx-pro-6000", 1)),
+            ("a4-highgpu-8g", ("nvidia-b200", 8)),
+        ):
+            with self.subTest(machine_type=machine_type):
+                fixed_pool = self.hand_written_gpu_pool(machine_type=machine_type, omit_accelerators=True)
+                self.assertEqual(fs._dr_pool_accelerators(fixed_pool), [expected_accel])
+
     def test_non_production_and_opted_out_pools_are_excluded(self):
         nodes = self.hand_written_nodes("gpu-pool-staging", {"us-central1-a": 6, "us-central1-b": 1})
         staging_pool = self.hand_written_gpu_pool(name="gpu-pool-staging")
@@ -10488,6 +10504,9 @@ class GpuZonalCapacitySkewTest(unittest.TestCase):
         section = sop.split(f"(`{fs.GPU_ZONAL_CAPACITY_SKEW}`)")[1].split("\n### ")[0]
         self.assertIn(f'"{fs.IMPACT[fs.GPU_ZONAL_CAPACITY_SKEW]}"', section)
         self.assertIn(audit_report.CHECK_PHRASES[fs.GPU_ZONAL_CAPACITY_SKEW].format(object="<name>"), section)
+        self.assertIn("location.locationPolicy: ANY", section)
+        self.assertIn("whenUnsatisfiable: ScheduleAnyway", section)
+        self.assertNotIn("locationPolicy: Balanced", section)
 
 
 if __name__ == "__main__":

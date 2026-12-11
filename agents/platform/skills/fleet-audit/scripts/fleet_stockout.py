@@ -540,6 +540,7 @@ TPU_CC_EXCERPT_PREFIX = "nodePoolAutoCreation is enabled with TPU priority "
 # §3.18: multi-zone GPU node pool on a Standard cluster with uneven live node
 # counts across its configured zones.
 GPU_ZONAL_CAPACITY_SKEW = "gpu-zonal-capacity-skew"
+NODES_KIND = "nodes"
 ZONE_LABEL = "topology.kubernetes.io/zone"
 LEGACY_ZONE_LABEL = "failure-domain.beta.kubernetes.io/zone"
 GPU_ZONAL_SKEW_MIN_ZONES = 2
@@ -1203,15 +1204,16 @@ DR_IMPLIED_ACCELERATORS = {
     "a3-highgpu-8g": ("nvidia-h100-80gb", 8),
     "a3-megagpu-8g": ("nvidia-h100-mega-80gb", 8),
     "a3-ultragpu-8g": ("nvidia-h200-141gb", 8),
-}
-GPU_IMPLIED_ACCELERATORS = {
-    **DR_IMPLIED_ACCELERATORS,
+    "g4-standard-6": ("nvidia-rtx-pro-6000", 1),
+    "g4-standard-12": ("nvidia-rtx-pro-6000", 1),
+    "g4-standard-24": ("nvidia-rtx-pro-6000", 1),
     "g4-standard-48": ("nvidia-rtx-pro-6000", 1),
     "g4-standard-96": ("nvidia-rtx-pro-6000", 2),
     "g4-standard-192": ("nvidia-rtx-pro-6000", 4),
     "g4-standard-384": ("nvidia-rtx-pro-6000", 8),
     "a4-highgpu-8g": ("nvidia-b200", 8),
 }
+GPU_IMPLIED_ACCELERATORS = DR_IMPLIED_ACCELERATORS
 DR_CUSTOM_TYPE_MARKER = "custom-"
 DR_CUSTOM_SUBSTRING_MARKER = "-custom-"
 # See `fleet_waste.AUDITABLE_STATUSES` for the reasoning, which applies
@@ -6197,8 +6199,22 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             # One sentence for the cluster, whatever the number of pools.
             limitations.append(GPU_POOL_PODS_UNREAD_LIMITATION)
         # §3.18. Evaluated from the existing node pools list and Node dump with
-        # no extra cluster or cloud reads.
-        commands[GPU_ZONAL_CAPACITY_SKEW] = pools_record
+        # no extra cluster or cloud reads. Its command and digest combine both
+        # reads so `adopt_collector_evidence` records the node pool listing and
+        # the paged Node read together and precheck detects live Node shifts.
+        nodes_read_command = paged_command_text((NODES_KIND,), kubeconfig=kubeconfig)
+        skew_command = f"{pools_record['command']}{CHAIN_SEPARATOR}{nodes_read_command}"
+        skew_digest_payload = f"{pools_record['output_sha256']}\n{dump_record['output_sha256']}"
+        commands[GPU_ZONAL_CAPACITY_SKEW] = _record(
+            skew_command,
+            Run(
+                pools_result.argv,
+                0,
+                skew_digest_payload,
+                "",
+                pools_record["duration_s"] + dump_record["duration_s"],
+            ),
+        )
         zone_counts_by_pool = live_pool_zone_counts([i for i in items if i.get("kind") == "Node"])
         for pool in node_pools:
             pool_name = str(pool.get("name") or "")

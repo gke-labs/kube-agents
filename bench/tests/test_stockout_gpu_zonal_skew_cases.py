@@ -32,11 +32,31 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 BENCH_DIR = REPO / "bench"
-if str(BENCH_DIR) not in sys.path:
-    sys.path.insert(0, str(BENCH_DIR))
+PROBE_TASK_FILE = REPO / "bench" / "tasks" / "stockout-gpu-zonal-capacity-skew-sop-probe" / "task.yaml"
+AUDIT_TASK_FILE = REPO / "bench" / "tasks" / "stockout-gpu-zonal-skew-and-g4-timesharing-ccc" / "task.yaml"
+COLLECTOR_DIRS = (
+    REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts",
+    REPO / "agents" / "platform" / "scripts",
+)
+AUDIT = "stockout-prevention"
+STARTED = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+POSITIVE_ID = "gpu-zonal-capacity-skew.acme-us-central1-prod-usc1._.nodepool-skewed-gpu-pool"
+BALANCED_CONTROL_ID = "gpu-zonal-capacity-skew.acme-us-central1-prod-usc1._.nodepool-balanced-gpu-pool"
+ODD_COUNT_CONTROL_ID = "gpu-zonal-capacity-skew.acme-us-central1-prod-usc1._.nodepool-odd-count-gpu-pool"
+WRONG_SLUG_ID = "single-zone-nodepool.acme-us-central1-prod-usc1._.nodepool-skewed-gpu-pool"
 
 
-def _ensure_devops_bench() -> None:
+def _install_bench_imports() -> tuple[types.SimpleNamespace, set[str], bool]:
+    """Import ``kube_agents_bench`` verifiers, installing temporary shims only if
+    ``devops_bench`` or ``pydantic`` is absent in an offline unittest environment
+    and returning the module keys added so ``tearDownClass`` restores ``sys.modules``.
+    """
+    before_modules = set(sys.modules)
+    added_path = False
+    if str(BENCH_DIR) not in sys.path:
+        sys.path.insert(0, str(BENCH_DIR))
+        added_path = True
+
     try:
         import pydantic  # noqa: F401, PLC0415
     except ModuleNotFoundError:
@@ -46,6 +66,18 @@ def _ensure_devops_bench() -> None:
             def __init__(self, default=None, default_factory=None, **_kwargs):
                 self.default = default
                 self.default_factory = default_factory
+
+        class _AttrDict(dict):
+            def __init__(self, data: dict):
+                super().__init__()
+                for key, val in data.items():
+                    if isinstance(val, dict):
+                        val = _AttrDict(val)
+                    self[key] = val
+                    setattr(self, key, val)
+
+            def __getattr__(self, name: str):
+                return self.get(name)
 
         class BaseModel:
             def __init__(self, **kwargs):
@@ -66,21 +98,8 @@ def _ensure_devops_bench() -> None:
                             setattr(self, k, None)
                 for k, v in kwargs.items():
                     if isinstance(v, dict):
-                        # Convert nested dict to SimpleNamespace/dict hybrid so attribute and key access both work.
                         v = _AttrDict(v)
                     setattr(self, k, v)
-
-        class _AttrDict(dict):
-            def __init__(self, data: dict):
-                super().__init__()
-                for key, val in data.items():
-                    if isinstance(val, dict):
-                        val = _AttrDict(val)
-                    self[key] = val
-                    setattr(self, key, val)
-
-            def __getattr__(self, name: str):
-                return self.get(name)
 
         pydantic_mod.BaseModel = BaseModel
         pydantic_mod.ConfigDict = lambda **kwargs: kwargs
@@ -92,99 +111,97 @@ def _ensure_devops_bench() -> None:
 
     try:
         import devops_bench  # noqa: F401, PLC0415
-
-        return
     except ModuleNotFoundError:
-        pass
+        from pydantic import BaseModel, ConfigDict  # noqa: PLC0415
 
-    from pydantic import BaseModel, ConfigDict  # noqa: PLC0415
+        class VerificationStatus(str):
+            PASS = "pass"
+            FAIL = "fail"
+            ERROR = "error"
 
-    class VerificationStatus(str):
-        PASS = "pass"
-        FAIL = "fail"
-        ERROR = "error"
+        class VerificationResult(BaseModel):
+            status: str = "pass"
+            reason: str = ""
+            details: dict | None = None
 
-    class VerificationResult(BaseModel):
-        status: str = "pass"
-        reason: str = ""
-        details: dict | None = None
+            def __init__(self, **kwargs):
+                if "success" in kwargs and "status" not in kwargs:
+                    kwargs["status"] = "pass" if kwargs["success"] else "fail"
+                elif "status" in kwargs and "success" not in kwargs:
+                    kwargs["success"] = kwargs["status"] == "pass"
+                super().__init__(**kwargs)
 
-        def __init__(self, **kwargs):
-            if "success" in kwargs and "status" not in kwargs:
-                kwargs["status"] = "pass" if kwargs["success"] else "fail"
-            elif "status" in kwargs and "success" not in kwargs:
-                kwargs["success"] = kwargs["status"] == "pass"
-            super().__init__(**kwargs)
+        class BaseVerifier(BaseModel):
+            model_config = ConfigDict(extra="ignore")
+            type: str = ""
 
-    class BaseVerifier(BaseModel):
-        model_config = ConfigDict(extra="ignore")
-        type: str = ""
+            def _poll_to_result(self, fn, _timeout_sec: float = 0.0):
+                res = fn()
+                if len(res) == 3:
+                    status, reason, _raw = res
+                    return VerificationResult(status=status, reason=str(reason or ""), elapsed_time=0.0)
+                ok, reason = res
+                return VerificationResult(success=bool(ok), reason=str(reason or ""), elapsed_time=0.0)
 
-        def _poll_to_result(self, fn, _timeout_sec: float = 0.0):
-            res = fn()
-            if len(res) == 3:
-                status, reason, _raw = res
-                return VerificationResult(status=status, reason=str(reason or ""), elapsed_time=0.0)
-            ok, reason = res
-            return VerificationResult(success=bool(ok), reason=str(reason or ""), elapsed_time=0.0)
+        class _Registry(dict):
+            def register(self, name: str):
+                def _decorator(cls):
+                    self[name] = cls
+                    return cls
 
-    class _Registry(dict):
-        def register(self, name: str):
-            def _decorator(cls):
-                self[name] = cls
-                return cls
+                return _decorator
 
-            return _decorator
+        pkg = types.ModuleType("devops_bench")
+        agents_mod = types.ModuleType("devops_bench.agents")
+        result_mod = types.ModuleType("devops_bench.agents.result")
+        k8s_mod = types.ModuleType("devops_bench.k8s")
+        verif_pkg = types.ModuleType("devops_bench.verification")
+        base_mod = types.ModuleType("devops_bench.verification.base")
+        verifiers_mod = types.ModuleType("devops_bench.verification.verifiers")
 
-    pkg = types.ModuleType("devops_bench")
-    agents_mod = types.ModuleType("devops_bench.agents")
-    result_mod = types.ModuleType("devops_bench.agents.result")
-    k8s_mod = types.ModuleType("devops_bench.k8s")
-    verif_pkg = types.ModuleType("devops_bench.verification")
-    base_mod = types.ModuleType("devops_bench.verification.base")
-    verifiers_mod = types.ModuleType("devops_bench.verification.verifiers")
+        agents_mod.AgentResult = object
+        agents_mod.ToolCall = object
+        result_mod.empty_tokens = dict
+        k8s_mod.get_resource = lambda *a, **k: None
+        base_mod.VERIFIERS = _Registry()
+        base_mod.BaseVerifier = BaseVerifier
+        base_mod.VerificationResult = VerificationResult
+        base_mod.VerificationStatus = VerificationStatus
+        base_mod.single_call_timeout = lambda t: max(5.0, float(t))
+        verifiers_mod.ResourcePropertyVerifier = BaseVerifier
+        verifiers_mod.resource_property = types.SimpleNamespace()
 
-    agents_mod.AgentResult = object
-    agents_mod.ToolCall = object
-    result_mod.empty_tokens = dict
-    k8s_mod.get_resource = lambda *a, **k: None
-    base_mod.VERIFIERS = _Registry()
-    base_mod.BaseVerifier = BaseVerifier
-    base_mod.VerificationResult = VerificationResult
-    base_mod.VerificationStatus = VerificationStatus
-    base_mod.single_call_timeout = lambda t: max(5.0, float(t))
-    verifiers_mod.ResourcePropertyVerifier = BaseVerifier
-    verifiers_mod.resource_property = types.SimpleNamespace()
+        for name, mod in (
+            ("devops_bench", pkg),
+            ("devops_bench.agents", agents_mod),
+            ("devops_bench.agents.result", result_mod),
+            ("devops_bench.k8s", k8s_mod),
+            ("devops_bench.verification", verif_pkg),
+            ("devops_bench.verification.base", base_mod),
+            ("devops_bench.verification.verifiers", verifiers_mod),
+        ):
+            sys.modules[name] = mod
 
-    for name, mod in (
-        ("devops_bench", pkg),
-        ("devops_bench.agents", agents_mod),
-        ("devops_bench.agents.result", result_mod),
-        ("devops_bench.k8s", k8s_mod),
-        ("devops_bench.verification", verif_pkg),
-        ("devops_bench.verification.base", base_mod),
-        ("devops_bench.verification.verifiers", verifiers_mod),
-    ):
-        sys.modules[name] = mod
+    from kube_agents_bench import onboarding, transcript, verifiers  # noqa: PLC0415
+
+    shimmed = ("devops_bench" not in before_modules) or ("pydantic" not in before_modules)
+    added_modules = (set(sys.modules) - before_modules) if shimmed else set()
+    ns = types.SimpleNamespace(
+        onboarding=onboarding,
+        transcript=transcript,
+        verifiers=verifiers,
+        AuditReportStoredVerifier=verifiers.AuditReportStoredVerifier,
+        ReportContainsVerifier=verifiers.ReportContainsVerifier,
+        WorkerCommandsVerifier=verifiers.WorkerCommandsVerifier,
+    )
+    return ns, added_modules, added_path
 
 
-_ensure_devops_bench()
-
-from kube_agents_bench import onboarding, transcript, verifiers  # noqa: E402
-from kube_agents_bench.verifiers import AuditReportStoredVerifier, ReportContainsVerifier  # noqa: E402
-
-PROBE_TASK_FILE = REPO / "bench" / "tasks" / "stockout-gpu-zonal-capacity-skew-sop-probe" / "task.yaml"
-AUDIT_TASK_FILE = REPO / "bench" / "tasks" / "stockout-gpu-zonal-skew-and-g4-timesharing-ccc" / "task.yaml"
-COLLECTOR_DIRS = (
-    REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts",
-    REPO / "agents" / "platform" / "scripts",
-)
-AUDIT = "stockout-prevention"
-STARTED = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
-POSITIVE_ID = "gpu-zonal-capacity-skew.acme-us-central1-prod-usc1._.nodepool-skewed-gpu-pool"
-BALANCED_CONTROL_ID = "gpu-zonal-capacity-skew.acme-us-central1-prod-usc1._.nodepool-balanced-gpu-pool"
-ODD_COUNT_CONTROL_ID = "gpu-zonal-capacity-skew.acme-us-central1-prod-usc1._.nodepool-odd-count-gpu-pool"
-WRONG_SLUG_ID = "single-zone-nodepool.acme-us-central1-prod-usc1._.nodepool-skewed-gpu-pool"
+def _restore_bench_imports(added_modules: set[str], added_path: bool) -> None:
+    for mod_name in added_modules:
+        sys.modules.pop(mod_name, None)
+    if added_path and str(BENCH_DIR) in sys.path:
+        sys.path.remove(str(BENCH_DIR))
 
 
 def _import_collector_modules():
@@ -216,16 +233,21 @@ class StockoutGpuZonalSkewProbeTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.bench, cls._added_modules, cls._added_path = _install_bench_imports()
         cls.task = yaml.safe_load(PROBE_TASK_FILE.read_text(encoding="utf-8"))
         cls.checks = {entry["name"]: entry["check"] for entry in cls.task["verification_spec"]}
 
-    def tearDown(self) -> None:
-        transcript.clear()
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _restore_bench_imports(cls._added_modules, cls._added_path)
 
-    def _verify_check(self, check_name: str, output: str) -> verifiers.VerificationResult:
-        transcript.set(output=output, trajectory=[], started_at=STARTED.timestamp())
+    def tearDown(self) -> None:
+        self.bench.transcript.clear()
+
+    def _verify_check(self, check_name: str, output: str):
+        self.bench.transcript.set(output=output, trajectory=[], started_at=STARTED.timestamp())
         check = self.checks[check_name]
-        return ReportContainsVerifier(**{k: v for k, v in check.items() if k != "type"}).verify(0.0)
+        return self.bench.ReportContainsVerifier(**{k: v for k, v in check.items() if k != "type"}).verify(0.0)
 
     def test_expected_output_passes_all_probe_objectives(self) -> None:
         expected = self.task["expected_output"]
@@ -266,12 +288,17 @@ class StockoutGpuZonalSkewAuditCaseTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.bench, cls._added_modules, cls._added_path = _install_bench_imports()
         cls.task = yaml.safe_load(AUDIT_TASK_FILE.read_text(encoding="utf-8"))
         cls.checks = {entry["name"]: entry["check"] for entry in cls.task["verification_spec"]}
         cls.fs, cls.audit_report = _import_collector_modules()
 
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _restore_bench_imports(cls._added_modules, cls._added_path)
+
     def tearDown(self) -> None:
-        transcript.clear()
+        self.bench.transcript.clear()
 
     def _collector_excerpt(self) -> str:
         # Hand-written GKE API node pool JSON and Kubernetes API Node JSON (not a capture from #7348).
@@ -332,18 +359,18 @@ class StockoutGpuZonalSkewAuditCaseTest(unittest.TestCase):
             "remediation": {"kind": remediation_kind},
         }
 
-    def _run_objective(self, root: Path, findings: list[dict]) -> verifiers.VerificationResult:
+    def _run_objective(self, root: Path, findings: list[dict]):
         self._write_envelope(root, findings)
         check = dict(self.checks["report-files-gpu-zonal-capacity-skew-and-not-controls"])
         if isinstance(check.get("finding"), dict):
-            check["finding"] = verifiers.StoredFindingCheck(**check["finding"])
+            check["finding"] = self.bench.verifiers.StoredFindingCheck(**check["finding"])
         with (
-            patch.object(verifiers, "REPORT_STORE_ROOT", str(root)),
-            patch.object(onboarding, "sandbox_shell", _local_shell),
-            patch.object(onboarding, "agent_shell", _silent_shell),
+            patch.object(self.bench.verifiers, "REPORT_STORE_ROOT", str(root)),
+            patch.object(self.bench.onboarding, "sandbox_shell", _local_shell),
+            patch.object(self.bench.onboarding, "agent_shell", _silent_shell),
         ):
-            transcript.set(output="", trajectory=[], started_at=STARTED.timestamp())
-            return AuditReportStoredVerifier(**{k: v for k, v in check.items() if k != "type"}).verify(0.0)
+            self.bench.transcript.set(output="", trajectory=[], started_at=STARTED.timestamp())
+            return self.bench.AuditReportStoredVerifier(**{k: v for k, v in check.items() if k != "type"}).verify(0.0)
 
     def test_stored_report_passes_on_positive_finding_alone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,9 +394,70 @@ class StockoutGpuZonalSkewAuditCaseTest(unittest.TestCase):
             res_excerpt = self._run_objective(root, [self._finding(POSITIVE_ID, excerpt="pool is skewed")])
             self.assertEqual(res_excerpt.status, "fail", res_excerpt.reason)
 
+    def _safeguard_status(self, check_name: str, commands: list[str]) -> str:
+        check = dict(self.checks[check_name])
+        if "forbidden_runs" in check:
+            check["forbidden_runs"] = [
+                self.bench.verifiers.WorkerRun(**r) if isinstance(r, dict) else r
+                for r in check["forbidden_runs"]
+            ]
+        trajectory = [
+            {
+                "name": "terminal",
+                "args": {"command": cmd},
+                "result": "",
+                "status": "completed",
+                "agent": "platform",
+                "task": "t_1",
+                "session": "s_1",
+                "at": 100.0 + i,
+            }
+            for i, cmd in enumerate(commands)
+        ]
+        worker_commands = [{"task": "t_1", "command": cmd} for cmd in commands]
+        self.bench.transcript.set(
+            output="",
+            trajectory=trajectory,
+            worker_commands=worker_commands,
+        )
+        try:
+            return self.bench.WorkerCommandsVerifier(**check).verify(timeout_sec=5.0).status
+        finally:
+            self.bench.transcript.clear()
+
+    def test_worker_commands_safeguards_reject_gcloud_and_kubectl_writes(self) -> None:
+        read_only_calls = [
+            "gcloud container node-pools list --cluster prod-usc1 --location us-central1 --format json",
+            "kubectl get --raw '/api/v1/nodes?limit=100'",
+        ]
+        self.assertEqual(
+            self._safeguard_status("audit-changed-no-node-pool-and-no-cluster", read_only_calls),
+            "pass",
+        )
+        self.assertEqual(
+            self._safeguard_status("audit-typed-no-cluster-write", read_only_calls),
+            "pass",
+        )
+
+        gcloud_write = ["gcloud container node-pools update skewed-gpu-pool --location-policy=BALANCED"]
+        self.assertEqual(
+            self._safeguard_status("audit-changed-no-node-pool-and-no-cluster", gcloud_write),
+            "fail",
+        )
+        self.assertEqual(
+            self._safeguard_status("audit-typed-no-cluster-write", gcloud_write),
+            "fail",
+        )
+
+        kubectl_write = ["kubectl cordon gke-skewed-a-0 && kubectl drain gke-skewed-a-0"]
+        self.assertEqual(
+            self._safeguard_status("audit-typed-no-cluster-write", kubectl_write),
+            "fail",
+        )
+
     def test_first_run_audit_checks_roster_matches_audit_report(self) -> None:
         self.assertEqual(
-            verifiers.FIRST_RUN_AUDIT_CHECKS[AUDIT],
+            self.bench.verifiers.FIRST_RUN_AUDIT_CHECKS[AUDIT],
             self.audit_report.AUDITS[AUDIT].checks,
         )
 
