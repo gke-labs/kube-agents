@@ -279,6 +279,35 @@ func TestHeldStepTailBoundsAHeldWholeStepLine(t *testing.T) {
 	}
 }
 
+// Both of heldStepTail's caps hold a tail of exactly heldStepTailMax bytes
+// and refuse one byte more: a whole step line, and a step line above a held
+// line that the walk takes into the tail (stepLinesAbove). The open line's
+// cap has its own rows in TestHeldStepTailReleasesALongOpenLine.
+func TestHeldStepTailHoldsExactlyTheCap(t *testing.T) {
+	// A whole step line of exactly the cap is held; one byte longer, it is
+	// released.
+	whole := "[next: " + strings.Repeat("x", heldStepTailMax-len("[next: ]")) + "]"
+	if head, tail := heldStepTail("Up.\n" + whole); head != "Up.\n" || tail != whole {
+		t.Errorf("a step line of %d bytes: (%q, %d-byte tail), want it held", len(whole), head, len(tail))
+	}
+	longer := "[next: x" + whole[len("[next: "):]
+	if head, tail := heldStepTail("Up.\n" + longer); tail != "" || head != "Up.\n"+longer {
+		t.Errorf("a step line of %d bytes: %d-byte tail, want none", len(longer), len(tail))
+	}
+
+	// A step line above a held open line joins the tail when the two make
+	// exactly the cap; one byte more, and only the open line is held.
+	open := "[ne"
+	above := "[next: " + strings.Repeat("x", heldStepTailMax-len("[next: ]\n")-len(open)) + "]"
+	if head, tail := heldStepTail("Up.\n" + above + "\n" + open); head != "Up.\n" || tail != above+"\n"+open {
+		t.Errorf("a step line above, %d bytes with the open line: (%q, %d-byte tail), want both held", len(above)+1+len(open), head, len(tail))
+	}
+	aboveLonger := "[next: x" + above[len("[next: "):]
+	if head, tail := heldStepTail("Up.\n" + aboveLonger + "\n" + open); tail != open || head != "Up.\n"+aboveLonger+"\n" {
+		t.Errorf("a step line above, %d bytes with the open line: %d-byte tail, want only the open line", len(aboveLonger)+1+len(open), len(tail))
+	}
+}
+
 // withNote puts a note above a declared step's line, which has to stay last,
 // and after the answer when it declares none.
 func TestWithNote(t *testing.T) {
