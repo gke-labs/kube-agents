@@ -23,9 +23,11 @@ Reported:
 - lost requests: replay lines whose analysis was dropped or failed, so they
   carry no hashes and join no conversation. They are counted, served or not;
   a conversation that lost a request not served may show its first miss late.
-- not served by case: lines whose case REPLAY_SERVE_CASES leaves out (miss role
-  `case_not_served`) went live by design, so they are counted apart and left
-  out of every rate and first-miss table above.
+- not served by case: a conversation whose every line REPLAY_SERVE_CASES sent
+  live (miss role `case_not_served`, an unlisted case) went live by design, so
+  it is counted apart and left out of every rate and first-miss table above. A
+  conversation that mixes listed and unlisted lines (a listed case's request
+  that went out untagged) stays in, and that line can be its first miss.
 
 Usage: python3 analyze_replay.py LOG [LOG ...] [--verdicts VERDICTS.json] [--top N] [--json]
 VERDICTS.json maps a build ID to "pass" or "fail".
@@ -219,9 +221,15 @@ def outside_serve_cases(line: Line) -> bool:
 
 def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top: int = DEFAULT_TOP) -> Dict[str, Any]:
     lost_lines = [line for line in lines if line.lost]
-    not_served_by_case = [line for line in lines if not line.lost and outside_serve_cases(line)]
-    lines = [line for line in lines if not line.lost and not outside_serve_cases(line)]
-    convs = conversations(lines)
+    # A conversation every line of which REPLAY_SERVE_CASES sent live (an
+    # unlisted case) is counted apart. One that mixes listed and unlisted lines
+    # (a listed case's request that went out untagged) stays, and its
+    # case_not_served line can be its first miss.
+    unlisted, convs = [], []
+    for conv in conversations([line for line in lines if not line.lost]):
+        (unlisted if all(outside_serve_cases(line) for line in conv.lines) else convs).append(conv)
+    not_served_by_case = [line for conv in unlisted for line in conv.lines]
+    lines = [line for conv in convs for line in conv.lines]
     total = sum(line.prompt_tokens for line in lines)
     served = sum(line.prompt_tokens for line in lines if line.served)
     via_slots = sum(line.prompt_tokens for line in lines if line.served and line.served_via == F.VIA_ANSWER_SLOTS)

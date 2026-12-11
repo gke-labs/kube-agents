@@ -138,6 +138,18 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(report["served_token_percent"], 30.0)
         self.assertNotIn("case_not_served", report["first_miss_tokens_lost_by_role"])
 
+    def test_an_untagged_line_inside_a_listed_conversation_is_its_first_miss(self):
+        not_served = {"role": "case_not_served"}
+        mixed = [
+            line("m1", 20, ["sm", "um"], True, served_from="rec-1"),
+            line("m2", 21, ["sm", "um", "am", "tm"], False, miss=not_served),
+            line("m3", 22, ["sm", "um", "am", "tm", "am2", "tm2"], False, miss=MISS_TOOL),
+        ]
+        report = analyze_replay.summarize(analyze_replay.load([write(entries() + mixed)]))
+        self.assertEqual((report["case_not_served_requests"], report["conversations"]), (0, 4))
+        m = next(c for c in report["per_conversation"] if c["first_request_id"] == "m1")
+        self.assertEqual((m["first_miss_index"], m["first_miss_role"], m["tokens_lost"]), (1, "case_not_served", 200))
+
     def test_the_text_report_names_what_serve_cases_left_out(self):
         unlisted = [line("x1", 10, ["sx", "ux"], False, tokens=400, miss={"role": "case_not_served"})]
         text = analyze_replay.render(analyze_replay.summarize(analyze_replay.load([write(entries() + unlisted)])))
