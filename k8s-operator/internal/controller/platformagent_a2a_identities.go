@@ -682,6 +682,9 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// (a2a/gateway/notify_threads.go), the bucket's data plane; its
 		// JetStream grants are a2aGatewayJetStreamGrants'.
 		"$KV.NOTIFY_THREADS.>",
+		// A schedule change awaiting its asker's confirm, the bucket's data
+		// plane; its JetStream grants are a2aGatewayJetStreamGrants'.
+		"$KV.SCHEDULE_PROPOSALS.>",
 		// The console adapter's notices (spec-chatops-gateway.md, "The
 		// console adapter"): core NATS, one subject per conversation.
 		"chat.console.*.out",
@@ -773,6 +776,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,\n" +
 			"on KV_SCHEDULE_THREADS, a schedule's thread for the day, and on\n" +
 			"KV_NOTIFY_THREADS, the threads its keyed notify posts opened.\n" +
+			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.\n" +
 			"So no STREAM.DELETE, PURGE,\n" +
 			"UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here\n" +
 			"used to destroy every task's history and the five consumers on it -\n" +
@@ -946,6 +950,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
 			"$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
 			"$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
+			"$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
 			"$JS.API.STREAM.INFO.TASKS",
 			"$JS.API.STREAM.INFO.DIRECTORY",
 			"$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -961,6 +966,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
 			"$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+			"$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
 			// The two TASKS durables it makes (#4173), as natscli's consumer
 			// add asks for them, 0.1.5 and 0.5.1 alike: INFO, then CREATE with
 			// the filter token for one filter and without it for two. CREATE is

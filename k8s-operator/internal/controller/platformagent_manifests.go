@@ -2835,9 +2835,11 @@ func buildRWOVolumeClaimTemplates(agent *agentv1alpha1.PlatformAgent) []corev1.P
 func buildCustomPVCs(agent *agentv1alpha1.PlatformAgent) ([]*corev1.PersistentVolumeClaim, error) {
 	useSts := useStatefulSet(agent)
 	var pvcList []*corev1.PersistentVolumeClaim
-	// A storage StorageDropped leaves out gets no claim either: its volume is
-	// not rendered, and a name that is no valid volume name may be no valid
-	// claim name (a '.' is, an upper-case letter is not). An empty name is
+	// A storage the render leaves out gets no claim either: its volume is not
+	// rendered. That covers a storage naming a claim the operator or the chart
+	// manages for another component (platformagent_managed_claims.go), and one
+	// StorageDropped names, where a name that is no valid volume name may be no
+	// valid claim name (a '.' is, an upper-case letter is not). An empty name is
 	// one of those ("-vol" starts with '-'), so it is dropped and reported
 	// under VolumesDropped rather than failing the reconcile here.
 	for _, storage := range renderedStorages(agent) {
@@ -3140,12 +3142,34 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// spec.deployment, which is the same answer the scan would give. See
 	// hostPathVolumes for why the webhook's refusal is not enough on its own,
 	// and why the mounts have to go with the volume.
+	//
+	// A volume under an attached plugin's volume name goes the same way, with
+	// every mount naming it: the plugin keeps its volume, and a mount left
+	// behind would land on the plugin's (#9034, platformagent_plugin_volume_names.go).
+	// So does a volume source naming a claim the operator or the chart manages
+	// for another component, with every mount naming its volume
+	// (platformagent_managed_claims.go).
 	droppedVolumes := hostPathVolumeNames(agent)
+	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVolumes(agentPlugins))
+	if managed := managedClaimVolumeNames(agent); len(pluginCollisions) > 0 || len(managed) > 0 {
+		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed))
+		for name := range droppedVolumes {
+			merged[name] = true
+		}
+		for name := range managed {
+			merged[name] = true
+		}
+		for name := range pluginCollisions {
+			merged[name] = true
+		}
+		droppedVolumes = merged
+	}
+	dropUserVolume := func(v corev1.Volume) bool { return pluginCollisions[v.Name] || managedClaimVolume(agent, v) }
 	if agent.Spec.Deployment != nil {
 		initContainers = stripContainerMountsNamed(agent.Spec.Deployment.InitContainers, droppedVolumes)
 		sidecars = stripContainerMountsNamed(agent.Spec.Deployment.Sidecars, droppedVolumes)
-		sidecarVolumes = stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes)
-		extraVolumes = stripHostPathVolumes(agent.Spec.Deployment.ExtraVolumes)
+		sidecarVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes), dropUserVolume)
+		extraVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.ExtraVolumes), dropUserVolume)
 		podAnnotations = agent.Spec.Deployment.PodAnnotations
 	}
 	// The watchers' broker token belongs to agent-api-auth alone, in either
@@ -5495,7 +5519,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// choose whose task credentials the broker trusts, and so which
 		// cluster a profile task's calls are confined to; one that could set
 		// the lifetime would choose how long a credential lives. The map's
-		// hash rolls the broker on a binding, and is reserved with it.
+		// hash, rendered on a broker in rollout fallback, rolls it on a
+		// binding and pins the file, and is reserved with it.
 		credentialProxyProfileAudienceEnvVar,
 		credentialProxyProfileIdentitiesEnvVar,
 		credentialProxyProfileIdentitiesFileEnvVar,
@@ -6122,9 +6147,10 @@ func agentAPIProbe(periodSeconds, failureThreshold, timeoutSeconds int32) *corev
 }
 
 // buildBaseContainers generates the base containers for PlatformAgent.
-// droppedVolumes is the set of hostPath volume names the render is leaving out
-// of the Pod, from the caller, which needs it for the CR's own containers
-// anyway; see hostPathVolumeNames.
+// droppedVolumes is the set of hostPath, managed-claim and plugin-colliding
+// volume names the render is leaving out of the Pod, from the caller, which
+// needs it for the CR's own containers anyway; see hostPathVolumeNames,
+// managedClaimVolumeNames and pluginVolumeCollisions.
 func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVars []corev1.EnvVar, agentPlugins []*agentv1alpha1.AgentPlugin, isImageVolumeSupported bool, droppedVolumes map[string]bool) []corev1.Container {
 	homeDir := defaultAgentHome
 	if agent.Spec.Harness != nil && agent.Spec.Harness.Hermes != nil && agent.Spec.Harness.Hermes.AgentHome != "" {
@@ -6142,8 +6168,8 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		// mount at /tmp that the render is about to drop does not also take
 		// the tmp-scratch emptyDir with it.
 		extraVolumeMounts = stripVolumeMountsNamed(agent.Spec.Deployment.ExtraVolumeMounts, droppedVolumes)
-		// Without the storages StorageDropped leaves out, whose volume is not
-		// rendered either (#9045).
+		// Without the storages the render leaves out (renderedStorages), whose
+		// volume is not rendered either.
 		storages = renderedStorages(agent)
 	}
 	// The fifth user-authored mount surface, and the one the A5 reservation

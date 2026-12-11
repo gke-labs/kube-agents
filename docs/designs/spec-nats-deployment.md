@@ -597,6 +597,12 @@ Nine KV buckets ride the same JetStream deployment:
   (`--ttl=168h`), a 1KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE
   and INFO on it for the info-then-add guard. The
   [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
+- `SCHEDULE_PROPOSALS` - a schedule change awaiting the confirm of the person who asked for
+  it, held on the bus so a gateway failover keeps a pending confirm. The gateway is its only
+  reader and writer by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_PROPOSALS` and
+  no consumer verb: an entry is read by its key. A 1-hour max age (`--ttl=1h`) clears an entry
+  after that, a 64KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE and
+  INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 

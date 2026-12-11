@@ -337,6 +337,23 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	allowed("DIRECT.GET KV_NOTIFY_THREADS (notifyThreadKnown)", err)
 	_, err = notifyThreads.Put(ctx, notifyThreadKey, []byte(`{"platform":"slack"}`))
 	allowed("$KV.NOTIFY_THREADS put (putNotifyThread)", err)
+	// A schedule change awaiting its asker's confirm: bound, read (absent),
+	// created, and updated twice by revision, the only verbs a gateway
+	// writer of one entry per key needs.
+	proposals, err := js.KeyValue(ctx, a2aScheduleProposalsBucket)
+	allowed("STREAM.INFO KV_SCHEDULE_PROPOSALS (bind)", err)
+	const proposalKey = "schedule.0123456789abcdef0123456789abcdef"
+	_, err = proposals.Get(ctx, proposalKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_SCHEDULE_PROPOSALS (read by key)", err)
+	prev, err := proposals.Create(ctx, proposalKey, []byte(`{"state":"open"}`))
+	allowed("$KV.SCHEDULE_PROPOSALS create", err)
+	prev, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"open","id":"newer"}`), prev)
+	allowed("$KV.SCHEDULE_PROPOSALS update by revision", err)
+	_, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"used"}`), prev)
+	allowed("$KV.SCHEDULE_PROPOSALS compare-and-set update", err)
 
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",

@@ -3314,7 +3314,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "49a5fd595b27a753",
+      "version": "1cf9e2810b6eb91a",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3346,6 +3346,7 @@ data:
               "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
               "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
+              "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3361,6 +3362,7 @@ data:
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3479,6 +3481,7 @@ data:
               "$KV.SCHEDULED_REPORTS.>",
               "$KV.SCHEDULE_THREADS.>",
               "$KV.NOTIFY_THREADS.>",
+              "$KV.SCHEDULE_PROPOSALS.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3511,6 +3514,8 @@ data:
               "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
               "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
               "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+              "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3592,7 +3597,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 49a5fd595b27a753
+    kubeagents.x-k8s.io/a2a-authmap-version: 1cf9e2810b6eb91a
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4175,6 +4180,7 @@ stringData:
           # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,
           # on KV_SCHEDULE_THREADS, a schedule's thread for the day, and on
           # KV_NOTIFY_THREADS, the threads its keyed notify posts opened.
+          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4197,6 +4203,7 @@ stringData:
                   "$KV.SCHEDULED_REPORTS.>",
                   "$KV.SCHEDULE_THREADS.>",
                   "$KV.NOTIFY_THREADS.>",
+                  "$KV.SCHEDULE_PROPOSALS.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4229,6 +4236,8 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
                   "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
                   "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+                  "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4338,6 +4347,8 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
                   "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
                   "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+                  "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "_INBOX.seed.>"
                 ]
               }
@@ -6586,7 +6597,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-415133b4
+  name: platformagent-a2a-provision-1c0e48fe
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -6895,57 +6906,65 @@ spec:
               bytes: 8MiB holds tens of thousands, and a value is capped at 1KiB.\n$NATS
               kv info NOTIFY_THREADS >/dev/null 2>&1 || $NATS kv add NOTIFY_THREADS --history=1
               --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=8388608
-              --max-value-size=1024 --ttl=168h\n\n# PROFILE_SUBMITS: new tasks for AgentProfiles,
-              one subject per task\n# (a2a.submit.<profile>.<tier>.<kind>.<task>), published
-              by the gateway and\n# held by the dispatcher on the operator's durables
-              (contract on #3655). It is\n# its own stream so that the operator is the
-              only principal with a consumer\n# verb on it: on TASKS, anything that can
-              create consumers could pull a\n# profile's queue or rewrite its durable.
-              Follow-ups and events stay on TASKS.\n# max-consumers is the durables' allowance,
-              two per allowed tier for 16\n# profiles; nothing else makes a consumer here.\n$NATS
-              stream info PROFILE_SUBMITS >/dev/null 2>&1 || $NATS stream add PROFILE_SUBMITS
-              --allow-direct \\\n  --subjects='a2a.submit.>' --storage=file --retention=limits
-              \\\n  --max-age=72h --max-bytes=1073741824 --discard=old --replicas=\"${STREAM_REPLICAS}\"
-              \\\n  --max-msgs-per-subject=1 --dupe-window=2m \\\n  --max-consumers=64
-              --defaults\n\n# DISPATCH_STOPS: the gateway's stop records for AgentProfile
-              tasks, one per\n# task (a2a.stop.<profile>.<task>), read by the dispatcher
-              by subject (contract\n# addendum 9). It is outside a2a.dispatch. on purpose:
-              the dispatcher publishes\n# there, and a stop must have one writer, the
-              gateway (granted with #4127). A\n# record outlives any task (24h against
-              the 6h deadline cap). Nothing makes a\n# consumer here; --max-consumers=1
-              is the tightest cap JetStream has, since 0\n# means unlimited.\n$NATS stream
-              info DISPATCH_STOPS >/dev/null 2>&1 || $NATS stream add DISPATCH_STOPS --allow-direct
-              \\\n  --subjects='a2a.stop.>' --storage=file --retention=limits \\\n  --max-age=24h
-              --max-bytes=67108864 --discard=old --replicas=\"${STREAM_REPLICAS}\" \\\n
-              \ --max-msgs-per-subject=1 --max-consumers=1 --defaults\n\n# TASKS older
-              than this render: the limits the create above could not apply.\n#\n# Provisioning
-              is create-only convergence - the info-then-add guards never\n# edit an existing
-              stream, which buildA2AProvisionJob says in terms - so an\n# install whose
-              TASKS predates a limit keeps the stream it was created with\n# and gains
-              nothing from a re-run. Both limits this render puts on TASKS are\n# in exactly
-              that position on every install that already has the stream, and\n# the two
-              gaps are not the same kind:\n#\n#   max_consumers short is a capacity shortfall
-              with a load-time failure\n#   attached. A legitimate session's consumer
-              create is refused, surfaced as\n#   a task failure, with nothing in it pointing
-              at the stream. Worth\n#   refusing over here, where the number that caused
-              it is in hand.\n#\n#   max_msgs_per_subject absent is a missing bound, not
-              a broken one: the\n#   install behaves exactly as it did before this render
-              carried the flag.\n#   Applying it would be a TIGHTENING, and a tightening
-              evicts: a\n#   stream edit that lowers max_msgs_per_subject drops every
-              message over\n#   the new limit on every subject the moment it lands. Truncating
-              a running\n#   install's task history as an automatic side effect of an
-              operator\n#   upgrade is not a decision this script takes on an operator's
-              behalf. It\n#   reports, names the edit and what the edit costs, and moves
-              on.\n#\n# This runs LAST, after every other stream and bucket, so the refusal
-              below\n# leaves a fully provisioned bus short one limit rather than a bus
-              missing\n# DIRECTORY, the topic streams and the KV buckets. The refusal
-              is reached on\n# an operator upgrade alone, with no CR edit involved - an
-              install already\n# running maxSessions above what its stream holds has been
-              under-provisioned\n# the whole time, and this is the first thing that says
-              so.\n#\n# Parsed with grep rather than jq: nats-box is the image, and grep
-              is in\n# busybox for certain. An unparseable answer FAILS - a check that
-              silently\n# skips when its extractor stops matching is not a check.\ntasks_json=\"$($NATS
-              stream info TASKS --json | tr -d ' \\t\\r\\n')\"\n\nlive_subject_cap=\"$(printf
+              --max-value-size=1024 --ttl=168h\n# SCHEDULE_PROPOSALS: a schedule change
+              awaiting the confirm of the person\n# who asked for it, written and read
+              only by the gateway, so a failover keeps\n# a pending confirm. History 1;
+              the 1h max age clears an entry after that. An\n# entry holds the whole proposed
+              schedule: a value is capped at 64KiB, and\n# 8MiB holds over a hundred at
+              that cap.\n$NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv
+              add SCHEDULE_PROPOSALS --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file
+              --max-bucket-size=8388608 --max-value-size=65536 --ttl=1h\n\n# PROFILE_SUBMITS:
+              new tasks for AgentProfiles, one subject per task\n# (a2a.submit.<profile>.<tier>.<kind>.<task>),
+              published by the gateway and\n# held by the dispatcher on the operator's
+              durables (contract on #3655). It is\n# its own stream so that the operator
+              is the only principal with a consumer\n# verb on it: on TASKS, anything
+              that can create consumers could pull a\n# profile's queue or rewrite its
+              durable. Follow-ups and events stay on TASKS.\n# max-consumers is the durables'
+              allowance, two per allowed tier for 16\n# profiles; nothing else makes a
+              consumer here.\n$NATS stream info PROFILE_SUBMITS >/dev/null 2>&1 || $NATS
+              stream add PROFILE_SUBMITS --allow-direct \\\n  --subjects='a2a.submit.>'
+              --storage=file --retention=limits \\\n  --max-age=72h --max-bytes=1073741824
+              --discard=old --replicas=\"${STREAM_REPLICAS}\" \\\n  --max-msgs-per-subject=1
+              --dupe-window=2m \\\n  --max-consumers=64 --defaults\n\n# DISPATCH_STOPS:
+              the gateway's stop records for AgentProfile tasks, one per\n# task (a2a.stop.<profile>.<task>),
+              read by the dispatcher by subject (contract\n# addendum 9). It is outside
+              a2a.dispatch. on purpose: the dispatcher publishes\n# there, and a stop
+              must have one writer, the gateway (granted with #4127). A\n# record outlives
+              any task (24h against the 6h deadline cap). Nothing makes a\n# consumer
+              here; --max-consumers=1 is the tightest cap JetStream has, since 0\n# means
+              unlimited.\n$NATS stream info DISPATCH_STOPS >/dev/null 2>&1 || $NATS stream
+              add DISPATCH_STOPS --allow-direct \\\n  --subjects='a2a.stop.>' --storage=file
+              --retention=limits \\\n  --max-age=24h --max-bytes=67108864 --discard=old
+              --replicas=\"${STREAM_REPLICAS}\" \\\n  --max-msgs-per-subject=1 --max-consumers=1
+              --defaults\n\n# TASKS older than this render: the limits the create above
+              could not apply.\n#\n# Provisioning is create-only convergence - the info-then-add
+              guards never\n# edit an existing stream, which buildA2AProvisionJob says
+              in terms - so an\n# install whose TASKS predates a limit keeps the stream
+              it was created with\n# and gains nothing from a re-run. Both limits this
+              render puts on TASKS are\n# in exactly that position on every install that
+              already has the stream, and\n# the two gaps are not the same kind:\n#\n#
+              \  max_consumers short is a capacity shortfall with a load-time failure\n#
+              \  attached. A legitimate session's consumer create is refused, surfaced
+              as\n#   a task failure, with nothing in it pointing at the stream. Worth\n#
+              \  refusing over here, where the number that caused it is in hand.\n#\n#
+              \  max_msgs_per_subject absent is a missing bound, not a broken one: the\n#
+              \  install behaves exactly as it did before this render carried the flag.\n#
+              \  Applying it would be a TIGHTENING, and a tightening evicts: a\n#   stream
+              edit that lowers max_msgs_per_subject drops every message over\n#   the
+              new limit on every subject the moment it lands. Truncating a running\n#
+              \  install's task history as an automatic side effect of an operator\n#
+              \  upgrade is not a decision this script takes on an operator's behalf.
+              It\n#   reports, names the edit and what the edit costs, and moves on.\n#\n#
+              This runs LAST, after every other stream and bucket, so the refusal below\n#
+              leaves a fully provisioned bus short one limit rather than a bus missing\n#
+              DIRECTORY, the topic streams and the KV buckets. The refusal is reached
+              on\n# an operator upgrade alone, with no CR edit involved - an install already\n#
+              running maxSessions above what its stream holds has been under-provisioned\n#
+              the whole time, and this is the first thing that says so.\n#\n# Parsed with
+              grep rather than jq: nats-box is the image, and grep is in\n# busybox for
+              certain. An unparseable answer FAILS - a check that silently\n# skips when
+              its extractor stops matching is not a check.\ntasks_json=\"$($NATS stream
+              info TASKS --json | tr -d ' \\t\\r\\n')\"\n\nlive_subject_cap=\"$(printf
               '%s' \"${tasks_json}\" \\\n  | grep -o '\"max_msgs_per_subject\":-\\{0,1\\}[0-9]\\{1,\\}'
               | head -n1 | cut -d: -f2 || true)\"\nif [ -z \"${live_subject_cap}\" ];
               then\n  echo \"could not read max_msgs_per_subject off the TASKS stream;

@@ -40,7 +40,8 @@ Python metadata states a license as free text, a classifier or an expression,
 and no field is reliable enough to gate a build on.
 
 Standard library only, and no version-specific syntax past Python 3.9: the
-images run it with interpreters of different versions.
+images run it with interpreters of different versions. npm_notices.py, beside
+this file in hack/licenses, uses the same rules for npm packages.
 """
 
 from __future__ import annotations

@@ -21,13 +21,12 @@ import (
 // proxies mount, rather than in their environment (#8155). The broker
 // (credential_proxy.py, ProfileIdentities) and kube-proxy (taskgate,
 // FileIdentities) read it from credentialProxyProfileIdentitiesFileEnvVar and
-// re-read it when it changes, so a binding can reach them without a roll.
-//
-// Until each replica's loaded generation is confirmed before a profile is
-// routed or an unbind completes, a binding still rolls both: the map's hash is
-// rendered as credentialProxyProfileIdentitiesSHA256EnvVar beside the file's
-// path, so the pod template changes exactly when the map does, as it did when
-// the map itself was the variable.
+// re-read it when it changes, so a binding reaches them without a roll. The
+// operator confirms each replica's loaded map from its report
+// (proxy_profile_confirm.go). Only a proxy in rollout fallback, one it can't
+// confirm that way, renders the map's hash as
+// credentialProxyProfileIdentitiesSHA256EnvVar beside the file's path, so its
+// pod template changes exactly when the map does.
 const (
 	credentialProxyProfileIdentitiesFileEnvVar   = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE"   // #nosec G101 -- Environment variable name, not a credential
 	credentialProxyProfileIdentitiesSHA256EnvVar = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256" // #nosec G101 -- Environment variable name, not a credential
@@ -81,12 +80,17 @@ func profileIdentitiesMount() corev1.VolumeMount {
 // Reserved like the variables were: a Secret by that name that the
 // PlatformAgent does not control is an error, and an edit to its data is
 // overwritten on the next pass. Secrets are not watched, so that pass can be
-// as late as the resync: until then an edited map can only take workers away,
-// since both proxies refuse a map with another hash that adds or changes one,
-// and a deleted Secret leaves a proxy that starts in the meantime with no
-// workers. Written before either proxy is applied, so a template that names a
-// new map's hash never runs ahead of the file.
-func (r *PlatformAgentReconciler) ensureProfileIdentitiesSecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent, c credentialProxyProfileConfig) error {
+// as late as the resync. Until then a replica loads the edited map, unless its
+// proxy is in rollout fallback: that template names the map's hash, and a
+// replica refuses a map with another hash that adds or changes a worker. An
+// edit grants nothing new to its author: whoever can write this Secret can
+// write the task-signing seed beside it (ensureA2ATaskSigningKeySecret), which
+// already signs a task for any profile. A deleted Secret leaves a proxy that
+// starts in the meantime with no workers. Written before either proxy is
+// applied, so a template that names a new map's hash never runs ahead of the
+// file. Returns the proxies in rollout fallback (profileIdentitiesRollout),
+// which this pass renders the hash for.
+func (r *PlatformAgentReconciler) ensureProfileIdentitiesSecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent, c credentialProxyProfileConfig) (map[string]bool, error) {
 	name := profileIdentitiesSecretName(agent)
 	data := map[string][]byte{profileIdentitiesKey: []byte(c.identitiesJSON())}
 	existing := &corev1.Secret{}
@@ -98,20 +102,21 @@ func (r *PlatformAgentReconciler) ensureProfileIdentitiesSecret(ctx context.Cont
 			Data:       data,
 		}
 		if err := ctrl.SetControllerReference(agent, secret, r.Scheme); err != nil {
-			return err
+			return nil, err
 		}
-		return r.Create(ctx, secret, client.FieldOwner(fieldOwner))
+		return nil, r.Create(ctx, secret, client.FieldOwner(fieldOwner))
 	}
 	if err != nil {
-		return fmt.Errorf("failed to get the profile identity Secret %s/%s: %w", agent.Namespace, name, err)
+		return nil, fmt.Errorf("failed to get the profile identity Secret %s/%s: %w", agent.Namespace, name, err)
 	}
 	if !metav1.IsControlledBy(existing, agent) {
-		return fmt.Errorf("profile identity Secret %s/%s already exists and is not owned by PlatformAgent %s", agent.Namespace, name, agent.Name)
+		return nil, fmt.Errorf("profile identity Secret %s/%s already exists and is not owned by PlatformAgent %s", agent.Namespace, name, agent.Name)
 	}
+	rollout := profileIdentitiesRollout(existing)
 	if len(existing.Data) == 1 && string(existing.Data[profileIdentitiesKey]) == string(data[profileIdentitiesKey]) {
-		return nil
+		return rollout, nil
 	}
 	existing.Data = data
 	pruneProfileIdentitiesRecord(existing, c)
-	return r.Update(ctx, existing, client.FieldOwner(fieldOwner))
+	return rollout, r.Update(ctx, existing, client.FieldOwner(fieldOwner))
 }

@@ -51,6 +51,11 @@ const ScheduleThreadsBucket = "SCHEDULE_THREADS"
 // 7-day max age; the gateway's user is the only reader and writer.
 const NotifyThreadsBucket = "NOTIFY_THREADS"
 
+// ScheduleProposalsBucket is the KV bucket the gateway alone reads and
+// writes, for a schedule change awaiting the confirm of the person who asked
+// for it. History 1 and a 1h max age, so nothing it holds outlives an hour.
+const ScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
+
 // KV returns a handle to the named KV bucket on the client's current
 // connection. Handles bind to that connection and do not survive a terminal
 // rebuild (NR-2), so callers fetch one per operation rather than caching it;

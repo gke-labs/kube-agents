@@ -3,7 +3,9 @@
 
 The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
 (`deploy/docker/Dockerfile`). helm, tofu and gh have three `ARG` lines: a
-version and the sha256 of its download for amd64 and for arm64. yq has two: a
+version and the sha256 of its download for amd64 and for arm64. gh has a
+fourth: the sha256 of the license text that the image ships, which the build
+reads from the source repository at the tag of the version. yq has two: a
 version and the sha256 of its source archive, because the image build compiles
 yq from that source for each arch. For each tool, the report shows:
 
@@ -30,7 +32,10 @@ shows a broken download and not a bad release; the cooldown and the person who
 reads the patch are the defence against a bad release. The source archive of
 yq has no published checksum file (GitHub makes the archive from the tag), so
 its sum is the sum of the download alone, from the address that the build
-reads.
+reads. A license text has no published checksum either: its sum is the sum of
+the text at the tag of the release, which is the address that the build reads.
+The line changes in the patch only when the text changed, and the person who
+applies the patch reads why.
 
 The release list of a tool is `<tool>.json` in `--releases-dir`: a JSON list
 with `tag_name`, `draft`, `prerelease` and `published_at` for each release, the
@@ -67,11 +72,15 @@ from pathlib import Path
 GITHUB_DOWNLOAD_URL = "https://github.com/{repo}/releases/download/v{version}/{file}"
 # How the source archive of a release tag is addressed, as the `curl` line of the Dockerfile has it.
 GITHUB_SOURCE_URL = "https://github.com/{repo}/archive/refs/tags/v{version}.tar.gz"
+# How the license text of a release is addressed, as the `curl` line of the Dockerfile has it.
+GITHUB_LICENSE_URL = "https://raw.githubusercontent.com/{repo}/v{version}/LICENSE"
 # The tools, in the order of the report. `repo` names the release list; `arg` is
 # the prefix of the ARG names; `file` and `url` are the download of the `curl`
 # line of the Dockerfile; `checksums` is the checksum file that the release
 # publishes, at the same `url` form. A tool that the image build compiles has
-# `source` in place of those three: the address of its source archive.
+# `source` in place of those three: the address of its source archive. `license`,
+# where a tool has it, is the ARG name of the sha256 of its license text and the
+# address of that text.
 TOOLS = (
     {
         "name": "helm",
@@ -106,8 +115,11 @@ TOOLS = (
         "file": "gh_{version}_linux_{arch}.deb",
         "url": GITHUB_DOWNLOAD_URL,
         "checksums": "gh_{version}_checksums.txt",
+        "license": {"arg": "GH_LICENSE_SHA256", "url": GITHUB_LICENSE_URL},
     },
 )
+# The key of a tool that holds the pin of its license text.
+LICENSE_KEY = "license"
 # The file of `--releases-dir` that holds the release list of a tool.
 RELEASES_FILE = "{tool}.json"
 # The arches that a tool with a download for each arch has a sha256 pin for.
@@ -183,6 +195,11 @@ def arg_names(tool):
     return version, [SHA256_ARG.format(arg=tool["arg"], arch=arch.upper()) for arch in ARCHES]
 
 
+def license_arg(tool):
+    """The ARG name of the sha256 of the license text of a tool; None for a tool with none."""
+    return tool[LICENSE_KEY]["arg"] if LICENSE_KEY in tool else None
+
+
 def _arg_line_re(name):
     return re.compile(ARG_LINE.format(name=re.escape(name)), re.MULTILINE)
 
@@ -194,7 +211,7 @@ def load_pins(texts):
     for tool in TOOLS:
         version_arg, sha256_args = arg_names(tool)
         values = {}
-        for name in (version_arg, *sha256_args):
+        for name in filter(None, (version_arg, *sha256_args, license_arg(tool))):
             found = _arg_line_re(name).findall(texts[tool["dockerfile"]])
             if len(found) != 1:
                 raise PinFault(f"{tool['dockerfile']} has {len(found)} lines `ARG {name}=<value>`; the report needs one")
@@ -326,17 +343,28 @@ def verified_sums(tool, version, fetch):
     return sums
 
 
-def pin_values(tool, version, sums):
+def license_sum(tool, version, fetch):
+    """The sha256 of the license text of a tool at the tag of `version`, computed here from
+    the download; None for a tool with no such pin. A download that fails raises."""
+    if LICENSE_KEY not in tool:
+        return None
+    return hashlib.sha256(fetch(tool[LICENSE_KEY]["url"].format(repo=tool["repo"], version=version))).hexdigest()
+
+
+def pin_values(tool, version, sums, license_sha256=None):
     """The new value of each ARG line of a tool, by ARG name. A value of another form raises:
     no text of a release list or of a download goes into a file before this check."""
     version_arg, sha256_args = arg_names(tool)
     if not VERSION_RE.fullmatch(version):
         raise ValueError(f"{version!r} is no version")
     values = {version_arg: version}
-    for name, key in zip(sha256_args, sum_keys(tool)):
-        if not SHA256_RE.fullmatch(sums[key]):
-            raise ValueError(f"{sums[key]!r} is no sha256")
-        values[name] = sums[key]
+    named = dict(zip(sha256_args, (sums[key] for key in sum_keys(tool))))
+    if license_arg(tool):
+        named[license_arg(tool)] = license_sha256
+    for name, value in named.items():
+        if not isinstance(value, str) or not SHA256_RE.fullmatch(value):
+            raise ValueError(f"{value!r} is no sha256")
+        values[name] = value
     return values
 
 
@@ -362,7 +390,7 @@ def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
         return row
     if version:
         try:
-            row["move"] = {"version": version, "values": pin_values(tool, version, verified_sums(tool, version, fetch))}
+            row["move"] = {"version": version, "values": pin_values(tool, version, verified_sums(tool, version, fetch), license_sum(tool, version, fetch))}
         except Exception as err:
             row["not_checked"].append(f"{version}: {type(err).__name__}: {err}")
     return row

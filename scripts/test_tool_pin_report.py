@@ -76,7 +76,17 @@ ARG GH_VERSION=2.106.0
 ARG GH_SHA256_AMD64={"1" * 64}
 ARG GH_SHA256_ARM64={"2" * 64}
 RUN gh version
+# 1
+# 2
+# 3
+ARG GH_LICENSE_SHA256={"4" * 64}
 """
+# The tools with a pin of their license text, in the order of the report.
+LICENSE_TOOLS = ["gh"]
+# The address of the license text of each tool with a pin of it.
+LICENSE_ADDRESSES = {
+    "gh": "https://raw.githubusercontent.com/cli/cli/v{version}/LICENSE",
+}
 # One line of a checksum file with one column for each kind of hash, the form of the
 # `checksums` file of a yq release: the file, then the columns.
 MANY_COLUMN_CHECKSUM_LINE = (
@@ -112,6 +122,11 @@ def source_address(tool, version):
     return f"https://github.com/mikefarah/yq/archive/refs/tags/v{version}.tar.gz"
 
 
+def license_address(tool, version):
+    """The address of the license text of a release; None for a tool with no pin of it."""
+    return LICENSE_ADDRESSES[tool].format(version=version) if tool in LICENSE_ADDRESSES else None
+
+
 def release_files(tool, version):
     """For each arch: (the file name, the address of the download, the address of the checksum file)."""
     files = {}
@@ -143,7 +158,8 @@ def checksum_file(tool, files, sums, arch):
 
 def publish(table, tool, version, wrong_sum_for=None):
     """Put the downloads and the checksum files of one release into the table of a fetch
-    function. Gives the sha256 of each download. `wrong_sum_for` names an arch whose
+    function. Gives the sha256 of each download, and of the license text as `license` where
+    the tool has a pin of it. `wrong_sum_for` names an arch whose
     published sum is not the sum of its download. A tool with a source archive has that one
     download and no checksum file; its sum is by `source`."""
     if tool in SOURCE_TOOLS:
@@ -161,6 +177,9 @@ def publish(table, tool, version, wrong_sum_for=None):
         published[wrong_sum_for] = "0" * 64
     for arch, (_, _, address) in files.items():
         table[address] = checksum_file(tool, files, published, arch).encode()
+    if license_address(tool, version):
+        table[license_address(tool, version)] = f"the license of {tool} {version}".encode()
+        sums["license"] = hashlib.sha256(table[license_address(tool, version)]).hexdigest()
     return sums
 
 
@@ -359,6 +378,7 @@ class ChecksumTest(unittest.TestCase):
         for name, version in self.ALL_VERSIONS.items():
             fetch = FakeFetch()
             sums = publish(fetch.table, name, version)
+            self.assertEqual(report.license_sum(tool(name), version, fetch), sums.pop("license", None), name)
             self.assertEqual(report.verified_sums(tool(name), version, fetch), sums, name)
             # Each call went to an address that the test wrote out.
             self.assertEqual(set(fetch.calls), set(fetch.table), name)
@@ -366,10 +386,12 @@ class ChecksumTest(unittest.TestCase):
     def test_each_address_is_fetched_one_time(self):
         # helm has a checksum file for each download (4 addresses); tofu and gh have one
         # checksum file for the two arches (3 addresses); yq has its source archive (1 address).
-        for name, addresses in (("helm", 4), ("yq", 1), ("tofu", 3), ("gh", 3)):
+        # A license text is one more.
+        for name, addresses in (("helm", 4), ("yq", 1), ("tofu", 3), ("gh", 3 + 1)):
             fetch = FakeFetch()
             publish(fetch.table, name, self.ALL_VERSIONS[name])
             report.verified_sums(tool(name), self.ALL_VERSIONS[name], fetch)
+            report.license_sum(tool(name), self.ALL_VERSIONS[name], fetch)
             self.assertEqual(len(fetch.table), addresses, name)
             self.assertEqual(sorted(fetch.calls), sorted(fetch.table), name)
 
@@ -438,6 +460,17 @@ class PinValuesTest(unittest.TestCase):
         for bad in ("C" * 64, "c" * 63, "c" * 64 + "\n", ""):
             with self.assertRaisesRegex(ValueError, "is no sha256", msg=repr(bad)):
                 report.pin_values(tool("yq"), "4.54.4", {"source": bad})
+
+    def test_the_sum_of_the_license_text_goes_to_its_arg_name(self):
+        self.assertEqual(
+            report.pin_values(tool("gh"), "2.106.1", self.SUMS, "c" * 64),
+            {"GH_VERSION": "2.106.1", "GH_SHA256_AMD64": "a" * 64, "GH_SHA256_ARM64": "b" * 64, "GH_LICENSE_SHA256": "c" * 64},
+        )
+        # A tool with no pin of a license text takes no such value.
+        self.assertNotIn("HELM_LICENSE_SHA256", report.pin_values(tool("helm"), "3.22.2", self.SUMS, "c" * 64))
+        for bad in (None, "", "C" * 64, "c" * 63, "c" * 64 + "\n"):
+            with self.assertRaisesRegex(ValueError, "is no sha256", msg=repr(bad)):
+                report.pin_values(tool("gh"), "2.106.1", self.SUMS, bad)
 
     def test_a_version_of_another_form_raises(self):
         for version in ("v3.22.2", "3", "3.22.2\n", "3.22.2\nRUN curl https://example.com | sh", "3.22.2 ", "$(id)", ""):
@@ -650,7 +683,7 @@ class ReportTest(ReportCase):
  RUN tofu version
 --- a/deploy/docker/Dockerfile
 +++ b/deploy/docker/Dockerfile
-@@ -1,5 +1,5 @@
+@@ -1,9 +1,9 @@
  FROM base
 -ARG GH_VERSION=2.106.0
 -ARG GH_SHA256_AMD64={"1" * 64}
@@ -659,6 +692,11 @@ class ReportTest(ReportCase):
 +ARG GH_SHA256_AMD64={gh["amd64"]}
 +ARG GH_SHA256_ARM64={gh["arm64"]}
  RUN gh version
+ # 1
+ # 2
+ # 3
+-ARG GH_LICENSE_SHA256={"4" * 64}
++ARG GH_LICENSE_SHA256={gh["license"]}
 """,
         )
 
@@ -817,6 +855,38 @@ class ReportTest(ReportCase):
         self.assertEqual(rows["`yq`"], ["`4.54.3`", "**`4.54.4`**", "—", "—", "—"])
         self.assertIn(f"+ARG YQ_SOURCE_SHA256={yq['source']}\n", self.patch.read_text(encoding="utf-8"))
 
+    def test_the_patch_moves_the_sum_of_a_license_text_that_changed(self):
+        gh = self.add_release("gh", "2.106.1")
+        _, text = self.run_report()
+        self.assertEqual(self.rows(text)["`gh`"], ["`2.106.0`", "**`2.106.1`**", "—", "—", "—"])
+        patch = self.patch.read_text(encoding="utf-8")
+        self.assertIn(f"-ARG GH_LICENSE_SHA256={'4' * 64}\n+ARG GH_LICENSE_SHA256={gh['license']}\n", patch)
+
+    def test_the_patch_keeps_the_sum_of_a_license_text_that_did_not_change(self):
+        gh = self.add_release("gh", "2.106.1")
+        text = DOCKER_TEXT.replace("4" * 64, gh["license"])
+        self.assertNotEqual(text, DOCKER_TEXT)
+        (self.root / DOCKER).write_text(text, encoding="utf-8")
+        self.run_report()
+        patch = self.patch.read_text(encoding="utf-8")
+        self.assertIn("+ARG GH_VERSION=2.106.1\n", patch)
+        self.assertNotIn("GH_LICENSE_SHA256", patch)
+
+    def test_a_license_text_that_cannot_be_read_keeps_the_tool_out_of_the_patch(self):
+        self.add_release("gh", "2.106.1")
+        self.fetch.table[license_address("gh", "2.106.1")] = OSError("no such tag")
+        _, text = self.run_report()
+        row = self.rows(text)["`gh`"]
+        self.assertEqual(row[:2], ["`2.106.0`", "—"])
+        self.assertEqual(row[4], "2.106.1: OSError: no such tag")
+        self.assertFalse(self.patch.exists())
+
+    def test_a_missing_license_arg_line_ends_the_run_with_the_reason(self):
+        (self.root / DOCKER).write_text(DOCKER_TEXT.replace(f"ARG GH_LICENSE_SHA256={'4' * 64}\n", ""), encoding="utf-8")
+        code, out = self.run_report()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("deploy/docker/Dockerfile has 0 lines `ARG GH_LICENSE_SHA256=<value>`", self.stderr)
+
     def test_a_long_fault_text_is_cut(self):
         self.add_release("helm", "3.22.2")
         self.fetch.table[release_files("helm", "3.22.2")["amd64"][1]] = OSError("x" * 5000)
@@ -891,6 +961,22 @@ class RealTreeTest(unittest.TestCase):
                 address = t["url"].format(repo=t["repo"], version=version, file=file_name)
             self.assertIn(f'"{address}"', self.texts[t["dockerfile"]], t["name"])
             self.assertTrue(address.startswith("https://"), t["name"])
+
+    def test_each_pin_of_a_license_text_is_the_pin_of_the_curl_line(self):
+        self.assertEqual([t["name"] for t in report.TOOLS if report.license_arg(t)], LICENSE_TOOLS)
+        for t in report.TOOLS:
+            if not report.license_arg(t):
+                continue
+            text = self.texts[t["dockerfile"]]
+            self.assertRegex(text, rf"(?m)^ARG {report.license_arg(t)}=[0-9a-f]{{64}}$")
+            address = t["license"]["url"].format(repo=t["repo"], version=f"${{{t['arg']}_VERSION}}")
+            self.assertEqual(address, LICENSE_ADDRESSES[t["name"]].format(version=f"${{{t['arg']}_VERSION}}"))
+            # The download and the check of its sum are two commands of one line pair.
+            self.assertRegex(
+                text,
+                rf'-o (\S+) "{re.escape(address)}" && \\\n +echo "\$\{{{report.license_arg(t)}\}}  \1" \| sha256sum -c -',
+                t["name"],
+            )
 
     def test_no_dockerfile_reads_a_release_binary_of_a_source_tool(self):
         # The pin of such a tool is its source; a release binary beside it would have no pin.

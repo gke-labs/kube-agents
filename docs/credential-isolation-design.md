@@ -1051,7 +1051,8 @@ Consequences:
   cut (`redact_cut_private_key`); and a token a tool wrapped past a line
   break goes whole (`redact_wrapped_tokens`): a Google API key or OAuth
   token, a fine-grained GitHub token, a prefixed provider key, a Slack token
-  or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
+  or a JWT whose first part ends in `-`, `_` or `.` (spaces or tabs may follow
+  it before the break), when the next line holds
   only the rest, up to its end or closing brackets that a `:` or `=` doesn't
   follow, and the two parts joined are the token's shape, from where the
   token starts (a prefix glued to it by a joiner stays). A token wrapped
