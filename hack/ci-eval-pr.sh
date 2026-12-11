@@ -5576,6 +5576,13 @@ unit_cost_hint() {
     # The same shape with a client-side-applied ConfigMap as the subject
     # (#3476). Unmeasured; priced with its siblings.
     gitops-drift-client-side-apply-triage) echo 900 ;;
+    # Its replica-count twin (#8776), the same stack plus a rollout wait and
+    # an event delete. Unmeasured; priced with its siblings.
+    gitops-drift-client-side-replicas-triage) echo 900 ;;
+    # The same plant asked as a revert-cost question in chat (#8776): no
+    # record and no card wait, an agent turn that investigates instead.
+    # Unmeasured; priced with its siblings.
+    gitops-drift-client-side-replicas-revert-cost) echo 900 ;;
     # The autoops-incident stack at three replicas, on the infra lock, and a
     # board read. Unmeasured; priced with autoops-warning-event-triage.
     incident-triage-workload-fold) echo 900 ;;
