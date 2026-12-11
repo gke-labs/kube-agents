@@ -111,6 +111,32 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("(pinned): not checked (not an Artifact Registry image", out)
 
+    def test_a_sandbox_pin_to_a_missing_image_is_refused_naming_the_cr_field(self):
+        runner = FakeRunner(existing={f"{AR}/credential-proxy:t1", f"{AR}/hermes-bridge:t1"})
+        rc, _, err = _main(["--agent-image", f"{AR}/platform-agent:t1", "--sandbox-image", f"{AR}/agent-sandbox:t1"], runner)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"MISSING shell sandbox: {AR}/agent-sandbox:t1", err)
+        self.assertIn("spec.harness.experimental.shellSandbox.image", err)
+
+    def test_a_sandbox_pin_to_an_existing_image_passes(self):
+        runner = FakeRunner(existing={f"{AR}/credential-proxy:t1", f"{AR}/hermes-bridge:t1", f"{AR}/agent-sandbox:t1"})
+        rc, out, err = _main(["--agent-image", f"{AR}/platform-agent:t1", "--sandbox-image", f"{AR}/agent-sandbox:t1"], runner)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"shell sandbox: {AR}/agent-sandbox:t1 (pinned): exists", out)
+
+    def test_a_sandbox_pin_outside_artifact_registry_is_not_checked(self):
+        runner = FakeRunner(existing={f"{AR}/credential-proxy:t1", f"{AR}/hermes-bridge:t1"})
+        rc, out, err = _main(["--agent-image", f"{AR}/platform-agent:t1", "--sandbox-image", "ghcr.io/x/agent-sandbox:0.54.0"], runner)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("shell sandbox: ghcr.io/x/agent-sandbox:0.54.0 (pinned): not checked", out)
+
+    def test_no_sandbox_flag_checks_no_sandbox_image(self):
+        runner = FakeRunner(existing={f"{AR}/credential-proxy:t1", f"{AR}/hermes-bridge:t1"})
+        rc, out, err = _main(["--agent-image", f"{AR}/platform-agent:t1"], runner)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("shell sandbox", out + err)
+        self.assertFalse([c for c in runner.calls if "agent-sandbox" in " ".join(c)])
+
     def test_an_agent_image_with_no_tag_is_a_usage_error(self):
         rc, _, err = _main(["--agent-image", f"{AR}/platform-agent"], FakeRunner())
         self.assertEqual(rc, 2)

@@ -1,6 +1,8 @@
 """dev_rebuild_agent.sh reports a refused image update, takes the default agent on a closed stdin,
-and builds the three images that go under one dev tag."""
+builds the four images that go under one dev tag, pins the shell sandbox on the PlatformAgent, and
+clears that pin with --clear-sandbox-pin."""
 
+import json
 import os
 import pathlib
 import shutil
@@ -23,20 +25,39 @@ STEP_FAILED_LINE = "Failed to execute step: 4. Trigger Redeployment in GKE"
 REGISTRY = "us-east4-docker.pkg.dev/dev-project/kube-agents"
 BRIDGE_DOCKERFILE = "a2a/Dockerfile.hermes-bridge"
 BRIDGE_BUILD_CONFIG = "scripts/dev/cloudbuild-hermes-bridge.yaml"
+SANDBOX_DOCKERFILE = "deploy/sandbox/Dockerfile"
+SANDBOX_BUILD_CONFIG = "deploy/sandbox/cloudbuild.yaml"
+SANDBOX_PIN_FIELD = "spec.harness.experimental.shellSandbox.image"
+CR_RESOURCE = "platformagents.kubeagents.x-k8s.io"
+# An image lookup whose reference holds $STUB_GCLOUD_MISSING answers as Artifact Registry does for
+# a missing image; every other lookup prints nothing, which the image check reads as "not checked".
 STUB_GCLOUD = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$GCLOUD_CALLS"
 case "$*" in
   "config get-value project"*) echo "dev-project" ;;
+  "artifacts docker images describe "*)
+    if [ -n "${STUB_GCLOUD_MISSING:-}" ]; then
+      case "$5" in *"$STUB_GCLOUD_MISSING"*) echo "ERROR: NOT_FOUND: $5" >&2; exit 1 ;; esac
+    fi ;;
 esac
 exit 0
 """
-# No CRD, so the Deployment path is the only one that moves the image; `set image` answers
-# with the exit code the test chooses.
+# No CRD unless STUB_WITH_CRD=1, so by default the Deployment path is the only one that moves the
+# image; `set image` answers with the exit code the test chooses. With the CRD, the PlatformAgent
+# list is $STUB_CRS (one `ns:name[:pin]` per line); the sandbox StatefulSet's template answers
+# with the next line of $STUB_STS_IMAGES on each read (the last one repeats), and its pod with
+# $STUB_POD_IMAGE, or the template's last answer when unset.
 STUB_KUBECTL = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$KUBECTL_CALLS"
 case "$*" in
   "config current-context"*) echo "gke_dev-project_us-east4_dev-cluster" ;;
-  "get crd"*) exit 1 ;;
+  "get crd"*) [ "${STUB_WITH_CRD:-0}" -eq 1 ] || exit 1 ;;
+  "get platformagents.kubeagents.x-k8s.io -A"*) printf '%b\\n' "${STUB_CRS:-}" ;;
+  "get statefulset "*)
+    reads=$(grep -c '^get statefulset ' "$KUBECTL_CALLS")
+    printf '%b\\n' "$STUB_STS_IMAGES" | sed -n "${reads}p;\\$p" | head -n 1 ;;
+  "get pod "*)
+    printf '%s\\n' "${STUB_POD_IMAGE:-$(printf '%b\\n' "$STUB_STS_IMAGES" | tail -n 1)}" ;;
   "get deployments -A"*)
     echo "kubeagents-system:platform-agent-gateway"
     [ "${STUB_WITH_CALLOUT:-0}" -eq 1 ] && echo "kubeagents-system:platform-agent-a2a-callout" ;;
@@ -77,6 +98,11 @@ if [ -n "${STUB_DOCKER_FAIL_ON:-}" ]; then
 fi
 exit 0
 """
+# `sleep` records its call and returns at once, so a wait that never ends runs out in no time.
+STUB_SLEEP = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$SLEEP_CALLS"
+exit 0
+"""
 WORKER_POOL = "projects/dev-project/locations/us-east4/workerPools/dev-pool"
 STEP_BUILD_FAILED_LINE = "Failed to execute step: 2. Build & Push Agent Image"
 
@@ -98,13 +124,14 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         (self.root / VARS_FILE).unlink(missing_ok=True)
         stub_bin = self.root / "bin"
         stub_bin.mkdir()
-        for name, text in (("gcloud", STUB_GCLOUD), ("kubectl", STUB_KUBECTL), ("docker", STUB_DOCKER)):
+        for name, text in (("gcloud", STUB_GCLOUD), ("kubectl", STUB_KUBECTL), ("docker", STUB_DOCKER), ("sleep", STUB_SLEEP)):
             stub = stub_bin / name
             stub.write_text(text)
             stub.chmod(0o755)
         self.calls = self.root / "kubectl-calls.log"
         self.gcloud_calls = self.root / "gcloud-calls.log"
         self.docker_calls = self.root / "docker-calls.log"
+        self.sleep_calls = self.root / "sleep-calls.log"
         self.env = {
             **{k: v for k, v in os.environ.items() if k in ("TMPDIR", "LANG", "LC_ALL")},
             "PATH": f"{stub_bin}:/usr/bin:/bin",
@@ -115,6 +142,7 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
             "KUBECTL_CALLS": str(self.calls),
             "GCLOUD_CALLS": str(self.gcloud_calls),
             "DOCKER_CALLS": str(self.docker_calls),
+            "SLEEP_CALLS": str(self.sleep_calls),
         }
 
     def run_script(self, *args, set_image_exit=0, with_callout=False, get_deployment_exit=0, extra_env=None):
@@ -177,8 +205,8 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         proc = self.run_script("platform")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         builds = [call for call in self.gcloud_calls.read_text().splitlines() if call.startswith("builds submit")]
-        self.assertEqual(len(builds), 3, builds)
-        agent, proxy, bridge = (substitutions(call) for call in builds)
+        self.assertEqual(len(builds), 4, builds)
+        agent, proxy, bridge, sandbox = (substitutions(call) for call in builds)
         self.assertEqual(agent["_TARGET"], "platform")
         self.assertEqual(proxy["_TARGET"], "credential-proxy")
         self.assertIn(f"--config={BRIDGE_BUILD_CONFIG}", builds[2].split())
@@ -189,6 +217,16 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         # The operator takes the bridge from the deployed agent image: same path, same tag.
         self.assertEqual(bridge, {"_BRIDGE_URI": f"{REGISTRY}/hermes-bridge:{tag}"})
         self.assertIn(f"{REGISTRY}/hermes-bridge:{tag}", proc.stdout)
+        # The sandbox goes under the same dev tag, from its own build config.
+        self.assertIn(f"--config={SANDBOX_BUILD_CONFIG}", builds[3].split())
+        self.assertEqual(sandbox["_IMAGE_URI"], f"{REGISTRY}/agent-sandbox:{tag}")
+
+    def test_the_sandbox_build_config_takes_what_the_script_sends(self):
+        self.run_script("platform")
+        [call] = [call for call in self.gcloud_calls.read_text().splitlines() if SANDBOX_BUILD_CONFIG in call]
+        config = yaml.safe_load((REPO / SANDBOX_BUILD_CONFIG).read_text())
+        self.assertEqual(set(config["substitutions"]), set(substitutions(call)))
+        self.assertIn("$_IMAGE_URI", config["images"])
 
     def test_the_bridge_build_config_takes_what_the_script_sends_and_pushes_the_image(self):
         self.run_script("platform")
@@ -208,11 +246,11 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         self.assertEqual(args[-1], "a2a")
         self.assertTrue((REPO / BRIDGE_DOCKERFILE).is_file())
 
-    def test_the_worker_pool_reaches_all_three_builds(self):
+    def test_the_worker_pool_reaches_all_four_builds(self):
         proc = self.run_script("platform", extra_env={"CLOUD_BUILD_WORKER_POOL": WORKER_POOL})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         builds = [call for call in self.gcloud_calls.read_text().splitlines() if call.startswith("builds submit")]
-        self.assertEqual(len(builds), 3, builds)
+        self.assertEqual(len(builds), 4, builds)
         for call in builds:
             self.assertIn(f"--worker-pool={WORKER_POOL}", call.split(), call)
 
@@ -241,6 +279,94 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         self.assertFalse([call for call in self.docker_calls.read_text().splitlines() if call.startswith("push ") and "hermes-bridge" in call])
         kubectl_calls = self.calls.read_text().splitlines() if self.calls.exists() else []
         self.assertFalse([call for call in kubectl_calls if call.startswith(("set image", "patch "))])
+
+    def test_the_local_path_builds_and_pushes_the_sandbox_under_the_dev_tag_and_latest(self):
+        proc = self.run_script("platform", "--local")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        calls = self.docker_calls.read_text().splitlines()
+        tag = self.deployed_agent_image().rsplit(":", 1)[1]
+        sandbox_uri, sandbox_latest = f"{REGISTRY}/agent-sandbox:{tag}", f"{REGISTRY}/agent-sandbox:latest"
+        [build] = [call for call in calls if call.startswith("build ") and SANDBOX_DOCKERFILE in call]
+        words = build.split()
+        self.assertEqual([words[index + 1] for index, word in enumerate(words) if word == "-t"], [sandbox_uri, sandbox_latest])
+        self.assertEqual(words[words.index("-f") + 1], str(self.root / SANDBOX_DOCKERFILE))
+        self.assertEqual(words[words.index("--platform") + 1], "linux/amd64")
+        self.assertIn(f"push {sandbox_uri}", calls)
+        self.assertIn(f"push {sandbox_latest}", calls)
+
+    def crd_env(self, crs: str, **extra) -> dict:
+        return {"STUB_WITH_CRD": "1", "STUB_CRS": crs, **extra}
+
+    def patches(self) -> list[list[str]]:
+        return [call.split() for call in self.calls.read_text().splitlines() if call.startswith("patch ")]
+
+    def test_the_redeploy_pins_the_sandbox_on_the_platformagent_beside_the_deployment(self):
+        proc = self.run_script("platform", extra_env=self.crd_env("kubeagents-system:platform-agent"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        [patch] = self.patches()
+        self.assertEqual(patch[1:5], [CR_RESOURCE, "platform-agent", "-n", "kubeagents-system"])
+        body = json.loads(patch[patch.index("-p") + 1])
+        agent_uri = self.deployed_agent_image()
+        image, tag = agent_uri.rsplit(":", 1)
+        self.assertEqual(body["spec"]["deployment"], {"image": image, "tag": tag})
+        self.assertEqual(body["spec"]["harness"], {"experimental": {"shellSandbox": {"image": f"{REGISTRY}/agent-sandbox:{tag}"}}})
+
+    def test_the_redeploy_checks_the_sandbox_image_it_pins(self):
+        self.run_script("platform", extra_env=self.crd_env("kubeagents-system:platform-agent"))
+        tag = self.deployed_agent_image().rsplit(":", 1)[1]
+        lookups = [call.split()[4] for call in self.gcloud_calls.read_text().splitlines() if call.startswith("artifacts docker images describe ")]
+        self.assertIn(f"{REGISTRY}/agent-sandbox:{tag}", lookups)
+
+    def test_a_missing_sandbox_image_stops_the_redeploy_before_any_patch(self):
+        proc = self.run_script(
+            "platform", extra_env=self.crd_env("kubeagents-system:platform-agent", STUB_GCLOUD_MISSING="agent-sandbox")
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(SANDBOX_PIN_FIELD, proc.stdout + proc.stderr)
+        self.assertIn(STEP_FAILED_LINE, proc.stdout + proc.stderr)
+        kubectl_calls = self.calls.read_text().splitlines() if self.calls.exists() else []
+        self.assertFalse([call for call in kubectl_calls if call.startswith(("set image", "patch "))])
+
+    PINNED = f"{REGISTRY}/agent-sandbox:dev-20261211-000000"
+    RELEASED = "ghcr.io/gke-labs/kube-agents/agent-sandbox:0.54.0"
+
+    def clear(self, crs: str, sts_images: str, **extra):
+        return self.run_script("platform", "--clear-sandbox-pin", extra_env=self.crd_env(crs, STUB_STS_IMAGES=sts_images, **extra))
+
+    def test_clearing_removes_only_the_set_pin_and_waits_for_the_sandbox_to_roll_back(self):
+        crs = f"kubeagents-system:platform-agent:{self.PINNED}\\nother-ns:unpinned-agent:"
+        # The operator takes two reads to move the template off the pin.
+        proc = self.clear(crs, f"{self.PINNED}\\n{self.PINNED}\\n{self.RELEASED}")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        [patch] = self.patches()
+        self.assertEqual(patch[1:5], [CR_RESOURCE, "platform-agent", "-n", "kubeagents-system"])
+        self.assertEqual(json.loads(patch[patch.index("-p") + 1]), [{"op": "remove", "path": "/spec/harness/experimental/shellSandbox/image"}])
+        waits = [call.split()[:3] for call in self.calls.read_text().splitlines() if call.startswith(("get statefulset", "rollout status", "get pod"))]
+        self.assertEqual(
+            waits,
+            [["get", "statefulset", "platform-agent-shell"]] * 3
+            + [["rollout", "status", "statefulset/platform-agent-shell"], ["get", "pod", "platform-agent-shell-0"]],
+        )
+        self.assertIn(self.RELEASED, proc.stdout)
+        self.assertFalse([call for call in self.gcloud_calls.read_text().splitlines() if call.startswith("builds submit")])
+        self.assertFalse([call for call in self.calls.read_text().splitlines() if call.startswith("set image")])
+
+    def test_clearing_fails_when_the_operator_never_moves_the_sandbox_off_the_pin(self):
+        proc = self.clear(f"kubeagents-system:platform-agent:{self.PINNED}", self.PINNED)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("platform-agent-shell", proc.stdout + proc.stderr)
+        self.assertTrue(self.sleep_calls.exists(), "the wait never slept between reads")
+        self.assertFalse([call for call in self.calls.read_text().splitlines() if call.startswith("rollout status")])
+
+    def test_clearing_fails_when_the_pod_runs_another_image_than_the_template(self):
+        proc = self.clear(f"kubeagents-system:platform-agent:{self.PINNED}", self.RELEASED, STUB_POD_IMAGE=self.PINNED)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_clearing_with_no_crd_warns_and_patches_nothing(self):
+        proc = self.run_script("platform", "--clear-sandbox-pin")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(self.patches() if self.calls.exists() else [])
+        self.assertIn("nothing to clear", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":
