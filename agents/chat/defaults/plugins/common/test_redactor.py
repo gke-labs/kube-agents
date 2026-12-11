@@ -1044,7 +1044,8 @@ class TestGluedKey(unittest.TestCase):
 
 
 class TestGluedKeyOtherTokens(unittest.TestCase):
-    """#8828: the same glued key after the other open-ended token shapes.
+    """#8828: the same glued key after the other open-ended token shapes, and
+    after a JWT (#9136).
     Their bodies take a key's letters as ya29.'s does, and a body that stops
     at `_` or `-` takes the first part of a compound key."""
 

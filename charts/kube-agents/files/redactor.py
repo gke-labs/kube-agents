@@ -235,7 +235,8 @@ class AuditRedactor:
     GCP_OAUTH_TOKEN_PATTERN = re.compile(r"ya29\.[0-9A-Za-z\-_.]{20,}")
     # A credential key glued to an open-ended token's end (#8714, #8828): the
     # token's body takes the key's letters, so its mask leaves the key/value
-    # rule no key. GLUED_TOKEN_PATTERNS, below, lists those tokens.
+    # rule no key. GLUED_TOKEN_PATTERNS, below, lists those tokens; a JWT is
+    # read the same way (`_glued_token_matches`, #9136).
     # The sign after a token match, as the key/value rule's separator allows
     # it, and the credential name word that ends the match.
     GLUED_KEY_SIGN_PATTERN = re.compile(r"[\"']?[ \t]*[:=]")
@@ -309,7 +310,7 @@ class AuditRedactor:
     SLACK_TOKEN_PATTERN = re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}")
     # The token patterns whose open-ended body takes a glued key's letters
     # (#8714, #8828): `_redact_glued_kv_pairs` masks each such token up to the
-    # key first, and so is a JWT (`_glued_token_matches`, #9136), whose last
+    # key first, and a JWT too (`_glued_token_matches`, #9136), whose last
     # part takes a glued key's letters the same way. Not covered: a key glued
     # to a bearer or basic value with no listed token in it
     # (`Bearer <value>token: v`), whose mask takes the key with the value, so
@@ -1172,12 +1173,12 @@ class AuditRedactor:
 
     @classmethod
     def _has_glued_key(cls, text: str) -> bool:
-        """True when a token of ``GLUED_TOKEN_PATTERNS`` runs straight into
-        ``=`` or ``:``.
+        """True when a token of ``GLUED_TOKEN_PATTERNS``, or a JWT, runs
+        straight into ``=`` or ``:`` (`_glued_token_matches`).
 
         Linear in the text for each pattern: one pattern's matches don't
-        overlap, and each sign match reads only the whitespace after one of
-        them. A regex with the sign after the token would rescan the rest of a
+        overlap (JWTs are found by `_search_jwt`, linear itself), and each
+        sign match reads only the whitespace after one of them. A regex with the sign after the token would rescan the rest of a
         long run from every token start inside it.
         """
         return any(
@@ -1208,8 +1209,8 @@ class AuditRedactor:
 
     @classmethod
     def _mask_glued_token_heads(cls, line: str) -> str:
-        """Each token of ``GLUED_TOKEN_PATTERNS`` that a credential key is
-        glued to, masked up to the key, which stays: ``ya29.<body>token=v``
+        """Each token of ``GLUED_TOKEN_PATTERNS``, and each JWT, that a
+        credential key is glued to, masked up to the key, which stays: ``ya29.<body>token=v``
         becomes ``[REDACTED_SECRET]token=v``. The key/value rule can then find
         the key whatever the token's length; its walk back from the key's name
         stops after SECRET_KV_PREFIX_MAX characters, short of a real token's
@@ -1254,7 +1255,7 @@ class AuditRedactor:
     def _redact_glued_kv_pairs(cls, text: str) -> str:
         """The key/value rule, ahead of the token masks, on each line where a
         credential key is glued to the end of a token of
-        ``GLUED_TOKEN_PATTERNS`` (#8714, #8828).
+        ``GLUED_TOKEN_PATTERNS`` (#8714, #8828) or of a JWT (#9136).
 
         The token's body takes the key's letters, so masking the token first
         leaves the key/value rule no key, and the value after the sign would
