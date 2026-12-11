@@ -66,6 +66,76 @@ type TierSpec struct {
 	// +kubebuilder:default=propose
 	// +optional
 	WriteMode string `json:"writeMode,omitempty"`
+
+	// Permissions is what the tier's tasks may do on a cluster, as rules the
+	// operator renders into the tier's RBAC and into the broker's tier table
+	// (#9329). Absent, the tier keeps the install's default read policy.
+	// Phase one holds read rules only, and nothing reads the field yet
+	// (#9366, #9367).
+	// +optional
+	Permissions *TierPermissions `json:"permissions,omitempty"`
+}
+
+// TierPermissions is a tier's permission set.
+type TierPermissions struct {
+	// Kubernetes is the tier's Kubernetes permission set. Required: an empty
+	// permissions block would mean something other than an absent one.
+	// +required
+	Kubernetes *TierKubernetesPermissions `json:"kubernetes"`
+}
+
+// TierKubernetesPermissions is what a tier's tasks may read from the
+// Kubernetes API, as RBAC rules written out in the tier. There is no way to
+// name an existing ClusterRole here: an edit to that role would change the
+// tier without anyone touching it.
+type TierKubernetesPermissions struct {
+	// Rules are the tier's RBAC rules, each read-only. A Secret can't be
+	// read through them, no rule may use a wildcard, and none may name a
+	// proxy, exec, attach or portforward subresource.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=atomic
+	// +required
+	Rules []TierRule `json:"rules"`
+}
+
+// TierRule is one read rule, the read-only subset of an RBAC PolicyRule.
+// +kubebuilder:validation:XValidation:rule="!self.apiGroups.exists(g, g.contains('*')) && !self.resources.exists(r, r.contains('*'))",message="a tier rule may not use * in apiGroups or resources (RBAC reads */log as every resource's log): name each group and resource"
+// +kubebuilder:validation:XValidation:rule="!self.resources.exists(r, r.endsWith('/proxy') || r.endsWith('/exec') || r.endsWith('/attach') || r.endsWith('/portforward'))",message="a tier rule may not name a proxy, exec, attach or portforward subresource: a read verb on one reaches past the API"
+// +kubebuilder:validation:XValidation:rule="!(self.apiGroups.exists(g, g == '') && self.resources.exists(r, r == 'secrets' || r.startsWith('secrets/')))",message="a tier rule may not read Secrets"
+type TierRule struct {
+	// APIGroups are the API groups the rule covers; "" is the core group.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=253
+	// +listType=set
+	// +required
+	APIGroups []string `json:"apiGroups"`
+
+	// Resources are the resources the rule covers, with a subresource as
+	// resource/subresource (pods/log).
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=253
+	// +listType=set
+	// +required
+	Resources []string `json:"resources"`
+
+	// ResourceNames, when set, holds the rule to the named objects.
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=253
+	// +listType=set
+	// +optional
+	ResourceNames []string `json:"resourceNames,omitempty"`
+
+	// Verbs are the read verbs the rule allows. A tier has no write verb in
+	// phase one: a task proposes a change, it doesn't make it.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:items:Enum=get;list;watch
+	// +listType=set
+	// +required
+	Verbs []string `json:"verbs"`
 }
 
 // TierStatus is the operator's view of the tier.

@@ -79,6 +79,110 @@ spec:
                         "mode can't change: grants already minted at this tier
                         would gain or lose verbs; create a new tier instead"
                       rule: self == oldSelf
+                permissions:
+                  description: |-
+                    Permissions is what the tier's tasks may do on a cluster, as rules the
+                    operator renders into the tier's RBAC and into the broker's tier table
+                    (#9329). Absent, the tier keeps the install's default read policy.
+                    Phase one holds read rules only, and nothing reads the field yet
+                    (#9366, #9367).
+                  properties:
+                    kubernetes:
+                      description: |-
+                        Kubernetes is the tier's Kubernetes permission set. Required: an empty
+                        permissions block would mean something other than an absent one.
+                      properties:
+                        rules:
+                          description: |-
+                            Rules are the tier's RBAC rules, each read-only. A Secret can't be
+                            read through them, no rule may use a wildcard, and none may name a
+                            proxy, exec, attach or portforward subresource.
+                          items:
+                            description:
+                              TierRule is one read rule, the read-only subset
+                              of an RBAC PolicyRule.
+                            properties:
+                              apiGroups:
+                                description:
+                                  APIGroups are the API groups the rule covers;
+                                  "" is the core group.
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 16
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                              resourceNames:
+                                description:
+                                  ResourceNames, when set, holds the rule
+                                  to the named objects.
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 32
+                                type: array
+                                x-kubernetes-list-type: set
+                              resources:
+                                description: |-
+                                  Resources are the resources the rule covers, with a subresource as
+                                  resource/subresource (pods/log).
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 32
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                              verbs:
+                                description: |-
+                                  Verbs are the read verbs the rule allows. A tier has no write verb in
+                                  phase one: a task proposes a change, it doesn't make it.
+                                items:
+                                  enum:
+                                    - get
+                                    - list
+                                    - watch
+                                  type: string
+                                maxItems: 3
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                            required:
+                              - apiGroups
+                              - resources
+                              - verbs
+                            type: object
+                            x-kubernetes-validations:
+                              - message:
+                                  "a tier rule may not use * in apiGroups or resources
+                                  (RBAC reads */log as every resource's log): name each
+                                  group and resource"
+                                rule:
+                                  "!self.apiGroups.exists(g, g.contains('*')) &&
+                                  !self.resources.exists(r, r.contains('*'))"
+                              - message:
+                                  "a tier rule may not name a proxy, exec, attach
+                                  or portforward subresource: a read verb on one reaches
+                                  past the API"
+                                rule:
+                                  "!self.resources.exists(r, r.endsWith('/proxy')
+                                  || r.endsWith('/exec') || r.endsWith('/attach')
+                                  || r.endsWith('/portforward'))"
+                              - message: a tier rule may not read Secrets
+                                rule:
+                                  "!(self.apiGroups.exists(g, g == '') && self.resources.exists(r,
+                                  r == 'secrets' || r.startsWith('secrets/')))"
+                          maxItems: 64
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                        - rules
+                      type: object
+                  required:
+                    - kubernetes
+                  type: object
                 writeMode:
                   default: propose
                   description: |-

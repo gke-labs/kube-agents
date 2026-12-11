@@ -1,0 +1,69 @@
+# Admission control on who sets a tier's permissions: one ValidatingAdmissionPolicy and its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/tier-permissions-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. Like the other policies beside it, it is not in
+# config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
+# hand.
+#
+# WHY. A Tier's spec.permissions is a set of RBAC rules the operator renders into the tier's
+# ClusterRole (#9329, #9366). Kubernetes refuses a role write that grants more than the writer
+# holds, unless the writer has the escalate verb on roles. A Tier is a role by another name,
+# written by one principal and rendered by another, so without the same check a Tier writer
+# could have rules rendered that they couldn't grant themselves. This policy asks for the same
+# thing Kubernetes would: escalate on clusterroles.
+#
+# WHAT IT CHECKS, for a CREATE of a Tier that sets spec.permissions, or an UPDATE that adds, changes
+# or removes them (a tier without permissions keeps the install's default read policy, which can be
+# wider than an explicit set, so a removal can widen what the tier gets):
+#
+#   1. The requester may escalate clusterroles (rbac.authorization.k8s.io), as the API server's
+#      authorizer answers for them. In practice that is a cluster administrator.
+#
+# A Tier created with no permissions, and an update that leaves them as they were, are not checked:
+# the chart's own read and unattended tiers carry none.
+#
+# WHAT IT DOES NOT CHECK. The limits on the rules themselves (read verbs only, no wildcards, no
+# Secrets) are in the Tier CRD's own validation, so they hold with this policy off too. Who may
+# write a Tier at all is RBAC's: no agent role holds a verb on tiers.
+#
+# tier_permissions_policy_envtest_test.go runs this file in a real API server.
+#
+# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-tier-permissions
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["tiers"]
+  matchConditions:
+    # Only a write that sets, changes or removes the permissions.
+    - name: touches-permissions
+      expression: >-
+        request.operation == 'CREATE' ? has(object.spec.permissions) :
+        has(object.spec.permissions) != has(oldObject.spec.permissions) ||
+        (has(object.spec.permissions) && oldObject.spec.permissions != object.spec.permissions)
+  validations:
+    - expression: "authorizer.group('rbac.authorization.k8s.io').resource('clusterroles').check('escalate').allowed()"
+      message: "setting, changing or removing a tier's permissions needs the escalate verb on clusterroles, as writing the role it renders into would"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-tier-permissions
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-tier-permissions
+  validationActions: ["Deny"]

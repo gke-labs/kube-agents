@@ -32,6 +32,8 @@
 # are held to the names and labels it renders, bindings to its own roles.
 # And templates/teambinding-admission-policy.yaml: only a principal that
 # teamBindingPrincipals names may create or change a TeamBinding.
+# And templates/tier-permissions-admission-policy.yaml: setting or changing a Tier's
+# spec.permissions needs the escalate verb on clusterroles.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
