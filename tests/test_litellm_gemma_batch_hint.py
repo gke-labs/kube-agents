@@ -258,6 +258,35 @@ class TestGemmaBatchHintHook(unittest.TestCase):
         self.assertEqual(req_missing["systemInstruction"], {"parts": [{"text": _HINT}]})
         self.assertEqual(len(req_missing["contents"]), 1)
 
+    def test_gemini_wire_roleless_opening_turn_with_hint_skips_injection(self):
+        for opening_turn in (
+            {"parts": [{"text": f"Check pods. {_HINT}"}]},
+            {"role": "", "parts": [{"text": f"Check pods. {_HINT}"}]},
+        ):
+            with self.subTest(opening_turn=opening_turn):
+                req = _gemini_wire_tool_request(None)
+                req["contents"] = [opening_turn]
+                before = copy.deepcopy(req)
+                self.assertFalse(self.hook.inject_gemma_batch_hint(req, call_type="agenerate_content"))
+                self.assertEqual(req, before)
+                self.assertNotIn("systemInstruction", req)
+
+    def test_gemini_wire_roleless_opening_turn_without_hint_injects_system_instruction(self):
+        req = _gemini_wire_tool_request(None)
+        req["contents"] = [{"parts": [{"text": "Why is checkout crashing?"}]}]
+        self.assertTrue(self.hook.inject_gemma_batch_hint(req, call_type="agenerate_content"))
+        self.assertEqual(req["systemInstruction"], {"parts": [{"text": _HINT}]})
+        self.assertEqual(req["contents"], [{"parts": [{"text": "Why is checkout crashing?"}]}])
+
+    def test_gemini_wire_roleless_opening_turn_stops_before_later_model_turn_quoting_hint(self):
+        req = _gemini_wire_tool_request(None)
+        req["contents"] = [
+            {"parts": [{"text": "Why is checkout crashing?"}]},
+            {"role": "model", "parts": [{"text": f"Gateway docs quote: {_HINT}"}]},
+        ]
+        self.assertTrue(self.hook.inject_gemma_batch_hint(req, call_type="agenerate_content"))
+        self.assertEqual(req["systemInstruction"], {"parts": [{"text": _HINT}]})
+
     def test_skips_non_shell_callers_tool_free_requests_and_malformed_payloads(self):
         # Planning Agent: has tools, but none are shell tools
         planner = _openai_tool_request(tool_name="kanban_create")

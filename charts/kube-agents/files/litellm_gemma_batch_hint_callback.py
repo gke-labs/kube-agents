@@ -217,7 +217,8 @@ def _request_contains_hint(data: dict[str, Any]) -> bool:
     contents = data.get(CONTENTS_KEY)
     if isinstance(contents, list):
         for turn in contents:
-            if isinstance(turn, dict) and turn.get(ROLE_KEY) == USER_ROLE:
+            # In Gemini generateContent, role is optional on user turns.
+            if isinstance(turn, dict) and turn.get(ROLE_KEY) in (None, "", USER_ROLE):
                 if _content_contains_hint(turn.get(PARTS_KEY)):
                     return True
                 break
