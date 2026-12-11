@@ -6327,6 +6327,8 @@
           if (fresh.length > 0) playChime();
           if (view === "alerts") renderFeed(false);
           renderRail();
+          refreshSkillsBars();
+          renderRoster();
         });
         es.onerror = () => {
           alertsStreamConnected = false;
@@ -6576,8 +6578,9 @@
 
       async function openPost(id) {
         const post = findPost(id);
-        if (activeChannel === "alerts") {
+        if (view === "alerts") {
           alertsSelectedId = id;
+          alertsMobileDetailOpen = true;
           if (post && alertsFilter !== "all" && alertActionBucketOf(post) !== alertsFilter) {
             alertsFilter = "all";
           }

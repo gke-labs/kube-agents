@@ -600,6 +600,9 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 		}
 		out.Replies++
 	}
+	if newestKanbanDiag != "" && (postKanbanAssistant == "" || isRoutingAck(postKanbanAssistant)) {
+		out.Latest = summaryLine(newestKanbanDiag)
+	}
 	if newestKanbanDiag != "" || (postKanbanAssistant != "" && !isRoutingAck(postKanbanAssistant)) {
 		out.HasDiagnosis = true
 	}
@@ -644,6 +647,7 @@ func (s *server) derivePipelineAndTrace(
 	tasks := map[string]*pendingTask{}
 	var unnamedDelegations []*pendingTask
 	var lastTerminalStatus string
+	var lastTerminalTS float64
 	var lastPRLifecycleState string
 	sawUserPrompt := headTruncated
 	msgTS := func(p *float64) float64 {
@@ -701,6 +705,7 @@ func (s *server) derivePipelineAndTrace(
 				isTerm := isTerminalKanbanStatus(statusLower) || isBlocked || isFailed
 				if isTerm {
 					lastTerminalStatus = statusLower
+					lastTerminalTS = ts
 				}
 				pt := tasks[card.TaskID]
 				if pt == nil {
@@ -888,7 +893,9 @@ func (s *server) derivePipelineAndTrace(
 			}
 			// A queued child PR card never runs once its parent diagnosis card
 			// ended blocked or failed; do not mask the failure as opening_pr.
-			if pt.isPR && (lastBlocked || lastFailed) {
+			// Only skip PR cards queued at or before the terminal failure so a
+			// new PR card filed later (e.g. after user input) still shows opening_pr.
+			if pt.isPR && (lastBlocked || lastFailed) && (lastTerminalTS == 0 || pt.since <= lastTerminalTS) {
 				continue
 			}
 			running = pt
@@ -914,6 +921,8 @@ func (s *server) derivePipelineAndTrace(
 	case lastPRLifecycleState == stageMergedVerifying || lastPRLifecycleState == lifecycleStateMerged:
 		stage = stageMergedVerifying
 		active = &activeWork{Assignee: "Deploy verifier", Stage: stageMergedVerifying}
+	case lastPRLifecycleState == lifecycleClosedUnmerged:
+		stage = stageNoFixNeeded
 	case len(prRefs) > 0 && running == nil:
 		stage = stagePRReady
 	case running != nil:

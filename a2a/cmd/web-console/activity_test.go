@@ -17,11 +17,13 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestClassifySession(t *testing.T) {
@@ -623,5 +625,57 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		if len(gotHops) == 0 || (gotHops[0].State != traceStateBlocked && gotHops[0].State != traceStateFailed) {
 			t.Fatalf("status %q: want blocked/failed hop, got %+v", st, gotHops)
 		}
+	}
+
+	// 6. closed_unmerged transitions to stageNoFixNeeded rather than falling through to stagePRReady.
+	stage, _, _ = s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleAssistant, Content: strPtr("[pr-lifecycle] state=closed_unmerged pr=#42 url=https://github.com/org/gitops/pull/42\nClosed without merging"), Timestamp: fPtr(400)},
+		},
+		prRefs,
+		true,
+		false,
+	)
+	if stage != stageNoFixNeeded {
+		t.Fatalf("closed_unmerged: want %q, got %q", stageNoFixNeeded, stage)
+	}
+
+	// 7. A new PR card filed AFTER a blocked card must NOT be masked as stageBlocked.
+	now := float64(time.Now().Unix())
+	stage, active, _ = s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleUser, Content: strPtr("[kanban] Task t_old1 blocked; needs attention.\nTitle: Triage default/Pod/web\nAssignee: @cluster-a\nResult: need repo"), Timestamp: fPtr(now - 120)},
+			{Role: roleAssistant, ToolCalls: []byte(`[{"function":{"name":"kanban_create","arguments":"{\"title\":\"Open PR for default/Pod/web\",\"assignee\":\"platform\"}"}}]`), Timestamp: fPtr(now - 30)},
+			{Role: roleTool, ToolName: strPtr(toolKanbanCreate), Content: strPtr(`{"ok":true,"task_id":"t_newpr"}`), Timestamp: fPtr(now - 29)},
+		},
+		nil,
+		true,
+		false,
+	)
+	if stage != stageOpeningPR || active == nil || active.TaskID != "t_newpr" {
+		t.Fatalf("post-blocked PR card: want stage=%q task=t_newpr, got stage=%q active=%+v", stageOpeningPR, stage, active)
+	}
+}
+
+func TestSummarizeSilentWakeFallsBackToKanbanDiagnosis(t *testing.T) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":1,"role":"user","content":"Event watcher alert","timestamp":100},
+			{"id":2,"role":"assistant","content":"I'll investigate this alert.","timestamp":101},
+			{"id":3,"role":"user","content":"[kanban] Task t_diag1 completed.\nTitle: Triage default/Pod/api\nAssignee: @cluster-a\nResult: OOMKilled at 256Mi; raise limit to 512Mi","timestamp":120},
+			{"id":4,"role":"assistant","content":"[SILENT]","timestamp":125}
+		]}`))
+	}))
+	defer gw.Close()
+	s := newServer(config{HermesURL: gw.URL})
+	out, ok := s.summarizeWithCount(context.Background(), "k8s-evt-12345678", 4)
+	if !ok {
+		t.Fatalf("expected summarizeWithCount ok")
+	}
+	if !strings.Contains(out.Latest, "OOMKilled at 256Mi") {
+		t.Fatalf("expected Latest to fall back to kanban diagnosis on [SILENT] wake, got %q", out.Latest)
 	}
 }
