@@ -533,3 +533,76 @@ func TestSkillMatchingUsesWholeNames(t *testing.T) {
 		t.Errorf("scheduled slug skills = %v, want only gce-compute-fleet-audit", got)
 	}
 }
+
+func TestExtractPullRequestRefsSupportsAllForgesAndDedups(t *testing.T) {
+	text := strings.Join([]string{
+		"Opened [PR #2](https://gitea.example.com/platform-ops/fleet-gitops/pulls/2).",
+		"Duplicate https://gitea.example.com/platform-ops/fleet-gitops/pulls/2/files",
+		"GitHub **https://github.com/acme/infra/pull/42**,",
+		"GitLab https://gitlab.example.com/acme/platform/infra/-/merge_requests/7;",
+		"Bitbucket Cloud https://bitbucket.org/acme/infra/pull-requests/11",
+		"Bitbucket DC https://bb.corp.example/projects/PLAT/repos/fleet/pull-requests/9",
+		"Encoded https://github.com/acme/my%20repo/pull/5",
+		"Non-PR https://console.cloud.google.com/kubernetes/workload/overview?project=demo",
+		"Unsafe javascript:alert(1)",
+	}, "\n")
+
+	refs := extractPullRequestRefs(text)
+	if len(refs) != 6 {
+		t.Fatalf("extractPullRequestRefs returned %d refs, want 6: %+v", len(refs), refs)
+	}
+	want := []pullRequestRef{
+		{Number: "2", URL: "https://gitea.example.com/platform-ops/fleet-gitops/pulls/2", RepoName: "platform-ops/fleet-gitops", RepoURL: "https://gitea.example.com/platform-ops/fleet-gitops", Kind: prKindPullRequest},
+		{Number: "42", URL: "https://github.com/acme/infra/pull/42", RepoName: "acme/infra", RepoURL: "https://github.com/acme/infra", Kind: prKindPullRequest},
+		{Number: "7", URL: "https://gitlab.example.com/acme/platform/infra/-/merge_requests/7", RepoName: "acme/platform/infra", RepoURL: "https://gitlab.example.com/acme/platform/infra", Kind: prKindMergeRequest},
+		{Number: "11", URL: "https://bitbucket.org/acme/infra/pull-requests/11", RepoName: "acme/infra", RepoURL: "https://bitbucket.org/acme/infra", Kind: prKindPullRequest},
+		{Number: "9", URL: "https://bb.corp.example/projects/PLAT/repos/fleet/pull-requests/9", RepoName: "PLAT/fleet", RepoURL: "https://bb.corp.example/projects/PLAT/repos/fleet", Kind: prKindPullRequest},
+		{Number: "5", URL: "https://github.com/acme/my%20repo/pull/5", RepoName: "acme/my repo", RepoURL: "https://github.com/acme/my%20repo", Kind: prKindPullRequest},
+	}
+	for i, w := range want {
+		if refs[i] != w {
+			t.Errorf("refs[%d] = %+v, want %+v", i, refs[i], w)
+		}
+	}
+}
+
+func TestSummarizeExtractsPRRefsAndCaps(t *testing.T) {
+	fake, h := setup(t)
+	sid := "k8s-evt-00000099"
+	fake.seed(sid, "api_server", "Triage "+sid)
+	fake.mu.Lock()
+	fake.post(sid, "user", "A Kubernetes Warning event needs triage.\n- `title`: `Triage default/Pod/web-1 (CrashLoopBackOff) on c1`")
+	fake.post(sid, "user", "[kanban] Task t_abc123 completed.\nTitle: Fix web-1\nAssignee: platform\n\nResult: Opened https://gitea.example.com/platform-ops/fleet-gitops/pulls/3\n\nThis is an automatic task-status notification.")
+	fake.post(sid, "assistant", "PR ready: https://gitea.example.com/platform-ops/fleet-gitops/pulls/3 and https://github.com/acme/infra/pull/10")
+	fake.mu.Unlock()
+
+	got := postsByID(decode[channelList](t, serve(h, channelReq("alerts"))))
+	s := got[sid].Summary
+	if s == nil {
+		t.Fatalf("summary for %s is nil", sid)
+	}
+	if len(s.PullRequests) != 2 {
+		t.Fatalf("PullRequests = %+v, want 2 deduplicated refs", s.PullRequests)
+	}
+	if s.PullRequests[0].URL != "https://gitea.example.com/platform-ops/fleet-gitops/pulls/3" ||
+		s.PullRequests[1].URL != "https://github.com/acme/infra/pull/10" {
+		t.Errorf("unexpected PullRequests order/values: %+v", s.PullRequests)
+	}
+
+	// Verify mergePullRequestRefs deduplicates and caps at maxPRRefsPerPost.
+	var many []pullRequestRef
+	for i := 1; i <= maxPRRefsPerPost+4; i++ {
+		many = append(many, pullRequestRef{
+			Number:   strings.Repeat("1", i),
+			URL:      "https://github.com/acme/infra/pull/" + strings.Repeat("1", i),
+			RepoName: "acme/infra",
+			RepoURL:  "https://github.com/acme/infra",
+			Kind:     prKindPullRequest,
+		})
+	}
+	merged := mergePullRequestRefs(many[:3], many...)
+	if len(merged) != maxPRRefsPerPost {
+		t.Fatalf("mergePullRequestRefs returned %d refs, want cap %d", len(merged), maxPRRefsPerPost)
+	}
+}
+

@@ -90,6 +90,17 @@ const (
 	// turn into an existing cron-... session, so later sub-daily runs are
 	// distinguished from a console user's reply.
 	scheduledReportMarker = "[scheduled]"
+
+	// Pull / merge request reference metadata extracted from session replies.
+	prKindPullRequest         = "PR"
+	prKindMergeRequest        = "MR"
+	maxPRRefsPerPost          = 8
+	urlTrailingPunctChars     = ".,;:!?*"
+	urlSchemeSep              = "://"
+	gitlabMRPathSegment       = "/-/merge_requests/"
+	bitbucketDCProjectsPrefix = "/projects/"
+	bitbucketDCReposSegment   = "/repos/"
+	bitbucketPRPathSegment    = "/pull-requests/"
 )
 
 var (
@@ -128,6 +139,13 @@ var (
 
 	// summaryKinds are the kinds a channel reads content for.
 	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true}
+
+	// PR / MR URL extraction patterns for channel cards and thread headers.
+	httpURLPattern           = regexp.MustCompile(`https?://[^\s<>()\[\]"'` + "`" + `]+`)
+	gitlabMRPathPattern      = regexp.MustCompile(`^/([^/]+(?:/[^/]+)+)/-/merge_requests/([0-9]+)(?:/.*)?$`)
+	bitbucketDCPRPathPattern = regexp.MustCompile(`^/projects/([^/]+)/repos/([^/]+)/pull-requests/([0-9]+)(?:/.*)?$`)
+	bitbucketPRPathPattern   = regexp.MustCompile(`^/([^/]+)/([^/]+)/pull-requests/([0-9]+)(?:/.*)?$`)
+	githubGiteaPRPathPattern = regexp.MustCompile(`^/([^/]+)/([^/]+)/(pull|pulls)/([0-9]+)(?:/.*)?$`)
 )
 
 // classifySession sorts a session into the list's groups. The console's own
@@ -171,6 +189,114 @@ type sessionSummary struct {
 	// Agents are the kanban assignees that reported into the session, in
 	// the page's short form ("Cluster agent · name", "Platform agent").
 	Agents []string `json:"agents,omitempty"`
+	// PullRequests lists pull / merge request URLs found in the session's
+	// kanban results and assistant replies, paired with each parent repo URL.
+	PullRequests []pullRequestRef `json:"pull_requests,omitempty"`
+}
+
+// pullRequestRef pairs a pull or merge request URL found in a session's
+// responses with the parent repository link derived from that URL.
+type pullRequestRef struct {
+	Number   string `json:"number"`
+	URL      string `json:"url"`
+	RepoName string `json:"repo_name"`
+	RepoURL  string `json:"repo_url"`
+	Kind     string `json:"kind,omitempty"`
+}
+
+// extractPullRequestRefs parses HTTP(S) pull and merge request URLs from text
+// and derives each one's parent repository name and URL.
+func extractPullRequestRefs(text string) []pullRequestRef {
+	if text == "" {
+		return nil
+	}
+	matches := httpURLPattern.FindAllString(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var out []pullRequestRef
+	seen := map[string]bool{}
+	for _, raw := range matches {
+		cleaned := strings.TrimRight(raw, urlTrailingPunctChars)
+		u, err := url.Parse(cleaned)
+		if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
+			continue
+		}
+		origin := u.Scheme + urlSchemeSep + u.Host
+		escapedPath := u.EscapedPath()
+		unescape := func(s string) string {
+			if decoded, err := url.PathUnescape(s); err == nil {
+				return decoded
+			}
+			return s
+		}
+		var ref pullRequestRef
+		if m := gitlabMRPathPattern.FindStringSubmatch(escapedPath); m != nil {
+			ref = pullRequestRef{
+				Number:   m[2],
+				URL:      origin + "/" + m[1] + gitlabMRPathSegment + m[2],
+				RepoName: unescape(m[1]),
+				RepoURL:  origin + "/" + m[1],
+				Kind:     prKindMergeRequest,
+			}
+		} else if m := bitbucketDCPRPathPattern.FindStringSubmatch(escapedPath); m != nil {
+			ref = pullRequestRef{
+				Number:   m[3],
+				URL:      origin + bitbucketDCProjectsPrefix + m[1] + bitbucketDCReposSegment + m[2] + bitbucketPRPathSegment + m[3],
+				RepoName: unescape(m[1]) + "/" + unescape(m[2]),
+				RepoURL:  origin + bitbucketDCProjectsPrefix + m[1] + bitbucketDCReposSegment + m[2],
+				Kind:     prKindPullRequest,
+			}
+		} else if m := bitbucketPRPathPattern.FindStringSubmatch(escapedPath); m != nil {
+			ref = pullRequestRef{
+				Number:   m[3],
+				URL:      origin + "/" + m[1] + "/" + m[2] + bitbucketPRPathSegment + m[3],
+				RepoName: unescape(m[1]) + "/" + unescape(m[2]),
+				RepoURL:  origin + "/" + m[1] + "/" + m[2],
+				Kind:     prKindPullRequest,
+			}
+		} else if m := githubGiteaPRPathPattern.FindStringSubmatch(escapedPath); m != nil {
+			ref = pullRequestRef{
+				Number:   m[4],
+				URL:      origin + "/" + m[1] + "/" + m[2] + "/" + m[3] + "/" + m[4],
+				RepoName: unescape(m[1]) + "/" + unescape(m[2]),
+				RepoURL:  origin + "/" + m[1] + "/" + m[2],
+				Kind:     prKindPullRequest,
+			}
+		} else {
+			continue
+		}
+		if seen[ref.URL] {
+			continue
+		}
+		seen[ref.URL] = true
+		out = append(out, ref)
+		if len(out) >= maxPRRefsPerPost {
+			break
+		}
+	}
+	return out
+}
+
+func mergePullRequestRefs(dst []pullRequestRef, src ...pullRequestRef) []pullRequestRef {
+	if len(src) == 0 || len(dst) >= maxPRRefsPerPost {
+		return dst
+	}
+	seen := make(map[string]bool, len(dst))
+	for _, r := range dst {
+		seen[r.URL] = true
+	}
+	for _, r := range src {
+		if r.URL == "" || seen[r.URL] {
+			continue
+		}
+		seen[r.URL] = true
+		dst = append(dst, r)
+		if len(dst) >= maxPRRefsPerPost {
+			break
+		}
+	}
+	return dst
 }
 
 type summaryEntry struct {
@@ -282,20 +408,27 @@ func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, boo
 		return out, false
 	}
 	var agents []string
+	var prRefs []pullRequestRef
 	for i := len(latest) - 1; i >= 0; i-- {
 		_, mSkills := extractMessageToolActivity(latest[i])
 		skills = mergeSkills(skills, mSkills...)
 		if hasText(latest[i]) {
 			skills = mergeSkills(skills, extractTextSkills(kind, sid, *latest[i].Content, nil)...)
 			if latest[i].Role == roleUser {
-				if card, ok := s.parseKanbanCard(*latest[i].Content); ok && card.Assignee != "" {
-					agents = mergeSkills(agents, card.Assignee)
+				if card, ok := s.parseKanbanCard(*latest[i].Content); ok {
+					if card.Assignee != "" {
+						agents = mergeSkills(agents, card.Assignee)
+					}
+					if card.Summary != "" {
+						prRefs = mergePullRequestRefs(prRefs, extractPullRequestRefs(card.Summary)...)
+					}
 				}
 			}
 		}
 		if latest[i].Role != roleAssistant || !hasText(latest[i]) {
 			continue
 		}
+		prRefs = mergePullRequestRefs(prRefs, extractPullRequestRefs(*latest[i].Content)...)
 		if out.Replies == 0 {
 			out.Latest = summaryLine(*latest[i].Content)
 		}
@@ -303,6 +436,7 @@ func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, boo
 	}
 	out.Skills = skills
 	out.Agents = agents
+	out.PullRequests = prRefs
 	return out, true
 }
 

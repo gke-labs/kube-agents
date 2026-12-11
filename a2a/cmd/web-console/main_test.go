@@ -2682,3 +2682,57 @@ console.log(JSON.stringify({
 		t.Errorf("renderAlertsEmptyStateHtml output checks = %s, want %s", got, want)
 	}
 }
+
+func TestPagePRLinksAndInlineRendering(t *testing.T) {
+	script := pageJS(t,
+		"escapeHtml",
+		"SKILL_CATALOG",
+		"SKILL_BY_NAME",
+		"skillInfo",
+		"renderInline",
+		"extractPRLinks",
+		"renderPRLinkPills",
+		"renderPRLinksBar",
+		"renderSummaryPRLinks",
+		"BLOCKED_NO_RESULT_TEXT",
+		"BLOCKED_NO_PR_TEXT",
+		"PR_INTENT_RE",
+		"BLOCKED_STATUS_RE",
+		"blockedWithoutResultNote",
+		"renderPRBanner",
+	) + `
+const skillUsage = new Set();
+const codeWithLink = renderInline("Use ` + "`[PR #2](https://github.com/acme/infra/pull/2)`" + ` here");
+const linkWithCode = renderInline("[` + "`PR #2`" + `](https://github.com/acme/infra/pull/2)");
+const angleUrl = renderInline("See <https://github.com/acme/infra/pull/42>");
+const boldUrl = renderInline("Review **https://github.com/acme/infra/pull/42** now.");
+const ampUrl = renderInline("Query https://example.com/?a=1&b=2&");
+const xssLink = renderInline("[bad](javascript:alert(1))");
+const refs = extractPRLinks("Opened **https://github.com/acme/infra/pull/42** and https://gitlab.example.com/acme/sub/repo/-/merge_requests/7.");
+const banner = renderPRBanner("Opened https://gitea.example.com/platform-ops/fleet-gitops/pulls/5");
+const bar = renderPRLinksBar("Opened https://gitea.example.com/platform-ops/fleet-gitops/pulls/5");
+const summaryPills = renderSummaryPRLinks([{kind:"PR",number:"5",url:"https://gitea.example.com/platform-ops/fleet-gitops/pulls/5",repo_name:"platform-ops/fleet-gitops",repo_url:"https://gitea.example.com/platform-ops/fleet-gitops"}]);
+const blockedPR = blockedWithoutResultNote("blocked", "Open PR for fix");
+const blockedOther = blockedWithoutResultNote("blocked", "Investigate pod");
+const doneNote = blockedWithoutResultNote("completed", "Open PR for fix");
+console.log(JSON.stringify({
+  codeKeepsLiteralLink: codeWithLink.includes("<code>[PR #2](https://github.com/acme/infra/pull/2)</code>") && !codeWithLink.includes("\u0000"),
+  linkKeepsInlineCode: linkWithCode.includes("<a class=\"msg-link\" href=\"https://github.com/acme/infra/pull/2\"") && linkWithCode.includes("<code>PR #2</code>"),
+  angleUrlLinkified: angleUrl.includes("&lt;<a class=\"msg-link\" href=\"https://github.com/acme/infra/pull/42\"") && angleUrl.includes("&gt;"),
+  boldUrlLinkified: boldUrl.includes("<strong><a class=\"msg-link\" href=\"https://github.com/acme/infra/pull/42\""),
+  ampUrlIntact: ampUrl.includes("href=\"https://example.com/?a=1&amp;b=2&amp;\""),
+  xssBlocked: !xssLink.includes("<a ") && !xssLink.includes("href="),
+  extractedTwoRefs: refs.length === 2 && refs[0].number === "42" && refs[1].kind === "MR" && refs[1].number === "7",
+  bannerHasReviewButton: banner.includes("pr-banner-link") && banner.includes("#5 in platform-ops/fleet-gitops") && banner.includes("Open to review and merge"),
+  barHasRepoPill: bar.includes("pr-links-bar") && bar.includes("Repo: platform-ops/fleet-gitops"),
+  summaryHasPostPills: summaryPills.includes("post-pr-links") && summaryPills.includes("PR #5") && summaryPills.includes("Repo: platform-ops/fleet-gitops"),
+  blockedPRNote: blockedPR.includes(BLOCKED_NO_PR_TEXT) && blockedPR.includes(BLOCKED_NO_RESULT_TEXT),
+  blockedOtherNote: !blockedOther.includes(BLOCKED_NO_PR_TEXT) && blockedOther.includes(BLOCKED_NO_RESULT_TEXT),
+  doneNoNote: doneNote === "",
+}));
+`
+	want := `{"codeKeepsLiteralLink":true,"linkKeepsInlineCode":true,"angleUrlLinkified":true,"boldUrlLinkified":true,"ampUrlIntact":true,"xssBlocked":true,"extractedTwoRefs":true,"bannerHasReviewButton":true,"barHasRepoPill":true,"summaryHasPostPills":true,"blockedPRNote":true,"blockedOtherNote":true,"doneNoNote":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("PR links & inline rendering checks = %s, want %s", got, want)
+	}
+}

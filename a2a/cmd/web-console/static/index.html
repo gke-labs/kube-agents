@@ -1081,6 +1081,96 @@
         line-height: 1.45;
       }
 
+      .msg-link {
+        color: var(--gcp-blue);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+        word-break: break-word;
+      }
+      .msg-link:hover {
+        color: var(--gcp-blue-hover);
+      }
+      .pr-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        margin: 6px 0 10px;
+        padding: 10px 12px;
+        border: 1px solid #d7aefb;
+        border-left: 4px solid #9334e6;
+        border-radius: 8px;
+        background: #faf5ff;
+        font-size: 13px;
+      }
+      .pr-banner-label {
+        font-weight: 700;
+        color: #5b1e96;
+      }
+      .pr-banner-link {
+        font-weight: 700;
+        color: #7627bb;
+        text-decoration: underline;
+        text-underline-offset: 2px;
+        word-break: break-word;
+      }
+      .pr-banner-link:hover {
+        color: #5b1e96;
+      }
+      .pr-banner-hint {
+        color: var(--text-muted);
+        font-size: 12px;
+      }
+      .pr-links-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 8px;
+        padding-top: 8px;
+        border-top: 1px solid var(--border-subtle);
+      }
+      .post-pr-links {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .pr-link-pill,
+      .repo-link-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 4px 10px;
+        border-radius: 6px;
+        text-decoration: none;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .pr-link-pill {
+        background: #f3e8fd;
+        color: #7627bb;
+        border: 1px solid #d7aefb;
+      }
+      .pr-link-pill:hover {
+        background: #e9d5fb;
+        border-color: #9334e6;
+      }
+      .repo-link-pill {
+        background: #e6f4ea;
+        color: #137333;
+        border: 1px solid #a8dab5;
+      }
+      .repo-link-pill:hover {
+        background: #ceead6;
+        border-color: #188038;
+      }
+
       .empty-state {
         display: flex;
         flex-direction: column;
@@ -4787,10 +4877,64 @@
         return `$${v.toFixed(2)}`;
       }
 
-      // Inline formatting for text outside code fences, including @mention pills.
+      // Inline formatting for text outside code fences, including clickable
+      // HTTP(S) links, inline code, bold text, @mention pills, and $skill pills.
       function renderInline(text) {
-        let html = escapeHtml(text);
-        html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+        const safeLinkUrl = (raw) => {
+          try {
+            const decoded = String(raw || "").replace(/&amp;/g, "&");
+            const u = new URL(decoded);
+            if (u.protocol === "http:" || u.protocol === "https:") {
+              return u.href;
+            }
+          } catch (_) {}
+          return "";
+        };
+        const tokens = [];
+        const stash = (fragment) => {
+          const id = tokens.length;
+          tokens.push(fragment);
+          return `\u0000T${id}\u0000`;
+        };
+        let html = escapeHtml(text).replace(/\u0000/g, "");
+        // Inline code spans protected first so Markdown links or bare URLs
+        // inside backticks stay literal code instead of being linkified.
+        html = html.replace(/`([^`\n]+)`/g, (_, code) =>
+          stash(`<code>${code}</code>`),
+        );
+        // Markdown links [label](https://...) next so URLs are not double-linkified.
+        html = html.replace(
+          /\[([^\]\n]+)\]\((https?:\/\/[^\s)<>]+)\)/g,
+          (m0, label, rawUrl) => {
+            const href = safeLinkUrl(rawUrl);
+            if (!href) return m0;
+            const formattedLabel = label.replace(
+              /\*\*([^*\n]+)\*\*/g,
+              "<strong>$1</strong>",
+            );
+            return stash(
+              `<a class="msg-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${formattedLabel}</a>`,
+            );
+          },
+        );
+        // Bare http(s) URLs outside links and inline code. html is already
+        // escaped, so stop before escaped delimiters (&lt;, &gt;, &quot;, &#039;)
+        // and decode &amp; before stripping trailing punctuation.
+        html = html.replace(
+          /(^|[\s(*]|&lt;|&quot;|&#039;)(https?:\/\/(?:(?!&(?:lt|gt|quot|#039);)[^\s<>()\[\]"'*])+)/g,
+          (m0, pre, rawUrl) => {
+            let urlPart = rawUrl.replace(/&amp;/g, "&");
+            let trail = "";
+            const punct = urlPart.match(/[.,;:!?*]+$/);
+            if (punct) {
+              trail = punct[0];
+              urlPart = urlPart.slice(0, -trail.length);
+            }
+            const href = safeLinkUrl(urlPart);
+            if (!href) return m0;
+            return `${pre}${stash(`<a class="msg-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(urlPart)}</a>`)}${escapeHtml(trail)}`;
+          },
+        );
         html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
         html = html.replace(
           /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
@@ -4806,9 +4950,149 @@
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
         );
+        while (/\u0000T(\d+)\u0000/.test(html)) {
+          html = html.replace(
+            /\u0000T(\d+)\u0000/g,
+            (_, idx) => tokens[Number(idx)] || "",
+          );
+        }
         return html
           .split(/\n{2,}/)
           .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
+          .join("");
+      }
+
+      // Extracts PR/MR URLs from agent or kanban text and derives each one's
+      // parent repository name and URL so responses always link the repo too.
+      function extractPRLinks(text) {
+        if (!text) return [];
+        const matches = String(text).match(/https?:\/\/[^\s<>()\[\]"'`*]+/g);
+        if (!matches) return [];
+        const out = [];
+        const seen = new Set();
+        for (const raw of matches) {
+          const cleaned = raw.replace(/[.,;:!?*]+$/, "");
+          let u;
+          try {
+            u = new URL(cleaned);
+          } catch (_) {
+            continue;
+          }
+          if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+          const origin = `${u.protocol}//${u.host}`;
+          let ref = null;
+          let m = u.pathname.match(
+            /^\/([^/]+(?:\/[^/]+)+)\/-\/merge_requests\/([0-9]+)(?:\/.*)?$/,
+          );
+          if (m) {
+            ref = {
+              kind: "MR",
+              number: m[2],
+              url: `${origin}/${m[1]}/-/merge_requests/${m[2]}`,
+              repoName: m[1],
+              repoUrl: `${origin}/${m[1]}`,
+            };
+          } else if (
+            (m = u.pathname.match(
+              /^\/projects\/([^/]+)\/repos\/([^/]+)\/pull-requests\/([0-9]+)(?:\/.*)?$/,
+            ))
+          ) {
+            ref = {
+              kind: "PR",
+              number: m[3],
+              url: `${origin}/projects/${m[1]}/repos/${m[2]}/pull-requests/${m[3]}`,
+              repoName: `${m[1]}/${m[2]}`,
+              repoUrl: `${origin}/projects/${m[1]}/repos/${m[2]}`,
+            };
+          } else if (
+            (m = u.pathname.match(
+              /^\/([^/]+)\/([^/]+)\/pull-requests\/([0-9]+)(?:\/.*)?$/,
+            ))
+          ) {
+            ref = {
+              kind: "PR",
+              number: m[3],
+              url: `${origin}/${m[1]}/${m[2]}/pull-requests/${m[3]}`,
+              repoName: `${m[1]}/${m[2]}`,
+              repoUrl: `${origin}/${m[1]}/${m[2]}`,
+            };
+          } else if (
+            (m = u.pathname.match(
+              /^\/([^/]+)\/([^/]+)\/(pull|pulls)\/([0-9]+)(?:\/.*)?$/,
+            ))
+          ) {
+            ref = {
+              kind: "PR",
+              number: m[4],
+              url: `${origin}/${m[1]}/${m[2]}/${m[3]}/${m[4]}`,
+              repoName: `${m[1]}/${m[2]}`,
+              repoUrl: `${origin}/${m[1]}/${m[2]}`,
+            };
+          }
+          if (!ref || seen.has(ref.url)) continue;
+          seen.add(ref.url);
+          out.push(ref);
+        }
+        return out;
+      }
+
+      function renderPRLinkPills(refs, className) {
+        if (!Array.isArray(refs) || refs.length === 0) return "";
+        const pills = [];
+        const seenRepos = new Set();
+        refs.forEach((r) => {
+          if (!r || !r.url) return;
+          const label = r.kind === "MR" ? `MR !${r.number}` : `PR #${r.number}`;
+          pills.push(
+            `<a class="pr-link-pill" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer" title="Open ${escapeHtml(label)}">${escapeHtml(label)} &nearr;</a>`,
+          );
+          const repoUrl = r.repo_url || r.repoUrl || "";
+          const repoName = r.repo_name || r.repoName || "";
+          if (repoUrl && !seenRepos.has(repoUrl)) {
+            seenRepos.add(repoUrl);
+            pills.push(
+              `<a class="repo-link-pill" href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" title="Open repository ${escapeHtml(repoName)}">Repo: ${escapeHtml(repoName || repoUrl)} &nearr;</a>`,
+            );
+          }
+        });
+        return pills.length
+          ? `<div class="${escapeHtml(className)}">${pills.join("")}</div>`
+          : "";
+      }
+
+      function renderPRLinksBar(text) {
+        return renderPRLinkPills(extractPRLinks(text), "pr-links-bar");
+      }
+
+      function renderSummaryPRLinks(refs) {
+        return renderPRLinkPills(refs, "post-pr-links");
+      }
+
+      // What a kanban card says when it stopped without a result or reason.
+      const BLOCKED_NO_RESULT_TEXT =
+        "This task stopped and is waiting for input. The notification did not include the reason: ask \u201cwhy is this task blocked?\u201d in this thread to see it.";
+      const BLOCKED_NO_PR_TEXT = "No pull request link was returned.";
+      const PR_INTENT_RE = /\b(PR|pull request|merge request)\b/i;
+      const BLOCKED_STATUS_RE = /^blocked/i;
+
+      function blockedWithoutResultNote(status, title) {
+        if (!BLOCKED_STATUS_RE.test(status || "")) return "";
+        const noPR = PR_INTENT_RE.test(title || "")
+          ? " " + escapeHtml(BLOCKED_NO_PR_TEXT)
+          : "";
+        return `<p>${escapeHtml(BLOCKED_NO_RESULT_TEXT)}${noPR}</p>`;
+      }
+
+      function renderPRBanner(text) {
+        const refs = extractPRLinks(text);
+        if (refs.length === 0) return "";
+        return refs
+          .map((r) => {
+            const noun = r.kind === "MR" ? "Merge request" : "Pull request";
+            const label = r.kind === "MR" ? `!${r.number}` : `#${r.number}`;
+            const where = r.repoName ? ` in ${r.repoName}` : "";
+            return `<div class="pr-banner"><span class="pr-banner-label">${noun}</span><a class="pr-banner-link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label + where)} &nearr;</a><span class="pr-banner-hint">Open to review and merge</span></div>`;
+          })
           .join("");
       }
 
@@ -4978,8 +5262,21 @@
             card && card.title
               ? `<div class="msg-card-title">${escapeHtml(card.title)}</div>`
               : "";
-          const rawSummary = card && card.summary ? card.summary : text;
-          const body = renderMarkdown(rawSummary);
+          const hasSummary = !!(card && card.summary);
+          const rawSummary = hasSummary ? card.summary : text;
+          const blockedNote =
+            !hasSummary && typeof blockedWithoutResultNote === "function"
+              ? blockedWithoutResultNote(status, card && card.title)
+              : "";
+          const body = blockedNote || renderMarkdown(rawSummary);
+          const prBanner =
+            !blockedNote && typeof renderPRBanner === "function"
+              ? renderPRBanner(rawSummary)
+              : "";
+          const prLinksBar =
+            !blockedNote && typeof renderPRLinksBar === "function"
+              ? renderPRLinksBar(rawSummary)
+              : "";
           const artId = registerArtifact(
             (card && card.title) || `Task ${taskId}`,
             rawSummary,
@@ -4992,7 +5289,9 @@
             <button type="button" class="btn-msg-act" data-open-art="${artId}" title="Expand specialist report in modal">&#10530; Expand</button>
           </div>
           ${title}
+          ${prBanner}
           <div class="msg-card-summary">${body}</div>
+          ${prLinksBar}
           <div class="msg-card-foot">Summary from kanban task ${escapeHtml(taskId)}</div>
         </div>`;
         }
@@ -5000,7 +5299,20 @@
           const preview = escapeHtml(text.slice(0, 300).trim()) + "\u2026";
           return `<p>${preview}</p><details class="prompt-details"><summary>Show full message (${escapeHtml(formatCount(text.length))} chars)</summary><div class="prompt-raw">${renderMarkdown(text)}</div></details>`;
         }
-        return renderStepsSummaryHtml(meta) + renderMarkdown(text);
+        const prBanner =
+          role === "agent" && typeof renderPRBanner === "function"
+            ? renderPRBanner(text)
+            : "";
+        const prLinksBar =
+          role === "agent" && typeof renderPRLinksBar === "function"
+            ? renderPRLinksBar(text)
+            : "";
+        return (
+          renderStepsSummaryHtml(meta) +
+          prBanner +
+          renderMarkdown(text) +
+          prLinksBar
+        );
       }
 
       // Builds one message row. at is the message's epoch seconds; a message
@@ -5491,6 +5803,7 @@
             <div class="post-subject${head.muted ? " muted" : ""}">${escapeHtml(head.text)}</div>
             ${latest ? `<div class="post-reply"><b>Agent:</b> ${escapeHtml(latest)}</div>` : ""}
             ${skillRowHtml(p.summary && p.summary.skills, "Skills")}
+            ${renderSummaryPRLinks(p.summary && p.summary.pull_requests)}
             <div class="post-foot">
               <button type="button" class="post-open" data-post="${escapeHtml(p.id)}">${escapeHtml(label)}</button>
               <button type="button" class="post-pin${isPinned ? " pinned" : ""}" data-pin="${escapeHtml(p.id)}" title="${isPinned ? "Unpin incident" : "Pin incident to top of rail"}">${isPinned ? "&#9733; Pinned" : "&#9734; Pin"}</button>
