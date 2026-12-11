@@ -110,6 +110,13 @@ type InboundMessage struct {
 	// False for a typed message, and for every backend but Slack, Google
 	// Chat and Teams.
 	Click bool
+	// GatewayPressOn is the message a press of a gateway-owned choice
+	// (chatmsg.Choice.Gateway) was made on, as the backend names it (the
+	// id PostMessage returned for it); "" for any other message. Set by an
+	// adapter only on its gateway-owned press path, so a confirm can be
+	// held to a press on the gateway's own card (confirm.go), never to a
+	// look-alike button on another message.
+	GatewayPressOn string
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so

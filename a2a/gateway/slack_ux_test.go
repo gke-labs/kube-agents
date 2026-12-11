@@ -811,7 +811,7 @@ func TestSlackGatewayOwnedPressPassesThroughUnclaimed(t *testing.T) {
 	if !ok {
 		t.Fatal("a gateway-owned press must reach the gateway")
 	}
-	want := InboundMessage{Conversation: conv, Kind: "group", AuthorID: "U2", MessageID: "60.1", Text: "Start fresh", Click: true}
+	want := InboundMessage{Conversation: conv, Kind: "group", AuthorID: "U2", MessageID: "60.1", Text: "Start fresh", Click: true, GatewayPressOn: "50.0"}
 	if !reflect.DeepEqual(bystander, want) {
 		t.Errorf("bystander's turn = %+v, want %+v", bystander, want)
 	}

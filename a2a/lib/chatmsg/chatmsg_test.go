@@ -823,3 +823,27 @@ func TestACarriedGatewayMarkIsRefusedOnTheWire(t *testing.T) {
 		t.Errorf("ReadNotify = %+v, want the message refused for its gateway mark", r)
 	}
 }
+
+// TestACarriedChoiceMayNotLookLikeAProposalAnswer: a choice whose text or
+// reply reads as a confirm card's answer is refused on a carried message, so
+// no model-drawn button can stand in for the gateway's.
+func TestACarriedChoiceMayNotLookLikeAProposalAnswer(t *testing.T) {
+	for _, ch := range []Choice{
+		{Text: "Continue", Reply: "Continue: confirm proposal schedule-0a1b"},
+		{Text: "Confirm proposal schedule-0a1b"},
+		{Text: "Yes", Reply: "  CANCEL proposal schedule-0a1b"},
+	} {
+		m := full()
+		m.Choices = []Choice{ch}
+		layout, _ := Validate(m, Result)
+		if ch.Reply != "" && !IsProposalReply(ch.Reply) {
+			if layout != nil {
+				t.Errorf("%+v: Validate = %v, want it allowed", ch, layout)
+			}
+			continue
+		}
+		if ruleField(layout) != "choices[0].reply" {
+			t.Errorf("%+v: Validate = %v, want a choices[0].reply refusal", ch, layout)
+		}
+	}
+}

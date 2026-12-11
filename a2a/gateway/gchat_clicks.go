@@ -417,12 +417,13 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		a.rememberUserLocked(click.User)
 		a.mu.Unlock()
 		return InboundMessage{
-			Conversation: bound,
-			Kind:         kind,
-			AuthorID:     click.User.Email,
-			MessageID:    id,
-			Text:         reply,
-			Click:        true,
+			Conversation:   bound,
+			Kind:           kind,
+			AuthorID:       click.User.Email,
+			MessageID:      id,
+			Text:           reply,
+			Click:          true,
+			GatewayPressOn: ev.Message.Name,
 		}, ""
 	}
 	if ux.answered[ev.Message.Name] {

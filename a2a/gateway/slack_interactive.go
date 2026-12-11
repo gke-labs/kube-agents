@@ -579,6 +579,7 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		Click:        true,
 	}
 	if gatewayOwned {
+		turn.GatewayPressOn = p.Message.TS
 		// The gateway's to answer (#8959), by the button's mark or by the
 		// adapter's record of the message (so a press whose mark was
 		// stripped is the gateway's too): the presser's message alone. No

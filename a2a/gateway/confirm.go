@@ -51,7 +51,10 @@ const (
 	proposalTTL = 15 * time.Minute
 	// proposalCardMax bounds the card's field block: a proposal that does
 	// not fit is refused, never shown in part.
-	proposalCardMax = 2000
+	proposalCardMax = 1800
+	// proposalBytesMax bounds the canonical bytes themselves, well inside
+	// the bucket's 64KiB value once stored (base64 in the record).
+	proposalBytesMax = 16 << 10
 	// proposalConfirmPrefix and proposalCancelPrefix begin the two buttons'
 	// replies, which the gateway reads back (parseProposalAnswer).
 	proposalConfirmPrefix = "Confirm proposal "
@@ -67,16 +70,18 @@ const (
 // The card's fixed words. The field values are the proposal's; nothing else
 // on the card comes from anywhere but here.
 const (
-	proposalConfirmLabel   = "Confirm"
-	proposalCancelLabel    = "Cancel"
-	proposalExpiresLine    = "This proposal lapses at %s UTC. Only the person who asked can confirm it."
-	proposalNotYoursNotice = "Only the person who asked for this change can confirm or cancel it."
-	proposalLapsedLine     = "ℹ️ This proposal lapsed before it was confirmed. Nothing was changed."
-	proposalCancelledLine  = "❎ Cancelled. Nothing was changed."
-	proposalReplacedLine   = "ℹ️ Replaced by a newer proposal. Nothing was changed."
-	proposalVoidedLine     = "ℹ️ Withdrawn: the conversation was reset or stopped. Nothing was changed."
-	proposalGoneNotice     = "That proposal has lapsed, been answered, or been replaced. Nothing was changed."
-	proposalFailedLine     = "⚠️ Not applied: the change could not be recorded. Nothing was changed."
+	proposalConfirmLabel       = "Confirm"
+	proposalCancelLabel        = "Cancel"
+	proposalExpiresLine        = "This proposal lapses at %s UTC. Only the person who asked can confirm it."
+	proposalNotYoursNotice     = "Only the person who asked for this change can confirm or cancel it."
+	proposalLapsedLine         = "ℹ️ This proposal lapsed before it was confirmed. Nothing was changed. Ask again for a new one."
+	proposalCancelledLine      = "❎ Cancelled. Nothing was changed."
+	proposalReplacedLine       = "ℹ️ Replaced by a newer proposal. Nothing was changed."
+	proposalVoidedLine         = "ℹ️ Withdrawn: the conversation was reset or stopped. Nothing was changed."
+	proposalGoneNotice         = "That proposal has lapsed, been answered, or been replaced. Nothing was changed. Ask again if you still want the change."
+	proposalFailedLine         = "⚠️ Not applied: the change could not be recorded. Nothing was changed. Ask again to retry."
+	proposalUncheckedLine      = "⚠️ The proposal could not be checked just now. Nothing was changed. Press the button again in a moment."
+	proposalPressTheCardNotice = "To confirm or cancel, press the button on the proposal itself. Nothing was changed."
 )
 
 // ErrProposalsUnavailable is Propose's answer on a bus with no proposals
@@ -103,9 +108,12 @@ type Proposal struct {
 	TaskID       string        `json:"taskId"`
 	Conversation string        `json:"conversation"`
 	MessageID    string        `json:"messageId,omitempty"`
-	Created      time.Time     `json:"created"`
-	Expires      time.Time     `json:"expires"`
-	State        string        `json:"state"`
+	// TextCard is a card posted as text, on a backend that drew no
+	// buttons: only there does a typed reply count as a press.
+	TextCard bool      `json:"textCard,omitempty"`
+	Created  time.Time `json:"created"`
+	Expires  time.Time `json:"expires"`
+	State    string    `json:"state"`
 }
 
 // ProposalLabels is how a kind names its card and fields: Headline is the
@@ -220,6 +228,9 @@ func (g *Gateway) Propose(ctx context.Context, kind ProposalKind, requester Task
 	if requester.Backend == "" || requester.Subject == "" || conversation == "" {
 		return "", &ProposalRefusedError{Reason: "the change names no requester or conversation to ask in"}
 	}
+	if len(canonical) > proposalBytesMax {
+		return "", &ProposalRefusedError{Reason: fmt.Sprintf("the change is too large to confirm (%d bytes, at most %d)", len(canonical), proposalBytesMax)}
+	}
 	fields, err := proposalFields(canonical)
 	if err != nil {
 		return "", err
@@ -243,15 +254,18 @@ func (g *Gateway) Propose(ctx context.Context, kind ProposalKind, requester Task
 	p := Proposal{ID: id, Kind: kind, Hash: hex.EncodeToString(sum[:]), Canonical: canonical, Requester: requester,
 		TaskID: taskID, Conversation: conversation, Created: now, Expires: expires, State: proposalOpen}
 	msgID, err := g.adapter.PostMessage(conversation, card)
+	textCard := false
 	if errors.Is(err, ErrTextOnly) || errors.Is(err, ErrLayoutRefused) {
 		// A backend that draws no buttons: the card's text names the two
 		// replies, typed, which reach answerProposal the same way.
 		msgID, err = g.adapter.PostMessage(conversation, OutMessage{Text: card.Text})
+		textCard = true
 	}
 	if err != nil {
 		return "", fmt.Errorf("post the confirm card: %w", err)
 	}
 	p.MessageID = msgID
+	p.TextCard = textCard
 	key := proposalKey(kind, conversation)
 	var replaced *Proposal
 	for attempt := 0; attempt < 3; attempt++ {
@@ -330,48 +344,86 @@ func parseProposalAnswer(text string) (id string, confirm, ok bool) {
 	default:
 		return "", false, false
 	}
-	kind, _, found := strings.Cut(id, "-")
-	if !found || kind == "" || strings.ContainsAny(id, " \t\n") {
+	if !proposalIDShape(id) {
 		return "", false, false
 	}
 	return id, confirm, true
+}
+
+// proposalIDShape is newProposalID's shape: a kind of lowercase letters, a
+// hyphen and 32 lowercase hex digits. Anything else typed after the words
+// is an ordinary message, not a press.
+func proposalIDShape(id string) bool {
+	i := strings.LastIndexByte(id, '-')
+	if i <= 0 || len(id)-i-1 != 32 {
+		return false
+	}
+	for _, r := range id[:i] {
+		if r < 'a' || r > 'z' {
+			return false
+		}
+	}
+	for _, r := range id[i+1:] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// proposalIDKind is the kind an id was minted for.
+func proposalIDKind(id string) ProposalKind {
+	return ProposalKind(id[:strings.LastIndexByte(id, '-')])
 }
 
 // answerProposal takes a press of a proposal's Confirm or Cancel in
 // conversation from presser. A press is never authority: it names an id,
 // and the record decides who may answer and what is applied.
 func (g *Gateway) answerProposal(ctx context.Context, conversation string, presser TaskRequester, msg InboundMessage, backend, id string, confirm bool) {
-	kindName, _, _ := strings.Cut(id, "-")
-	kind := ProposalKind(kindName)
+	kind := proposalIDKind(id)
 	entry, ok := g.proposalKind(kind)
 	if !ok {
-		g.post(conversation, proposalGoneNotice)
+		g.tellPresserOnly(conversation, msg, proposalGoneNotice)
 		return
 	}
 	kv, err := g.proposalStore(ctx)
 	if err != nil {
 		g.log.Warn("proposal answer: no proposals bucket", "conversation", conversation, "err", err)
-		g.post(conversation, proposalGoneNotice)
+		g.tellPresserOnly(conversation, msg, proposalUncheckedLine)
 		return
 	}
 	key := proposalKey(kind, conversation)
 	p, rev, err := readProposal(ctx, kv, key)
 	if err != nil {
 		g.log.Warn("proposal answer: read failed", "conversation", conversation, "err", err)
+		g.post(conversation, proposalUncheckedLine)
 		return
 	}
 	if p == nil || p.ID != id || p.State != proposalOpen || p.Conversation != conversation {
-		g.post(conversation, proposalGoneNotice)
+		if p != nil && p.ID == id && p.State == proposalUsed && presser == p.Requester {
+			// The requester's own second press: the card already says
+			// what happened.
+			return
+		}
+		g.tellPresserOnly(conversation, msg, proposalGoneNotice)
+		return
+	}
+	if !p.TextCard && (msg.GatewayPressOn == "" || msg.GatewayPressOn != p.MessageID) {
+		// A card with buttons is answered only by a press on that card: a
+		// typed copy of its reply, or a button on another message whose
+		// reply looks like it (one a model could have drawn), is refused.
+		g.tellPresserOnly(conversation, msg, proposalPressTheCardNotice)
+		g.log.Info("proposal answer refused: not a press on its card", "proposal", id, "conversation", conversation)
 		return
 	}
 	if presser != p.Requester {
-		g.tellProposalPresser(conversation, msg, backend)
+		g.tellPresserOnly(conversation, msg, proposalNotYoursNotice)
 		g.log.Info("proposal answer refused: not the requester", "proposal", id, "conversation", conversation)
 		return
 	}
 	if !g.proposalNow().Before(p.Expires) {
 		p.State = proposalVoided
-		g.putProposal(ctx, kv, key, *p, rev)
+		_, _ = g.putProposal(ctx, kv, key, *p, rev)
 		g.editLine(conversation, p.MessageID, proposalLapsedLine, "")
 		return
 	}
@@ -381,9 +433,12 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 	} else {
 		next.State = proposalCancelled
 	}
-	if !g.putProposal(ctx, kv, key, next, rev) {
-		// Another press, or a newer proposal, took it first.
-		g.post(conversation, proposalGoneNotice)
+	if won, err := g.putProposal(ctx, kv, key, next, rev); !won {
+		if err != nil {
+			g.post(conversation, proposalUncheckedLine)
+		}
+		// Otherwise another press of the requester's, or a newer proposal,
+		// took it first: nothing to say.
 		return
 	}
 	if !confirm {
@@ -409,36 +464,41 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 	g.log.Info("proposal confirmed", "proposal", id, "conversation", conversation, "applied", out.Done, "hash", p.Hash)
 }
 
-// putProposal writes p at key over revision rev, reporting whether it won.
-func (g *Gateway) putProposal(ctx context.Context, kv jetstream.KeyValue, key string, p Proposal, rev uint64) bool {
+// putProposal writes p at key over revision rev, reporting whether it won;
+// err is a store failure, nil for a compare-and-set another write won.
+func (g *Gateway) putProposal(ctx context.Context, kv jetstream.KeyValue, key string, p Proposal, rev uint64) (bool, error) {
 	raw, err := json.Marshal(p)
 	if err != nil {
-		return false
+		return false, err
 	}
 	if _, err := kv.Update(ctx, key, raw, rev); err != nil {
-		if !isWrongLastSequence(err) {
-			g.log.Warn("proposal write failed", "proposal", p.ID, "err", err)
+		if isWrongLastSequence(err) {
+			return false, nil
 		}
-		return false
+		g.log.Warn("proposal write failed", "proposal", p.ID, "err", err)
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
-// tellProposalPresser tells a presser who is not the requester why nothing
-// happened: privately where the backend can, else in the conversation. The
-// card is left as it is.
-func (g *Gateway) tellProposalPresser(conversation string, msg InboundMessage, backend string) {
+// tellPresserOnly tells the presser alone why their press changed nothing,
+// where the backend posts to one reader (PrivatePoster), and otherwise says
+// nothing in the conversation: a press that is not the requester's, or not
+// on the card, concerns the presser only. The card is left as it is.
+func (g *Gateway) tellPresserOnly(conversation string, msg InboundMessage, text string) {
 	if poster, ok := g.adapter.(PrivatePoster); ok && msg.Viewer != "" {
-		if err := poster.PostPrivate(conversation, msg.Viewer, proposalNotYoursNotice); err == nil {
+		if err := poster.PostPrivate(conversation, msg.Viewer, text); err == nil {
 			return
 		}
 	}
-	g.post(conversation, proposalNotYoursNotice)
+	g.log.Info("proposal press not answered: the backend posts no private message", "conversation", conversation)
 }
 
-// voidProposals withdraws every open proposal in conversation (a /new or a
-// stop): each card says so, and a later press finds nothing to confirm.
-func (g *Gateway) voidProposals(ctx context.Context, conversation string) {
+// voidProposals withdraws the open proposals in conversation: every one on
+// a /new (by nil by), and on a stop only by's own, so nobody else's stop
+// withdraws a person's pending change. Each card says so, and a later press
+// finds nothing to confirm.
+func (g *Gateway) voidProposals(ctx context.Context, conversation string, by *TaskRequester) {
 	kinds := g.registeredProposalKinds()
 	if len(kinds) == 0 {
 		return
@@ -450,12 +510,20 @@ func (g *Gateway) voidProposals(ctx context.Context, conversation string) {
 	for _, kind := range kinds {
 		key := proposalKey(kind, conversation)
 		p, rev, err := readProposal(ctx, kv, key)
-		if err != nil || p == nil || p.State != proposalOpen {
+		if err != nil {
+			g.log.Warn("proposal void: read failed", "conversation", conversation, "err", err)
+			continue
+		}
+		if p == nil || p.State != proposalOpen || (by != nil && *by != p.Requester) {
 			continue
 		}
 		next := *p
 		next.State = proposalVoided
-		if g.putProposal(ctx, kv, key, next, rev) && p.MessageID != "" {
+		won, err := g.putProposal(ctx, kv, key, next, rev)
+		if err != nil {
+			g.log.Warn("proposal void: write failed", "proposal", p.ID, "conversation", conversation, "err", err)
+		}
+		if won && p.MessageID != "" {
 			g.editLine(conversation, p.MessageID, proposalVoidedLine, "")
 		}
 	}
@@ -495,15 +563,26 @@ func proposalFields(canonical []byte) ([]proposalField, error) {
 }
 
 func walkProposalObject(dec *json.Decoder, prefix string, out *[]proposalField) error {
+	var seen []string
+	empty := true
 	for dec.More() {
+		empty = false
 		tok, err := dec.Token()
 		if err != nil {
 			return &ProposalRefusedError{Reason: "the change is not valid JSON"}
 		}
 		key, _ := tok.(string)
-		if err := proposalTextOK("a field name", key); err != nil {
-			return err
+		if !proposalKeyShape(key) {
+			return &ProposalRefusedError{Reason: fmt.Sprintf("the field name %q is not plain letters, digits, - and _", key)}
 		}
+		for _, k := range seen {
+			// A consumer's decoder matches names case aside, and takes the
+			// last of two: the card would show one value and write another.
+			if strings.EqualFold(k, key) {
+				return &ProposalRefusedError{Reason: fmt.Sprintf("the field %q appears twice", key)}
+			}
+		}
+		seen = append(seen, key)
 		path := key
 		if prefix != "" {
 			path = prefix + "." + key
@@ -516,7 +595,26 @@ func walkProposalObject(dec *json.Decoder, prefix string, out *[]proposalField) 
 	if err != nil {
 		return &ProposalRefusedError{Reason: "the change is not valid JSON"}
 	}
+	if empty && prefix != "" {
+		// An empty object is written too, so the card says so.
+		*out = append(*out, proposalField{Path: prefix, Index: -1, Value: "(empty)"})
+	}
 	return nil
+}
+
+// proposalKeyShape is a field name a card can show and every decoder reads
+// alike: ASCII letters, digits, '-' and '_', and no dot (which would collide
+// with a nested path).
+func proposalKeyShape(k string) bool {
+	if k == "" {
+		return false
+	}
+	for _, r := range k {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func walkProposalValue(dec *json.Decoder, path string, index int, out *[]proposalField) error {
@@ -545,6 +643,10 @@ func walkProposalValue(dec *json.Decoder, path string, index int, out *[]proposa
 			}
 			if _, err := dec.Token(); err != nil {
 				return &ProposalRefusedError{Reason: "the change is not valid JSON"}
+			}
+			if i == 0 {
+				// An empty list is written too, so the card says so.
+				*out = append(*out, proposalField{Path: path, Index: -1, Value: "(empty list)"})
 			}
 			return nil
 		}
@@ -576,6 +678,26 @@ func proposalTextOK(where, s string) error {
 	if strings.Contains(s, "```") {
 		return refuse("three backticks in a row")
 	}
+	if strings.TrimSpace(s) == "" {
+		return refuse("nothing but blank space")
+	}
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimRight(line, " \t") != line {
+			return refuse("trailing blank space, which a card does not show")
+		}
+	}
+	latin, confusable := false, false
+	for _, r := range s {
+		switch {
+		case unicode.Is(unicode.Latin, r):
+			latin = true
+		case unicode.Is(unicode.Cyrillic, r) || unicode.Is(unicode.Greek, r):
+			confusable = true
+		}
+	}
+	if latin && confusable {
+		return refuse("Latin letters mixed with Cyrillic or Greek ones, which can look alike")
+	}
 	for _, r := range s {
 		switch {
 		case r == '\n' || r == '\t':
@@ -593,6 +715,12 @@ func proposalTextOK(where, s string) error {
 			return refuse(fmt.Sprintf("an unusual space (U+%04X)", r))
 		case unicode.Is(unicode.Variation_Selector, r):
 			return refuse(fmt.Sprintf("a variation selector (U+%04X)", r))
+		case unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) || r == 0x034F || r == 0x17B4 || r == 0x17B5:
+			return refuse(fmt.Sprintf("an invisible character (U+%04X)", r))
+		case r >= 0x0334 && r <= 0x0338 || r >= 0x20D2 && r <= 0x20D3 || r >= 0x20D8 && r <= 0x20DA || r == 0x20E5 || r == 0x20E6 || r == 0x20EA || r == 0x20EB:
+			return refuse(fmt.Sprintf("an overlay mark (U+%04X), which can strike out what it sits on", r))
+		case unicode.In(r, unicode.Hebrew, unicode.Arabic, unicode.Syriac, unicode.Thaana, unicode.Nko, unicode.Samaritan, unicode.Mandaic):
+			return refuse(fmt.Sprintf("a right-to-left letter (U+%04X), which reorders what is around it", r))
 		case r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0xFFA0 || r == 0x2800:
 			return refuse(fmt.Sprintf("an invisible filler (U+%04X)", r))
 		case !unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Zs):
@@ -612,9 +740,11 @@ func proposalCard(labels ProposalLabels, fields []proposalField, id string, expi
 	}
 	var b strings.Builder
 	for _, f := range fields {
-		label := f.Path
-		if l, ok := labels.Keys[f.Path]; ok && strings.TrimSpace(l) != "" {
-			label = l
+		label := strings.TrimSpace(labels.Keys[f.Path])
+		if label == "" {
+			// Every field is named in the person's words, or the change is
+			// not put to them: a bare path would be plumbing on the card.
+			return OutMessage{}, &ProposalRefusedError{Reason: fmt.Sprintf("the field %s has no label to show it under", f.Path)}
 		}
 		if f.Index >= 0 {
 			label = fmt.Sprintf("%s [%d]", label, f.Index+1)

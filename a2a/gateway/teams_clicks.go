@@ -322,12 +322,13 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 		// this is never authority: the gateway decides who may answer, and
 		// edits the message itself.
 		return InboundMessage{
-			Conversation: teamsConversationID(conversation),
-			Kind:         kind,
-			AuthorID:     author,
-			MessageID:    turn,
-			Text:         reply,
-			Click:        true,
+			Conversation:   teamsConversationID(conversation),
+			Kind:           kind,
+			AuthorID:       author,
+			MessageID:      turn,
+			Text:           reply,
+			Click:          true,
+			GatewayPressOn: pressed,
 		}, ""
 	}
 	a.mu.Lock()

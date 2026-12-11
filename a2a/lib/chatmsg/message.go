@@ -149,6 +149,23 @@ type Choice struct {
 	Gateway bool `json:"gateway,omitempty"`
 }
 
+// ProposalReplyPrefixes begin the replies of a gateway confirm card's two
+// buttons (a2a/gateway/confirm.go). A carried message may not offer a
+// choice that says one (Validate).
+var ProposalReplyPrefixes = []string{"confirm proposal ", "cancel proposal "}
+
+// IsProposalReply reports whether s, case aside, reads as a confirm card's
+// answer.
+func IsProposalReply(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	for _, p := range ProposalReplyPrefixes {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // MessageGatewayOwned is GatewayOwned for a whole message: false for no
 // message, no choices, or a mix (which no renderer draws).
 func MessageGatewayOwned(m *Message) bool {
