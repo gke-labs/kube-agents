@@ -207,6 +207,8 @@ mirrored path instead; the operator's `PLATFORM_AGENT_IMAGE`, `AGENT_SANDBOX_IMA
 `FLUENT_BIT_IMAGE` and the four `A2A_NATS_*`/`A2A_PROVISION_IMAGE` variables are
 rendered from those values either way, and `CREDENTIAL_PROXY_IMAGE` and `A2A_BRIDGE_IMAGE`
 from `credentialProxy.image` and `hermesBridge.image` when those are set.
+Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream digest: the default tag
+carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
 therefore wins.
@@ -1663,8 +1665,9 @@ Another, `kube-agents-tier-permissions`, is generated from
 `k8s-operator/config/admission/tier-permissions-policy.yaml`. It refuses a
 create or update that sets, changes or removes a `Tier`'s `spec.permissions`,
 or a delete of a tier that has them, unless the requester may `escalate`
-clusterroles. The limits on the rules themselves are in the `Tier` CRD and hold
-without it.
+clusterroles. A delete in a namespace that is being deleted isn't checked, so
+the namespace controller can empty it. The limits on the rules themselves are in
+the `Tier` CRD and hold without it.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the

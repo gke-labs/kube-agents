@@ -96,7 +96,8 @@ spec:
                           description: |-
                             Rules are the tier's RBAC rules, each read-only. A Secret can't be
                             read through them, no rule may use a wildcard, and none may name a
-                            proxy, exec, attach or portforward subresource.
+                            proxy, exec, attach or portforward subresource, or any subresource of
+                            a node.
                           items:
                             description:
                               TierRule is one read rule, the read-only subset
@@ -169,6 +170,11 @@ spec:
                                   "!self.resources.exists(r, r.endsWith('/proxy')
                                   || r.endsWith('/exec') || r.endsWith('/attach')
                                   || r.endsWith('/portforward'))"
+                              - message:
+                                  "a tier rule may not name a node subresource
+                                  (nodes/log, nodes/stats and the rest): the kubelet serves
+                                  them, from the node itself"
+                                rule: "!self.resources.exists(r, r.startsWith('nodes/'))"
                               - message: a tier rule may not read Secrets
                                 rule:
                                   "!(self.apiGroups.exists(g, g == '') && self.resources.exists(r,
