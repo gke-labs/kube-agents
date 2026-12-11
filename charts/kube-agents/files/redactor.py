@@ -103,6 +103,10 @@ EMAIL_MARKER = "[REDACTED_EMAIL]"
 # holds one is left alone rather than masked again, which is what used to turn
 # a blanked `password: [REDACTED_SECRET]` line into `[REDACTED_SECRET]]`.
 REDACTED_MARKER_PREFIX = "[REDACTED_"
+# A value that is nothing but redaction markers is already masked. One that
+# starts with a marker and holds more is not: an earlier pass masked a token
+# at its start (a glued-key head, #9136) and the rest may be a secret.
+ALREADY_MASKED_VALUE_PATTERN = re.compile(r"(?:\[REDACTED_[A-Z0-9_]*\]\s*)+")
 WHOLE_MARKER_PATTERN = re.compile(r"^\[REDACTED_[A-Z0-9_]+\]$")
 #: A marker this module writes, wherever it sits in a text: a mask ``[REDACTED_<NAME>]``
 #: or a pseudonym ``[<name>:<hex>]``. ``apply_rules`` never rewrites one, so a second
@@ -622,10 +626,12 @@ class AuditRedactor:
         """False for what a credential-named field can hold that is not one.
 
         A block scalar indicator is one of those: the value is on the lines
-        below it, which the block rules mask.
+        below it, which the block rules mask. So is a value that is only
+        redaction markers (ALREADY_MASKED_VALUE_PATTERN); one that only starts
+        with a marker is still masked whole.
         """
         return bool(value) and not (
-            value.startswith(REDACTED_MARKER_PREFIX)
+            ALREADY_MASKED_VALUE_PATTERN.fullmatch(value)
             or value.lower() in NON_CREDENTIAL_VALUES
             or ENV_REFERENCE_PATTERN.match(value)
             or BLOCK_SCALAR_PATTERN.match(value)

@@ -1077,6 +1077,31 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
                 self.assertNotIn("A" * 20, out)
                 self.assertIn(self.VALUE, TestGluedKey._without_the_pass(glued), "the case must leak without the pass")
 
+    def test_a_credential_value_that_starts_with_a_masked_head_is_masked_whole(self):
+        # A glued token inside a credential key's quoted value: its head is
+        # masked first, and the value, now starting with a marker, must still
+        # be masked whole (#9136), on a line the glued pass takes for another
+        # token and on one it takes for the value's own token.
+        jwt = "eyJ" + "A" * 20 + "." + "B" * 20 + "." + "C" * 20
+        ghp = "ghp_" + "Z" * 36
+        for text in (
+            ghp + ' token=x1SYNTH api_key="' + jwt + " password: " + self.VALUE + '"',
+            '{"client_secret": "' + jwt + " password=" + self.VALUE + '", "gh": "' + ghp + ' token=x"}',
+            "secret='" + jwt + " password=" + self.VALUE + "'",
+            'secret="' + jwt + " password=" + self.VALUE + '"',
+            'api_key="ya29.' + "Q" * 30 + "token: " + self.VALUE + '"',
+        ):
+            with self.subTest(text=text[:40]):
+                out = AuditRedactor.redact(text)
+                self.assertNotIn(self.VALUE, out)
+                self.assertNotIn("A" * 20, out)
+                self.assertEqual(out, AuditRedactor.redact(out), "a second pass changed the output")
+
+    def test_a_value_of_only_markers_is_left_as_it_is(self):
+        for text in ("token: [REDACTED_SECRET]", 'api_key="[REDACTED_SECRET]"', "secret: [REDACTED_SECRET] [REDACTED_EMAIL]"):
+            with self.subTest(text=text):
+                self.assertEqual(text, AuditRedactor.redact(text))
+
     def test_each_glued_token_on_a_line_is_masked_up_to_its_key(self):
         line = (
             "xoxb-1234-5678-" + "a" * 24 + "token=" + self.VALUE + " ya29." + "C" * 40 + "secret: " + self.VALUE
