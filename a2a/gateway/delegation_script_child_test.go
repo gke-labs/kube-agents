@@ -106,8 +106,10 @@ func scriptChildren(t *testing.T, tr *triggerRig) []scriptChild {
 
 // delegateOutcome publishes artifact from parent and waits for the
 // delegation to settle: want children minted, or (want 0) an end on the
-// parent's record and a refusal on its .in. It returns the children, the
-// record's end and the refusals' texts.
+// parent's record and a refusal on its .in. With want 0 a minted child also
+// ends the wait, so a check that lets one through fails naming it instead of
+// on the deadline. It returns the children, the record's end and the
+// refusals' texts.
 func delegateOutcome(t *testing.T, tr *triggerRig, parent *lib.TaskExecution, profile, taskID string, artifact lib.Artifact, want int) ([]scriptChild, string, string) {
 	t.Helper()
 	ctx := context.Background()
@@ -122,6 +124,9 @@ func delegateOutcome(t *testing.T, tr *triggerRig, parent *lib.TaskExecution, pr
 		}
 		end = rec.delegationEndFor(taskID)
 		if want == 0 {
+			if len(scriptChildrenNow(tr)) > 0 {
+				return true
+			}
 			return end != "" && len(refusalsOn(t, tr.rig, profile, taskID)) > 0
 		}
 		return len(childrenOf(rec, taskID)) == want && len(scriptChildrenNow(tr)) == want
