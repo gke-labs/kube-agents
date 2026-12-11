@@ -25,24 +25,18 @@ Install kube-agents in read-only mode on GKE in one guided command (`install.sh`
   or an AI coding assistant without cloning the repository first.
 </Aside>
 
-Run the latest published GA release installer (hosted from the newest official [GitHub Release](https://github.com/gke-labs/kube-agents/releases) with its release tag stamped in):
-
-```bash
-curl -fsSL https://gke-labs.github.io/kube-agents/install.sh | bash
-```
-
-The interactive installer detects your active `gcloud` context and walks you through project selection, existing vs. new cluster choice, chat integrations, and model provider credentials.
-
-Need a specific release tag instead of the latest GA? Replace `<RELEASE_VERSION>` with a tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases):
+Run the release-pinned installer (substituting `<RELEASE_VERSION>` with the desired release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases), for example `0.19.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
 ```
 
+The interactive installer detects your active `gcloud` context and walks you through project selection, existing vs. new cluster choice, chat integrations, and model provider credentials. When running the release-pinned installer, the baked release version is used automatically.
+
 For headless environments, CI/CD pipelines, or automated setups without a TTY, pass `--non-interactive` and flags:
 
 ```bash
-curl -fsSL https://gke-labs.github.io/kube-agents/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
   --non-interactive \
   --gcp-project-id="my-gcp-project" \
   --gke-cluster-name="platform-agent-host" \

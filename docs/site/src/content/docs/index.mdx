@@ -162,11 +162,12 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       </p>
     </div>
     <div class="ka-card">
-      <span class="ka-card-tag">Exploratory Roadmap</span>
-      <h3>Graduated autonomy model</h3>
+      <span class="ka-card-tag is-green">Install-Wide Controls</span>
+      <h3>Three autonomy levels</h3>
       <p>
-        Ships today with read-only audits (New hire) and reviewed PRs (Junior), with
-        exploratory design goals for staging-verified and policy-bounded tiers.
+        Run in <strong>Explain</strong> (read-only audits), <strong>Propose fixes</strong>
+        (reviewed GitOps PRs, default), or opt-in non-prod <strong>Auto-merge</strong>
+        gated by repository policy and post-merge checks.
       </p>
     </div>
   </div>
@@ -238,7 +239,7 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       <div>
         <h3>Trust, security, and autonomy</h3>
         <p>
-          Read-only RBAC boundaries, open devops-bench exams, two-layer memory, and the graduated autonomy model.
+          Read-only RBAC boundaries, open devops-bench exams, two-layer memory, and the three autonomy levels.
         </p>
       </div>
       <span class="ka-doc-link">Review boundaries →</span>
@@ -281,22 +282,26 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
     <span class="ka-eyebrow">Get started</span>
     <h2>Install on GKE</h2>
     <p>
-      Run the latest published release installer directly in Google Cloud Shell or your terminal. Co-exists in its own namespace on an existing GKE cluster, or provisions a new cluster for you.
+      Run a release-pinned installer directly in Google Cloud Shell or your terminal. Co-exists in its own namespace on an existing GKE cluster, or provisions a new cluster for you.
     </p>
   </div>
   <div class="ka-install-box">
-    <p class="ka-install-label not-content">Latest official GA release (auto-stamped)</p>
-
-```bash
-curl -fsSL https://gke-labs.github.io/kube-agents/install.sh | bash
-```
-
-    <p class="ka-install-sub not-content">
-      Prefer to inspect or pin a specific tag from <a href="https://github.com/gke-labs/kube-agents/releases">GitHub Releases</a>? Download and run the self-contained release archive:
+    <p class="ka-install-label not-content">
+      Release-pinned installer (substitute <code>&lt;RELEASE_VERSION&gt;</code> from <a href="https://github.com/gke-labs/kube-agents/releases">GitHub Releases</a>)
     </p>
 
 ```bash
-VER="<RELEASE_VERSION>" # e.g. latest tag on GitHub Releases
+VER="<RELEASE_VERSION>" # latest tag on GitHub Releases
+RAW="https://raw.githubusercontent.com/gke-labs/kube-agents"
+curl -fsSL "${RAW}/${VER}/install.sh" | bash
+```
+
+    <p class="ka-install-sub not-content">
+      Prefer to download and inspect the self-contained release archive first?
+    </p>
+
+```bash
+VER="<RELEASE_VERSION>" # latest tag on GitHub Releases
 BASE="https://github.com/gke-labs/kube-agents/releases/download"
 curl -fsSL "${BASE}/${VER}/kube-agents-${VER}.tar.gz" | tar -xz
 cd "kube-agents-${VER}" && ./install.sh

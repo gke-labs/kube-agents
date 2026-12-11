@@ -1,9 +1,9 @@
 ---
 title: Trust, security, and autonomy
-description: Read-only cluster boundaries, hands-on failure tests in devops-bench, two-layer memory with deterministic pre-push checks, and the graduated autonomy model.
+description: Read-only cluster boundaries, hands-on failure tests in devops-bench, two-layer memory with deterministic pre-push checks, and the three install-wide autonomy levels.
 ---
 
-Trusting an operations agent with a production fleet requires enforced boundaries, repeatable testing, and human approval. kube-agents is designed around four layers: enforced isolation defaults, hands-on failure evaluations, curated memory, and graduated autonomy.
+Trusting an operations agent with a production fleet requires enforced boundaries, repeatable testing, and human approval. kube-agents is designed around four layers: enforced isolation defaults, hands-on failure evaluations, curated memory, and three install-wide autonomy levels.
 
 ## 1. Read-only by default, human-in-the-loop GitOps
 
@@ -22,20 +22,15 @@ Rather than relying on static prompts, kube-agents is tested against real GKE fa
 - **Cluster mutations fail the test.** Evaluation cases assert that the agent diagnoses and proposes fixes without mutating cluster state directly.
 - **Reproducible by your team.** The test tasks live in the public repository (`bench/`). You can re-run them against your own dev clusters or add private tasks that mirror your fleet.
 
-## 3. Graduated autonomy model
+## 3. Autonomy levels
 
-:::note
-The ladder below describes an **exploratory open-source design direction** and carries no delivery commitment or timeline; roadmap levels are subject to change without notice. Production installs operate at **New hire** (read-only audits and explanations) and **Junior** (GitOps pull requests reviewed and merged by your team). For non-production `dev` and `test` environments, an opt-in [Autonomy pilot](/kube-agents/deploy/autonomy-pilot/) supports practice and gated auto-merge plus post-merge verification.
-:::
+kube-agents supports three install-wide autonomy levels, documented in full in the [Autonomy pilot runbook](/kube-agents/deploy/autonomy-pilot/). Operators set the level for the full install using the Slack Home tab **Autonomy dial** (`KUBEAGENTS_DIAL=on`) or, without Slack, through `platformAgent.deployment.env` ([Without Slack](/kube-agents/deploy/autonomy-pilot/#without-slack)). You can lower the level at any time.
 
-kube-agents starts read-only and takes on more responsibility only as your team opts in per workflow. You choose the level for each workflow and can lower it at any time.
-
-| Level        | Status                                   | What kube-agents does                                                                                                  | What your team still does                             |
-| :----------- | :--------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------- |
-| **New hire** | **Available now**                        | Watches clusters, runs upgrade-readiness rules and fleet audits, and explains root causes in chat. Changes nothing.    | Writes and merges all changes.                        |
-| **Junior**   | **Available now**                        | Drafts manifest and Terraform fixes as GitOps pull requests with reproducible evidence.                                | Reviews and merges every pull request.                |
-| **Senior**   | **Exploratory roadmap (dev/test pilot)** | Tests fixes in a designated staging or non-prod space and verifies post-merge outcomes (opt-in pilot in `dev`/`test`). | Approves one merge with verification results in hand. |
-| **Expert**   | **Exploratory roadmap (admin-granted)**  | Hands admin-pre-approved fix classes to your CI/CD with automated rollback checks. Revocable at any time.              | Sets policy bounds and audits outcomes.               |
+| Level             | How it is set                                                                                                                           | What kube-agents does                                                                                                                                                                                                                | What your team still does                                                                                                  |
+| :---------------- | :-------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------- |
+| **Explain**       | `KUBEAGENTS_WRITE_MODE=none` (or **Explain** on the Slack dial)                                                                         | Watches clusters, runs audits, and reports root causes in chat and audit issues. The credential broker refuses every branch push and pull request ([Explain-only mode](/kube-agents/reference/security-and-iam/#explain-only-mode)). | Writes and merges all changes.                                                                                             |
+| **Propose fixes** | Default (`KUBEAGENTS_WRITE_MODE` unset or `propose`); optional practice mode (`KUBEAGENTS_AUTOMERGE=practice`)                          | Drafts manifest and Terraform fixes as GitOps pull requests with reproducible evidence. In practice mode, adds `kube-agents:would-auto-merge` labels without allowing unattended merges.                                             | Reviews and merges every pull request.                                                                                     |
+| **Auto-merge**    | Opt-in pilot: `KUBEAGENTS_AUTOMERGE=on`, `.kube-agents/automation.yaml`, and (with Slack) **Auto-merge proven fixes** on the Slack dial | Signals qualifying non-production (`dev` or `test`) pull requests for your repository's own merge pipeline and verifies post-merge health; kube-agents never merges pull requests itself.                                            | Sets allow/deny policy in `.kube-agents/automation.yaml`, owns the merge pipeline, and can pause or step down at any time. |
 
 ## 4. How kube-agents remembers
 
