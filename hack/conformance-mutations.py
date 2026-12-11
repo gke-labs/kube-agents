@@ -7210,6 +7210,18 @@ Mutation(
         "leave a merge request note as written, since a note isn't a "
         "description",
     ),
+    Mutation(
+        "A3-gitlab-new-text-write-unlisted",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ("    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n",
+         "    def proposal_comment_edit(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"
+         "        path = f\"{self._project(repo)}/merge_requests/{payload.get('number')}/notes/{payload.get('id')}\"\n"
+         "        return api(\"PUT\", path, body={\"body\": payload.get(\"body\")})\n"
+         "\n"
+         "    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"),
+        "test_A3_every_gitlab_text_write_is_covered",
+        "add a verb that edits a note, posting the caller's text as written",
+    ),
 ]
 
 
