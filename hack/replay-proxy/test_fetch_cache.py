@@ -1607,15 +1607,66 @@ class PreferAnchorTest(unittest.TestCase):
         self.assertEqual(self.rules(result), {("101", "102", "103"): FC.NIGHT_UNCOMPARED})
 
     def test_an_older_night_of_most_shards_lacking_an_anchor_root_prefers_the_anchor(self):
+        # The worker's root changed in shard-a, which the older night ran: a
+        # prompt change, whether or not the older night ran shard-d too.
         for kept in (4, 3):
             with self.subTest(shards=kept):
                 self.setUp()
                 self.shards(self.ANCHOR_SHARDS, NOW, self.JOBS, self.NEWEST, {FRONT_ROOT: MANY, WORKER_ROOT: MANY})
                 older = ("101", "102", "103", "104")[:kept]
-                self.shards(older, NOW - 24 * HOUR, self.JOBS[4 - kept:], self.SHARED, {FRONT_ROOT: MANY})
+                self.shards(older, NOW - 24 * HOUR, self.JOBS[:kept], self.SHARED, {FRONT_ROOT: MANY})
                 result = self.fetcher().fetch(self.dest)
                 self.assertEqual(self.rules(result), {older: FC.NIGHT_ANCHOR_PREFERRED})
                 self.assertEqual(self.arrived(1), [7])
+
+    def per_shard_nights(self, older_jobs):
+        """Two nights of the four JOBS (the older one only `older_jobs`), the same prompts.
+
+        Each shard counts the front door's root and a root of its own, each
+        MANY times, and gives its own key: the anchor answer 7, the older night
+        7 and 8. Returns the keys of the older night's shards.
+        """
+        own_roots = {job: f"{i + 7:x}" * 64 + "-" + f"{i + 7:x}" * 16 for i, job in enumerate(self.JOBS)}
+        keys = {job: SHARD_KEY + i for i, job in enumerate(self.JOBS)}
+        for build, job in zip(self.ANCHOR_SHARDS, self.JOBS):
+            self.night(build, NOW, {keys[job]: {7: 4}}, {FRONT_ROOT: MANY, own_roots[job]: MANY},
+                       job=dict(self.NEXT_GITHUB, name=job))
+        for i, job in enumerate(older_jobs):
+            self.night(str(101 + i), NOW - 24 * HOUR + i, {keys[job]: {7: 3, 8: 5}},
+                       {FRONT_ROOT: MANY, own_roots[job]: MANY}, job=dict(self.NEXT_GITHUB, name=job))
+        return [keys[job] for job in older_jobs]
+
+    def test_an_older_night_missing_a_shard_pools_on_the_shards_it_ran(self):
+        # The anchor's shard-a counts a root of its own cluster that the older
+        # night, which did not run shard-a, cannot have: no prompt change.
+        keys = self.per_shard_nights(self.JOBS[1:])
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.night_builds, list(self.ANCHOR_SHARDS))
+        self.assertEqual(self.rules(result), {("101", "102", "103"): FC.NIGHT_POOLED})
+        for key in keys:
+            self.assertEqual(self.arrived(key), [7, 8], f"key {key}")
+        self.assertEqual(result.skipped, {})
+        rule = result.night_rules[0]
+        self.assertEqual((rule.left_out, rule.roots_only_anchor, rule.roots_only_night), (0, 0, 0))
+
+    def test_a_night_counts_every_builds_roots_against_the_anchor(self):
+        # Each shard's own root is in a build of its own; the older night has
+        # them all only summed over its four builds.
+        self.per_shard_nights(self.JOBS)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.rules(result), {("101", "102", "103", "104"): FC.NIGHT_POOLED})
+
+    def test_root_counts_at_another_normalizer_version_are_ignored(self):
+        # The anchor counts the changed worker root only at another version:
+        # those are other fingerprints, so at this one the nights match.
+        self.night(OLDER, NOW - 24 * HOUR, self.SHARED, {WORKER_ROOT: MANY})
+        names = self.alts(1, 7)
+        self.record(ANCHOR, 1, {VERSION: names}, produced={VERSION: {fp(1): [fp(7)]}},
+                    counts={VERSION: {fp(1): {fp(7): 4}}},
+                    roots={VERSION: {WORKER_ROOT: MANY}, OTHER_VERSION: {CHANGED_WORKER_ROOT: MANY}})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.rules(result), {(OLDER,): FC.NIGHT_POOLED})
+        self.assertEqual(self.arrived(1), [7, 8])
 
     def test_cases_narrow_what_is_fetched_after_the_anchor_is_chosen_from_every_build(self):
         # probe-a ran on one shard of each night: anchor 202, older 101. The

@@ -53,9 +53,11 @@ name more than half of the jobs (shards) the anchor's name (NIGHT_ROSTER_SHARE,
 the share newest_night() chooses the anchor by): a one-shard rerun, or an
 older night partly aged out of the window, lacks the roots of the clusters
 its missing shards ran. A night covering half or fewer is `uncompared` and
-pools as before. A night differs from the anchor only when the
-anchor counts a root at least ROOT_MIN_COUNT times that the night never saw:
-a changed prompt shows as a new root on the newer, anchor side. A root only
+pools as before. A night differs from the anchor only when the anchor's
+builds of the jobs the night also ran count a root at least ROOT_MIN_COUNT
+times that the night never saw: a changed prompt shows as a new root on the
+newer, anchor side, and a shard the night did not run, whose cluster's roots
+it cannot have, is left out of the anchor's side. A root only
 the other night saw is no difference, since a partial anchor (tonight's
 shards, before all have graded) can lack a cluster's root (a Cluster Agent's
 SOUL names its cluster) that an older full night ran; nor is a rarer root,
@@ -266,7 +268,8 @@ NIGHT_SPAN_HOURS = 4.0
 # the 29 nights from 2026-11-11 to 12-09 UTC had one with no graded run), and a
 # rerun of one shard does not while a night of most shards is in the window.
 # prefer_anchor() compares a night with the anchor only when the night's jobs
-# cover more than this share of the anchor night's (covers_most()).
+# cover more than this share of the anchor night's (covers_most()), and then
+# only by the roots of the anchor's builds of those jobs.
 NIGHT_ROSTER_SHARE = 0.5
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
@@ -337,10 +340,11 @@ ANCESTOR_UNRESOLVED = "ancestor_unresolved"
 CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 CASES_SEPARATOR = ","
 # A night pools fully with the anchor night (the one --print-commit and
-# --night-out choose) unless the anchor starts conversations from a root
-# (publish_cache.RECORD_ROOT_COUNTS) the night never saw; then the anchor is
+# --night-out choose) unless the anchor's builds of the jobs the night also ran
+# start conversations from a root (publish_cache.RECORD_ROOT_COUNTS) the night
+# never saw; then the anchor is
 # preferred per key (prefer_anchor()). Such a root is a difference only when
-# the anchor's graded runs produced answers from it at least this many times,
+# those builds' graded runs produced answers from it at least this many times,
 # so a prompt version one errored or odd run reached doesn't split two nights
 # that otherwise match. A root both nights have is never one, so a root whose
 # count sits near this bound can't flip the comparison from one day to the
@@ -349,7 +353,7 @@ CASES_SEPARATOR = ","
 # well separated.
 ROOT_MIN_COUNT = 50
 # How prefer_anchor() treated each night besides the anchor, in the summary's
-# SUMMARY_NIGHTS: pooled fully (no root of the anchor's is missing from it),
+# SUMMARY_NIGHTS: pooled fully (no root of the anchor's shared jobs is missing from it),
 # anchor preferred per key (one is), or not compared (its jobs cover half the anchor's or fewer, a
 # night's records predate root counts, or no anchor night), which pools as before.
 SUMMARY_NIGHTS = "nights"
@@ -661,7 +665,7 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
 
 
 def new_roots(counts: Dict[str, int], other: Dict[str, int]) -> Set[str]:
-    """The roots `counts` reaches ROOT_MIN_COUNT for that `other` never counted (the anchor's against a night's decide prefer_anchor())."""
+    """The roots `counts` reaches ROOT_MIN_COUNT for that `other` never counted (the anchor's shared jobs' against a night's decide prefer_anchor())."""
     return {root for root, count in counts.items() if count >= ROOT_MIN_COUNT and not other.get(root)}
 
 
@@ -680,10 +684,14 @@ def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by:
     newest_night() chooses by): a one-shard rerun, or an older night partly
     aged out of the window, lacks the roots of the clusters its missing shards
     ran, which says nothing about a prompt change. A night differs from the
-    anchor only when the anchor, summed over its builds, counts a root
-    ROOT_MIN_COUNT times that
-    the night never saw (new_roots()): a changed prompt is a new root on the
-    newer, anchor side. A root only the other night has is no difference, so
+    anchor only when the anchor's builds of the jobs the night also ran
+    (night_jobs()), summed, count a root ROOT_MIN_COUNT times that the night,
+    summed over all its builds, never saw (new_roots()): a changed prompt is a
+    new root on the newer, anchor side. The anchor's builds of a job the night
+    did not run are left out of the sum, since their clusters' roots (a
+    Cluster Agent's SOUL names its cluster) are ones the night cannot have; a
+    night of 3 of 4 shards with the anchor's prompts so pools. A root only the
+    other night has is no difference, so
     a partial anchor (tonight, before every shard has graded) that has not
     yet reached a cluster an older full night ran still pools with it; it is
     counted all the same (NightRule.roots_only_night). A night that does not
@@ -706,14 +714,16 @@ def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by:
     rules = [NightRule(builds=sorted(night)) for night in others]
     if not anchor_builds or any(roots.get(b) is None for b in anchor_builds):
         return produced_by, rules, set()
-    anchor_roots = summed_roots(roots, anchor_builds)
     anchor_jobs = night_jobs(anchor, names)
     anchor_pairs = {pair for b in anchor_builds for pair in produced_by[b] if counted.get(b, {}).get(pair, 1) > 0}
     anchor_keys = {fingerprint for fingerprint, _ in anchor_pairs}
     kept = {build: set(pairs) for build, pairs in produced_by.items()}
     for night, rule in zip(others, rules):
-        if not covers_most(night_jobs(night, names), anchor_jobs) or any(roots.get(b) is None for b in night):
+        jobs = night_jobs(night, names)
+        if not covers_most(jobs, anchor_jobs) or any(roots.get(b) is None for b in night):
             continue
+        # Only the anchor's shards the night ran: a missing shard's roots are its cluster's, not a prompt change.
+        anchor_roots = summed_roots(roots, [b for b in anchor_builds if names.get(b, "") in jobs])
         night_roots = summed_roots(roots, night)
         rule.roots_only_anchor = len(new_roots(anchor_roots, night_roots))
         rule.roots_only_night = len(new_roots(night_roots, anchor_roots))
