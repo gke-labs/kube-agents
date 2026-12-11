@@ -1316,8 +1316,9 @@ tier default fail-closed to `"high"` under `cron_run_scope.py` and `cron_risk_ga
   `--cache-dir` among them), with a `--raw` path outside the credential broker's collections and
   `/metrics`, with a flag in front of the verb, written without `=`, that the gate does not know
   for that tool, or with shell syntax the gate does not follow: brace expansion, a `${VAR:-x}` form,
-  a pattern that can match a flag, a comment or a line continuation. A plain `$VAR` argument still
-  runs. For `no_agent: true` jobs like `github-repo-watcher`, there is
+  a pattern that can match a flag, or a line continuation. The gate removes a `#` comment before it
+  reads the words, so a read with a comment after it still runs, and so does a plain `$VAR` argument.
+  For `no_agent: true` jobs like `github-repo-watcher`, there is
   no agent loop and therefore no tool-approval surface to gate; `"high"` is a threat classification of
   the untrusted input the subprocess ingests (runtime isolation is tracked in #913; today the tier is
   metadata only for those jobs).
