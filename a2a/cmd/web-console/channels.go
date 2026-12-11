@@ -37,10 +37,19 @@ const (
 	// channelStreamPollInterval is how often the alerts SSE stream checks for
 	// updates so active alerts update without a manual browser refresh.
 	channelStreamPollInterval = 2500 * time.Millisecond
+	// channelSnapshotCacheTTL coalesces concurrent SSE/REST channel reads so
+	// multiple open browser tabs share a single Hermes list call.
+	channelSnapshotCacheTTL = 2 * time.Second
 	// channelStreamKeepaliveInterval keeps proxies/IAP from closing idle streams.
 	channelStreamKeepaliveInterval = 15 * time.Second
 	channelStreamEventPosts        = "posts"
 )
+
+type channelSnapshotEntry struct {
+	at    time.Time
+	resp  map[string]any
+	posts []recentSession
+}
 
 // channelKinds maps a channel name to the session kind it lists.
 var channelKinds = map[string]string{
@@ -48,7 +57,18 @@ var channelKinds = map[string]string{
 	"scheduled": kindScheduled,
 }
 
-func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind string) (map[string]any, []recentSession, *upstreamFailure) {
+func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind string, allowCache bool) (map[string]any, []recentSession, *upstreamFailure) {
+	if allowCache {
+		s.channelCacheMu.Lock()
+		if s.channelCache != nil {
+			if cached, ok := s.channelCache[name]; ok && time.Since(cached.at) < channelSnapshotCacheTTL {
+				s.channelCacheMu.Unlock()
+				return cached.resp, cached.posts, nil
+			}
+		}
+		s.channelCacheMu.Unlock()
+	}
+
 	listCtx, cancel := context.WithTimeout(ctx, sessionListTimeout)
 	defer cancel()
 	listed, failure := s.listSessions(listCtx, fmt.Sprintf("/api/sessions?source=%s&limit=%d", sourceAPIServer, channelListLimit))
@@ -63,6 +83,12 @@ func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind strin
 	}
 	s.attachSummaries(ctx, posts)
 	resp := map[string]any{"channel": name, "posts": posts}
+	s.channelCacheMu.Lock()
+	if s.channelCache == nil {
+		s.channelCache = map[string]channelSnapshotEntry{}
+	}
+	s.channelCache[name] = channelSnapshotEntry{at: time.Now(), resp: resp, posts: posts}
+	s.channelCacheMu.Unlock()
 	return resp, posts, nil
 }
 
@@ -96,7 +122,7 @@ func (s *server) handleChannelPosts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown_channel", "The console has two channels: alerts and scheduled.")
 		return
 	}
-	resp, _, failure := s.buildChannelPostsResponse(r.Context(), name, kind)
+	resp, _, failure := s.buildChannelPostsResponse(r.Context(), name, kind, false)
 	if failure != nil {
 		writeError(w, failure.status, failure.code, failure.message)
 		return
@@ -125,7 +151,7 @@ func (s *server) handleChannelStream(w http.ResponseWriter, r *http.Request) {
 	var lastFP string
 	sentInitial := false
 	sendSnapshot := func() bool {
-		resp, posts, failure := s.buildChannelPostsResponse(r.Context(), name, kind)
+		resp, posts, failure := s.buildChannelPostsResponse(r.Context(), name, kind, true)
 		if failure != nil {
 			return true
 		}

@@ -126,7 +126,8 @@ const (
 	traceStateBlocked = "blocked"
 	traceStateFailed  = "failed"
 
-	maxTraceHops = 20
+	maxTraceHops       = 20
+	staleActiveTaskAge = 30 * time.Minute
 )
 
 var (
@@ -183,6 +184,19 @@ var (
 	}
 	kanbanBlockedTerms = []string{"blocked", "block_loop_detected"}
 	kanbanFailedTerms  = []string{"gave_up", "gave up", "crashed", "timed_out", "timed out", "failed", "cancelled", "canceled", "aborted"}
+
+	internalPlumbingTools = map[string]bool{
+		"tool_describe":            true,
+		"tool_search":              true,
+		"kanban_show":              true,
+		"kanban_list":              true,
+		"kanban_comment":           true,
+		"kanban_heartbeat":         true,
+		"mcp__router__list_agents": true,
+		"list_agents":              true,
+		"session_search":           true,
+		"memory":                   true,
+	}
 )
 
 // classifySession sorts a session into the list's groups. The console's own
@@ -393,10 +407,12 @@ type summaryEntry struct {
 }
 
 // summaryCache maps a session ID to the summary computed at a message count.
-// A refresh where the count has not moved costs no Hermes call.
+// A refresh where the count has not moved costs no Hermes call, and inflight
+// deduplication prevents concurrent SSE streams from issuing duplicate reads.
 type summaryCache struct {
-	mu      sync.Mutex
-	entries map[string]summaryEntry
+	mu       sync.Mutex
+	entries  map[string]summaryEntry
+	inflight map[string]chan struct{}
 }
 
 // attachSummaries fills Summary on the sessions whose kind summaryKinds
@@ -414,6 +430,9 @@ func (s *server) attachSummaries(parent context.Context, sessions []recentSessio
 	var jobs []job
 	listed := map[string]bool{}
 	s.summaries.mu.Lock()
+	if s.summaries.inflight == nil {
+		s.summaries.inflight = map[string]chan struct{}{}
+	}
 	for i := range sessions {
 		sess := &sessions[i]
 		listed[sess.ID] = true
@@ -442,14 +461,45 @@ func (s *server) attachSummaries(parent context.Context, sessions []recentSessio
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			sid := sessions[j.index].ID
+			s.summaries.mu.Lock()
+			if e, ok := s.summaries.entries[sid]; ok && e.messageCount == j.count {
+				sum := e.summary
+				s.summaries.mu.Unlock()
+				sessions[j.index].Summary = &sum
+				return
+			}
+			if waitCh, busy := s.summaries.inflight[sid]; busy {
+				s.summaries.mu.Unlock()
+				select {
+				case <-waitCh:
+					s.summaries.mu.Lock()
+					if e, ok := s.summaries.entries[sid]; ok {
+						sum := e.summary
+						sessions[j.index].Summary = &sum
+					}
+					s.summaries.mu.Unlock()
+				case <-ctx.Done():
+				}
+				return
+			}
+			doneCh := make(chan struct{})
+			s.summaries.inflight[sid] = doneCh
+			s.summaries.mu.Unlock()
+			defer func() {
+				s.summaries.mu.Lock()
+				delete(s.summaries.inflight, sid)
+				s.summaries.mu.Unlock()
+				close(doneCh)
+			}()
+
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
 				return
 			}
 			defer func() { <-sem }()
-			sid := sessions[j.index].ID
-			sum, ok := s.summarize(ctx, sid)
+			sum, ok := s.summarizeWithCount(ctx, sid, j.count)
 			if !ok {
 				return
 			}
@@ -466,11 +516,26 @@ func (s *server) attachSummaries(parent context.Context, sessions []recentSessio
 // message with text. ok is false when either read fails, so a failure is not
 // cached as an empty summary.
 func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, bool) {
+	return s.summarizeWithCount(ctx, sid, 0)
+}
+
+func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount int) (sessionSummary, bool) {
 	var out sessionSummary
-	first, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=oldest&limit=%d&offset=0",
-		url.PathEscape(sid), summaryFirstPageLimit))
+	latest, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=%d&offset=0",
+		url.PathEscape(sid), messagesPageLimit))
 	if failure != nil {
 		return out, false
+	}
+	var first []hermesMessage
+	if msgCount > 0 && msgCount <= messagesPageLimit {
+		first = latest
+	} else {
+		var fErr *upstreamFailure
+		first, fErr = s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=oldest&limit=%d&offset=0",
+			url.PathEscape(sid), summaryFirstPageLimit))
+		if fErr != nil {
+			return out, false
+		}
 	}
 	kind := kindOther
 	switch {
@@ -489,11 +554,6 @@ func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, boo
 		if out.Subject == "" && m.Role == roleUser && hasText(m) {
 			out.Subject = summarySubject(*m.Content)
 		}
-	}
-	latest, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=%d&offset=0",
-		url.PathEscape(sid), messagesPageLimit))
-	if failure != nil {
-		return out, false
 	}
 	var agents []string
 	var prRefs []pullRequestRef
@@ -779,7 +839,7 @@ func (s *server) derivePipelineAndTrace(
 						State:     traceStateDone,
 						Timestamp: ts,
 					})
-				} else {
+				} else if !internalPlumbingTools[st.Tool] {
 					hops = append(hops, traceHop{
 						Direction: hopSpecialistToTools,
 						Actor:     "Model tools",
@@ -811,8 +871,12 @@ func (s *server) derivePipelineAndTrace(
 	}
 
 	var running *pendingTask
+	nowSec := float64(time.Now().Unix())
 	for _, id := range taskOrder {
 		if pt := tasks[id]; pt != nil && !pt.terminal {
+			if pt.since > 0 && nowSec-pt.since > staleActiveTaskAge.Seconds() {
+				continue
+			}
 			running = pt
 			if !pt.isPR {
 				break
@@ -820,7 +884,10 @@ func (s *server) derivePipelineAndTrace(
 		}
 	}
 	if running == nil && len(unnamedDelegations) > 0 {
-		running = unnamedDelegations[len(unnamedDelegations)-1]
+		cand := unnamedDelegations[len(unnamedDelegations)-1]
+		if cand.since == 0 || nowSec-cand.since <= staleActiveTaskAge.Seconds() {
+			running = cand
+		}
 	}
 
 	var active *activeWork
@@ -830,7 +897,7 @@ func (s *server) derivePipelineAndTrace(
 		stage = stageVerifiedDeployed
 	case lastPRLifecycleState == stageDeployFailed:
 		stage = stageDeployFailed
-	case lastPRLifecycleState == stageMergedVerifying:
+	case lastPRLifecycleState == stageMergedVerifying || lastPRLifecycleState == lifecycleStateMerged:
 		stage = stageMergedVerifying
 		active = &activeWork{Assignee: "Deploy verifier", Stage: stageMergedVerifying}
 	case len(prRefs) > 0 && running == nil:
@@ -875,8 +942,18 @@ func (s *server) derivePipelineAndTrace(
 	case hasDiagnosis:
 		stage = stageNoFixNeeded
 	default:
-		stage = stageRouting
-		active = &activeWork{Stage: stageRouting}
+		var latestTS float64
+		for _, m := range rows {
+			if ts := msgTS(m.Timestamp); ts > latestTS {
+				latestTS = ts
+			}
+		}
+		if latestTS > 0 && nowSec-latestTS > staleActiveTaskAge.Seconds() {
+			stage = stageBlocked
+		} else {
+			stage = stageRouting
+			active = &activeWork{Stage: stageRouting}
+		}
 	}
 
 	if len(hops) > maxTraceHops {
