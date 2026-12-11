@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
@@ -289,15 +291,28 @@ func TestAPI_ATurnThatFiledCardsPublishesTheHandoff(t *testing.T) {
 				}
 				writeCompletion(w, c.sessionID, "focusing on memory limits")
 			})
+			var logs lockedBuffer
 			b := startAPIBridge(t, url, stub, func(cfg *Config) {
 				cfg.ActivityListen = "127.0.0.1:0"
 				cfg.ActivitySecret = shared
 				cfg.RouteURL, cfg.RouteKey = store.srv.URL, "kv-key"
+				cfg.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
 			})
 			door.Store(b.ActivityURL())
 			c := gatewayClient(t, url)
 			submitFrom(t, c, "task-"+tc.name, "ctx-"+tc.name, "gchat:spaces/A/threads/B", tc.prompt)
 			task := waitTerminal(t, c, "task-"+tc.name)
+			// One decision line per completed task, booleans and ids only (#8908).
+			var decisions []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "completed task's hand-off decision") && strings.Contains(line, "task=task-"+tc.name) {
+					decisions = append(decisions, line)
+				}
+			}
+			if len(decisions) != 1 || !strings.Contains(decisions[0], fmt.Sprintf("published=%v", tc.want)) ||
+				!strings.Contains(decisions[0], "conversation=gchat:spaces/A/threads/B") || strings.Contains(decisions[0], tc.prompt) {
+				t.Fatalf("hand-off decision lines = %q, want one with published=%v and no prompt text", decisions, tc.want)
+			}
 			if task.State != lib.StateCompleted {
 				t.Fatalf("state = %s, want completed", task.State)
 			}
