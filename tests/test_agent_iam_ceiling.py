@@ -715,6 +715,12 @@ class RuntimeRoleWatchTest(unittest.TestCase):
         self.assertEqual(ksa.group(1), self.watch.LITELLM_SERVICE_ACCOUNT)
         chart = (REPO_ROOT / "charts" / "kube-agents" / "templates" / "litellm.yaml").read_text(encoding="utf-8")
         self.assertIn(f'serviceAccountName | default "{self.watch.LITELLM_SERVICE_ACCOUNT}"', chart)
+        # Renamed, the account is known by the label the chart gives it.
+        account = re.search(r"kind: ServiceAccount\nmetadata:\n  name: \{\{ \$vertexSA \| quote \}\}.*?\n  labels:\n((?:    .*\n)+)", chart, re.S)
+        self.assertIsNotNone(account, "the chart's LiteLLM ServiceAccount moved")
+        label = [k for k, v in self.watch.HELPER_BY_LABEL.items() if v == self.watch.LITELLM_SERVICE_ACCOUNT]
+        self.assertEqual(1, len(label))
+        self.assertIn(f"    {self.watch.HELPER_LABEL}: {label[0]}\n", account.group(1))
         grant = re.search(r'resource "google_project_iam_member" "litellm_vertex_user" \{(.*?)\n\}', main, re.S)
         self.assertIsNotNone(grant, "the LiteLLM Vertex grant moved")
         roles = re.findall(r'^\s*role\s*=\s*"([^"]+)"', grant.group(1), re.M)

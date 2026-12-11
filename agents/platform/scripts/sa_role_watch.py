@@ -30,8 +30,9 @@ no model. Each tick:
    the annotation; a live annotation that is absent, names another account or
    is not an email is said once, and again when it agrees. The rest of the install's Google
    identities are checked too (``read_other_identities``): each scoped pool
-   account in the project it is mapped to, allowed no role at all; the Google
-   Chat account in the Chat project; and every ServiceAccount in the agent's
+   account in the project it is mapped to as well, allowed no role at all;
+   with Chat on, the Google Chat account (not in its own project, which the
+   agent can't read; said once); and every ServiceAccount in the agent's
    namespace and its profiles namespace whose Workload Identity annotation
    names a Google service account, with the roles ``HELPER_BASELINES`` names
    for a helper in the agent's namespace allowed beside the read-only set;
@@ -156,6 +157,11 @@ LITELLM_SERVICE_ACCOUNT = "kubeagents-litellm"
 HELPER_BASELINES = {
     LITELLM_SERVICE_ACCOUNT: ("roles/aiplatform.user",),
 }
+#: A helper's ServiceAccount under another name, by the label the chart puts
+#: on it: the chart creates LiteLLM's under litellm.vertex.serviceAccountName,
+#: so a renamed one is still LiteLLM's and keeps its baseline.
+HELPER_LABEL = "app.kubernetes.io/name"
+HELPER_BY_LABEL = {"litellm": LITELLM_SERVICE_ACCOUNT}
 #: A scoped pool account holds no grant of its own (its description in
 #: terraform/modules/kube-agents-iam/scoped_pool.tf): any role on it is drift,
 #: a read-only one included.
@@ -228,6 +234,10 @@ MAX_PROJECTS_IN_NOTE = 8
 # day. 12:00 for the reason kanban-board-health fires at 12:35: an earlier UTC
 # hour is the middle of the night in the US.
 REMIND_HOUR_UTC = 12
+CHAT_PROJECT_NOTE = (
+    f"ℹ️ **{WATCH_NAME}:** the Google Chat account `{{email}}` is checked in the management project and the "
+    "scope, not in its own project `{project}`: the agent is given no role there to read that project's policy."
+)
 UNRESOLVED_SCOPE_NOTE = "folder, organisation or selector members the reconcile has not resolved are not checked"
 #: What an account read off the ServiceAccount or the CR must look like before
 #: it is checked or named in chat: those values are whatever whoever can patch
@@ -367,10 +377,10 @@ class Watched:
     given it is checked in every project the agent's own accounts are (the
     management project and the scope); with projects given, in those."""
 
-    def __init__(self, sources: list[str], allowed, projects=None):
+    def __init__(self, sources: list[str], allowed, projects=None, every_base=None):
         self.sources = list(sources)
         self.allowed = frozenset(allowed)
-        self.every_base = projects is None
+        self.every_base = projects is None if every_base is None else every_base
         self.extras = set(projects or ())
 
     def merge(self, other: "Watched") -> None:
@@ -385,16 +395,37 @@ class Watched:
         return (self.every_base and project in base_projects) or project in self.extras
 
 
+def read_only_as_mapped(key: str, watch: dict[str, Watched], base_projects: set[str]) -> bool:
+    """Whether a ledger row's project is read only because its account is
+    mapped there (a scoped pool account's own project), not as part of the
+    management project or the scope."""
+    email, _, project = key.partition(LEDGER_KEY_SEPARATOR)
+    return email in watch and project in watch[email].extras and project not in base_projects
+
+
+def chat_account(agent: dict) -> tuple[str, str]:
+    """The Google Chat account the broker impersonates and the project it
+    lives in, when Chat is switched on and in a project of its own (the CR
+    carries the account only then); ("", "") otherwise."""
+    chat = ((agent.get("spec") or {}).get("integration") or {}).get("googleChat") or {}
+    if not chat.get("enabled") or not chat.get("serviceAccountEmail"):
+        return "", ""
+    return str(chat["serviceAccountEmail"]).strip(), str(chat.get("projectId") or "").strip()
+
+
 def read_other_identities(ns: str, agent: dict, agent_account: str, management: str) -> dict[str, Watched]:
     """The accounts beyond the agent's own two that the install names.
 
     From the PlatformAgent, which a namespace admin cannot edit away: each
     scoped pool account (``spec.security.scopedServiceAccountPool``), checked
-    in the project it is mapped to and allowed no role at all, since it holds
-    no grant of its own; and the Google Chat account the broker impersonates
-    (``spec.integration.googleChat.serviceAccountEmail``), checked in the Chat
-    project. Listed whether or not the pool or Chat is switched on: the agent
-    can mint either account's token once it is.
+    in the project it is mapped to as well as the management project and the
+    scope, and allowed no role at all, since it holds no grant of its own
+    (listed whether or not the pool is switched on: the agent can mint its
+    token once it is); and, with Chat switched on, the Google Chat account the
+    broker impersonates (``spec.integration.googleChat.serviceAccountEmail``),
+    checked in the management project and the scope. Not in its own project:
+    the agent is given no role there, so its policy can't be read
+    (CHAT_PROJECT_NOTE says so once).
 
     From what the install renders: every ServiceAccount in the agent's
     namespace and its profiles namespace whose Workload Identity annotation
@@ -420,10 +451,13 @@ def read_other_identities(ns: str, agent: dict, agent_account: str, management: 
     for entry in pool:
         project = str((entry or {}).get("projectId") or "").strip()
         if project:
-            add(str(entry.get("serviceAccountEmail") or ""), Watched([SCOPED_POOL_SOURCE], SCOPED_POOL_ALLOWED_ROLES, {project}))
-    chat = (spec.get("integration") or {}).get("googleChat") or {}
-    if chat.get("serviceAccountEmail"):
-        add(str(chat["serviceAccountEmail"]), Watched([CHAT_SOURCE], READ_ONLY_ROLES, {str(chat.get("projectId") or "").strip() or management}))
+            add(
+                str(entry.get("serviceAccountEmail") or ""),
+                Watched([SCOPED_POOL_SOURCE], SCOPED_POOL_ALLOWED_ROLES, {project}, every_base=True),
+            )
+    chat_email, _ = chat_account(agent)
+    if chat_email:
+        add(chat_email, Watched([CHAT_SOURCE], READ_ONLY_ROLES))
 
     for where in (ns, ns + PROFILES_NAMESPACE_SUFFIX):
         accounts = read_json(
@@ -435,7 +469,8 @@ def read_other_identities(ns: str, agent: dict, agent_account: str, management: 
             if f"{where}/{name}" == agent_account:
                 continue
             email = str((meta.get("annotations") or {}).get(WORKLOAD_IDENTITY_ANNOTATION) or "")
-            baseline = HELPER_BASELINES.get(name, ()) if where == ns else ()
+            helper = name if name in HELPER_BASELINES else HELPER_BY_LABEL.get(str((meta.get("labels") or {}).get(HELPER_LABEL) or ""), "")
+            baseline = HELPER_BASELINES.get(helper, ()) if where == ns else ()
             add(email, Watched([f"ServiceAccount {where}/{name}"], (*READ_ONLY_ROLES, *baseline)))
     return found
 
@@ -456,7 +491,7 @@ def billing_jobs_role_expected(role: str, project: str, job_project: str | None)
     )
 
 
-def projects_to_check(management: str) -> tuple[list[str], str | None, bool]:
+def projects_to_check(management: str) -> tuple[list[str], str | None, bool, set[str]]:
     """The management project and the declared scope's projects, and a note
     naming what the scope leaves unchecked (the management project is always
     checked).
@@ -468,6 +503,9 @@ def projects_to_check(management: str) -> tuple[list[str], str | None, bool]:
     cap is the operator's bound on how many projects a tick touches; the note
     names them instead.
 
+    The set is the projects past the cap: an account mapped to one (a scoped
+    pool account) is not checked there either, so the cap holds.
+
     The flag says whether the list is the whole scope. A scope that could not
     be read, or that the reconcile has not resolved in full, is not: a project
     missing from it this tick may be back next tick, so its recorded rows are
@@ -475,9 +513,9 @@ def projects_to_check(management: str) -> tuple[list[str], str | None, bool]:
     try:
         targets = fleet_scope_targets.declared_scope_targets()
     except fleet_scope_targets.ScopeRenderUnreadable as exc:
-        return [management], stderr_excerpt(str(exc)), False
+        return [management], stderr_excerpt(str(exc)), False, set()
     if targets is None:
-        return [management], None, True
+        return [management], None, True, set()
     unread = [p for p, outcome in targets.unread if p != fleet_scope_targets.UNRESOLVED_SCOPE_ROW]
     over_cap = [p for p, outcome in targets.unread if outcome == fleet_scope_targets.OUTCOME_OVER_CAP]
     checked = [p for p in [*targets.projects, *unread] if p not in over_cap]
@@ -496,7 +534,7 @@ def projects_to_check(management: str) -> tuple[list[str], str | None, bool]:
         shown = ", ".join(sorted(over_cap[:MAX_PROJECTS_IN_NOTE]))
         rest = len(over_cap) - MAX_PROJECTS_IN_NOTE
         notes.append(f"{len(over_cap)} project(s) past the scope's maxProjects are not checked: {shown}" + (f" and {rest} more" if rest > 0 else ""))
-    return list(dict.fromkeys(checked)), "; ".join(notes) or None, complete
+    return list(dict.fromkeys(checked)), "; ".join(notes) or None, complete, set(over_cap)
 
 
 def roles_beyond_read_only(
@@ -581,6 +619,8 @@ def empty_state() -> dict:
         "check_error": None,
         "annotation": None,
         "annotation_mismatch": None,
+        "chat_uncovered": None,
+        "own_project_rows": [],
         "updated_at": None,
     }
 
@@ -648,7 +688,7 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
         identities, account, annotated, declared, invalid_live = read_identities(namespace(), agent)
         others = read_other_identities(namespace(), agent, account, management)
         billing_job_project = read_billing_job_project(agent)
-        projects, scope_note, scope_complete = projects_to_check(management)
+        projects, scope_note, scope_complete, over_cap = projects_to_check(management)
     except Exception as exc:  # noqa: BLE001 - a failed check is reported once, not raised every tick
         return check_failed(exc)
 
@@ -660,10 +700,12 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
             watch[email] = watched
     emails = set(watch)
     allowed_by_email = {email: w.allowed for email, w in watch.items()}
-    # The agent's own accounts, and the helpers', are checked in the
-    # management project and the scope; an account mapped to projects of its
-    # own (a scoped pool account, the Chat account) only in those.
+    # Every account is checked in the management project and the scope; a
+    # scoped pool account in the project it is mapped to as well, unless that
+    # project is past the scope's maxProjects, which bounds every account.
     base_projects = set(projects)
+    for w in watch.values():
+        w.extras -= over_cap
     projects = list(dict.fromkeys([*projects, *sorted(p for w in watch.values() for p in w.extras)]))
     agent_emails = set(identities)
 
@@ -720,6 +762,18 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
             lines.append(ANNOTATION_RESTORED_NOTE.format(account=account, email=annotated))
     state["annotation"] = annotated or ANNOTATION_ABSENT
 
+    # A Chat account in a project the agent can't read is said once, and again
+    # only when the account or its project changes.
+    chat_email, chat_project = chat_account(agent)
+    uncovered = (
+        f"{chat_email.lower()}{LEDGER_KEY_SEPARATOR}{chat_project}"
+        if chat_email and chat_project and chat_project not in base_projects
+        else None
+    )
+    if uncovered and uncovered != state.get("chat_uncovered"):
+        lines.append(CHAT_PROJECT_NOTE.format(email=chat_email, project=chat_project))
+    state["chat_uncovered"] = uncovered
+
     errors: dict[str, str] = {}
     if scope_note:
         errors[SCOPE_ERROR_KEY] = scope_note
@@ -769,13 +823,15 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
     # While the scope is read only in part, a project missing from it is held
     # instead: it is likely back next tick, and saying it left would re-announce
     # its drift as new when it returns.
+    own_project_rows = set(state.get("own_project_rows") or ())
     for key, last in sorted(held.items()):
         email, _, project = key.partition(LEDGER_KEY_SEPARATOR)
         if key in roles or (project in futures and email in emails_for(project)):
             continue
-        # Only an account checked across the scope can lose a project to a
-        # partial read of it; a pool or Chat account's projects are its own.
-        if email in watch and watch[email].every_base and not scope_complete:
+        # Only a project read as part of the scope can drop out of a partial
+        # read of it. A row read only because the account is mapped there (a
+        # scoped pool account's own project) left because the mapping did.
+        if email in watch and watch[email].every_base and not scope_complete and key not in own_project_rows:
             roles[key] = last
             continue
         lines.append(
@@ -794,6 +850,7 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
         lines.append(SCOPE_RECOVERED_LINE)
 
     state["roles"] = roles
+    state["own_project_rows"] = sorted(key for key in roles if read_only_as_mapped(key, watch, base_projects))
     state["said_on"] = {key: day for key, day in said_on.items() if key in roles}
     state["project_errors"] = errors
     state["updated_at"] = now

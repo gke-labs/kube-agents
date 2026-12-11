@@ -442,16 +442,21 @@ not an email is said once, and so is its return to agreeing with the CR.
 
 The install's other Google identities are checked beside those two:
 
-- each account in `spec.security.scopedServiceAccountPool`, only in the project it
-  is mapped to, and allowed no role at all, since Terraform provisions it with no
-  grant of its own;
-- the Google Chat account the broker impersonates
-  (`spec.integration.googleChat.serviceAccountEmail`), in the Chat project;
+- each account in `spec.security.scopedServiceAccountPool`, in the project it is
+  mapped to as well as the management project and the scope (a mapped project past
+  the scope's `maxProjects` is not read), and allowed no role at all, since
+  Terraform provisions it with no grant of its own;
+- with Chat on, the Google Chat account the broker impersonates
+  (`spec.integration.googleChat.serviceAccountEmail`), in the management project
+  and the scope. Its own project isn't read, since the agent holds no role there;
+  the watch says so once, and again only if the account or project changes;
 - every ServiceAccount in the agent's namespace and its profiles namespace whose
   `iam.gke.io/gcp-service-account` annotation names a Google service account, such
   as the LiteLLM gateway's, checked like the agent's own. A helper in the agent's
   namespace may also hold the roles Terraform grants it (`HELPER_BASELINES`:
-  `roles/aiplatform.user` for LiteLLM). LiteLLM's grant goes to the Vertex AI
+  `roles/aiplatform.user` for LiteLLM, by the chart's default name or, renamed
+  through `litellm.vertex.serviceAccountName`, by the chart's
+  `app.kubernetes.io/name: litellm` label). LiteLLM's grant goes to the Vertex AI
   serving project, which the chart's values name and the CR does not; that
   project is checked only when it is the management project or in the scope.
 

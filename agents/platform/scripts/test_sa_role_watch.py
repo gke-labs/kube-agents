@@ -63,7 +63,8 @@ class FakeSandbox:
     def __init__(self, *, agents=None, annotation=AGENT_GSA, policies=None, service_accounts=None):
         self.agents = [platform_agent()] if agents is None else agents
         self.annotation = annotation
-        # Namespace -> {ServiceAccount name: annotation}; the agent's own is
+        # Namespace -> {ServiceAccount name: annotation or (annotation, labels)};
+        # the agent's own is
         # listed beside them as the live cluster lists it.
         self.service_accounts = service_accounts or {}
         self.policies = policies if policies is not None else {MANAGEMENT: read_only_policy()}
@@ -81,10 +82,12 @@ class FakeSandbox:
             named = dict(self.service_accounts.get(where, {}))
             if where == NAMESPACE:
                 named.setdefault(KSA, self.annotation)
-            items = [
-                {"metadata": {"name": name, "annotations": {sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION: value} if value else {}}}
-                for name, value in named.items()
-            ]
+            items = []
+            for name, value in named.items():
+                # A value is the annotation, or (annotation, labels).
+                value, labels = value if isinstance(value, tuple) else (value, {})
+                annotations = {sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION: value} if value else {}
+                items.append({"metadata": {"name": name, "annotations": annotations, "labels": labels}})
             return completed(argv, json.dumps({"items": items}))
         if argv[:3] == ["gcloud", "projects", "get-iam-policy"]:
             policy = self.policies.get(argv[3])
@@ -569,6 +572,25 @@ class EveryAgentIdentity(WatchTest):
         self.assertIn("`roles/container.admin`", drift[0])
         self.assertNotIn("aiplatform", drift[0])
 
+    def test_a_renamed_litellm_account_keeps_its_baseline_by_the_charts_label(self):
+        # litellm.vertex.serviceAccountName set: the chart labels the account
+        # it creates under that name as LiteLLM's.
+        policy = read_only_policy()
+        policy["bindings"].append(binding("roles/aiplatform.user", LITELLM_GSA))
+        labels = {sa_role_watch.HELPER_LABEL: "litellm"}
+        sandbox = FakeSandbox(policies={MANAGEMENT: policy},
+                              service_accounts={NAMESPACE: {"team-litellm": (LITELLM_GSA, labels)}})
+        self.assertEqual([], self.drift(self.tick(sandbox)))
+
+    def test_an_unlabelled_account_under_another_name_gets_no_helper_baseline(self):
+        policy = read_only_policy()
+        policy["bindings"].append(binding("roles/aiplatform.user", OTHER_GSA))
+        sandbox = FakeSandbox(policies={MANAGEMENT: policy},
+                              service_accounts={NAMESPACE: {"team-litellm": (OTHER_GSA, {sa_role_watch.HELPER_LABEL: "other"})}})
+        drift = self.drift(self.tick(sandbox))
+        self.assertEqual(1, len(drift), drift)
+        self.assertIn("`roles/aiplatform.user`", drift[0])
+
     def test_an_annotated_account_in_the_profiles_namespace_is_checked(self):
         profiles = NAMESPACE + sa_role_watch.PROFILES_NAMESPACE_SUFFIX
         policy = read_only_policy()
@@ -584,24 +606,56 @@ class EveryAgentIdentity(WatchTest):
         sandbox = FakeSandbox(service_accounts={NAMESPACE + sa_role_watch.PROFILES_NAMESPACE_SUFFIX: {"p-read": None}})
         self.assertEqual([], self.tick(sandbox))
 
-    def test_a_pool_account_is_checked_in_its_own_project_and_allowed_no_role(self):
+    def test_a_pool_account_is_checked_in_its_own_project_and_the_base_ones_and_allowed_no_role(self):
+        # The agent can mint the pool account's token, so a role on it in the
+        # management project is as reachable as one in its own project.
         mgmt = read_only_policy()
-        mgmt["bindings"].append(binding("roles/container.viewer", POOL_GSA))
+        mgmt["bindings"].append(binding("roles/owner", POOL_GSA))
         team = {"bindings": [binding("roles/container.viewer", POOL_GSA)]}
         sandbox = FakeSandbox(agents=[platform_agent(pool=[(SCOPED, POOL_GSA)])],
                               policies={MANAGEMENT: mgmt, SCOPED: team})
         drift = self.drift(self.tick(sandbox))
         self.assertIn(SCOPED, self.checked(sandbox))
-        self.assertEqual(1, len(drift), drift)
-        self.assertIn(f"`{POOL_GSA}` ({sa_role_watch.SCOPED_POOL_SOURCE}) holds `roles/container.viewer` in project `{SCOPED}`", drift[0])
+        self.assertEqual(2, len(drift), drift)
+        joined = " ".join(drift)
+        self.assertIn(f"`{POOL_GSA}` ({sa_role_watch.SCOPED_POOL_SOURCE}) holds `roles/owner` in project `{MANAGEMENT}`", joined)
+        self.assertIn(f"`{POOL_GSA}` ({sa_role_watch.SCOPED_POOL_SOURCE}) holds `roles/container.viewer` in project `{SCOPED}`", joined)
 
-    def test_the_chat_account_is_checked_in_the_chat_project(self):
-        chat = {"bindings": [binding("roles/pubsub.admin", CHAT_GSA)]}
-        sandbox = FakeSandbox(agents=[platform_agent(chat={"projectId": "chat-proj", "serviceAccountEmail": CHAT_GSA})],
-                              policies={MANAGEMENT: read_only_policy(), "chat-proj": chat})
-        drift = self.drift(self.tick(sandbox))
+    def test_a_pool_project_past_the_cap_is_not_read_for_the_pool_account(self):
+        team = {"bindings": [binding("roles/container.viewer", POOL_GSA)]}
+        self.scoped(unread=[(SCOPED, fleet_scope_targets.OUTCOME_OVER_CAP)])
+        sandbox = FakeSandbox(agents=[platform_agent(pool=[(SCOPED, POOL_GSA)])],
+                              policies={MANAGEMENT: read_only_policy(), SCOPED: team})
+        self.tick(sandbox)
+        self.assertNotIn(SCOPED, self.checked(sandbox))
+
+    def test_the_chat_account_is_checked_in_the_base_projects_and_its_own_is_named_once(self):
+        # The agent has no role on a Chat project of its own, so its policy is
+        # never read; that is said once, not as a failure every tick.
+        mgmt = read_only_policy()
+        mgmt["bindings"].append(binding("roles/pubsub.admin", CHAT_GSA))
+        agents = [platform_agent(chat={"enabled": True, "projectId": "chat-proj", "serviceAccountEmail": CHAT_GSA})]
+        sandbox = FakeSandbox(agents=agents, policies={MANAGEMENT: mgmt})
+        lines = self.tick(sandbox)
+        self.assertNotIn("chat-proj", self.checked(sandbox))
+        drift = self.drift(lines)
         self.assertEqual(1, len(drift), drift)
-        self.assertIn(f"`{CHAT_GSA}` ({sa_role_watch.CHAT_SOURCE}) holds `roles/pubsub.admin` in project `chat-proj`", drift[0])
+        self.assertIn(f"`{CHAT_GSA}` ({sa_role_watch.CHAT_SOURCE}) holds `roles/pubsub.admin` in project `{MANAGEMENT}`", drift[0])
+        note = sa_role_watch.CHAT_PROJECT_NOTE.format(email=CHAT_GSA, project="chat-proj")
+        self.assertIn(note, lines)
+        self.assertNotIn(note, self.tick(FakeSandbox(agents=agents, policies={MANAGEMENT: mgmt})))
+
+    def test_a_chat_account_in_a_checked_project_gets_no_note(self):
+        self.scoped("chat-proj")
+        agents = [platform_agent(chat={"enabled": True, "projectId": "chat-proj", "serviceAccountEmail": CHAT_GSA})]
+        lines = self.tick(FakeSandbox(agents=agents, policies={MANAGEMENT: read_only_policy(), "chat-proj": {"bindings": []}}))
+        self.assertFalse(any("Google Chat account" in line for line in lines), lines)
+
+    def test_a_switched_off_chat_account_is_not_checked(self):
+        mgmt = read_only_policy()
+        mgmt["bindings"].append(binding("roles/pubsub.admin", CHAT_GSA))
+        agents = [platform_agent(chat={"enabled": False, "projectId": "chat-proj", "serviceAccountEmail": CHAT_GSA})]
+        self.assertEqual([], self.tick(FakeSandbox(agents=agents, policies={MANAGEMENT: mgmt})))
 
     def test_an_account_named_twice_takes_the_stricter_rule(self):
         # The agent's own account annotated on the LiteLLM ServiceAccount too:
@@ -614,18 +668,19 @@ class EveryAgentIdentity(WatchTest):
         self.assertEqual(1, len(drift), drift)
         self.assertIn("`roles/aiplatform.user`", drift[0])
 
-    def test_an_account_named_by_chat_and_an_annotation_is_checked_in_both_places(self):
-        # The Chat account annotated on a helper too: checked in the management
-        # project as the helper and in the Chat project as the Chat account.
+    def test_an_account_named_by_chat_and_an_annotation_is_checked_once_under_both_names(self):
+        # The Chat account annotated on a helper too: one account, checked in
+        # the management project, named by both.
         mgmt = read_only_policy()
         mgmt["bindings"].append(binding("roles/storage.admin", CHAT_GSA))
-        chat = {"bindings": [binding("roles/pubsub.admin", CHAT_GSA)]}
-        sandbox = FakeSandbox(agents=[platform_agent(chat={"projectId": "chat-proj", "serviceAccountEmail": CHAT_GSA})],
-                              policies={MANAGEMENT: mgmt, "chat-proj": chat},
+        sandbox = FakeSandbox(agents=[platform_agent(chat={"enabled": True, "projectId": "chat-proj", "serviceAccountEmail": CHAT_GSA})],
+                              policies={MANAGEMENT: mgmt},
                               service_accounts={NAMESPACE: {"helper": CHAT_GSA}})
-        drift = " ".join(self.drift(self.tick(sandbox)))
-        self.assertIn("`roles/storage.admin` in project `mgmt-proj`", drift)
-        self.assertIn("`roles/pubsub.admin` in project `chat-proj`", drift)
+        drift = self.drift(self.tick(sandbox))
+        self.assertEqual(1, len(drift), drift)
+        self.assertIn("`roles/storage.admin` in project `mgmt-proj`", drift[0])
+        self.assertIn(sa_role_watch.CHAT_SOURCE, drift[0])
+        self.assertIn(f"ServiceAccount {NAMESPACE}/helper", drift[0])
 
     def test_a_live_annotation_that_is_not_an_email_is_a_mismatch_not_a_failed_check(self):
         policy = read_only_policy()

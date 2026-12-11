@@ -66,7 +66,7 @@ Which sweeps need a read of a project with no cluster:
   audit (subnet usage, the firewall check) join the reads of all projects. Its per-Service rule
   check also reads the Services of each cluster such a rule targets, with `kubectl --context`.
 - `sa-role-watch` reads the IAM policy of each project in the scope, and of the projects the
-  scoped pool and Google Chat accounts are mapped to. It also reads the PlatformAgent, the
+  scoped pool accounts are mapped to. It also reads the PlatformAgent, the
   agent's ServiceAccount and the ServiceAccounts of the agent's two namespaces on the
   management cluster with `kubectl`.
 - The waste audit, the stockout audit, the patch-readiness audit, the upgrade retrospective and
