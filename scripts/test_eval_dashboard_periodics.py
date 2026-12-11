@@ -158,10 +158,10 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(periodics.history_url(CERT.job, CERT.logs_root), f"https://oss.gprow.dev/job-history/gs/kube-agents-evals-nightly-logs/logs/{CERT.job}")
         self.assertEqual(periodics.history_url(DAILY.job), f"https://oss.gprow.dev/job-history/gs/kube-agents-periodic-logs/logs/{DAILY.job}")
         for slice_ in LANE:
-            self.assertEqual(slice_.stale_after, timedelta(days=8), "a week between runs plus a day: a missed Saturday reads STALE on the Sunday")
+            self.assertEqual(slice_.stale_after, timedelta(days=8), "a week between runs plus a day: a missed Saturday with no Sunday backup reads STALE on the Monday")
 
     def test_each_lane_job_grades_the_whole_suite_at_two_repetitions_under_its_own_name(self):
-        # Five jobs x 2 repetitions make a release's 10-run window. Every job
+        # Five jobs x 2 repetitions make 10 runs a case a week. Every job
         # runs the whole suite, so no note may speak of a part; a note still
         # has to say which job stopped recording, or one silent job hides
         # behind four that record.

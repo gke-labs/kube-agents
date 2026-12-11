@@ -33,9 +33,12 @@ SUNDAY_MIDNIGHT = datetime(2026, 12, 13, 0, 0, tzinfo=timezone.utc)
 LAST_SATURDAY = datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc)
 FRIDAY = datetime(2026, 12, 11, 14, 0, tzinfo=timezone.utc)
 SUNDAY_BUILD = "9000"
-FULL_RED = {"outcome": "failed"}
-FULL_GREEN = {"outcome": "passed"}
-PARTIAL = {"outcome": "failed", "partial": True}
+FULL_RED = {"outcome": "red"}
+FULL_GREEN = {"outcome": "green"}
+NO_OUTCOME = {}
+PARTIAL = {"outcome": "red", "partial": True}
+# bench-gate writes a full verdict with this outcome when infrastructure lost every repetition.
+NOT_EVALUATED = {"outcome": "not_evaluated"}
 
 
 def load():
@@ -110,6 +113,15 @@ class DecideTest(unittest.TestCase):
     def test_a_full_red_verdict_on_saturday_skips_sunday(self):
         bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=NEW_GA, verdict=FULL_RED)
         self.assertEqual(self.decide(bucket), ("skip", NEW_GA, "8000"))
+
+    def test_a_saturday_verdict_with_no_outcome_still_skips_sunday(self):
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=NO_OUTCOME)
+        self.assertEqual(self.decide(bucket), ("skip", OLD_GA, "8000"))
+
+    def test_a_saturday_not_evaluated_on_infrastructure_is_graded_again_on_its_release(self):
+        # Every repetition lost to infrastructure is the run the backup exists for.
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=NOT_EVALUATED)
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
 
     def test_no_saturday_build_grades_the_newest_ga(self):
         bucket = Bucket().build("7000", started=LAST_SATURDAY, release=OLD_GA, verdict=FULL_GREEN)
