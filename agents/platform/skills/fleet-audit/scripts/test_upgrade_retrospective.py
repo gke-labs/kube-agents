@@ -2315,6 +2315,16 @@ class ShapeTest(unittest.TestCase):
                 [shape] = ur.webhook_shapes([{**config, "webhooks": [gke]}], slices, "1.35.8-gke.1975000")
                 self.assertEqual(shape["confidence"], confidence)
                 self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])
+        # Behind a selector that leaves out kube-system the readiness matcher drops a rule whose
+        # scope is "*" or none; its cluster-scoped writes are still blocking, so all three file high.
+        for scope in ("Cluster", "*", None):
+            with self.subTest(scope=scope, selector="excludes kube-system"):
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [gke_rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.HIGH)
+                self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])
         # A CRD write is cluster-scoped whatever scope the rule names: a rule with scope "*", or with
         # none, matches it too, and the selector exempts nothing there.
         for scope in ("*", None):

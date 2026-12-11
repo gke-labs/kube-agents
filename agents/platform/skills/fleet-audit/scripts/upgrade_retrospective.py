@@ -4735,7 +4735,7 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, cont
     # node's, a CSR's, a volume attachment's, a ClusterRole's, a CRD's), so no
     # selector exempts one. The set is the readiness module's own rows, each
     # in the label its matcher writes, and, per hook, the system CRD writes
-    # its rules pinned to the cluster scope match.
+    # its rules can match at the cluster scope (scope Cluster, `*`, or none).
     cluster_scoped_writes = {readiness.UPGRADE_PATH_LABEL.format(operation=operation, resource=resource) for _, _, resource, operation, scope in readiness.GRADED_TARGETS if scope == readiness.SCOPE_CLUSTER}
     cluster_scoped_writes |= {readiness.SYSTEM_CRD_MATCH_LABEL.format(operation=operation, resource=resource, group=group) for group, _, resource, operation, scope in readiness.SYSTEM_CRD_CLUSTER_WRITES if scope == readiness.SCOPE_CLUSTER}
     ready = _ready_services(endpointslices)
@@ -4757,8 +4757,13 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, cont
                 blocking += readiness.system_crd_write_matches(hook)
                 # `*` and an absent scope match cluster-scoped writes too; each
                 # such rule is pinned to the cluster scope so only those match.
+                # The matcher drops such a rule behind a selector that leaves
+                # out kube-system, so its cluster-scoped writes join the
+                # blocking writes here as well: no selector exempts them.
                 cluster_rules = [{**rule, "scope": readiness.SCOPE_CLUSTER} for rule in hook["rules"] if isinstance(rule, dict) and (rule.get("scope") or readiness.SCOPE_ANY) in (readiness.SCOPE_CLUSTER, readiness.SCOPE_ANY)]
-                cluster_scoped = cluster_scoped | set(readiness.system_crd_write_matches({**hook, "rules": cluster_rules}))
+                pinned = readiness.system_crd_write_matches({**hook, "rules": cluster_rules})
+                blocking += [label for label in pinned if label not in blocking]
+                cluster_scoped = cluster_scoped | set(pinned)
             if addon and not blocking:
                 continue
             # High for the catalogue's full shape on a blocking write: a long
