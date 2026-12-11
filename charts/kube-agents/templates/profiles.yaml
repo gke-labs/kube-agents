@@ -316,6 +316,7 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
 {{ include "kube-agents.helpersProfileHead" (dict "root" . "name" "helpers-cluster" "p" $hc) }}
   allowedTiers:
     - read
+    - unattended
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpersCluster.enabled" "field" "scriptsOnly") }}
   scriptsOnly: true
   parameters:

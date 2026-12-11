@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -67,13 +68,16 @@ type kubeProxyGateFixtureCase struct {
 	SessionView bool   `json:"sessionView"`
 	SigningKey  string `json:"signingKey"`
 	// MaxLifetime is the lifetime variable's value; nil renders none.
-	MaxLifetime *string           `json:"maxLifetime"`
-	Env         map[string]string `json:"env"`
+	MaxLifetime *string `json:"maxLifetime"`
+	// Pinned is a kube-proxy in rollout fallback, which renders the map's
+	// hash (profileIdentitiesRollout).
+	Pinned bool              `json:"pinned"`
+	Env    map[string]string `json:"env"`
 }
 
 // config is the profile configuration the case is rendered from.
 func (c kubeProxyGateFixtureCase) config() credentialProxyProfileConfig {
-	cfg := credentialProxyProfileConfig{TaskSigningPublic: c.SigningKey}
+	cfg := credentialProxyProfileConfig{TaskSigningPublic: c.SigningKey, Rollout: map[string]bool{proxyNameKubeProxy: c.Pinned}}
 	for _, id := range c.Identities {
 		cfg.Identities = append(cfg.Identities, credentialProxyProfileIdentity{ServiceAccount: id.ServiceAccount, Profile: id.Profile, Tier: id.Tier})
 	}
@@ -187,8 +191,10 @@ func TestKubeProxyGateEnvIsTheBrokers(t *testing.T) {
 	if problem != "" || !reflect.DeepEqual(gate, cfg) {
 		t.Fatalf("gate %+v (problem %q), want the broker's configuration unchanged", gate, problem)
 	}
+	// Both in rollout fallback, so each renders the map's hash too.
+	gate.Rollout = map[string]bool{proxyNameKubeProxy: true, proxyNameCredentialProxy: true}
 	proxyEnv := kubeProxyContainerEnv(t, agent, gate)
-	brokerEnv := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, cfg)
+	brokerEnv := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, gate)
 	for _, name := range kubeProxyGateEnvVars {
 		// Listed for carrying an older Deployment's gate, no longer rendered.
 		if name == credentialProxyProfileIdentitiesEnvVar {
@@ -233,10 +239,11 @@ func TestTheProfileAudienceIsNotOneOfKubeProxysOwn(t *testing.T) {
 	}
 }
 
-// The pod template is a function of the identities and the key: the same set
-// in another order renders the same template, so a reconcile doesn't roll
-// kube-proxy, and a changed identity, key or lifetime renders another, so the
-// Deployment rolls onto it. The variables are plain environment, with no hash
+// The pod template is a function of the key and the lifetime, and of the
+// identities only in rollout fallback: the same set in another order renders
+// the same template, so a reconcile doesn't roll kube-proxy; a changed key or
+// lifetime renders another, so the Deployment rolls onto it; and a changed
+// identity renders another only through the map's hash, in rollout fallback. The variables are plain environment, with no hash
 // annotation between them and the template.
 func TestKubeProxyRollsOnAGateChangeAndOnNothingElse(t *testing.T) {
 	agent := a2aTestAgent()
@@ -262,10 +269,21 @@ func TestKubeProxyRollsOnAGateChangeAndOnNothingElse(t *testing.T) {
 	rotated := kubeProxyProfileTestConfig(t, agent)
 	shorter := cfg
 	shorter.MaxLifetime.Value = "1h0m0s"
-	for name, c := range map[string]credentialProxyProfileConfig{"an added identity": added, "a rotated key": rotated, "a lowered lifetime": shorter} {
+	for name, c := range map[string]credentialProxyProfileConfig{"a rotated key": rotated, "a lowered lifetime": shorter} {
 		if template(c) == base {
 			t.Errorf("%s leaves the pod template unchanged, so kube-proxy would not roll onto it", name)
 		}
+	}
+	// An identity is the mounted map's, which each replica re-reads: it
+	// rolls kube-proxy only in rollout fallback, through the map's hash.
+	if template(added) != base {
+		t.Error("an added identity changes the pod template of a kube-proxy the operator confirms from its replicas, so a binding rolls it")
+	}
+	pinnedBase, pinnedAdded := cfg, added
+	pinnedBase.Rollout = map[string]bool{proxyNameKubeProxy: true}
+	pinnedAdded.Rollout = pinnedBase.Rollout
+	if template(pinnedAdded) == template(pinnedBase) {
+		t.Error("in rollout fallback, an added identity leaves the pod template unchanged, so kube-proxy would not roll onto it")
 	}
 	for _, env := range kubeProxyContainerEnv(t, agent, cfg) {
 		if slices.Contains(kubeProxyGateEnvVars, env.Name) && env.ValueFrom != nil {
@@ -698,8 +716,8 @@ func TestTheKubeProxyRouteIsOnOffOrKeep(t *testing.T) {
 }
 
 // kube-proxy has rolled out when every replica runs the current template and
-// that template carries the gate. It rolls on every profile change, so a
-// Deployment mid-roll is not rolled out.
+// that template carries the gate. It rolls on a gate change (and on a map
+// change in rollout fallback), so a Deployment mid-roll is not rolled out.
 func TestKubeProxyMidRolloutIsNotRolledOut(t *testing.T) {
 	agent := a2aTestAgent()
 	rolled := func(mutate func(*appsv1.Deployment)) *appsv1.Deployment {
@@ -818,7 +836,9 @@ func TestReconcileKubeProxyAnswersOnKeepOrOff(t *testing.T) {
 			rollout := kubeProxyTestRollout{done: tc.rolledOut}
 			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
 				WithInterceptorFuncs(kubeProxyRolloutInterceptors(agent, &rollout)).Build()
-			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+			// The operator's namespace, so the operator can read kube-proxy's
+			// replicas: none run here, so none is behind the map.
+			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, OperatorNamespace: "kubeagents-system"}
 			read := credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)}
 			if tc.read != nil {
 				read = tc.read(t, agent)
@@ -835,6 +855,47 @@ func TestReconcileKubeProxyAnswersOnKeepOrOff(t *testing.T) {
 				t.Errorf("reconcileKubeProxy returned %+v, route %+v; want %v for the workers and the egress", state, got, tc.want)
 			}
 		})
+	}
+}
+
+// The route waits for kube-proxy's replicas as well as its rollout: rolled
+// out behind the fence, a replica still reporting an older map keeps the
+// route, and the route goes on once it reports the map the pass wrote.
+func TestReconcileKubeProxyWaitsForItsReplicasToHoldTheMap(t *testing.T) {
+	ctx := context.Background()
+	agent := a2aTestAgent()
+	agent.UID = "agent-uid"
+	scheme := setupScheme()
+	replica := confirmTestPod(agent, "kp-a", time.Now())
+	rollout := kubeProxyTestRollout{done: true}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, profileNamespaceObject(agent), profileFenceObject(agent), replica).
+		WithInterceptorFuncs(kubeProxyRolloutInterceptors(agent, &rollout)).Build()
+	reports := "old"
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, OperatorNamespace: "kubeagents-system",
+		proxyGeneration: func(context.Context, *corev1.Pod, int32, string) (proxyGenerationReading, error) {
+			return proxyGenerationReading{Reports: true, Generation: reports}, nil
+		}}
+	read := credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)}
+	route := func() profileKubeProxyRoute {
+		t.Helper()
+		var state kubeProxyProfileState
+		for range 2 {
+			var err error
+			if state, err = r.reconcileKubeProxy(ctx, agent, "", true, read); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if state.route().workers != state.route().egress {
+			t.Fatalf("route %+v: the workers and the egress disagree", state.route())
+		}
+		return state.route().workers
+	}
+	if got := route(); got != profileKubeProxyKeep {
+		t.Errorf("a replica on an older map: route %v, want %v", got, profileKubeProxyKeep)
+	}
+	reports = profileIdentitiesSHA256(read.config)
+	if got := route(); got != profileKubeProxyOn {
+		t.Errorf("every replica on the map: route %v, want %v", got, profileKubeProxyOn)
 	}
 }
 
@@ -1078,7 +1139,7 @@ func TestAKubeProxyStillRollingOutWritesAnEvent(t *testing.T) {
 			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, profileNamespaceObject(agent), profileFenceObject(agent)).
 				WithInterceptorFuncs(kubeProxyRolloutInterceptors(agent, &rollout)).Build()
 			recorder := record.NewFakeRecorder(16)
-			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder}
+			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder, OperatorNamespace: "kubeagents-system"}
 			state, err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)})
 			if err != nil {
 				t.Fatal(err)
@@ -2114,8 +2175,11 @@ func (c credentialProxyProfileConfig) callers() []string {
 }
 
 // A Deployment an older operator rendered carries the map in its environment.
-// A pass whose profile read fails keeps that variable, so kube-proxy keeps the
-// gate it runs with across the upgrade instead of losing its map.
+// kubeProxyLiveGateEnv reads that variable off it, and nothing unrelated, so
+// the gate it returns is the one the older Deployment runs with. This drives
+// the helper alone. The pass that calls it when the profile read fails,
+// kubeProxyGateEnvFor, is held by TestAFailedProfileReadKeepsKubeProxysGate
+// and TestAnUnreadablePassCarriesAHandEditedGateUnchanged.
 func TestAFailedReadCarriesAnOlderDeploymentsIdentityMap(t *testing.T) {
 	older := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 		Containers: []corev1.Container{{Name: kubeProxyContainerName, Env: []corev1.EnvVar{

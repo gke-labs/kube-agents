@@ -1276,19 +1276,28 @@ locals {
           }
         }
       } : {},
-      # Only while on, so an install that never turns redaction on renders the
-      # gateway ConfigMap, and its checksum, exactly as before. Unset rule keys
-      # are dropped: yamlencode writes them as null, which the chart refuses.
-      var.litellm_redaction.enabled ? {
-        redaction = {
-          enabled = true
-          ip = {
-            action     = var.litellm_redaction.ip_action
-            allowCidrs = var.litellm_redaction.allow_cidrs
-          }
-          rules = [for r in var.litellm_redaction.rules : { for k, v in r : k => v if v != null }]
-        }
+      # The chart turns redaction on by default, so off has to be said
+      # (enabled = false), and enabled is rendered only when set: the chart
+      # reads an explicit true as an opt-in that keeps IP pseudonymisation
+      # when ip_action is unset, and an absent key as its default (IP off).
+      # Two conditionals, each against {}, because the two shapes are
+      # different object types and one conditional cannot return both. Unset
+      # rule keys are dropped, and so is an unset ip_action: yamlencode writes
+      # them as null, which the chart refuses, and an absent action is the
+      # chart's own default.
+      coalesce(var.litellm_redaction.enabled, true) ? {
+        redaction = merge(
+          var.litellm_redaction.enabled == null ? {} : { enabled = true },
+          {
+            ip = merge(
+              { allowCidrs = var.litellm_redaction.allow_cidrs },
+              var.litellm_redaction.ip_action == null ? {} : { action = var.litellm_redaction.ip_action },
+            )
+            rules = [for r in var.litellm_redaction.rules : { for k, v in r : k => v if v != null }]
+          },
+        )
       } : {},
+      coalesce(var.litellm_redaction.enabled, true) ? {} : { redaction = { enabled = false } },
       # Only above zero, for the same reason: an install without a spend
       # ceiling renders the gateway ConfigMap, and its checksum, as before.
       var.litellm_budget.usd > 0 ? {

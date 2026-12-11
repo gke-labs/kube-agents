@@ -32,6 +32,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -87,6 +88,16 @@ const (
 
 	a2aDispatcherContainerName = "dispatcher"
 	a2aDispatcherStatusPort    = 8080
+
+	// a2aDispatcherMetricsPort is the dispatcher's metrics-only listener
+	// (A2A_DISPATCHER_METRICS_PORT in a2a/cmd/dispatcher): its task counter
+	// and duration (a2a/dispatch/metrics.go), and nothing else. One constant
+	// renders the env var, the container port and the dispatcher's fence
+	// (buildA2ADispatcherNetworkPolicy); the chart's
+	// <agent>-a2a-dispatcher-monitoring PodMonitoring scrapes the same number.
+	a2aDispatcherMetricsPort     int32 = 9098
+	a2aDispatcherMetricsPortName       = "metrics"
+	a2aDispatcherMetricsPortEnv        = "A2A_DISPATCHER_METRICS_PORT"
 
 	// a2aDispatchConfigKey is lib.DispatchConfigKey; this module can't
 	// import lib, and the dispatch-config test decodes the rendered
@@ -198,6 +209,39 @@ func a2aDispatchConfigName(agent *agentv1alpha1.PlatformAgent) string {
 
 func a2aDispatcherPodSelector(agent *agentv1alpha1.PlatformAgent) map[string]string {
 	return map[string]string{"app": a2aDispatcherName(agent)}
+}
+
+// buildA2ADispatcherNetworkPolicy fences the dispatcher's pods: ingress from
+// the collector's namespace on the metrics port and nothing else, as the A2A
+// gateway's own fence does for its metrics listener (buildA2AGatewayFencePolicy,
+// #2473). The listener binds every interface, and its counter names every
+// profile and tier and how often each failed, so without a policy selecting
+// the pod any pod on the network could read it. Nothing else dials the
+// dispatcher: it dials the bus and the API server, and the kubelet's probes on
+// the status port are node traffic, which NetworkPolicy does not govern under
+// Dataplane V2. No operator rule: the operator reads none of these counters.
+// Egress stays open; the fence is about who reads the counter.
+func buildA2ADispatcherNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1.NetworkPolicy {
+	return &networkingv1.NetworkPolicy{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      a2aDispatcherName(agent),
+			Namespace: agent.Namespace,
+			Labels:    a2aLabels(agent, "dispatcher-netpol"),
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: a2aDispatcherPodSelector(agent)},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{labelMetadataName: gmpNamespace},
+					},
+				}},
+				Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aDispatcherMetricsPort)},
+			}},
+		},
+	}
 }
 
 // dispatcherIdentity is the dispatcher's bus principal. Every grant, and why:
@@ -420,10 +464,12 @@ func buildA2ADispatcherDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.De
 							// exactly when the callout splits its grants.
 							{Name: a2aDispatcherBucketedGrantsEnvVar, Value: strconv.FormatBool(a2aDispatcherBucketedGrants())},
 							tiersEnv,
+							{Name: a2aDispatcherMetricsPortEnv, Value: strconv.Itoa(int(a2aDispatcherMetricsPort))},
 						},
 						VolumeMounts: []corev1.VolumeMount{a2aBusTokenVolumeMount(), a2aNATSCABundleMount(),
 							{Name: a2aTaskSigningSeedVolume, MountPath: a2aTaskSigningSeedMountPath, ReadOnly: true}, tiersMount},
-						Ports: []corev1.ContainerPort{{Name: "status", ContainerPort: a2aDispatcherStatusPort}},
+						Ports: []corev1.ContainerPort{{Name: "status", ContainerPort: a2aDispatcherStatusPort},
+							{Name: a2aDispatcherMetricsPortName, ContainerPort: a2aDispatcherMetricsPort}},
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 								Path: "/readyz", Port: intstr.FromInt32(a2aDispatcherStatusPort),
@@ -1276,6 +1322,8 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 		cm,
 		buildA2ADispatcherConfigRole(agent),
 		buildA2ADispatcherConfigRoleBinding(agent),
+		// The fence before the pod whose listener it guards.
+		buildA2ADispatcherNetworkPolicy(agent),
 		dispatcher,
 	}
 	for _, obj := range owned {
@@ -1332,7 +1380,7 @@ func (r *PlatformAgentReconciler) removeA2ADispatcher(ctx context.Context, agent
 	name := a2aDispatcherName(agent)
 	var errs []error
 	for _, obj := range []client.Object{
-		&appsv1.Deployment{}, &rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{},
+		&appsv1.Deployment{}, &networkingv1.NetworkPolicy{}, &rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{},
 	} {
 		if err := r.deleteIfControlled(ctx, agent, obj, types.NamespacedName{Namespace: agent.Namespace, Name: name}); err != nil {
 			errs = append(errs, err)

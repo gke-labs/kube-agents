@@ -107,6 +107,14 @@ ON SCHEMA `<BILLING_PROJECT>.<DATASET>`
 TO "serviceAccount:<PLATFORM_SERVICE_ACCOUNT_EMAIL>";
 ```
 
+### When a second install shares a project
+
+The two role ids are fixed. The composition creates the read role in each project it manages that holds an export table, and the job role in the job project when it manages that project. It does not take over a role that already exists.
+
+When another install has already created a role in a project, leave that project out of `manage_iam_in_projects` for the second install. The `billing_export_grants_to_make` output then lists, for each role, its id, its permissions and the second install's service account to bind. A role that is already there needs only the grant. A role the other install did not create in that project is still for the project's owner to create.
+
+The install that created the roles owns them. Destroying that install, or setting its `billing_export` to null, deletes the roles the second install is bound to.
+
 ## Reading through a view
 
 A view over the export is the one control over which projects and columns an answer covers.
