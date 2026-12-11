@@ -94,7 +94,7 @@ A zone that takes no pods is posted whatever the drift, share and floor threshol
 
 ## The shipping jobs
 
-Generated from [`agents/chat/defaults/cron/jobs.json`](https://github.com/gke-labs/kube-agents/blob/main/agents/chat/defaults/cron/jobs.json) and [`agents/platform/cron/jobs.json`](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/cron/jobs.json). Retired ids are omitted. An id on its way out ships switched off for a release before it is deleted. A disabled entry on the Platform Agent's roster is left out of this table rather than listed as a job an operator could reach. See [The retired jobs](/kube-agents/concepts/autonomous-watchdogs/#the-retired-jobs).
+Generated from [`agents/chat/defaults/cron/jobs.json`](https://github.com/gke-labs/kube-agents/blob/main/agents/chat/defaults/cron/jobs.json) and [`agents/platform/cron/jobs.json`](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/cron/jobs.json). Retired ids and opt-in jobs (`enabled: false`, `opt_in: true`) are omitted from this table; an opt-in job runs only when an operator enables it with `suspend: false` in `spec.schedules.overrides`. An id on its way out ships switched off (without `opt_in: true`) for a release before it is deleted. See [The retired jobs](/kube-agents/concepts/autonomous-watchdogs/#the-retired-jobs).
 
 <!-- BEGIN GENERATED: cron-jobs -->
 <!-- Regenerate with: make docs-generate -- do not edit by hand. -->

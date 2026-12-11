@@ -418,8 +418,9 @@
       "prompt": "Run the scheduled GKE upgrade preflight check across all in-scope clusters using the upgrade-preflight-check skill. For each cluster, invoke the GKE OneMCP run_preflight_check tool, verify any returned findings against live cluster workloads (read-only), hand off verified declarative fixes in the managed GitOps repo to submit-suggestion (skipping if an open remediation PR already exists), and report verified blockers or warnings with their remediation steps and any PR links. If no issues are found across the checked clusters, reply with [SILENT]. Never mutate live clusters or start an upgrade.",
       "skills": ["upgrade-preflight-check"],
       "max_turns": 100,
-      "risk": "high",
+      "risk": "low",
       "enabled": false,
+      "opt_in": true,
       "deliver": "chat"
     }
   ]
