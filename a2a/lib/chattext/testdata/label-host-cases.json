@@ -78,15 +78,27 @@
     "misnames": true
   },
   {
-    "name": "Hangul filler",
+    "name": "Hangul filler (drawn as a blank, kept)",
     "label": "https:/\u3164/good.example/x",
     "dest": "https://evil.example/y",
-    "misnames": true
+    "misnames": false
   },
   {
     "name": "ignorable in an honest label",
     "label": "https://good.\u034fexample/x",
     "dest": "https://good.example/z",
     "misnames": false
+  },
+  {
+    "name": "Hangul filler joining two hosts",
+    "label": "https://docs.google.com\u3164.evil.example",
+    "dest": "https://docs.google.com.evil.example/",
+    "misnames": true
+  },
+  {
+    "name": "halfwidth Hangul filler joining two hosts",
+    "label": "see https://good.example\uffa0evil.example/login",
+    "dest": "https://good.exampleevil.example/login",
+    "misnames": true
   }
 ]

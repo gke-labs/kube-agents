@@ -52,17 +52,17 @@ func TestALabelIsReadAsItRenders(t *testing.T) {
 	}
 }
 
-// TestOnlyWhatDrawsNothingIsIgnorable: whitespace and visible characters
-// stay in the label; the format characters, variation selectors and other
-// default-ignorables come out.
+// TestOnlyWhatDrawsNothingIsIgnorable: whitespace, visible characters and
+// the Hangul fillers (drawn as a blank) stay in the label; the format
+// characters, variation selectors and other default-ignorables come out.
 func TestOnlyWhatDrawsNothingIsIgnorable(t *testing.T) {
-	for _, r := range []rune{' ', '\t', '\u00a0', '\u3000', 'a', '/', ':'} {
-		if labelIgnorable(r) {
+	for _, r := range []rune{' ', '\t', '\u00a0', '\u3000', 'a', '/', ':', '\u115f', '\u1160', '\u3164', '\uffa0'} {
+		if LabelIgnorable(r) {
 			t.Errorf("%U is treated as drawing nothing", r)
 		}
 	}
-	for _, r := range []rune{'\u200b', '\u00ad', '\u034f', '\ufe0f', '\u180b', '\u3164', '\U000e0041', '\U000e0100'} {
-		if !labelIgnorable(r) {
+	for _, r := range []rune{'\u200b', '\u00ad', '\u034f', '\ufe0f', '\u180b', '\u17b4', '\U000e0041', '\U000e0100'} {
+		if !LabelIgnorable(r) {
 			t.Errorf("%U is not treated as drawing nothing", r)
 		}
 	}

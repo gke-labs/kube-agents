@@ -20,35 +20,45 @@ import (
 var urlLabelRE = regexp.MustCompile(`(?i)https?://[^\s/?#&<>|'")]*`)
 
 // asRendered is a label as it renders: emphasis and code marks dropped, and
-// every character that draws nothing (labelIgnorable). They come out before
-// the label is read for a URL, so `**https**://good.example` and
-// `https:/​/good.example` are read as they render.
+// every character the check treats as drawing nothing (LabelIgnorable). They
+// come out before the label is read for a URL, so `**https**://good.example`
+// and `https:/<U+200B>/good.example` are read as they render.
 func asRendered(label string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '*' || r == '_' || r == '`' || labelIgnorable(r) {
+		if r == '*' || r == '_' || r == '`' || LabelIgnorable(r) {
 			return -1
 		}
 		return r
 	}, label)
 }
 
-// labelIgnorable reports whether r draws nothing in a label: a Unicode
-// format character (a zero-width space, a joiner, a soft hyphen, a tag
-// character), or a Default_Ignorable_Code_Point, which Unicode derives from
-// Other_Default_Ignorable_Code_Point, the format characters and the
-// variation selectors, less whitespace (UAX #44). That covers what \p{Cf}
-// alone missed: the combining grapheme joiner (U+034F), the variation
-// selectors (U+FE00..FE0F, U+E0100..E01EF, the Mongolian ones), and the
-// Hangul fillers (#9316). The web console page reads labels the same way
-// (linkLabelMisnamesHost), and both are held to
-// testdata/label-host-cases.json.
-func labelIgnorable(r rune) bool {
-	if unicode.Is(unicode.White_Space, r) {
+// LabelIgnorable reports whether the label check drops r before reading a
+// label for a URL: a Unicode format character (Cf: a zero-width space, a
+// joiner, a soft hyphen, a tag character), or another
+// Default_Ignorable_Code_Point (UAX #44): the combining grapheme joiner
+// (U+034F), the variation selectors (U+FE00..FE0F, U+E0100..E01EF, the
+// Mongolian ones), U+17B4..17B5 (#9316). Except the four Hangul fillers
+// (hangulFillers): Unicode counts them ignorable, but browsers draw them as
+// a blank of normal width, so dropping one would join two words the reader
+// sees apart into one host (`docs.google.com<filler>.evil.example`). A few Cf
+// characters do draw something (the prepended concatenation marks such as
+// U+0600); \p{Cf} dropped them before #9316 too, and still does. The web
+// console page uses the same set (linkLabelMisnamesHost):
+// testdata/label-host-cases.json holds both readers to the same answers, and
+// a2a/cmd/web-console's TestPageIgnorableSetMatchesTheGoRule compares the two
+// sets over every code point.
+func LabelIgnorable(r rune) bool {
+	if unicode.Is(unicode.White_Space, r) || hangulFillers[r] {
 		return false
 	}
 	return unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
 		unicode.Is(unicode.Variation_Selector, r)
 }
+
+// hangulFillers are the Default_Ignorable_Code_Points browsers draw as a
+// blank (HarfBuzz shapes them with regular spacing glyphs), which the label
+// check keeps (LabelIgnorable).
+var hangulFillers = map[rune]bool{'\u115F': true, '\u1160': true, '\u3164': true, '\uFFA0': true}
 
 // hostTrailingPunct is the sentence punctuation a label's URL may end on
 // (`Read https://x.example.`); Go's URL parser admits it into the host, so
