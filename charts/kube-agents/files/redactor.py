@@ -1346,10 +1346,21 @@ class AuditRedactor:
         for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, value_start + 1, value_end):
             if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
                 split = found.start()
-        # Only where the glued key reads as a pair of its own: otherwise the
-        # value is masked whole, as before, rather than its rest left as text.
-        if split is not None and cls.SECRET_KV_GLUED_PATTERN.match(text, split) is None:
+        if split is None:
             return None
+        # Only where the glued key reads as a pair of its own, and its value
+        # takes in no further credential key (a quote paired with a later
+        # key's opening quote would hide that key's value): otherwise the
+        # value is masked whole, as before.
+        glued = cls.SECRET_KV_GLUED_PATTERN.match(text, split)
+        if glued is None:
+            return None
+        for group in ("dq", "sq", "bare"):
+            if glued.group(group) is not None:
+                for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, glued.start(group), glued.end(group)):
+                    if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
+                        return None
+                break
         return split
 
     @classmethod
