@@ -16355,6 +16355,189 @@ class TestCleanMergesRoute(unittest.TestCase):
         self.assertIn("human_edited", resp.json()["detail"])
 
 
+class ScheduledWebConsoleFallbackTest(unittest.TestCase):
+    @staticmethod
+    def _create_state_db(path: Path) -> None:
+        conn = sqlite3.connect(str(path))
+        conn.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT,
+                title TEXT,
+                started_at REAL,
+                last_activity_at REAL,
+                message_count INTEGER DEFAULT 0
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                timestamp REAL
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def test_persists_new_and_repeat_reports_matching_web_console_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "compliance-audit", "2026-12-10")
+            self.assertEqual(sid, "cron-platform-compliance-audit-20261210")
+
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err1, undel1 = session_kv_server.relay_cron_report(
+                    sid, "platform", "compliance-audit", "Compliance Audit", "All 24 clusters compliant."
+                )
+                err2, undel2 = session_kv_server.relay_cron_report(
+                    sid, "platform", "compliance-audit", "Compliance Audit", "Second run: 1 warning."
+                )
+
+            self.assertIsNone(err1)
+            self.assertEqual(undel1, [])
+            self.assertIsNone(err2)
+            self.assertEqual(undel2, [])
+
+            conn = sqlite3.connect(str(db))
+            try:
+                sess = conn.execute(
+                    "SELECT id, source, title, message_count FROM sessions WHERE id = ?", (sid,)
+                ).fetchone()
+                self.assertEqual(sess, (sid, "api_server", f"Triage {sid}", 4))
+                msgs = conn.execute(
+                    "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id ASC", (sid,)
+                ).fetchall()
+                self.assertEqual(len(msgs), 4)
+                self.assertEqual(msgs[0], ("user", "[scheduled]\nCompliance Audit"))
+                self.assertEqual(msgs[1], ("assistant", "All 24 clusters compliant."))
+                self.assertEqual(msgs[3], ("assistant", "Second run: 1 warning."))
+            finally:
+                conn.close()
+
+    def test_missing_state_db_preserves_no_chat_route_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    "cron-platform-compliance-audit-20261210",
+                    "platform",
+                    "compliance-audit",
+                    "Compliance Audit",
+                    "Report body",
+                )
+            self.assertIsNotNone(err)
+            self.assertEqual(undel, [])
+
+    def test_corrupt_state_db_fails_closed_to_no_chat_route_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            sqlite3.connect(str(db)).close()
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    "cron-platform-compliance-audit-20261210",
+                    "platform",
+                    "compliance-audit",
+                    "Compliance Audit",
+                    "Report body",
+                )
+            self.assertIsNotNone(err)
+            self.assertEqual(undel, [])
+
+    def test_truncation_notice_is_prepended_on_chat_disabled_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            notice = "[truncated] full report saved.\n\n"
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", "Body text", truncation_notice=notice
+                )
+            self.assertIsNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                content = conn.execute(
+                    "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant'", (sid,)
+                ).fetchone()[0]
+                self.assertEqual(content, notice + "Body text")
+            finally:
+                conn.close()
+
+    def test_chat_enabled_relay_also_persists_to_state_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=False), \
+                 patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat"]), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)), \
+                 patch.object(session_kv_server, "_send_to_chat", return_value="spaces/AAA/threads/T1"):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", "Fleet healthy."
+                )
+            self.assertIsNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                msgs = conn.execute(
+                    "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id ASC", (sid,)
+                ).fetchall()
+                self.assertEqual(msgs, [("user", "[scheduled]\nDaily Audit"), ("assistant", "Fleet healthy.")])
+            finally:
+                conn.close()
+
+    def test_honours_hermes_gateway_profile_state_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "profiles" / "platform"
+            profile_dir.mkdir(parents=True)
+            db = profile_dir / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            with patch.dict(os.environ, {session_kv_server.GATEWAY_PROFILE_ENV: "platform"}), \
+                 patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", "Profile-scoped report."
+                )
+            self.assertIsNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                row = conn.execute("SELECT id, message_count FROM sessions WHERE id = ?", (sid,)).fetchone()
+                self.assertEqual(row, (sid, 2))
+            finally:
+                conn.close()
+
+    def test_scrubs_credentials_before_persisting_to_state_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            fake_bearer = "ghp_1234567890abcdef1234567890abcdef1234"
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", f"Found leaked token {fake_bearer}"
+                )
+            self.assertIsNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                content = conn.execute(
+                    "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant'", (sid,)
+                ).fetchone()[0]
+                self.assertNotIn(fake_bearer, content)
+            finally:
+                conn.close()
+
+
 if __name__ == "__main__":
     # Clean up temp database file on exit
     try:
