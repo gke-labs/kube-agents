@@ -2302,13 +2302,16 @@ class ShapeTest(unittest.TestCase):
                 [shape] = ur.webhook_shapes([config], slices, control_plane)
                 self.assertEqual(shape["confidence"], ur.MEDIUM)
                 self.assertTrue(shape["evidence"].endswith(ur.WEBHOOK_OFF_PATH_EVIDENCE), shape["evidence"])
-        # A system CRD rule pinned to the cluster scope matches cluster-scoped writes alone, so no
-        # selector exempts it; the same rule on namespaced writes, behind a selector that admits
-        # kube-system, is a blocking write the selector is read as exempting.
+        # A system CRD rule that can match cluster-scoped writes (scope Cluster, "*", or none) is
+        # one no selector exempts; the same rule on namespaced writes alone, behind a selector that
+        # admits kube-system, is a blocking write the selector is read as exempting.
         admits_kube_system = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kyverno"]}]}
-        for scope, confidence in (("Cluster", ur.HIGH), ("Namespaced", ur.MEDIUM)):
+        for scope, confidence in (("Cluster", ur.HIGH), ("*", ur.HIGH), (None, ur.HIGH), ("Namespaced", ur.MEDIUM)):
             with self.subTest(scope=scope):
-                gke = {**copy.deepcopy(hook), "namespaceSelector": admits_kube_system, "rules": [{"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE"], "scope": scope}]}
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                gke = {**copy.deepcopy(hook), "namespaceSelector": admits_kube_system, "rules": [gke_rule]}
                 [shape] = ur.webhook_shapes([{**config, "webhooks": [gke]}], slices, "1.35.8-gke.1975000")
                 self.assertEqual(shape["confidence"], confidence)
                 self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])

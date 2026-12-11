@@ -4755,7 +4755,9 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, cont
             cluster_scoped = cluster_scoped_writes
             if system_crd_writes_apply and not addon:
                 blocking += readiness.system_crd_write_matches(hook)
-                cluster_rules = [rule for rule in hook["rules"] if isinstance(rule, dict) and rule.get("scope") == readiness.SCOPE_CLUSTER]
+                # `*` and an absent scope match cluster-scoped writes too; each
+                # such rule is pinned to the cluster scope so only those match.
+                cluster_rules = [{**rule, "scope": readiness.SCOPE_CLUSTER} for rule in hook["rules"] if isinstance(rule, dict) and (rule.get("scope") or readiness.SCOPE_ANY) in (readiness.SCOPE_CLUSTER, readiness.SCOPE_ANY)]
                 cluster_scoped = cluster_scoped | set(readiness.system_crd_write_matches({**hook, "rules": cluster_rules}))
             if addon and not blocking:
                 continue
