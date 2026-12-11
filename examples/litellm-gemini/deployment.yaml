@@ -27,7 +27,7 @@ spec:
     spec:
       containers:
         - name: litellm-container
-          image: ghcr.io/berriai/litellm:v1.108.18
+          image: ghcr.io/berriai/litellm:v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080
           args: ["--config", "/app/config.yaml", "--port", "8080"]
           env:
             - name: LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY

@@ -83,6 +83,7 @@ import automerge_edit
 import automerge_eligibility
 import autonomy_target
 import clean_merges
+import forge_budget
 import okf_guard
 import risk_classifier
 import scope_exclude
@@ -193,6 +194,27 @@ PROFILE_PROPOSAL_UPDATE_FIELDS = frozenset({"repository", "number", "title", "bo
 # `platform-agent/<change>-<target>`; a branch outside it is a person's, or
 # another tool's, whatever its history says.
 AGENT_BRANCH_PREFIX = "platform-agent/"
+# The branches of a built-in schedule's unattended writes
+# (docs/designs/unattended-write-permit.md, rows 7 and 13):
+# `platform-agent/schedule/<stream>/...`. This name and every name below it are
+# kept for them: a profile task with no unattended permit for the stream is
+# refused there (`ScheduleBranchRefused`), and the broker puts no reserved
+# auto-merge label on a proposal whose head branch is there
+# (`schedule_label_refusal`). No gate accepts the unattended permit yet, so
+# today every profile task is refused.
+SCHEDULE_BRANCH_NAMESPACE = AGENT_BRANCH_PREFIX + "schedule"
+# Why `schedule_label_refusal` holds a label back, as the label verbs answer it.
+SCHEDULE_HEAD_LABEL_REASON = (
+    f"the proposal's head branch is under {SCHEDULE_BRANCH_NAMESPACE}, a schedule's "
+    "branches, which get no auto-merge label"
+)
+SCHEDULE_HEAD_UNREAD_REASON = (
+    "the forge named no head branch for the proposal, so whether it is a schedule's "
+    "cannot be established"
+)
+# What a head still starts with, once `refs/heads/` is gone, when the forge
+# named a ref that is no branch (a pull ref, a tag).
+FULL_REF_PREFIX = "refs/"
 # The neutral proposal state a forge reports once a proposal has merged
 # (`providers/*/translate.py` maps every forge's spelling to it).
 MERGED_PROPOSAL_STATE = "merged"
@@ -713,6 +735,58 @@ class ProfileLabelsRefused(ProposalNotOurs):
     code = "PROFILE_LABELS_FORBIDDEN"
 
 
+class ScheduleBranchRefused(ProposalNotOurs):
+    """A profile caller's write names a branch kept for a schedule's unattended writes.
+
+    `SCHEDULE_BRANCH_NAMESPACE` and every name below it
+    (docs/designs/unattended-write-permit.md, row 7). Its own code, so the log
+    and the caller can tell it from the ownership refusal. `what` names what
+    the write touches there: the branch, a proposal's head branch, or a
+    proposal's target.
+    """
+
+    code = "SCHEDULE_BRANCH_RESERVED"
+
+    def __init__(self, what: str) -> None:
+        super().__init__(
+            f"{what} is under {SCHEDULE_BRANCH_NAMESPACE}, the branches of a schedule's "
+            "unattended writes; this task's credential carries no unattended permit for them."
+        )
+
+
+def schedule_branch_reserved(ref: str) -> bool:
+    """Whether a ref names `SCHEDULE_BRANCH_NAMESPACE` or a branch below it.
+
+    Judged on the ref's normal form (docs/designs/unattended-write-permit.md,
+    row 7): a leading `refs/heads/` is removed, letter case is folded, and an
+    empty part (`//`) or a `.` part is dropped, so no other spelling of a
+    schedule's branch falls outside. A name with `..` counts as reserved,
+    because nothing says which branch it names.
+    """
+    name = short_branch(ref.strip()).casefold()
+    if ".." in name:
+        return True
+    name = "/".join(part for part in name.split("/") if part and part != ".")
+    return name == SCHEDULE_BRANCH_NAMESPACE or name.startswith(SCHEDULE_BRANCH_NAMESPACE + "/")
+
+
+def schedule_label_refusal(proposal: Mapping[str, Any]) -> str | None:
+    """Why a proposal gets no reserved auto-merge label for its head branch, or None.
+
+    Rule (a) of row 13 of docs/designs/unattended-write-permit.md: none on a
+    proposal whose head branch is a schedule's, and none where the forge's own
+    read of the proposal names no head branch: no name, or a ref that is no
+    branch (`refs/pull/7/head`). `proposal` is that read.
+    """
+    head = proposal.get("source")
+    name = short_branch(head.strip()) if isinstance(head, str) else ""
+    if not name or name.startswith(FULL_REF_PREFIX):
+        return SCHEDULE_HEAD_UNREAD_REASON
+    if schedule_branch_reserved(head):
+        return SCHEDULE_HEAD_LABEL_REASON
+    return None
+
+
 def _canonical_branch(value: Any, field: str) -> str:
     """A profile caller's branch name, refused unless it is already the short name.
 
@@ -1056,8 +1130,12 @@ class VcsBroker:
         on_decision_memory_check: Callable[[str], None] | None = None,
         allowed_commit_emails: Callable[[str, str], frozenset[str]] | None = None,
         track_record_reader: Callable[[str, str], tuple[int, int] | tuple[int, int, int] | None] | None = None,
+        budget: forge_budget.ForgeBudget | None = None,
     ) -> None:
         self.scratch_root = Path(scratch_root)
+        # The one count of forge API calls (`forge_budget`). Every transport
+        # this broker builds is counted by it; None counts nothing.
+        self.forge_budget = budget
         self.on_decision_memory_check = on_decision_memory_check
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
@@ -1158,9 +1236,21 @@ class VcsBroker:
         forge gets the runner; an HTTP forge gets an in-process client bounded
         by the same numbers, presenting its credential's headers for `repo`.
         """
+        # A broker built without a budget (a test that makes one piece by hand)
+        # gets the transport uncounted, as `forge_budget.metered` gives it.
+        return forge_budget.metered(getattr(self, "forge_budget", None), self._bare_transport(forge, repo), forge, repo)
+
+    def _bare_transport(self, forge: Forge, repo: str) -> Transport:
         if forge.transport == "cli" and forge.cli:
             return CliTransport(
-                self._cli_runner, forge.cli, forge.error_overrides, forge.cli_raw_read_args
+                self._cli_runner,
+                forge.cli,
+                forge.error_overrides,
+                forge.cli_raw_read_args,
+                headers_args=getattr(forge, "cli_headers_args", ()),
+                quota_from_headers=getattr(forge, "quota_from_headers", None),
+                resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
+                whoami_route=getattr(forge, "cli_whoami_route", ""),
             )
         if forge.transport == "http" and forge.api_url:
             return HttpTransport(
@@ -1177,6 +1267,7 @@ class VcsBroker:
                 ca_source=forge.ca_source,
                 allow_http=(forge.scheme == "http"),
                 quota_from_headers=getattr(forge, "quota_from_headers", None),
+                resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
             )
         raise ForgeUnsupported(
             f"{forge.name} declares the {forge.transport!r} transport, which "
@@ -3312,6 +3403,11 @@ class VcsBroker:
             (PROFILE_PROPOSAL_CREATE_FIELDS), so a field naming another
             repository is refused rather than left for a later adapter to
             honour.
+          * None of the three reaches `SCHEDULE_BRANCH_NAMESPACE` or a branch
+            below it (`ScheduleBranchRefused`), whatever the bullets above
+            admit: the `branch` of a `publish`, the `source` and the `target`
+            of a `proposal-create`, and the head branch that the forge names
+            for a `proposal-update`.
 
         A credential that cannot name itself refuses: `is_agent_pull_request`
         answers no for an empty viewer. A lookup that failed is the forge's
@@ -3331,6 +3427,8 @@ class VcsBroker:
                     "install publishes in; a profile task publishes only a branch of "
                     "its own there."
                 )
+            if schedule_branch_reserved(branch):
+                raise ScheduleBranchRefused(branch)
             if "proposal-list" not in getattr(bound.forge, "verbs", ()):
                 raise ProposalNotOurs(
                     f"{bound.forge.name} cannot list proposals here, so whether {branch} "
@@ -3382,6 +3480,13 @@ class VcsBroker:
                     f"{source} is not under {AGENT_BRANCH_PREFIX}, so a profile task does "
                     "not open a proposal from it."
                 )
+            if schedule_branch_reserved(source):
+                raise ScheduleBranchRefused(source)
+            # A proposal into a schedule's branch would write it at the merge.
+            # A target that is no text is refused where the verb validates it.
+            target = payload.get("target")
+            if isinstance(target, str) and schedule_branch_reserved(target):
+                raise ScheduleBranchRefused(f"the target {target}")
             return
         if verb == "proposal-update":
             # Before the proposal is read: no label edit, and no field beyond
@@ -3408,6 +3513,11 @@ class VcsBroker:
                     f"from a branch under {AGENT_BRANCH_PREFIX}, in this repository), so a "
                     "profile task does not update it."
                 )
+            # The head branch as the forge reads it; the ownership bar above
+            # held it to a name under AGENT_BRANCH_PREFIX.
+            head = str(proposal.get("source") or "")
+            if schedule_branch_reserved(head):
+                raise ScheduleBranchRefused(f"the head branch of proposal #{number}, {head},")
             return
         raise ProposalNotOurs(f"{verb} is not a write this check knows, so it is refused")
 
@@ -3720,6 +3830,8 @@ class VcsBroker:
         comes off when they do not, or when it is the other switch value's:
 
         - `KUBEAGENTS_AUTOMERGE` is `practice` or `on` in this process;
+        - the forge names the proposal's head branch, and it is no schedule's
+          (`schedule_label_refusal`);
         - the proposal is open and this credential's own;
         - its diff adds one file and changes nothing else, and that file is,
           byte for byte, what the `no-pdb` recipe's generator writes for the
@@ -3745,7 +3857,12 @@ class VcsBroker:
         proposal = view.get("proposal") or {}
         checks: list[dict] = []
         risk_verdict: risk_classifier.ClassificationResult | None = None
-        if on:
+        # A schedule's proposal is judged no further: no reserved label, and no
+        # `success` auto-merge status from `_practice_risk_qualifies` either.
+        held = schedule_label_refusal(proposal) if on else None
+        if held is not None:
+            reason = held
+        elif on:
             viewer = ""
             try:
                 viewer = self._viewer(bound)
@@ -5326,10 +5443,14 @@ class VcsBroker:
             )
             labels_ok, label_reason = self._risk_label_gate(bound)
             has_statuses = bool(getattr(bound.forge, "commit_statuses", False))
+            held = schedule_label_refusal(proposal)
             if not prov_ok:
                 am_reason = prov_reason
             elif not labels_ok and not has_statuses:
                 am_reason = label_reason
+            elif held is not None:
+                # What `proposal_risk_label` holds back, this read does not offer.
+                am_reason = held
             else:
                 want_eval, am_reason = self._evaluate_risk_automerge(
                     payload,
@@ -5410,7 +5531,14 @@ class VcsBroker:
         eval_reason = ""
         dm_out = git_ctx.get("decision_memory")
         dm_err = str(git_ctx.get("decision_memory_error") or "")
-        if prov_ok:
+        # A schedule's proposal gets its risk label, no auto-merge label and no
+        # `success` auto-merge status: its eligibility is not evaluated, and a
+        # reserved label it carries is not kept (the on label comes off under a
+        # `pending` status, below). Off, nothing is labelled and nothing is asked.
+        held = schedule_label_refusal(proposal) if wants_rules else None
+        if prov_ok and held is not None:
+            eval_reason = held
+        elif prov_ok:
             want_auto_eval, eval_reason = self._evaluate_risk_automerge(
                 payload,
                 base,
@@ -5437,6 +5565,7 @@ class VcsBroker:
         keep_auto: set[str] = set()
         if (
             want_auto_eval is None
+            and held is None
             and carried_auto
             and gate_ok
             and not transient_mismatch
@@ -6165,6 +6294,7 @@ __all__ = [
     "AGENT_BRANCH_PREFIX",
     "ProposalNotOurs",
     "ProfileLabelsRefused",
+    "ScheduleBranchRefused",
     "ROLE_CONTEXT",
     "ROLE_MANAGED",
     "ROLE_SELECTED_VERBS",

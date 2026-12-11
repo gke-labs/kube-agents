@@ -23,6 +23,7 @@ from tests.testing.common import (
 )
 from tests.testing.release import (
     GO_LICENSES_PACKAGE,
+    MOCK_DEPENDENCY_LICENSE_FILES,
     MOCK_DEPENDENCY_MODULE,
     MOCK_GO_LICENSE_TEXT,
     MOCK_GO_LICENSES_LOG,
@@ -61,6 +62,7 @@ _NOTICE_FILES = (
     f"{_NOTICES_DIR}/LICENSE",
     f"{_NOTICES_DIR}/README",
     f"{_NOTICES_DIR}/third_party/{MOCK_DEPENDENCY_MODULE}/LICENSE",
+    *(f"{_NOTICES_DIR}/third_party/{MOCK_DEPENDENCY_MODULE}/{name}" for name in MOCK_DEPENDENCY_LICENSE_FILES),
     f"{_NOTICES_DIR}/third_party/go/LICENSE",
     f"{_NOTICES_DIR}/third_party/go/PATENTS",
 )

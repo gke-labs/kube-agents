@@ -27,7 +27,9 @@ import subprocess
 import tarfile
 import tempfile
 import shutil
+import time
 import unittest
+from types import SimpleNamespace
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +37,7 @@ from unittest import mock
 
 import providers
 import repo_ref
+import forge_budget
 import vcs_broker
 from providers import (
     BROKER_VERBS,
@@ -2448,6 +2451,47 @@ class CollaborationTest(unittest.TestCase):
             ),
             recorder,
         )
+
+    def test_every_forge_call_is_counted_by_the_budget_and_a_held_one_is_not_sent(self):
+        budget = forge_budget.ForgeBudget()
+        recorder = Recorder([{"number": 3, "state": "open"}])
+        broker = VcsBroker(Path(self.tmp.name) / "scratch", git_runner=git_runner, cli_runner=recorder, budget=budget)
+        broker.proposal_view({"repository": "acme/infra", "number": 3})
+        self.assertEqual({(1, "github"): len(recorder.calls)}, budget.calls())
+        sent = len(recorder.calls)
+        # The owner's quota is at its reserve: a job that names itself waits, and nothing is sent.
+        budget.observe(
+            forge_budget.QuotaKey("github.com", "acme"), "github",
+            SimpleNamespace(limit=5000, remaining=500, reset_at=time.time() + 600),
+        )
+        with budget.named("readings-sweep"), self.assertRaises(vcs_broker.WorkspaceError) as caught:
+            broker.proposal_view({"repository": "acme/infra", "number": 3})
+        self.assertTrue(forge_budget.held_by_broker(caught.exception))
+        self.assertEqual(sent, len(recorder.calls))
+        # With no budget the transport is the bare one, as before.
+        bare = VcsBroker(Path(self.tmp.name) / "scratch-bare", git_runner=git_runner, cli_runner=Recorder([]))
+        self.assertNotIsInstance(bare._transport(*bare.registry.resolve("acme/infra")), forge_budget.MeteredTransport)
+
+    def test_the_github_request_path_reports_its_quota_to_the_budget(self):
+        # `gh api --include` prints the answer's head before the body; the
+        # caller gets the body, and the budget the quota the head reported.
+        reset = int(time.time()) + 600
+        head = (
+            "HTTP/2.0 200 OK\n"
+            f"X-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4321\r\nX-Ratelimit-Reset: {reset}\r\n"
+            "X-Ratelimit-Resource: core\r\n\r\n"
+        )
+        budget = forge_budget.ForgeBudget()
+        recorder = Recorder([head + json.dumps({"number": 3, "state": "open"})])
+        broker = VcsBroker(Path(self.tmp.name) / "scratch", git_runner=git_runner, cli_runner=recorder, budget=budget)
+        plain = VcsBroker(
+            Path(self.tmp.name) / "scratch-plain", git_runner=git_runner,
+            cli_runner=Recorder([{"number": 3, "state": "open"}]),
+        )
+        request = {"repository": "acme/infra", "number": 3}
+        self.assertEqual(plain.proposal_view(request), broker.proposal_view(request))
+        self.assertEqual("--include", recorder.calls[0][-1])
+        self.assertEqual({("github", "core"): (5000, 4321)}, budget.quotas())
 
     def _claim_node(self, **overrides):
         created = datetime.now(timezone.utc) - timedelta(seconds=60)
