@@ -2306,6 +2306,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "profiles.helpersCluster.persona.image.tag=${TAG}"
   --set-string "profiles.helpersCluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
   --set-string "profiles.helpersCluster.harness.image.tag=${TAG}"
+  --set-string "profiles.projectPlanner.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}"
+  --set-string "profiles.projectPlanner.persona.image.tag=${TAG}"
+  --set-string "profiles.projectPlanner.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.projectPlanner.harness.image.tag=${TAG}"
   # The A2A door, for the card-wait stopped ask (above).
   --set-string "operator.extraEnv[11].name=${A2A_AGENT_DOOR_ENV_VAR}"
   --set-string "operator.extraEnv[11].value=${A2A_AGENT_DOOR_ON}"

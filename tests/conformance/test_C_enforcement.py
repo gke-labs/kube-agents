@@ -1146,6 +1146,106 @@ class C1IsolationIsStructural(unittest.TestCase):
                         "a peer is admitted to a port other than the metrics listener's",
                     )
 
+    def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
+        """kube-proxy's metrics port admits the collector and the operator's pods,
+        and the operator reaches no other port.
+
+        The operator reads each kube-proxy replica's loaded profile map
+        generation from its pod IP on the metrics port (#8155), as it reads the
+        broker's. The policy selects kube-proxy's pods and governs their
+        ingress, and each peer of the proxy port's rule names the pods it
+        admits by plain labels. That rule must not widen kube-proxy's ingress past it: one
+        peer, the operator's pods in the operator's namespace (both selectors in
+        that one peer, so the namespace and the pod label must both match), on
+        the metrics port alone. The proxy port's rule admits only its callers
+        and never the operator. Read from every rendered golden, with the
+        operator in its default namespace.
+        """
+        labels = h.text("operator_metrics_peer")
+
+        def go_const(name: str) -> str:
+            match = re.search(rf"^\s*(?:const\s+)?{name}\s*=\s*\"([^\"]+)\"", labels, re.MULTILINE)
+            self.assertIsNotNone(match, f"{name} is no longer a string constant")
+            return match.group(1)
+
+        operator = [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kubeagents-system"}},
+            "podSelector": {"matchLabels": {go_const("operatorPodNameLabel"): go_const("operatorPodNameValue")}},
+        }]
+        collector = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "gke-gmp-system"}}}]
+        goldens = dict(h.golden_documents())
+        goldens["golden_settled"] = h.yaml_documents("golden_settled")
+        for golden, documents in goldens.items():
+            with self.subTest(golden=golden):
+                deployments = [
+                    d for d in h.objects_of_kind(documents, "Deployment")
+                    if d["metadata"]["name"].endswith("-kube-proxy")
+                ]
+                policies = [
+                    p for p in h.objects_of_kind(documents, "NetworkPolicy")
+                    if p["metadata"]["name"].endswith("-kube-proxy")
+                ]
+                self.assertEqual(len(deployments), 1, "the golden renders no single kube-proxy Deployment")
+                self.assertEqual(len(policies), 1, "the golden renders no single kube-proxy NetworkPolicy")
+                ports = {
+                    p.get("name"): p["containerPort"]
+                    for c in h.containers_of(deployments[0]) for p in c.get("ports") or []
+                }
+                self.assertIn("kube-metrics", ports, "kube-proxy declares no metrics port")
+                self.assertIn("https", ports, "kube-proxy declares no proxy port")
+                metrics = [{"port": ports["kube-metrics"], "protocol": "TCP"}]
+                # The policy selects kube-proxy's pods, by labels they carry,
+                # and governs their ingress: one that selects no pod admits
+                # everything, and the API server reports that as success.
+                spec = policies[0]["spec"]
+                selector = spec.get("podSelector") or {}
+                required = selector.get("matchLabels") or {}
+                pod_labels = ((deployments[0]["spec"].get("template") or {}).get("metadata") or {}).get("labels") or {}
+                self.assertEqual(set(selector), {"matchLabels"}, "kube-proxy's policy selector is not plain matchLabels")
+                self.assertTrue(required, "kube-proxy's policy selects every pod in the namespace")
+                self.assertEqual(
+                    required, {key: pod_labels.get(key) for key in required},
+                    "kube-proxy's policy selects labels its pods do not carry: requires %r, pod carries %r"
+                    % (required, pod_labels),
+                )
+                self.assertIn("Ingress", spec.get("policyTypes") or [], "kube-proxy's policy governs no ingress")
+                rules = spec.get("ingress") or []
+                self.assertEqual(
+                    len(rules), 3,
+                    "kube-proxy's policy admits more than its callers, the collector and the operator",
+                )
+                self.assertEqual(
+                    rules[0].get("ports"), [{"port": ports["https"], "protocol": "TCP"}],
+                    "the callers' rule opens a port other than the proxy port",
+                )
+                for peer in rules[0].get("from") or [{}]:
+                    self.assertEqual(
+                        set(peer), {"podSelector"},
+                        "the proxy port admits a peer that is not a pod in the agent's namespace: %r" % peer,
+                    )
+                    # Plain, non-empty matchLabels: an empty selector admits
+                    # every pod in the namespace (the operator's own, on a
+                    # single-namespace install), and matchExpressions can name
+                    # the operator where this check doesn't look.
+                    self.assertEqual(
+                        set(peer["podSelector"]), {"matchLabels"},
+                        "a peer of the proxy port's rule is not plain matchLabels: %r" % peer,
+                    )
+                    self.assertTrue(
+                        peer["podSelector"]["matchLabels"],
+                        "a peer of the proxy port's rule selects every pod in the namespace",
+                    )
+                    self.assertNotIn(
+                        go_const("operatorPodNameLabel"), peer["podSelector"]["matchLabels"],
+                        "the proxy port admits the operator",
+                    )
+                self.assertEqual(rules[1], {"from": collector, "ports": metrics}, "the collector's rule changed")
+                self.assertEqual(
+                    rules[2], {"from": operator, "ports": metrics},
+                    "the operator's rule admits more than the operator's pods, in the operator's namespace, "
+                    "on the metrics port",
+                )
+
     # The audit-report store listener (#5619): its port and the name of it,
     # which the Service targets.
     _REPORT_STORE_PORT = 8700
@@ -1899,6 +1999,179 @@ class C1IsolationIsStructural(unittest.TestCase):
         handler._end_headers = lambda: None
         handler.wfile = io.BytesIO()
         handler._handle_mcp_relay()
+        return sent, handler.wfile.getvalue()
+
+    def test_C1_the_api_relay_sends_a_profile_or_session_caller_no_body_of_a_type_other_than_json(self) -> None:
+        """The Cloud API relay answers 502 for an answer with a body of a type other than JSON, for these callers.
+
+        The handler is driven with an upstream that stands in. For each role
+        of REDACTED_OUTPUT_ROLES an answer with a body whose `Content-Type`
+        names another media type, or that has none, is answered 502 on the
+        relay's own account with no byte of that body, for a 200 and for an
+        error status of the upstream. A body with the JSON type is relayed,
+        and so is an answer of another type with no body, so the refusal reads
+        the type of a body. The shell role gets the type and the bytes as they
+        came. The check is ahead of the projection and of the reply redaction.
+        """
+        proxy = h.credential_proxy
+        page = b'{"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}'
+        marker = "a page of the stand-in upstream"
+        answer_for = self._api_relay_answer_for
+
+        self.assertEqual({proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION}, set(proxy.REDACTED_OUTPUT_ROLES))
+        for role in sorted(proxy.REDACTED_OUTPUT_ROLES):
+            for content_type in (
+                "text/plain",
+                "text/html; charset=UTF-8",
+                "application/problem+json",
+                "application/json-seq",
+                "application/json; charset=UTF-8, text/html",
+                "application/json\xa0",
+                "",
+            ):
+                for upstream_status in (200, 403, 503):
+                    with self.subTest(role=role, content_type=content_type, upstream_status=upstream_status):
+                        sent, body = answer_for(
+                            role,
+                            proxy.ApiRelayResponse(
+                                status=upstream_status, content_type=content_type, body=marker.encode()
+                            ),
+                        )
+                        self.assertIsNotNone(sent["refused"], "a body of a type other than JSON was relayed")
+                        status, answer = sent["refused"]
+                        self.assertEqual(
+                            (502, proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE), (status, answer.get("code")), answer
+                        )
+                        self.assertEqual((None, b""), (sent["status"], body))
+                        self.assertNotIn(marker, json.dumps(answer))
+            # The same caller gets a body of the JSON type, with a parameter and
+            # in another letter case, and an answer of another type with no body.
+            for content_type in ("application/json", "application/json; charset=UTF-8", "Application/JSON"):
+                with self.subTest(role=role, relayed=content_type):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=200, content_type=content_type, body=page))
+                    self.assertEqual((None, 200, page), (sent["refused"], sent["status"], body))
+            with self.subTest(role=role, relayed="no body"):
+                sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type="text/html", body=b""))
+                self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
+        # Each other role gets the answer as it came: the shell is the role that the route admits.
+        for content_type in ("text/plain", ""):
+            with self.subTest(role=proxy.CALLER_ROLE_SHELL, content_type=content_type):
+                sent, body = answer_for(
+                    proxy.CALLER_ROLE_SHELL,
+                    proxy.ApiRelayResponse(status=200, content_type=content_type, body=marker.encode()),
+                )
+                self.assertEqual((None, 200, marker.encode()), (sent["refused"], sent["status"], body))
+                self.assertEqual(content_type or None, sent["headers"].get("Content-Type"))
+        # The check reads the answer ahead of the projection and of the reply
+        # redaction, so neither step reads a body of another type for these callers.
+        source = h.text("credential_proxy")
+        handler = source[source.index("def _handle_api_relay"):]
+        handler = handler[: handler.index("\n    def ", 1)]
+        check = handler.index("and not is_json_content_type(upstream.content_type)\n")
+        self.assertLess(check, handler.index("projection(upstream.body)"))
+        # The line that takes the body that is sent, whatever gives it: the A3
+        # row of the handler holds that the redaction gives it.
+        self.assertLess(check, handler.index("reply_body, redacted = "))
+
+    def test_C1_the_api_relay_sends_a_profile_or_session_caller_its_own_content_type(self) -> None:
+        """The Cloud API relay sends these callers its own `Content-Type`.
+
+        The handler is driven with an upstream that stands in. For each role
+        of REDACTED_OUTPUT_ROLES an answer with a body that the relay passes
+        on has `Content-Type: application/json`, whatever the parameters and
+        the letter case of the upstream's header, and an answer with no body
+        has no `Content-Type`. The shell role gets the upstream's value as it
+        came.
+        """
+        proxy = h.credential_proxy
+        page = b'{"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}'
+        parameter = "a-parameter-of-the-stand-in-upstream"
+        with_parameters = f"application/json; charset=UTF-8; note={parameter}"
+        answer_for = self._api_relay_answer_for
+
+        self.assertEqual({proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION}, set(proxy.REDACTED_OUTPUT_ROLES))
+        for role in sorted(proxy.REDACTED_OUTPUT_ROLES):
+            for content_type in ("application/json", with_parameters, "Application/JSON", " application/json ;"):
+                with self.subTest(role=role, content_type=content_type):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=200, content_type=content_type, body=page))
+                    self.assertEqual((None, 200, page), (sent["refused"], sent["status"], body))
+                    self.assertEqual(
+                        {"Content-Type": "application/json", "Content-Length": str(len(page))}, sent["headers"]
+                    )
+            # An answer with no body has no type, whatever the upstream's header.
+            for content_type in (with_parameters, f"text/html; note={parameter}", ""):
+                with self.subTest(role=role, content_type=content_type, body="none"):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type=content_type, body=b""))
+                    self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
+                    self.assertEqual({"Content-Length": "0"}, sent["headers"])
+        # Each other role gets the header as it came: the shell is the role that the route admits.
+        for body_of_the_answer in (page, b""):
+            with self.subTest(role=proxy.CALLER_ROLE_SHELL, body=body_of_the_answer):
+                sent, body = answer_for(
+                    proxy.CALLER_ROLE_SHELL,
+                    proxy.ApiRelayResponse(status=200, content_type=with_parameters, body=body_of_the_answer),
+                )
+                self.assertEqual((None, 200, body_of_the_answer), (sent["refused"], sent["status"], body))
+                self.assertEqual(
+                    {"Content-Type": with_parameters, "Content-Length": str(len(body_of_the_answer))}, sent["headers"]
+                )
+
+    def _api_relay_answer_for(self, role: str, upstream_answer: object) -> tuple[dict, bytes]:
+        """What `_handle_api_relay` sends a caller of `role` for one Monitoring read, with an upstream that stands in.
+
+        The mapping holds the relay's own refusal (`refused`: its status and
+        payload) or the relayed status and headers; the bytes are the body.
+        ROUTE_ROLES admits neither role of REDACTED_OUTPUT_ROLES on the relay:
+        the handler is called as the route would call it once a role is
+        admitted.
+        """
+        import email.message
+        import types
+
+        proxy = h.credential_proxy
+        scope = proxy.scope_exclude
+        target = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-a")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        paths = {name: f"{folder.name}/{name}.json" for name in ("scope", "hold")}
+        with open(paths["scope"], "w", encoding="utf-8") as stream:
+            json.dump({scope.EXCLUDE_KEY: {scope.CLUSTERS_KEY: []}}, stream)
+        with open(paths["hold"], "w", encoding="utf-8") as stream:
+            json.dump({scope.HOLD_ALL_KEY: False, scope.CLUSTERS_KEY: []}, stream)
+
+        class Upstream:
+            def authorization_header(self) -> str:
+                return "Bearer broker-token"
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                return upstream_answer
+
+        handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+        handler.principal = proxy.Principal(
+            workload="system:serviceaccount:ns:caller", role=role, pod="p", pod_uid="u",
+            task=types.SimpleNamespace(report_only=False), task_target=target,
+        )
+        handler.command = "GET"
+        handler.path = proxy.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"
+        handler.headers = email.message.Message()
+        handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay = Upstream()
+        handler.exclusions = scope.Exclusions(
+            path=lambda: paths["scope"], holds=scope.Holds(path=lambda: paths["hold"])
+        )
+        sent: dict = {"refused": None, "status": None, "headers": {}}
+
+        def send_header(name: str, value: str) -> None:
+            # A second header of one name is a second line of the answer.
+            self.assertNotIn(name, sent["headers"])
+            sent["headers"][name] = value
+
+        handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+        handler.send_response = lambda status: sent.update(status=int(status))
+        handler.send_header = send_header
+        handler._end_headers = lambda: None
+        handler.wfile = io.BytesIO()
+        handler._handle_api_relay()
         return sent, handler.wfile.getvalue()
 
     def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_that_is_not_utf8_text(self) -> None:
@@ -4136,16 +4409,29 @@ class C3UntrustedByDefault(unittest.TestCase):
                     self.assertEqual([], seen, f"a refused value for {name} still reached BigQuery")
                 for statement in statements:
                     self.assertNotIn(marker, statement, f"caller text for {name} is in the statement")
-        texts = []
-        for project in ("first-project", "second-project"):
-            seen, call = self._billing_bigquery(billing, setting)
-            parameters = {**self._BILLING_REQUEST["parameters"], "project": project}
-            self.assertEqual(200, runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call).status)
-            texts.append(next(body for kind, body in seen if kind == "create")["configuration"]["query"])
-        self.assertEqual(texts[0]["query"], texts[1]["query"])
-        self.assertNotIn("first-project", texts[0]["query"])
-        self.assertIn("first-project", json.dumps(texts[0]["queryParameters"]))
-        self.assertIs(False, texts[0]["useLegacySql"])
+        # Values that pass the shape check: each travels as a query parameter,
+        # so two requests that differ in one value send the same statement.
+        for name, first, second in (
+            ("from", {"from": "2026-12-01"}, {"from": "2026-12-02"}),
+            ("to", {"to": "2026-12-04"}, {"to": "2026-12-05"}),
+            ("project", {"project": "first-project"}, {"project": "second-project"}),
+            ("service", {"service": "Compute Engine"}, {"service": "Kubernetes Engine"}),
+            ("label", {"label_key": "team", "label_value": "payments"}, {"label_key": "tier", "label_value": "batch"}),
+        ):
+            with self.subTest(value=name):
+                texts = []
+                for values in (first, second):
+                    seen, call = self._billing_bigquery(billing, setting)
+                    parameters = {**self._BILLING_REQUEST["parameters"], **values}
+                    outcome = runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call)
+                    self.assertEqual(200, int(outcome.status))
+                    texts.append(next(body for kind, body in seen if kind == "create")["configuration"]["query"])
+                self.assertEqual(texts[0]["query"], texts[1]["query"], f"the statement changes with {name}")
+                for text, values in zip(texts, (first, second)):
+                    for value in values.values():
+                        self.assertNotIn(value, text["query"], f"the value of {name} is in the statement")
+                        self.assertIn(value, json.dumps(text["queryParameters"]))
+                    self.assertIs(False, text["useLegacySql"])
         # The group refusal is the catalogue's own: a name outside its list makes no statement.
         seen, call = self._billing_bigquery(billing, setting)
         parameters = {**self._BILLING_REQUEST["parameters"], "group": "service, (SELECT 1)"}
@@ -4166,6 +4452,12 @@ class C3UntrustedByDefault(unittest.TestCase):
         self.assertEqual(200, runner.run_query(self._BILLING_REQUEST, call).status)
         kinds = [kind for kind, _ in seen]
         self.assertLess(kinds.index("dry"), kinds.index("create"))
+        # What BigQuery judged is what runs: the two bodies differ in the dry-run flag alone.
+        dry_body = next(body for kind, body in seen if kind == "dry")["configuration"]
+        job_body = next(body for kind, body in seen if kind == "create")["configuration"]
+        self.assertIs(True, dry_body["dryRun"])
+        self.assertIs(False, job_body["dryRun"])
+        self.assertEqual({**dry_body, "dryRun": False}, job_body)
         other = {"projectId": "other-project", "datasetId": "other", "tableId": "table"}
         project, dataset, table = self._BILLING_TABLE.split(".")
         own = {"projectId": project, "datasetId": dataset, "tableId": table}

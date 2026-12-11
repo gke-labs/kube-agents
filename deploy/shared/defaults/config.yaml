@@ -173,13 +173,14 @@ mcp_servers:
     lazy: true
     connect_timeout: 30
     timeout: 60
-    # Read tools only: the 15 of the server's 23 that it annotates
+    # Read tools only: the 16 of the server's 24 that it annotates
     # readOnlyHint, the same set the credential proxy's relay enforces
     # (agents/platform/scripts/mcp_policy.py GKE_READ_TOOLS, which B1 holds this
     # list to). The relay refuses every other tool; this list keeps them out of
     # the model's offer, so a refused call is not attempted. This is the
-    # canonical note; agents/platform/config.yaml and agents/cluster/config.yaml
-    # carry the same list and point back here.
+    # canonical note; agents/platform/config.yaml carries the same 16-tool list
+    # (including run_preflight_check), while agents/cluster/config.yaml and
+    # agents/tse/config.yaml keep the 15-tool subset without it.
     #
     #   - `include` is an allowlist (hermes tools/mcp_tool_registration.py
     #     `_make_tool_filter`), so a tool the server adds later stays hidden
@@ -213,6 +214,7 @@ mcp_servers:
         - list_k8s_events
         - list_node_pools
         - list_operations
+        - run_preflight_check
 
 # Explicitly list platform_toolsets to bypass the upstream Hermes CLI/API loader prefix mapping bug.
 # platform_toolsets is a reserved framework key in Hermes. Other reserved top-level keys

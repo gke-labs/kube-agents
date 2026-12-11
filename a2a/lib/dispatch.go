@@ -177,7 +177,11 @@ type DispatchMessage struct {
 	// routes (#5619), and a top-level interactive turn whose run claims the
 	// verifier checked, which gets a claims-only credential with no target,
 	// carrying its requester and interactive, that grants nothing (#5624,
-	// taskcred.Claims.ClaimsOnly). Both name the task, its profile and tier, the pod and its UID,
+	// taskcred.Claims.ClaimsOnly), and a read-tier task of a profile that set
+	// spec.repositoryReads, which gets a repository-read credential with no
+	// target that the broker holds to the version-control read verbs (#8290,
+	// taskcred.Claims.RepoRead) and takes precedence over the claims-only
+	// one. Each names the task, its profile and tier, the pod and its UID,
 	// and expire at the task's deadline plus a clock-skew allowance, never
 	// past the configured maximum lifetime.
 	TaskCredential string `json:"taskCredential,omitempty"`
