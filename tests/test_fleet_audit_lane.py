@@ -282,6 +282,8 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                     self.assertIn("platformAgent.schedules.overrides[0].suspend=true", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[1].suspend=true", helm_sets)
+                    self.assertIn("platformAgent.schedules.overrides[2].name=ai-security-audit-canary", helm_sets)
+                    self.assertIn("platformAgent.schedules.overrides[2].suspend=true", helm_sets)
                 else:
                     self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])
                     self.assertEqual(helm_sets, [""] if helm_sets else [])
