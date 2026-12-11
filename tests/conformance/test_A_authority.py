@@ -3926,7 +3926,9 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         """Until the person's confirm of the exact schedule lands (I-453 A)."""
         body = self.body("scheduleAction")
         case = body.index("case scheduleActionCreate, scheduleActionUpdate:")
-        self.assertIn("lib.ScheduleCodeConfirmNotAvailable", body[case:case + 200])
+        branch = body[case:body.index("\n\tcase ", case + 1)]
+        self.assertIn("return scheduleRefused(lib.ScheduleCodeConfirmNotAvailable", branch)
+        self.assertNotIn("g.scheduleStore", branch, "create or update reaches the store")
         self.assertLess(case, body.index("g.scheduleStore."), "create or update reaches the store before its refusal")
 
     def test_A3_the_writer_acts_on_the_requesters_own_user_schedules_alone(self) -> None:
