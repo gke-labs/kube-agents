@@ -871,6 +871,15 @@ class TestJwtOverlap(unittest.TestCase):
             with self.subTest(text=text[:20]):
                 self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
 
+    def test_a_key_glued_to_the_end_of_an_overlap_keeps_its_value_masked(self):
+        # The glued-key pass reads the whole run the JWT mask takes, so a key
+        # glued to its end stays and its value is masked.
+        for text in (f"x {self.SHORT}{self.REAL}password=hunter2SYNTHvalue", f'x {self.SHORT}{self.REAL}_secret":"hunter2SYNTHvalue"'):
+            with self.subTest(text=text[-30:]):
+                out = AuditRedactor.redact_text(text)
+                self.assertNotIn("hunter2SYNTHvalue", out)
+                self.assertNotIn("R" * 20, out)
+
     def test_an_eyj_in_the_last_part_that_starts_no_longer_jwt_changes_nothing(self):
         for text in (f"x {self.SHORT}eyJtail end", "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CCeyJ" + "D" * 12 + " end"):
             with self.subTest(text=text[:30]):

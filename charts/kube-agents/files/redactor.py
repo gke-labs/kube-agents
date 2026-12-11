@@ -103,6 +103,21 @@ EMAIL_MARKER = "[REDACTED_EMAIL]"
 # holds one is left alone rather than masked again, which is what used to turn
 # a blanked `password: [REDACTED_SECRET]` line into `[REDACTED_SECRET]]`.
 REDACTED_MARKER_PREFIX = "[REDACTED_"
+
+
+class _TokenSpan:
+    """Where a token's mask starts and ends, read as a match's `start()` and `end()`."""
+
+    __slots__ = ("_start", "_end")
+
+    def __init__(self, start: int, end: int) -> None:
+        self._start, self._end = start, end
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
 # A value that is nothing but redaction markers is already masked. One that
 # starts with a marker and holds more is not: an earlier pass masked a token
 # at its start (a glued-key head, #9136) and the rest may be a secret.
@@ -1219,7 +1234,7 @@ class AuditRedactor:
         )
 
     @classmethod
-    def _glued_token_matches(cls, text: str) -> Iterator["re.Match[str]"]:
+    def _glued_token_matches(cls, text: str) -> Iterator[Any]:
         """Each match of a token a glued key may end: every pattern of
         ``GLUED_TOKEN_PATTERNS``, then each JWT (#9136).
 
@@ -1236,8 +1251,12 @@ class AuditRedactor:
             found = cls._search_jwt(text, position)
             if found is None:
                 return
-            yield found
-            position = found.end()
+            # A JWT that starts in this one's last part and runs on past it is
+            # masked with it (`_jwt_end_through_overlap`), so a key glued to
+            # the end of that run is the one this pass must find.
+            end = cls._jwt_end_through_overlap(text, found)
+            yield _TokenSpan(found.start(), end)
+            position = end
 
     @classmethod
     def _mask_glued_token_heads(cls, line: str) -> str:
