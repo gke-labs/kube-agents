@@ -1054,6 +1054,10 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 	if !d.entomb(ctx, log, key, lib.LeaseRecord{TaskID: hk.taskID, Pod: lib.ProfileLeaseRefusedPod, Kind: hk.kind}) {
 		return
 	}
+	// The tombstone decides the end, as settle's does: counted here, before
+	// the terminal's retries, which a stop can cut short. No worker held it,
+	// so it has no duration.
+	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, endOf(state, ref.reason), 0, false)
 	pctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	// A stop leaves the terminal reportAfterStop more to land.
@@ -1073,8 +1077,6 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 			return
 		}
 	}
-	// No worker held it, so it has no duration.
-	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, endOf(state, ref.reason), 0, false)
 	for del.Term() != nil {
 		if !sleepCtx(ctx, settleRetry) {
 			return

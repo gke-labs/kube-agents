@@ -160,6 +160,9 @@ func TestAJobThatNeverStartsFailsItsTask(t *testing.T) {
 	if got := d.Health().OpenBreakers; len(got) != 1 || got[0] != "inv/unattended" {
 		t.Errorf("open breakers %v; a Job that never starts counts as an expiry", got)
 	}
+	if n := endsOf(t, d.Metrics(), "inv", "unattended", lib.SubmitKindTop, EndFailedNoWorker); n != 1 {
+		t.Errorf("failed_no_worker ends = %v, want 1", n)
+	}
 }
 
 // A Job-mode no-worker task is tombstoned before its failed terminal goes
