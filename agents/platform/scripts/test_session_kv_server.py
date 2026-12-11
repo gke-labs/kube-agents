@@ -16411,6 +16411,19 @@ class TestCleanMergesRoute(unittest.TestCase):
 
 
 class ScheduledWebConsoleFallbackTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Isolate host env vars and /etc/kube-agents/chat-home so tests never
+        # depend on container/host state.
+        clean_env = {k: v for k, v in os.environ.items() if k not in session_kv_server.CHAT_CONFIGURED_ENV_KEYS}
+        self._env_patch = patch.dict(os.environ, clean_env, clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+        self._chat_home_patch = patch.object(
+            session_kv_server, "CHAT_HOME_PROJECTION_DIR", "/nonexistent/chat-home-test-isolated"
+        )
+        self._chat_home_patch.start()
+        self.addCleanup(self._chat_home_patch.stop)
+
     @staticmethod
     def _create_state_db(path: Path) -> None:
         conn = sqlite3.connect(str(path))
