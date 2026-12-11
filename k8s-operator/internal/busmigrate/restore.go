@@ -52,6 +52,11 @@ const restoreStartTimeout = 30 * time.Second
 // restoreSettlePoll is how often WaitRestored reads the stream again.
 var restoreSettlePoll = 250 * time.Millisecond
 
+// restoreRaiseTimeout bounds, per stream, the retry loop that raises a
+// restored stream's replica count (RaiseReplicas). A var so tests can
+// shorten it.
+var restoreRaiseTimeout = time.Minute
+
 // listAssigned is AssignedDurables' read of the stream's consumer list, a
 // variable so a test can make the server's assignments lag the restore.
 var listAssigned = consumerNames
@@ -697,13 +702,35 @@ func allCurrent(peers []*nats.PeerInfo) bool {
 }
 
 // RaiseReplicas sets a restored stream to n replicas through an update that
-// sends its full config with only the replica count changed.
+// sends its full config with only the replica count changed, retrying across
+// transient timeouts or API errors up to restoreRaiseTimeout. If an earlier
+// timed-out update already applied on the server, reading back n replicas
+// finishes the raise without sending a second update.
 func RaiseReplicas(ctx context.Context, nc *nats.Conn, name string, n int) error {
-	info, err := streamInfo(ctx, nc, name)
-	if err != nil {
-		return err
+	rctx, cancel := context.WithTimeout(ctx, restoreRaiseTimeout)
+	defer cancel()
+	var lastErr error
+	for {
+		info, err := streamInfo(rctx, nc, name)
+		if err == nil {
+			if info.Config.Replicas == n {
+				return nil
+			}
+			cfg := info.Config
+			cfg.Replicas = n
+			if err = updateStream(rctx, nc, name, cfg); err == nil {
+				return nil
+			}
+		}
+		if rctx.Err() == nil || lastErr == nil {
+			lastErr = err
+		}
+		t := time.NewTimer(restoreSettlePoll)
+		select {
+		case <-rctx.Done():
+			t.Stop()
+			return lastErr
+		case <-t.C:
+		}
 	}
-	cfg := info.Config
-	cfg.Replicas = n
-	return updateStream(ctx, nc, name, cfg)
 }

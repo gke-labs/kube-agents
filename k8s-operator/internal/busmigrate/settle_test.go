@@ -3,8 +3,10 @@ package busmigrate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -308,4 +310,205 @@ func TestAListedConsumerThatDoesNotAnswerHoldsTheRaise(t *testing.T) {
 	if d, err := AssignedDurables(ctx, nc, "TASKS", 1, nats.StreamConfig{Retention: nats.LimitsPolicy}, 3); err == nil || !strings.Contains(err.Error(), "consumer worker:") {
 		t.Fatalf("AssignedDurables with the worker not answering = %v, %v; want a timeout naming it", d, err)
 	}
+}
+
+// RaiseReplicas retries across transient streamInfo and updateStream failures
+// or timeouts, completes without a duplicate update when an earlier timed-out
+// update already raised the replica count on the server, and returns the last
+// error captured before restoreRaiseTimeout expires.
+func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
+	oldPoll := restoreSettlePoll
+	restoreSettlePoll = 10 * time.Millisecond
+	t.Cleanup(func() { restoreSettlePoll = oldPoll })
+
+	startFakeBus := func(t *testing.T) *nats.Conn {
+		t.Helper()
+		s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoSigs: true, NoLog: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go s.Start()
+		if !s.ReadyForConnections(10 * time.Second) {
+			t.Fatal("server not ready")
+		}
+		t.Cleanup(func() { shutdown(bustest.Embedded{Server: s}) })
+		nc, err := nats.Connect(s.ClientURL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(nc.Close)
+		return nc
+	}
+
+	t.Run("retries failed calls and detects timed-out update that already applied", func(t *testing.T) {
+		nc := startFakeBus(t)
+		var mu sync.Mutex
+		replicas := 1
+		infoCalls := 0
+		updateCalls := 0
+
+		errResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 503, "err_code": 10008, "description": "meta leader unavailable"},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			infoCalls++
+			call := infoCalls
+			rep := replicas
+			mu.Unlock()
+			if call == 1 {
+				_ = m.Respond(errResp)
+				return
+			}
+			b, _ := json.Marshal(map[string]any{
+				"config": map[string]any{"name": "TASKS", "num_replicas": rep},
+			})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.UPDATE.TASKS", func(m *nats.Msg) {
+			var cfg nats.StreamConfig
+			_ = json.Unmarshal(m.Data, &cfg)
+			mu.Lock()
+			updateCalls++
+			call := updateCalls
+			if call == 2 {
+				replicas = cfg.Replicas
+			}
+			mu.Unlock()
+			if call == 1 {
+				_ = m.Respond(errResp)
+				return
+			}
+			// Second update applies on the server, but its reply is withheld
+			// past apiTimeout so the client sees context.DeadlineExceeded
+			// and discovers on the next STREAM.INFO that num_replicas is 3.
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := RaiseReplicas(context.Background(), nc, "TASKS", 3); err != nil {
+			t.Fatalf("RaiseReplicas = %v, want nil after retry and applied update", err)
+		}
+		mu.Lock()
+		gotInfo, gotUpdate, gotReplicas := infoCalls, updateCalls, replicas
+		mu.Unlock()
+		if gotReplicas != 3 || gotInfo != 4 || gotUpdate != 2 {
+			t.Fatalf("replicas=%d infoCalls=%d updateCalls=%d, want replicas=3 infoCalls=4 updateCalls=2", gotReplicas, gotInfo, gotUpdate)
+		}
+	})
+
+	t.Run("succeeds when a retried updateStream answers after an initial failure", func(t *testing.T) {
+		nc := startFakeBus(t)
+		var mu sync.Mutex
+		updateCalls := 0
+		infoResp, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "TASKS", "num_replicas": 1},
+		})
+		errResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 500, "err_code": 10008, "description": "temporary placement failure"},
+		})
+		okResp, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "TASKS", "num_replicas": 3},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			_ = m.Respond(infoResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.UPDATE.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			updateCalls++
+			call := updateCalls
+			mu.Unlock()
+			if call == 1 {
+				_ = m.Respond(errResp)
+				return
+			}
+			_ = m.Respond(okResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := RaiseReplicas(context.Background(), nc, "TASKS", 3); err != nil {
+			t.Fatalf("RaiseReplicas = %v, want nil on second update", err)
+		}
+		mu.Lock()
+		gotUpdate := updateCalls
+		mu.Unlock()
+		if gotUpdate != 2 {
+			t.Fatalf("updateCalls = %d, want 2", gotUpdate)
+		}
+	})
+
+	t.Run("returns the last error captured before restoreRaiseTimeout expires", func(t *testing.T) {
+		oldTimeout := restoreRaiseTimeout
+		restoreRaiseTimeout = 80 * time.Millisecond
+		t.Cleanup(func() { restoreRaiseTimeout = oldTimeout })
+
+		nc := startFakeBus(t)
+		var mu sync.Mutex
+		updateCalls := 0
+		infoResp, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "TASKS", "num_replicas": 1},
+		})
+		errResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 503, "err_code": 10008, "description": "no meta quorum"},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			_ = m.Respond(infoResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.UPDATE.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			updateCalls++
+			call := updateCalls
+			mu.Unlock()
+			if call == 1 {
+				_ = m.Respond(errResp)
+				return
+			}
+			// Withhold subsequent replies until restoreRaiseTimeout expires;
+			// the earlier API error must be preserved over the deadline error.
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		err := RaiseReplicas(context.Background(), nc, "TASKS", 3)
+		if err == nil || !strings.Contains(err.Error(), "no meta quorum") {
+			t.Fatalf("RaiseReplicas = %v, want error containing %q", err, "no meta quorum")
+		}
+	})
+
+	t.Run("returns context deadline exceeded when every request times out", func(t *testing.T) {
+		oldTimeout := restoreRaiseTimeout
+		restoreRaiseTimeout = 60 * time.Millisecond
+		t.Cleanup(func() { restoreRaiseTimeout = oldTimeout })
+
+		nc := startFakeBus(t)
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(*nats.Msg) {
+			// Withhold all replies past restoreRaiseTimeout.
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		err := RaiseReplicas(context.Background(), nc, "TASKS", 3)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RaiseReplicas = %v, want context.DeadlineExceeded", err)
+		}
+	})
 }
