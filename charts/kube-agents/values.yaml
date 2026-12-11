@@ -53,6 +53,42 @@ admissionPolicy:
   # finalizer. templates/teambinding-admission-policy.yaml has the details.
   teamBindingPrincipals: []
 
+# The TeamBindings of the install: the chart renders one TeamBinding for each
+# entry, in the release namespace (templates/teambindings.yaml). An entry has
+# a name, the people of the team (members) and the team's namespaces on its
+# clusters (clusters), in the form of the kind's spec:
+#
+#   teamBindings:
+#     - name: payments
+#       members:
+#         - backend: slack
+#           user: U0ABC123
+#       clusters:
+#         - name: prod
+#           cluster:
+#             projectId: your-project
+#             location: us-central1
+#             clusterName: prod-cluster
+#           namespaces:
+#             - payments
+#
+# The chart refuses to render with an entry here while
+# admissionPolicy.teamBindingPrincipals names no principal. Where the
+# admission policy of the kind is in force, the API server checks each create
+# and each change of a binding against the list that the policy in the
+# cluster has at that time. So name the principals in one upgrade and add the
+# entries in the next one, and name the principal that applies this chart.
+# With Helm 3.22, one `helm upgrade` that brings the first name and an entry
+# together fails at the binding, and the policy keeps its empty list.
+# A binding from this list is an object of the Helm release: an entry that
+# leaves the list, and an uninstall, delete it. Its labels do not change with
+# the chart version, so another version of the chart renders the same binding
+# for the same entry.
+# A `helm upgrade` applies no CRD: on an install from before the kind, apply
+# the chart's crds/ first, or an upgrade with an entry fails on the unknown
+# kind.
+teamBindings: []
+
 # Preflight ResourceQuota validation at chart render time (#749).
 # When enabled and running against a live cluster (`helm install` or `helm upgrade`),
 # the chart queries namespace ResourceQuotas via `lookup`. If any un-scoped quota lacks
@@ -639,7 +675,7 @@ litellm:
     # copies: a chart pinned to a version the mirror was never populated with
     # is an ImagePullBackOff. This pin sat a release behind the kustomize base
     # for exactly that reason.
-    tag: v1.108.18
+    tag: "v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080"
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Rollout strategy — the canonical home for this argument. The chart template
@@ -853,6 +889,10 @@ litellm:
     mode: shadow
     cacheDir: /data/replay-cache
     allowServe: false
+    # Replay mode only: the eval case ids whose requests may be served
+    # (REPLAY_SERVE_CASES). A request whose eval run tag names another case,
+    # carries none or is malformed goes to the model. Empty serves every request.
+    serveCases: []
     # Stamped on every log line (REPLAY_JOB_*). kind is nightly,
     # nightly-untrusted, presubmit or replay-lane (hack/ci-env.sh,
     # resolve_replay_shadow), and is required when the proxy is on: an
@@ -1049,7 +1089,7 @@ githubMinter:
   # Keep in step with images.json.
   image:
     repository: us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server
-    tag: v2.7.1-amd64
+    tag: "v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e"
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Sized from Cloud Monitoring history at 5-minute resolution: a week on the
@@ -1092,7 +1132,7 @@ githubMinter:
 fluentBit:
   image:
     repository: docker.io/fluent/fluent-bit
-    tag: "5.2.1"
+    tag: "5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d"
 
 # The A2A NATS bus the operator renders for every install: the nats-server
 # StatefulSet, the nats-box provision Job it runs against it, and the config
@@ -1319,6 +1359,12 @@ platformAgent:
       # How long the A2A gateway's Slack connection reads down before the
       # alert fires; with Slack only.
       slackDisconnectedFor: 5m
+      # The share of one profile's task ends in a day that the dispatcher
+      # failed (a lost worker, a passed deadline, no worker for a Job, a queue
+      # timeout), and
+      # the ends a day must have before that share is read.
+      profileTasksFailedRatio: 0.2
+      profileTasksFailedMinTasks: 5
       # Friction
       stalledOnboardingDays: 5
       stalledOnboardingSilentDays: 30
@@ -1340,7 +1386,7 @@ platformAgent:
       ratiosFor: 1h
   # Namespace where Prometheus Operator or VictoriaMetrics scrapers run.
   # When set, the chart renders NetworkPolicies admitting ingress on the agent's
-  # metrics ports (9095, 9097, 8766, 9096) from this namespace. The gateway
+  # metrics ports (9095, 9097, 8766, 9096, 9098) from this namespace. The gateway
   # admitting policy also carries baseline rules for the agent API door (8643,
   # from the web console and networkPolicy.agentAPIClients below),
   # the GMP collector in gke-gmp-system (9095/9097), and the operator poller

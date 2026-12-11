@@ -27,14 +27,14 @@
 #
 # The golang pair is the builder of the yq-builder stage below, the same pin
 # the other Go builder stages of the repository take. Nothing of that stage
-# ships but the one binary it compiles.
+# ships but the one binary it compiles and the license text of its source.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27-alpine
 # `base` is the start of the image: the python base and the apt layer. The
-# image itself continues from it at the last FROM of this file; the yq-source
-# stage branches off it for its curl and ships nothing.
+# image itself continues from it at the last FROM of this file; the yq-builder
+# stage is between the two, and the image takes two files from it.
 FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS base
 
 # No bytecode caches from any process the container's own environment reaches,
@@ -113,26 +113,26 @@ RUN apt-get update && \
 # release had a later Go when this stage was written. Compiled here, the binary
 # has the Go of the builder image that the rest of the repository builds with.
 #
-# The source is the archive GitHub serves for the release tag, checked against
-# YQ_SOURCE_SHA256, so a tag that moves or an archive that changes fails the
-# build. A version bump moves that one hash (the sha256 of
-# https://github.com/mikefarah/yq/archive/refs/tags/v<version>.tar.gz); there is
-# none per architecture, because one source builds both. GitHub makes that
-# archive from the tag and publishes no checksum for it; scripts/tool_pin_report.py
-# computes the hash for a bump. The fetch runs on `base` because that stage has
-# curl and the builder image does not.
+# The source is the Go module of the release (github.com/mikefarah/yq/v4 at
+# v<YQ_VERSION>), which the stage downloads from the Go module proxy
+# (proxy.golang.org) and checks against YQ_MODULE_SUM before it compiles it.
+# That sum is the `h1:` hash Go computes over each file of the zip file of the
+# module (the line of the module in a go.sum, and what `go mod download -json`
+# prints as `Sum`), so a tag that moves or a file that changes fails the build.
+# The proxy gives the go.mod of the module a second time, as a file of its own
+# that the sum does not cover; the stage compares that file with the go.mod in
+# the zip file. The steps above the RUN say which check covers which input.
+# A version bump moves that one hash; there is none per architecture, because
+# one source builds both. scripts/tool_pin_report.py computes the hash for a
+# bump. A module and not the archive of the tag, because `go install <module>@<version>`
+# is the one build that writes the version of yq into the Go build information
+# of the binary: a build in a source tree with no git history names its module
+# `(devel)`, and a scanner then has no version to compare an advisory for yq
+# with.
 #
-# tests/test_sandbox_yq_from_source.py holds the shape of the two stages and of
-# the COPY that ships the binary.
-FROM base AS yq-source
-ARG YQ_VERSION=4.54.3
-ARG YQ_SOURCE_SHA256=93143d49b2a3bd6cb723477f585366b29f70c636af4653191d61b49b0c47de7f
-RUN curl -sSLf --retry 8 --retry-all-errors -o /tmp/yq-source.tar.gz "https://github.com/mikefarah/yq/archive/refs/tags/v${YQ_VERSION}.tar.gz" && \
-    echo "${YQ_SOURCE_SHA256}  /tmp/yq-source.tar.gz" | sha256sum -c - && \
-    mkdir -p /src/yq && \
-    tar -xzf /tmp/yq-source.tar.gz --no-same-owner --strip-components=1 -C /src/yq && \
-    rm -f /tmp/yq-source.tar.gz
-
+# tests/test_sandbox_yq_from_source.py holds the shape of the stage and of the
+# two COPY lines that ship the binary and its license text.
+#
 # $BUILDPLATFORM keeps the Go toolchain native on the build host; it
 # cross-compiles to TARGETARCH, as the builder stages of deploy/docker/Dockerfile
 # do.
@@ -141,8 +141,16 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS yq-builder
 # GOLANG_IMAGE cannot reintroduce GOTOOLCHAIN=auto, under which the build
 # would download a toolchain the pin does not name (#1138).
 ENV GOTOOLCHAIN=local
+# The stage does not read the Go checksum database (sum.golang.org), so the
+# checks do not depend on a second host that answers. They are: YQ_MODULE_SUM
+# for the zip file of yq, a byte comparison with the go.mod of that zip file
+# for the go.mod file the proxy gives beside it, and yq's go.sum for the zip
+# file and the go.mod file of each module yq links.
+ENV GOSUMDB=off
 ARG TARGETOS
 ARG TARGETARCH
+ARG YQ_VERSION=4.54.3
+ARG YQ_MODULE_SUM=h1:1SnmdehRmL1Z56SuPH8IQUW3D73Q74F3mpGWW0jAb3E=
 # The lowest Go that may build yq: the first 1.27 patch with the correction
 # for CVE-2026-97040. GOLANG_VERSION names a minor, so Docker Hub gives its
 # newest patch, but a mirrored copy of the builder stays at the patch it was
@@ -150,25 +158,70 @@ ARG TARGETARCH
 # fresh mirror copy or a GOLANG_VERSION that names a patch at or above this.
 # Raise it when a later Go patch corrects a CVE that a scanner reports for yq.
 ARG YQ_MIN_GO_VERSION=1.27.4
-COPY --from=yq-source /src/yq /src/yq
-WORKDIR /src/yq
+# The steps of the RUN, in order:
+#
+# 1. `go mod download` gets the module of yq, and the build stops unless the
+#    sum Go computed from the download is YQ_MODULE_SUM. Its answer goes into
+#    the build log too: the sum, the commit of the tag, or the fault of a
+#    download that failed. The sum covers the files of the zip file, which Go
+#    unpacks into the module directory: the source, go.mod, go.sum, LICENSE.
+# 2. `cmp` compares the go.mod file that the download put in the module cache
+#    (cache/download/<module>/@v/v<version>.mod) with the go.mod of the
+#    module directory, and the build stops unless they are the same bytes.
+#    `go install <module>@<version>` reads the requirements and the `go` line
+#    of yq from that cache file and not from the zip file, and with no
+#    checksum database nothing else compares it. The cache has the module path
+#    as it is, because the path has no upper-case letter (Go writes one as `!`
+#    and the lower-case letter).
+# 3. `go list -deps` in the checked module, with -mod=readonly, downloads the
+#    modules yq links for the target platform. Go refuses a zip file or a
+#    go.mod file of such a module that yq's go.sum does not list with its
+#    hash, and yq's go.sum is one of the files YQ_MODULE_SUM covers. The
+#    modules come from the Go module proxy, as they do for the other Go
+#    builder stages.
+# 4. `go install <module>@<version>` compiles yq. It reads no go.sum, so its
+#    GOPROXY is the module cache of this stage, which holds only what steps 1
+#    to 3 checked: a file that is not there fails the build, and nothing comes
+#    from the network. The `.info` file of yq in the cache is not checked: it
+#    holds the version and the time of the tag, and no source or requirement.
+# 5. The checks of the binary: its Go build information names the module of yq
+#    with YQ_VERSION and YQ_MODULE_SUM, and its Go is at or above the floor.
+#
 # CGO_ENABLED=0 and `-s -w` are the flags of upstream's release build
 # (.goreleaser.yaml at the tag). -trimpath is not upstream's: it keeps the
 # paths of this stage out of the binary, so the same source and Go give the
 # same bytes. The version `yq --version` prints is a constant of the source
-# (cmd/version.go), so no -X flag stamps it. The Go build information is
-# different in one place: the archive has no git history, so the binary names
-# its own module as `(devel)`, where the release binary has the tag. The
-# modules it links and their versions are those of the release binary.
-# -mod=readonly: Go refuses a module that yq's go.sum does not
-# list with its hash, and never rewrites go.mod or go.sum. The modules come
-# from the Go module proxy (proxy.golang.org), as they do for the other Go
-# builder stages; go.sum has the hash of each, so the build does not read the
-# checksum database. The RUN prints the Go version and the module list of the
-# binary (`go version -m`) into the build log.
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} GOFLAGS=-mod=readonly \
-      go build -trimpath -ldflags="-s -w" -o /out/yq . && \
+# (cmd/version.go), so no -X flag stamps it. The modules the binary links and
+# their versions are those of the release binary. `go install` writes a
+# cross-compiled binary under a directory with the name of the platform, so
+# the RUN looks in the two places. /out/LICENSE is the license text of the
+# checked module, which the image ships. The RUN prints the Go version and the
+# module list of the binary (`go version -m`) into the build log.
+RUN YQ_MODULE=github.com/mikefarah/yq/v4 && \
+    export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
+    MODULE_SUM="$(go mod download -json "${YQ_MODULE}@v${YQ_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${YQ_MODULE_SUM}" ]; then \
+        echo "the module ${YQ_MODULE}@v${YQ_VERSION} has the sum '${MODULE_SUM}', not YQ_MODULE_SUM (${YQ_MODULE_SUM})" >&2; \
+        exit 1; \
+    fi && \
+    MODULE_CACHE="$(go env GOMODCACHE)" && \
+    if ! cmp -s "${MODULE_CACHE}/cache/download/${YQ_MODULE}/@v/v${YQ_VERSION}.mod" "${MODULE_CACHE}/${YQ_MODULE}@v${YQ_VERSION}/go.mod"; then \
+        echo "the go.mod file the module proxy gave for ${YQ_MODULE}@v${YQ_VERSION} is not the go.mod of the checked module" >&2; \
+        exit 1; \
+    fi && \
+    (cd "${MODULE_CACHE}/${YQ_MODULE}@v${YQ_VERSION}" && GOFLAGS=-mod=readonly go list -deps . >/dev/null) && \
+    GOPROXY="file://${MODULE_CACHE}/cache/download" go install -trimpath -ldflags="-s -w" "${YQ_MODULE}@v${YQ_VERSION}" && \
+    INSTALLED="$(go env GOPATH)/bin/yq" && \
+    if [ ! -f "${INSTALLED}" ]; then INSTALLED="$(go env GOPATH)/bin/${GOOS}_${GOARCH}/yq"; fi && \
+    mkdir -p /out && \
+    cp "${INSTALLED}" /out/yq && \
+    cp "${MODULE_CACHE}/${YQ_MODULE}@v${YQ_VERSION}/LICENSE" /out/LICENSE && \
     go version -m /out/yq && \
+    BUILT_MODULE="$(go version -m /out/yq | awk '$1 == "mod" { print $2 "@" $3 " " $4 }')" && \
+    if [ "${BUILT_MODULE}" != "${YQ_MODULE}@v${YQ_VERSION} ${YQ_MODULE_SUM}" ]; then \
+        echo "the Go build information of yq names its module '${BUILT_MODULE}', not ${YQ_MODULE}@v${YQ_VERSION} ${YQ_MODULE_SUM}" >&2; \
+        exit 1; \
+    fi && \
     BUILT_GO="$(go version /out/yq | sed -n 's/^.*: go\([0-9][0-9.]*\)$/\1/p')" && \
     if [ -z "${BUILT_GO}" ] || [ "$(printf '%s\n%s\n' "${YQ_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)" != "${YQ_MIN_GO_VERSION}" ]; then \
         echo "yq was built with Go '${BUILT_GO}', below the floor ${YQ_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
@@ -212,7 +265,7 @@ ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c30
 # the archive's, from the `.sha256sum` file beside it on get.helm.sh, and a
 # version bump moves both hashes with it. yq has no download here: it is the
 # binary the yq-builder stage compiled, copied in below at the path, owner
-# (root) and mode (0755) the release binary had. Its pins are in the yq-source
+# (root) and mode (0755) the release binary had. Its pins are in the yq-builder
 # stage.
 #
 # helm stays on the 3.x line. No skill renders or installs with it; the
@@ -223,10 +276,10 @@ ARG HELM_VERSION=3.22.2
 ARG HELM_SHA256_AMD64=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
 ARG HELM_SHA256_ARM64=1206981b10ab2ec836a94c9b9041712baf465d58bf89841d57366d4e04c80e7d
 COPY --from=yq-builder --chmod=0755 /out/yq /usr/local/bin/yq
-COPY --from=yq-source --chmod=0644 /src/yq/LICENSE /usr/share/licenses/yq/LICENSE
+COPY --from=yq-builder --chmod=0644 /out/LICENSE /usr/share/licenses/yq/LICENSE
 # The license files of the three, under /usr/share/licenses/<tool>. helm's
-# LICENSE is in its archive. yq's is the LICENSE of the source archive the
-# binary is compiled from (the yq-source stage). kubectl's are the LICENSES tree
+# LICENSE is in its archive. yq's is the LICENSE of the checked module the
+# binary is compiled from (the yq-builder stage). kubectl's are the LICENSES tree
 # of kubernetes.tar.gz, the small archive of the same release on dl.k8s.io:
 # Kubernetes' own license and the license of each module it vendors, which is
 # more modules than kubectl links. The archive is checked against a digest

@@ -127,6 +127,30 @@ apart under a steady StatefulSet, and after an operator restart until its first 
 `A2ABusServerVersion` says `Stepping`, naming the servers behind, never `Current`, unless the bus
 is held, when it is absent and `A2ABusImageHeld` says why.
 
+**Amended 12/10 (#8688):** a hold leaves the bus StatefulSet as it stands, so an image in its spec
+that would move a server against the hold rule kept rolling: a newer image set by hand, which can
+restart a server before the operator replaces it, or the operator's own image over servers more
+than a released line behind it. The operator now judges the image in the StatefulSet's spec on every
+pass that reads the servers. While it would move a server that answers below what has run, or more
+than a released line in one step, and a roll of it is pending, the operator sets
+`rollingUpdate.partition` to the lowest ordinal already on the new revision, read from the live
+pods, and annotates the StatefulSet `kubeagents.x-k8s.io/a2a-bus-roll-frozen`. No further server
+rolls, and a recreated pod comes back on the revision it ran: below the partition, the current
+revision, at or above it, the new one. A partition of the replicas instead would bring a pod that
+had moved back on the older image, over stores the newer one wrote. When the pods on the new
+revision aren't the top ordinals, no partition keeps every pod where it is; the operator holds them
+all and says so. A frozen bus is read on every reconcile. The partition goes back to 0 only once
+every server answers and the image is safe for each, and only a partition the operator set is
+released. The freeze can't hold an OnDelete StatefulSet, and the operator says so.
+Known limits: after an image is set back by hand while frozen, a pod that had moved sits on a
+revision that is neither the current nor the update one, so the operator holds every pod but a
+recreated moved pod comes back on the image set back; and servers added by a scale-up while frozen start
+on the new revision. A freeze that takes over a partition a person set records it (annotation
+`kubeagents.x-k8s.io/a2a-bus-roll-prior-partition`) and restores it on release, not 0. The partition is
+written with its own field manager, never the operator's apply, so an operator from before this
+change, which applies the StatefulSet without an update strategy, leaves it as it stands after a
+rollback and doesn't release it either.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -589,6 +613,13 @@ Nine KV buckets ride the same JetStream deployment:
   by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
   seed hold CREATE and INFO on it for the info-then-add guard. The
+  [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
+- `NOTIFY_THREADS` - the home-channel threads the gateway opened with a keyed `chat.notify`
+  post (an alert's), keyed `<platform>.<hash of chat and thread>`. A thread delivery may
+  name only a thread on it. The gateway is its only reader and writer by grant, with
+  STREAM.INFO and DIRECT.GET on `KV_NOTIFY_THREADS` and no consumer verb. A 7-day max age
+  (`--ttl=168h`), a 1KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE
+  and INFO on it for the info-then-add guard. The
   [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
 - `SCHEDULE_PROPOSALS` - a schedule change awaiting the confirm of the person who asked for
   it, held on the bus so a gateway failover keeps a pending confirm. The gateway is its only

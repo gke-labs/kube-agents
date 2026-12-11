@@ -2882,11 +2882,12 @@ func buildCustomStorageVolumeMounts(storages []agentv1alpha1.StorageSpec) []core
 	return mounts
 }
 
-// buildCustomStorageVolumes generates Pod Volumes for custom storage specs
-func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
+// buildCustomStorageVolumes generates Pod Volumes for custom storage specs,
+// without the storages podStorages leaves out.
+func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) []corev1.Volume {
 	useSts := useStatefulSet(agent)
 	var vols []corev1.Volume
-	for _, storage := range renderedStorages(agent) {
+	for _, storage := range podStorages(agent, pv) {
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}
@@ -3150,19 +3151,20 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// behind would land on the plugin's (#9034, platformagent_plugin_volume_names.go).
 	// So does a volume source naming a claim the operator or the chart manages
 	// for another component, with every mount naming its volume
-	// (platformagent_managed_claims.go).
+	// (platformagent_managed_claims.go), and the volume of a storage left out
+	// for an invalid name (storageDroppedVolumeNames): the CR's mounts of it
+	// go, since no volume of that name is rendered.
 	droppedVolumes := hostPathVolumeNames(agent)
-	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVolumes(agentPlugins))
-	if managed := managedClaimVolumeNames(agent); len(pluginCollisions) > 0 || len(managed) > 0 {
-		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed))
-		for name := range droppedVolumes {
-			merged[name] = true
-		}
-		for name := range managed {
-			merged[name] = true
-		}
-		for name := range pluginCollisions {
-			merged[name] = true
+	attachedPluginVols := attachedPluginVolumes(agentPlugins)
+	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVols)
+	managed := managedClaimVolumeNames(agent)
+	invalidStorages := storageDroppedVolumeNames(agent)
+	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 {
+		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages))
+		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages} {
+			for name := range set {
+				merged[name] = true
+			}
 		}
 		droppedVolumes = merged
 	}
@@ -3530,10 +3532,16 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// operator never renders it, the client prefers it over the projected
 		// path with no fallback, and a plugin that set it would choose which
 		// file this container presents as its bearer token.
+		//
+		// A2A_CURATOR_ENABLED (a2aCuratorAgentEnvVar) is the operator's signal
+		// that the curator is rendered, and the agent's curator grants with it.
+		// A plugin that set it would turn the scan gate's curator calls on where
+		// the bus refuses them (#9190). It is not in SensitiveEnvVars: it grants
+		// nothing, and a CR entry never reaches this container.
 		kept := extEnvs[:0]
 		for _, e := range extEnvs {
 			if e.Name == "NATS_URL" || e.Name == a2aNATSCAFileEnv || e.Name == a2aNATSTLSServerNameEnv || e.Name == a2aBusUserEnv ||
-				e.Name == a2aBusTokenFileEnv ||
+				e.Name == a2aBusTokenFileEnv || e.Name == a2aCuratorAgentEnvVar ||
 				e.Name == "NATS_USER" || e.Name == "NATS_PASSWORD" {
 				continue
 			}
@@ -3781,6 +3789,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 			Value: a2aAgentBusUser,
 		},
 	)
+	// Present only when the curator is rendered, as the agent identity's curator grants are.
+	envVars = append(envVars, a2aCuratorAgentEnv()...)
 	if len(opts.enabledProfiles) > 0 {
 		envVars = append(envVars, corev1.EnvVar{
 			Name:  enabledProfilesEnvVar,
@@ -4000,7 +4010,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 			})
 		}
 	}
-	volumes = append(volumes, buildCustomStorageVolumes(agent)...)
+	volumes = append(volumes, buildCustomStorageVolumes(agent, attachedPluginVols)...)
 	// The credential runtime's volumes go with it into its own Pod. The
 	// event-watcher pair stays, because buildAgentAPIAuthSidecar still hosts the
 	// watcher here, and so does the token the agent presents across the network.
@@ -6175,9 +6185,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		// mount at /tmp that the render is about to drop does not also take
 		// the tmp-scratch emptyDir with it.
 		extraVolumeMounts = stripVolumeMountsNamed(agent.Spec.Deployment.ExtraVolumeMounts, droppedVolumes)
-		// Without the storages the render leaves out (renderedStorages), whose
+		// Without the storages the render leaves out (podStorages), whose
 		// volume is not rendered either.
-		storages = renderedStorages(agent)
+		storages = podStorages(agent, attachedPluginVolumes(agentPlugins))
 	}
 	// The fifth user-authored mount surface, and the one the A5 reservation
 	// missed. buildPodTemplateSpec strips the bus token out of sidecars,

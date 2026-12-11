@@ -33,6 +33,8 @@ func (f *fakeHomeReporter) homeChannel() string {
 	return f.home
 }
 
+func (f *fakeHomeReporter) Backend() string { return lib.NotifyPlatformSlack }
+
 func (f *fakeHomeReporter) postHomeReport(_ context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -710,6 +712,11 @@ func TestAThreadReplyUnderAScheduledReportCarriesTheReport(t *testing.T) {
 		t.Fatalf("post = %+v, err %v", post, err)
 	}
 	thread := slackConversationID("", home, landed)
+	// Kept with the id of its post, as a card's report is: a click names its
+	// report by that id (relayedReport).
+	if kept, _, ok := r.g.reports.byMessage(thread, post.MessageID); post.MessageID == "" || !ok || kept != report {
+		t.Fatalf("the report kept as message %q = %q %v, want the scheduled report under the id of its post", post.MessageID, kept, ok)
+	}
 	busyTurn(r, thread, "slack", "which findings?")
 	origin := r.awaitTask(t, "platform")
 	got, found, err := lib.PushedReportOf(messageParts(t, origin))

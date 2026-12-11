@@ -704,6 +704,7 @@ class UnitNotRunTest(unittest.TestCase):
                 _lift_line(r"^readonly EVAL_TIMING_FILE=.*$", "EVAL_TIMING_FILE"),
                 _lift_line(r"^readonly EVAL_SHAPE_FILE=.*$", "EVAL_SHAPE_FILE"),
                 _lift_line(r"^readonly EVAL_RUN_TAG_FILE=.*$", "EVAL_RUN_TAG_FILE"),
+                _lift_line(r"^readonly EVAL_WORKER_MEMORY_FILE=.*$", "EVAL_WORKER_MEMORY_FILE"),
                 _lift_line(r"^readonly EVAL_PRIOR_PRS_FILE=.*$", "EVAL_PRIOR_PRS_FILE"),
                 _lift_line(r"^readonly EVAL_GATEWAY_GONE_RC=.*$", "EVAL_GATEWAY_GONE_RC"),
                 _lift_line(r"^readonly EVAL_INSTALL_GONE_MARKER=.*$", "EVAL_INSTALL_GONE_MARKER"),

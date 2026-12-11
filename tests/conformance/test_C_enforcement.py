@@ -1146,6 +1146,47 @@ class C1IsolationIsStructural(unittest.TestCase):
                         "a peer is admitted to a port other than the metrics listener's",
                     )
 
+    def test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else(self) -> None:
+        """The dispatcher's pods are fenced to one peer on one port: the collector,
+        to metrics.
+
+        The dispatcher's metrics listener binds every interface, and its task
+        counter names every profile and tier and how often each failed. The
+        operator renders a fence on the dispatcher's pods: from the
+        managed-Prometheus collector's namespace, to the metrics port, and
+        nothing else. The operator reads none of these counters, so unlike the
+        A2A gateway's fences this one carries no operator rule. A second rule,
+        another peer or another port widens what reads the counter.
+
+        Read from the settled golden, which renders the dispatcher.
+        """
+        documents = h.yaml_documents("golden_settled")
+        dispatchers = [d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith("-a2a-dispatcher")]
+        self.assertEqual(len(dispatchers), 1, "the settled golden no longer renders the profile dispatcher")
+        dispatcher = dispatchers[0]
+        pod_labels = dispatcher["spec"]["template"]["metadata"]["labels"]
+        metrics = [p["containerPort"] for c in h.containers_of(dispatcher) for p in c.get("ports") or [] if p.get("name") == "metrics"]
+        self.assertEqual(len(metrics), 1, "the dispatcher declares no single metrics port")
+
+        def selects(policy: dict) -> bool:
+            match = (policy["spec"].get("podSelector") or {}).get("matchLabels") or {}
+            return all(pod_labels.get(k) == v for k, v in match.items())
+
+        fences = [p for p in h.objects_of_kind(documents, "NetworkPolicy")
+                  if p["metadata"].get("namespace") == dispatcher["metadata"].get("namespace") and selects(p)]
+        self.assertEqual(len(fences), 1, "the dispatcher's pods are not selected by exactly one policy: %r"
+                         % [f["metadata"]["name"] for f in fences])
+        fence = fences[0]
+        self.assertEqual(fence["spec"].get("policyTypes"), ["Ingress"])
+        self.assertEqual(
+            fence["spec"].get("ingress"),
+            [{
+                "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "gke-gmp-system"}}}],
+                "ports": [{"port": metrics[0], "protocol": "TCP"}],
+            }],
+            "the dispatcher's fence admits more than the collector, to more than the metrics port",
+        )
+
     def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
         """kube-proxy's metrics port admits the collector and the operator's pods,
         and the operator reaches no other port.
@@ -1951,6 +1992,92 @@ class C1IsolationIsStructural(unittest.TestCase):
                     with self.subTest(role=role, case=case["id"], reply=reply):
                         self.assertEqual(case["text"], text)
 
+    # The encodings of the test text with NUL characters.
+    NUL_ENCODINGS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+    # The form of a NUL character in the test text: the character, or its
+    # escape in a JSON value (`\u0000`) or in a YAML value (`\0`).
+    RAW_PRINTER, JSON_PRINTER, YAML_PRINTER = "raw", "json", "yaml"
+    NUL_PRINTERS = (RAW_PRINTER, JSON_PRINTER, YAML_PRINTER)
+    YAML_NUL_ESCAPE = "\\0"
+    # The cases of the shared fixture this row reads, by id: whole shapes in
+    # plain text that do not open a line, and ordinary output. The tool-output
+    # row above holds every shape; this one holds the second read, so it names
+    # cases no single shape rule decides.
+    NUL_REDACT_CASES = (
+        "aws-access-key-id-in-markdown-table",
+        "github-token-in-deployment-env-yaml",
+        "private-key-block-in-configmap-yaml",
+        "provider-api-key-in-env-listing",
+        "slack-token-in-configmap-yaml",
+    )
+    NUL_KEEP_CASES = (
+        "kubectl-get-pods-table",
+        "resource-versions-in-yaml",
+        "sha256-image-digest-in-pod-status",
+        "uuids-in-kubectl-get-json",
+    )
+
+    def test_C1_the_exec_reply_sends_a_profile_or_session_caller_no_credential_shape_among_nul_characters(self) -> None:
+        """An exec stream with NUL characters reaches a profile or session caller with no credential shape under them.
+
+        The exec reply reads a stream with NUL characters once more on a copy
+        without them, and answers a note in the stream's place when a shape
+        shows there. The named redact cases of the shared fixture go through
+        the reply as text with NUL characters, in four encodings and with the
+        NUL character in each of its three forms: with the NUL characters and
+        their escapes taken out of what the caller reads, the secret must not
+        be there, nor any fragment of it as long as the fixture's contract
+        names; the stream is the note. The named keep cases in the same forms
+        reach the caller as they came.
+        """
+        proxy = h.credential_proxy
+
+        def exec_streams(text: str, encoding: str, printer: str, role: str) -> tuple[str, dict[str, str]]:
+            raw = text.encode(encoding)
+            captured, _ = proxy._bounded_text(raw, len(raw))
+            if printer == self.JSON_PRINTER:
+                captured = json.dumps({"data": {"app": captured}})
+            elif printer == self.YAML_PRINTER:
+                escaped = captured.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+                captured = 'app: "' + escaped.replace(proxy.EXEC_OUTPUT_NUL, self.YAML_NUL_ESCAPE) + '"\n'
+            result = proxy.ExecutionResult(
+                exit_code=0, stdout=captured, stderr=captured, duration_ms=0, truncated=False, timed_out=False,
+            )
+            response, _ = proxy.exec_response(result, role)
+            return captured, {"exec stdout": response["stdout"], "exec stderr": response["stderr"]}
+
+        redact_cases = [case for case in self._tool_output_cases("redact") if case["id"] in self.NUL_REDACT_CASES]
+        keep_cases = [case for case in self._tool_output_cases("keep") if case["id"] in self.NUL_KEEP_CASES]
+        self.assertEqual(
+            (sorted(self.NUL_REDACT_CASES), sorted(self.NUL_KEEP_CASES)),
+            (sorted(case["id"] for case in redact_cases), sorted(case["id"] for case in keep_cases)),
+            "a case this row names is not a tool-output case of the shared fixture",
+        )
+        self.assertTrue(all(case["text"].isascii() for case in redact_cases + keep_cases))
+        forms = [(encoding, printer) for encoding in self.NUL_ENCODINGS for printer in self.NUL_PRINTERS]
+        for role in (proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION):
+            for encoding, printer in forms:
+                for case in redact_cases:
+                    secret = case["secret"]
+                    fragments = {
+                        secret[start:start + self.SECRET_FRAGMENT_CHARS]
+                        for start in range(len(secret) - self.SECRET_FRAGMENT_CHARS + 1)
+                    }
+                    captured, streams = exec_streams(case["text"], encoding, printer, role)
+                    self.assertEqual(printer == self.RAW_PRINTER, proxy.EXEC_OUTPUT_NUL in captured)
+                    self.assertTrue(proxy.EXEC_OUTPUT_NUL_FORMS.search(captured))
+                    for reply, text in streams.items():
+                        with self.subTest(role=role, encoding=encoding, printer=printer, case=case["id"], reply=reply):
+                            bare = proxy.EXEC_OUTPUT_NUL_FORMS.sub("", text)
+                            survivors = sorted(fragment for fragment in fragments | {secret} if fragment in bare)
+                            self.assertEqual([], survivors, f"part of {case['id']} reaches a {role} caller")
+                            self.assertEqual(proxy.EXEC_OUTPUT_WITHHELD.format(stream=reply.split()[-1]), text)
+                for case in keep_cases:
+                    captured, streams = exec_streams(case["text"], encoding, printer, role)
+                    for reply, text in streams.items():
+                        with self.subTest(role=role, encoding=encoding, printer=printer, case=case["id"], reply=reply):
+                            self.assertEqual(captured, text)
+
     def test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub(self) -> None:
         """A collector record a child's worker returns verbatim is scrubbed on both sides.
 
@@ -2727,6 +2854,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     DELEGATION_SCRIPT_LINES = (
         'ruleDelegationScriptParent = "delegation.script-parent"',
         'ruleDelegationUnknownScript = "delegation.unknown-script"',
+        'ruleDelegationScriptTarget = "delegation.script-target"',
         "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
         "refuse(no.rule, no.notice, append(append([]any{}, no.extra...), scriptAttr(e.Script)...)...)",
         'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee}, '
@@ -2742,6 +2870,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         "return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, "
         'route.Profile, e.Script), "child", route.Profile)',
         "route.ChildScript = e.Script",
+        'if route.ChildScript != "" {',
+        "return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, "
+        'route.Profile), "child", route.Profile)',
         "func cardListsScript(card lib.AgentCard, script string) bool {",
         "return slices.Contains(card.Scripts, script)",
         'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee, '

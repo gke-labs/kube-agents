@@ -151,8 +151,10 @@ type notifyFeedbackTarget interface {
 // conversation (Gateway.reports): under the root of the task it reported
 // on for a console post, under the key alone (root "") for a post into a
 // chat thread, so a reply under it can carry the report to the executor.
+// message is the id of the post the report landed as, which a click on one
+// of that post's buttons names.
 type notifyReportKeeper interface {
-	KeepReport(conversation, root, text string)
+	KeepReport(conversation, root, message, text string)
 }
 
 // notifyPostFeedback is the optional extension NotifyConversations
@@ -246,6 +248,11 @@ type Notifier struct {
 	// threadTS turns an admitted thread into the one the poster takes (Slack's
 	// channel-qualified thread to its bare ts); nil leaves it as it is.
 	threadTS func(string) string
+	// threadRecorder, when set, is told the thread every keyed home post
+	// that named no thread opened: the gateway's record of the threads it
+	// opened, which a thread delivery must name (notify_threads.go). Set
+	// before Start.
+	threadRecorder func(platform, chatID, thread string)
 	// convPrefix is the conversation-key prefix of this backend, and conv
 	// the gateway's conversations; nil leaves conversation requests refused.
 	convPrefix string
@@ -531,9 +538,11 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 	// reply_to alone cannot tell them apart); into a chat thread
 	// (lib.ThreadKeyedConversation), under the key alone, for the next
 	// human turn there to take once, since a thread reply names no task.
+	// It is kept with the id of the post it landed as, for a click on one
+	// of that post's buttons, which is under that report alone.
 	if r.Error == "" && r.MessageID != "" && job.req.Report && (job.rootTask != "" || lib.ThreadKeyedConversation(job.req.Conversation)) {
 		if keeper, ok := n.conv.(notifyReportKeeper); ok {
-			keeper.KeepReport(job.req.Conversation, job.rootTask, job.req.Text)
+			keeper.KeepReport(job.req.Conversation, job.rootTask, r.MessageID, job.req.Text)
 		}
 	}
 	// After the answer, so the requester does not wait on the session lock,
@@ -969,6 +978,14 @@ func (n *Notifier) post(job notifyJob) {
 		if !answered {
 			answered = true
 			first = message
+			if job.req.Conversation == "" && job.req.Update != "" && job.req.Thread == "" && thread != "" && n.threadRecorder != nil {
+				// A keyed home post too long for postHome opened its
+				// thread with this first chunk: its record write starts
+				// before the reply, as postHome's does, so a later chunk's
+				// failure can't leave a thread the caller was told of
+				// unrecorded. The write itself lands in the background.
+				n.threadRecorder(n.backend, job.home, thread)
+			}
 			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread})
 		}
 	}
@@ -1249,6 +1266,12 @@ func (n *Notifier) postHome(job notifyJob) bool {
 		landed = thread
 	}
 	if landed != "" {
+		if n.threadRecorder != nil && thread == "" {
+			// Only a thread this post opened: a reply into a thread the
+			// request named puts nothing on the record, so no notify
+			// caller can add an existing thread to it.
+			n.threadRecorder(n.backend, home, landed)
+		}
 		n.updates.put(notifyHomeKeyPrefix+landed, key, message)
 		if m.Feedback != "" {
 			// The thread's opening post was rated: its key's later edit
@@ -1698,17 +1721,18 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 	return root
 }
 
-// KeepReport keeps a report the route posted into a conversation, under
-// the root of the task it reported on, or under the conversation alone
-// when root is "" (notifyReportKeeper).
-func (c gatewayConversations) KeepReport(conversation, root, text string) {
-	c.g.reports.put(conversation, root, text)
+// KeepReport keeps a report the route posted into a conversation as
+// message, under the root of the task it reported on, or under the
+// conversation alone when root is "" (notifyReportKeeper).
+func (c gatewayConversations) KeepReport(conversation, root, message, text string) {
+	c.g.reports.put(conversation, root, message, text)
 }
 
 // KeepPlantedReport keeps a report the inject door's plant route planted,
 // under the root it minted, in the plant route's own cache (ReportKeeper).
 func (c gatewayConversations) KeepPlantedReport(conversation, root, text string) {
-	c.g.planted.put(conversation, root, text)
+	// A planted report is no chat post: no message id, so no click names it.
+	c.g.planted.put(conversation, root, "", text)
 }
 
 func (c gatewayConversations) Post(conversation, text string) (string, error) {
