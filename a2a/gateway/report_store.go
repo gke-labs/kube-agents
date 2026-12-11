@@ -92,7 +92,7 @@ type reportEnvelope struct {
 	// Shadow and ShadowStream are a canary's shadow publish (audit_report.py
 	// report_envelope): audit_id stays the audit, and shadow_stream names
 	// the canary's own stream. They are the body's word, so they only let
-	// envelopeMismatch match a canary's stream that the schedule watch
+	// envelopeNotTheRuns match a canary's stream that the schedule watch
 	// shows is a built-in dry-run canary of that audit.
 	Shadow       bool   `json:"shadow,omitempty"`
 	ShadowStream string `json:"shadow_stream,omitempty"`
@@ -196,7 +196,8 @@ func readReportStoreToken(path string) (string, error) {
 // storedReportFor is ref's run's report from the store, or nil to fall back
 // to the trailing message. Only a builtin schedule's run reads, by its own
 // stream, and only an envelope the broker stamped as this run's task's is
-// its report (envelopeMismatch).
+// its report (envelopeNotTheRuns), and only one that carries a usable chat
+// report (envelopeReportUnusable) is posted from the store.
 //
 // miss says why the store holds nothing this run wrote: no envelope at
 // all, or an envelope that is not the run's (envelopeNotTheRuns), fixed
@@ -271,6 +272,7 @@ const reportStoreNoneMiss = "none in the store"
 // (shadowCanaryMismatch): it is read from the canary's own stream, as every
 // envelope is read from the run's, and the broker's writer stamp below
 // still ties it to this run's task.
+// It is both checks together, the reason a store read posts the result text.
 func (g *Gateway) envelopeMismatch(env *reportEnvelope, ref TaskRef) string {
 	if why := g.envelopeNotTheRuns(env, ref); why != "" {
 		return why

@@ -129,7 +129,8 @@ const (
 	scheduledSourceStore = "store"
 	// scheduledCauseNoStoredReport is a record's Cause, and its run's status
 	// reason, when the run's schedule stores its report (expectsStoredReport),
-	// the run completed, and the report store holds no report of that run's.
+	// the run completed, and the report store holds no envelope that run
+	// wrote (storedReportFor's miss).
 	// It fits the AgentSchedule's run reason pattern.
 	scheduledCauseNoStoredReport = "no-stored-report"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a

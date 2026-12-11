@@ -506,9 +506,10 @@ func TestAStoreOnlyCanaryRunThatStoredItsEnvelopeIsNotFailed(t *testing.T) {
 	tr.g.schedules = settledSource(storedReportSchedule())
 	tr.g.reportStore = &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
 		env := storeOnlyCanaryEnvelope(t, goodRunTask)
-		// The rig's built-in is compliance-audit itself; the envelope is
-		// re-pointed at its stream, as a live run's would be, and kept
-		// whole otherwise (still no report object).
+		// The rig's built-in is compliance-audit itself, not a canary, so
+		// the envelope is re-pointed at that stream: a live-shaped envelope
+		// with the fixture's body and still no report object. The canary
+		// check itself is covered by the unit half above.
 		env.Shadow, env.ShadowStream, env.AuditID = false, "", id
 		env.Writer = reportStoreWriterSchedule + id + ":" + goodRunTask
 		return env, nil
