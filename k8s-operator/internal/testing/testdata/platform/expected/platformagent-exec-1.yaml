@@ -19,6 +19,18 @@ metadata:
       name: platformagent
       uid: ""
 ---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: ScheduleRunners
+metadata:
+  name: kube-agents-schedule-runners
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+spec: {}
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:

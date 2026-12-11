@@ -4823,6 +4823,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("coordination.k8s.io", "leases"),
         ("kubeagents.x-k8s.io", "agentschedules"),
         ("kubeagents.x-k8s.io", "dispatchjobtemplates"),
+        ("kubeagents.x-k8s.io", "schedulerunners"),
         ("networking.gke.io", "fqdnnetworkpolicies"),
         ("networking.k8s.io", "networkpolicies"),
         ("policy", "poddisruptionbudgets"),
