@@ -245,6 +245,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "`status: True`, `Reason: HostPathVolumeDropped`, `WatcherTokenVolumeDropped`, `A2ACABundleEntryDropped`, `ManagedClaimEntryDropped`, `OperatorVolumeEntryDropped`, `StorageEntryDropped` or `PluginVolumeEntryDropped`. The render leaves the named `hostPath`, watcher-token, managed-claim or plugin-volume entries and every mount naming them out of the Pod template the operator applies, the entries that shadow the bus CA bundle, the entries that shadow another operator volume or mount one of its credential volumes, and the storages whose volume would be refused, with their mount and claim; the message lists them by field and index. Not `Degraded`: the Pod runs without them. [What `VolumesDropped` reports](#what-volumesdropped-reports) says which passes write it and which leave it as it stands. Remove the entries to clear it.",
 	},
 	{
+		Type:    containersDroppedConditionType,
+		Written: "Only after a pass that rendered the Pod template around an entry on `spec.deployment.initContainers` or `.sidecars` under the name of a container the operator renders into the agent Pod, or under an attached AgentPlugin's staging init container name where the operator stages plugins",
+		Meaning: "`status: True`, `Reason: OperatorContainerEntryDropped`. The render leaves the named entries out of the Pod template the operator applies, and the operator's container keeps the name; the message lists them by field and index. Not `Degraded`: the Pod runs without them. Written and left as it stands on the same passes as `VolumesDropped`. Rename the entries to clear it.",
+	},
+	{
 		Type:    replicasLimitedConditionType,
 		Written: "Only while `spec.deployment.availability.replicas` is above 1, after a pass that rendered the gateway",
 		Meaning: "`status: True`, `Reason: HighAvailabilityNotSupported`. The operator runs the gateway as a single replica, whatever the field asks for; the message names the requested count and why a second replica does not start. Not `Degraded`: the single replica runs. Written on whichever status the pass ends on, on the same terms as `VolumesDropped`: a refusal that returns before the render neither writes nor clears it. Set the field to 1, or remove it, to clear it.",

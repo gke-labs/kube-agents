@@ -6775,7 +6775,7 @@ func a2aBridgeEnvFromUnread(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent == nil || agent.Spec.Deployment == nil {
 		return false
 	}
-	for _, c := range agent.Spec.Deployment.Sidecars {
+	for _, c := range keptCRSidecars(agent) {
 		if len(c.EnvFrom) == 0 {
 			continue
 		}

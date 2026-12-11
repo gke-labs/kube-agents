@@ -3166,8 +3166,13 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	}
 	dropUserVolume := func(v corev1.Volume) bool { return pluginCollisions[v.Name] || managedClaimVolume(agent, v) }
 	if agent.Spec.Deployment != nil {
-		initContainers = stripContainerMountsNamed(agent.Spec.Deployment.InitContainers, droppedVolumes)
-		sidecars = stripContainerMountsNamed(agent.Spec.Deployment.Sidecars, droppedVolumes)
+		// A CR container under one of the operator's container names is two
+		// containers of one name, which the API server refuses: the operator's
+		// keeps the name, and the CR's is left out before anything else reads
+		// it (#9120, platformagent_operator_container_names.go).
+		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
+		initContainers = stripContainerMountsNamed(keptCRContainers(agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
+		sidecars = stripContainerMountsNamed(keptCRContainers(agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
 		sidecarVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes), dropUserVolume)
 		extraVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.ExtraVolumes), dropUserVolume)
 		podAnnotations = agent.Spec.Deployment.PodAnnotations
@@ -4402,7 +4407,7 @@ func buildSandboxCredentialCleanup(image string, pullPolicy corev1.PullPolicy, m
 		script += "\n" + sandboxCleanupPluginsDirScript
 	}
 	return corev1.Container{
-		Name:            "sandbox-credential-cleanup",
+		Name:            sandboxCredentialCleanupContainerName,
 		Image:           image,
 		ImagePullPolicy: pullPolicy,
 		Command:         []string{"sh", "-ec"},
@@ -6483,7 +6488,7 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		// `hermes dashboard`, but only by accident of the word `gateway` being absent —
 		// which is how the leader-election gateway used to be excluded too.
 		containers = append(containers, corev1.Container{
-			Name:            "platform-agent-dashboard",
+			Name:            dashboardContainerName,
 			Image:           image,
 			ImagePullPolicy: pullPolicy,
 			Args:            []string{"hermes", "dashboard"},
@@ -6568,7 +6573,7 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	}
 
 	containers = append(containers, corev1.Container{
-		Name:  "fluent-bit",
+		Name:  fluentBitContainerName,
 		Image: fluentBitImage(),
 		Args: []string{
 			"-c",
