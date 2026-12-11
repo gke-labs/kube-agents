@@ -1452,9 +1452,10 @@ _DENIAL_PATTERNS = (
 # A failed command with no stderr: nothing to match, nothing that says absent.
 NO_OUTPUT_REASON = "the command failed without output (killed, or gone before it could say why)"
 
-# gh with no credential at all (exit 4) names the login command; the read
-# never left the machine, so no path it was asked for is absent.
-_GH_NO_CREDENTIAL = re.compile(r"gh auth login")
+# gh with no credential at all (exit 4) names the login command, or, inside a
+# GitHub Actions workflow, the variable to set; the read never left the
+# machine, so no path it was asked for is absent.
+_GH_NO_CREDENTIAL = re.compile(r"gh auth login|set the GH_TOKEN environment variable")
 _UNREAD_PATTERNS = (
     re.compile(r"timed out after \d+s", re.I),
     re.compile(r"invalid_grant", re.I),

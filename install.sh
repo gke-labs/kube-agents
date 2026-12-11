@@ -4449,6 +4449,10 @@ print_generate_only_handoff() {
   echo -e "  # never the current one. Neither Helm nor lifecycle.sh upgrades them, and a field the served"
   echo -e "  # schema lacks is otherwise pruned from the PlatformAgent for good."
   echo -e "  gcloud container clusters get-credentials ${cluster_name} --location ${region} --project ${project_id}"
+  echo -e "  # From a release before 0.32.0, first set spec.mode to today on each PlatformAgent that the next line"
+  echo -e "  # lists with MODE <none>, as the installer does: the new CRD defaults it to next, which the running operator acts on."
+  echo -e "  kubectl --context $(gke_context_name) get ${PLATFORM_AGENT_CRD_NAME} --all-namespaces -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,MODE:.spec.mode"
+  echo -e "  kubectl --context $(gke_context_name) patch ${PLATFORM_AGENT_CRD_NAME} <name> -n <namespace> --type=merge -p '${PLATFORM_AGENT_MODE_TODAY_PATCH}'"
   echo -e "  kubectl --context $(gke_context_name) apply --server-side --force-conflicts -f ${repo_dir}/charts/kube-agents/crds/"
   if [ -n "$(scope_selector_apis)" ]; then
     echo -e "  # The plan $(scope_selector_apis_reason) by reading APIs the apply below is what"

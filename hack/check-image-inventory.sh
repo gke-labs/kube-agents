@@ -218,6 +218,11 @@ check_base_image golang k8s-operator/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static k8s-operator/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image python examples/inference-replay/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 check_base_image python deploy/sandbox/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+# The sandbox's yq-builder stage compiles yq from its upstream source with the
+# same builder. No check_go_directive call follows for it: the module is not of
+# this repository, and tests/test_sandbox_yq_from_source.py holds the stage's
+# GOTOOLCHAIN line and its Go floor.
+check_base_image golang deploy/sandbox/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image python deploy/docker/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # The a2a images. All parameterize their builder bases: the auth callout and
 # the gateway already did, the worker arrived with #1334, and the capability
@@ -779,6 +784,8 @@ check_toggle profiles.fleetAudit --set profiles.fleetAudit.enabled=true
 check_toggle profiles.helpers --set profiles.helpers.enabled=true
 # The helpers-cluster AgentProfile (#5622) adds its persona image the same way.
 check_toggle profiles.helpersCluster --set profiles.helpersCluster.enabled=true
+# The project planner's AgentProfile (#8279) adds its persona image the same way.
+check_toggle profiles.projectPlanner --set profiles.projectPlanner.enabled=true
 # The Hindsight memory store adds its API and Postgres images. hindsight.enabled
 # is a tri-state that follows the memory provider when null; true turns the
 # store on whatever the provider says.

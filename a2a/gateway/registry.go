@@ -202,6 +202,10 @@ type SessionRecord struct {
 	// serializes nothing, steers nothing, is no status ask's subject, and
 	// never counts as a task the conversation ran.
 	CardStop *CardStopRun `json:"cardStop,omitempty"`
+	// FreshPrompt is the "/new" prompt waiting for its asker's yes or no on
+	// the session route, nil when none is (startFresh). An older gateway
+	// reads the record without it, and a yes there is an ordinary turn.
+	FreshPrompt *FreshPrompt `json:"freshPrompt,omitempty"`
 	// RetiredCardStops are the last controls that ended, newest last, at most
 	// cardStopRetiredKept, kept so a late event for one is dropped even when
 	// its task index outlived the route's retirement (a failed DropTask):
@@ -431,6 +435,15 @@ func (rec *SessionRecord) seedSessionAuthors(authors []TaskRequester, unknown bo
 type TaskRequester struct {
 	Backend string `json:"backend"`
 	Subject string `json:"subject"`
+}
+
+// FreshPrompt is an open "/new" prompt: who sent the command (only their
+// answer counts), when (it lapses after freshPromptTTL), and the prompt's
+// message, edited in place to the outcome.
+type FreshPrompt struct {
+	Requester TaskRequester `json:"requester"`
+	At        time.Time     `json:"at"`
+	MessageID string        `json:"messageId,omitempty"`
 }
 
 // TaskRef names one historical task and the authority it ran under: the

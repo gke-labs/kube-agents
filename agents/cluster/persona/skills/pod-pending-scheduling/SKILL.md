@@ -40,7 +40,7 @@ Name why one pod cannot be placed, quote the scheduler's message, and propose th
    kubectl get resourcequota,pvc -n <namespace> -o wide
    ```
 
-5. Record the finding as [`workload-triage-scan/references/reporting.md`](../workload-triage-scan/references/reporting.md) describes. Stop once the cause, the evidence and any applicable patch are written. When no manifest fix applies (an active scale-up, or a `gone`/`-` warning row whose replacement pod is already running), report the confirming evidence with no proposed patch.
+5. Record the finding as the `workload-triage-scan` skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`) describes. Stop once the cause, the evidence and any applicable patch are written. When no manifest fix applies (an active scale-up, or a `gone`/`-` warning row whose replacement pod is already running), report the confirming evidence with no proposed patch.
 
 # Signatures
 
