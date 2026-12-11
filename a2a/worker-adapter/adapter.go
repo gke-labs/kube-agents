@@ -19,6 +19,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
@@ -80,6 +81,16 @@ var (
 	// errConsumerConnDropped marks a consumer API request or fetch aborted
 	// because the raw bus connection disconnected or reconnected mid-call.
 	errConsumerConnDropped = errors.New("the bus connection dropped or reconnected while the consumer operation was in flight")
+
+	// busRefusalBound is how long the bus may go on refusing the reconnects
+	// of a raw connection that presents a key (Config.BusKey) before the
+	// connection reports it (refusalWatch, busConns.refused). Five minutes:
+	// the server answers a connect with the same error when its auth callout
+	// gives no answer, so the bound is longer than a roll or a restart of the
+	// callout takes, and a worker does not end, with the task it holds, while
+	// the callout is only away. A worker whose key the bus refuses for good
+	// ends after this time. A variable so tests can scale it.
+	busRefusalBound = 5 * time.Minute
 )
 
 // Config is the adapter's contract with its pod: everything here arrives as
@@ -323,6 +334,14 @@ type Config struct {
 	// (lib.TaskConsumerStem), which the callout grants instead of the pod's.
 	// Empty for every other run.
 	TaskStem string
+
+	// BusKey is the key pair a profile worker presents at each of its bus
+	// connections, beside the pod's bus token: the public key and the
+	// server's nonce signed with it (lib.WorkerKeyNATSOption). The bus admits
+	// one key for each profile pod. Only the profile worker sets it, to a key
+	// pair it made at its start and holds in memory alone; nil for every other
+	// run, whose connections present no key.
+	BusKey nkeys.KeyPair
 
 	// ToolLines, when set, writes the per-tool log line for the task
 	// (toollog.go). A profile worker sets it for each task it runs; nil
@@ -726,6 +745,78 @@ type busConns struct {
 	c  *lib.Client
 	nc *nats.Conn
 	js jetstream.JetStream
+	// refused closes once the bus has gone on refusing the raw connection's
+	// reconnects for longer than busRefusalBound (refusalWatch). Nil, which
+	// never closes, for a connection that presents no key. Only the profile
+	// worker's loop reads it, on the pod's pair.
+	refused <-chan struct{}
+}
+
+// busRefused says whether err is the bus refusing a connect: the server's
+// Authorization Violation, which is also what a connect the auth callout
+// refuses gets.
+func busRefused(err error) bool {
+	return errors.Is(err, nats.ErrAuthorization)
+}
+
+// refusalWatch times how long the bus goes on refusing one raw connection's
+// reconnects. The time runs from the first refused reconnect after the
+// connection was last up. A reconnect that succeeds ends it. A reconnect that
+// fails another way, such as a dial that reaches no server, neither starts
+// nor ends it: a plain outage is never counted as a refusal, and server
+// addresses that no longer answer, tried between the refusals, do not hide
+// them. When the bus refuses a reconnect more than bound after that first
+// one, over closes.
+//
+// The methods take a nil receiver, the watch of a connection that presents no
+// key, and do nothing.
+type refusalWatch struct {
+	bound time.Duration
+	over  chan struct{}
+
+	mu sync.Mutex
+	// since is the first refused reconnect after the connection was last up,
+	// zero when there has been none.
+	since  time.Time
+	closed bool
+}
+
+func newRefusalWatch(bound time.Duration) *refusalWatch {
+	return &refusalWatch{bound: bound, over: make(chan struct{})}
+}
+
+// reconnectFailed records one failed reconnect, at now.
+func (r *refusalWatch) reconnectFailed(err error, now time.Time) {
+	if r == nil || !busRefused(err) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.since.IsZero():
+		r.since = now
+	case now.Sub(r.since) > r.bound && !r.closed:
+		r.closed = true
+		close(r.over)
+	}
+}
+
+// reconnected records a reconnect that succeeded.
+func (r *refusalWatch) reconnected() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.since = time.Time{}
+}
+
+// refused is busConns.refused for this watch.
+func (r *refusalWatch) refused() <-chan struct{} {
+	if r == nil {
+		return nil
+	}
+	return r.over
 }
 
 // rawConnTestOptions go on the raw connection after its own. Only tests set
@@ -798,6 +889,23 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 			// measured on the install, not inferred.
 			nats.CustomInboxPrefix("_INBOX."+cfg.NATSUser))
 	}
+	// refusal times the bus's refusals of the raw connection's reconnects,
+	// for a connection that presents a key; nil, which records nothing,
+	// without one.
+	var refusal *refusalWatch
+	if cfg.BusKey != nil {
+		// A profile worker's key, beside the credential above: the library
+		// client and the raw connection, of the pod's pair and of a task's
+		// pair, each present the public key and sign the server's nonce at
+		// each connect and reconnect. No other pod gets the option: a client
+		// with it can't connect to a server that sends no nonce.
+		keyOpt, err := lib.WorkerKeyNATSOption(cfg.BusKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		natsOpts = append(natsOpts, keyOpt)
+		refusal = newRefusalWatch(busRefusalBound)
+	}
 	c, err := lib.Connect(ctx, cfg.NATSURL, lib.WithLogger(log), lib.WithNATSOptions(natsOpts...))
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect (lib): %w", err)
@@ -829,7 +937,9 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 		// connection rebuilds itself after such a close (lib.Client's
 		// rebuild); this one keeps trying instead. A pod the bus keeps
 		// refusing while it is up is the gateway's idle reap's to remove, as
-		// any idle pod is.
+		// any idle pod is. A profile worker that presents a key ends itself
+		// instead, once the refusals have lasted longer than busRefusalBound
+		// (refusal, below).
 		nats.IgnoreAuthErrorAbort(),
 		// The library connection logs its own drops; these say the same for
 		// this one, which carries the session's JetStream work.
@@ -839,6 +949,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 			}
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
+			refusal.reconnected()
 			log.Info("the bus connection is back", "conn", "raw", "url", nc.ConnectedUrlRedacted())
 		}),
 		// A close that isn't the pod's own ends the task watcher
@@ -852,6 +963,13 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 			}
 		}),
 	)
+	if refusal != nil {
+		// Each reconnect that fails, with the error it failed with. Only a
+		// connection that presents a key has the handler.
+		rawOpts = append(rawOpts, nats.ReconnectErrHandler(func(_ *nats.Conn, err error) {
+			refusal.reconnectFailed(err, time.Now())
+		}))
+	}
 	rawOpts = append(rawOpts, rawConnTestOptions...)
 	nc, err := nats.Connect(cfg.NATSURL, append(rawOpts, lib.TLSOptions()...)...)
 	if err != nil {
@@ -864,7 +982,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 		c.Close()
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
-	return &busConns{c: c, nc: nc, js: js}, func() {
+	return &busConns{c: c, nc: nc, js: js, refused: refusal.refused()}, func() {
 		closing.Store(true)
 		nc.Close()
 		c.Close()

@@ -3,9 +3,12 @@ package controller
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -76,5 +79,58 @@ func TestAProfileWithoutAHarnessTypeRendersAsBefore(t *testing.T) {
 	}
 	if string(got) != string(want) {
 		t.Errorf("the profile worker render changed for a profile with no harness type; rerun with -update-profile-worker-golden only if that is intended")
+	}
+}
+
+// TestProfileWorkerPodSpec_HasOneContainerAndNoSharedProcessNamespace: a
+// profile worker's pod runs the worker container and no other, in the warm
+// pool and in the Job template, for every profile the golden renders, with
+// the persona and tools as image volumes or staged by init containers, and
+// with kubectl routed through kube-proxy. No init container keeps running
+// beside the worker (restartPolicy: Always), and the pod shares no process
+// namespace. The bus admits one key for each profile pod, the key of the
+// pod's worker container (a2a/authcallout/workerkey.go). A profile pod
+// therefore runs the worker container alone.
+func TestProfileWorkerPodSpec_HasOneContainerAndNoSharedProcessNamespace(t *testing.T) {
+	agent := a2aTestAgent()
+	for _, c := range profileWorkerGoldenCases {
+		for _, imageVolumes := range []bool{true, false} {
+			var mutate []func(*agentv1alpha1.AgentProfile)
+			if c.Mutate != nil {
+				mutate = append(mutate, c.Mutate)
+			}
+			p := testAgentProfile(agent.Namespace, "auditor", mutate...)
+			unattended := unattendedProfile(agent, "auditor")
+			if c.Mutate != nil {
+				c.Mutate(&unattended)
+			}
+			specs := map[string]corev1.PodSpec{
+				"the warm pool":               buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), imageVolumes).Spec.Template.Spec,
+				"the Job template":            buildProfileJobTemplateAt(agent, &p, "read", imageVolumes, "").Spec,
+				"the unattended Job template": buildProfileJobTemplate(agent, &unattended, imageVolumes, "a-public-key").Spec,
+			}
+			routed := buildProfileJobTemplateAt(agent, &p, "read", imageVolumes, "").Spec
+			withProfileWorkerKubeProxy(&routed, agent, true)
+			specs["the Job template routed through kube-proxy"] = routed
+
+			for name, spec := range specs {
+				where := fmt.Sprintf("%s of the %q profile (image volumes: %v)", name, c.Name, imageVolumes)
+				if len(spec.Containers) != 1 || spec.Containers[0].Name != "worker" {
+					names := make([]string, 0, len(spec.Containers))
+					for _, container := range spec.Containers {
+						names = append(names, container.Name)
+					}
+					t.Errorf("%s has the containers %v, want the worker container alone", where, names)
+				}
+				for _, init := range spec.InitContainers {
+					if init.RestartPolicy != nil && *init.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+						t.Errorf("%s has the init container %q with restartPolicy: Always, which runs beside the worker", where, init.Name)
+					}
+				}
+				if spec.ShareProcessNamespace != nil && *spec.ShareProcessNamespace {
+					t.Errorf("%s sets shareProcessNamespace: true", where)
+				}
+			}
+		}
 	}
 }

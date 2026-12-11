@@ -135,6 +135,8 @@ func TestEveryA2ABindingNamesOnlyTheServiceAccountItsWorkloadRunsAs(t *testing.T
 	}{
 		{"buildA2ACalloutClusterRoleBinding", buildA2ACalloutClusterRoleBinding(agent).Subjects, callout},
 		{"buildA2ACalloutRoleBinding", buildA2ACalloutRoleBinding(agent).Subjects, callout},
+		// In the profile namespace, naming the ServiceAccount in the agent's.
+		{"buildA2ACalloutWorkerKeyRoleBinding", buildA2ACalloutWorkerKeyRoleBinding(agent).Subjects, callout},
 		{"buildA2AGatewayRoleBinding", buildA2AGatewayRoleBinding(agent).Subjects, gateway},
 		{"buildA2ADispatcherConfigRoleBinding", buildA2ADispatcherConfigRoleBinding(agent).Subjects, dispatcher},
 		// In the profile namespace, naming the ServiceAccount in the agent's.

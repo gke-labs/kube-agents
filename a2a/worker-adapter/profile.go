@@ -54,6 +54,20 @@ const (
 // renewal that the first flush did not send (flushFinalRenewal).
 const finalRenewalRetryPause = 250 * time.Millisecond
 
+// firstConnectWait and firstConnectPause bound the first bus connect of a
+// worker that presents a key (Config.BusKey, firstConnect): while the bus
+// does not admit it, the worker connects again after each pause, and starts
+// no new try once the wait is over.
+const (
+	firstConnectWait  = 30 * time.Second
+	firstConnectPause = time.Second
+)
+
+// errBusRefusedTooLong ends a worker that presents a key once the bus has
+// gone on refusing the reconnects of its pod connection for longer than
+// busRefusalBound.
+var errBusRefusedTooLong = errors.New("the bus has gone on refusing this worker's connection for longer than the bound; ending, so that a pool worker's next container makes a new key")
+
 // ProfileRestartAfterTask reads EnvProfileRestartAfterTask through getenv:
 // whether the worker ends after each task that reached its start
 // (ProfileWorkerConfig.RestartAfterTask). Only the value the operator renders
@@ -207,7 +221,9 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 		kubeProxy.taskEndHook = pw.kubeProxyTaskEndHook
 		defer func() { _ = kubeProxy.Close() }()
 	}
-	b, closeBus, err := dialBus(ctx, cfg)
+	// A worker that presents a key connects again, within firstConnectWait,
+	// while the bus does not admit its first connect (firstConnect).
+	b, closeBus, err := firstConnect(ctx, cfg, dialBus, firstConnectWait, firstConnectPause)
 	if err != nil {
 		return err
 	}
@@ -259,6 +275,42 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 	w.ready.Store(true)
 	cfg.Logger.Info("profile worker listening", "profile", cfg.Profile, "tier", pw.Tier, "pod", cfg.PodName, "oneShot", pw.OneShot, "restartAfterTask", pw.RestartAfterTask)
 	return w.loop(ctx)
+}
+
+// busDialer opens a pod's two bus connections, as dialBus does.
+type busDialer func(ctx context.Context, cfg Config) (*busConns, func(), error)
+
+// firstConnect opens the pod's bus connections with dial. For a worker that
+// presents a key (Config.BusKey) it connects again, pause apart, while the
+// connect fails in one of the two ways a new container's first connect can
+// (retriesFirstConnect), and starts no new try once wait is over: the last
+// error then ends the worker, as any first connect that fails does. Each
+// other error, and each error of a worker with no key, returns at once.
+func firstConnect(ctx context.Context, cfg Config, dial busDialer, wait, pause time.Duration) (*busConns, func(), error) {
+	b, closeBus, err := dial(ctx, cfg)
+	if cfg.BusKey == nil {
+		return b, closeBus, err
+	}
+	start := time.Now()
+	for err != nil && retriesFirstConnect(err) && time.Since(start)+pause <= wait {
+		cfg.Logger.Warn("the bus did not admit the worker's first connect; connecting again after a pause", "pod", cfg.PodName, "pause", pause.String(), "err", err)
+		select {
+		case <-ctx.Done():
+			return nil, nil, err
+		case <-time.After(pause):
+		}
+		b, closeBus, err = dial(ctx, cfg)
+	}
+	return b, closeBus, err
+}
+
+// retriesFirstConnect says whether a first connect that failed with err is
+// tried again. The bus refused it: the bus admits a key only from a worker
+// container that the pod status shows as running, and a new container's
+// connect can come before that status. Or the server sent no nonce to sign:
+// during an upgrade a bus server can still run a configuration without one.
+func retriesFirstConnect(err error) bool {
+	return busRefused(err) || errors.Is(err, nats.ErrNkeysNotSupported)
 }
 
 type profileWorker struct {
@@ -423,6 +475,21 @@ func (w *profileWorker) loop(ctx context.Context) error {
 				release()
 			}
 			return nil
+
+		case <-w.b.refused:
+			// Only for a worker that presents a key: the bus has gone on
+			// refusing the pod connection's reconnects for longer than
+			// busRefusalBound. The worker ends with an error. For a pool
+			// worker the kubelet starts a new container, whose worker makes a
+			// new key; a Job worker (restartPolicy: Never) is not started
+			// again. A held task ends with the process, with no terminal
+			// record and no final renewal from here: its renewals go on the
+			// same connection, so none reached the dispatcher in that time,
+			// and the dispatcher ends the task when its lease runs out.
+			if cur != nil {
+				release()
+			}
+			return errBusRefusedTooLong
 
 		case <-acceptTimer:
 			log.Warn("no confirm or abandon within the accept window; dropping the task", "task", cur.offer.TaskID)
@@ -1118,7 +1185,11 @@ func (w *profileWorker) serveReadiness(addr string, ln net.Listener) (func(), er
 	// file again on every dial, so a rotated token is picked up without a
 	// restart; a static user and password is what a restart would dial with
 	// too. A worker refused for good therefore stays alive but not Ready,
-	// and takes no offers; the kubelet does not restart it.
+	// and takes no offers; the kubelet does not restart it. A worker that
+	// presents a key (Config.BusKey) is the exception: it ends itself once
+	// the refusals have lasted longer than busRefusalBound (loop). The
+	// kubelet then starts a new container for a pool worker; a Job worker is
+	// not started again.
 	mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
 		if w.b.nc.IsClosed() {
 			http.Error(rw, "the bus connection is closed", http.StatusServiceUnavailable)

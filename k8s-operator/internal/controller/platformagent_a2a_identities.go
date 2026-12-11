@@ -256,6 +256,9 @@ const (
 	a2aAccountConsole = "CONSOLE"
 	a2aAccountApp     = "APP"
 	a2aAccountSys     = "SYS"
+	// a2aAccountNonce holds the one nkey user and nothing else: no identity
+	// lands in it and no workload holds its user's seed (renderA2ANATSConf).
+	a2aAccountNonce = "NONCE"
 )
 
 // a2aKVCompactUser is the session-state compact's bus principal

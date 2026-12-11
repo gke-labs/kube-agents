@@ -42,6 +42,7 @@ func TestEveryGrantTheOperatorRendersIsHeldByItsOwnRole(t *testing.T) {
 		{"leader", buildPlatformLeaderRole(agent).Rules, false},
 		{"gateway", buildA2AGatewayRole(agent).Rules, false},
 		{"callout", buildA2ACalloutRole(agent, authMapShards).Rules, false},
+		{"callout worker key (profile namespace)", buildA2ACalloutWorkerKeyRole(agent).Rules, false},
 		{"scope publisher", buildScopePublisherRole(agent).Rules, false},
 		{"dispatcher config", buildA2ADispatcherConfigRole(agent).Rules, false},
 		{"dispatcher pods", buildA2ADispatcherPodsRole(agent).Rules, false},

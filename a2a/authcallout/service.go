@@ -169,6 +169,11 @@ type Config struct {
 	// TaskCredentialMaxLifetime is treated the same way.
 	TaskCredentialMaxLifetimeInvalid error
 
+	// WorkerKeys is the setting of the worker key check for every
+	// connection of a profile pod (workerkey.go). The binary always sets
+	// it. The tests of the other narrowings pass nil.
+	WorkerKeys *WorkerKeys
+
 	// Now is injectable for tests.
 	Now func() time.Time
 }
@@ -237,6 +242,11 @@ type Service struct {
 	// harness, which lifts the server's own two-second ceilings, can lift
 	// this one with them.
 	decisionBudget time.Duration
+
+	// workerKeys is Config.WorkerKeys, and workerKeyMargin its margin,
+	// defaulted.
+	workerKeys      *WorkerKeys
+	workerKeyMargin time.Duration
 }
 
 // NewService builds the callout.
@@ -299,6 +309,19 @@ func NewService(store *Store, validator *TokenValidator, cfg Config, log *slog.L
 	}
 	if svc.grantTTL <= 0 {
 		svc.grantTTL = defaultGrantTTL
+	}
+	if cfg.WorkerKeys != nil {
+		if cfg.WorkerKeys.Client == nil || cfg.WorkerKeys.Peers == nil {
+			return nil, fmt.Errorf("the worker key check needs a client and the callout's peers")
+		}
+		if cfg.WorkerKeys.Margin < 0 {
+			return nil, fmt.Errorf("the worker key margin %s is negative", cfg.WorkerKeys.Margin)
+		}
+		svc.workerKeys = cfg.WorkerKeys
+		svc.workerKeyMargin = cfg.WorkerKeys.Margin
+		if svc.workerKeyMargin == 0 {
+			svc.workerKeyMargin = DefaultWorkerKeyMargin
+		}
 	}
 	// Three explicit cases. An unusable setting refuses task credentials and
 	// nothing else; it is not a reason to take the callout down, which would
@@ -657,6 +680,13 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 			}
 			if att.PodUID == "" {
 				return decision{}, fmt.Errorf("%s narrows on its profile's pod, but the token attests no pod UID", att.ServiceAccount)
+			}
+			// The pod's one key, on the pod connection and the task
+			// connection alike: one check for every connection of the pod.
+			if s.workerKeys != nil {
+				if err := s.admitWorkerKey(ctx, req, att); err != nil {
+					return decision{}, fmt.Errorf("%s narrows on its profile's pod %q, but the connection's key was refused: %w", att.ServiceAccount, att.PodName, err)
+				}
 			}
 			if taskToken == "" {
 				// The pod connection: hand-off, lease, inbox and topics,

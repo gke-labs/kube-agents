@@ -3265,6 +3265,7 @@ apiVersion: v1
 data:
   issuer-public: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
   issuer-seed: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+  nonce-user-public: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
   xkey-public: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
   xkey-seed: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
 kind: Secret
@@ -3819,6 +3820,12 @@ rules:
       - get
       - list
       - watch
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - list
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -3885,6 +3892,7 @@ spec:
         app.kubernetes.io/managed-by: platformagent-controller
         app.kubernetes.io/name: platform-agent
         app.kubernetes.io/part-of: a2a-next
+        kubeagents.x-k8s.io/a2a-callout-worker-key: v1
         kubeagents.x-k8s.io/a2a-component: callout
     spec:
       automountServiceAccountToken: true
@@ -3905,6 +3913,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: A2A_CALLOUT_PEER_SELECTOR
+              value: app=platformagent-a2a-callout
             - name: A2A_AUTHMAP_NAME
               value: platformagent-a2a-authmap
             - name: A2A_AUTHMAP_SHARDS
@@ -4207,6 +4221,21 @@ stringData:
               publish { allow = [ "$SYS._INBOX.>" ] }
             }
           }
+        ]
+      }
+      # NONCE: one nkey user, so that the server sends a nonce to each client.
+      #
+      # A server puts a nonce in its INFO only when its config has an nkey user.
+      # A profile worker signs that nonce with the one key of its pod, and the
+      # auth callout checks the signature and admits one key for each profile pod.
+      #
+      # No client connects as this user, because the operator stored its public
+      # key and dropped its seed. The account has no export, no import and no
+      # JetStream, and the user is not in auth_users below, so a connection that
+      # names this key is decided by the callout, as every other is.
+      NONCE {
+        users [
+          { nkey: <GENERATED:platformagent-a2a-callout-keys/nonce-user-public> }
         ]
       }
       # TRUSTED: control-plane writers (gateway, provision, verifier, operator,

@@ -276,6 +276,25 @@ The operator's ClusterRole lets it create, update, patch and delete ClusterRoles
 
 It doesn't limit what a role grants (the escalation check does) or which ServiceAccount a binding names. The operator holds no write access to admission policies, so it can't change this one. The source is [`k8s-operator/config/admission/operator-rbac-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/operator-rbac-policy.yaml). The chart installs it on Kubernetes 1.30 and later with `admissionPolicy.enabled`, and the manual install path applies it by hand ([INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md)).
 
+### The profile worker's bus key and the admission policy on its record
+
+A profile worker presents a key at each connection to the A2A bus, beside its pod's bus token. The worker makes the key pair in memory when its container starts, and it signs the bus's nonce with the key at each connect. The auth callout admits one key for each profile pod. It records the key of the pod's worker container at that container's first connect, and it refuses a connection of the pod that presents another key or none, or that comes from an address that is not the pod's. A new worker container makes a new key, and the callout then changes the record.
+
+Two conditions follow for an install. The bus must see a worker pod's own address, so a cluster that masquerades or proxies the traffic between pods gets no profile worker. And a callout replica sets or changes a key only for a worker container that started after every pod of the callout carried this release's label and ran the replica's own image. A pod object in the phase `Failed` or `Succeeded` counts, so delete such a pod of an earlier version; the callout's log names it.
+
+During a rollout of the callout, a new worker container gets no key and ends after 30 seconds, and its next container gets one. A worker that the bus goes on refusing for 5 minutes ends. A pool worker then starts again, and a Job worker's task fails.
+
+The record is a `Lease` named `a2a-worker-key-<pod UID>` in the profile namespace, owned by the pod, so it goes when the pod does. For this check the callout's own ServiceAccount, `<agent>-a2a-callout` in the install's namespace, holds `list` on pods in its own namespace. RBAC can't narrow a list to the callout's own pods, so the right covers every pod of the install namespace. A Role in the profile namespace gives it `get` on pods and `get`, `create` and `update` on leases.
+
+Another `ValidatingAdmissionPolicy`, `kube-agents-a2a-worker-key-lease`, holds each write of a Lease in a profile namespace to that callout:
+
+- A create or an update passes only for the callout's ServiceAccount of the install that owns the profile namespace.
+- A delete passes for the callout's ServiceAccount of the install that owns the profile namespace. The policy also lets the cluster's own controllers remove a record with its pod or its namespace.
+
+The source is [`k8s-operator/config/admission/a2a-worker-key-lease-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/a2a-worker-key-lease-policy.yaml). The chart installs it on Kubernetes 1.30 and later with `admissionPolicy.enabled`, and the manual install path applies it by hand. It holds every Lease of a namespace with the two labels of a profile namespace, `app.kubernetes.io/component: profiles` and `app.kubernetes.io/part-of: kube-agents`, which both install paths set.
+
+Don't delete a profile pod with `--cascade=orphan`: the policy refuses the garbage collector's update of the pod's key record, and the pod waits. A controller manager that presents one identity for all its controllers is refused the delete too.
+
 ### The operator controller is a separate identity
 
 Everything above describes the _agent_. The controller-manager that reconciles `PlatformAgent` CRs runs under its own KSA: `kubeagents-controller` on a kustomize install, `<release>-operator-sa` on a Helm install. Its permissions are the `+kubebuilder:rbac` markers in the controller. `make manifests` renders them into [`k8s-operator/config/rbac/role.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/rbac/role.yaml) as two objects, which the chart copies: a ClusterRole, and a Role (`kubeagents-manager-role` under kustomize, `<release>-operator-namespaced-role` under Helm) bound in the install namespace and in the profile namespace (`<install namespace>-profiles`). Each marker carries the reason its rule exists; this section gives the same reasons in prose.

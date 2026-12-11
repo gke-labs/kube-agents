@@ -33,6 +33,7 @@ type renderedRole struct {
 func everyRenderedRole(agent *agentv1alpha1.PlatformAgent) []renderedRole {
 	return []renderedRole{
 		{"buildA2ACalloutRole", buildA2ACalloutRole(agent, 1).Rules},
+		{"buildA2ACalloutWorkerKeyRole", buildA2ACalloutWorkerKeyRole(agent).Rules},
 		{"buildA2AGatewayRole", buildA2AGatewayRole(agent).Rules},
 		{"buildA2ADispatcherConfigRole", buildA2ADispatcherConfigRole(agent).Rules},
 		{"buildA2ADispatcherPodsRole", buildA2ADispatcherPodsRole(agent).Rules},

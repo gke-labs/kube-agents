@@ -27,8 +27,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -237,6 +240,41 @@ const (
 	// server drops the field at admission silently, and the floor is what
 	// rules that case out.
 	a2aCalloutSpreadMatchLabelKey = "pod-template-hash"
+
+	// a2aCalloutWorkerKeyLabel and a2aCalloutWorkerKeyLabelValue are on the
+	// callout's pod template: a pod that carries the pair runs the worker key
+	// check, which admits one key for each profile pod. A replica lists the
+	// callout's pods and sets or changes a worker's key only while each of
+	// them carries the pair (a2a/authcallout/calloutpeers.go,
+	// CalloutWorkerKeyLabel). The pair is not in the Deployment's selector,
+	// which is immutable; a test in each module pins the two strings.
+	a2aCalloutWorkerKeyLabel      = "kubeagents.x-k8s.io/a2a-callout-worker-key"
+	a2aCalloutWorkerKeyLabelValue = "v1"
+
+	// a2aCalloutPodNameEnvVar carries the replica's own pod name, from the
+	// downward API, and a2aCalloutPeerSelectorEnvVar the label selector of
+	// the callout's own pods, the Deployment's selector as text. The worker
+	// key check lists the pods of that selector and finds itself among them
+	// by that name. The callout refuses to start without either, so they and
+	// the image that reads them ship together.
+	a2aCalloutPodNameEnvVar      = "POD_NAME"
+	a2aCalloutPodNameFieldPath   = "metadata.name"
+	a2aCalloutPeerSelectorEnvVar = "A2A_CALLOUT_PEER_SELECTOR"
+
+	// a2aCalloutComponent is the component label of the callout's objects,
+	// and the mark of its Role and binding in the profile namespace, which
+	// carry no owner reference (agentLabelsMarkComponent).
+	a2aCalloutComponent = "callout"
+
+	// The API group and the verbs of the worker key Role's rules
+	// (buildA2ACalloutWorkerKeyRole).
+	a2aCalloutLeaseAPIGroup = "coordination.k8s.io"
+	a2aCalloutLeaseResource = "leases"
+	a2aCalloutPodResource   = "pods"
+	a2aCalloutVerbGet       = "get"
+	a2aCalloutVerbList      = "list"
+	a2aCalloutVerbCreate    = "create"
+	a2aCalloutVerbUpdate    = "update"
 )
 
 func a2aCalloutImage() string {
@@ -677,6 +715,12 @@ func buildA2ACalloutClusterRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbac
 // applied before this Role is, and the callout's watch of it is forbidden until
 // the Role lands moments later; the informer retries, and the callout serves
 // its previous map meanwhile.
+//
+// The second rule is `list` on pods, for the worker key check: a replica lists
+// the callout's own pods by the Deployment's selector, to see that each of
+// them runs the check (a2aCalloutPeerSelectorEnvVar). RBAC can't limit a list
+// to a label selector, so the rule covers every pod in the agent's namespace.
+// It is `list` alone: no get, no watch, no logs, no exec and no write.
 func buildA2ACalloutRole(agent *agentv1alpha1.PlatformAgent, authMapShards int) *rbacv1.Role {
 	return &rbacv1.Role{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"},
@@ -686,6 +730,10 @@ func buildA2ACalloutRole(agent *agentv1alpha1.PlatformAgent, authMapShards int) 
 			Resources:     []string{"configmaps"},
 			ResourceNames: a2aAuthMapShardNames(agent, authMapShards),
 			Verbs:         []string{"get", "list", "watch"},
+		}, {
+			APIGroups: []string{""},
+			Resources: []string{a2aCalloutPodResource},
+			Verbs:     []string{a2aCalloutVerbList},
 		}},
 	}
 }
@@ -694,6 +742,56 @@ func buildA2ACalloutRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role
 	return &rbacv1.RoleBinding{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "RoleBinding"},
 		ObjectMeta: metav1.ObjectMeta{Name: a2aCalloutName(agent), Namespace: agent.Namespace, Labels: a2aLabels(agent, "callout")},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: a2aCalloutName(agent)},
+		Subjects: []rbacv1.Subject{{
+			Kind:      "ServiceAccount",
+			Name:      a2aCalloutName(agent),
+			Namespace: agent.Namespace,
+		}},
+	}
+}
+
+// buildA2ACalloutWorkerKeyRole is what the worker key check reads and writes
+// in the profile namespace, where the profile worker pods run: `get` on pods,
+// for the worker's pod (its UID, its addresses and the start of its worker
+// container), and `get`, `create` and `update` on leases, for the one key
+// record of each pod. The record's name carries the pod's UID, which is known
+// only at runtime, so resourceNames can't narrow either rule. No list, watch
+// or delete: a record goes with its pod, which owns it.
+//
+// It lives in the profile namespace and so carries no owner reference (they
+// can't cross namespaces); the agent's labels mark it as this agent's, as on
+// the dispatcher's pod-read Role. Its name is the callout's, as the Role in
+// the agent's namespace: the operator's RBAC admission policy admits a Role
+// under an agent's component suffix, and a binding to the Role of its own
+// name.
+//
+// Where the admission policy kube-agents-a2a-worker-key-lease
+// (config/admission/a2a-worker-key-lease-policy.yaml) is installed, it holds
+// each write of a lease in a profile namespace to the callout of that
+// namespace's install.
+func buildA2ACalloutWorkerKeyRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
+	return &rbacv1.Role{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"},
+		ObjectMeta: metav1.ObjectMeta{Name: a2aCalloutName(agent), Namespace: profileNamespaceName(agent), Labels: a2aLabels(agent, a2aCalloutComponent)},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{""},
+			Resources: []string{a2aCalloutPodResource},
+			Verbs:     []string{a2aCalloutVerbGet},
+		}, {
+			APIGroups: []string{a2aCalloutLeaseAPIGroup},
+			Resources: []string{a2aCalloutLeaseResource},
+			Verbs:     []string{a2aCalloutVerbGet, a2aCalloutVerbCreate, a2aCalloutVerbUpdate},
+		}},
+	}
+}
+
+// buildA2ACalloutWorkerKeyRoleBinding binds that Role to the callout's
+// ServiceAccount, which lives in the agent's namespace.
+func buildA2ACalloutWorkerKeyRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbacv1.RoleBinding {
+	return &rbacv1.RoleBinding{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "RoleBinding"},
+		ObjectMeta: metav1.ObjectMeta{Name: a2aCalloutName(agent), Namespace: profileNamespaceName(agent), Labels: a2aLabels(agent, a2aCalloutComponent)},
 		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: a2aCalloutName(agent)},
 		Subjects: []rbacv1.Subject{{
 			Kind:      "ServiceAccount",
@@ -717,6 +815,12 @@ func a2aCalloutPodSelector(agent *agentv1alpha1.PlatformAgent) map[string]string
 	return map[string]string{"app": a2aCalloutName(agent)}
 }
 
+// a2aCalloutPeerSelector is a2aCalloutPodSelector as the text of a label
+// selector (app=<name>): what a callout replica lists its own pods by.
+func a2aCalloutPeerSelector(agent *agentv1alpha1.PlatformAgent) string {
+	return labels.SelectorFromSet(a2aCalloutPodSelector(agent)).String()
+}
+
 // buildA2ACalloutDeployment renders the service. taskSigningPublic is the
 // task-signing public key (ensureA2ATaskSigningKeySecret), rendered as a value:
 // the callout gets the public half and never a reference to the Secret holding
@@ -731,6 +835,9 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 	for k, v := range selector {
 		podLabels[k] = v
 	}
+	// On the pod template alone: the selector above is immutable, and a
+	// replica reads the pair on each callout pod.
+	podLabels[a2aCalloutWorkerKeyLabel] = a2aCalloutWorkerKeyLabelValue
 
 	dep := &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
@@ -817,6 +924,13 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 							{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
 								FieldPath: "metadata.namespace",
 							}}},
+							// The worker key check's two settings: this
+							// replica's pod, and the selector of the callout's
+							// own pods, which is the Deployment's.
+							{Name: a2aCalloutPodNameEnvVar, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
+								FieldPath: a2aCalloutPodNameFieldPath,
+							}}},
+							{Name: a2aCalloutPeerSelectorEnvVar, Value: a2aCalloutPeerSelector(agent)},
 							{Name: a2aCalloutAuthMapNameEnvVar, Value: a2aAuthMapName(agent)},
 							{Name: a2aCalloutAuthMapShardsEnvVar, Value: strconv.Itoa(authMapShards)},
 							{Name: "A2A_AUTHMAP_KEY", Value: a2aAuthMapKey},
@@ -1057,6 +1171,47 @@ func (r *PlatformAgentReconciler) reconcileA2ACallout(ctx context.Context, agent
 	// applyManaged decodes the server's response into the object it applied,
 	// so this is the Generation the callout has after this pass's write.
 	return callout.Generation, nil
+}
+
+// reconcileA2ACalloutWorkerKeyRBAC applies the callout's worker key Role and
+// binding in the profile namespace once it is there with the chart's markers
+// (profileNamespaceReady). The caller applies them ahead of the callout
+// itself. A failure is the profile namespace's, returned for the caller to
+// join with the rest. Until the pair lands, the callout can read no worker
+// pod there and refuses each profile worker's connection, which the worker
+// tries again.
+func (r *PlatformAgentReconciler) reconcileA2ACalloutWorkerKeyRBAC(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profileNamespaceReady bool) error {
+	if !profileNamespaceReady {
+		return nil
+	}
+	for _, obj := range []client.Object{buildA2ACalloutWorkerKeyRole(agent), buildA2ACalloutWorkerKeyRoleBinding(agent)} {
+		if err := r.applyManaged(ctx, agent, obj); err != nil {
+			return fmt.Errorf("the auth callout's worker-key %T: %w", obj, err)
+		}
+	}
+	return nil
+}
+
+// deleteA2ACalloutWorkerKeyRBAC removes the callout's worker key Role and
+// binding from the profile namespace, if they carry this agent's labels. Read
+// uncached: Role is a kind this controller doesn't watch.
+func (r *PlatformAgentReconciler) deleteA2ACalloutWorkerKeyRBAC(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	key := types.NamespacedName{Namespace: profileNamespaceName(agent), Name: a2aCalloutName(agent)}
+	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}} {
+		if err := r.a2aReader().Get(ctx, key, obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("the auth callout's worker-key %T: %w", obj, err)
+		}
+		if !agentLabelsMarkComponent(obj, agent, a2aCalloutComponent) {
+			continue
+		}
+		if err := client.IgnoreNotFound(r.Delete(ctx, obj)); err != nil {
+			return fmt.Errorf("deleting the auth callout's worker-key %T: %w", obj, err)
+		}
+	}
+	return nil
 }
 
 // buildA2ASessionServiceAccount is the identity every spawned session pod runs

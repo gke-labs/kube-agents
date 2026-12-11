@@ -314,6 +314,9 @@ The worker pod:
 
 The bus:
 
+- Each connection of a worker pod presents the pod's one key. The worker process makes the
+  key pair in memory at its start, and the bus admits a connection of the pod only with that
+  key ([`spec-nats-deployment.md`](spec-nats-deployment.md), the part on authentication).
 - A worker pod's own connection to the bus holds no grant on a task subject since #8846, the
   last change of #3889: no publish on a task's events, no subscription to a task's input
   subject and no consumer on `TASKS`. It holds the hand-off and the lease renewal of its own

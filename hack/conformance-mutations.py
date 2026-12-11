@@ -6135,6 +6135,70 @@ Mutation(
         "holds the publish with no task credential",
     ),
     Mutation(
+        "A3-profile-pod-key-check-removed",
+        "a2a/authcallout/service.go",
+        ("\t\t\tif s.workerKeys != nil {\n"
+         "\t\t\t\tif err := s.admitWorkerKey(ctx, req, att); err != nil {\n"
+         '\t\t\t\t\treturn decision{}, fmt.Errorf("%s narrows on its profile\'s pod %q, but the connection\'s key was refused: %w", att.ServiceAccount, att.PodName, err)\n'
+         "\t\t\t\t}\n"
+         "\t\t\t}\n",
+         ""),
+        "test_A3_each_connection_of_a_profile_pod_passes_the_pods_key_check",
+        "take the worker key check out of Service.authorize. The row then "
+        "finds no call of the check",
+    ),
+    Mutation(
+        "A3-profile-pod-key-check-error-not-read",
+        "a2a/authcallout/service.go",
+        ("\t\t\t\tif err := s.admitWorkerKey(ctx, req, att); err != nil {\n"
+         '\t\t\t\t\treturn decision{}, fmt.Errorf("%s narrows on its profile\'s pod %q, but the connection\'s key was refused: %w", att.ServiceAccount, att.PodName, err)\n'
+         "\t\t\t\t}\n",
+         "\t\t\t\t_ = s.admitWorkerKey(ctx, req, att)\n"),
+        "test_A3_each_connection_of_a_profile_pod_passes_the_pods_key_check",
+        "run the worker key check in Service.authorize and drop its error, as "
+        "a check that only records would. The check's error is then not the "
+        "decision",
+    ),
+    Mutation(
+        "A3-profile-pod-key-check-on-the-pod-connection-only",
+        "a2a/authcallout/service.go",
+        ("\t\t\tif s.workerKeys != nil {\n"
+         "\t\t\t\tif err := s.admitWorkerKey(ctx, req, att); err != nil {\n"
+         '\t\t\t\t\treturn decision{}, fmt.Errorf("%s narrows on its profile\'s pod %q, but the connection\'s key was refused: %w", att.ServiceAccount, att.PodName, err)\n'
+         "\t\t\t\t}\n"
+         "\t\t\t}\n"
+         '\t\t\tif taskToken == "" {\n',
+         '\t\t\tif taskToken == "" {\n'
+         "\t\t\t\tif s.workerKeys != nil {\n"
+         "\t\t\t\t\tif err := s.admitWorkerKey(ctx, req, att); err != nil {\n"
+         '\t\t\t\t\t\treturn decision{}, fmt.Errorf("%s narrows on its profile\'s pod %q, but the connection\'s key was refused: %w", att.ServiceAccount, att.PodName, err)\n'
+         "\t\t\t\t\t}\n"
+         "\t\t\t\t}\n"),
+        "test_A3_each_connection_of_a_profile_pod_passes_the_pods_key_check",
+        "move the worker key check of Service.authorize into the branch of "
+        "the pod connection. The check then comes after the two kinds of "
+        "connection divide",
+    ),
+    Mutation(
+        "A3-profile-pod-key-check-setting-not-taken-by-the-service",
+        "a2a/authcallout/service.go",
+        ("\t\tsvc.workerKeys = cfg.WorkerKeys\n", ""),
+        "test_A3_each_connection_of_a_profile_pod_passes_the_pods_key_check",
+        "build the service with the worker key setting checked and not kept, "
+        "as a refactor of NewService that drops one assignment would. "
+        "The service then does not hold the setting of its config",
+    ),
+    Mutation(
+        "A3-callout-command-gives-the-key-check-under-a-switch",
+        "a2a/cmd/authcallout/main.go",
+        ("\t\tWorkerKeys: &authcallout.WorkerKeys{Client: workerKeyClient, Peers: peers},\n",
+         "\t\tWorkerKeys: workerKeysFromEnv(workerKeyClient, peers),\n"),
+        "test_A3_each_connection_of_a_profile_pod_passes_the_pods_key_check",
+        "give the callout's service its worker key check through a function "
+        "that reads the environment, as a switch for the check would. The "
+        "command then gives the check under a condition",
+    ),
+    Mutation(
         "A3-session-gains-publish-on-anothers-in-subject",
         "a2a/authcallout/session.go",
         ('\tg.Publish = append(g.Publish, inbox)\n\treturn g, nil\n}',

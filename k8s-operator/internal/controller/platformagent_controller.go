@@ -2192,6 +2192,11 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		if err := r.deleteCredentialBrokerProfilePodRead(ctx, agent); err != nil {
 			r.profileNamespaceFailure(ctx, agent, "delete the credential broker's pod-read Role on deletion", err)
 		}
+		// The auth callout's worker-key Role and binding there, for the same
+		// reason.
+		if err := r.deleteA2ACalloutWorkerKeyRBAC(ctx, agent); err != nil {
+			r.profileNamespaceFailure(ctx, agent, "delete the auth callout's worker-key Role on deletion", err)
+		}
 		// And kube-proxy's, with its CA bundle copy.
 		if err := r.deleteKubeProxyProfileNamespace(ctx, agent, true); err != nil {
 			r.profileNamespaceFailure(ctx, agent, "delete kube-proxy's pod-read Role or CA bundle copy on deletion", err)

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 
 	"github.com/nats-io/nkeys"
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +53,13 @@ import (
 //
 // The server holds only the public halves, in nats.conf. It never sees a seed.
 //
+// The Secret holds one more value, which is not a keypair: the public key of
+// the server config's one nkey user (a2aCalloutNonceUserPubKey). A server with
+// an nkey user sends a nonce to each client, and the callout admits a profile
+// worker's connection on that nonce signed with the one key of the worker's
+// pod. The user's seed is dropped when the key is made, so the Secret, the
+// server and every workload hold the public key at most.
+//
 // What custody this actually has, measured against a live install rather than
 // asserted (2026-09-09): one consumer, and no ServiceAccount in the namespace
 // except the operator's own can read a Secret there — not the gateway, not the
@@ -79,7 +87,18 @@ const (
 	// a2aCalloutXKeyPubKey is the curve public key (X...) that goes into
 	// nats.conf as auth_callout.xkey.
 	a2aCalloutXKeyPubKey = "xkey-public"
+
+	// a2aCalloutNonceUserPubKey is the public user key (U...) of the one
+	// nkey user in nats.conf (the a2aAccountNonce account). The Secret holds
+	// no seed for it: readA2ANonceUserPublic says why this value, unlike the
+	// two public halves above, is read back.
+	a2aCalloutNonceUserPubKey = "nonce-user-public"
 )
+
+// a2aNonceUserPublicRe is the exact shape of a public user nkey: the U
+// prefix and 55 more characters of unpadded base32. readA2ANonceUserPublic
+// checks the shape and then decodes the key.
+var a2aNonceUserPublicRe = regexp.MustCompile(`^U[A-Z2-7]{55}$`)
 
 // a2aCalloutKeysName is the Secret holding the callout's keypairs.
 func a2aCalloutKeysName(agent *agentv1alpha1.PlatformAgent) string {
@@ -93,6 +112,9 @@ type a2aCalloutKeys struct {
 	IssuerPublic string
 	XKeySeed     string
 	XKeyPublic   string
+	// NonceUserPublic is the public key of the server config's one nkey
+	// user. It has no seed field: nothing holds that seed.
+	NonceUserPublic string
 }
 
 // ensureA2ACalloutKeysSecret creates the keypairs once and then leaves them
@@ -111,6 +133,12 @@ type a2aCalloutKeys struct {
 // four values are two keypairs, and filling in a seed without its public half
 // would leave the server trusting a key nothing holds.
 //
+// The nonce user's public key is the one value written by itself. A Secret
+// from before that key existed holds two whole keypairs, and a new set would
+// be a new issuer, so only the missing value is added. It is made once and
+// read back after that: it is in nats.conf too, and a changed value is a
+// changed server config, which closes each client's connection.
+//
 // An existing Secret at the name that this PlatformAgent doesn't control is
 // refused rather than adopted or repaired, as ensureA2ADoorTokenSecret does.
 func (r *PlatformAgentReconciler) ensureA2ACalloutKeysSecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*a2aCalloutKeys, error) {
@@ -127,6 +155,23 @@ func (r *PlatformAgentReconciler) ensureA2ACalloutKeysSecret(ctx context.Context
 		}
 		keys, ok := readA2ACalloutKeys(existing)
 		if ok {
+			if keys.NonceUserPublic != "" {
+				return keys, nil
+			}
+			// The keypairs are whole and the nonce user's key is not there,
+			// or is not a public user key. Only that value is written. The
+			// Update carries the version the Secret was read at, so of two
+			// writers one is refused and reads the other's key on its next
+			// pass.
+			public, gerr := generateA2ANonceUserPublic()
+			if gerr != nil {
+				return nil, gerr
+			}
+			existing.Data[a2aCalloutNonceUserPubKey] = []byte(public)
+			if err := r.Update(ctx, existing); err != nil {
+				return nil, err
+			}
+			keys.NonceUserPublic = public
 			return keys, nil
 		}
 		// Incomplete or corrupt. Regenerate the whole set — see above on
@@ -221,11 +266,45 @@ func readA2ACalloutKeys(secret *corev1.Secret) (*a2aCalloutKeys, bool) {
 	}
 
 	return &a2aCalloutKeys{
-		IssuerSeed:   issuerSeed,
-		IssuerPublic: issuerPublic,
-		XKeySeed:     xkeySeed,
-		XKeyPublic:   xkeyPublic,
+		IssuerSeed:      issuerSeed,
+		IssuerPublic:    issuerPublic,
+		XKeySeed:        xkeySeed,
+		XKeyPublic:      xkeyPublic,
+		NonceUserPublic: readA2ANonceUserPublic(secret),
 	}, true
+}
+
+// readA2ANonceUserPublic returns the stored public key of the nonce user, or
+// "" when the Secret holds no value that is one.
+//
+// This value is read back, where the two public halves above are derived from
+// their seeds: it has no seed to derive it from, because nothing holds one. It
+// goes into nats.conf as they do. Only a value of the exact shape of a public
+// user key (a2aNonceUserPublicRe), which the nkeys library also decodes as
+// one, is taken. Each other value counts as missing, and
+// ensureA2ACalloutKeysSecret makes a new key in its place.
+func readA2ANonceUserPublic(secret *corev1.Secret) string {
+	public := string(secret.Data[a2aCalloutNonceUserPubKey])
+	if !a2aNonceUserPublicRe.MatchString(public) || !nkeys.IsValidPublicUserKey(public) {
+		return ""
+	}
+	return public
+}
+
+// generateA2ANonceUserPublic makes a user key pair and returns its public
+// key. The seed is wiped and never stored: the user exists so that the server
+// sends a nonce, and no client connects as it.
+func generateA2ANonceUserPublic() (string, error) {
+	user, err := nkeys.CreateUser()
+	if err != nil {
+		return "", fmt.Errorf("generating the nonce user's key: %w", err)
+	}
+	defer user.Wipe()
+	public, err := user.PublicKey()
+	if err != nil {
+		return "", fmt.Errorf("reading the nonce user's public key: %w", err)
+	}
+	return public, nil
 }
 
 func generateA2ACalloutKeys() (*a2aCalloutKeys, map[string][]byte, error) {
@@ -258,17 +337,24 @@ func generateA2ACalloutKeys() (*a2aCalloutKeys, map[string][]byte, error) {
 		return nil, nil, fmt.Errorf("reading the callout xkey public key: %w", err)
 	}
 
+	nonceUserPub, err := generateA2ANonceUserPublic()
+	if err != nil {
+		return nil, nil, err
+	}
+
 	keys := &a2aCalloutKeys{
-		IssuerSeed:   string(issuerSeed),
-		IssuerPublic: issuerPub,
-		XKeySeed:     string(xkeySeed),
-		XKeyPublic:   xkeyPub,
+		IssuerSeed:      string(issuerSeed),
+		IssuerPublic:    issuerPub,
+		XKeySeed:        string(xkeySeed),
+		XKeyPublic:      xkeyPub,
+		NonceUserPublic: nonceUserPub,
 	}
 	return keys, map[string][]byte{
-		a2aCalloutIssuerSeedKey: issuerSeed,
-		a2aCalloutIssuerPubKey:  []byte(issuerPub),
-		a2aCalloutXKeySeedKey:   xkeySeed,
-		a2aCalloutXKeyPubKey:    []byte(xkeyPub),
+		a2aCalloutIssuerSeedKey:   issuerSeed,
+		a2aCalloutIssuerPubKey:    []byte(issuerPub),
+		a2aCalloutXKeySeedKey:     xkeySeed,
+		a2aCalloutXKeyPubKey:      []byte(xkeyPub),
+		a2aCalloutNonceUserPubKey: []byte(nonceUserPub),
 	}, nil
 }
 

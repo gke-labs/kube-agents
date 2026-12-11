@@ -28,6 +28,8 @@
 #   - templates/teambinding-admission-policy.yaml is config/admission/teambinding-policy.yaml
 #     under the admission values gate, with the install's list of principals
 #     (admissionPolicy.teamBindingPrincipals) in place of the source's empty list.
+#   - templates/a2a-worker-key-lease-admission-policy.yaml is config/admission/a2a-worker-key-lease-policy.yaml,
+#     verbatim, under the admission values gate on Kubernetes >= 1.30.
 #   - templates/operator-webhooks.yaml is hand-maintained (the chart adds values gates and
 #     the cert-manager objects), so it is compared rather than rewritten:
 #     hack/check_chart_webhooks.py renders it and diffs the webhooks and Service
@@ -71,6 +73,10 @@ readonly TEAMBINDING_VAP_GATE='{{- if and .Values.admissionPolicy.enabled (semve
 # has in its place: the install's list, as a JSON list of strings in a quoted YAML scalar.
 readonly TEAMBINDING_PRINCIPALS_SRC='      expression: "[]"'
 readonly TEAMBINDING_PRINCIPALS_TPL='      expression: {{ .Values.admissionPolicy.teamBindingPrincipals | default list | toJson | quote }}'
+readonly WORKER_KEY_LEASE_VAP_SRC=k8s-operator/config/admission/a2a-worker-key-lease-policy.yaml
+readonly WORKER_KEY_LEASE_VAP_TPL=charts/kube-agents/templates/a2a-worker-key-lease-admission-policy.yaml
+# The first line of that copy: the TeamBinding policy's gate.
+readonly WORKER_KEY_LEASE_VAP_GATE=$TEAMBINDING_VAP_GATE
 readonly WEBHOOK_SRC_DIR=k8s-operator/config/webhook
 readonly WEBHOOK_TPL=charts/kube-agents/templates/operator-webhooks.yaml
 readonly WEBHOOK_CHECK=hack/check_chart_webhooks.py
@@ -313,6 +319,26 @@ if $check; then
   rm -f "$tmp"
 else
   mv "$tmp" "$TEAMBINDING_VAP_TPL"
+fi
+
+# The worker key Lease policy: the TeamBinding policy's gate. Verbatim: the policy has no
+# release-scoped value to substitute.
+[[ -f "$WORKER_KEY_LEASE_VAP_SRC" ]] || fail "admission policy source missing: $WORKER_KEY_LEASE_VAP_SRC"
+tmp=$(mktemp)
+{
+  echo "$WORKER_KEY_LEASE_VAP_GATE"
+  echo "# GENERATED from $WORKER_KEY_LEASE_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29'
+  echo '# cluster, where ValidatingAdmissionPolicy is not v1 yet, installable.'
+  cat "$WORKER_KEY_LEASE_VAP_SRC"
+  echo '{{- end }}'
+} >"$tmp"
+
+if $check; then
+  diff -u "$WORKER_KEY_LEASE_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $WORKER_KEY_LEASE_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$WORKER_KEY_LEASE_VAP_TPL"
 fi
 
 # The gateway's pod policy: the same shape, under the helper rather than an inline gate,

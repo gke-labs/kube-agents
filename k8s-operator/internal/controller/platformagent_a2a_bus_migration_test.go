@@ -1765,6 +1765,7 @@ func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 	agent := a2aTestAgent()
 	roles := map[string][]rbacv1.PolicyRule{
 		"buildA2ACalloutRole":                  buildA2ACalloutRole(agent, 1).Rules,
+		"buildA2ACalloutWorkerKeyRole":         buildA2ACalloutWorkerKeyRole(agent).Rules,
 		"buildA2ADispatcherConfigRole":         buildA2ADispatcherConfigRole(agent).Rules,
 		"buildA2ADispatcherPodsRole":           buildA2ADispatcherPodsRole(agent).Rules,
 		"buildA2AGatewayRole":                  buildA2AGatewayRole(agent).Rules,

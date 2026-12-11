@@ -175,6 +175,8 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		buildA2ACalloutClusterRoleBinding(agent),
 		buildA2ACalloutRole(agent, 1),
 		buildA2ACalloutRoleBinding(agent),
+		buildA2ACalloutWorkerKeyRole(agent),
+		buildA2ACalloutWorkerKeyRoleBinding(agent),
 		buildA2AGatewayRole(agent),
 		buildA2AGatewayRoleBinding(agent),
 		buildA2ADispatcherConfigRole(agent),

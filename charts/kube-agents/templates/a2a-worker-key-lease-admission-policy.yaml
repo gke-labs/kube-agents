@@ -1,0 +1,110 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/a2a-worker-key-lease-policy.yaml — do not edit by hand; run `make chart-sync`.
+# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29
+# cluster, where ValidatingAdmissionPolicy is not v1 yet, installable.
+# Admission control on who writes a Lease in a profile namespace: one ValidatingAdmissionPolicy and
+# its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/a2a-worker-key-lease-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. It is not in config/default's kustomization, like the
+# other policies under config/admission.
+#
+# WHY. The A2A auth callout admits a connection of a profile worker pod only with the one key
+# recorded for that pod. The record is a Lease in the profile namespace, named after the pod's UID
+# and owned by the pod (a2a/authcallout/workerkey.go). This policy holds each write of a Lease in
+# a profile namespace to the callout, so only the callout writes a worker's key record.
+#
+# WHAT IT CHECKS, for a Lease in a profile namespace, whoever the requester is. The callout has
+# its own ServiceAccount, `<agent>-a2a-callout` in the install's namespace.
+#
+#   1. A CREATE or an UPDATE passes only for the callout's ServiceAccount of the install that owns
+#      the profile namespace.
+#   2. A DELETE passes for the callout's ServiceAccount of the install that owns the profile
+#      namespace, for the garbage collector (a record is owned by its pod and goes when the pod
+#      does) and for the namespace controller (so that a delete of the profile namespace still
+#      ends).
+#
+# Every other requester is refused: a person, another workload, a callout of another install, and
+# the operator's own ServiceAccount, which writes no Lease in a profile namespace.
+#
+# WHERE IT APPLIES, AND WHAT AN OPERATOR MUST KNOW:
+#
+#   - The chart renders it on Kubernetes 1.30 and later with `admissionPolicy.enabled=true`. The
+#     manual install path applies this file by hand.
+#   - The binding applies to a namespace with the two labels
+#     `app.kubernetes.io/component: profiles` and `app.kubernetes.io/part-of: kube-agents`. Both
+#     install paths set both labels on a profile namespace. Keep both labels on it. The policy
+#     applies to no other namespace.
+#   - It decides by the requester alone, for every Lease in the namespace. The operator renders no
+#     other Role with a Lease write there.
+#   - It names the two controllers by their ServiceAccounts, as a controller manager that runs with
+#     ServiceAccount credentials presents them. A controller manager that presents one identity for
+#     all its controllers is refused, so a record stays after its pod is gone and a delete of the
+#     namespace waits.
+#   - An UPDATE by the garbage collector is refused with the rest. A pod deleted with
+#     `--cascade=orphan` waits for the garbage collector to remove the owner reference from its
+#     record, which this policy refuses; delete a profile pod without that option.
+#   - It applies to CREATE, UPDATE and DELETE.
+#
+# a2a_worker_key_lease_policy_envtest_test.go runs this file in a real API server.
+#
+# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-a2a-worker-key-lease
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["coordination.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["leases"]
+  variables:
+    # The requester is the callout's ServiceAccount of the install that owns the profile namespace.
+    - name: isTheCalloutOfThisProfileNamespace
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.split(':').size() == 4 &&
+        request.userInfo.username.split(':')[3].endsWith('-a2a-callout') &&
+        request.namespace == request.userInfo.username.split(':')[2] + '-profiles'
+    # The two controllers that remove a Lease with its owner or with its namespace.
+    - name: isTheGarbageCollectorOrTheNamespaceController
+      expression: >-
+        request.userInfo.username in [
+          'system:serviceaccount:kube-system:generic-garbage-collector',
+          'system:serviceaccount:kube-system:namespace-controller']
+  validations:
+    - expression: >-
+        request.operation == 'DELETE' || variables.isTheCalloutOfThisProfileNamespace
+      message: "only the A2A auth callout of this profile namespace's install may create or update a Lease in it"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'DELETE' || variables.isTheCalloutOfThisProfileNamespace ||
+        variables.isTheGarbageCollectorOrTheNamespaceController
+      message: "only the A2A auth callout of this profile namespace's install, the garbage collector and the namespace controller may delete a Lease in it"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-a2a-worker-key-lease
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-a2a-worker-key-lease
+  validationActions: ["Deny"]
+  # Profile namespaces only, by the two labels that both install paths set on one. A Lease in
+  # every other namespace, the leader election ones included, is not matched.
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        app.kubernetes.io/component: profiles
+        app.kubernetes.io/part-of: kube-agents
+{{- end }}

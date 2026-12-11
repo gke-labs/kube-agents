@@ -49,6 +49,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nats-io/nkeys"
+
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
@@ -66,6 +68,11 @@ const (
 	// defaultKillGraceSeconds is how long a SIGTERMed harness has to flush
 	// before the adapter stops waiting for it.
 	defaultKillGraceSeconds = 10
+
+	// profileBusKeyLogMessage and profileBusKeyLogField are the one log line
+	// of a profile worker's bus key (withProfileBusKey): its public half.
+	profileBusKeyLogMessage = "the worker made the key it presents to the bus"
+	profileBusKeyLogField   = "publicKey"
 
 	// defaultWorkdir is the pod's scratch emptyDir. A local run falls back to
 	// the current directory, which is why this is a default and not a require.
@@ -311,6 +318,19 @@ func run() int {
 				PodTokenFile: os.Getenv(workeradapter.EnvCredentialProxyTokenFile),
 			},
 		}
+		// The worker's bus key: one key pair for this process, which each of
+		// its bus connections presents and signs the server's nonce with
+		// (Config.BusKey). It is made here, after configFromEnv made the
+		// process non-dumpable and before the worker connects, and it lives
+		// in this process's memory only: no file and no environment entry
+		// holds it. Only the public key is logged.
+		var busKeyPublic string
+		cfg, busKeyPublic, err = withProfileBusKey(cfg)
+		if err != nil {
+			log.Error("profile worker failed", "err", err)
+			return 1
+		}
+		log.Info(profileBusKeyLogMessage, profileBusKeyLogField, busKeyPublic)
 		if err := workeradapter.RunProfileWorker(ctx, cfg, pw); err != nil {
 			log.Error("profile worker failed", "err", err)
 			return 1
@@ -408,6 +428,22 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	cfg.TurnCredentialFile = ""
 	cfg.ActiveSkillFile = ""
 	return cfg
+}
+
+// withProfileBusKey returns cfg with a new bus key (Config.BusKey), and the
+// key's public half for the log. Each call makes a new user key pair: a
+// worker process has one key, and a new process a new one.
+func withProfileBusKey(cfg workeradapter.Config) (workeradapter.Config, string, error) {
+	busKey, err := nkeys.CreateUser()
+	if err != nil {
+		return cfg, "", fmt.Errorf("make the worker's bus key: %w", err)
+	}
+	public, err := busKey.PublicKey()
+	if err != nil {
+		return cfg, "", fmt.Errorf("read the worker's public bus key: %w", err)
+	}
+	cfg.BusKey = busKey
+	return cfg, public, nil
 }
 
 // profileDelegates reports a profile worker whose AgentProfile sets
