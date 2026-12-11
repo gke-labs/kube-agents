@@ -577,7 +577,8 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 					}
 					if strings.TrimSpace(card.Summary) != "" {
 						prRefs = mergePullRequestRefs(prRefs, extractPullRequestRefs(card.Summary)...)
-						if newestKanbanDiag == "" {
+						cardBlocked, cardFailed := classifyKanbanStatus(strings.ToLower(card.Status))
+						if newestKanbanDiag == "" && !cardBlocked && !cardFailed {
 							newestKanbanDiag = strings.TrimSpace(card.Summary)
 						}
 					}
@@ -588,10 +589,13 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 			continue
 		}
 		prRefs = mergePullRequestRefs(prRefs, extractPullRequestRefs(*latest[i].Content)...)
-		if !sawKanban && postKanbanAssistant == "" {
-			postKanbanAssistant = strings.TrimSpace(*latest[i].Content)
+		trimmedReply := strings.TrimSpace(*latest[i].Content)
+		isNoiseReply := strings.EqualFold(trimmedReply, "[SILENT]") ||
+			strings.HasPrefix(trimmedReply, prLifecyclePrefix)
+		if !sawKanban && postKanbanAssistant == "" && !isNoiseReply {
+			postKanbanAssistant = trimmedReply
 		}
-		if out.Replies == 0 {
+		if out.Latest == "" && !isNoiseReply {
 			out.Latest = summaryLine(*latest[i].Content)
 		}
 		out.Replies++
@@ -876,9 +880,15 @@ func (s *server) derivePipelineAndTrace(
 
 	var running *pendingTask
 	nowSec := float64(time.Now().Unix())
+	lastBlocked, lastFailed := classifyKanbanStatus(lastTerminalStatus)
 	for _, id := range taskOrder {
 		if pt := tasks[id]; pt != nil && !pt.terminal {
 			if pt.since > 0 && nowSec-pt.since > staleActiveTaskAge.Seconds() {
+				continue
+			}
+			// A queued child PR card never runs once its parent diagnosis card
+			// ended blocked or failed; do not mask the failure as opening_pr.
+			if pt.isPR && (lastBlocked || lastFailed) {
 				continue
 			}
 			running = pt
