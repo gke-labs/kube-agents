@@ -373,6 +373,7 @@ AUDITS: dict[str, AuditSpec] = {
             "fluentbit-cpu-throttling-backpressure",
             "hostpath-mount-propagation",
             "pid-exhaustion",
+            "heavy-list-caller",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -1470,6 +1471,7 @@ CHECK_PHRASES = {
     "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
     "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
     "pid-exhaustion": "{object} starts processes on a pool with no pod PID limit",
+    "heavy-list-caller": "{object} lists a whole type across the cluster again and again",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
