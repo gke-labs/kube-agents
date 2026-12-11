@@ -1284,7 +1284,7 @@ func buildShellSandboxClientKeyVolumes() []corev1.Volume {
 // that has not provisioned a keypair is not broken.
 func buildShellSandboxClientKeyInitContainer(image string) corev1.Container {
 	return corev1.Container{
-		Name:            "sandbox-ssh-key",
+		Name:            shellSandboxClientKeyContainerName,
 		Image:           image,
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Command:         []string{"/bin/sh", "-c"},

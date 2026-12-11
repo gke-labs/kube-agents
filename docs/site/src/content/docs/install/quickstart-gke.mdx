@@ -287,6 +287,23 @@ kubectl get deployment kube-agents-controller-manager -n kubeagents-system -o js
 
 On a hand-driven Terraform apply, set `extra_helm_values` in `terraform.tfvars` instead; on a bare Helm install, set `operator.extraEnv` in your values file.
 
+### Hiding IP addresses from the model provider
+
+The gateway redacts credentials and e-mail addresses (other than service-account principals) in every request it sends the model provider, by default. IP addresses are left alone, because an address the model can't read is one the agent can't act on. With no IP action set, an install that sets `LITELLM_REDACTION_ENABLED=true` explicitly keeps IP pseudonymisation as before; only the default, the value left empty, leaves IPs alone. An explicit IP action always wins. To hide them too, set an IP action in `install.env` and re-run `upgrade.sh`:
+
+```bash
+# pseudonym: each address becomes a stable [ip:<12 hex>] token. mask: each becomes [REDACTED_IP].
+LITELLM_REDACTION_IP_ACTION=pseudonym
+# Optional: networks the model must still see, comma- or space-separated.
+LITELLM_REDACTION_IP_ALLOW_CIDRS=10.0.0.0/8
+```
+
+On a first install, pass `--litellm-redaction-ip-action=pseudonym` (or `mask`) and `--litellm-redaction-ip-allow-cidrs=...` instead. With Helm or the Terraform example, the same settings are `litellm.redaction.ip.action` and `litellm.redaction.ip.allowCidrs`, or the `litellm_redaction` variable's `ip_action` and `allow_cidrs`.
+
+The setting reaches three places: requests to the provider, the files the agent writes to its volume, and the gateway's trace log if it's on. Pseudonyms are salted from `SESSION_KV_SALT` in the credentials Secret, which the installer generates. Keep it set so the tokens match across gateway replicas. [Redaction at the gateway](/kube-agents/concepts/inference-gateway/#redaction-at-the-gateway) has the full rules, and what a pseudonymised address costs the agent.
+
+`LITELLM_REDACTION_ENABLED=false` turns request redaction off altogether. An install made before redaction was on by default recorded that line in `install.env`, so it stays off, and `upgrade.sh` says so once. To turn it on with the defaults above, empty both `LITELLM_REDACTION_ENABLED` and `LITELLM_REDACTION_IP_ACTION`.
+
 ## Upgrade
 
 Run the `upgrade.sh` published for the release you are moving to; it carries that version, so the run names no tag. See [Upgrade](/kube-agents/install/upgrade/) for the modes, the previews, and what a run refuses.
