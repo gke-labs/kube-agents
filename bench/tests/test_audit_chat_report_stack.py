@@ -43,6 +43,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import yaml
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _STACK = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "audit-chat-report"
 _ARM = _STACK / "arm.py"
@@ -62,6 +64,15 @@ _AGENT_HOME = "/opt/data"
 _MOVED = ".bench-moved"
 _MAIN_TF = _STACK / "main.tf"
 _VARIABLES_TF = _STACK / "variables.tf"
+# The per-case plant the ai-security scheduled case turns on: prebuilt/ai-model-defects'
+# workload, applied by this stack before the fire and removed by its destroy.
+_AI_MODEL_PLANT = "ai_model_defects"
+_AI_SECURITY_CASE = "fleet-audit-scheduled-ai-security-run-files-the-finding"
+_AI_MODEL_DEFECTS_VARIABLES_TF = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "ai-model-defects" / "variables.tf"
+_AI_MODEL_PLANT_NAMESPACE = "ai_model_defects_namespace"
+_AI_SECURITY_CANARY_VARIABLES_TF = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "ai-security-canary-run-now" / "variables.tf"
+# The workload name's prefix that survives the id's cut on every install.
+_WORKLOAD_PREFIX = "eval-vllm"
 _UNFINISHED_VARIABLE = "unfinished_run_is_a_result"
 _HEREDOC_RE = re.compile(r"command\s*=\s*<<-EOT\n(.*?)\n\s*EOT\n", re.S)
 _APPLY_BLOCK = 0
@@ -361,6 +372,50 @@ class CaseTest(unittest.TestCase):
                 self.assertRegex(case.read_text(encoding="utf-8"), rf"(?m)^\s+{_UNFINISHED_VARIABLE}: true$")
         self.assertIn(f'variable "{_UNFINISHED_VARIABLE}"', _VARIABLES_TF.read_text(encoding="utf-8"))
 
+    def test_every_variable_a_case_sets_is_one_the_stack_declares(self):
+        # devops-bench raises on a task variable the stack does not declare, at
+        # apply, after the lease: held here instead.
+        declared = set(re.findall(r'^variable "([^"]+)"', _VARIABLES_TF.read_text(encoding="utf-8"), re.M))
+        for case in _CASES:
+            with self.subTest(case=case.parent.name):
+                variables = yaml.safe_load(case.read_text(encoding="utf-8"))["infrastructure"].get("variables", {})
+                self.assertLessEqual(set(variables), declared)
+
+    def test_the_ai_model_plant_is_off_unless_a_case_turns_it_on(self):
+        # The plant writes the host cluster; every other case on the stack
+        # must leave it alone.
+        block = re.search(rf'variable "{_AI_MODEL_PLANT}" \{{(.*?)\n\}}', _VARIABLES_TF.read_text(encoding="utf-8"), re.S)
+        self.assertIsNotNone(block, f"the stack declares no {_AI_MODEL_PLANT}")
+        self.assertRegex(block.group(1), r"type\s*=\s*bool")
+        self.assertRegex(block.group(1), r"default\s*=\s*false")
+        on = {
+            case.parent.name
+            for case in _CASES
+            if yaml.safe_load(case.read_text(encoding="utf-8"))["infrastructure"].get("variables", {}).get(_AI_MODEL_PLANT)
+        }
+        self.assertEqual(on, {_AI_SECURITY_CASE})
+
+    def test_the_ai_security_case_reads_the_workload_the_plant_writes(self):
+        # The plant is ai-model-defects' workload, in the namespace the case
+        # names for it; the case's id fragment must name that namespace and the
+        # workload's default name, and the namespace must be the plant's own,
+        # apart from the requested case's and the canary's.
+        workload = re.search(
+            r'variable "workload_name" \{.*?default\s*=\s*"([^"]+)"', _AI_MODEL_DEFECTS_VARIABLES_TF.read_text(encoding="utf-8"), re.S
+        ).group(1)
+        task = yaml.safe_load((_REPO_ROOT / "bench" / "tasks" / _AI_SECURITY_CASE / "task.yaml").read_text(encoding="utf-8"))
+        namespace = task["infrastructure"]["variables"][_AI_MODEL_PLANT_NAMESPACE]
+        (objective,) = [e for e in task["verification_spec"] if e["check"]["type"] == "audit_report_stored"]
+        self.assertEqual(objective["check"]["finding"]["id_contains"][1], f".{namespace}.deployment-{workload[:len(_WORKLOAD_PREFIX)]}")
+        requested = yaml.safe_load((_REPO_ROOT / "bench" / "tasks" / "ai-security-planted-model-audit" / "task.yaml").read_text(encoding="utf-8"))
+        self.assertNotEqual(namespace, requested["infrastructure"]["variables"]["defect_namespace"])
+        canary = re.search(
+            r'variable "defect_namespace" \{.*?default\s*=\s*"([^"]+)"', _AI_SECURITY_CANARY_VARIABLES_TF.read_text(encoding="utf-8"), re.S
+        ).group(1)
+        self.assertNotEqual(namespace, canary)
+
+    def test_the_ai_model_plant_namespace_is_declared_with_the_plant(self):
+        self.assertIn(f'variable "{_AI_MODEL_PLANT_NAMESPACE}"', _VARIABLES_TF.read_text(encoding="utf-8"))
 
 class _ScriptCase(unittest.TestCase):
     """The stack's scripts, rendered as Terraform would and run against the stand-ins."""

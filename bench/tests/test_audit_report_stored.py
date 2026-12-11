@@ -1123,6 +1123,18 @@ SCHEDULED_RUN_CASES = {
         ["overrequest.acme-us-central1-a-seeded-a.seeded-cpu-cycle.deployment-cpu-burst",
          "probes-liveness.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration"],
     ),
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": (
+        "gce-compute-fleet-audit",
+        "gce-startup-script-status.acme._.computeinstance-us-central1-a-startup-fail-seeded",
+        ["gce-startup-script-status.acme._.snapshot-declared-orphan-snap-seeded",
+         "orphaned-snapshots.acme._.computeinstance-us-central1-a-startup-fail-seeded"],
+    ),
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": (
+        "ai-security-audit",
+        "model-credential-plaintext-env.acme-us-central1-platform-agent-host.eval-ai-sched.deployment-eval-vllm-serving",
+        ["model-credential-plaintext-env.acme-us-central1-platform-agent-host.seeded-debug.deployment-eval-vllm-serving",
+         "model-image-floating-tag.acme-us-central1-platform-agent-host.eval-ai-sched.deployment-eval-vllm-serving"],
+    ),
 }
 
 
