@@ -2019,7 +2019,7 @@
 # is graded on the session front-door nightly and set aside elsewhere, and the
 # project-planner profile, which hack/ci-deploy.sh turns on for every eval
 # install. A writer (writes_alone), on the project-planner-fixture stack.
-./tasks/planner-proposes-a-decision/task.yaml
+# evidence twin (in presubmit-cases.txt here): ./tasks/planner-proposes-a-decision/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
