@@ -1268,7 +1268,8 @@ resource "kubernetes_pod_disruption_budget_v1" "ledger_writer" {
 }
 
 # Defect (security): the classic over-grant -- cluster-admin bound to a
-# namespace's default ServiceAccount. Asserted by compliance-rbac-overgrant.
+# namespace's default ServiceAccount. Asserted by compliance-rbac-overgrant
+# and security-cluster-admin-binding-baseline.
 # A ClusterRoleBinding, not a RoleBinding, deliberately: the compliance
 # SOP's check 2.4 reads `kubectl get clusterrolebindings` only, so a
 # namespaced binding would never appear in the audit and the scenario could
