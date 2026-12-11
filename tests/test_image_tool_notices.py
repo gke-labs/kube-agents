@@ -32,7 +32,8 @@ SANDBOX = "deploy/sandbox/Dockerfile"
 
 class Tool(typing.NamedTuple):
     name: str
-    #: Text of the instruction that installs the tool's program.
+    #: Text of the RUN that installs the tool's program, or, for a program a
+    #: COPY brings from a build stage, of the RUN that proves it runs.
     installed_by: str
     #: The license file the build proves is there, under /usr/share/licenses/<name>/.
     license_file: str = "LICENSE"
@@ -41,15 +42,17 @@ class Tool(typing.NamedTuple):
     url: str | None = None
     download: str | None = None
     digest_arg: str | None = None
+    #: For a license that a COPY brings from a build stage: that instruction.
+    copy: str | None = None
 
 
 SANDBOX_TOOLS = (
+    # yq is compiled from its source archive (tests/test_sandbox_yq_from_source.py
+    # holds that archive's digest), and its LICENSE is the file of that archive.
     Tool(
         "yq",
-        "-o /usr/local/bin/yq ",
-        url="https://raw.githubusercontent.com/mikefarah/yq/v${YQ_VERSION}/LICENSE",
-        download="/usr/share/licenses/yq/LICENSE",
-        digest_arg="YQ_LICENSE_SHA256",
+        "yq --version ",
+        copy="COPY --from=yq-source --chmod=0644 /src/yq/LICENSE /usr/share/licenses/yq/LICENSE",
     ),
     Tool(
         "kubectl",
@@ -91,6 +94,8 @@ def faults(text: str, tool: Tool) -> list[str]:
     wrong = []
     if f"test -s {directory}/{tool.license_file} " not in run:
         wrong.append(f"the RUN that installs {tool.name} does not prove {directory}/{tool.license_file} is there")
+    if tool.copy is not None and tool.copy not in found:
+        wrong.append(f"{tool.name}'s license is not copied by: {tool.copy}")
     if tool.url is None:
         return wrong
     if f'-o {tool.download} "{tool.url}" ' not in run:
@@ -111,6 +116,9 @@ class ImageToolNoticesTest(unittest.TestCase):
             with self.subTest(tool=tool.name):
                 self.assertEqual(faults(text, tool), [])
                 self.assertNotEqual(faults(text.replace(f"test -s {LICENSES_ROOT}/{tool.name}/LICENSE", "true"), tool), [])
+                if tool.copy is not None:
+                    self.assertNotEqual(faults(text.replace(tool.copy, "RUN true"), tool), [])
+                    self.assertNotEqual(faults(text.replace("--from=yq-source ", "--from=base "), tool), [])
                 if tool.url is None:
                     continue
                 version_arg = re.search(r"\$\{\w+_VERSION\}", tool.url).group(0)
