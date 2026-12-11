@@ -1232,13 +1232,110 @@ func scrubProseSecrets(s string, sink secretSink) string {
 // value where it stands in s. A bare lower-case key used as a label in the
 // middle of a sentence ("rotate the token: run ...") keeps a value that is
 // one plain word.
+//
+// Text inside a JSON, Go or shell string holds its line breaks and tabs as
+// backslash escapes, and a key straight after one stands glued to the
+// escape's last byte. The text is read a second time with the escapes
+// written out (escapesWrittenOut), for those keys only: such a key then
+// opens a line or follows a blank, and its pair is read as it is with the
+// line break or the blank itself. What either read finds is redacted.
 func scrubInlineKVSecrets(s string, sink secretSink) string {
-	return scrubNormalized(s, sink, kvSecretSpans)
+	n, idx, code := normalizeMarkdownSpans(s)
+	var spans [][2]int
+	// A span that both reads report is tracked one time.
+	var tracked map[[2]int]bool
+	rec := func(lo, hi int, named bool) {
+		if hi <= lo {
+			return
+		}
+		if idx != nil {
+			lo, hi = idx[lo], idx[hi-1]+1
+		}
+		span := [2]int{lo, hi}
+		spans = append(spans, span)
+		if named && !tracked[span] {
+			if tracked == nil {
+				tracked = make(map[[2]int]bool)
+			}
+			tracked[span] = true
+			sink.emit(s[lo:hi])
+		}
+	}
+	kvSecretSpans(n, code, nil, rec)
+	if written, ok := escapesWrittenOut(n); ok {
+		afterEscape := func(at int) bool { return at > 0 && written[at-1] != n[at-1] }
+		kvSecretSpans(written, code, afterEscape, rec)
+	}
+	return redactSpans(s, mergeSpans(spans))
 }
 
+// escapesWrittenOut is s with each backslash escape of a line break, a
+// carriage return or a tab written out at the same length, so every byte
+// keeps its place: \n is a line break and a blank, \r a carriage return and
+// a blank, \t two blanks. Backslashes in front of the escape's own, as a
+// string escaped two times has them, are part of it and are blanks too. A
+// key after an escaped line break then opens a line. ok is false when s
+// holds no such escape. Any other backslash sequence is left as written.
+func escapesWrittenOut(s string) (written string, ok bool) {
+	if strings.IndexByte(s, '\\') < 0 {
+		return "", false
+	}
+	var out []byte
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			continue
+		}
+		last := i
+		for last+1 < len(s) && s[last+1] == '\\' {
+			last++
+		}
+		c, isEscape := escapeAt(s, last+1)
+		if !isEscape {
+			i = last
+			continue
+		}
+		if out == nil {
+			out = []byte(s)
+		}
+		out[i] = c
+		for j := i + 1; j <= last+1; j++ {
+			out[j] = ' '
+		}
+		i = last + 1
+	}
+	if out == nil {
+		return "", false
+	}
+	return string(out), true
+}
+
+// escapeAt reads the letter after a backslash at s[at]: the byte that
+// escapesWrittenOut writes for the escape, a blank for a tab, or ok false
+// when the letter makes no escape that it writes out.
+func escapeAt(s string, at int) (c byte, ok bool) {
+	if at >= len(s) {
+		return 0, false
+	}
+	switch s[at] {
+	case 'n':
+		return '\n', true
+	case 'r':
+		return '\r', true
+	case 't':
+		return ' ', true
+	}
+	return 0, false
+}
+
+// noSpan is the rec of a pair that kvSecretSpans reads and does not report.
+func noSpan(int, int, bool) {}
+
 // kvSecretSpans reports, through rec, the span of each value
-// scrubInlineKVSecrets redacts in s.
-func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
+// scrubInlineKVSecrets redacts in s. With only, it reports a pair only where
+// only says so of the place its key (an opening quote included) starts; each
+// other pair is read and not reported, so the loop goes on as it does in a
+// read of the whole text.
+func kvSecretSpans(s string, code [][2]int, only func(at int) bool, rec func(lo, hi int, named bool)) {
 	pos := 0
 	var quotes lineQuotes
 	// A later pair of a run is read out of turn (below); after it the loop
@@ -1267,6 +1364,10 @@ func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
 		pos = matchEnd
 		if !inlineSecretKey(key) {
 			continue
+		}
+		rec := rec
+		if only != nil && !only(matchStart) {
+			rec = noSpan
 		}
 		rest := s[matchEnd:]
 		if rest == "" || rest[0] == '\r' || rest[0] == '\n' {
