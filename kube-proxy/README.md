@@ -216,7 +216,13 @@ above. It lets the map change without restarting the proxy. When it is set:
   is already one, with the same profile and tier. The operator renders the value, from the map it
   wrote, only on a proxy in rollout fallback. There a file edited in place of the operator's can
   take workers away but never add one or change one, and an unbind still takes effect on the
-  reload. Elsewhere the variable is unset and the proxy loads any valid map the file holds. The failure is logged and counted
+  reload. Elsewhere the variable is unset and the proxy loads any valid map the file holds.
+- A pinned replica that starts with a file narrower than its pin loads no map: it has none to
+  narrow, so it refuses the file. This happens when an unbind's Secret write lands mid-roll and a
+  pod of the old ReplicaSet starts after it, with the old pin. That replica answers every profile
+  worker with a 401, and admits none, until the roll replaces it with a pod that has the new pin.
+  Other callers are served as usual.
+- A refused file's failure is logged and counted
   in `kubeagents_kube_proxy_profile_gate_reload_failures_total`, once per distinct failure. A file
   that is missing or bad at startup leaves the gate on with no workers. The proxy never exits over
   the file.

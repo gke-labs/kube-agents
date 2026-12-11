@@ -464,6 +464,34 @@ func TestFileIdentitiesFollowAVolumeSymlinkSwap(t *testing.T) {
 // With a pin, only a file with that SHA-256 loads: one edited in place of the operator's is
 // a bad file, which keeps the map the gate runs with and is counted, and the operator's own
 // map loads when it is written back.
+// A pinned replica that starts on a file narrower than its pin loads no map: it has none
+// to narrow, so the file is refused and every worker is refused until a pod with the new pin
+// replaces it (#8512). The pin is rendered only in rollout fallback, where each map change
+// rolls the proxy, so the window is a pod of the old ReplicaSet started mid-roll. Nothing is
+// admitted that the operator's map doesn't name.
+func TestAPinnedReplicaStartedOnANarrowedFileAdmitsNoWorker(t *testing.T) {
+	pinned := entryFor(testWorker, testSecondUser)
+	path := identityFile(t, entryFor(testWorker))
+	f := NewPinnedFileIdentities(path, generationOf(pinned), time.Hour, slog.New(slog.DiscardHandler))
+	for _, user := range []string{testWorker, testSecondUser} {
+		if _, worker, _ := f.Live().lookup(user); worker {
+			t.Errorf("%s is a worker on a replica that loaded no map", user)
+		}
+		if f.Callers().Has(user) {
+			t.Errorf("%s is a caller on a replica that loaded no map", user)
+		}
+	}
+	if gens, failures := gateMetrics(t, f); !slices.Equal(gens, []string{""}) || failures != 1 {
+		t.Errorf("metrics: generations %v failures %v, want no map loaded and 1", gens, failures)
+	}
+	// The pinned map, once the file holds it, loads as at any start.
+	writeIdentityFile(t, path, pinned)
+	f.check()
+	if _, worker, _ := f.Live().lookup(testSecondUser); !worker {
+		t.Error("the pinned map, written to the file, is not loaded")
+	}
+}
+
 func TestPinnedFileIdentitiesLoadOnlyThePinnedMap(t *testing.T) {
 	operators := entryFor(testWorker)
 	path := identityFile(t, operators)
