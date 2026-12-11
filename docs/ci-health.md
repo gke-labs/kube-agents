@@ -1423,6 +1423,29 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 `python3 scripts/eval_dashboard/understudies.py --data data.json [--store store.json] --out scorecard.json`
 (`--no-github` skips the issue read).
 
+## The Validated page
+
+`scripts/eval_dashboard/validated_capabilities_view.py` writes the dashboard's
+Validated page (`validated.html`) and its data
+(`validated-capabilities-view.json`) once a day: the first tick at least 20
+hours after the published view's `generated_at`. It covers the newest GA
+release the validated-capabilities lane has graded, not the newest release tag:
+releases ship daily and the lane runs weekly, so the newest tag usually has no
+build yet. The release and its commit come from the lane's newest
+`release-under-test.json`. The reader then copies that release's builds with
+`validated_capabilities_list.py fetch`, with `--not-before` set to the commit's
+time in the checkout. The page lists the validated case ids and, per suite
+case, the counts behind them: scored runs, passes in the first 10, fails,
+safety violations, partial passes and unscored runs. Those counts stay in the
+private dashboard bucket. Nothing public carries them, and the view holds no
+model, latency, token or cost field.
+
+The read runs as the archive reader and the write as the publisher. Each step
+is best-effort and bounded. A failed or hung read leaves the published page as
+it was and is retried on the next tick. Locally:
+`validated_capabilities_view.py fetch --out-dir DIR --repo-root .`, then
+`write --lane-dir DIR --release R --now TIME --json OUT --html OUT`.
+
 ## The weekly health email
 
 `scripts/eval_dashboard/weekly_email.py` renders a one-page summary of the
