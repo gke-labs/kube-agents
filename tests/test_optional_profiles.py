@@ -518,6 +518,13 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpersCluster.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
         )
 
+    def test_the_project_planner_profile_guards_repository_reads(self):
+        # Only true is guarded: an older CRD dropping false changes nothing.
+        self.assertRegex(
+            self.template,
+            r'\{\{- if \$pp\.repositoryReads \}\}\n\s*\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.projectPlanner.enabled" "field" "repositoryReads"\) \}\}\n\s*\{\{- end \}\}\n\s*repositoryReads: \{\{ \$pp\.repositoryReads \}\}',
+        )
+
     def test_the_helpers_profile_guards_scripts_only(self):
         # An older CRD would prune scriptsOnly and the profile would take
         # prompt tasks again, so the render fails there instead.
@@ -904,6 +911,94 @@ class HelmHelpersClusterProfileReuseValuesTest(unittest.TestCase):
                 nulls += ["--set", f"profiles.helpersCluster.{key}=null"]
         stripped = self._render("--set", "profiles.helpersCluster.enabled=true", *nulls)
         defaults = self._render("--set", "profiles.helpersCluster.enabled=true")
+        self.assertEqual(stripped, defaults)
+
+
+class HelmProjectPlannerProfileTest(unittest.TestCase):
+    """The project planner's AgentProfile (#8279): read-only answers about the
+    install's own history, with repository reads and no cluster."""
+
+    def _render(self, *extra: str) -> subprocess.CompletedProcess:
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+    def _profiles(self, stdout: str) -> list:
+        return [
+            doc
+            for doc in yaml.safe_load_all(stdout)
+            if doc and doc.get("kind") == "AgentProfile" and doc["metadata"]["name"] == "project-planner"
+        ]
+
+    def _profile(self, stdout: str) -> dict:
+        found = self._profiles(stdout)
+        self.assertEqual(len(found), 1, "expected exactly one AgentProfile/project-planner")
+        return found[0]
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_not_rendered_by_default(self):
+        self.assertEqual(self._profiles(self._render().stdout), [])
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_not_rendered_when_platform_agent_disabled(self):
+        proc = self._render("--set", "profiles.projectPlanner.enabled=true", "--set", "platformAgent.enabled=false")
+        self.assertEqual(self._profiles(proc.stdout), [])
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_enabled_renders_a_read_profile_with_repository_reads_and_no_cluster(self):
+        proc = self._render(
+            "--set", "profiles.projectPlanner.enabled=true",
+            "--set", "global.imageRegistry=us-docker.pkg.dev/my-proj/my-mirror",
+            "--set", "platformAgent.deployment.image.tag=v2026.12.07",
+        )
+        spec = self._profile(proc.stdout)["spec"]
+        self.assertEqual(spec["persona"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/persona-project-planner:v2026.12.07")
+        self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.07")
+        # The dispatcher mints the repository-read credential only for the read tier.
+        self.assertEqual(spec["allowedTiers"], ["read"])
+        self.assertIs(spec["repositoryReads"], True)
+        # Nothing that would aim it at a cluster or let it hand work on.
+        for absent in ("clusterRef", "yieldToPinned", "delegates", "parameters", "scripts", "scriptsOnly"):
+            self.assertNotIn(absent, spec)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_repository_reads_off_renders_false(self):
+        proc = self._render("--set", "profiles.projectPlanner.enabled=true", "--set", "profiles.projectPlanner.repositoryReads=false")
+        self.assertIs(self._profile(proc.stdout)["spec"]["repositoryReads"], False)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_a_custom_profile_cannot_take_its_name(self):
+        proc = subprocess.run(
+            ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+             "--set", "profiles.custom[0].name=project-planner",
+             "--set", "profiles.custom[0].description=x",
+             "--set", "profiles.custom[0].persona.image=registry.example/p:1"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('the name "project-planner" is reserved', proc.stderr)
+
+
+class HelmProjectPlannerProfileReuseValuesTest(unittest.TestCase):
+    """`helm upgrade --reuse-values` from a release before
+    profiles.projectPlanner carries only what the install sets, so the template
+    falls back to its own copy of the defaults, which must equal values.yaml's."""
+
+    def _render(self, *extra: str) -> dict:
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        found = [d for d in yaml.safe_load_all(out) if d and d.get("kind") == "AgentProfile" and d["metadata"]["name"] == "project-planner"]
+        self.assertEqual(len(found), 1)
+        return found[0]["spec"]
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_only_enabled_set_renders_the_same_spec_as_the_defaults(self):
+        values = yaml.safe_load((_CHART / "values.yaml").read_text(encoding="utf-8"))
+        nulls = []
+        for key in values["profiles"]["projectPlanner"]:
+            if key != "enabled":
+                nulls += ["--set", f"profiles.projectPlanner.{key}=null"]
+        stripped = self._render("--set", "profiles.projectPlanner.enabled=true", *nulls)
+        defaults = self._render("--set", "profiles.projectPlanner.enabled=true")
         self.assertEqual(stripped, defaults)
 
 

@@ -197,6 +197,7 @@ mcp_servers:
         - list_k8s_events
         - list_node_pools
         - list_operations
+        - run_preflight_check
 
 # Model-call deadlines for the gateway. This overrides the 600s stale bound in
 # deploy/shared/defaults/config.yaml, which this file is merged onto at image

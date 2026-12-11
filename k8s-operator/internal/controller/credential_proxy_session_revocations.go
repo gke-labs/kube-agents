@@ -49,6 +49,17 @@ const (
 	// process's principal and inbox prefix.
 	a2aSessionRevocationsUser = "session-revocations"
 
+	// a2aScheduleAskWildcard and a2aScheduleReplyWildcard are
+	// lib.ScheduleAskWildcard and lib.ScheduleReplyWildcard (cron epic #4685,
+	// piece 4): the broker asks the gateway to serve a schedule tool call on
+	// credential.schedule.ask.<calling pod>, and the gateway answers under
+	// credential.schedule.reply.>, a namespace the broker alone reads. A reply
+	// namespace rather than the broker's inbox, as the turn credential's
+	// answer has one: no principal names another's inbox. Outside a2a.*,
+	// beyond every a2a.> grant.
+	a2aScheduleAskWildcard   = "credential.schedule.ask.*"
+	a2aScheduleReplyWildcard = "credential.schedule.reply.>"
+
 	// credentialProxySessionRevocationsEnvVar tells start-services.sh to run
 	// the revocation process: "1" on a broker that verifies session
 	// credentials, absent everywhere else.
@@ -59,14 +70,23 @@ const (
 	credentialProxyNATSURLEnvVar = "NATS_URL" // #nosec G101 -- Environment variable name, not hardcoded credentials
 )
 
-// sessionRevocationsIdentity is the broker's revocation process as a bus
-// principal, keyed on the broker's own ServiceAccount (agentServiceAccountName,
-// the credential-proxy Deployment's). It subscribes to the session turn-end
-// subject and nothing else, and publishes nothing: the callout refuses an
-// entry with an empty publish list (an empty list is the server's spelling of
-// "unrestricted"), so the allow names the principal's own inbox, which nothing
-// subscribes to, and the deny of `>` takes even that away. Core NATS only: no
-// JetStream subject on either side.
+// sessionRevocationsIdentity is the broker's one bus identity, keyed on the
+// broker's own ServiceAccount (agentServiceAccountName, the credential-proxy
+// Deployment's). The callout allows one identity per ServiceAccount, so two
+// processes in the broker's container share it, each on a connection of its
+// own:
+//   - the revocation process (a2a session-revocations), which subscribes to
+//     the session turn-end subject;
+//   - the schedule relay (cron epic #4685, piece 4), which publishes a
+//     schedule tool call on credential.schedule.ask.<pod> and reads the
+//     gateway's answer under credential.schedule.reply.>.
+//
+// So it publishes exactly the schedule asks and its own inbox, which nothing
+// reads, and subscribes to exactly the turn-end subject and the schedule
+// answers. No other identity reads the answers, and it subscribes to no inbox,
+// so it waits on no reply in one. Core NATS
+// only: no JetStream subject on either side. The user name now understates
+// the identity; #9149 tracks renaming it.
 //
 // The ServiceAccount is also the exec tier's and the kube proxy's, which mount
 // no bus token (the exec tier drops the broker's), so only the broker pod
@@ -75,13 +95,23 @@ func sessionRevocationsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a
 	return a2aIdentity{
 		user:    a2aSessionRevocationsUser,
 		account: a2aAccountControl,
-		comment: "the broker's session-credential revocation process. Subscribes to the session " +
-			"turn-end subject alone and publishes nothing.",
+		comment: "the broker's one bus identity: its session-credential revocation process, which " +
+			"subscribes to the session turn-end subject, and its schedule relay, which asks the " +
+			"gateway on credential.schedule.ask.* and reads the answers under " +
+			"credential.schedule.reply.>. Renaming it is #9149.",
 		auth:           a2aAuthCallout,
 		serviceAccount: a2aServiceAccountName(ns, agentServiceAccountName(agent)),
-		publish:        []string{"_INBOX." + a2aSessionRevocationsUser + ".>"},
-		subscribe:      []string{a2aSessionTurnEndSubject},
-		denyPublish:    []string{">"},
+		publish: []string{
+			a2aScheduleAskWildcard,
+			// Its own inbox, the one every principal's publish list names
+			// (TestEveryNATSUserGrantIsEnumeratedAndStreamScoped, rule 4).
+			// Nothing reads it: the identity subscribes to no inbox.
+			"_INBOX.session-revocations.>",
+		},
+		subscribe: []string{
+			a2aSessionTurnEndSubject,
+			a2aScheduleReplyWildcard,
+		},
 	}
 }
 

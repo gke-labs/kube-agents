@@ -415,7 +415,8 @@ func (r *PlatformAgentReconciler) a2aCuratorObjects(agent *agentv1alpha1.Platfor
 const (
 	// a2aCuratorGitopsStateVolumeName mounts the project_repos list of the
 	// agent's gitops-state ConfigMap, where the curator learns which
-	// repositories it must never index (curator.go repoIsConfiguredProject).
+	// repositories it indexes into the project bank alone, never the shared
+	// one (curator.go configuredProjectEntry).
 	a2aCuratorGitopsStateVolumeName = "gitops-state"
 	// a2aCuratorGitopsStateMountPath is the curator's defaultPodStateDir.
 	a2aCuratorGitopsStateMountPath = "/etc/gitops"

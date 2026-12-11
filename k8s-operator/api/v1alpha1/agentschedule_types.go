@@ -366,8 +366,9 @@ type AgentScheduleRun struct {
 	// Reason is why the run's task ended, as the gateway names it: the
 	// bare token of the executor's terminal reason, for example
 	// deadline-exceeded, script-timeout or canceled-by-request, and never
-	// its detail. Empty when the run completed, when the task gave no token
-	// the gateway knows, and on a Lost run.
+	// its detail; or no-stored-report, a completed run whose schedule stores
+	// its report that stored none. Empty when the run succeeded, when the
+	// task gave no token the gateway knows, and on a Lost run.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{1,64}$`
 	// +optional
 	Reason string `json:"reason,omitempty"`

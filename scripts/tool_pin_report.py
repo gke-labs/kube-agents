@@ -2,8 +2,10 @@
 """Report a newer release of the tool pins of the image Dockerfiles, with a patch file.
 
 The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
-(`deploy/docker/Dockerfile`). Each has three `ARG` lines: a version and the
-sha256 of its download for amd64 and for arm64. For each tool, the report shows:
+(`deploy/docker/Dockerfile`). helm, tofu and gh have three `ARG` lines: a
+version and the sha256 of its download for amd64 and for arm64. yq has two: a
+version and the sha256 of its source archive, because the image build compiles
+yq from that source for each arch. For each tool, the report shows:
 
 - the pin;
 - the newest patch release on the line of the pin that can move now (`3.22.1`
@@ -25,7 +27,10 @@ Before a pin goes into the patch, the script downloads the release file of each
 arch, computes its sha256, and requires that sum in the checksum file that the
 release publishes. A checksum file has the same origin as its download, so this
 shows a broken download and not a bad release; the cooldown and the person who
-reads the patch are the defence against a bad release.
+reads the patch are the defence against a bad release. The source archive of
+yq has no published checksum file (GitHub makes the archive from the tag), so
+its sum is the sum of the download alone, from the address that the build
+reads.
 
 The release list of a tool is `<tool>.json` in `--releases-dir`: a JSON list
 with `tag_name`, `draft`, `prerelease` and `published_at` for each release, the
@@ -60,10 +65,13 @@ from pathlib import Path
 
 # How a release file of GitHub is addressed, as the `curl` lines of the Dockerfiles have it.
 GITHUB_DOWNLOAD_URL = "https://github.com/{repo}/releases/download/v{version}/{file}"
+# How the source archive of a release tag is addressed, as the `curl` line of the Dockerfile has it.
+GITHUB_SOURCE_URL = "https://github.com/{repo}/archive/refs/tags/v{version}.tar.gz"
 # The tools, in the order of the report. `repo` names the release list; `arg` is
-# the prefix of the three ARG names; `file` and `url` are the download of the
-# `curl` line of the Dockerfile; `checksums` is the checksum file that the
-# release publishes, at the same `url` form.
+# the prefix of the ARG names; `file` and `url` are the download of the `curl`
+# line of the Dockerfile; `checksums` is the checksum file that the release
+# publishes, at the same `url` form. A tool that the image build compiles has
+# `source` in place of those three: the address of its source archive.
 TOOLS = (
     {
         "name": "helm",
@@ -79,10 +87,7 @@ TOOLS = (
         "dockerfile": "deploy/sandbox/Dockerfile",
         "arg": "YQ",
         "repo": "mikefarah/yq",
-        "file": "yq_linux_{arch}",
-        "url": GITHUB_DOWNLOAD_URL,
-        # One line for each file, with one column for each kind of hash.
-        "checksums": "checksums",
+        "source": GITHUB_SOURCE_URL,
     },
     {
         "name": "tofu",
@@ -105,11 +110,15 @@ TOOLS = (
 )
 # The file of `--releases-dir` that holds the release list of a tool.
 RELEASES_FILE = "{tool}.json"
-# The arches that each tool has a sha256 pin for.
+# The arches that a tool with a download for each arch has a sha256 pin for.
 ARCHES = ("amd64", "arm64")
-# The three ARG names of a tool, from its prefix.
+# The key of a tool that holds the address of its source archive, and the key
+# of the one sum of such a tool where the other tools have one for each arch.
+SOURCE_KEY = "source"
+# The ARG names of a tool, from its prefix.
 VERSION_ARG = "{arg}_VERSION"
 SHA256_ARG = "{arg}_SHA256_{arch}"
+SOURCE_SHA256_ARG = "{arg}_SOURCE_SHA256"
 # One ARG line with a value. `{name}` is escaped before use.
 ARG_LINE = r"^ARG {name}=(.*)$"
 # The days that a release must be old before the report moves a pin to it: the
@@ -161,9 +170,16 @@ class PinFault(ValueError):
     """A Dockerfile does not hold the ARG lines of a tool as the script reads them."""
 
 
+def sum_keys(tool):
+    """The keys of the sums of a tool: each arch, or SOURCE_KEY alone for a tool with a source archive."""
+    return (SOURCE_KEY,) if SOURCE_KEY in tool else ARCHES
+
+
 def arg_names(tool):
-    """The ARG names of a tool: (the version, the sha256 of each arch in the order of ARCHES)."""
+    """The ARG names of a tool: (the version, the sha256 of each key of `sum_keys` in that order)."""
     version = VERSION_ARG.format(arg=tool["arg"])
+    if SOURCE_KEY in tool:
+        return version, [SOURCE_SHA256_ARG.format(arg=tool["arg"])]
     return version, [SHA256_ARG.format(arg=tool["arg"], arch=arch.upper()) for arch in ARCHES]
 
 
@@ -173,7 +189,7 @@ def _arg_line_re(name):
 
 def load_pins(texts):
     """The version pin of each tool, by name. `texts` holds the text of each Dockerfile by
-    path. Each of the three ARG lines of a tool must be in its Dockerfile one time."""
+    path. Each ARG line of a tool must be in its Dockerfile one time."""
     pins = {}
     for tool in TOOLS:
         version_arg, sha256_args = arg_names(tool)
@@ -277,7 +293,7 @@ def fetch_https(url, opener=None):
 
 def published_sums(text, file_name):
     """The sums of `file_name` in a checksum file: the other fields of the line that names it.
-    That is one sha256 (helm, tofu, gh) or one sum for each kind of hash (yq)."""
+    That is one sha256 (helm, tofu, gh) or one sum for each kind of hash (a file with more columns)."""
     for line in text.splitlines():
         fields = line.split()
         if file_name in fields:
@@ -287,9 +303,14 @@ def published_sums(text, file_name):
 
 def verified_sums(tool, version, fetch):
     """The sha256 of the download of each arch, computed here from the download and found in
-    the checksum file of the release. A download that fails or a sum that is not there raises."""
+    the checksum file of the release. A download that fails or a sum that is not there raises.
+    For a tool with a source archive it is the one sum of that archive, by SOURCE_KEY: no
+    checksum file names the archive, so the sum is that of the download alone."""
+    if SOURCE_KEY in tool:
+        archive = fetch(tool[SOURCE_KEY].format(repo=tool["repo"], version=version))
+        return {SOURCE_KEY: hashlib.sha256(archive).hexdigest()}
     sums = {}
-    # The text of each checksum file by its address: yq, tofu and gh publish one file for the
+    # The text of each checksum file by its address: tofu and gh publish one file for the
     # two arches, and it is fetched one time.
     published = {}
     for arch in ARCHES:
@@ -312,10 +333,10 @@ def pin_values(tool, version, sums):
     if not VERSION_RE.fullmatch(version):
         raise ValueError(f"{version!r} is no version")
     values = {version_arg: version}
-    for name, arch in zip(sha256_args, ARCHES):
-        if not SHA256_RE.fullmatch(sums[arch]):
-            raise ValueError(f"{sums[arch]!r} is no sha256")
-        values[name] = sums[arch]
+    for name, key in zip(sha256_args, sum_keys(tool)):
+        if not SHA256_RE.fullmatch(sums[key]):
+            raise ValueError(f"{sums[key]!r} is no sha256")
+        values[name] = sums[key]
     return values
 
 
@@ -349,7 +370,7 @@ def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
 
 def patch_text(texts, rows):
     """One unified diff over each Dockerfile with a pin that moves, for `git apply` from the
-    repository root; "" when no pin moves. Only the three ARG lines of such a tool change."""
+    repository root; "" when no pin moves. Only the ARG lines of such a tool change."""
     parts = []
     for path, old in texts.items():
         new = old
@@ -410,7 +431,8 @@ def render(rows, skip_cooldown, patch_name):
         "",
         "This report changes no pin. A pin moves only to a patch release on its own line; a newer line "
         f"is for a person. {cooldown} Each sha256 in the patch is computed from the download and is in "
-        "the checksum file of the release. The steps are in `docs/pull-request-workflow.md` (Tool pins).",
+        "the checksum file of the release; the sha256 of a source archive (yq) is computed from the "
+        "download alone. The steps are in `docs/pull-request-workflow.md` (Tool pins).",
         "",
         "| Tool | Pin | Moves to | In the cooldown | Newer line | Not checked |",
         "| --- | --- | --- | --- | --- | --- |",
