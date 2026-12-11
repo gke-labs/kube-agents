@@ -1266,9 +1266,10 @@ def report_argv(names: list[str], readiness: bool, scope: fleet_scope_targets.Sc
     argv = project_flags(names) + scope_flags(scope)
     if readiness:
         argv += [READINESS_FLAG, KUBECONFIG_DIR_FLAG, SANDBOX_KUBECONFIG_DIR]
-        if scope is not None and scope.excluded_clusters:
+        excluded = fleet_scope_targets.effective_excluded_clusters(scope)
+        if excluded:
             argv += [READINESS_EXCLUDED_FLAG, ",".join(
-                fleet_scope_args.format_cluster_ref(*triple) for triple in scope.excluded_clusters)]
+                fleet_scope_args.format_cluster_ref(*triple) for triple in excluded)]
     return argv
 
 

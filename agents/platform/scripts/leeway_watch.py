@@ -867,9 +867,10 @@ def declared_scope(agent_home: str | os.PathLike | None = None) -> fleet_scope_t
 def excluded_clusters(scope: fleet_scope_targets.ScopeTargets | None = None) -> set[str]:
     """`<project>/<location>/<cluster>` triples that `spec.scope.exclude.clusters` leaves out."""
     targets = scope if scope is not None else declared_scope()
-    if targets is None or not targets.excluded_clusters:
+    refs = fleet_scope_targets.effective_excluded_clusters(targets)
+    if not refs:
         return set()
-    return {"/".join(ref) for ref in targets.excluded_clusters}
+    return {CLUSTER_KEY_SEPARATOR.join(ref) for ref in refs}
 
 
 def projects(scope: fleet_scope_targets.ScopeTargets | None = None) -> list[str]:

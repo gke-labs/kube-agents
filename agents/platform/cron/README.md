@@ -918,8 +918,9 @@ platform_control `fleet_scope` tool first, as every fleet-audit stream does,
 probes the collector's lock (`--probe-lock`) before it opens the audit run, and
 runs the deterministic collector,
 `skills/fleet-audit/scripts/upgrade_retrospective.py`, with `--full`, the
-tool's `collector_args` verbatim (`--scope-projects`, `--scope-unread`; nothing
-on an install that declares no scope) and `--manifest-file`, so `finish` holds
+tool's `collector_args` verbatim (`--scope-projects`, `--scope-unread`,
+`--scope-exclude-clusters`; empty only when neither a scope boundary nor carried
+cluster exclusions apply) and `--manifest-file`, so `finish` holds
 the findings document to what the collector read, in the foreground under the
 terminal tool's `timeout: 600`. The collector keeps a ledger of versions per cluster,
 reviews every cluster that is new or was upgraded since the last run, reads

@@ -3598,6 +3598,23 @@ class ExcludedClustersParagraphTest(unittest.TestCase):
         self.assertEqual(bootstrap_scan_gate._excluded_clusters_paragraph(self._dir()), "")
         self.assertEqual(bootstrap_scan_gate._excluded_clusters_paragraph(self._dir(self._snapshot({"projects": [], "clusters": []}))), "")
 
+    def test_removed_scope_block_still_names_carried_exclusions(self):
+        # #3265: when spec.scope is removed (boundary: false), the snapshot's
+        # carried exclude.clusters still keep those clusters out of Step 3.
+        snap = json.dumps({
+            "declared": {"projects": [], "folders": [], "organizations": [], "sharedVpcHosts": [],
+                         "metricsScopes": [], "exclude": self.EXCLUDE},
+            "projects": [{"id": "ka-test", "via": ["management"], "outcome": "ok", "state": "in-scope"}],
+            "present": False,
+            "boundary": False,
+        })
+        data_dir = self._dir(snap)
+        render = data_dir / "scope.json"
+        render.write_text(json.dumps({"present": False, "projects": [], "exclude": {"projects": [], "clusters": []}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_FILE": str(render)}):
+            paragraph = bootstrap_scan_gate._excluded_clusters_paragraph(data_dir)
+        self.assertIn("`ka-test/us-central1/lane-b`, `ka-test/us-east1-b/kyber-test`", paragraph)
+
 
 class ScopeGapParagraphTest(unittest.TestCase):
     """The sweep is told which projects in scope the reconcile could not list."""

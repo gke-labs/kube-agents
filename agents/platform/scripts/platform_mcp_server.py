@@ -51,6 +51,11 @@ AUDIT_LOG_FRESHNESS = timedelta(days=7)
 # spec.harness.hermes.agentHome; not HERMES_HOME, which in a platform worker is the
 # platform profile's own home and would show a roster with no Cluster Agents in it.
 DEFAULT_AGENT_HOME = "/opt/data"
+FLEET_SCOPE_UNDECLARED_NOTE = "no declared scope: the collectors enumerate every project the identity can list"
+FLEET_SCOPE_UNDECLARED_CARRIED_NOTE = (
+    "no declared scope: the collectors enumerate every project the identity can list; "
+    "excluded_clusters carried from the last declaration still apply (pass collector_args)"
+)
 
 # Session origins that name no chat platform. `POST /sessions` stamps
 # `k8s-watcher` on an event session at creation, and
@@ -508,8 +513,10 @@ def fleet_scope() -> str:
     that a boundary is in force (before the reconcile's first tick, or when
     the last tick wrote `boundary: false`) the answer comes from the
     operator's render: the management project alone, with a `note` saying so. `{"declared": false, "note":
-    "..."}` means the install declares no scope: the collectors then enumerate
-    every project the identity can list, as before scopes existed. A spec.scope block that
+    "..."}` means the install declares no project boundary: the collectors then enumerate
+    every project the identity can list, as before scopes existed, while still carrying any
+    `excluded_clusters` (and matching `collector_args`) persisted in the last reconcile
+    snapshot so fleet reads match what the reconcile excludes. A spec.scope block that
     is present with empty lists is a declared scope of the management project
     alone, not the absence of one. The collectors cannot read the snapshot
     themselves: they run in the shell sandbox, whose data volume is not this
@@ -525,8 +532,18 @@ def fleet_scope() -> str:
     except Exception as e:  # noqa: BLE001 - a tool answers, it does not raise
         return f"ERROR: Could not read the scope snapshot: {e}"
     if targets is None:
-        return json.dumps({"declared": False, "projects": [], "unread": [], "excluded_clusters": [], "collector_args": "",
-                           "note": "no declared scope: the collectors enumerate every project the identity can list"}, indent=2)
+        carried = fleet_scope_targets.effective_excluded_clusters(targets)
+        return json.dumps({
+            "declared": False,
+            "projects": [],
+            "unread": [],
+            "excluded_clusters": [
+                {"project": project, "location": location, "cluster": cluster}
+                for project, location, cluster in carried
+            ],
+            "collector_args": " ".join(fleet_scope_targets.exclude_clusters_argv(carried)),
+            "note": FLEET_SCOPE_UNDECLARED_CARRIED_NOTE if carried else FLEET_SCOPE_UNDECLARED_NOTE,
+        }, indent=2)
     return json.dumps({
         "declared": True,
         "resolved_at": targets.resolved_at,

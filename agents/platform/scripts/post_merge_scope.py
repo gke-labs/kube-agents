@@ -60,7 +60,9 @@ def install_scope():
     scope = fleet_scope_args.DeclaredScope()
     targets = fleet_scope_targets.declared_scope_targets()
     if targets is None:
-        scope.set(None, None)
+        carried = fleet_scope_targets.effective_excluded_clusters(targets)
+        argv = fleet_scope_targets.exclude_clusters_argv(carried)
+        scope.set(None, None, argv[1] if argv else None)
         return scope
     argv = list(targets.collector_argv())
     flags = dict(zip(argv[::2], argv[1::2]))

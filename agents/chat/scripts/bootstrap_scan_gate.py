@@ -428,18 +428,19 @@ def _excluded_clusters(data_dir: Path) -> list[str] | None:
     the sweep without one when it gives up on the reconcile). The sweep's worker lists the
     fleet with `gcloud container clusters list`, which names an excluded cluster like any
     other, and the card's "audit every cluster with no Cluster Agent" would send it to exactly
-    these: the reconcile gives an excluded cluster no profile (#3081). No declared scope is an
-    empty list; a render that cannot be read is None, and the card then sends the worker to the
-    tool instead.
+    these: the reconcile gives an excluded cluster no profile (#3081). When no scope boundary is
+    in force (`declared_scope_targets` returns None), any `declared.exclude.clusters` carried in
+    `fleet_scope.json` still apply, and an empty list is returned only when none are carried; a
+    render that cannot be read is None, and the card then sends the worker to the tool instead.
     """
     try:
+        import fleet_scope_args  # beside this script in the pod, as for the reconcile
         import fleet_scope_targets  # beside this script in the pod, as for the reconcile
         targets = fleet_scope_targets.declared_scope_targets(data_dir)
+        refs = fleet_scope_targets.effective_excluded_clusters(targets, data_dir)
     except Exception:  # noqa: BLE001 - unreadable render or a missing module: unknown, not "none"
         return None
-    if targets is None:
-        return []
-    return ["/".join(ref) for ref in targets.excluded_clusters]
+    return [fleet_scope_args.format_cluster_ref(*ref) for ref in refs]
 
 
 def _excluded_clusters_paragraph(data_dir: Path) -> str:
