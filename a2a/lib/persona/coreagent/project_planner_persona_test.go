@@ -117,7 +117,9 @@ func TestTheProjectPlannerPersonaNamesNoPlatformHomeOrCluster(t *testing.T) {
 // a verdict line the contract lacks would have every answer that uses it
 // withheld, and an opening the instructions never name would let a reply
 // through that no rule asks for. Each verdict line, written as the
-// instructions show it (bold and quoted), opens as declared.
+// instructions show it (bold and quoted), opens as declared. A second answer
+// shape with its own openings (a scheduled review's, say) adds its opening
+// line here as well, or the both-ways compare fails.
 func TestTheProjectPlannerAnswerContractMatchesItsVerdictLines(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	if p.Manifest.Answer == nil {
