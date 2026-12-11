@@ -7,11 +7,7 @@ description: The weekly project review a built-in schedule runs. Find stalled wo
 
 A built-in schedule runs this once a week. Nobody asked a question: the task is the review itself. Your answer is the digest, or exactly `[SILENT]` when nothing changed since the last review. The schedule decides where the digest goes; its canary posts nothing.
 
-Set the script's path once:
-
-```bash
-S="$(dirname "$(find / -path '*/skills/project-review/scripts/planner_state.py' -print -quit 2>/dev/null)")/planner_state.py"
-```
+Set `S` once to the absolute path of `scripts/planner_state.py` under this skill's directory (the base directory the harness gives when it loads the skill), then run `python3 "$S" <command>` from anywhere.
 
 Every command prints one JSON object. Exit 2 means the script refused what you asked, and `error` says why: fix that and run it again. Exit 1 means the store didn't answer: stop, and answer with one line saying the review couldn't read or keep its state.
 
