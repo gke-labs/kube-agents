@@ -60,6 +60,13 @@ class NewestGradedReleaseTest(unittest.TestCase):
         self.bucket.add(OTHER_JOB, 5, "0.10.0", {"b": passes(3)})
         self.assertEqual(self.newest()[0], "0.10.0")
 
+    def test_a_release_name_that_is_not_dotted_decimal_is_an_error(self):
+        # The lane grades GA releases only; a name it cannot order must not be passed over in silence.
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 7, "0.48.0-rc.1", {"b": passes(3)})
+        with self.assertRaises(vcl.FetchError):
+            self.newest()
+
     def test_two_jobs_naming_one_release_with_two_commits_is_an_error(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(3)})
         self.bucket.add(OTHER_JOB, 7, RELEASE, {"b": passes(3)})
