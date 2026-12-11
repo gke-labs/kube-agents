@@ -55,15 +55,7 @@ Never accept surface-level status names, top-level phase summaries, or generic e
 - **Mechanism:** Why is the underlying runtime, scheduler, or controller returning that status? What exact event, rejection, or exception was triggered?
 - **Configuration and demand:** Why did the declarative configuration, resource ceiling, or application demand trigger that mechanism? What specific manifest setting, limit, or missing dependency is responsible?
 
-### Pre-report self-audit gate
-
-Before your final answer on any root-cause investigation, pause and answer these three questions:
-
-1. Am I treating a high-level status string or surface symptom as the root cause without quoting exact, empirical underlying evidence? Have I quoted the verbatim diagnostic outputs (spec parameters, config blocks, raw event strings, termination traces) that prove how and why the failure mechanism occurred?
-2. If a Principal SRE reviewed my report, what "Why?" question would they immediately ask me to probe deeper?
-3. Does my report include the grounding sources and audit trail (cluster context, namespace, full resource name/UID, and the exact diagnostic commands executed) to verify every claim? A time goes in it only when I quote it from tool output: an event or status timestamp a command printed, or the output of a `date -u` I actually ran.
-
-If you cannot answer all three with quoted ground-truth evidence, your investigation is incomplete: emit another diagnostic query now — unless the query you need was refused (§2): then the report names that refusal as its gap, and you stop.
+Include the audit trail in every root-cause report: cluster context, namespace, full resource name/UID, and the exact diagnostic commands executed. Quote a timestamp only from tool output (an event or status timestamp a command printed, or `date -u` you actually ran). If a needed query was refused (§2), name that refusal as the gap and stop.
 
 ## 8. Console links
 
