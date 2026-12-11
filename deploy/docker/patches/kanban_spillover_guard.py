@@ -78,16 +78,17 @@ FALLBACK_PERSISTED_OUTPUT_TAG = "<persisted-output>"
 def markers() -> tuple[tuple[str, ...], str]:
     """The path fragments that name a saved result, and the persisted-output tag.
 
-    The spillover directory is matched without a trailing slash, so "ls
-    /opt/data/cache/spillover" counts; the fallback directory by its last
-    component, which upstream keeps whatever the sandbox's temp dir is.
+    Both directories are matched without a trailing slash, so "ls
+    /opt/data/cache/spillover" and "ls /tmp/hermes-results" count. The fallback
+    is matched by its last component with a leading slash, which upstream keeps
+    whatever the sandbox's temp dir is.
     """
     try:
         from tools.tool_result_storage import PERSISTED_OUTPUT_TAG, SPILLOVER_SUBDIR, STORAGE_DIR
     except Exception:
         SPILLOVER_SUBDIR, STORAGE_DIR, PERSISTED_OUTPUT_TAG = (
             FALLBACK_SPILLOVER_SUBDIR, FALLBACK_STORAGE_DIR, FALLBACK_PERSISTED_OUTPUT_TAG)
-    fallback = "/" + STORAGE_DIR.rstrip("/").rsplit("/", 1)[-1] + "/"
+    fallback = "/" + STORAGE_DIR.rstrip("/").rsplit("/", 1)[-1]
     return (SPILLOVER_SUBDIR.rstrip("/"), fallback), PERSISTED_OUTPUT_TAG
 
 

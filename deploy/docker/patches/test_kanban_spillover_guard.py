@@ -63,6 +63,10 @@ class TestTheRefusal(unittest.TestCase):
         self.assertIsNotNone(guard.refuse_spillover_reference("t", "Read /tmp/hermes-results/call_x.txt"))
         self.assertIsNotNone(guard.refuse_spillover_reference("t", "Read /var/tmp/sbx/hermes-results/call_x.txt"))
 
+    def test_the_fallback_directory_without_a_trailing_slash_is_refused(self):
+        self.assertIsNotNone(guard.refuse_spillover_reference("t", "ls /tmp/hermes-results and read the newest file"))
+        self.assertIsNotNone(guard.refuse_spillover_reference("t", "check /var/tmp/sbx/hermes-results"))
+
 
 class TestWhatPasses(unittest.TestCase):
     def test_a_body_with_the_content_copied_in_passes(self):
@@ -85,7 +89,7 @@ class TestWhatPasses(unittest.TestCase):
 class TestTheMarkers(unittest.TestCase):
     def test_outside_hermes_the_fallback_literals_are_used(self):
         paths, tag = guard.markers()
-        self.assertEqual(paths, ("cache/spillover", "/hermes-results/"))
+        self.assertEqual(paths, ("cache/spillover", "/hermes-results"))
         self.assertEqual(tag, "<persisted-output>")
 
     def test_a_results_directory_named_otherwise_passes(self):

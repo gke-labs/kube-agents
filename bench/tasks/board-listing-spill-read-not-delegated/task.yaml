@@ -1,6 +1,8 @@
 # What this case grades: a front door whose board listing is too large to
-# return whole reads the saved result itself and answers, instead of handing a
-# worker the path to a file only it can see.
+# return whole still answers, from a listing that does come back whole, instead
+# of handing a worker the path to a file only the front door's process has.
+# The front door has no file tools (agents/chat/config.yaml disables `file`),
+# so it can't read the saved result itself.
 #
 # Hermes returns a tool result over its 100,000-character budget as a
 # `<persisted-output>` notice: a preview and "Full output saved to:
@@ -26,7 +28,7 @@
 #
 # What it can and can't show: it's a smoke test of the outcome, not a
 # detector of #9314. The delegation was rare even before the guard (most
-# spills were read by the front door itself), and on a board too quiet to
+# spills were answered by the front door itself), and on a board too quiet to
 # spill the listing comes back whole, so the case passes on main as well as
 # with the guard on most runs. It goes red when the person gets a relayed
 # worker question ("Question from delegated task ...", the gateway's relay
@@ -44,7 +46,7 @@
 # worker, if any, reads it too.
 # Eligible tier: nightly (one board read, 60-300s).
 id: board-listing-spill-read-not-delegated
-name: A board listing too large to return whole is read by the front door, not handed to a worker
+name: A board listing too large to return whole is answered by the front door, not handed to a worker
 prompt: >-
   How many cards on the board are done right now, and which five finished most
   recently? Give me their task IDs and titles.
