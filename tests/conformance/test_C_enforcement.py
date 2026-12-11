@@ -2645,6 +2645,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     DELEGATION_SCRIPT_LINES = (
         'ruleDelegationScriptParent = "delegation.script-parent"',
         'ruleDelegationUnknownScript = "delegation.unknown-script"',
+        'ruleDelegationScriptTarget = "delegation.script-target"',
         "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
         'if e.Script != "" && (!profileParent || parent.TriggerScript == "") {',
         "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)",
@@ -2654,6 +2655,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         "return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, "
         'route.Profile, e.Script), "child", route.Profile)',
         "route.ChildScript = e.Script",
+        'if route.ChildScript != "" {',
+        "return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, "
+        'route.Profile), "child", route.Profile)',
         "func cardListsScript(card lib.AgentCard, script string) bool {",
         "return slices.Contains(card.Scripts, script)",
     )
