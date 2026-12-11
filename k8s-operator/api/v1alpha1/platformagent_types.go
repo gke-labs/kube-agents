@@ -515,7 +515,7 @@ type ConsoleIdentityTokenSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MinLength=1
-	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:items:MaxLength=512
 	Audiences []string `json:"audiences"`
 
 	// JWKSURI is where the issuer publishes its keys. It must be reachable
@@ -558,9 +558,9 @@ type ConsoleRequiredClaim struct {
 	Name string `json:"name"`
 	// Values are the accepted values, compared as exact text.
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
-	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:items:MaxLength=512
 	Values []string `json:"values"`
 }
 

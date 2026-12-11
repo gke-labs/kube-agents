@@ -10979,7 +10979,7 @@ spec:
                                 minted for the gateway alone, where the issuer can mint one, so a
                                 token the console reads can't be replayed to the gateway.
                               items:
-                                maxLength: 256
+                                maxLength: 512
                                 minLength: 1
                                 type: string
                               maxItems: 16
@@ -11033,10 +11033,10 @@ spec:
                                       Values are the accepted values, compared
                                       as exact text.
                                     items:
-                                      maxLength: 256
+                                      maxLength: 512
                                       minLength: 1
                                       type: string
-                                    maxItems: 32
+                                    maxItems: 64
                                     minItems: 1
                                     type: array
                                 required:
