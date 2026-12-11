@@ -350,8 +350,8 @@ a rollout drops the only Pod before its replacement is ready, so LiteLLM is
 unreachable for up to the three minutes its `startupProbe` allows. `values.yaml`
 states the trade in full.
 
-`litellm.redaction.enabled=true` makes the gateway redact every request body
-before it reaches the provider: the ConfigMap gains the shared redactor module,
+`litellm.redaction.enabled` (on by default; `false` turns it off) makes the
+gateway redact every request body before it reaches the provider: the ConfigMap gains the shared redactor module,
 the redaction pre-call hook and a `redaction.yaml` rule file, all mounted beside
 `/app/config.yaml`, and the gateway container gets `KUBE_AGENTS_REDACTION_CONFIG`
 plus an optional `SESSION_KV_SALT` from the credentials Secret to salt the
@@ -359,14 +359,17 @@ pseudonyms. The PlatformAgent CR gains a read-only projection of `redaction.yaml
 that ConfigMap at `/etc/kube-agents-redaction/redaction.yaml`, the fixed path
 the agent image looks for, so the image applies the rules to what it writes to
 its volume as well. `litellm.redaction.ip.action` (`pseudonym`, `mask`, `"off"` — quoted,
-because YAML reads the bare word as a boolean and the render refuses it) and
+because YAML reads the bare word as a boolean and the render refuses it; unset,
+the default, leaves IP literals alone at the gateway and in the agent pod, but
+an install that sets `enabled: true` explicitly keeps IP pseudonymisation
+unless it sets an action) and
 `litellm.redaction.ip.allowCidrs` govern IP literals; `litellm.redaction.rules`
 adds named `literal` or `pattern` rules with a `mask` or `pseudonym` action, and
-a name, action or source the chart does not accept fails the render. Off by
-default, and the rendered config is unchanged while it is. `install.sh` sets it
+a name, action or source the chart does not accept fails the render.
+`install.sh` sets it
 from the `LITELLM_REDACTION_*` keys in `install.env`, through the Terraform
 example's `litellm_redaction` variable; the kustomize dev base carries no
-redaction, so with it on the gateway diverges from that base. The site's
+redaction, so by default the gateway diverges from that base. The site's
 [inference gateway page](../../docs/site/src/content/docs/concepts/inference-gateway.md)
 owns what is redacted, what is not (responses, chat egress) and why a
 pseudonymised identifier is one the agent cannot act on; the site's
@@ -388,7 +391,7 @@ token usage, and latency) is redacted through `AuditRedactor` (credentials, Secr
 data blocks, sensitive keys, emails, and IP literals, plus operator rules when
 `litellm.redaction.enabled` is also set) before being appended as one JSONL line to
 the path. IP literals are pseudonymised by default; with `litellm.redaction.enabled`
-set, they follow `litellm.redaction.ip` instead: `"off"` writes them verbatim,
+on and `litellm.redaction.ip.action` set, they follow `litellm.redaction.ip` instead: `"off"` writes them verbatim,
 `mask` masks them, and addresses in `allowCidrs` pass through. The trace file
 rotates at `5 MiB` across `3` backups (`.1`–`.3`) under an `flock` on `<path>.lock`;
 a record over `1 MiB` keeps its metadata and drops `messages`, `tools` and
@@ -805,7 +808,7 @@ regardless and fails at apply time where the CRD is absent; `false` never render
 `--api-versions monitoring.coreos.com/v1/ServiceMonitor`, or `--api-versions operator.victoriametrics.com/v1beta1/VMPodScrape`
 to see the default render.
 
-On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, and 9096, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API (8642/8643 from within the namespace), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766) and A2A gateway (9096) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
+On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, and 9096, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API door (8643 from the web console and `platformAgent.networkPolicy.agentAPIClients`), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766) and A2A gateway (9096) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
 
 When deploying via GitOps tools like ArgoCD, `helm template` passes the destination cluster's discovered API versions by default when connected to the target cluster. If default detection does not pick up your CRDs or if running disconnected templates, explicitly set `platformAgent.serviceMonitor: true` or `platformAgent.vmPodScrape: true` in your Helm values.
 
