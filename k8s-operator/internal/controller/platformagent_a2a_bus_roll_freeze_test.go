@@ -487,3 +487,25 @@ func TestAReleaseRestoresAPartitionAPersonHadSet(t *testing.T) {
 		t.Fatalf("after the release: partition %d, frozen %v, prior annotation %q; want the person's 1 back and both marks dropped", p, a2aBusRollFrozen(got), got.Annotations[a2aBusRollPriorPartitionAnnotation])
 	}
 }
+
+// Bot round 1 (Medium): only the StatefulSet's own pods, at their canonical
+// names, decide the partition. A pod carrying the bus label that the
+// StatefulSet doesn't own (a copied debug pod, say) is ignored, whatever its
+// name parses as.
+func TestAPodTheStatefulSetDoesntOwnIsIgnored(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
+	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	// An ordinal that overflows int32, on the update revision: counted, it
+	// wraps negative and sends the derivation round billions of ordinals.
+	stray := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-agent-a2a-nats-2147483648", Namespace: "test-ns",
+		Labels: map[string]string{"app": "test-agent-a2a-nats", appsv1.ControllerRevisionHashLabelKey: "rev-new"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: a2aNATSServerContainer, Image: "debug"}}}}
+	if err := rig.cl.Create(context.Background(), stray); err != nil {
+		t.Fatal(err)
+	}
+	rig.reconcile()
+	if p := busRollPartition(t, rig); p != 2 {
+		t.Fatalf("partition %d with a stray unowned pod at an overflowing ordinal, want 2", p)
+	}
+}

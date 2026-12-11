@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -124,16 +125,21 @@ func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, age
 	if sts.Spec.Replicas != nil {
 		replicas = *sts.Spec.Replicas
 	}
-	pods := &corev1.PodList{}
-	if err := r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": sts.Name}); err != nil {
-		return 0, false, false, fmt.Errorf("listing the A2A bus pods for the roll freeze: %w", err)
-	}
 	update := sts.Status.UpdateRevision
 	pending = a2aBusRollPending(sts)
 	updated, live := map[int32]bool{}, map[int32]bool{}
-	for _, p := range pods.Items {
-		ord, ok := a2aBusPodOrdinal(sts.Name, p.Name)
-		if !ok || ord >= replicas {
+	// Only the StatefulSet's own pods, read at their canonical names, as
+	// every other bus pod reader does: a pod carrying the bus label that the
+	// StatefulSet doesn't control is no ordinal of it.
+	for ord := int32(0); ord < replicas; ord++ {
+		p := &corev1.Pod{}
+		switch err := r.podReader().Get(ctx, client.ObjectKey{Namespace: sts.Namespace, Name: fmt.Sprintf("%s-%d", sts.Name, ord)}, p); {
+		case apierrors.IsNotFound(err):
+			continue
+		case err != nil:
+			return 0, false, false, fmt.Errorf("reading A2A bus pod %d for the roll freeze: %w", ord, err)
+		}
+		if owner := metav1.GetControllerOf(p); owner == nil || owner.UID != sts.UID {
 			continue
 		}
 		onUpdate := p.Labels[appsv1.ControllerRevisionHashLabelKey] == update
@@ -164,19 +170,6 @@ func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, age
 		}
 	}
 	return lowest, false, pending, nil
-}
-
-// a2aBusPodOrdinal is the ordinal of a pod of StatefulSet name.
-func a2aBusPodOrdinal(name, pod string) (int32, bool) {
-	rest, ok := strings.CutPrefix(pod, name+"-")
-	if !ok {
-		return 0, false
-	}
-	n, err := strconv.Atoi(rest)
-	if err != nil || n < 0 {
-		return 0, false
-	}
-	return int32(n), true // #nosec G115 -- a StatefulSet ordinal
 }
 
 // a2aBusRollFreezeAction is what one pass does to the freeze.
@@ -214,7 +207,7 @@ func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent
 		if prior, ok := sts.Annotations[a2aBusRollPriorPartitionAnnotation]; ok {
 			annotations[a2aBusRollPriorPartitionAnnotation] = prior
 		} else if p := a2aBusRollPartition(sts); !a2aBusRollFrozen(sts) && p > 0 {
-			annotations[a2aBusRollPriorPartitionAnnotation] = strconv.Itoa(int(p))
+			annotations[a2aBusRollPriorPartitionAnnotation] = strconv.FormatInt(int64(p), 10)
 		}
 		metadata["annotations"] = annotations
 		obj["spec"] = map[string]any{"updateStrategy": strategy}
@@ -223,8 +216,8 @@ func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent
 			return nil
 		}
 		partition = 0
-		if prior, err := strconv.Atoi(sts.Annotations[a2aBusRollPriorPartitionAnnotation]); err == nil && prior > 0 {
-			partition = int32(prior) // #nosec G115 -- a partition the StatefulSet held
+		if prior, err := strconv.ParseInt(sts.Annotations[a2aBusRollPriorPartitionAnnotation], 10, 32); err == nil && prior > 0 {
+			partition = int32(prior)
 		}
 		if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
 			strategy["rollingUpdate"] = map[string]any{"partition": int64(partition)}
