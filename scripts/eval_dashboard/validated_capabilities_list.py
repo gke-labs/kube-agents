@@ -49,8 +49,8 @@ reason. Nothing reads it yet (report-only).
     write --lane-dir DIR --release R
                             write the file for R to --out PATH, or print it. It
                             writes nothing, and exits 1, when no lane build names
-                            R, its builds name two commits, or a release or case
-                            file does not parse.
+                            R, its builds name two commits, or any build's release
+                            or case file is unreadable or malformed.
 """
 
 from __future__ import annotations
@@ -191,7 +191,8 @@ def _read_object(path: pathlib.Path) -> dict:
 def read_build(build_dir: pathlib.Path) -> Build | None:
     """One lane build, or None when it has no release file (a build cut before its first lease)."""
     artifacts = build_dir / periodics.ARTIFACTS_DIR
-    if not (artifacts / RELEASE_FILE).exists():
+    # lexists: a dangling link is a release file that cannot be read, not a missing one.
+    if not os.path.lexists(artifacts / RELEASE_FILE):
         return None
     under_test = _read_json(artifacts / RELEASE_FILE)
     # A release file that cannot be read hides which release the build graded, and so whether its
@@ -383,8 +384,8 @@ def fetch(
     is skipped and the walk goes on, so a build of `release` behind it (and any safety violation it
     holds) is still read. Any failed read raises FetchError, since a build or a case file missing from
     the copy could hold a safety violation; so does a build of `release` that has not finished, and a
-    job whose walk reads MAX_BUILDS_WALKED builds without reaching `not_before`. out_dir must be empty
-    or absent. The copy is staged in a sibling directory and moved onto out_dir only when the whole
+    job whose walk reads MAX_BUILDS_WALKED builds without reaching `not_before`. out_dir must be an
+    empty or absent directory other than the current one. The copy is staged in a sibling directory and moved onto out_dir only when the whole
     fetch succeeded, so any failure (an interrupt included) leaves out_dir as it was: a partial copy
     could lack the build holding a veto.
     """
@@ -394,8 +395,9 @@ def fetch(
     if out_dir.exists() and not out_dir.is_dir():
         raise FetchError(f"{out_dir} is not a directory")
     cwd = pathlib.Path.cwd().resolve()
-    if out_dir == cwd or out_dir in cwd.parents:
-        raise FetchError(f"{out_dir} is the current directory or holds it; the copy is moved onto --out-dir, so give a new directory")
+    # A parent of the current directory is never empty, so the check below refuses it.
+    if out_dir == cwd:
+        raise FetchError(f"{out_dir} is the current directory; the copy is moved onto --out-dir, so give a new directory")
     if out_dir.exists() and any(out_dir.iterdir()):
         raise FetchError(f"{out_dir} is not empty; a fetch writes into an empty directory so no earlier copy mixes in")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
