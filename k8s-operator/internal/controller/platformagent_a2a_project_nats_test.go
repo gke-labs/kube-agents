@@ -30,10 +30,12 @@ func a2aWithAccountTestUser(t *testing.T, conf, account, user string) string {
 // The rendered bus with the curator on carries APP's export of the project
 // query and TRUSTED's import of it. On the nats-server the bus ships (or the
 // binary A2A_BUS_NATS_SERVER_BIN names, so on each upgrade hop), the config
-// starts, and a request from TRUSTED crosses to a responder in APP that may
-// publish only the service replies, and its answer comes back. The two users
-// are the test's own: the gateway's publish grant and the curator's callout
-// identity ship separately, and this checks the accounts' wiring alone.
+// starts, and a request from TRUSTED crosses to a responder in APP holding the
+// curator's rendered grants (curatorIdentity), and its answer comes back: so
+// it fails if the curator loses its subscribe on the project subject or its
+// publish on the service replies. The asker in TRUSTED is the test's own; the
+// gateway's publish grant ships separately. A listener with web's rendered
+// grants hears nothing.
 func TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer(t *testing.T) {
 	t.Setenv(a2aCuratorEnvVar, "true")
 	agent := a2aTestAgent()

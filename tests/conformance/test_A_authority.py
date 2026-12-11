@@ -6003,6 +6003,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
         start = self._go_body(curator, "func (c *Curator) Start(")
         self.assertRegex(start, r"if projectQueryEnabled\(\) \{\n\t\tpSub, pErr := c\.cfg\.Client\.SubscribeCore\(SubjectProjectQuery,")
+        self.assertEqual(curator.count("SubscribeCore(SubjectProjectQuery"), 1)
         bus = (h.REPO_ROOT / self._BUS_TEST).read_text()
         switch = self._go_body(bus, "func TestStartSubscribesTheProjectQueryOnlyWithTheSwitch(")
         self.assertIn("cur.Start(ctx)", switch)

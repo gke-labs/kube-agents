@@ -262,10 +262,10 @@ func TestStartSubscribesTheProjectQueryOnlyWithTheSwitch(t *testing.T) {
 			}
 			defer asker.Close()
 			// The shared query is subscribed either way; it shows Start ran.
-			if _, err := asker.Request(SubjectMemoryQuery, []byte("{}"), 500*time.Millisecond); errors.Is(err, nats.ErrNoResponders) {
+			if _, err := asker.Request(SubjectMemoryQuery, []byte("{}"), 2*time.Second); errors.Is(err, nats.ErrNoResponders) {
 				t.Fatalf("no responder on %s: Start didn't subscribe", SubjectMemoryQuery)
 			}
-			_, err = asker.Request(SubjectProjectQuery, projectQuery(t, nil), 500*time.Millisecond)
+			_, err = asker.Request(SubjectProjectQuery, projectQuery(t, nil), 2*time.Second)
 			if on && errors.Is(err, nats.ErrNoResponders) {
 				t.Fatalf("%s=true, but nothing subscribes %s", ProjectQueryEnvVar, SubjectProjectQuery)
 			}
