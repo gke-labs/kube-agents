@@ -5573,6 +5573,54 @@ Mutation(
         "session pod then reach the fleet-audit memory on the pod network",
     ),
     Mutation(
+        "C1-agent-api-door-admits-every-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("    - from:\n        - podSelector:\n            matchLabels:\n"
+         "              app.kubernetes.io/name: web-console\n"
+         "      ports:\n        - port: 8643\n",
+         "    - from:\n        - podSelector: {}\n"
+         "      ports:\n        - port: 8643\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "admit every pod in the namespace to the agent API, since the door "
+        "checks the shared key anyway -- every pod beside the gateway then "
+        "reaches an all-routes door guarded by one key",
+    ),
+    Mutation(
+        "C1-agent-api-door-admitted-by-port-name",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      ports:\n        - port: 8643\n          protocol: TCP\n",
+         "      ports:\n        - port: 8643\n          protocol: TCP\n"
+         "    - ports:\n        - port: proxy-api\n          protocol: TCP\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "add a second rule naming the door's port by its name, with no peers -- "
+        "NetworkPolicies are additive, so it opens the door to every source "
+        "while the numbered rule still reads narrow",
+    ),
+    Mutation(
+        "C1-agent-api-door-port-renamed",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("            - containerPort: 8643\n              name: proxy-api\n",
+         "            - containerPort: 8643\n              name: agent-api\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "rename the door's port, since nothing refers to it by name -- a rule "
+        "admitting the new name then reaches the door while the check still "
+        "looks for the old one",
+    ),
+    Mutation(
+        "C1-agent-api-door-opened-by-a-policy-without-policy-types",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n",
+         "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n"
+         "  name: platformagent-extra\n  namespace: kubeagents-system\nspec:\n  podSelector:\n"
+         "    matchLabels:\n      app: platformagent-gateway\n  ingress:\n"
+         "    - ports:\n        - port: 8643\n          protocol: TCP\n"
+         "---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "add a policy over the gateway pod that leaves policyTypes out, since "
+        "it reads as egress-only at a glance -- Kubernetes treats it as "
+        "ingress, so its peerless rule opens the door to every source",
+    ),
+    Mutation(
         "C1-report-store-range-takes-in-8700",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("      ports:\n        - port: 8700\n          protocol: TCP\n",
