@@ -861,9 +861,12 @@ class TestLinearJwt(unittest.TestCase):
 
 
 class TestLinearSecretKv(unittest.TestCase):
-    """#8467: credential-named key/value pairs are masked as
-    `SECRET_KV_PATTERN.sub(_mask_kv_value)` masks them, in time near one scan
-    of the text however many word boundaries it holds."""
+    """#8467: credential-named key/value pairs are masked as a plain
+    `SECRET_KV_PATTERN` search masks them, in time near one scan of the text
+    however many word boundaries it holds. The plain reading is
+    `SECRET_KV_PATTERN.sub(_mask_kv_value)`, except that a bare value with a
+    credential key glued onto its end ends at that key (#9277): `_reference`
+    is that reading, written as the obvious loop."""
 
     FIXTURE = Path(__file__).resolve().parents[5] / "tests" / "conformance" / "fixtures" / "credential-shapes.json"
     ATOMS = (
@@ -879,8 +882,42 @@ class TestLinearSecretKv(unittest.TestCase):
     def _plain(text):
         return AuditRedactor.SECRET_KV_PATTERN.sub(AuditRedactor._mask_kv_value, text)
 
+    @staticmethod
+    def _reference(text):
+        """The plain search, match after match, with the #9277 split: a bare
+        value that `_glued_next_key` splits is masked up to the glued key, and
+        the next match is the glued key's own, read without the leading
+        boundary. With no split it is exactly `_plain`."""
+        out, pos, glued = [], 0, -1
+        while True:
+            match = None
+            if glued >= 0 and AuditRedactor.SECRET_KV_SEPARATOR_PATTERN.match(text, glued):
+                match = AuditRedactor.SECRET_KV_GLUED_PATTERN.match(text, glued)
+            if match is None:
+                match = AuditRedactor.SECRET_KV_PATTERN.search(text, pos)
+            glued = -1
+            if match is None:
+                break
+            out.append(text[pos:match.start()])
+            split = AuditRedactor._glued_next_key(text, match) if match.group("bare") is not None else None
+            if split is None:
+                out.append(AuditRedactor._mask_kv_value(match))
+                pos = match.end()
+            else:
+                value = text[match.start("bare"):split]
+                out.append(text[match.start():match.start("bare")])
+                out.append("[REDACTED_SECRET]" if AuditRedactor._is_credential_value(value) else value)
+                pos = glued = split
+        out.append(text[pos:])
+        return "".join(out)
+
     def _assert_same(self, text):
-        self.assertEqual(self._plain(text), AuditRedactor._redact_kv_pairs(text), repr(text[:120]))
+        self.assertEqual(self._reference(text), AuditRedactor._redact_kv_pairs(text), repr(text[:120]))
+
+    def test_the_reference_is_the_plain_pattern_where_no_value_is_split(self):
+        for text in ("token: abc", "password = hunter2 tail", 'secret: "v\\"x" y', "a.token=v b.passwd: w"):
+            with self.subTest(text=text):
+                self.assertEqual(self._plain(text), self._reference(text))
 
     def test_masks_what_the_plain_pattern_masks(self):
         for case in json.loads(self.FIXTURE.read_text(encoding="utf-8"))["cases"]:
