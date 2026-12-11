@@ -49,13 +49,16 @@ Three checks run at import and refuse a table that widens the profile role
 
 - a profile write verb that is not in the permit-gated set;
 - a profile write verb that is not in the ownership-gated set;
-- `snapshot` or `capabilities` in the profile set, because they answer for a repository that the
-  install does not manage.
+- `snapshot` in the profile set, because it answers for a repository that the install does not
+  manage. For a verb that the managed list gates for no other caller (`capabilities`), an
+  assertion took the place of this refusal: such a verb may be in the profile set only while
+  `vcs_verb_asks_managed_list`, the function that the dispatch asks, says yes for the profile
+  role and the verb. `capabilities` is not in the profile set, and the conformance row of the
+  exact verb set holds that.
 
 The same function refuses a verb that the route table does not serve. With the grant of
-`capabilities` and `snapshot`, an assertion that the managed-list check exists replaces the third
-check. Questions 1 and 2 of [Open Questions](#open-questions) state the condition and what it
-leaves open.
+`snapshot`, an assertion that the managed-list check exists replaces the rest of the third check.
+Questions 1 and 2 of [Open Questions](#open-questions) state the condition.
 
 `identity` with no repository answers the names of the managed repositories to a profile. That is
 the profile's read of the managed list. A script that reads the list from a file on the platform's
@@ -189,6 +192,11 @@ Four gaps touched the grants of this document. At commit `f2caee274`, each has a
 | 3. The import checks                                                                                           | `test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role`               | `A3-profile-write-needs-no-permit-gate`, `A3-profile-write-needs-no-ownership-bar`, `A3-profile-reads-unmanaged-repositories`, `A3-route-roles-as-a-string`, `A3-role-verbs-as-a-string`, `A3-role-verbs-unknown-verb`, `A3-route-roles-unknown-role` |
 | 4. The checks on the task credential (signature, expiry, and the binding to the pod, the profile and the tier) | `test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller` | Each entry whose id starts with `A3-task-credential-`                                                                                                                                                                                                 |
 
+The hold for `capabilities` came after that commit. It added one row,
+`test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list`, with the mutation
+`A3-profile-capabilities-skips-the-managed-list`. It also added one mutation to the row of gap 3:
+`A3-profile-ungated-verb-needs-no-hold`.
+
 One limit stays in gap 2: the mutation for the exec route keeps the handler's call to
 `task_confinement.confine` and drops the command that the call gives back. No mutation removes
 the call.
@@ -211,6 +219,8 @@ row of gap 4 verify a signed credential in the suite, with the dependency of que
    This step is built: [Conformance: The Four Gaps](#conformance-the-four-gaps) names the rows.
 2. The six Monitoring, Trace and Logging entries of the Cloud API relay, with the target check.
 3. `capabilities` and `snapshot`, with the condition of questions 1 and 2 on the import check.
+   The hold and the assertion for `capabilities` are built; the grant of `capabilities` is not
+   built, and the grant of `snapshot` is not built.
 4. The issue verbs and `label-ensure`, after the unattended write permit. The ledger also calls
    `capabilities`, so this step depends on the grant of that verb in step 3.
 5. The proposal verbs and `branch-delete`, after open question 6.
@@ -264,8 +274,9 @@ recommendation follows it. Question 7 is the exception: another design owns it.
    "don't just delete the import-time refusal. Replace it with an assertion that the managed-list check exists, plus the conformance row."
    With the grant of the two verbs, an assertion that the managed-list check exists replaces the
    third import check of [What a Profile Reaches Today](#what-a-profile-reaches-today), and the
-   grant of each verb has its conformance row. One choice is open: where the assertion runs, at
-   import or in a test.
+   grant of each verb has its conformance row. For `capabilities` the hold and the assertion are
+   built, and the assertion runs at import (`_validate_role_vcs_verbs`); the grant of
+   `capabilities` is not built, and the grant of `snapshot` is not built.
 3. May a profile call `snapshot` for a context repository, which the operator registered for
    reading? The audit's declared-intent search and the `inspect-repository` skill need it.
    Recommendation: later, with the move of the audits.
