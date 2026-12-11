@@ -412,3 +412,54 @@ func TestOperatorContainerNamesHaveNoRepeat(t *testing.T) {
 		t.Errorf("operatorContainerNames repeats a name: %v", operatorContainerNames)
 	}
 }
+
+// An entry under a conditional operator name is left out only where the
+// operator renders that container: the dashboard while enabled, and the
+// bridge only when no sidecar is the declared one. Elsewhere it reconciled,
+// and it still renders, with nothing reported.
+func TestAConditionalOperatorNameIsLeftOutOnlyWhereItRenders(t *testing.T) {
+	off := false
+	agent := a2aTestAgent()
+	if agent.Spec.Harness == nil {
+		agent.Spec.Harness = &agentv1alpha1.HarnessSpec{}
+	}
+	if agent.Spec.Harness.Hermes == nil {
+		agent.Spec.Harness.Hermes = &agentv1alpha1.HermesSpec{}
+	}
+	agent.Spec.Harness.Hermes.DashboardEnabled = &off
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		InitContainers: []corev1.Container{{Name: a2aBridgeContainerName, Image: "cr/bridge-init"}},
+		Sidecars: []corev1.Container{
+			{Name: dashboardContainerName, Image: "cr/dashboard"},
+			{Name: "my-bridge", Image: "cr/bridge", Env: []corev1.EnvVar{{Name: "BRIDGE_CONCURRENCY", Value: "2"}}},
+		},
+	}
+	spec := buildPodTemplateSpec(agent, "h", "h", "h", "h", nil, renderOptions{imageVolumeSupported: true}).Spec
+	assertNoDuplicateContainerName(t, spec)
+	images := map[string]string{}
+	for _, c := range append(slices.Clone(spec.InitContainers), spec.Containers...) {
+		images[c.Name] = c.Image
+	}
+	if images[dashboardContainerName] != "cr/dashboard" {
+		t.Errorf("dashboard off: the CR's %s should render; got image %q", dashboardContainerName, images[dashboardContainerName])
+	}
+	if images[a2aBridgeContainerName] != "cr/bridge-init" {
+		t.Errorf("bridge declared: the CR's %s init container should render; got image %q", a2aBridgeContainerName, images[a2aBridgeContainerName])
+	}
+	if msg := containersDroppedMessage(agent, noPluginStaging); msg != "" {
+		t.Errorf("reported entries that render: %s", msg)
+	}
+
+	on := true
+	agent.Spec.Harness.Hermes.DashboardEnabled = &on
+	agent.Spec.Deployment.Sidecars = agent.Spec.Deployment.Sidecars[:1]
+	want := []string{
+		`spec.deployment.initContainers[0] "hermes-bridge"`,
+		`spec.deployment.sidecars[0] "platform-agent-dashboard"`,
+	}
+	if got := containersDroppedEntries(agent, noPluginStaging); !slices.Equal(got, want) {
+		t.Errorf("dashboard on, no declared bridge: entries = %q, want %q", got, want)
+	}
+	spec = buildPodTemplateSpec(agent, "h", "h", "h", "h", nil, renderOptions{imageVolumeSupported: true}).Spec
+	assertNoDuplicateContainerName(t, spec)
+}

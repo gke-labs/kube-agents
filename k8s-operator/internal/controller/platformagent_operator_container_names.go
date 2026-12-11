@@ -25,11 +25,14 @@ import (
 // Two kinds of name:
 //
 //   - The fixed ones, operatorContainerNames, rendered in every chat shape
-//     (TestEveryOperatorContainerNameIsListed). The webhook refuses a CR
-//     entry under one of them, with a ratchet for one the stored object
-//     already has. The one exception is a sidecar named hermes-bridge: that
-//     is how a CR declares its own bridge, and the operator renders none
-//     beside it (a2aBridgeDeclared).
+//     (TestEveryOperatorContainerNameIsListed), the dashboard only while it
+//     is enabled and the bridge only when the CR declares none. The webhook
+//     refuses a CR entry under any of them, with a ratchet for one the
+//     stored object already has. The one exception is a sidecar named
+//     hermes-bridge: that is how a CR declares its own bridge, and the
+//     operator renders none beside it (a2aBridgeDeclared). The render
+//     leaves an entry out only where the operator renders that container
+//     (operatorContainerRendered).
 //   - An AgentPlugin's staging init container, buildPluginStagingContainerName,
 //     rendered only when image volumes are unsupported and only for the
 //     plugins attached. The webhook sees neither, so only the render drops
@@ -143,11 +146,33 @@ func attachedPluginStagingFrom(ctx context.Context) pluginStaging {
 	return attachedPluginStaging(plugins, supported)
 }
 
+// operatorContainerRendered reports whether the operator renders a container
+// under this fixed name into this agent's Pod, so that a CR entry under it on
+// that list collides. Two of the names are conditional: the dashboard renders
+// only while enabled, and the operator renders no bridge beside a declared
+// one, so an init container named hermes-bridge collides only when no
+// sidecar is the declared bridge. The webhook refuses every fixed name
+// whatever the spec says, since a later edit could turn either on; the
+// render and ContainersDropped leave out only an entry that collides, so a
+// CR that reconciled keeps its container.
+func operatorContainerRendered(agent *agentv1alpha1.PlatformAgent, name string, sidecar bool) bool {
+	if !OperatorContainerNameReserved(name, sidecar) {
+		return false
+	}
+	switch name {
+	case dashboardContainerName:
+		return isDashboardEnabled(agent)
+	case a2aBridgeContainerName:
+		return !a2aBridgeDeclared(agent)
+	}
+	return true
+}
+
 // crContainerDropped reports whether the render leaves out this CR container:
-// under a fixed operator name, or under the staging name of a plugin it
-// stages.
-func crContainerDropped(c corev1.Container, sidecar bool, ps pluginStaging) bool {
-	if OperatorContainerNameReserved(c.Name, sidecar) {
+// under a fixed operator name the operator renders for this agent, or under
+// the staging name of a plugin it stages.
+func crContainerDropped(agent *agentv1alpha1.PlatformAgent, c corev1.Container, sidecar bool, ps pluginStaging) bool {
+	if operatorContainerRendered(agent, c.Name, sidecar) {
 		return true
 	}
 	_, staged := ps.byContainer[c.Name]
@@ -156,10 +181,10 @@ func crContainerDropped(c corev1.Container, sidecar bool, ps pluginStaging) bool
 
 // keptCRContainers is the list without the entries crContainerDropped leaves
 // out. The input is not modified.
-func keptCRContainers(containers []corev1.Container, sidecar bool, ps pluginStaging) []corev1.Container {
+func keptCRContainers(agent *agentv1alpha1.PlatformAgent, containers []corev1.Container, sidecar bool, ps pluginStaging) []corev1.Container {
 	var kept []corev1.Container
 	for _, c := range containers {
-		if !crContainerDropped(c, sidecar, ps) {
+		if !crContainerDropped(agent, c, sidecar, ps) {
 			kept = append(kept, c)
 		}
 	}
@@ -176,7 +201,7 @@ func keptCRSidecars(agent *agentv1alpha1.PlatformAgent) []corev1.Container {
 	if agent == nil || agent.Spec.Deployment == nil {
 		return nil
 	}
-	return keptCRContainers(agent.Spec.Deployment.Sidecars, true, noPluginStaging)
+	return keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, noPluginStaging)
 }
 
 // containersDroppedEntries names, field and index, each CR container the
@@ -196,7 +221,7 @@ func containersDroppedEntries(agent *agentv1alpha1.PlatformAgent, ps pluginStagi
 		{sidecarsField, agent.Spec.Deployment.Sidecars, true},
 	} {
 		for i, c := range list.containers {
-			if OperatorContainerNameReserved(c.Name, list.sidecar) {
+			if operatorContainerRendered(agent, c.Name, list.sidecar) {
 				entries = append(entries, fmt.Sprintf(containersDroppedEntryFormat, list.field, i, c.Name))
 			} else if plugin, ok := ps.byContainer[c.Name]; ok {
 				format := containersDroppedStagingEntryFormat

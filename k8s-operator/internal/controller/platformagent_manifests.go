@@ -3171,8 +3171,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// keeps the name, and the CR's is left out before anything else reads
 		// it (#9120, platformagent_operator_container_names.go).
 		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
-		initContainers = stripContainerMountsNamed(keptCRContainers(agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
-		sidecars = stripContainerMountsNamed(keptCRContainers(agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
+		initContainers = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
+		sidecars = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
 		sidecarVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.SidecarVolumes), dropUserVolume)
 		extraVolumes = stripMatching(stripHostPathVolumes(agent.Spec.Deployment.ExtraVolumes), dropUserVolume)
 		podAnnotations = agent.Spec.Deployment.PodAnnotations
