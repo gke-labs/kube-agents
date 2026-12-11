@@ -229,6 +229,10 @@ func TestTheListNamesOnlyAGatewayRenderedAsTheAgentsOwn(t *testing.T) {
 	const ns = "kubeagents-system"
 	agent := testAgent(ns, "platform-agent")
 	other := testAgent(ns, "other")
+	// The other agent is newer, so parked: agent is the active one whose
+	// gateway the list may name.
+	agent.CreationTimestamp = metav1.NewTime(time.Unix(1_700_000_000, 0))
+	other.CreationTimestamp = metav1.NewTime(time.Unix(1_700_000_600, 0))
 	for _, tc := range []struct {
 		name   string
 		mutate func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object
