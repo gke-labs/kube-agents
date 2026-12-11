@@ -90,8 +90,8 @@ WARNING_PREFIX = "warning: "
 # the broker's own raw-path allowlist (command_policy.KUBECTL_RAW_COLLECTIONS,
 # less the resources a scan skips, and less the Config Connector groups the
 # policy admits by suffix, which a scan does not know until discovery); every
-# other kind, a CRD or a Config Connector kind among them, is read with one `kubectl get <kind> --all-namespaces --chunk-size=500`, where
-# kubectl pages its requests and prints one reply. That reply the broker can
+# other kind, a CRD or a Config Connector kind among them, is read with one
+# `kubectl get <kind> --all-namespaces --chunk-size=500`, where kubectl pages its requests and prints one reply. That reply the broker can
 # cut, and a cut reply, or a failed read, sends the kind back to the
 # per-namespace path, so nothing is lost and a busy kind costs what it did.
 # The raw API returns `managedFields` without being asked and no `kind` on
