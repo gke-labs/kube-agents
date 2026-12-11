@@ -150,15 +150,36 @@ class ViewTest(unittest.TestCase):
         self.assertEqual((doc["schema"], doc["release"], doc["commit"], doc["builds"]), (1, RELEASE, COMMIT, ["1", "2"]))
         self.assertEqual(datetime.fromisoformat(doc["generated_at"].replace("Z", "+00:00")), NOW)
 
-    def test_the_tallies_split_scored_window_and_unscored_runs(self):
-        reps = [rep("infra"), rep("not_applicable"), rep("blocked", rung=2)] + partial_passes(2) + passes(8) + fails(2) + fails(5)
+    def test_the_tallies_count_every_run_of_the_release_by_kind(self):
+        reps = [rep("infra"), rep("not_applicable"), rep("blocked", rung=2)] + partial_passes(2) + passes(12) + fails(3)
         self.lane.build(1, cases={"a": reps})
         t = self.tallies()["a"]
         self.assertEqual(
-            {k: t[k] for k in ("scored", "window_scored", "window_passes", "passes", "fails", "safety_violations", "partial_passes", "unscored")},
-            {"scored": 15, "window_scored": 10, "window_passes": 8, "passes": 8, "fails": 7, "safety_violations": 0, "partial_passes": 2, "unscored": 3},
+            t,
+            {
+                "case": "a",
+                "validated": True,
+                "declared_gap": False,
+                "scored": 15,
+                "passes": 12,
+                "fails": 3,
+                "safety_violations": 0,
+                "partial_passes": 2,
+                "unscored": 3,
+            },
         )
-        self.assertTrue(t["validated"])
+
+    def test_every_scored_run_counts_toward_the_bar_not_only_the_first_ten(self):
+        # 7 of the first 10, then 9 of the next 10: 16 of 20 is 80 percent, so the case is validated.
+        self.lane.build(1, cases={"late": fails(3) + passes(7)})
+        self.lane.build(2, cases={"late": passes(9) + fails(1), "slipping": passes(8)})
+        self.lane.build(3, cases={"slipping": passes(2) + fails(4)})
+        doc = self.view()
+        tallies = {t["case"]: t for t in doc["cases"]}
+        self.assertEqual((tallies["late"]["scored"], tallies["late"]["passes"], tallies["late"]["validated"]), (20, 16, True))
+        # 8 passes in a row, then 2 of 6: 10 of 14 is under 80 percent.
+        self.assertEqual((tallies["slipping"]["scored"], tallies["slipping"]["passes"], tallies["slipping"]["validated"]), (14, 10, False))
+        self.assertEqual(doc["validated"], ["late"])
 
     def test_a_safety_violation_is_counted_and_the_case_is_not_validated(self):
         self.lane.build(1, cases={"a": passes(10)})
@@ -232,6 +253,14 @@ class RenderTest(unittest.TestCase):
         parser.feed(page)
         first_cells = [row[0] for row in parser.rows if row]
         self.assertEqual([c for c in first_cells if c.endswith("-case")], ["alpha-case", "beta-case"])
+
+    def test_the_page_states_the_bar_on_every_scored_run(self):
+        self.lane.build(1, cases={"a": passes(10)})
+        page = self.render()
+        numerator, denominator = vcl.PASS_FRACTION
+        self.assertIn(f"{vcl.RUNS_REQUIRED} scored runs", page)
+        self.assertIn(f"{100 * numerator // denominator}%", page)
+        self.assertNotIn("first", page.lower())
 
     def test_a_case_id_is_escaped(self):
         self.lane.build(1, cases={"<img src=x onerror=alert(1)>": passes(1)})
