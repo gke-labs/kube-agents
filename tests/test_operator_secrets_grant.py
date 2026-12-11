@@ -154,6 +154,7 @@ NAMESPACED_WRITE_KINDS = frozenset({
     ("coordination.k8s.io", "leases"),
     ("kubeagents.x-k8s.io", "agentschedules"),
     ("kubeagents.x-k8s.io", "dispatchjobtemplates"),
+    ("kubeagents.x-k8s.io", "schedulerunners"),
     ("networking.gke.io", "fqdnnetworkpolicies"),
     ("networking.k8s.io", "networkpolicies"),
     ("policy", "poddisruptionbudgets"),
@@ -228,6 +229,13 @@ NAMESPACED_VERBS_BY_KIND = {
 #                             on the install namespace's Role, not here.)
 #   agentschedules/status     update: Status().Update (writeStatus); get: the
 #                             read half.
+#   schedulerunners           get: the uncached reads of a namespace's list
+#                             (reconcileScheduleRunners and the creator policy
+#                             check, schedule_runners.go); list/watch: the
+#                             Watches() informer that requeues a namespace's
+#                             agents on an edit. (Its create/update/patch/
+#                             delete are on the install namespace's Role, not
+#                             here, and no aggregated role grants it.)
 #   teambindings              list/watch: the Watches() informer and the
 #                             reconciler's List (teambinding_controller.go);
 #                             get: the read half (no Get of a binding is
@@ -249,6 +257,7 @@ CR_VERBS_BY_RESOURCE = {
     "agentprofiles/status": frozenset({"get", "update"}),
     "agentschedules": frozenset({"get", "list", "watch"}),
     "agentschedules/status": frozenset({"get", "update"}),
+    "schedulerunners": frozenset({"get", "list", "watch"}),
     "teambindings": frozenset({"get", "list", "watch"}),
 }
 # Subresources the ClusterRole must not name at all: a row here with any verb

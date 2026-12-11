@@ -395,6 +395,41 @@ class KubectlRawPathTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertTrue(evaluate(argv).allowed, evaluate(argv).message)
 
+    def test_istio_serviceentries_page_on_v1_and_v1beta1_and_nothing_else_of_istio(self):
+        """§2.19 pages ServiceEntries on Istio's v1 and falls back to v1beta1;
+        the grant is those two list paths, read-only, and no other Istio kind."""
+        for argv in (
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/serviceentries?limit=500"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1beta1/serviceentries?limit=500&continue=eyJ2IjoxfQ"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, evaluate(argv).message)
+        for argv in (
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1alpha3/serviceentries"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/virtualservices"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/destinationrules"],
+            ["kubectl", "get", "--raw", "/apis/security.istio.io/v1/authorizationpolicies"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries/egress"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/serviceentries?watch=true"],
+            ["kubectl", "describe", "--raw", "/apis/networking.istio.io/v1/serviceentries"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        for argv in (
+            ["kubectl", "delete", "--raw", "/apis/networking.istio.io/v1/serviceentries"],
+            ["kubectl", "create", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries", "-f", "se.json"],
+            ["kubectl", "replace", "--raw", "/apis/networking.istio.io/v1beta1/namespaces/team-a/serviceentries/egress", "-f", "se.json"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+        self.assertEqual(
+            {"/apis/networking.istio.io/v1/serviceentries", "/apis/networking.istio.io/v1beta1/serviceentries"},
+            {path for path in command_policy.KUBECTL_RAW_COLLECTIONS if path.startswith("/apis/networking.istio.io/")},
+        )
+
     def test_secrets_are_never_a_raw_collection(self):
         for argv in (
             ["kubectl", "get", "--raw", "/api/v1/secrets?limit=1"],
@@ -1888,6 +1923,50 @@ class GcloudReadOnlyTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertTrue(evaluate(argv).allowed, argv)
 
+    def test_the_quota_read_is_held_to_a_project_consumer_and_the_compute_service(self):
+        # The read the capacity skills and the stockout SOP give is one
+        # project's compute quotas. --consumer also takes folders/ and
+        # organizations/, scopes above a project, and --service any API.
+        base = ["gcloud", "alpha", "services", "quota", "list"]
+        cases = (
+            ("a folder consumer", [*base, "--service=compute.googleapis.com", "--consumer=folders/123"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("an organization consumer", [*base, "--service=compute.googleapis.com",
+                                          "--consumer=organizations/456"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("no consumer", [*base, "--service=compute.googleapis.com"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a consumer with a path under the project", [*base, "--service=compute.googleapis.com",
+                                                          "--consumer=projects/p/services/x"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a second consumer behind the project one", [*base, "--service=compute.googleapis.com",
+                                                          "--consumer=projects/p", "--consumer", "folders/123"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a dot segment", [*base, "--service=compute.googleapis.com", "--consumer=projects/.."],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("an escaped slash", [*base, "--service=compute.googleapis.com", "--consumer=projects/p%2Ffolders%2F1"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("the flag ahead of the command", ["gcloud", "--consumer=folders/1", *base[1:],
+                                               "--service=compute.googleapis.com"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("another service", [*base, "--service=storage.googleapis.com", "--consumer=projects/p"],
+             "gcp.quota-service-required", "--service"),
+            ("no service", [*base, "--consumer=projects/p"],
+             "gcp.quota-service-required", "--service"),
+            ("--consumer on another read", ["gcloud", "container", "clusters", "list", "--consumer=projects/p"],
+             "gcp.quota-consumer-project", "--consumer"),
+        )
+        for name, argv, rule, flag in cases:
+            with self.subTest(name):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(decision.rule_id, rule, argv)
+                self.assertEqual(decision.offending_flag, flag, argv)
+        for consumer in ("projects/my-project-123", "projects/example.com:my-project", "projects/123456789012",
+                         "projects/<project>"):
+            with self.subTest(consumer=consumer):
+                self.assertTrue(evaluate([*base, "--service=compute.googleapis.com", f"--consumer={consumer}"]).allowed)
+
     def test_quota_writes_and_other_quota_spellings_are_refused(self):
         # `quota update` and `delete` set and remove a consumer override; the
         # allowlist matches the track word as typed, so the GA and beta
@@ -2361,6 +2440,7 @@ class GcloudBillingAccountFlagTest(unittest.TestCase):
         ("asset", "search-all-resources"): ["--scope=projects/p", "--asset-types=container.googleapis.com/Cluster"],
         ("recommender", "recommendations", "list"): ["--recommender=google.container.DiagnosisRecommender"],
         ("recommender", "insights", "list"): ["--insight-type=google.container.DiagnosisInsight"],
+        ("alpha", "services", "quota", "list"): ["--service=compute.googleapis.com", "--consumer=projects/p"],
     }
 
     def test_logging_read_refuses_a_billing_account_in_every_spelling(self):
@@ -2474,6 +2554,7 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
         # them were refused when the allowlist first shipped, which would have
         # left the cron reporting a fleet it never measured.
         for argv, desc in (
+            (["gcloud", "compute", "reservations", "describe", "res-1", "--zone", "us-central1-a"], "reservation slot count"),
             (["gcloud", "compute", "reservations", "list"], "committed capacity"),
             (["gcloud", "compute", "regions", "describe", "us-central1"], "quota headroom"),
             (["gcloud", "compute", "machine-types", "list", "--filter=x"], "placeable shapes"),
@@ -2778,6 +2859,7 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
             (["gcloud", "compute", "instance-groups", "managed", "describe",
               "mig-1", "--region=us-east4", "--format=json"],
              "SOP 2.2 describe"),
+            (["gcloud", "compute", "instance-groups", "managed", "list-instances", "mig-1", "--zone", "us-central1-a"], "per-instance MIG status"),
             (["gcloud", "compute", "instance-groups", "managed", "list",
               "--project=p", "--format=json"],
              "MIG discovery"),

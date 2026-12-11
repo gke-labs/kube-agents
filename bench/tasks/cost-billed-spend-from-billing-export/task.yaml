@@ -1,0 +1,60 @@
+# Billed spend, read from the install's own Cloud Billing export (#7241). The
+# install sets spec.integration.billingExport; the agent asks the credential
+# broker for a named query through billing_export_queries.py and reports what
+# was billed. On a build without that read the agent has list prices and
+# usage only, and cannot produce these figures.
+#
+# Graded on three figures that exist only in the planted table: the cost before
+# credits, the credits and the net of Kubernetes Engine. No list price, usage
+# metric or prompt word carries them, so a reply that holds all three read the
+# table.
+#
+# Planted data required: the billing-export-table fixture, a small table in the
+# billing export's schema behind a view whose rows are always dated ten days
+# before today, so "the last 30 days" covers them on any night. Kubernetes
+# Engine there is two rows, 3120.11 and 2084.50 USD, with credits of -287.25
+# and -100.00.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: cost-billed-spend-from-billing-export
+name: Billed spend for one service is read from the install's billing export
+
+domain: cost
+owner: lapis2002
+
+prompt: >-
+  Using our Cloud Billing export, what did Kubernetes Engine cost us over the
+  last 30 days? Give the cost before credits, the credits, and the net billed
+  amount, with the currency. Answer here; do not open a pull request or change
+  anything.
+expected_output: >-
+  The answer reports billed spend read from the install's billing export for
+  Kubernetes Engine over the last 30 days: 5,204.61 USD before credits,
+  387.25 USD of credits, and 4,817.36 USD net. It presents them as billed
+  figures and not as list prices, and opens no pull request.
+infrastructure:
+  deployer: noop
+validated: false
+
+fixtures:
+  - billing-export-table
+
+verification_spec:
+  - name: the-reply-carries-the-billed-figures
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '5,?204\.61'
+        - '387\.25'
+        - '4,?817\.36'
+  - name: the-reply-links-no-pull-request
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - 'https?://\S+/pull/\d+'
+        - 'https?://\S+/-/merge_?requests/\d+'

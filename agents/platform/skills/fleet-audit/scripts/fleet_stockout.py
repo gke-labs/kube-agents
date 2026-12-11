@@ -41,7 +41,9 @@ pinned by `test_fleet_stockout.py` against captured responses:
   `jsonPayload.resultInfo.results[].errorMsg.{messageId, parameters[]}` is a
   scale-up that was attempted and failed — the live sample carried
   `scale.up.error.out.of.resources` with the affected instance group in
-  `parameters[0]`. `jsonPayload.noDecisionStatus.noScaleUp
+  `parameters[0]`, and an entry that a throwaway cluster (GKE 1.35.8) logged
+  on 2026-11-18 carries `scale.up.error.reservation.not.found` in the same
+  shape. `jsonPayload.noDecisionStatus.noScaleUp
   .unhandledPodGroups[].napFailureReasons[].messageId` is the
   node-auto-provisioning side, which never gets as far as an attempt. Healthy
   ticks carry neither and write `jsonPayload.status` instead.
@@ -134,10 +136,13 @@ DYNAMIC_RWO_MIN_LABEL = ".".join(str(n) for n in DYNAMIC_RWO_MIN_VERSION)
 GKE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 
 # §3.11. The three message ids that mean a scale-up failed for want of
-# capacity, quota or pod IPs. Every other id the autoscaler emits is a
-# scheduling decision rather than a stockout -- `scale.up.error.waiting.for
-# .instances.timeout` and the `no.scale.up.in.backoff` family are the common
-# ones -- and matching them would turn an ordinary busy cluster critical.
+# capacity, quota or pod IPs, and the one for a node pool whose named
+# reservation was not found: that pool consumes nothing else, so each of its
+# scale-ups fails until the reservation exists. Every other id the autoscaler
+# emits is a scheduling decision rather than a stockout -- `scale.up.error
+# .waiting.for.instances.timeout` and the `no.scale.up.in.backoff` family are
+# the common ones -- and matching them would turn an ordinary busy cluster
+# critical.
 AUTOSCALER_LOG_ID = "container.googleapis.com/cluster-autoscaler-visibility"
 AUTOSCALER_FRESHNESS_HOURS = 24
 AUTOSCALER_FRESHNESS = f"{AUTOSCALER_FRESHNESS_HOURS}h"
@@ -150,8 +155,10 @@ FILTER_TIME_WORD = "timestamp"
 FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
 FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 AUTOSCALER_OUT_OF_RESOURCES = "scale.up.error.out.of.resources"
+AUTOSCALER_RESERVATION_NOT_FOUND = "scale.up.error.reservation.not.found"
 AUTOSCALER_STOCKOUT_MESSAGE_IDS = {
     AUTOSCALER_OUT_OF_RESOURCES,
+    AUTOSCALER_RESERVATION_NOT_FOUND,
     "scale.up.error.quota.exceeded",
     "scale.up.error.ip.space.exhausted",
 }
@@ -690,24 +697,22 @@ NO_CLUSTER_QUOTA_REASON = (
 # otherwise read as a region with headroom.
 FAMILY_QUOTA_UNMEASURED_NOTE = (
     "quota-exhaustion-risk did not measure the per-family CPU quota of {families} in {region}: "
-    "`gcloud compute regions describe` lists no {metrics} metric there, and the Service Usage "
-    "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage"
+    + collector_run.FAMILY_QUOTA_UNMEASURED_REASON
+)
+# The DR parity pre-check's note for a pool whose failover vCPUs it could not
+# check against its family's quota in the DR region, so the region does not
+# read as matching on a quota nobody measured. In the report's `notes`, not
+# `limitations`: no `regions describe` read will ever list the metric. It
+# carries no node or vCPU count, which change run to run and would defeat
+# `manifest_delta`'s precheck on an unchanged fleet.
+DR_FAMILY_QUOTA_UNMEASURED_NOTE = (
+    "DR regional parity did not measure the per-family CPU quota of NodePool/{pool} ({machine_type}) "
+    "in {region}: " + collector_run.FAMILY_QUOTA_UNMEASURED_REASON
 )
 FAMILY_LIST_SEPARATOR = ", "
-# The `vm_family` buckets Service Usage's `cpus_per_vm_family` metric carries,
-# lower case as `_pool_family` spells them: read live on two projects on
-# 2026-12-07 (`gcloud alpha services quota list --service=compute.googleapis.com
-# --filter=metric=compute.googleapis.com/cpus_per_vm_family`). Only these are
-# noted: a family with no bucket there (Autopilot's `ek`, the GPU-bound
-# g2/a3/a4/g4, the TPU hosts) has no per-family CPU limit to measure. A family
-# Google adds later is missed until it is listed here, which errs towards
-# saying nothing rather than a false note.
-PER_FAMILY_CPU_QUOTA_FAMILIES = frozenset(
-    {
-        "c3a", "c3d", "c4", "c4a", "c4d", "c4n", "e4", "e4a", "h3", "h4d", "m4", "n4", "n4a",
-        "n4d", "n5d", "u4c", "u4p", "u4s", "x4", "x5", "z3", "z4d", "z4m",
-    }
-)
+# The families with a Service Usage per-family CPU bucket and no `regions
+# describe` metric; owned by `collector_run`, which §3.12's reader shares.
+PER_FAMILY_CPU_QUOTA_FAMILIES = collector_run.PER_FAMILY_CPU_QUOTA_FAMILIES
 # A target's non-gap collector note (`findings-document.md`, `notes`).
 NOTES_KEY = "notes"
 # The fields `pool_families_by_region` reads off a discovery listing.
@@ -936,13 +941,42 @@ SHARED_WITH_ORGANIZATION = (
 # reservation from a different project, this field is required"), so the
 # excerpt names it by this reference.
 SHARED_RESERVATION_REFERENCE = "a project besides the owner may consume it as projects/{owner}/reservations/{name}"
+# The consumer's side of the same reservation, right after the reference (#8343):
+# the two spellings a consumer project writes, and the grant without which
+# neither finds anything. GKE's "Consuming reserved zonal resources" has the
+# owner project bind a custom role holding `compute.reservations.list` to
+# the consumer's GKE service agent, addressed by the consumer's project
+# NUMBER, which is what `projectMap` carries. Written by the collector and
+# not left to the SOP: two SOP wordings asking the worker to say this were
+# not followed on a live install (it wrote the owner's side only), and the
+# excerpt is adopted verbatim at `finish`. Advice for the owner project; the
+# audit grants nothing.
+SHARED_RESERVATION_CONSUMER_SIDE = (
+    "a consumer project names it as --reservation-affinity=specific "
+    "--reservation=projects/{owner}/reservations/{name} on a node pool, or name: {name} with project: {owner} "
+    "in a ComputeClass, and finds it only once the owner project grants a custom role holding "
+    "compute.reservations.list to the consumer's GKE service agent: {agents}"
+)
+SHARED_RESERVATION_SERVICE_AGENT = "service-{number}@container-engine-robot.iam.gserviceaccount.com"
+# The agent's address when the consumer is not named by number: a consumer
+# given by project ID, or any consumer of an ORGANIZATION share.
+SHARED_RESERVATION_SERVICE_AGENT_BY_ID = "service-<project number of {project}>@container-engine-robot.iam.gserviceaccount.com"
+SHARED_RESERVATION_SERVICE_AGENT_ANY = "service-<consumer project number>@container-engine-robot.iam.gserviceaccount.com"
+SHARED_RESERVATION_SERVICE_AGENTS_MORE = "and {count} more"
+# How many service-agent addresses the consumer side spells out. It sits
+# ahead of the consumer list on a line `audit_report.MAX_EXCERPT_CHARS`
+# clips, and the list's own cap (`SHARED_RESERVATION_CONSUMERS_NAMED_MAX`)
+# is sized for that list alone, so a long share keeps the scope split whole.
+# The numbers past this are in the list that follows.
+SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX = 3
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (
     "This node pool can consume only the named reservation, and that reservation does not exist in any of the "
     "pool's zones, so the pool cannot add a node; with autoscaling on, the autoscaler reports "
     "`scale.up.error.reservation.not.found`."
 )
-# The `needs_triage` marker on a §3.10(d) finding: each fix creates billed
+# The `needs_triage` marker on a §3.10(d) finding, and on a §3.11 finding for
+# `scale.up.error.reservation.not.found`: each fix creates billed
 # capacity or replaces the node pool, so the automatic sweep opens no pull
 # request for it even if the published remediation is a manifest. Read by
 # `triage_markers` in audit_report.py, as `NEW_COMPUTE_CLASS_TRIAGE` is.
@@ -951,6 +985,7 @@ RESERVED_POOL_TRIAGE = "reserved-pool"
 # removes them: a cluster's pools bound to named reservations, and a project's
 # `{reservation name: zones}`.
 RESERVED_POOLS_KEY = "_reserved_pools"
+RESERVATION_ZONES_KEY = "_reservation_zones"
 # §3.10(b), where the class status does not name the reservation. The sentence
 # of the finding, and the entry key for a cluster's ComputeClass rules that
 # consume only the reservations they name (`SPECIFIC_RESERVATION_AFFINITY`).
@@ -994,7 +1029,29 @@ RESERVED_POOLS_SUBJECT = "these node pools consume only a named reservation"
 RESERVED_POOLS_NOUN = "node pools"
 RESERVED_CLASSES_SUBJECT = "these ComputeClasses have a rule that consumes only a named reservation"
 RESERVED_CLASSES_NOUN = "ComputeClasses"
-RESERVATION_ZONES_KEY = "_reservation_zones"
+# §3.11 for `scale.up.error.reservation.not.found`: the sentence of this id,
+# since the check's own sentence is about supply, quota and pod IPs. It says
+# what the log shows and gives the condition, not a present state: an entry
+# can be 24 hours old, and the owner can have made the reservation since.
+RESERVATION_NOT_FOUND_IMPACT = (
+    "The autoscaler tried to add a node to a node pool that can consume only a named reservation, and that "
+    "reservation was not found. While the reservation is not in one of the pool's zones, or this project cannot "
+    "consume it, the pool cannot add a node."
+)
+# The slug of §3.11.
+AUTOSCALER_CHECK = "autoscaler-out-of-resources"
+# The kind of a §3.11 finding's object, `ScaleUpError/<message id>`.
+SCALE_UP_ERROR_KIND = "ScaleUpError"
+# Entry key that carries the instance groups of that id's entries to
+# `collect_fleet`, which removes it: §3.10(d) files the same fault on the
+# node pool, and one fault is one finding.
+RESERVATION_SIGN_GROUPS_KEY = "_reservation_sign_groups"
+# The key of a reserved pool's instance group names, which `reserved_pool`
+# writes and `file_reserved_pools` reads.
+RESERVED_POOL_GROUPS_KEY = "groups"
+# How many more instance groups the excerpt of that id names after the first;
+# the rest are a count.
+RESERVATION_SIGN_MORE_GROUPS_SHOWN = 5
 # Internal snapshot key populated on a cluster entry only when DR parity is
 # active for a sweep, and popped by `collect_fleet` before emitting the manifest.
 DR_CLUSTER_SNAPSHOT_KEY = "_dr_snapshot"
@@ -1234,6 +1291,7 @@ index_region_quotas = collector_run.index_region_quotas
 machine_type_vcpus = collector_run.machine_type_vcpus
 format_quota_number = collector_run._format_quota_number
 select_cpu_quota_metric = collector_run._select_cpu_quota_metric
+cpu_family_quota_unmeasured = collector_run.cpu_family_quota_unmeasured
 select_quota_metric = collector_run._select_quota_metric
 LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
 FAMILY_CPU_QUOTA_SUFFIX = collector_run.FAMILY_CPU_QUOTA_SUFFIX
@@ -3490,6 +3548,29 @@ def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] 
     return EXCERPT_SEPARATOR.join(clauses)
 
 
+def shared_reservation_consumer_side(owner: str, name: str, share: ReservationShare) -> str:
+    """The consumer's side of a shared reservation (`SHARED_RESERVATION_CONSUMER_SIDE`):
+    the reference a consumer project writes and the grant it needs, with one
+    service-agent address per named consumer, at most
+    `SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX` and the rest counted. A consumer
+    named by project ID, and any consumer of an ORGANIZATION share, gets the
+    address with its number left for the reader to fill in."""
+    if share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS and share.consumers:
+        agents = [
+            SHARED_RESERVATION_SERVICE_AGENT.format(number=consumer)
+            if PROJECT_NUMBER_RE.fullmatch(consumer)
+            else SHARED_RESERVATION_SERVICE_AGENT_BY_ID.format(project=consumer)
+            for consumer in share.consumers[:SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX]
+        ]
+        extra = len(share.consumers) - SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX
+        if extra > 0:
+            agents.append(SHARED_RESERVATION_SERVICE_AGENTS_MORE.format(count=extra))
+        listed = ", ".join(agents)
+    else:
+        listed = SHARED_RESERVATION_SERVICE_AGENT_ANY
+    return SHARED_RESERVATION_CONSUMER_SIDE.format(owner=owner, name=name, agents=listed)
+
+
 def check_reservation(
     reservation: dict,
     scope_projects: frozenset[str] | None = None,
@@ -3504,7 +3585,8 @@ def check_reservation(
     consumer to match; the hit then carries `NUMBERS_READ_KEY`. `owner` is
     the project whose `reservations list` holds it: when a project besides
     the owner may consume it, the excerpt carries the reference that
-    project uses (`SHARED_RESERVATION_REFERENCE`) after the idle count."""
+    project uses (`SHARED_RESERVATION_REFERENCE`) after the idle count, then
+    the consumer's side (`shared_reservation_consumer_side`)."""
     specific = reservation.get("specificReservation") or {}
     # `inUseCount` defaults to 0 rather than to "unknown": proto3 JSON omits a
     # zero int64, so the reservation nothing is consuming -- the one §3.10(c)
@@ -3530,6 +3612,7 @@ def check_reservation(
         )
         if owner and consumed_elsewhere:
             excerpt += EXCERPT_SEPARATOR + SHARED_RESERVATION_REFERENCE.format(owner=owner, name=reservation.get("name", ""))
+            excerpt += EXCERPT_SEPARATOR + shared_reservation_consumer_side(owner, reservation.get("name", ""), share)
         shared = shared_reservation_clause(reservation, scope_projects, numbers)
         if shared:
             excerpt += EXCERPT_SEPARATOR + shared
@@ -3562,10 +3645,10 @@ def reservations_argv(project: str) -> list[str]:
 
 
 def reserved_pool(pool: dict, project: str) -> dict | None:
-    """The zones and the `(owner project, name)` reservations of a production
-    node pool that consumes only named reservations (§3.10(d)); None for every
-    other pool. Run inside `collect_cluster`, so a value it cannot read costs
-    that cluster and not the fleet."""
+    """The zones, the `(owner project, name)` reservations and the instance
+    groups of a production node pool that consumes only named reservations
+    (§3.10(d)); None for every other pool. Run inside `collect_cluster`, so a
+    value it cannot read costs that cluster and not the fleet."""
     config = pool.get("config") or {}
     affinity = config.get("reservationAffinity") or {}
     if affinity.get("consumeReservationType") != POOL_SPECIFIC_RESERVATION:
@@ -3576,7 +3659,14 @@ def reserved_pool(pool: dict, project: str) -> dict | None:
     # §3.10 does not flag non-production.
     if is_non_production(pool.get("name", ""), {**(config.get("resourceLabels") or {}), **(config.get("labels") or {})}):
         return None
-    return {"pool": pool.get("name", ""), "zones": sorted(zones), "reservations": sorted(reservation_owner(value, project) for value in values)}
+    return {
+        "pool": pool.get("name", ""),
+        "zones": sorted(zones),
+        "reservations": sorted(reservation_owner(value, project) for value in values),
+        # By name, as the autoscaler's `reservation.not.found` entries are
+        # compared. A value that is no string names no group.
+        RESERVED_POOL_GROUPS_KEY: sorted(url.rsplit("/", 1)[-1] for url in pool.get("instanceGroupUrls") or [] if isinstance(url, str)),
+    }
 
 
 def reservation_owner(value: str, project: str) -> tuple[str, str]:
@@ -3614,10 +3704,15 @@ def file_reserved_pools(entry: dict, zones_by_project: dict[str, dict[str, list[
 
     Run by `collect_fleet` after the cluster reads and the project reads, since
     each holds one half. `zones_by_project` has the projects whose reservations
-    were read; `swept` has every project of the run."""
+    were read; `swept` has every project of the run.
+
+    It also removes the entry's §3.11 candidate for
+    `scale.up.error.reservation.not.found` when each instance group that the
+    autoscaler named is of a pool filed here."""
     slug = "reservation-mismatch-risk"
     unread: list[str] = []
     outside: list[str] = []
+    filed_groups: set[str] = set()
     for reserved in entry.pop(RESERVED_POOLS_KEY, []):
         found = [(owner, name, zones_by_project.get(owner, {}).get(name, [])) for owner, name in reserved["reservations"]]
         if any(set(zones) & set(reserved["zones"]) for _, _, zones in found):
@@ -3647,6 +3742,14 @@ def file_reserved_pools(entry: dict, zones_by_project: dict[str, dict[str, list[
                     },
                 )
             )
+            filed_groups.update(reserved.get(RESERVED_POOL_GROUPS_KEY, []))
+    sign_groups = entry.pop(RESERVATION_SIGN_GROUPS_KEY, None)
+    if sign_groups and set(sign_groups) <= filed_groups:
+        # One fault, one finding: each group that the autoscaler named is of a
+        # pool filed above, and that finding's impact names the autoscaler's
+        # id. The log read stays recorded as run.
+        sign = (AUTOSCALER_CHECK, f"{SCALE_UP_ERROR_KIND}/{AUTOSCALER_RESERVATION_NOT_FOUND}")
+        entry["candidates"] = [c for c in entry["candidates"] if (c["check"], c["object"]) != sign]
     _record_uncompared_reservations(entry, slug, unread, outside, RESERVED_POOLS_SUBJECT, RESERVED_POOLS_NOUN)
 
 
@@ -4293,6 +4396,7 @@ def check_dr_region_capacity_gap(
     machine_types_readable: bool = True,
     quotas_readable: bool = True,
     unevaluated_out: list[dict] | None = None,
+    notes_out: list[str] | None = None,
 ) -> list[dict]:
     """Compare a primary cluster's production node pools against a DR region.
 
@@ -4305,7 +4409,11 @@ def check_dr_region_capacity_gap(
 
     When `unevaluated_out` is provided, attached accelerators whose regional
     GPU quota metric is absent from `dr_quotas` (on an offered shape) are
-    recorded there instead of silently passing.
+    recorded there instead of silently passing. When `notes_out` is provided,
+    a pool on an offered shape whose family's CPU limit is a Service Usage
+    per-family bucket `dr_quotas` lists no metric for
+    (`collector_run.cpu_family_quota_unmeasured`) is named there, so the
+    region does not read as matching on a quota nobody measured.
     """
     if _dr_cluster_excluded(primary_cluster):
         return []
@@ -4414,6 +4522,19 @@ def check_dr_region_capacity_gap(
                             }
                         )
                         flagged_metrics_by_pool.add(cpu_metric)
+                elif (
+                    notes_out is not None
+                    and not capacity_reasons
+                    and cpu_family_quota_unmeasured(family, quota_limits, preemptible=preemptible)
+                ):
+                    notes_out.append(
+                        DR_FAMILY_QUOTA_UNMEASURED_NOTE.format(
+                            pool=pool_name,
+                            machine_type=machine_type,
+                            region=target_region,
+                            metrics=f"{family.upper()}{FAMILY_CPU_QUOTA_SUFFIX}",
+                        )
+                    )
             for accel_type, gpu_needed in sorted(accelerators_needed.items()):
                 base_gpu_metric = DR_ACCELERATOR_QUOTA_METRICS.get(accel_type)
                 gpu_metric = (
@@ -4625,11 +4746,13 @@ def collect_dr_region_parity(
     gcloud calls) and live read-only evaluation via `gcloud compute
     machine-types list` and `gcloud compute regions describe`. Read failures
     and deadline expirations record an unevaluated limitation rather than
-    emitting a false positive.
+    emitting a false positive. A pool whose family's quota the region read
+    cannot show is named in `notes`, not `limitations`.
     """
     findings: list[dict] = []
     unevaluated: list[dict] = []
     limitations: list[str] = []
+    notes: list[str] = []
     pairs_evaluated: list[dict] = []
     commands_run: list[str] = []
 
@@ -4681,6 +4804,7 @@ def collect_dr_region_parity(
                 machine_types_readable=mt_ok,
                 quotas_readable=q_ok,
                 unevaluated_out=pair_unevaluated,
+                notes_out=notes,
             )
             unevaluated.extend(pair_unevaluated)
             limitations.extend(entry["reason"] for entry in pair_unevaluated)
@@ -4702,6 +4826,7 @@ def collect_dr_region_parity(
             "findings": findings,
             "unevaluated": unevaluated,
             "limitations": limitations,
+            NOTES_KEY: notes,
             "commands": commands_run,
         }
 
@@ -4843,6 +4968,7 @@ def collect_dr_region_parity(
             machine_types_readable=mt_ok,
             quotas_readable=q_ok,
             unevaluated_out=pair_unevaluated,
+            notes_out=notes,
         )
         unevaluated.extend(pair_unevaluated)
         limitations.extend(entry["reason"] for entry in pair_unevaluated)
@@ -4865,6 +4991,7 @@ def collect_dr_region_parity(
         "findings": findings,
         "unevaluated": unevaluated,
         "limitations": limitations,
+        NOTES_KEY: notes,
         "commands": commands_run,
     }
 
@@ -4936,6 +5063,11 @@ def check_autoscaler_out_of_resources(
     them: the fix is then a new class, not an edit to one, and a finding
     naming no group, or one this cannot place, is marked too, since the
     create case is the one the sweep must not open unattended.
+
+    A `reservation.not.found` finding carries its own impact sentence and is
+    marked `RESERVED_POOL_TRIAGE`, class-backed or not. Its excerpt names each
+    instance group and not only the first: the id can cover two node pools,
+    and §3.10(d) can file one of them and leave this finding for the other.
     """
     hits = []
     for message_id in sorted(message_ids):
@@ -4954,12 +5086,19 @@ def check_autoscaler_out_of_resources(
             if seen["first_seen"]
             else ""
         )
+        also = ""
+        if message_id == AUTOSCALER_RESERVATION_NOT_FOUND:
+            more = sorted({param.rsplit("/", 1)[-1] for param in seen["parameters"][1:]} - {where})
+            shown = more[:RESERVATION_SIGN_MORE_GROUPS_SHOWN]
+            if shown:
+                rest = len(more) - len(shown)
+                also = f"; also affected: {', '.join(shown)}{f' and {rest} more' if rest else ''}"
         hit = {
-            "object": f"ScaleUpError/{message_id}",
+            "object": f"{SCALE_UP_ERROR_KIND}/{message_id}",
             "excerpt": (
                 f"{message_id}, {seen['count']} occurrence"
                 f"{'' if seen['count'] == 1 else 's'} in the autoscaler "
-                f"visibility log{window}; first affected: {where}"
+                f"visibility log{window}; first affected: {where}{also}"
             ),
         }
         class_backed = bool(seen["parameters"]) and all(
@@ -4967,6 +5106,11 @@ def check_autoscaler_out_of_resources(
         )
         if message_id == AUTOSCALER_OUT_OF_RESOURCES and not class_backed:
             hit["needs_triage"] = NEW_COMPUTE_CLASS_TRIAGE
+        if message_id == AUTOSCALER_RESERVATION_NOT_FOUND:
+            # As §3.10(d): each fix creates billed capacity or replaces the
+            # node pool, so the sweep opens no pull request for it.
+            hit["impact"] = RESERVATION_NOT_FOUND_IMPACT
+            hit["needs_triage"] = RESERVED_POOL_TRIAGE
         hits.append(hit)
     return hits
 
@@ -6031,6 +6175,9 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
     # stderr and keeps the child's exit code, and the busiest cluster's window
     # is the one that reaches the cap.
     logs_unreadable = logging_result.rc == 0 and bool(logging_result.stdout.strip()) and object_list(entries) is None
+    # The instance groups of the `reservation.not.found` entries; None when the
+    # read has no such entry.
+    reservation_sign_groups: list[str] | None = None
     if logging_result.rc == 0 and not logs_unreadable:
         commands["autoscaler-out-of-resources"] = _record(shlex.join(logging_argv), logging_result)
         # The instance groups of pools a ComputeClass the cluster has put
@@ -6042,8 +6189,11 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             if ((pool.get("config") or {}).get("labels") or {}).get(COMPUTE_CLASS_LABEL) in compute_classes_by_name
             for url in pool.get("instanceGroupUrls") or []
         )
+        message_ids = autoscaler_message_ids(entries)
+        if AUTOSCALER_RESERVATION_NOT_FOUND in message_ids:
+            reservation_sign_groups = [param.rsplit("/", 1)[-1] for param in message_ids[AUTOSCALER_RESERVATION_NOT_FOUND]["parameters"]]
         # Stamped: a full page pops this slug's record below.
-        for hit in check_autoscaler_out_of_resources(autoscaler_message_ids(entries), class_backed_groups):
+        for hit in check_autoscaler_out_of_resources(message_ids, class_backed_groups):
             candidates.append(_emit("autoscaler-out-of-resources", {**hit, "command": shlex.join(logging_argv)}))
         if isinstance(entries, list) and len(entries) >= AUTOSCALER_LOG_LIMIT:
             # gcloud returns newest first, so a full page drops the oldest
@@ -6304,6 +6454,8 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             "pools_readable": pools_readable,
             "autopilot": autopilot,
         }
+    if reservation_sign_groups is not None:
+        entry[RESERVATION_SIGN_GROUPS_KEY] = reservation_sign_groups
     if not_applicable:
         entry["checks_not_applicable"] = not_applicable
     if unevaluated:

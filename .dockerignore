@@ -28,6 +28,26 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+
+# The test modules of the trees the images copy whole. An image imports none,
+# and a scanner of an image reports the sample credentials in them. A pattern
+# here keeps a file out of every layer of every image built from this
+# directory (the agent, credential-proxy, sandbox and worker images); a delete
+# in a later RUN leaves it in the layer that copied it. deploy/docker/Dockerfile
+# says more above its hermes-cleaned stage, and the last RUN of its `platform`
+# and `credential-proxy` stages fails the build if a test arrives.
+#
+# `testdata` directories are not here: they ship. An eval case has the agent
+# run a skill's script on a fixture from one (fleet-audit's
+# dr_region_capacity_gap.json).
+# tests/test_images_ship_no_tests_or_lockfiles.py holds these patterns to every
+# directory those two images copy, and fails when a file that ships, or an eval
+# case, names a path that a pattern here leaves out.
+agents/**/test_*.py
+agents/**/conftest.py
+agents/**/tests
+agents/**/__tests__
+
 node_modules/
 **/node_modules/
 .venv/

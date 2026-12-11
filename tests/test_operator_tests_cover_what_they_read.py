@@ -29,6 +29,7 @@ _COVERED_READS = {
     "a2a/lib/testdata": "a2a/lib/testdata/**",
     "a2a/dispatch/testdata": "a2a/dispatch/testdata/**",
     "kube-proxy/testdata": "kube-proxy/testdata/**",
+    "tests/scale/kwok/profiles": "tests/scale/kwok/profiles/**",
     "images.json": "images.json",
 }
 

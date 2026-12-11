@@ -6,6 +6,7 @@ Run: python3 -m unittest test_credential_proxy_api -v
 """
 
 import contextlib
+import gzip
 import http.client
 import itertools
 import json
@@ -1891,6 +1892,29 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(1, len(self.upstream_requests))
         self.assertEqual(f"/v3/projects/kagents-dev/timeSeries?{at_cap}", self.upstream_requests[0][0])
 
+    def test_the_answer_object_names_the_content_coding_of_the_upstream(self):
+        # `identity` and an empty header name no coding; the names are lower-cased.
+        for header, named in (
+            (None, ""), ("", ""), ("identity", ""), ("Identity", ""), ("gzip", "gzip"), ("GZIP", "gzip"),
+            ("gzip, identity", "gzip"), ("deflate, gzip", "deflate,gzip"),
+        ):
+            with self.subTest(header=header):
+                self.reply["headers"] = {} if header is None else {"Content-Encoding": header}
+                answer = self.relay.fetch(
+                    "monitoring.googleapis.com", "/v3/projects/kagents-dev/timeSeries", "Bearer broker-token"
+                )
+                self.assertEqual((named, b'{"timeSeries":[]}'), (answer.content_coding, answer.body))
+
+    def test_an_answer_in_a_content_coding_reaches_the_shell_role_as_it_came(self):
+        # The relay decodes nothing. The shell is no caller of
+        # REDACTED_OUTPUT_ROLES: its status, headers and bytes are as before.
+        coded = gzip.compress(b'{"timeSeries":[]}')
+        self.reply.update(body=coded, headers={"Content-Encoding": "gzip"})
+        status, headers, body = self._request(self.ALLOWED)
+        self.assertEqual((200, coded), (status, body))
+        self.assertEqual("application/json; charset=UTF-8", headers["Content-Type"])
+        self.assertNotIn("Content-Encoding", headers)
+
     def test_an_upstream_response_with_no_content_type_still_passes(self):
         self.reply.update(content_type="", body=b"raw")
         status, headers, body = self._request(self.ALLOWED)
@@ -2508,7 +2532,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling"},
+            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling", "hypercomputecluster", "bigquery"},
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)
@@ -2527,6 +2551,27 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         audits = self._audits(logs)
         self.assertEqual(["started", "completed"], [a["status"] for a in audits])
         self.assertEqual(["cloudbilling", "cloudbilling"], [a["subcommand"] for a in audits])
+
+    def test_hypercomputecluster_mldiagnostics_read_is_forwarded_with_hypercomputecluster_audit_subcommand(self):
+        self.reply.update(body=b'{"machineLearningRuns":[{"name":"projects/acme-tpu/locations/us-central1/machineLearningRuns/run-1"}]}')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, payload = self._json_request(
+                "/v1/gcp/hypercomputecluster.googleapis.com/v1alpha/projects/acme-tpu/locations/us-central1/machineLearningRuns?pageSize=20"
+            )
+        self.assertEqual(200, status)
+        self.assertEqual(
+            {"machineLearningRuns": [{"name": "projects/acme-tpu/locations/us-central1/machineLearningRuns/run-1"}]},
+            payload,
+        )
+        self.assertEqual(1, len(self.upstream_requests))
+        self.assertEqual(
+            "/v1alpha/projects/acme-tpu/locations/us-central1/machineLearningRuns?pageSize=20",
+            self.upstream_requests[0][0],
+        )
+        self.assertEqual(["hypercomputecluster.googleapis.com"], self.relay.hosts)
+        audits = self._audits(logs)
+        self.assertEqual(["started", "completed"], [a["status"] for a in audits])
+        self.assertEqual(["hypercomputecluster", "hypercomputecluster"], [a["subcommand"] for a in audits])
 
     def test_in_a_custom_universe_the_audit_subcommand_is_still_the_service_word(self):
         universe = "apis-tpczero.example"

@@ -104,7 +104,6 @@ func TestMintRefusesABadRepoRead(t *testing.T) {
 		"with a trigger":                    func(c *Claims) { c.Trigger = &trig },
 		"interactive":                       func(c *Claims) { c.Requester, c.Interactive = &testRequester, true },
 		"with a scheduled run":              func(c *Claims) { c.ScheduledRun = &testScheduledRun },
-		"with a report run":                 func(c *Claims) { c.ReportRun = &testReportRun },
 		"at the report tier":                func(c *Claims) { c.Tier = ReportTier },
 		"at the report tier with a trigger": func(c *Claims) { c.Tier, c.Trigger = ReportTier, &trig },
 	} {

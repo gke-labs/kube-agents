@@ -461,7 +461,7 @@ Between the two trials we fixed one cause of misses. The model sometimes answers
 in two different ways that do the same thing, such as looking up its own kanban card with no
 arguments one time and with its card's id the next. The cache had saved only one of the two, so a
 replay that got the other answer missed from then on. The fix lets replay accept either answer, as
-long as a recording really gave it ("Different words for the same answer" has the rules).
+long as a recording really gave it ("The same lookup called two ways" has the rules).
 
 | Case (share reused)                          | First trial | Second trial, after that fix |
 | -------------------------------------------- | ----------- | ---------------------------- |
@@ -473,11 +473,9 @@ long as a recording really gave it ("Different words for the same answer" has th
 
 The second column is the first replay pass of the second trial. Its other two passes reused
 nothing, for the midnight reason below. Of its 63%, 10 points (26 of the fleet case's 80) were six
-requests of one conversation served through the second key described under "Different words for the
-same answer". The trial ran that key with the earlier answers' tool calls blanked whole; the key as
-it now stands, with only `kanban_show`'s arguments blanked, serves the same six requests (checked
-offline against the trial's saved requests, with each recorded answer noted and checked the way the
-proxy did before it timed that check by the whole prefix rather than its last message).
+requests of one conversation served through the second key described under "The same lookup called
+two ways". The trial ran that key with the earlier answers' tool calls blanked whole, before the
+rules it serves by today.
 
 Every run passed, recordings and replays. And every replayed conversation that was served saved
 answers got the same pass or fail as the run it reused them from: 33 of 33 conversations in the
@@ -496,8 +494,8 @@ What the trials taught us:
   every worker, so a case whose recording took the other answer never matched again. Every fork
   the second trial served through the second key was this one: the same tool, different arguments,
   no words on either side. None differed in words alone. `kanban_show` only reads, so the second key
-  ignores its arguments and still serves this fork; for any other tool, arguments count ("Different
-  words for the same answer").
+  ignores its arguments and still serves this fork; for any other tool, arguments count ("The same
+  lookup called two ways").
 - **The day changes the key.** Every system prompt says which day the conversation started. The
   second trial's last two passes ran after midnight UTC and reused nothing, because every request
   now said Thursday where the recording said Wednesday. In CI the nightly records one day and
@@ -571,7 +569,8 @@ those). It's never shared with dev installs or customer installs, because the sa
 details about our test clusters.
 
 **The proxy has to remove secrets itself.** It sees every request before anything is cleaned up.
-LiteLLM does have a redaction plugin, but it's off by default and CI doesn't turn it on. So before
+LiteLLM does have a redaction plugin, on by default since #8467, but it masks credential patterns
+and e-mail addresses only, and rewrites only the request. So before
 the proxy stores anything, it runs the same cleanup that `worker_trajectory.py` already uses (the
 install's `AuditRedactor`, then the rules in `worker_transcript.py`). That cleanup already runs on the
 full tool output in today's eval records, but only the first 2,000 characters of each result are
@@ -705,20 +704,33 @@ The proxy only saves an answer when it came from the main setup with no fallback
 a fallback's answer as one a recording gave (see the next section). Its tests cover a reply that
 fell back and one from another setup; no live run has fallen back yet.
 
-**Different words for the same answer.** The model doesn't always word an answer the same way: one
-run says "Let me check the card" before a tool call and the next says nothing. The cache keeps one
-answer per request, so if a case's recording took the other wording, the next request (which
-includes that answer) never matches its recording, and the agents after it miss too.
+**The same lookup called two ways.** The model doesn't always call a tool the same way: a worker
+calls `kanban_show()` in one run and `kanban_show(task_id=…)` for its own card in the next. The
+cache keeps one answer per request, so if a case's recording took the other call, the next request
+(which includes that answer) never matches its recording, and the agents after it miss too.
 
-So the proxy also files each saved answer under a second key, where the words of the model's own
-earlier answers are left blank. Their tool calls stay in the key: the tool's name always, and its
-arguments too unless the tool is on a short list of tools that only read. A tool goes on that list
-only when its source shows that calling it changes nothing, with any arguments. Today the list is
-`kanban_show`, which reads a card and writes nothing. A worker that called `kanban_show()` in one
-run and `kanban_show(task_id=…)` for its own card in the next did the same thing, and the card it
-got back is in the key either way. A request
-that misses on the exact key can still be served from the second one, but only if:
+So the proxy also files each saved answer under a second key, where the model's own earlier
+answers are left blank except for their tool calls: the tool's name always, and its arguments too
+unless the tool is on a short list of tools that only read. A tool goes on that list only when its
+source shows that calling it changes nothing, with any arguments. Today the list is `kanban_show`,
+which reads a card and writes nothing, so a worker that called it either way did the same thing,
+and the card it got back is in the key either way. The second key also blanks an answer's words
+and thinking, but the proxy does not serve across those: a request that misses on the exact key can
+still be served from the second one, but only if:
 
+- no earlier answer has words or thinking, in this request or in the recorded request the saved
+  answer replied to, at the same positions: its text (a string or a list of parts) is empty or
+  whitespace, and so is any reasoning or thinking field. A thought signature is an id, not
+  thinking. Record mode reads the recorded side from the raw request and notes it in the saved
+  answer (`earlier_answers_silent`, never part of a key). An answer saved before that note is read
+  from the scrubbed messages record mode saves beside it, where an empty field the scrubber wrote
+  as `"null"`, `"[]"` or `"{}"` counts as blank; when those messages are not in the cache, the slot
+  is refused rather than assumed silent. Either refusal sends the request to the model, as a miss on
+  both keys does, and its line's `refused` guard says `answer_has_text` or
+  `recorded_history_unknown`. Record mode still files every answer under the second key. A slot
+  points at the first recording filed under it (a later one replaces it only when that answer is
+  gone), so when the first had words, the slot is refused even if a later silent recording shares
+  it;
 - every earlier answer in it is one the model really gave to that same point in a recording, and
   that the proxy itself recorded and could have stored: never one the client wrote into the history,
   and never an answer from a fallback. That point is read as of when the proxy first saw it whole
@@ -903,7 +915,10 @@ before stage 3 of the rollout (turning replay on):
   original run. So the eval record's token numbers, and rung 3's check that the run really called a
   model, both act as if the model was called. To show real savings per run, we match the proxy's log
   to runs the same way as above (card and task IDs) and add the replayed-token count to each run's
-  record afterwards.
+  record afterwards. Done for record and replay runs: each one's record carries its served and live
+  prompt tokens, matched by cards, then the `eval_run` tag, then the conversation, or says why it
+  has none; a shadow-mode run gets no counts
+  ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#in-ci)).
 
 ## Rollout
 

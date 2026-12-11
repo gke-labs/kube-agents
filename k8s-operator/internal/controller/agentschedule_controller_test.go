@@ -1297,6 +1297,141 @@ func TestAgentScheduleALongerScheduleDeadlineIsLostAtTheProfiles(t *testing.T) {
 	}
 }
 
+// clearRecordedDeadline drops the run's recorded deadline from status, as a
+// run accepted by an operator without the field has it, and as an older
+// operator's full status write leaves it.
+func (f *scheduleFixture) clearRecordedDeadline(t *testing.T) {
+	t.Helper()
+	s := f.get(t)
+	s.Status.ActiveTaskDeadlineSeconds = nil
+	if err := f.c.Status().Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A profile's deadline lowered while a run is in flight doesn't get the run
+// recorded Lost: the dispatcher set the task's deadline at the offer, so the
+// run still has two hours, and Forbid holds (#8284).
+func TestAgentScheduleALoweredProfileDeadlineDoesNotLoseARunInFlight(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want the queue, Job start and the profile's 7200", d)
+	}
+	f.at(t, hourAt(6, 20))
+	f.setProfileDeadline(t, 900)
+	for _, when := range []time.Time{hourAt(6, 21), hourAt(6, 40), hourAt(8, 19)} {
+		f.at(t, when)
+		if s := f.get(t); s.Status.ActiveTaskID == "" {
+			t.Fatalf("at %s the run was Lost against the lowered profile; it was given two hours", when.Format("15:04"))
+		}
+	}
+	f.at(t, hourAt(8, 21))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost || s.Status.ActiveTaskDeadlineSeconds != nil {
+		t.Fatalf("status = %+v; want Lost past the deadline it was given, and the deadline cleared", s.Status)
+	}
+}
+
+// A profile's deadline raised while a run is in flight doesn't keep the run
+// alive past the deadline it was given, when the dispatcher has ended it.
+func TestAgentScheduleARaisedProfileDeadlineIsLostAtTheGivenDeadline(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(6, 20))
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(6, 49))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the deadline it was given, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 51))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the 30 minutes it was given", s.Status)
+	}
+}
+
+// A profile's deadline raised while the run may still be queued is taken up:
+// the dispatcher's offer, which may come after the edit, gives the run the
+// raised deadline, so the run isn't recorded Lost before it ends.
+func TestAgentScheduleADeadlineRaisedWhileQueuedIsTakenUp(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(6, 5))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want the raised profile's, taken up inside the queue and Job start", d)
+	}
+	f.at(t, hourAt(8, 19))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the deadline the offer could have given it")
+	}
+	f.at(t, hourAt(8, 21))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the raised deadline plus grace", s.Status)
+	}
+}
+
+// A profile's deadline lowered while the run may still be queued doesn't
+// shorten the recorded one: the run is at worst recorded Lost late.
+func TestAgentScheduleADeadlineLoweredWhileQueuedKeepsTheRecorded(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.setProfileDeadline(t, 900)
+	f.at(t, hourAt(6, 5))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want it kept", d)
+	}
+}
+
+// A run with no recorded deadline, accepted by an operator that doesn't
+// record one (an upgrade mid-run) or left without it by one (a rollback, whose
+// status write drops the field), is judged as before: against the profile's
+// current deadline.
+func TestAgentScheduleARunWithNoRecordedDeadlineUsesTheProfiles(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.clearRecordedDeadline(t)
+	f.setProfileDeadline(t, 900)
+	f.at(t, hourAt(6, 34))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the profile's current deadline, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 36))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the profile's current 15 minutes", s.Status)
+	}
+	// The next run records its deadline again.
+	f.at(t, hourAt(6, 37))
+	f.at(t, hourAt(6, 0).Add(24*time.Hour))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+900 {
+		t.Fatalf("recorded deadline = %v; want the next run's own", d)
+	}
+}
+
 // The Accepted condition says when a schedule's deadline or turn cap isn't
 // what its runs get, and says nothing when it is.
 func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) {
@@ -1307,6 +1442,7 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 		maxTask  int
 		budget   int32 // the profile's spec.harness.maxTurns; 0 leaves the fixture's
 		noBudget bool  // the profile sets no spec.harness.maxTurns
+		exact    string
 		want     []string
 		notWant  []string
 	}{
@@ -1322,7 +1458,9 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 		{name: "turns within the default budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](20), noBudget: true, notWant: []string{"maxTurns"}},
 		{name: "turns above the default budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), noBudget: true,
 			want: []string{`spec.maxTurns 50 is above AgentProfile "fleet-audit"'s turn budget 20: each turn gets 20`}},
-		{name: "both notes", deadline: ptr.To[int64](900), turns: ptr.To[int32](300), budget: 120, want: []string{"spec.activeDeadlineSeconds 900 is not applied", "spec.maxTurns 300 is above"}},
+		// The whole message, so the join and the notes' order are pinned too.
+		{name: "both notes", deadline: ptr.To[int64](900), turns: ptr.To[int32](300), budget: 120,
+			exact: `the schedule parses and its profile allows the unattended tier; spec.activeDeadlineSeconds 900 is not applied: runs have the profile's 3600; spec.maxTurns 300 is above AgentProfile "fleet-audit"'s turn budget 120: each turn gets 120`},
 		// The install caps the profile's 3600 at 1800, so 1800 is what runs get.
 		{name: "capped equal", deadline: ptr.To[int64](1800), maxTask: 1800, notWant: []string{"not applied"}},
 		{name: "capped differs", deadline: ptr.To[int64](3600), maxTask: 1800, want: []string{"spec.activeDeadlineSeconds 3600 is not applied", "profile's 1800"}},
@@ -1346,6 +1484,9 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 			cond := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
 			if cond == nil || cond.Status != metav1.ConditionTrue {
 				t.Fatalf("Accepted = %+v; want True (a note, not a refusal)", cond)
+			}
+			if tc.exact != "" && cond.Message != tc.exact {
+				t.Errorf("message %q, want exactly %q", cond.Message, tc.exact)
 			}
 			for _, w := range tc.want {
 				if !strings.Contains(cond.Message, w) {
@@ -1833,9 +1974,40 @@ func TestAnAdmittedUserScheduleAboveItsProfilesTurnBudgetSaysSo(t *testing.T) {
 			if cond == nil || cond.Reason != agentScheduleReasonUserDeferred || !strings.HasPrefix(cond.Message, "admitted") {
 				t.Fatalf("Accepted = %+v, want %s, admitted", cond, agentScheduleReasonUserDeferred)
 			}
-			note := `spec.maxTurns 80 is above AgentProfile "fleet-audit"'s turn budget 50: each turn gets 50`
-			if got := strings.Contains(cond.Message, note); got != c.want {
-				t.Errorf("message %q: note present %v, want %v", cond.Message, got, c.want)
+			// The admission's own wording is the code's; what's pinned is the
+			// note after it and the join.
+			want := userScheduleAdmittedMessage
+			if c.want {
+				want += `; spec.maxTurns 80 is above AgentProfile "fleet-audit"'s turn budget 50: each turn gets 50`
+			}
+			if cond.Message != want {
+				t.Errorf("message %q, want exactly %q", cond.Message, want)
+			}
+		})
+	}
+}
+
+// A prompt schedule on a scriptsOnly profile can't run (the gateway refuses
+// every prompt run there), so its condition says that and carries no
+// maxTurns note: the note is about how a run is capped, and there is no run
+// (#8719).
+func TestAPromptScheduleOnAScriptsOnlyProfileCarriesNoTurnsNote(t *testing.T) {
+	for _, user := range []bool{false, true} {
+		t.Run(map[bool]string{false: "built-in path", true: "user schedule"}[user], func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				if user {
+					userScheduleMut(true)(s)
+				}
+				s.Spec.MaxTurns = ptr.To[int32](300)
+			})
+			f.setScriptsOnly(t, true)
+			f.at(t, hourAt(0, 45))
+			cond := acceptedOf(t, f)
+			if cond == nil || cond.Reason != agentScheduleReasonProfileScriptsOnly {
+				t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonProfileScriptsOnly)
+			}
+			if strings.Contains(cond.Message, "maxTurns") {
+				t.Errorf("message %q carries a maxTurns note on a schedule that can't run", cond.Message)
 			}
 		})
 	}

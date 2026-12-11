@@ -1266,6 +1266,7 @@ type snapshotEntry struct {
 
 type brokerSnapshotResponse struct {
 	Code          string           `json:"code"`
+	Role          string           `json:"role"`
 	Error         string           `json:"error"`
 	Revision      string           `json:"revision"`
 	ArchiveBase64 string           `json:"archiveBase64"`
@@ -1302,7 +1303,11 @@ func intersectSnapshotDocRoots(entries []snapshotEntry) []string {
 	return matched
 }
 
-func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *http.Client, endpoint, bearerToken string, body map[string]any) (int, []byte, brokerSnapshotResponse, error) {
+// errProjectSnapshot is a broker snapshot of a repository in project_repos,
+// or the broker's refusal of one (a path not found, over the ceiling).
+var errProjectSnapshot = errors.New("the broker reports a project repository; the curator does not index it from a caller's role")
+
+func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *http.Client, endpoint, bearerToken string, body map[string]any, expectProject bool) (int, []byte, brokerSnapshotResponse, error) {
 	reqBody, err := json.Marshal(body)
 	if err != nil {
 		return 0, nil, brokerSnapshotResponse{}, err
@@ -1331,8 +1336,30 @@ func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *htt
 	}
 	var parsed brokerSnapshotResponse
 	_ = json.Unmarshal(rawResp, &parsed)
+	isProject := strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject)
+	if isProject && !expectProject {
+		// Whatever role the caller asked to index under, the broker says this
+		// is a project repository. Its records never reach the shared bank,
+		// so the snapshot is never unpacked here. Only the project indexing
+		// path (indexProjectRepoLocked) accepts this label.
+		return resp.StatusCode, nil, brokerSnapshotResponse{}, errProjectSnapshot
+	}
+	if expectProject && !isProject {
+		// The curator's project_repos lists this repository but the broker
+		// answered it unlabelled: the two lists disagree, so nothing is
+		// indexed as project. The broker labels every answer it gives a
+		// project repository once its role is known, the too-large and
+		// path-not-found refusals included, so an unlabelled refusal is a
+		// repository the broker doesn't list as project, and is not indexed
+		// as an empty one.
+		return resp.StatusCode, nil, brokerSnapshotResponse{}, errNotProjectSnapshot
+	}
 	return resp.StatusCode, rawResp, parsed, nil
 }
+
+// errNotProjectSnapshot is a broker snapshot, asked for as project, of a
+// repository the broker doesn't list as one.
+var errNotProjectSnapshot = errors.New("the broker does not report a project repository; nothing is indexed as project memory")
 
 func (c *Curator) syncVerifiedSnapshotFromBrokerLocked(ctx context.Context, repoID string) error {
 	_, err := c.syncVerifiedSnapshotWithRevisionLocked(ctx, repoID)
@@ -1379,23 +1406,10 @@ func (c *Curator) syncVerifiedSnapshotWithRevisionLocked(ctx context.Context, re
 	if rawURL == "" || cleanRepo == "" {
 		return "", nil
 	}
-	endpoint, bearerToken, httpClient, err := c.prepareBrokerSnapshotClient()
-	if err != nil {
-		return "", err
-	}
-
-	status, rawResp, snap, err := c.postBrokerSnapshotRequest(ctx, httpClient, endpoint, bearerToken, map[string]any{
-		"repository": cleanRepo,
-		"maxBytes":   maxBrokerSnapshotBytes,
-	})
-	if err != nil {
-		return "", err
-	}
-
 	stagingRoot := c.verifiedBaseDir()
 	vDir := c.verifiedRepoDirFor(cleanRepo)
 	writeRepoID := filepath.Clean(vDir) != filepath.Clean(strings.TrimSpace(c.cfg.VerifiedRepoDir))
-	finishUnpack := func(rev string, tarBytes []byte) (string, error) {
+	return c.fetchBrokerSnapshotLocked(ctx, cleanRepo, false, func(rev string, tarBytes []byte) (string, error) {
 		if err := unpackVerifiedSnapshotArchive(stagingRoot, vDir, cleanRepo, tarBytes, writeRepoID); err != nil {
 			return "", err
 		}
@@ -1404,6 +1418,25 @@ func (c *Curator) syncVerifiedSnapshotWithRevisionLocked(ctx context.Context, re
 		c.queryCache = map[string]MemoryQueryResponse{}
 		c.mu.Unlock()
 		return strings.TrimSpace(rev), nil
+	})
+}
+
+// fetchBrokerSnapshotLocked asks the broker for cleanRepo's snapshot and hands
+// the archive to finishUnpack, narrowing to the record roots when the whole
+// tree is too large. expectProject says which broker label is acceptable
+// (postBrokerSnapshotRequest).
+func (c *Curator) fetchBrokerSnapshotLocked(ctx context.Context, cleanRepo string, expectProject bool, finishUnpack func(rev string, tarBytes []byte) (string, error)) (string, error) {
+	endpoint, bearerToken, httpClient, err := c.prepareBrokerSnapshotClient()
+	if err != nil {
+		return "", err
+	}
+
+	status, rawResp, snap, err := c.postBrokerSnapshotRequest(ctx, httpClient, endpoint, bearerToken, map[string]any{
+		"repository": cleanRepo,
+		"maxBytes":   maxBrokerSnapshotBytes,
+	}, expectProject)
+	if err != nil {
+		return "", err
 	}
 
 	switch status {
@@ -1429,7 +1462,7 @@ func (c *Curator) syncVerifiedSnapshotWithRevisionLocked(ctx context.Context, re
 			"repository": cleanRepo,
 			"paths":      matchedRoots,
 			"maxBytes":   maxBrokerSnapshotBytes,
-		})
+		}, expectProject)
 		if err2 != nil {
 			return "", err2
 		}
@@ -4041,19 +4074,22 @@ func (c *Curator) collectQueryRecordsLocked() []repoScopedRecord {
 	return out
 }
 
-func gitopsStateFilePaths() (managedPath, contextPath string) {
+func gitopsStateFilePaths() (managedPath, contextPath, projectPath string) {
 	if statePath := strings.TrimSpace(os.Getenv(gitopsStateEnv)); statePath != "" {
 		clean := filepath.Clean(statePath)
 		if root, err := os.OpenRoot(filepath.Dir(clean)); err == nil {
 			st, statErr := root.Stat(filepath.Base(clean))
 			_ = root.Close()
 			if statErr == nil && st.IsDir() {
-				return filepath.Join(clean, defaultManagedReposFile), filepath.Join(clean, defaultContextReposFile)
+				return filepath.Join(clean, defaultManagedReposFile), filepath.Join(clean, defaultContextReposFile),
+					filepath.Join(clean, defaultProjectReposFile)
 			}
 		}
-		return clean, filepath.Join(filepath.Dir(clean), defaultContextReposFile)
+		dir := filepath.Dir(clean)
+		return clean, filepath.Join(dir, defaultContextReposFile), filepath.Join(dir, defaultProjectReposFile)
 	}
-	return filepath.Join(defaultPodStateDir, defaultManagedReposFile), filepath.Join(defaultPodStateDir, defaultContextReposFile)
+	return filepath.Join(defaultPodStateDir, defaultManagedReposFile), filepath.Join(defaultPodStateDir, defaultContextReposFile),
+		filepath.Join(defaultPodStateDir, defaultProjectReposFile)
 }
 
 func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
@@ -4097,9 +4133,207 @@ func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
 	return entries, hasActiveLine
 }
 
+// projectStagingSuffix names where a project snapshot is unpacked while it
+// is indexed: a sibling of the curator's RepoDir (<RepoDir>.project-staging),
+// never inside it, since several readers walk the whole of RepoDir.
+const projectStagingSuffix = ".project-staging"
+
+func (c *Curator) projectStagingDir() string {
+	repoDir := strings.TrimSpace(c.cfg.RepoDir)
+	if repoDir == "" {
+		return ""
+	}
+	clean := filepath.Clean(repoDir)
+	return filepath.Join(filepath.Dir(clean), filepath.Base(clean)+projectStagingSuffix)
+}
+
+// indexProjectRepo indexes a repository the install's project_repos lists
+// into ProjectBankID. Its records come only from the broker's snapshot, which
+// must carry the project label (the broker admits the curator only while a
+// planner is named), so a caller can neither send records, batch them, nor
+// name a role. Each record must pass SourcesRefusal; one that doesn't is
+// dropped, and logged by id. Without Hindsight, project memory is off and
+// nothing is indexed. The records never enter the curator's local stores,
+// which shared queries read.
+func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string, req MemoryQueryRequest) MemoryQueryResponse {
+	refuse := func(msg string) MemoryQueryResponse {
+		return MemoryQueryResponse{Schema: MemoryQueryReplySchema, Bank: ProjectBankID, Repo: repoID, Error: msg}
+	}
+	if strings.TrimSpace(req.Role) != "" {
+		return refuse(fmt.Sprintf("repo %q is a project repository; a caller names no role for it", repoID))
+	}
+	if len(req.Records) > 0 || req.FromLocal || req.BatchTotal != 0 || req.BatchIndex != 0 || strings.TrimSpace(req.BatchID) != "" {
+		return refuse(fmt.Sprintf("repo %q is a project repository; its records come from the broker's snapshot only", repoID))
+	}
+	if c.cfg.Hindsight == nil {
+		return MemoryQueryResponse{Schema: MemoryQueryReplySchema, OK: true, Backend: "off", Repo: repoID}
+	}
+	if strings.TrimSpace(c.cfg.BrokerURL) == "" {
+		return refuse(ErrBrokerNotConfigured)
+	}
+
+	c.indexMu.Lock()
+	defer c.indexMu.Unlock()
+
+	// The snapshot is unpacked under the curator's own state (the container's
+	// root filesystem is read-only), outside the verified tree and the
+	// knowledge roots shared readers load, and removed when indexing ends.
+	// indexMu makes this the only project index running, so whatever is
+	// there already is a crashed index's leftover, cleared first.
+	stagingParent := c.projectStagingDir()
+	if stagingParent == "" {
+		return refuse("the curator has no state directory to stage a project snapshot in")
+	}
+	_ = os.RemoveAll(stagingParent)
+	if err := os.MkdirAll(stagingParent, recordDirPerm); err != nil {
+		c.log.Warn("curator: project staging unavailable", "repo", CanonicalRepoID(listEntry))
+		return refuse("the project snapshot could not be staged")
+	}
+	defer func() { _ = os.RemoveAll(stagingParent) }()
+	tmp, err := os.MkdirTemp(stagingParent, "curator-project-")
+	if err != nil {
+		return refuse("the project snapshot could not be staged")
+	}
+	vDir := filepath.Join(tmp, "repo")
+	// One key per repository whatever spelling the caller or the list uses:
+	// the tags, document ids and the stale-document sweep all use it, so the
+	// project:<repo> tag here is the one the project query asks for. The
+	// broker is asked for the repository as the install lists it.
+	cleanRepo := CanonicalRepoID(listEntry)
+	if cleanRepo == "" {
+		return refuse(fmt.Sprintf("repo %q has no canonical owner/name", repoID))
+	}
+	rev, err := c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, func(rev string, tarBytes []byte) (string, error) {
+		// An answer with no archive (too large with no record root, or no
+		// such path) has nothing to index, and the sync below would empty
+		// the bank on it. It indexes nothing and the bank keeps what it has.
+		if len(tarBytes) == 0 {
+			return "", errNotProjectSnapshot
+		}
+		if err := unpackVerifiedSnapshotArchive(tmp, vDir, cleanRepo, tarBytes, false); err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(rev), nil
+	})
+	if err != nil {
+		// The broker's refusals are the curator's own sentinels; anything
+		// else is answered generically, since an error can carry a body.
+		if errors.Is(err, errNotProjectSnapshot) {
+			return refuse(errNotProjectSnapshot.Error())
+		}
+		c.log.Warn("curator: project snapshot failed", "repo", cleanRepo)
+		return refuse("the project snapshot could not be fetched")
+	}
+	// Every record must pass ValidateRecord, as the shared path's knowledge
+	// records must. The shared loader also keeps an invalid project record
+	// so the shared sync can delete its old shared copy; nothing here needs
+	// that, so the project path loads on its own. An external doc counts the
+	// same: one parsed as a full record keeps its sources and is checked
+	// like any other, and one that isn't (an ADR, a runbook, a record
+	// missing a field) is not a valid record, so it is dropped too. Each
+	// refusal is logged by id.
+	var loaded, valid []Record
+	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
+		loaded, err = LoadRecords(vDir)
+		if err != nil {
+			resp := refuse("the project snapshot could not be read")
+			resp.Revision = rev
+			return resp
+		}
+		if ext, eErr := LoadSingleRepoExternalDocRecords(vDir); eErr == nil {
+			loaded = append(loaded, ext...)
+		}
+		for _, r := range loaded {
+			if len(ValidateRecord(r)) != 0 {
+				c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
+				continue
+			}
+			valid = append(valid, r)
+		}
+	}
+	kept := make([]Record, 0, len(valid))
+	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {
+		if why := SourcesRefusal(r.Meta.Sources); why != "" {
+			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", r.Meta.ID, "refusal", why)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	upserted, deleted, err := SyncProjectRecordsToHindsight(ctx, c.cfg.Hindsight, cleanRepo, kept)
+	if err != nil {
+		c.log.Warn("curator: project bank sync failed", "repo", cleanRepo, "upserted", len(upserted))
+		resp := refuse("the project bank could not be updated")
+		resp.Revision = rev
+		return resp
+	}
+	c.log.Info("curator: project repository indexed", "repo", cleanRepo, "records", len(upserted), "deleted", len(deleted), "dropped", len(loaded)-len(kept))
+	return MemoryQueryResponse{
+		Schema:   MemoryQueryReplySchema,
+		OK:       true,
+		Backend:  "hindsight",
+		Bank:     ProjectBankID,
+		Repo:     repoID,
+		Revision: rev,
+		Upserted: upserted,
+		Deleted:  deleted,
+	}
+}
+
+// loggableRecordID is r's id when it is a well-formed record id, and empty
+// otherwise, so a refused file's free-text id never reaches a log.
+func loggableRecordID(r Record) string {
+	if reRecordID.MatchString(r.Meta.ID) {
+		return r.Meta.ID
+	}
+	return ""
+}
+
+// repoIsConfiguredProject reports whether /etc/gitops/project_repos lists
+// repoID. It is asked before, and apart from, resolveConfiguredRepoRole: the
+// operator mounts this list alone into the curator, so an install with no
+// project repository resolves roles as it did before. A list that exists but
+// can't be read counts as listing every repository: a project repository is
+// never indexed on a read error.
+func repoIsConfiguredProject(repoID string) bool {
+	entry, err := configuredProjectEntry(repoID)
+	return entry != "" || err != nil
+}
+
+// configuredProjectEntry returns the /etc/gitops/project_repos entry naming
+// repoID ("" when none does), and the error when the list exists but can't be
+// read. A missing list lists nothing. Callers that act on a listed repository
+// (rather than refuse it) must refuse on the error too.
+func configuredProjectEntry(repoID string) (string, error) {
+	entries, err := configuredProjectEntries()
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		if SameRepoSlug(entry, repoID) {
+			return entry, nil
+		}
+	}
+	return "", nil
+}
+
+// configuredProjectEntries reads /etc/gitops/project_repos. A missing list
+// is empty; one that exists but can't be read is an error.
+func configuredProjectEntries() ([]string, error) {
+	_, _, projectPath := gitopsStateFilePaths()
+	raw, err := readFileViaRoot(projectPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	entries, _ := parseRepoStateEntries(raw)
+	return entries, nil
+}
+
 // resolveConfiguredRepoRole resolves repoID against /etc/gitops/managed_repos and /etc/gitops/context_repos.
 func resolveConfiguredRepoRole(repoID string) (role string, configured bool) {
-	managedPath, contextPath := gitopsStateFilePaths()
+	managedPath, contextPath, _ := gitopsStateFilePaths()
 	var managedEntries, contextEntries []string
 	var managedConfigured, contextConfigured bool
 	if raw, err := readFileViaRoot(managedPath); err == nil {
@@ -4223,12 +4457,31 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 		}
 	}
 	reqRole := strings.ToLower(strings.TrimSpace(req.Role))
+	// A caller never names a repository project: that role comes only from
+	// the install's project_repos (repoIsConfiguredProject).
 	if reqRole != "" && reqRole != RoleManaged && reqRole != RoleContext {
 		return MemoryQueryResponse{
 			Schema: MemoryQueryReplySchema,
 			Repo:   repoID,
 			Error:  fmt.Sprintf("invalid role %q: must be managed or context", req.Role),
 		}
+	}
+
+	// A project repository's records never reach shared memory: they go to
+	// the project bank, from the broker's snapshot alone
+	// (indexProjectRepo). Asked first, whatever role the caller names, and
+	// whether or not the other lists are mounted. An unreadable list indexes
+	// nothing, as project or shared.
+	projectEntry, projectErr := configuredProjectEntry(repoID)
+	if projectErr != nil {
+		return MemoryQueryResponse{
+			Schema: MemoryQueryReplySchema,
+			Repo:   repoID,
+			Error:  "the project repository list could not be read; nothing is indexed",
+		}
+	}
+	if projectEntry != "" {
+		return c.indexProjectRepo(ctx, repoID, projectEntry, req)
 	}
 
 	var role string
@@ -4563,6 +4816,52 @@ func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID 
 	return upserted, deleted, nil
 }
 
+// SyncProjectRecordsToHindsight makes ProjectBankID's documents for repoID
+// exactly records: each project record is retained under project:<repo>, and
+// every other document the bank holds for repoID is deleted. A project
+// repository's default branch is the whole truth, so nothing there outlives
+// its file. A record that isn't project memory is refused.
+func SyncProjectRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID string, records []Record) ([]string, []string, error) {
+	if hs == nil {
+		return nil, nil, errors.New("hindsight client is nil")
+	}
+	repo := strings.TrimSpace(repoID)
+	if repo == "" {
+		return nil, nil, errors.New("project sync: no repository named")
+	}
+	if err := hs.EnsureBankID(ctx, ProjectBankID); err != nil {
+		return nil, nil, err
+	}
+	keep := map[string]bool{}
+	upserted := make([]string, 0, len(records))
+	for _, r := range records {
+		if strings.TrimSpace(r.Meta.ID) == "" {
+			continue
+		}
+		if err := hs.RetainProjectRecord(ctx, repo, r); err != nil {
+			return upserted, nil, err
+		}
+		keep[r.DocumentID(repo)] = true
+		upserted = append(upserted, r.Meta.ID)
+	}
+	docs, err := hs.ListDocumentsTagged(ctx, ProjectBankID, []string{ProjectTagPrefix + repo})
+	if err != nil {
+		return upserted, nil, err
+	}
+	deleted := []string{}
+	prefix := DocPrefix + repo + ":"
+	for _, doc := range docs {
+		if !strings.HasPrefix(doc.ID, prefix) || keep[doc.ID] {
+			continue
+		}
+		if err := hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID); err != nil {
+			return upserted, deleted, err
+		}
+		deleted = append(deleted, doc.ID)
+	}
+	return upserted, deleted, nil
+}
+
 // SyncRecordsToHindsight upserts all valid local OKF records and external
 // documentation records into Hindsight and deletes only removed status:active or
 // status:superseded documents for repoID, preserving pending status:proposed and
@@ -4838,7 +5137,7 @@ func (c *Curator) syncAndCaptureDreamSnapshot(ctx context.Context, repoID string
 	status, rawResp, snap, err := c.postBrokerSnapshotRequest(ctx, httpClient, endpoint, bearerToken, map[string]any{
 		"repository": cleanRepo,
 		"maxBytes":   maxBrokerSnapshotBytes,
-	})
+	}, false)
 	if err != nil {
 		return dreamSnapshot{}, err
 	}
@@ -4883,7 +5182,7 @@ func (c *Curator) syncAndCaptureDreamSnapshot(ctx context.Context, repoID string
 				"repository": cleanRepo,
 				"paths":      matchedRoots,
 				"maxBytes":   maxBrokerSnapshotBytes,
-			})
+			}, false)
 			if err2 != nil {
 				return dreamSnapshot{}, err2
 			}
@@ -4946,7 +5245,7 @@ func (c *Curator) fetchDreamRootTar(ctx context.Context, repoID string, snap *dr
 		"repository": strings.TrimSpace(repoID),
 		"paths":      roots,
 		"maxBytes":   maxBrokerSnapshotBytes,
-	})
+	}, false)
 	if err != nil || status != http.StatusOK || respSnap.ArchiveBase64 == "" {
 		return nil, false
 	}
@@ -5367,6 +5666,12 @@ func (c *Curator) RunDreamForRepo(ctx context.Context, repoID string) (DreamRepo
 	cleanRepo := strings.TrimSpace(repoID)
 	if cleanRepo == "" {
 		cleanRepo = strings.TrimSpace(c.cfg.RepoID)
+	}
+	// A dream upserts what it reads, so a project repository is refused here,
+	// whoever calls: IndexRepo sends it to the project bank, and a dream
+	// writes only the shared one.
+	if repoIsConfiguredProject(cleanRepo) {
+		return DreamReport{}, fmt.Errorf("repo %q is a project repository; project records are not indexed into shared memory", cleanRepo)
 	}
 	if strings.TrimSpace(c.cfg.BrokerURL) == "" && strings.TrimSpace(c.cfg.VerifiedRepoDir) == "" {
 		return DreamReport{}, errors.New(ErrBrokerNotConfigured)

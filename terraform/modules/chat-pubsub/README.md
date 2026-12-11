@@ -24,7 +24,7 @@ module "chat_pubsub" {
 }
 ```
 
-The module reads `project_id`'s number to name the Workspace Add-ons service agent it grants publish on the topic. A caller that gives the module a `depends_on` should read the number outside it and pass it as `project_number`, as full-install does: a module-level `depends_on` defers the module's own read whenever a target has a planned change, and the grant's `member`, unknown until apply, forces the grant to be replaced while Google Chat keeps publishing to the topic. full-install's read is at plan time, so on a project without Resource Manager enabled, `cloudresourcemanager.googleapis.com` has to be enabled first, or the credentials need a quota project that has it.
+The module reads `project_id`'s number to name the Workspace Add-ons service agent it grants publish on the topic. A caller that gives the module a `depends_on` should read the number outside it, set `read_project_number = false` and pass the number as `project_number`, as full-install does: a module-level `depends_on` defers the module's own read whenever a target has a planned change, and the grant's `member`, unknown until apply, forces the grant to be replaced while Google Chat keeps publishing to the topic. Give `read_project_number` a literal or a plain variable, never a value derived from a data source: it decides whether the module's read exists, and `terraform import` leaves a data source it has not read unknown, so a count that turns on one fails every import. full-install's read is at plan time, so on a project without Resource Manager enabled, `cloudresourcemanager.googleapis.com` has to be enabled first, or the credentials need a quota project that has it.
 
 ### Cross-project and cross-organization Google Chat
 

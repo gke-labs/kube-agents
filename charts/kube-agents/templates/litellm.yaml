@@ -94,7 +94,11 @@
 {{- end }}
 {{- end }}
 {{- $redaction := .Values.litellm.redaction | default dict }}
-{{- $redactionEnabled := $redaction.enabled | default false }}
+{{- /*
+  On unless the operator sets it false (#8467). hasKey, not `default`:
+  `default` treats an explicit false as empty and would turn it back on.
+*/}}
+{{- $redactionEnabled := ternary $redaction.enabled true (hasKey $redaction "enabled") }}
 {{- /*
   The redaction rule file and the two Python modules that consume it, rendered
   only when the feature is on, so with it off the ConfigMap and the checksum
@@ -106,6 +110,7 @@
 {{- $redactionConfig := "" }}
 {{- $redactorSource := "" }}
 {{- $redactionCallbackSource := "" }}
+{{- $traceRedactionConfig := "" }}
 {{- if $redactionEnabled }}
 {{- $ip := $redaction.ip | default dict }}
 {{- /*
@@ -116,7 +121,17 @@
 {{- if and (hasKey $ip "action") (not (kindIs "string" $ip.action)) }}
 {{- fail (printf "litellm.redaction.ip.action must be a string, got %v; YAML reads a bare off/yes/no as a boolean, so quote it: action: \"off\"" $ip.action) }}
 {{- end }}
-{{- $ipAction := $ip.action | default "pseudonym" }}
+{{- /*
+  Unset follows how redaction got switched on (#8467). With enabled left at
+  the chart default it means "off": the request hook and the agent pod's rule
+  file redact credential patterns only, and the trace log keeps
+  pseudonymising IPs through $traceRedactionConfig below, as it did before
+  the default changed. With enabled set true explicitly it means "pseudonym",
+  what an install that opted in got before the default changed. An explicit
+  ip.action always wins.
+*/}}
+{{- $ipDefaultOff := and (not (hasKey $ip "action")) (not (hasKey $redaction "enabled")) }}
+{{- $ipAction := $ip.action | default (ternary "off" "pseudonym" $ipDefaultOff) }}
 {{- if not (has $ipAction (list "mask" "pseudonym" "off")) }}
 {{- fail (printf "litellm.redaction.ip.action %q is not one of mask, pseudonym, off" $ipAction) }}
 {{- end }}
@@ -145,6 +160,9 @@
 {{- end }}
 {{- end }}
 {{- $redactionConfig = toYaml (dict "ip" (dict "action" $ipAction "allowCidrs" ($ip.allowCidrs | default list)) "rules" $rules) }}
+{{- if $ipDefaultOff }}
+{{- $traceRedactionConfig = toYaml (dict "ip" (dict "action" "pseudonym" "allowCidrs" ($ip.allowCidrs | default list)) "rules" $rules) }}
+{{- end }}
 {{- $redactorSource = .Files.Get "files/redactor.py" }}
 {{- $redactionCallbackSource = .Files.Get "files/litellm_redaction_callback.py" }}
 {{- if or (empty $redactorSource) (empty $redactionCallbackSource) }}
@@ -264,6 +282,9 @@
 {{- $traceLogEnabled := default false .Values.litellm.traceLogEnabled }}
 {{- $traceLogPath := .Values.litellm.traceLogPath | default "/tmp/litellm_traces.jsonl" }}
 {{- $traceLogSource := "" }}
+{{- if not $traceLogEnabled }}
+{{- $traceRedactionConfig = "" }}
+{{- end }}
 {{- if $traceLogEnabled }}
 {{- /*
   Normalise, then compare: a path that clean rewrites (a `.` or `..`
@@ -311,7 +332,7 @@
   while those hooks are not shipped. The slot count reaches the pod as an env
   var, which rolls it by itself.
 */}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
+{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $traceRedactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
 {{- /*
   The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
   is). On, it and the LiteLLM pods are told apart by one label key with two
@@ -342,6 +363,10 @@ data:
   {{- if $redactionEnabled }}
   redaction.yaml: |
     {{- $redactionConfig | nindent 4 }}
+  {{- if $traceRedactionConfig }}
+  trace-redaction.yaml: |
+    {{- $traceRedactionConfig | nindent 4 }}
+  {{- end }}
   redactor.py: |
     {{- $redactorSource | nindent 4 }}
   litellm_redaction_callback.py: |
@@ -433,6 +458,9 @@ spec:
         checksum/config: {{ $checksumInput | sha256sum }}
     spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replicaCount "selectorLabels" "app: litellm")) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.litellm) }}
       {{- . | nindent 6 }}
       {{- end }}
       {{- /* Point at "default" when not on vertex_ai: omitting the field lets
@@ -657,6 +685,12 @@ spec:
             - name: KUBE_AGENTS_REDACTION_CONFIG
               value: /app/redaction.yaml
             {{- end }}
+            {{- if $traceRedactionConfig }}
+            # The trace log's own rule file: the request hook's rules with IP
+            # literals still pseudonymised, while ip.action is unset.
+            - name: KUBE_AGENTS_TRACE_REDACTION_CONFIG
+              value: /app/trace-redaction.yaml
+            {{- end }}
             {{- if or $redactionEnabled $traceLogEnabled }}
             # Salts the [rule:<hex>] pseudonyms. Optional: without it the
             # redactor warns and uses a per-pod salt, so tokens still redact
@@ -758,6 +792,11 @@ spec:
             - name: config-volume
               mountPath: /app/litellm_redaction_callback.py
               subPath: litellm_redaction_callback.py
+            {{- if $traceRedactionConfig }}
+            - name: config-volume
+              mountPath: /app/trace-redaction.yaml
+              subPath: trace-redaction.yaml
+            {{- end }}
             {{- else if $traceLogEnabled }}
             - name: config-volume
               mountPath: /app/redactor.py
@@ -881,10 +920,17 @@ spec:
   answers in the same volume (cacheDir). Record's are emptied as the collector
   copies them out, and the proxy counts them against REPLAY_DATA_MAX_BYTES with
   the logs and store, so the budget stays as it is. Replay's are the seeded
-  cache, which the replay lane holds to 1 GiB of disk outside the budget
-  (REPLAY_LANE_CACHE_MAX_BYTES in hack/ci-env.sh, fetch_cache.py), so the logs
-  and store get 768 MiB there, far more than the lane writes, and all three
-  stay 256 MiB under the volume. Replay serves answers, so it renders only
+  cache, which the replay lane holds outside the budget to 1 GiB of disk for
+  what it serves and 512 MiB for the stored messages a miss is diagnosed from
+  (REPLAY_LANE_CACHE_MAX_BYTES and REPLAY_LANE_MESSAGE_MAX_BYTES in
+  hack/ci-env.sh, fetch_cache.py), so the logs and store get 256 MiB there,
+  still far more than a lane writes of them, with the collector emptying each
+  file as it uploads. The fullest point is the collector's start, after the
+  lane's live arm and the seed: its first pass on the 2026-12-06 to 12-08
+  lanes uploaded about 12 MB from the two pods together, and each lane's whole
+  run wrote under 50 MB. All three stay 256 MiB under the volume. The budget
+  stops only the store and log writes, never serving, so an upload that stalls
+  costs the lane's report lines first. Replay serves answers, so it renders only
   with allowServe as well; the schema refuses either alone, and this refuses
   it again.
 */}}
@@ -894,7 +940,7 @@ spec:
 {{- fail "litellm.replayShadow: mode replay and allowServe true go together; set both or neither" }}
 {{- end }}
 {{- if eq $replayShadowMode "replay" }}
-{{- $replayShadowDataMaxBytes = 805306368 }}
+{{- $replayShadowDataMaxBytes = 268435456 }}
 {{- end }}
 {{- /*
   The proxy closes a log segment this long after its first line, and a pod
@@ -962,6 +1008,9 @@ spec:
       {{- end }}
     spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replayShadow.replicaCount "selectorLabels" (include "kube-agents.replayShadowSelectorLabels" .))) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with (include "kube-agents.podScheduling" $replayShadow) }}
       {{- . | nindent 6 }}
       {{- end }}
       serviceAccountName: "default"

@@ -1,0 +1,22 @@
+# An ignore file for the Wiz secret scan. `wizcli scan dir` reads this format.
+# It is not yet confirmed that the Wiz scan of the default branch reads it.
+# Shape: ignore -> secrets -> <secret detection rule ID> -> <file path> -> reason.
+# An entry covers one rule in one file. Add an entry only for a file whose
+# values are synthetic, and say in the comment what the file is.
+# tests/test_wiz_ignore_paths.py fails when a path here is not in the tree.
+ignore:
+  secrets:
+    # Git Credentials in URI. Each file below is a test or a test fixture. The
+    # URLs are inputs for the redactors and the repository-reference parsers,
+    # the passwords are made-up values, and no value is a credential.
+    SECRET-SYSTEM-25:
+      # The shared fixture of the redactor conformance tests. Every value is
+      # synthetic (see the description field of the file).
+      tests/conformance/fixtures/credential-shapes.json:
+        reason: RISK_ACCEPTED
+      # A table of repository references for the curator's parser.
+      a2a/cmd/curator/main_test.go:
+        reason: RISK_ACCEPTED
+      # URLs with user information for the forge resolver tests.
+      agents/platform/scripts/test_vcs_broker.py:
+        reason: RISK_ACCEPTED

@@ -138,6 +138,10 @@ const (
 	// answers itself under mode next (IsSetHomeCommand).
 	slashSetHomeWord = "sethome"
 	slashHermesWord  = "hermes"
+	// slashNewWord and slashResetWord start a fresh conversation
+	// (IsNewCommand).
+	slashNewWord   = "new"
+	slashResetWord = "reset"
 	// slashFeedbackSummaryWord is the one argument the gateway answers itself:
 	// "/feedback summary" posts the install's identifier-free usage and
 	// feedback summary (docs/designs/chat-feedback-command.md, part 7).
@@ -225,6 +229,24 @@ func slashWord(text, word string) (string, bool) {
 	return rest, true
 }
 
+// IsNewCommand reports whether the turn starts a fresh conversation: a bare
+// "/new" or its alias "/reset", or "/hermes new" (or "reset") where the chat
+// app registers no slash commands, case-insensitively. With text after it,
+// it is an ordinary turn.
+func IsNewCommand(text string) bool {
+	for _, word := range []string{slashNewWord, slashResetWord} {
+		if rest, ok := slashWord(text, word); ok && rest == "" {
+			return true
+		}
+	}
+	rest, ok := slashWord(text, slashHermesWord)
+	if !ok {
+		return false
+	}
+	fields := strings.Fields(rest)
+	return len(fields) == 1 && (strings.EqualFold(fields[0], slashNewWord) || strings.EqualFold(fields[0], slashResetWord))
+}
+
 // IsSessionOff reports whether a /session argument is the way back.
 // Normalized like IsStop, so "off." and "Off!" are the way back too and
 // never a first turn that opens the pod the user meant to leave.
@@ -254,6 +276,9 @@ func IsCommand(text string) bool {
 		return true
 	}
 	if _, ok := IsSessionCommand(text); ok {
+		return true
+	}
+	if IsNewCommand(text) {
 		return true
 	}
 	// The bare form and "/feedback summary", the two the gateway answers in

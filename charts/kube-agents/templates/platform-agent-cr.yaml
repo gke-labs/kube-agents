@@ -528,11 +528,18 @@ spec:
     sizingProfile: {{ . | quote }}
     {{- end }}
     {{- $availability := .Values.platformAgent.deployment.availability | default dict }}
-    {{- with include "kube-agents.compactFields" (dict
+    {{- $availabilityFields := include "kube-agents.compactFields" (dict
           "replicas" $availability.replicas
           "runtimeClassName" $availability.runtimeClassName) }}
+    {{- $availabilityScheduling := include "kube-agents.podScheduling" $availability }}
+    {{- if or $availabilityFields $availabilityScheduling }}
     availability:
+      {{- with $availabilityFields }}
       {{- . | nindent 6 }}
+      {{- end }}
+      {{- with $availabilityScheduling }}
+      {{- . | nindent 6 }}
+      {{- end }}
     {{- end }}
     {{- /*
       The operator applies spec.deployment.env AFTER its own container env, so
@@ -759,14 +766,15 @@ spec:
       variable through spec.deployment.env into the agent container. The image
       then applies the same rules to what it writes to its volume: agent.log,
       the terminal-output cache, the worker transcript, state.db and the kanban
-      board. Nothing is rendered while the switch is off or the chart does not
-      render the gateway, so a default render is unchanged. Each process reads
+      board. On by default (#8467); nothing is rendered while the switch is set
+      off or the chart does not render the gateway. Each process reads
       the file once at start: a long-lived process keeps the rules it started
       with while a new worker process reads the current file, so roll the pod
       to move them all.
     */}}
     {{- $redaction := (.Values.litellm | default dict).redaction | default dict }}
-    {{- $diskRedaction := and .Values.litellm .Values.litellm.enabled ($redaction.enabled | default false) }}
+    {{- /* On unless set false (#8467); hasKey, as in litellm.yaml. */}}
+    {{- $diskRedaction := and .Values.litellm .Values.litellm.enabled (ternary $redaction.enabled true (hasKey $redaction "enabled")) }}
     {{- with concat $env $userEnv }}
     env:
       {{- /*
@@ -1103,6 +1111,9 @@ spec:
     {{- end }}
   {{- end }}
   {{- with .Values.platformAgent.networkPolicy }}
+  {{- if .agentAPIClients }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.networkPolicy.agentAPIClients" "path" (list "networkPolicy") "field" "agentAPIClients") }}
+  {{- end }}
   networkPolicy:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -1138,6 +1149,16 @@ spec:
   {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- /*
+    The project planner is the one profile the credential broker lets clone
+    a project repository. Named only while that profile is enabled, so
+    an install without it renders no field and its pods don't roll.
+  */}}
+  {{- if and .Values.profiles .Values.profiles.projectPlanner .Values.profiles.projectPlanner.enabled }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "profiles.projectPlanner.enabled" "path" (list) "field" "projectPlanner") }}
+  projectPlanner:
+    profile: project-planner
   {{- end }}
   {{- $integ := .Values.platformAgent.integration }}
   {{- /* Runs the forge checks, and fails, before anything is written. */}}
@@ -1283,7 +1304,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1466,7 +1487,21 @@ spec:
       {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.enabled" "path" (list "integration" "teams") "field" "inbound") }}
       inbound:
         enabled: true
+        {{- with dig "inbound" "delivery" "" $integ.teams }}
+        {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.delivery" "path" (list "integration" "teams" "inbound") "field" "delivery") }}
+        delivery: {{ . | quote }}
+        {{- end }}
       {{- end }}
+    {{- end }}
+    {{- /* The read-only billing export queries
+           (docs/designs/billing-export-queries.md). The block is the
+           install's own facts, rendered as written; the CRD's schema refuses
+           what it must (a raw export with no acknowledgement, a limit below
+           BigQuery's minimum bill, text that is not a plain identifier). */}}
+    {{- with $integ.billingExport }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.billingExport" "path" (list "integration") "field" "billingExport") }}
+    billingExport:
+      {{- toYaml . | nindent 6 }}
     {{- end }}
   {{- end }}
 {{- end }}

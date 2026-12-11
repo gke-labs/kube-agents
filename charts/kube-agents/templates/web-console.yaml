@@ -3,13 +3,17 @@ The web console: a browser chat page for the Platform Agent, for installs with
 no chat platform configured. docs/site/src/content/docs/deploy/web-console.mdx
 is the user-facing page.
 
-Access is `kubectl port-forward` and nothing else, and three things here hold
-that line. The Service is ClusterIP with no way to change its type. The
-NetworkPolicy refuses all ingress from the pod network, so no other workload
-can reach the console and borrow the agent API key it holds — port-forwards
-enter from the node, which NetworkPolicy does not govern, and so do kubelet
-probes. And the binary refuses any Host that is not loopback, so a forwarded
-port cannot be reached through a rebinding DNS name in the operator's browser.
+Without webConsole.gateway, access is `kubectl port-forward` and nothing else,
+and three things here hold that line. The Service is ClusterIP with no way to
+change its type. The NetworkPolicy refuses all ingress from the pod network, so
+no other workload can reach the console and borrow the agent API key it holds —
+port-forwards enter from the node, which NetworkPolicy does not govern, and so
+do kubelet probes. And the binary refuses any Host that is not loopback, so a
+forwarded port cannot be reached through a rebinding DNS name in the operator's
+browser. webConsole.gateway is the one other way in: the NetworkPolicy then
+admits the ingress gateway's labelled pods in the named namespaces on the
+console's port, and the binary also answers the listed hosts, from the pod
+network only.
 
 One replica on purpose: a port-forward lands on one pod, and the console keeps
 which sessions have a turn in flight in memory.
@@ -45,6 +49,52 @@ The console has no credentials to read cloud IAM.
 {{- /* A Service name is a DNS label: 63 characters at most, and distinct from <release>-web-console. LITELLM_PEERS_HOST uses the same value. */ -}}
 {{- $name := printf "%s-web-console" (.Release.Name | trunc 51 | trimSuffix "-") }}
 {{- $peersName := printf "%s-web-console-litellm-peers" (.Release.Name | trunc 37 | trimSuffix "-") }}
+{{- /*
+webConsole.gateway opens the console to the install's ingress gateway: the
+listed hosts reach the binary as GATEWAY_HOSTS, and the policy below admits
+the ingress gateway's pods. The schema holds the block whole; what it cannot
+see is refused here.
+*/ -}}
+{{- $gateway := .Values.webConsole.gateway }}
+{{- if $gateway }}
+{{- if not (eq (toString $gateway.gatewayAuthenticates) "true") }}
+{{- fail "webConsole.gateway.gatewayAuthenticates must be true. Setting it states that every route on an ingress gateway named here that reaches this console authenticates its users and admits only those who should use it" }}
+{{- end }}
+{{- range $gateway.hosts }}
+{{- if or (has . (list "localhost")) (regexMatch "^[0-9.]+$" .) }}
+{{- fail (printf "webConsole.gateway.hosts: %q is a loopback name or an IP address; list the DNS names the ingress gateway serves the console on" .) }}
+{{- end }}
+{{- end }}
+{{- range $gateway.ingressFrom }}
+{{- if eq .namespace $.Release.Namespace }}
+{{- fail (printf "webConsole.gateway.ingressFrom: %q is the release's own namespace; name the namespace the ingress gateway's pods run in" .namespace) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /*
+identityToken.jwks is the issuer's key set document as JSON text. Helm reads
+a key's members n and y as booleans when the document is written as YAML, so
+the text is parsed here and anything else is refused with the reason.
+*/ -}}
+{{- $identityToken := dict }}
+{{- if $gateway }}
+{{- with $gateway.identityToken }}
+{{- $identityToken = deepCopy . }}
+{{- if hasKey . "jwks" }}
+{{- if not (kindIs "string" .jwks) }}
+{{- fail "webConsole.gateway.identityToken.jwks must be text: the issuer's key set document as one JSON string, for example jwks: '{\"keys\":[...]}'. Written as YAML, a key's members n and y are read as booleans and the key is lost" }}
+{{- end }}
+{{- $keySet := fromJson .jwks }}
+{{- if or (hasKey $keySet "Error") (not (kindIs "slice" $keySet.keys)) }}
+{{- fail "webConsole.gateway.identityToken.jwks is not a JSON key set document: it must be one JSON object with a keys list, as the issuer publishes it" }}
+{{- end }}
+{{- if or (not $keySet.keys) (gt (len $keySet.keys) 16) }}
+{{- fail "webConsole.gateway.identityToken.jwks must hold between 1 and 16 keys" }}
+{{- end }}
+{{- $_ := set $identityToken "jwks" $keySet }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -56,18 +106,35 @@ metadata:
     {{- include "kube-agents.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  {{- if $gateway }}
+  {{- /* The old pod is gone before the new one starts, so no pod without the
+         host list sits behind the open policy during a rollout. rollingUpdate
+         is set to null to clear what the API server filled in earlier. */}}
+  strategy:
+    type: Recreate
+    rollingUpdate: null
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: web-console
       app.kubernetes.io/instance: {{ .Release.Name }}
   template:
     metadata:
+      {{- if $gateway }}
+      annotations:
+        {{- /* A change of hosts or of peers replaces the pod, which closes the
+               connections a removed peer still holds. */}}
+        kubeagents.x-k8s.io/web-console-gateway-digest: {{ $gateway | toJson | sha256sum | quote }}
+      {{- end }}
       labels:
         app.kubernetes.io/name: web-console
         app.kubernetes.io/component: web-console
         {{- include "kube-agents.labels" . | nindent 8 }}
     spec:
       {{- with (include "kube-agents.imagePullSecrets" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.webConsole) }}
       {{- . | nindent 6 }}
       {{- end }}
       {{- if .Values.webConsole.environment.enabled }}
@@ -95,6 +162,14 @@ spec:
           env:
             - name: PORT
               value: "8080"
+            {{- if $gateway }}
+            - name: GATEWAY_HOSTS
+              value: {{ join "," $gateway.hosts | quote }}
+            {{- if $identityToken }}
+            - name: GATEWAY_IDENTITY_TOKEN
+              value: {{ toJson $identityToken | quote }}
+            {{- end }}
+            {{- end }}
             - name: HERMES_URL
               value: {{ printf "http://%s.%s.svc.cluster.local:8642" $agentName .Release.Namespace | quote }}
             - name: CLUSTER_NAME
@@ -215,7 +290,9 @@ spec:
             periodSeconds: 10
           readinessProbe:
             httpGet:
-              path: /healthz
+              {{- /* With the gateway block, a path only a binary that reads
+                     GATEWAY_HOSTS answers: an older image never becomes ready. */}}
+              path: {{ ternary "/healthz/gateway" "/healthz" (not (empty $gateway)) }}
               port: http
             initialDelaySeconds: 2
             periodSeconds: 5
@@ -260,7 +337,23 @@ spec:
       app.kubernetes.io/instance: {{ .Release.Name }}
   policyTypes:
     - Ingress
+  {{- if $gateway }}
+  ingress:
+    - from:
+        {{- range $gateway.ingressFrom }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace | quote }}
+          podSelector:
+            matchLabels:
+              kubeagents.x-k8s.io/console-ingress: "true"
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8080
+  {{- else }}
   ingress: []
+  {{- end }}
 {{- if .Values.litellm.enabled }}
 ---
 {{- /* Headless: DNS answers with one A record per ready LiteLLM pod, which is

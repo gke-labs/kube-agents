@@ -43,9 +43,26 @@ const DefaultAgentProfileQueueTimeoutSeconds = 3600
 // anything else in the same position.
 const AgentProfileTopicPattern = `^(shared\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?|agent\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)$`
 
+// AgentProfileTargetShapeNamespace is the one value of
+// AgentProfileSpec.TargetShape: the mark of a profile whose tasks are for one
+// namespace of a cluster (docs/designs/profile-namespace-bound.md, "The
+// profile and the binding").
+const AgentProfileTargetShapeNamespace = "namespace"
+
 // AgentProfileSpec defines the desired state of AgentProfile.
 // +kubebuilder:validation:XValidation:rule="!has(self.scripts) || self.scripts.all(s, s.timeoutSeconds <= self.lifecycle.activeDeadlineSeconds)",message="each spec.scripts timeoutSeconds must be at most spec.lifecycle.activeDeadlineSeconds"
 // +kubebuilder:validation:XValidation:rule="!has(self.identity) || !has(self.identity.serviceAccountName) || self.identity.serviceAccountName.size() == 0 || !has(self.allowedTiers) || size(self.allowedTiers) <= 1",message="spec.identity.serviceAccountName names one ServiceAccount, so it can serve only one tier: leave it unset (the operator creates one per tier) or allow one tier"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.clusterRef)",message="a profile with spec.targetShape may not set spec.clusterRef: it takes no cluster of its own"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.yieldToPinned) || !self.yieldToPinned",message="a profile with spec.targetShape may not set spec.yieldToPinned"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.identity) || !has(self.identity.serviceAccountName) || self.identity.serviceAccountName.size() == 0",message="a profile with spec.targetShape may not set spec.identity.serviceAccountName: the operator creates its ServiceAccounts"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.delegates) || !self.delegates",message="a profile with spec.targetShape may not set spec.delegates"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.repositoryReads) || !self.repositoryReads",message="a profile with spec.targetShape may not set spec.repositoryReads"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.bus) || ((!has(self.bus.publishTopics) || size(self.bus.publishTopics) == 0) && (!has(self.bus.subscribeTopics) || size(self.bus.subscribeTopics) == 0))",message="a profile with spec.targetShape may not set a topic in spec.bus"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.scripts) || size(self.scripts) == 0",message="a profile with spec.targetShape may not set spec.scripts"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.scriptsOnly) || !self.scriptsOnly",message="a profile with spec.targetShape may not set spec.scriptsOnly"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.allowedTiers) || !self.allowedTiers.exists(t, t == 'unattended')",message="a profile with spec.targetShape may not list the unattended tier in spec.allowedTiers"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.parameters) || !self.parameters.exists(p, p.name == 'project' || p.name == 'location' || p.name == 'cluster')",message="a profile with spec.targetShape may not declare the parameter project, location or cluster"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || (has(self.parameters) && self.parameters.exists(p, p.name == 'namespace' && has(p.required) && p.required))",message="a profile with spec.targetShape must declare the parameter namespace as required"
 type AgentProfileSpec struct {
 	// Description is the routing blurb, rendered into the A2A agent card.
 	// +kubebuilder:validation:MinLength=1
@@ -194,12 +211,33 @@ type AgentProfileSpec struct {
 
 	// ScriptsOnly, set, makes the profile run script-run tasks alone
 	// (#5622): the gateway refuses any other submission to it, a chat turn,
-	// a delegation or a schedule run with a prompt, and the dispatcher
-	// refuses one that reaches it anyway. It is an opt-in, never inferred
-	// from spec.scripts, so a profile with no scripts listed yet can still
-	// refuse model turns. Absent or false, the profile takes both.
+	// a model child or a schedule run with a prompt, and the dispatcher
+	// refuses one that reaches it anyway. A scheduled script run's child
+	// for a script spec.scripts lists is the one child it takes, and only
+	// while allowedTiers lists both unattended and read. It is an opt-in,
+	// never inferred from spec.scripts, so a profile with no scripts listed
+	// yet can still refuse model turns. Absent or false, the profile takes both.
 	// +optional
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
+
+	// TargetShape marks the profile for tasks whose target is one namespace
+	// of a cluster, not a whole cluster. The one value is namespace. With it
+	// set, the profile may set only description, persona, harness, tools,
+	// lifecycle, queueTimeoutSeconds, concurrency, allowedTiers, parameters
+	// and resources, with these limits: allowedTiers may not list the tier
+	// name unattended, and parameters must declare namespace as required and
+	// may not declare project, location or cluster. This rule reads the tier
+	// name; the operator refuses a profile with the mark that lists a Tier
+	// resource of the unattended mode under another name (IdentityReady is
+	// False, with the reason InvalidProfile). The operator reads the mark
+	// for two things: that refusal, and the warm pool, where the worker of
+	// the profile ends after each task that reached its start and the
+	// kubelet starts its container again. No other component reads the
+	// mark yet: a task of such a profile takes no target. Absent, none of
+	// this applies.
+	// +kubebuilder:validation:Enum=namespace
+	// +optional
+	TargetShape string `json:"targetShape,omitempty"`
 
 	// Resources is the pod resource class.
 	// +required
@@ -512,6 +550,18 @@ type AgentProfileStatus struct {
 // index rather than iterating: all() or exists() over the list, through the
 // optional oldSelf, is estimated far over the CEL cost budget even at 4.
 // +kubebuilder:validation:XValidation:rule="(!has(self.spec.allowedTiers) ? self.metadata.name.size() <= 50 : (self.metadata.name.size() + self.spec.allowedTiers[0].size() <= 54 && (size(self.spec.allowedTiers) < 2 || self.metadata.name.size() + self.spec.allowedTiers[1].size() <= 54) && (size(self.spec.allowedTiers) < 3 || self.metadata.name.size() + self.spec.allowedTiers[2].size() <= 54) && (size(self.spec.allowedTiers) < 4 || self.metadata.name.size() + self.spec.allowedTiers[3].size() <= 54))) || (oldSelf.hasValue() && !(!has(oldSelf.value().spec.allowedTiers) ? oldSelf.value().metadata.name.size() <= 50 : (oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[0].size() <= 54 && (size(oldSelf.value().spec.allowedTiers) < 2 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[1].size() <= 54) && (size(oldSelf.value().spec.allowedTiers) < 3 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[2].size() <= 54) && (size(oldSelf.value().spec.allowedTiers) < 4 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[3].size() <= 54))))",optionalOldSelf=true,message="AgentProfile name is too long for its tiers: each tier's bus identity is profile-<name>-<tier>, which must fit one 63-character label, so the name plus its longest allowed tier is at most 54 characters (50 with read alone, 44 with a 10-character tier such as unattended)"
+// The chart's helper profiles, helpers and helpers-cluster, take the
+// unattended tier only with spec.scriptsOnly set: a scheduled run may hand
+// them a script, never a prompt (a script child only while allowedTiers also
+// lists read). scriptsOnly is no chart value on
+// either, so the rule holds a hand-applied or hand-edited profile, and the
+// chart itself against a regression. The rule ratchets like the name bound,
+// so a helpers profile an earlier chart created with unattended and no
+// scriptsOnly keeps taking writes (status and finalizer removal included)
+// until the chart's next apply sets scriptsOnly on it. Like the name bound it
+// reads allowedTiers' four items by index: membership over the list, through
+// the optional oldSelf, is estimated far over the CEL cost budget.
+// +kubebuilder:validation:XValidation:rule="((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster') || !has(self.spec.allowedTiers) || !(self.spec.allowedTiers[0] == 'unattended' || (size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[1] == 'unattended') || (size(self.spec.allowedTiers) >= 3 && self.spec.allowedTiers[2] == 'unattended') || (size(self.spec.allowedTiers) >= 4 && self.spec.allowedTiers[3] == 'unattended')) || (has(self.spec.scriptsOnly) && self.spec.scriptsOnly)) || (oldSelf.hasValue() && !((oldSelf.value().metadata.name != 'helpers' && oldSelf.value().metadata.name != 'helpers-cluster') || !has(oldSelf.value().spec.allowedTiers) || !(oldSelf.value().spec.allowedTiers[0] == 'unattended' || (size(oldSelf.value().spec.allowedTiers) >= 2 && oldSelf.value().spec.allowedTiers[1] == 'unattended') || (size(oldSelf.value().spec.allowedTiers) >= 3 && oldSelf.value().spec.allowedTiers[2] == 'unattended') || (size(oldSelf.value().spec.allowedTiers) >= 4 && oldSelf.value().spec.allowedTiers[3] == 'unattended')) || (has(oldSelf.value().spec.scriptsOnly) && oldSelf.value().spec.scriptsOnly)))",optionalOldSelf=true,message="AgentProfile helpers or helpers-cluster may list the unattended tier only with spec.scriptsOnly set: a scheduled run may hand it a script, never a prompt"
 
 // AgentProfile is the Schema for the agentprofiles API.
 type AgentProfile struct {

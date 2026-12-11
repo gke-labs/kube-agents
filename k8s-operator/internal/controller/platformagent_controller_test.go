@@ -2107,14 +2107,17 @@ func TestBuildNetworkPolicy(t *testing.T) {
 	if len(netpol.Spec.PolicyTypes) != 2 {
 		t.Errorf("expected 2 PolicyTypes, got %d", len(netpol.Spec.PolicyTypes))
 	}
-	if len(netpol.Spec.Ingress) != 4 {
-		t.Fatalf("expected 4 Ingress rules (the agent namespace, the broker to the audit-report store, the managed-Prometheus collector on the watcher's port and on the chat plugin's), got %d", len(netpol.Spec.Ingress))
+	if len(netpol.Spec.Ingress) != 5 {
+		t.Fatalf("expected 5 Ingress rules (the agent API door, the broker to the audit-report store, the managed-Prometheus collector on the watcher's port and on the chat plugin's, and the dashboard port), got %d", len(netpol.Spec.Ingress))
 	}
 	if !reflect.DeepEqual(netpol.Spec.Ingress[1], auditReportStoreIngressRule(agent)) {
 		t.Errorf("expected the second Ingress rule to be the audit-report store's, got %v", netpol.Spec.Ingress[1])
 	}
-	if len(netpol.Spec.Ingress[0].Ports) != 3 {
-		t.Errorf("expected 3 ports in agent namespace ingress rule when dashboard enabled, got %d", len(netpol.Spec.Ingress[0].Ports))
+	if !reflect.DeepEqual(netpol.Spec.Ingress[0], agentAPIIngressRule(agent)) {
+		t.Errorf("expected the first Ingress rule to be the agent API door's, got %v", netpol.Spec.Ingress[0])
+	}
+	if dash := netpol.Spec.Ingress[len(netpol.Spec.Ingress)-1]; len(dash.Ports) != 1 || dash.Ports[0].Port.IntVal != dashboardPort {
+		t.Errorf("expected the last Ingress rule to be the dashboard port's when enabled, got %v", dash)
 	}
 	// The collector's rule: the watcher's metrics port alone, from the
 	// gke-gmp-system namespace and nothing narrower, matching the LiteLLM
@@ -2237,8 +2240,68 @@ func TestBuildNetworkPolicy_DashboardDisabled(t *testing.T) {
 	if !reflect.DeepEqual(netpol.Spec.Ingress[1], auditReportStoreIngressRule(agent)) {
 		t.Errorf("expected the second Ingress rule to be the audit-report store's, got %v", netpol.Spec.Ingress[1])
 	}
-	if len(netpol.Spec.Ingress[0].Ports) != 2 {
-		t.Errorf("expected 2 ports in agent namespace ingress rule when dashboard disabled, got %d", len(netpol.Spec.Ingress[0].Ports))
+	for _, rule := range netpol.Spec.Ingress {
+		for _, p := range rule.Ports {
+			if p.Port != nil && p.Port.IntVal == dashboardPort {
+				t.Errorf("a rule admits the dashboard port with the dashboard disabled: %v", rule)
+			}
+		}
+	}
+}
+
+// The agent API door (#4235): port 8643 alone, from the web console's pods
+// and the pods spec.networkPolicy.agentAPIClients names, and from no other
+// pod. 8642, the harness's own loopback port, takes no pod-network traffic,
+// so no rule admits it.
+func TestTheAgentAPIDoorAdmitsTheWebConsoleAndTheNamedClientsAlone(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"}}
+	rule := agentAPIIngressRule(agent)
+	if len(rule.Ports) != 1 || rule.Ports[0].Port == nil || rule.Ports[0].Port.IntVal != 8643 {
+		t.Fatalf("door ports = %v, want 8643 alone", rule.Ports)
+	}
+	want := []map[string]string{{"app.kubernetes.io/name": "web-console"}}
+	got := func(r networkingv1.NetworkPolicyIngressRule) []map[string]string {
+		var out []map[string]string
+		for _, p := range r.From {
+			if p.NamespaceSelector != nil || p.IPBlock != nil || p.PodSelector == nil ||
+				len(p.PodSelector.MatchExpressions) > 0 || len(p.PodSelector.MatchLabels) == 0 {
+				t.Fatalf("door peer %+v is not a namespace-local pod selector by labels", p)
+			}
+			out = append(out, p.PodSelector.MatchLabels)
+		}
+		return out
+	}
+	if g := got(rule); !reflect.DeepEqual(g, want) {
+		t.Fatalf("door peers with no clients named = %v, want the web console alone", g)
+	}
+
+	agent.Spec.NetworkPolicy = &agentv1alpha1.NetworkPolicySpec{AgentAPIClients: []agentv1alpha1.AgentAPIClient{
+		{PodLabels: map[string]string{"app": "chat-bridge", "tier": "integration"}},
+		{PodLabels: map[string]string{}},
+		// Refused by the API server; kept, it would fail the whole policy's apply.
+		{PodLabels: map[string]string{"my app": "x"}},
+		{PodLabels: map[string]string{"app": "not a value"}},
+	}}
+	want = append(want, map[string]string{"app": "chat-bridge", "tier": "integration"})
+	if g := got(agentAPIIngressRule(agent)); !reflect.DeepEqual(g, want) {
+		t.Fatalf("door peers with one client named = %v, want the web console and that client alone", g)
+	}
+
+	netpol := buildNetworkPolicy(agent, nil, defaultTestNetpolProfile(), false, "", false)
+	for _, r := range netpol.Spec.Ingress {
+		for _, p := range r.Ports {
+			if p.Port == nil {
+				continue
+			}
+			switch p.Port.IntVal {
+			case 8642:
+				t.Errorf("a rule admits 8642, the harness's loopback port: %v", r)
+			case 8643:
+				if !reflect.DeepEqual(got(r), want) {
+					t.Errorf("a rule admits 8643 from %v, not the door's peers", got(r))
+				}
+			}
+		}
 	}
 }
 
@@ -5933,7 +5996,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	ctx := context.Background()
 
 	// 0. Sync with empty managed_repos on fresh ConfigMap — should be a no-op and preserve unmanaged-static.yaml
-	err := r.syncGithubTokenMinterConfigMap(ctx, agent, "", "")
+	err := r.syncGithubTokenMinterConfigMap(ctx, agent, "", "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with empty repos failed: %v", err)
 	}
@@ -5947,7 +6010,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 1. Sync with managed_repos JSON: repo-1 and repo-2
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -5985,7 +6048,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 2. Remove repo-2 from managed_repos
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -6012,7 +6075,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 3. Sync with managed_repos including a cross-org repo (other-org/other-repo) — should skip creating other-repo.yaml
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed with cross-org repo: %v", err)
 	}
@@ -6042,7 +6105,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	err = r.syncGithubTokenMinterConfigMap(ctx, agentInferred, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/forbidden-org/forbidden-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agentInferred, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/forbidden-org/forbidden-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with inferred org failed: %v", err)
 	}
@@ -6069,7 +6132,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	err = r.syncGithubTokenMinterConfigMap(ctx, agentBadForge, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agentBadForge, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with an invalid forge failed: %v", err)
 	}
@@ -6097,7 +6160,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agentRefusedRepo, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agentRefusedRepo, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with a refused repository failed: %v", err)
 	}
 	if err := cl.Get(ctx, client.ObjectKey{Name: "github-token-minter-config", Namespace: "test-ns"}, updatedCM); err != nil {
@@ -6142,7 +6205,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 				Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{IntegrationSpec: integration},
 			},
 		}
-		if err := r.syncGithubTokenMinterConfigMap(ctx, agentMoved, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, ""); err != nil {
+		if err := r.syncGithubTokenMinterConfigMap(ctx, agentMoved, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", ""); err != nil {
 			t.Fatalf("%s: syncGithubTokenMinterConfigMap failed: %v", name, err)
 		}
 		if err := cl.Get(ctx, client.ObjectKey{Name: "github-token-minter-config", Namespace: "test-ns"}, updatedCM); err != nil {
@@ -6161,7 +6224,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{Slack: &agentv1alpha1.SlackSpec{}},
 		},
 	}
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agentChatOnly, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agentChatOnly, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with a chat-only integration failed: %v", err)
 	}
 }
@@ -6218,7 +6281,7 @@ func TestSyncGithubTokenMinterConfigMap_AdoptsPreRenderedKeys(t *testing.T) {
 	ctx := context.Background()
 
 	// Reconcile with managed_repos containing repo-1 and repo-2
-	err := r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "")
+	err := r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -6386,7 +6449,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 	managed := `[{"type":"github","url":"https://github.com/test-org/gitops"}]`
 
 	// 1. A context repository renders a read-only key; the managed one keeps the write rendering.
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6429,7 +6492,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 2. A second reconcile with the same lists changes nothing.
 	before := updatedCM.ResourceVersion
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6441,7 +6504,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 3. A repository in both lists is managed: write rendering, and absent from the read list.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed,
-		`[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6457,7 +6520,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 4. Removing the context entry prunes its key; a cross-org entry never renders one.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed,
-		`[{"type":"github","url":"https://github.com/other-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/other-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6472,7 +6535,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 5. Context entries alone, with no managed repository, still render.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, "",
-		`[{"type":"github","url":"https://github.com/test-org/tf-live"},{"type":"github","url":"https://github.com/test-org/tf-modules"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/tf-live"},{"type":"github","url":"https://github.com/test-org/tf-modules"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6514,7 +6577,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextReposNeedTheReadScope(t *testing.
 
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent,
 		`[{"type":"github","url":"https://github.com/test-org/gitops"}]`,
-		`[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	updatedCM := &corev1.ConfigMap{}
@@ -6568,7 +6631,7 @@ func TestSyncGithubTokenMinterConfigMap_NeverClaimsTheBaseTemplate(t *testing.T)
 			// Two reconciles: the second is the one that would read an
 			// overwritten template.
 			for i := 0; i < 2; i++ {
-				if err := r.syncGithubTokenMinterConfigMap(ctx, agent, lists.managed, lists.context); err != nil {
+				if err := r.syncGithubTokenMinterConfigMap(ctx, agent, lists.managed, lists.context, ""); err != nil {
 					t.Fatalf("sync %d failed: %v", i, err)
 				}
 			}
@@ -6691,7 +6754,7 @@ func TestSyncGithubTokenMinterConfigMap_UnparseableListLeavesTheConfigMapAlone(t
 			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 			ctx := context.Background()
 
-			if err := r.syncGithubTokenMinterConfigMap(ctx, agent, tc.managedRepos, tc.contextRepos); err != nil {
+			if err := r.syncGithubTokenMinterConfigMap(ctx, agent, tc.managedRepos, tc.contextRepos, ""); err != nil {
 				t.Fatalf("syncGithubTokenMinterConfigMap returned an error for an unparseable list: %v", err)
 			}
 
@@ -6751,7 +6814,7 @@ func TestSyncGithubTokenMinterConfigMap_AnUnreadableEntryKeepsEveryTrackedPolicy
 	ctx := context.Background()
 
 	managed := `[{"type":"github","url":"ssh://git@github.com:test-org/repo-x"},{"type":"github","url":"https://github.com/test-org/repo-1"}]`
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap() = %v", err)
 	}
 	got := &corev1.ConfigMap{}
@@ -7158,7 +7221,7 @@ func TestSyncGithubTokenMinterConfigMap_AnotherForgesEntryDoesNotHoldPruning(t *
 
 	managed := `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"gitlab","url":"https://gitlab.com/test-org/project"}]`
 	contextRepos := `[{"type":"gitlab","url":"https://gitlab.com/test-org/docs"}]`
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, contextRepos); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, contextRepos, ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap() = %v", err)
 	}
 	got := &corev1.ConfigMap{}

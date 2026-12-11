@@ -878,6 +878,7 @@ func TestTurnFate(t *testing.T) {
 		"/feedback":                 {true, nil},
 		"/feedback the bot is slow": {false, []string{"/feedback the bot is slow"}},
 		"/feedback summary":         {true, nil},
+		"/new":                      {false, []string{"/new"}},
 	} {
 		settled, texts := turnFate(text)
 		if settled != want.settled || strings.Join(texts, "|") != strings.Join(want.texts, "|") {
@@ -2221,6 +2222,207 @@ func TestAStreamedDelegationSettlesOnTheWakeTasksAnswer(t *testing.T) {
 				t.Errorf("answer from %v; want %s/%s", out.Outcome.AnswerFrom, fakeAddressee, wakeID)
 			}
 			mustContain(t, txt, wakeAnswer)
+			if out.Outcome.ChainPending {
+				t.Error("a chain that answered settled as pending")
+			}
+			mustNotContain(t, txt, "**pending**", "has not answered yet")
+		})
+	}
+}
+
+// A streamed delegated turn whose profile child waits queued at the
+// dispatcher follows no task until the wake (#8865). Past
+// delegationFollowGrace it settles pending: it says where the chain's answer
+// will come, rather than presenting the root's "delegated to" as the answer.
+// When the chain answers, poll_events returns the root's result frame as the
+// chain result for that root.
+func TestAPendingDelegationsAnswerReachesPollEvents(t *testing.T) {
+	url, js := testBus(t)
+	nc, err := nats.Connect(url, nats.UserInfo("admin", "admin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	rootID, childID := "task-queued-root", "task-queued-child"
+	_, err = nc.Subscribe("chat.console.*.in", func(m *nats.Msg) {
+		conv := "console:" + strings.Split(m.Subject, ".")[2]
+		var f ConsoleInFrame
+		if json.Unmarshal(m.Data, &f) != nil {
+			return
+		}
+		publishSubmission(t, js, fakeAddressee, rootID, conv, f.Text, "")
+		publishRun(t, js, fakeAddressee, rootID, "", false)
+		publishArtifact(t, js, fakeAddressee, rootID, lib.ArtifactDelegate, "cluster-a: inspect")
+		publishResult(t, js, fakeAddressee, rootID, "delegated to cluster-a")
+		publishStatus(t, js, fakeAddressee, rootID, lib.StateCompleted, true)
+		// Queued at the dispatcher: submitted, never run.
+		publishProfileSubmission(t, nc, "cluster-a", childID, conv, "inspect", rootID)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	b := dial(t, url)
+	convs := NewConversations().WithEvents(b.Events())
+	token, _, err := convs.ResolveCall("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, w, err := b.SendTurn(t.Context(), convs, token, "delegate", TurnAddress{}, 5*time.Second)
+	if err != nil || res.Task == nil {
+		t.Fatalf("SendTurn: res=%+v err=%v", res, err)
+	}
+	convs.initTaskStepState(*res.Task, token, DefaultConversation, false, res.Notices, w)
+	var out TurnStepOutcome
+	graced := false
+	for i := 0; i < 40; i++ {
+		out, err = b.WaitForTurnStep(t.Context(), convs, nil, *res.Task, time.Second)
+		if err != nil {
+			t.Fatalf("WaitForTurnStep: %v", err)
+		}
+		if !out.StillRunning {
+			break
+		}
+		// Once the poll waits on the chain, its grace is wound back rather
+		// than waited out.
+		convs.mu.Lock()
+		st := convs.steps[rootID]
+		convs.mu.Unlock()
+		st.mu.Lock()
+		if !st.awaitAnswerSince.IsZero() {
+			st.awaitAnswerSince = time.Now().Add(-delegationFollowGrace)
+			graced = true
+		}
+		st.mu.Unlock()
+	}
+	if out.StillRunning || !graced {
+		t.Fatalf("the turn did not settle on the grace (still running %v, grace reached %v)", out.StillRunning, graced)
+	}
+	if !out.Outcome.ChainPending {
+		t.Fatal("settled on the grace, but not as pending")
+	}
+	title, md, txt := FormatTurnCustomToolEnvelope(out)
+	mustContain(t, txt,
+		"Task `"+res.Task.String()+"`: **pending**; it delegated, and the delegated chain has not answered yet.",
+		"The root's delegation step, not the answer: `delegated to cluster-a`",
+		fmt.Sprintf("The delegated chain (root `%s`) has not answered yet: its answer will arrive on poll_events as the chain result "+
+			"for root `%s` (conversation_token `%s`, since %d); poll it there", rootID, rootID, token, out.Outcome.ReportCursor))
+	mustNotContain(t, txt, "**completed**", "no handoff or card subtask seen on them")
+	mustContain(t, title+md, statusPending)
+	mustNotContain(t, md, "delegated to cluster-a")
+
+	// The woken session answers; the gateway posts the chain's end under
+	// the root.
+	answer := "the root cause is a held slot"
+	end := resultFrame(rootID, false)
+	end.Text = answer
+	publishNotify(nc, token, end)
+	s := mustServer(t, PollEventsTool(b.Events(), convs))
+	got := poll(t, s, map[string]any{"conversation_token": token, "since": out.Outcome.ReportCursor, "wait_seconds": 10})
+	mustContain(t, got, "Chain result for root `"+rootID+"` (message `r-"+rootID, answer)
+	mustNotContain(t, got, "No new events", "Report from a card")
+}
+
+// A streamed delegated turn that followed a child which ended with no
+// result (it delegated on) can settle with no answer in view: its watch
+// closed (a caller that paused past MaxTurnWait), or a followed task is too
+// large to read. It settles pending, does not mark its root answered, and
+// the root's later result is returned by poll_events.
+func TestAnUnansweredChainThatLostItsViewStaysOwed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lose func(st *taskStepState, child TaskRef)
+	}{
+		{"watch closed", func(st *taskStepState, _ TaskRef) { st.closeAll() }},
+		{"unreadable child", func(st *taskStepState, child TaskRef) {
+			st.mu.Lock()
+			delete(st.finalTasks, child)
+			st.failedTasks[child] = ErrReadByteBudget
+			st.mu.Unlock()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, js := testBus(t)
+			nc, err := nats.Connect(url, nats.UserInfo("admin", "admin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(nc.Close)
+			rootID := "task-lost-root"
+			child := TaskRef{Addressee: "cluster-a", TaskID: "task-lost-child"}
+			_, err = nc.Subscribe("chat.console.*.in", func(m *nats.Msg) {
+				conv := "console:" + strings.Split(m.Subject, ".")[2]
+				var f ConsoleInFrame
+				if json.Unmarshal(m.Data, &f) != nil {
+					return
+				}
+				publishSubmission(t, js, fakeAddressee, rootID, conv, f.Text, "")
+				publishRun(t, js, fakeAddressee, rootID, "", false)
+				publishArtifact(t, js, fakeAddressee, rootID, lib.ArtifactDelegate, "cluster-a: inspect")
+				publishResult(t, js, fakeAddressee, rootID, "delegated to cluster-a")
+				publishStatus(t, js, fakeAddressee, rootID, lib.StateCompleted, true)
+				// The child delegates on: it ends with no result.
+				publishSubmission(t, js, child.Addressee, child.TaskID, conv, "inspect", rootID)
+				publishRun(t, js, child.Addressee, child.TaskID, "", false)
+				publishStatus(t, js, child.Addressee, child.TaskID, lib.StateCompleted, true)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := nc.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			b := dial(t, url)
+			convs := NewConversations().WithEvents(b.Events())
+			token, _, err := convs.ResolveCall("", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, w, err := b.SendTurn(t.Context(), convs, token, "delegate", TurnAddress{}, 5*time.Second)
+			if err != nil || res.Task == nil {
+				t.Fatalf("SendTurn: res=%+v err=%v", res, err)
+			}
+			convs.initTaskStepState(*res.Task, token, DefaultConversation, false, res.Notices, w)
+			convs.mu.Lock()
+			st := convs.steps[rootID]
+			convs.mu.Unlock()
+			var out TurnStepOutcome
+			lost := false
+			for i := 0; i < 40; i++ {
+				out, err = b.WaitForTurnStep(t.Context(), convs, nil, *res.Task, time.Second)
+				if err != nil {
+					t.Fatalf("WaitForTurnStep: %v", err)
+				}
+				if !out.StillRunning {
+					break
+				}
+				st.mu.Lock()
+				waiting := !st.awaitAnswerSince.IsZero()
+				st.mu.Unlock()
+				// Once the child is followed and the poll waits on the
+				// chain, it loses its view.
+				if waiting && !lost {
+					tc.lose(st, child)
+					lost = true
+				}
+			}
+			if out.StillRunning || !lost {
+				t.Fatalf("the turn did not settle after losing its view (still running %v, lost %v)", out.StillRunning, lost)
+			}
+			if !out.Outcome.ChainPending {
+				t.Fatal("settled with no answer in view, but not as pending")
+			}
+			_, _, txt := FormatTurnCustomToolEnvelope(out)
+			mustContain(t, txt, "**pending**", fmt.Sprintf("The delegated chain (root `%s`) has not answered yet", rootID))
+
+			end := resultFrame(rootID, false)
+			end.Text = "the chain's real answer"
+			publishNotify(nc, token, end)
+			s := mustServer(t, PollEventsTool(b.Events(), convs))
+			got := poll(t, s, map[string]any{"conversation_token": token, "since": out.Outcome.ReportCursor, "wait_seconds": 10})
+			mustContain(t, got, "Chain result for root `"+rootID+"`", "the chain's real answer")
 		})
 	}
 }

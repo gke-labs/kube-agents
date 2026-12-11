@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
@@ -80,13 +82,11 @@ const waitHandOffFailed = "hand-off-failed"
 
 const (
 	// terminalEnvelopePrefix starts every dispatcher terminal's envelope id.
-	// On the five-token form the rest is fixed per task (terminalEnvelopeID),
-	// so a terminal re-published after a redelivery (the first was published
-	// but the ack never landed) is dropped by the stream's duplicate window
-	// rather than stored twice. On the six-token form the rest is random per
-	// retry loop (sixTokenTerminalID), so no other writer can store a message
-	// under it first.
+	// The rest is random per retry loop (drawTerminalID), on both forms.
 	terminalEnvelopePrefix = "env-dispatch-terminal-"
+	// terminalIDBytes is how many random bytes a terminal's id
+	// carries: 128 bits, more than any writer can guess.
+	terminalIDBytes = 16
 	// noticeRole is the A2A role of the terminal's message.
 	noticeRole = "agent"
 	// noticeTextKind is the A2A part kind of its text.
@@ -108,18 +108,8 @@ func noticeText(reason, detail string) string {
 	return noticeReasonPrefix + reason + noticeDetailSeparator + detail
 }
 
-// terminalEnvelopeID is the envelope id of a task's dispatcher terminal on
-// the five-token form.
-// The TASKS stream's duplicate window is keyed on it alone, whatever the
-// subject, and a task id is unique only within its (profile, tier, kind)
-// durable, so it carries all four: a second profile's terminal for the same
-// task id is its own message, not a duplicate of the first's. The parts are
-// subject tokens, so none holds a dot and the dotted id is unambiguous.
-func terminalEnvelopeID(hk holdKey) string {
-	return terminalEnvelopePrefix + hk.profile + "." + hk.tier + "." + hk.kind + "." + hk.taskID
-}
-
-// publishTerminal is the dispatcher's one write to a task: a final status
+// publishTerminal is the dispatcher's write of a task's terminal (the hold
+// notice, sayHeld, is its only other write to a task): a final status
 // update on its `.supervisor` subject, the five-token
 // lib.TaskSupervisorSubject or the six-token lib.ProfileSupervisorSubject as
 // the dispatch config says (DispatchConfig.SupervisorSubjectFor; contract
@@ -143,32 +133,30 @@ func terminalEnvelopeID(hk holdKey) string {
 // long as it lasts.
 //
 // A duplicate ack is the write landing. The stream's duplicate window is
-// keyed on the envelope id alone, whatever the subject, so on the six-token
-// form the id is drawn at random (sixTokenTerminalID), kept in r while
+// keyed on the envelope id alone, whatever the subject, so the id is drawn
+// at random on both forms (drawTerminalID; the five-token form as the
+// six-token one, #6883), kept in r while
 // attempts succeed and drawn again after any that fails: no other writer can
 // store a message under an id it can't predict, or one it saw on a send that
 // wasn't stored, so a duplicate can only be this terminal's own earlier send
 // (#6883). A predictable id would let a message planted under it first, on a
 // subject readers don't take as this task's terminal, swallow the real one.
-// The cost: a dispatcher that restarts between the publish and the settle
-// re-publishes under a new id, so the subject can hold a second identical
-// final status, which readers fold past (the first final ends the fold).
+// The cost: a send stored but whose ack was lost, or a dispatcher that
+// restarts between the publish and the settle, re-publishes under a new id,
+// so the subject can hold a second identical final status, which readers
+// fold past (the first final ends the fold).
 func (d *Dispatcher) publishTerminal(ctx context.Context, r *terminalRefusal, hk holdKey, sub *lib.Envelope, state lib.TaskState, reason, detail string) error {
 	if r == nil {
 		r = &terminalRefusal{}
 	}
 	subject := d.src.Config().SupervisorSubjectFor(hk.profile, sub.TaskID)
-	id := terminalEnvelopeID(hk)
-	if subject != lib.TaskSupervisorSubject(hk.profile, sub.TaskID) {
-		if r.id == "" {
-			var err error
-			if r.id, err = sixTokenTerminalID(); err != nil {
-				return fmt.Errorf("draw the %s terminal's envelope id: %w", reason, err)
-			}
+	if r.id == "" {
+		var err error
+		if r.id, err = drawTerminalID(); err != nil {
+			return fmt.Errorf("draw the %s terminal's envelope id: %w", reason, err)
 		}
-		id = r.id
 	}
-	env, err := terminalEnvelope(sub, state, reason, detail, lib.WithEnvelopeID(id))
+	env, err := terminalEnvelope(sub, state, reason, detail, lib.WithEnvelopeID(r.id))
 	if err != nil {
 		return fmt.Errorf("build the %s terminal: %w", reason, err)
 	}
@@ -191,19 +179,15 @@ func (d *Dispatcher) publishTerminal(ctx context.Context, r *terminalRefusal, hk
 	return err
 }
 
-// sixTokenTerminalID is a six-token terminal's envelope id: the prefix and
+// drawTerminalID is a dispatcher terminal's envelope id: the prefix and
 // 128 bits from crypto/rand, which no other writer can predict.
-func sixTokenTerminalID() (string, error) {
-	var b [sixTokenTerminalIDBytes]byte
+func drawTerminalID() (string, error) {
+	var b [terminalIDBytes]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
 	return terminalEnvelopePrefix + hex.EncodeToString(b[:]), nil
 }
-
-// sixTokenTerminalIDBytes is how many random bytes a six-token terminal's id
-// carries: 128 bits, more than any writer can guess.
-const sixTokenTerminalIDBytes = 16
 
 // publishAckOn is c.PublishAck, or the test hook publishAck in its place.
 func (d *Dispatcher) publishAckOn(ctx context.Context, c *lib.Client, subject string, env *lib.Envelope) (uint64, bool, error) {
@@ -344,4 +328,149 @@ func refusedPublishSubject(err error) (string, bool) {
 		return "", false
 	}
 	return subject, true
+}
+
+const (
+	// holdNoticeEnvelopePrefix starts every hold notice's envelope id, with
+	// a random rest (holdNoticeEnvelope): never a terminal's
+	// (terminalEnvelopePrefix), so the stream's duplicate window, keyed on
+	// the id alone, can't take the notice for a terminal or a terminal for
+	// the notice.
+	holdNoticeEnvelopePrefix = "env-dispatch-hold-"
+	// holdNoticeTimeout bounds the notice's publish: it is a courtesy, and
+	// the held submission's Nak waits on it.
+	holdNoticeTimeout = 2 * time.Second
+	// holdNoticeBusy and holdNoticeNotStarting are the notice's words, with
+	// the profile's name, shown on the requester's status line as they are
+	// (the gateway prefixes ⏳). They name the agent, as the gateway's other
+	// queue notices do, and say why it waits, but promise no start: the
+	// dispatcher holds a task up to its queue timeout (an hour by default),
+	// while the gateway closes the line at its first-event grace (ten
+	// minutes). No task id or reason code: the chat UX rules keep plumbing
+	// out of user text.
+	holdNoticeBusy        = "**queued** — the %s agent is busy with other requests"
+	holdNoticeNotStarting = "**queued** — the %s agent isn't starting new work right now"
+)
+
+// holdNoticeText is the hold notice's words, before the profile's name, for
+// why the submission waits: a breaker held back, or a worker that couldn't be
+// started, is the agent not starting; every other wait is the agent busy.
+func holdNoticeText(why string) string {
+	if why == waitBreaker || why == waitHandOffFailed {
+		return holdNoticeNotStarting
+	}
+	return holdNoticeBusy
+}
+
+// holdNoticeEnvelope is the hold notice for sub's task: a non-final
+// `submitted` status from DispatcherSession, the one non-final status a
+// supervisor subject admits (lib.IsDispatcherHoldNotice, #4362), with text
+// as its one part, under an envelope id of the hold notice's own prefix and
+// 128 random bits from crypto/rand (as drawTerminalID, #6883): no other
+// writer can plant a message under it first to swallow the notice.
+func holdNoticeEnvelope(sub *lib.Envelope, text string) (*lib.Envelope, error) {
+	var b [terminalIDBytes]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(lib.StatusUpdate{
+		TaskID:    sub.TaskID,
+		ContextID: sub.ContextID,
+		Status: lib.TaskStatus{State: lib.StateSubmitted, Message: &lib.Message{
+			Role: noticeRole, MessageID: "msg-" + nuid.Next(),
+			TaskID: sub.TaskID, ContextID: sub.ContextID,
+			Parts: []lib.Part{{Kind: noticeTextKind, Text: text}},
+		}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return lib.NewStatusUpdateEnvelope(lib.Party{Session: selfSession, AgentType: selfAgentType},
+		sub.TaskID, sub.ContextID, sub.CorrelationID, payload, lib.WithEnvelopeID(holdNoticeEnvelopePrefix+hex.EncodeToString(b[:])))
+}
+
+// holdNoticeFor is the notice's words for hk's wait, naming hk's profile: no worker taking the
+// task while its pool has no pod at all (scaled down, or none ready) is
+// workers not starting, not busy.
+func (d *Dispatcher) holdNoticeFor(hk holdKey, why string) string {
+	words := holdNoticeText(why)
+	if why == ReasonNoWorker && d.pool != nil && len(d.pool.Pods(hk.profile, hk.tier)) == 0 {
+		words = holdNoticeNotStarting
+	}
+	return fmt.Sprintf(words, hk.profile)
+}
+
+// handOffWait is why a submission whose hand-off didn't land waits: a
+// hand-off that failed, or one no worker took.
+func handOffWait(err error) string {
+	if err != nil {
+		return waitHandOffFailed
+	}
+	return ReasonNoWorker
+}
+
+// sayHeld tells a held submission's requester, once per hold, that its task
+// is queued: the hold notice on the task's supervisor subject, the one the
+// terminals take (DispatchConfig.SupervisorSubjectFor). It is said only from
+// a hold, after the wait is noted and before the delivery goes back, and only
+// while the task is still noted waiting: never once the task is dispatched (a
+// lease record sends it to adopt, not here) or has a terminal (a refusal or
+// a timeout ends the hold at admission first, and clears the wait), so no
+// notice lands behind a terminal, which the readers that look at a subject's
+// newest message would read as a task with no events.
+//
+// At most once: the mark is set before the publish, since a publish that
+// times out or loses its ack may still have been stored, and a retry would
+// add a second notice under a new id each pass while the bus is slow. Only a
+// publish the server plainly never took (no responders) clears it for the
+// next pass. A notice lost that way is a courtesy lost; the readers tolerate
+// a repeat, as they do the one a restart may send (the mark is in memory).
+// A hold that waits on something else (no config, a lease read, a draining
+// profile, the verifier) doesn't refresh the wait, so one longer than the
+// health line's forget window lets the mark go, and a later capacity hold of
+// the same task says it once more.
+func (d *Dispatcher) sayHeld(ctx context.Context, log *slog.Logger, del lib.Delivery, hk holdKey, why string) {
+	if ctx.Err() != nil {
+		return
+	}
+	d.mu.Lock()
+	_, waiting := d.waiting[hk]
+	said := d.heldNoticed[hk]
+	if waiting && !said {
+		if d.heldNoticed == nil {
+			d.heldNoticed = map[holdKey]bool{}
+		}
+		d.heldNoticed[hk] = true
+	}
+	d.mu.Unlock()
+	if !waiting || said {
+		return
+	}
+	sub := del.Envelope()
+	env, err := holdNoticeEnvelope(sub, d.holdNoticeFor(hk, why))
+	if err != nil {
+		d.unsay(hk)
+		log.Warn("could not build the hold notice", "err", err)
+		return
+	}
+	subject := d.src.Config().SupervisorSubjectFor(hk.profile, sub.TaskID)
+	pctx, cancel := context.WithTimeout(ctx, holdNoticeTimeout)
+	defer cancel()
+	if _, _, err := d.publishAckOn(pctx, d.busFor(hk.profile), subject, env); err != nil {
+		if errors.Is(err, nats.ErrNoResponders) {
+			d.unsay(hk)
+			log.Warn("the hold notice wasn't taken (no responders); tried again on the next pass", "err", err)
+			return
+		}
+		log.Warn("the hold notice's publish failed and may have been stored; not sent again", "err", err)
+		return
+	}
+	log.Info("hold notice published", "reason", why)
+}
+
+// unsay clears hk's hold notice mark, so the next pass says it.
+func (d *Dispatcher) unsay(hk holdKey) {
+	d.mu.Lock()
+	delete(d.heldNoticed, hk)
+	d.mu.Unlock()
 }
