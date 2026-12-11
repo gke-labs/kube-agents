@@ -889,6 +889,10 @@ litellm:
     mode: shadow
     cacheDir: /data/replay-cache
     allowServe: false
+    # Replay mode only: the eval case ids whose requests may be served
+    # (REPLAY_SERVE_CASES). A request whose eval run tag names another case,
+    # carries none or is malformed goes to the model. Empty serves every request.
+    serveCases: []
     # Stamped on every log line (REPLAY_JOB_*). kind is nightly,
     # nightly-untrusted, presubmit or replay-lane (hack/ci-env.sh,
     # resolve_replay_shadow), and is required when the proxy is on: an

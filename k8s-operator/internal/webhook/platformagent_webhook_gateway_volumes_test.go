@@ -195,7 +195,8 @@ func TestGatewayCredentialVolumeMountsRatchet(t *testing.T) {
 
 // Storages (#9045): each renders a volume named <name>-vol into the agent Pod,
 // so a name that lands on an operator volume, or whose volume name is not a
-// valid one, is refused at its own field. A name that renders a volume the
+// valid one, is refused at its own field. Its claim takes the bare name, so a
+// name that is no valid claim name (a trailing '-', #9034) is refused too. A name that renders a volume the
 // agent Pod does not carry is admitted. No ratchet: an update that keeps a
 // stored one is refused too.
 func TestStorageNamesWhoseVolumeWouldBeRefused(t *testing.T) {
@@ -219,6 +220,8 @@ func TestStorageNamesWhoseVolumeWouldBeRefused(t *testing.T) {
 		{"a leading dash", "-cache", "not a valid volume name"},
 		{"an underscore", "my_cache", "not a valid volume name"},
 		{"empty", "", "not a valid volume name"},
+		{"a trailing dash", "cache-", "a claim name must end with a letter or digit"},
+		{"a digit and a trailing dash", "9-", "a claim name must end with a letter or digit"},
 		{"59 characters", strings.Repeat("a", 59), ""},
 		{"an operator volume of another pod", "platform-agent-hold", ""},
 		{"a plain name", "scratch", ""},
