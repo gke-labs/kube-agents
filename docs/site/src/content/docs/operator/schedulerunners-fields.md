@@ -15,7 +15,7 @@ Every field of the `ScheduleRunners` resource's `spec` and `status`, generated f
 
 | Field | Type | Required | Default | Constraints | Description |
 | ----- | ---- | -------- | ------- | ----------- | ----------- |
-| `usernames` | `[]string` | no |  | max items `32`; items min length `1`; items max length `253`; items pattern `^system:serviceaccount:[a-z0-9]([-a-z0-9]*[a-z0-9])?:[a-z0-9]([-a-z0-9.]*[a-z0-9])?$` | Usernames are the gateway ServiceAccounts' usernames as the API server reports them, system:serviceaccount:&lt;namespace&gt;:&lt;name&gt;, sorted. The operator writes them from the PlatformAgents in this namespace; nothing else writes this object (no aggregated role grants it). |
+| `usernames` | `[]string` | no |  | max items `32`; items min length `1`; items max length `253`; items pattern `^system:serviceaccount:[a-z0-9]([-a-z0-9]*[a-z0-9])?:[a-z0-9]([-a-z0-9.]*[a-z0-9])?$` | Usernames are the A2A gateway ServiceAccounts' usernames as the API server reports them, system:serviceaccount:&lt;namespace&gt;:&lt;agent&gt;-a2a-gateway, sorted: one for each PlatformAgent here whose A2A gateway Deployment and ServiceAccount the agent controls, none when no gateway is rendered. The operator writes them; nothing else writes this object (no aggregated role grants it). |
 
 ## Status
 

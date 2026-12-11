@@ -29,9 +29,7 @@ metadata:
       kind: PlatformAgent
       name: platformagent
       uid: ""
-spec:
-  usernames:
-    - system:serviceaccount:kubeagents-system:platformagent-gateway-agent
+spec: {}
 ---
 apiVersion: v1
 kind: ServiceAccount

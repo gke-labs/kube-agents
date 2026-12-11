@@ -31,7 +31,7 @@ metadata:
       uid: ""
 spec:
   usernames:
-    - system:serviceaccount:kubeagents-system:platformagent-gateway-agent
+    - system:serviceaccount:kubeagents-system:platformagent-a2a-gateway
 ---
 apiVersion: v1
 kind: ServiceAccount

@@ -27,12 +27,15 @@ const ScheduleRunnersName = "kube-agents-schedule-runners"
 
 // ScheduleRunnersSpec names who, beside the operator and system:masters, may
 // run a creator's AgentSchedule now in this namespace: the A2A gateway of
-// each PlatformAgent here, which relays a person's own run from chat (#9233).
+// each PlatformAgent here whose gateway is rendered, which relays a person's
+// own run from chat (#9233).
 type ScheduleRunnersSpec struct {
-	// Usernames are the gateway ServiceAccounts' usernames as the API server
-	// reports them, system:serviceaccount:<namespace>:<name>, sorted. The
-	// operator writes them from the PlatformAgents in this namespace; nothing
-	// else writes this object (no aggregated role grants it).
+	// Usernames are the A2A gateway ServiceAccounts' usernames as the API
+	// server reports them, system:serviceaccount:<namespace>:<agent>-a2a-gateway,
+	// sorted: one for each PlatformAgent here whose A2A gateway Deployment and
+	// ServiceAccount the agent controls, none when no gateway is rendered. The
+	// operator writes them; nothing else writes this object (no aggregated
+	// role grants it).
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=32
 	// +kubebuilder:validation:items:MinLength=1
