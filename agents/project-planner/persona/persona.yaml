@@ -21,10 +21,10 @@ requires:
   commands: [python3, git]
 answer:
   # The opening lines instructions.md tells the model to start with: the
-  # three verdict lines of "## The answer", then the weekly review's digest
-  # header and its [SILENT]. The worker withholds a reply that opens any
+  # three verdict lines of "## The answer", the weekly review's digest header
+  # and its [SILENT], and a record proposal's two openings. The worker withholds a reply that opens any
   # other way, so a reply carrying the model's working ahead of its answer
   # never reaches the asker (#8767).
   # TestTheProjectPlannerAnswerContractMatchesItsVerdictLines keeps this list
   # and those lines the same.
-  opensWith: ["Yes:", "Not that I can find", "Partly:", "Project review,", "[SILENT]"]
+  opensWith: ["Yes:", "Not that I can find", "Partly:", "Project review,", "[SILENT]", "Record proposal:", "No record to offer:"]

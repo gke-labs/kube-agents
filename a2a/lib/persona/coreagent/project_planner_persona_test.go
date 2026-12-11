@@ -159,22 +159,27 @@ func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 // withheld, and an opening the instructions never name would let a reply
 // through that no rule asks for. Each verdict line, written as the
 // instructions show it (bold and quoted), opens as declared. Each answer
-// shape with its own openings has its own lead sentence below (the weekly
-// review's is the second), or the both-ways compare fails.
+// shape with its own openings has its own lead sentence, counted below, or
+// the both-ways compare fails.
 func TestTheProjectPlannerAnswerContractMatchesItsVerdictLines(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	if p.Manifest.Answer == nil {
 		t.Fatal("persona.yaml declares no answer contract")
 	}
-	// A question's answer, and the weekly review's.
+	// A question's answer, then each other kind of task's: the weekly review
+	// and a record proposal.
 	var lines []string
-	for _, lead := range []string{"Start with one line: ", "Its answer starts with one line: "} {
-		i := strings.Index(p.Instructions, lead)
-		if i < 0 {
-			t.Fatalf("instructions no longer say %q", lead)
+	for lead, want := range map[string]int{"Start with one line: ": 1, "Its answer starts with one line: ": 2} {
+		rest := p.Instructions
+		for n := 0; n < want; n++ {
+			i := strings.Index(rest, lead)
+			if i < 0 {
+				t.Fatalf("instructions say %q %d times, want %d", lead, n, want)
+			}
+			var line string
+			line, rest, _ = strings.Cut(rest[i+len(lead):], "\n")
+			lines = append(lines, line)
 		}
-		line, _, _ := strings.Cut(p.Instructions[i+len(lead):], "\n")
-		lines = append(lines, line)
 	}
 	line := strings.Join(lines, " ")
 	var verdicts, openings []string
