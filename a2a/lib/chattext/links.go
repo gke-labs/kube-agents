@@ -61,16 +61,19 @@ func LabelIgnorable(r rune) bool {
 // check keeps (LabelIgnorable).
 var hangulFillers = map[rune]bool{'\u115F': true, '\u1160': true, '\u3164': true, '\uFFA0': true}
 
-// bidiControls are the characters that set or override text direction
-// (UAX #9): the Arabic letter mark, the left-to-right and right-to-left marks,
-// the embeddings and overrides, and the isolates. They draw nothing, so
-// LabelIgnorable drops them, but they reorder what's around them, so a label
-// holding one beside "http" misnames its destination (unsafeClaim).
-var bidiControls = map[rune]bool{
-	'\u061C': true, '\u200E': true, '\u200F': true,
+// bidiReorders are the bidirectional controls that reorder runs of text
+// (UAX #9): the embeddings and overrides, U+202A..202E, and the isolates,
+// U+2066..2069. A label holding one misnames its destination (unsafeClaim).
+var bidiReorders = map[rune]bool{
 	'\u202A': true, '\u202B': true, '\u202C': true, '\u202D': true, '\u202E': true,
 	'\u2066': true, '\u2067': true, '\u2068': true, '\u2069': true,
 }
+
+// bidiMarks are the implicit direction marks, the Arabic letter mark and the
+// left-to-right and right-to-left marks. They turn up in honest right-to-left
+// prose and move only the neutral characters beside them, so a label needs a
+// URL's marks too before one misnames its destination (unsafeClaim).
+var bidiMarks = map[rune]bool{'\u061C': true, '\u200E': true, '\u200F': true}
 
 // hostTrailingPunct is the sentence punctuation a label's URL may end on
 // (`Read https://x.example.`); Go's URL parser admits it into the host, so
@@ -120,20 +123,24 @@ func labelClaims(label string) bool {
 	return urlLabelRE.MatchString(asRendered(label)) || unsafeClaim(label)
 }
 
-// unsafeClaim reports whether label carries a URL's marks -- "http", its
-// reversal "ptth", or "//", read as it renders -- beside a character the check
-// can't read safely either way:
-//   - a Hangul filler (hangulFillers): a URL with one in it renders with a
-//     blank, and dropping the filler joins two hosts while keeping it hides
-//     the URL from urlLabelRE;
-//   - a bidirectional control (bidiControls): it draws nothing but reorders
-//     the text around it, so `<U+202E>moc.elgoog//:sptth` renders as
-//     https://google.com while, the control dropped, the check finds no URL.
-//
-// Such a label is a claim the check can't vouch for, and misnames its
-// destination; an honest label almost never holds both.
+// unsafeClaim reports whether label holds a character the check can't read
+// safely either way, which makes the label a claim it can't vouch for, so it
+// misnames its destination:
+//   - a direction override, embedding or isolate (bidiReorders), whatever else
+//     the label holds: it draws nothing but reorders the text around it, so
+//     `<U+202E>moc.elgoog//:sptth` renders as a Google URL while, the control
+//     dropped, the check reads no URL; and an override can be split across a
+//     URL's marks, so no substring test finds every reordered one;
+//   - a Hangul filler (hangulFillers) or a bidi mark (bidiMarks) beside a URL's
+//     marks -- "http", its reversal "ptth", or "//", read as it renders: a URL
+//     with a filler in it renders with a blank, and dropping the filler joins
+//     two hosts while keeping it hides the URL; a mark moves the punctuation
+//     beside it. Both turn up in honest prose, so they need the URL marks too.
 func unsafeClaim(label string) bool {
-	if !strings.ContainsFunc(label, func(r rune) bool { return hangulFillers[r] || bidiControls[r] }) {
+	if strings.ContainsFunc(label, func(r rune) bool { return bidiReorders[r] }) {
+		return true
+	}
+	if !strings.ContainsFunc(label, func(r rune) bool { return hangulFillers[r] || bidiMarks[r] }) {
 		return false
 	}
 	shown := strings.ToLower(asRendered(label))

@@ -4806,11 +4806,12 @@
       // counts as a mismatch when the label names any URL.
       function linkLabelMisnamesHost(label, href) {
         const shown = label.replace(LABEL_IGNORABLE, "");
-        // A Hangul filler or a bidirectional control beside a URL's marks
-        // ("http", its reversal "ptth", or "//"): a URL drawn with a blank in it,
-        // or reordered, which the check can't read safely either way
+        // A direction override, embedding or isolate anywhere, or a Hangul filler
+        // or a bidi mark beside a URL's marks ("http", its reversal "ptth", or
+        // "//"): text the check can't read safely either way
         // (chattext.unsafeClaim).
-        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
+        if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
+        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
         const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;

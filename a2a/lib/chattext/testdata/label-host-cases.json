@@ -124,5 +124,17 @@
     "label": "\u200freport for good.example",
     "dest": "https://evil.example/y",
     "misnames": false
+  },
+  {
+    "name": "override split across a URL's marks",
+    "label": "ht\u202e//:spt\u202cgood.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "override in a label with no URL marks",
+    "label": "\u202etroper\u202c",
+    "dest": "https://evil.example/y",
+    "misnames": true
   }
 ]
