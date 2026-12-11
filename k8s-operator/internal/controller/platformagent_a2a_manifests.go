@@ -8585,7 +8585,8 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 // reconcileA2ANetworkFences applies the NetworkPolicies that fence the next
 // stack: the bus's ingress policy, the session pods' egress one, and the
 // capability verifier's, plus the gateway's own fence while the gateway
-// Deployment exists and each door's fence while its flag is set.
+// Deployment exists, the profile dispatcher's while its Deployment exists,
+// and each door's fence while its flag is set.
 //
 // Separate from the rest of reconcileA2A because a NetworkPolicy is not
 // rendering, it is a guardrail, and #1247 settled what that distinction costs:
@@ -9006,7 +9007,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, err
 	}
 
-	// The A2A fences ride reconcileA2ANetworkFences so they appear and
+	// The A2A fences ride reconcileA2ANetworkFencesAll so they appear and
 	// disappear with the stack they fence — including the skew freeze, where a
 	// frozen, running bus keeps its ingress policy and the workers on it keep
 	// their egress one.

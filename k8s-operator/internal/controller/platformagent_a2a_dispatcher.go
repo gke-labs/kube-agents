@@ -1115,7 +1115,11 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 
 // reconcileA2ADispatcherWithJobMode is reconcileA2ADispatcherDraining, also
 // returning what this pass made of Job mode, for the DispatcherJobMode
-// condition Reconcile writes on its way out (syncDispatcherJobMode).
+// condition Reconcile writes on its way out (syncDispatcherJobMode). It
+// renders the dispatcher's fence itself (fenced false); reconcileA2AStack
+// calls reconcileA2ADispatcherFenced instead, with what this pass's fences
+// applied, so this chain (reconcileA2ADispatcher, ...Draining, ...WithJobMode)
+// is the tests' way in, for a pass with no fences pass ahead of it.
 // jobModeTornDown when the pass tore Job mode down: the dispatcher disabled
 // and removed, or the signal off and the gate-off sweep done. nil when the
 // pass made nothing of it: a read that answered neither way and changed
