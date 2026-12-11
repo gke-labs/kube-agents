@@ -2376,14 +2376,17 @@ class ReadOncePerPassTest(_Harness):
 
     def test_two_different_reads_are_not_one(self):
         """The same subject in another namespace or on another slot, another
-        cluster, and another name prefix are each their own read."""
+        cluster, another region's quota, and another name prefix are each
+        their own read."""
         calls = []
 
         def run(cmd, timeout, stdin=None):
             calls.append(cmd)
+            if cmd[:4] == ["gcloud", "compute", "regions", "describe"]:
+                return 0, json.dumps({"quotas": [{"metric": "T2D_CPUS", "name": " ".join(cmd)}]}), ""
             return 0, json.dumps({"items": [{"metadata": {"name": " ".join(cmd)}}]} if cmd[0] == "kubectl" else ([{"name": " ".join(cmd)}] if "list" in cmd else {"name": " ".join(cmd)})), ""
 
-        context = {"project": "p", "cluster.a": "seeded-a", "location.a": "us-central1-a", "cluster.b": "seeded-b", "location.b": "us-central1-b"}
+        context = {"project": "p", "cluster.a": "seeded-a", "location.a": "us-central1-a", "cluster.b": "seeded-b", "location.b": "us-east1-b"}
         reader = ffs.Reader(self.fleet, "p", context)
         asks = [
             ("role-1", {"cluster_slot": "a", "namespace": "one"}, "deployment/web"),
@@ -2395,12 +2398,16 @@ class ReadOncePerPassTest(_Harness):
             ("role-7", {"cluster_slot": None, "namespace": None}, "instance/world-open-*"),
             ("role-8", {"cluster_slot": None, "namespace": None}, "instance/startup-fail-*"),
             ("role-9", {"cluster_slot": None, "namespace": None}, "firewall/world-open-*"),
+            ("role-10", {"cluster_slot": "a", "namespace": None}, "region-quota/T2D_CPUS"),
+            ("role-11", {"cluster_slot": "b", "namespace": None}, "region-quota/T2D_CPUS"),
         ]
         with mock.patch.object(ffs, "_run", run):
             first = [reader.objects_for(*ask) for ask in asks]
             assert len(calls) == len(asks), calls
             # Each answer is its own read's, and asking again reads nothing.
             assert len({json.dumps(answer) for answer in first}) == len(asks), first
+            # One metric on slots in two regions is one read per region.
+            assert [cmd[4] for cmd in calls if cmd[:4] == ["gcloud", "compute", "regions", "describe"]] == ["us-central1", "us-east1"], calls
             again = [reader.objects_for(f"other-{role}", spec, subject) for role, spec, subject in asks]
             assert len(calls) == len(asks), calls
             assert again == first
