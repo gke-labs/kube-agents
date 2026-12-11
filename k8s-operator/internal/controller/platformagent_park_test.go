@@ -310,6 +310,15 @@ func TestAParkedAgentWindsDownOnlyItsOwnObjects(t *testing.T) {
 		Labels: map[string]string{labelInstance: instanceLabel(newer.Namespace, newer.Name)},
 	}}
 	olderGateway := ownedDeployment(older, "test-agent-gateway", 1)
+	olderProfileFence := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+		Name: profileNetpolName(older), Namespace: profileNamespaceName(older),
+		Labels: map[string]string{labelInstance: instanceLabel(older.Namespace, older.Name)},
+	}}
+	// Named like the parked agent's own, but not controlled by it: one the
+	// active agent controls, and one nobody does. Neither is touched.
+	foreignNamed := ownedDeployment(older, "b-agent-foreign", 1)
+	handMade := ownedDeployment(newer, "b-agent-handmade", 1)
+	handMade.OwnerReferences = nil
 	olderFence := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aSessionNetpolName(older), Namespace: older.Namespace, OwnerReferences: ownedBy(older)}}
 	olderCRB := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
 		Name: "kubeagents:platform:test-ns:test-agent",
@@ -320,7 +329,7 @@ func TestAParkedAgentWindsDownOnlyItsOwnObjects(t *testing.T) {
 	}}
 
 	r, cl := newSplitReconciler(t, newer, older, newerGateway, newerNATS, newerJob, newerPod, newerCRB, newerRole, newerLocal,
-		newerFence, newerProfileFence, olderGateway, olderFence, olderCRB)
+		newerFence, newerProfileFence, olderGateway, olderFence, olderCRB, olderProfileFence, foreignNamed, handMade)
 	now := parkT0.Add(24 * time.Hour)
 	r.nowFn = func() time.Time { return now }
 	ctx := context.Background()
@@ -379,7 +388,15 @@ func TestAParkedAgentWindsDownOnlyItsOwnObjects(t *testing.T) {
 			t.Errorf("the parked agent's %s is still there", gone.key.Name)
 		}
 	}
-	// The active agent's objects are as they were.
+	// The active agent's objects, and any it doesn't control, are as they were.
+	for _, name := range []string{"b-agent-foreign", "b-agent-handmade"} {
+		if n, _ := deploymentReplicas(t, cl, newer.Namespace, name); n != 1 {
+			t.Errorf("the parked agent scaled %s, which it doesn't control, to %d", name, n)
+		}
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(olderProfileFence), &networkingv1.NetworkPolicy{}) {
+		t.Error("the parked agent deleted the active agent's profile fence")
+	}
 	if n, _ := deploymentReplicas(t, cl, older.Namespace, "test-agent-gateway"); n != 1 {
 		t.Errorf("the parked agent scaled the active agent's Deployment to %d", n)
 	}
@@ -562,5 +579,71 @@ func TestCreatingAParkedAgentChangesNothingOfTheActiveOnes(t *testing.T) {
 	}
 	if c := readyOf(t, cl, older); c != nil && c.Reason == reasonAnotherPlatformAgent {
 		t.Errorf("the active agent reads as parked: %+v", c)
+	}
+}
+
+// A parked agent's session and profile fences go only while the active
+// agent's matching fence is in place: absent, being deleted, or unreadable,
+// the parked one's is kept (NetworkPolicy is default-allow).
+func TestAParkedAgentKeepsItsFencesUntilTheActiveAgentsAreInPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		activeHas  bool
+		terminates bool
+		readFails  bool
+		wantGone   bool
+	}{
+		{"the active agent's fences are in place", true, false, false, true},
+		{"the active agent has none", false, false, false, false},
+		{"the active agent's are being deleted", true, true, false, false},
+		{"the active agent's can't be read", true, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			older, newer := parkPair("b-agent")
+			newerSession := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aSessionNetpolName(newer), Namespace: newer.Namespace, OwnerReferences: ownedBy(newer)}}
+			newerProfile := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+				Name: profileNetpolName(newer), Namespace: profileNamespaceName(newer),
+				Labels: map[string]string{labelInstance: instanceLabel(newer.Namespace, newer.Name)},
+			}}
+			objs := []client.Object{older, newerSession, newerProfile}
+			activeFences := []*networkingv1.NetworkPolicy{
+				{ObjectMeta: metav1.ObjectMeta{Name: a2aSessionNetpolName(older), Namespace: older.Namespace, OwnerReferences: ownedBy(older)}},
+				{ObjectMeta: metav1.ObjectMeta{Name: profileNetpolName(older), Namespace: profileNamespaceName(older)}},
+			}
+			if tc.activeHas {
+				for _, f := range activeFences {
+					if tc.terminates {
+						f.Finalizers = []string{"example.com/hold"}
+						f.DeletionTimestamp = ptr.To(metav1.NewTime(parkT0))
+					}
+					objs = append(objs, f)
+				}
+			}
+			r, cl := newSplitReconciler(t, newer, objs...)
+			if tc.readFails {
+				failing := map[string]bool{activeFences[0].Name: true, activeFences[1].Name: true}
+				r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*networkingv1.NetworkPolicy); ok && failing[key.Name] {
+							return errors.New("the API server is unavailable")
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+			now := parkT0.Add(24 * time.Hour)
+			r.nowFn = func() time.Time { return now }
+			for pass := 0; pass < 2; pass++ {
+				if _, err := reconcileAgent(t, r, newer); err != nil {
+					t.Fatalf("pass %d: %v", pass, err)
+				}
+				now = now.Add(parkSettle + time.Second)
+			}
+			for _, f := range []*networkingv1.NetworkPolicy{newerSession, newerProfile} {
+				if gone := !parkObjExists(t, cl, client.ObjectKeyFromObject(f), &networkingv1.NetworkPolicy{}); gone != tc.wantGone {
+					t.Errorf("%s gone = %v, want %v", f.Name, gone, tc.wantGone)
+				}
+			}
+		})
 	}
 }

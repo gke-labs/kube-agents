@@ -104,7 +104,7 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 	if settled {
 		podsLeft, windErr = r.windDownParkedAgent(ctx, agent, others)
 		if windErr == nil && podsLeft == 0 {
-			windErr = r.removeParkedAgentGrants(ctx, agent, others)
+			windErr = r.removeParkedAgentGrants(ctx, agent, active, others)
 		}
 	}
 	if podsLeft > 0 {
@@ -251,7 +251,7 @@ func (r *PlatformAgentReconciler) podsSelectedBy(ctx context.Context, namespace 
 // controls, its session fence, and its profile fence. Each is its own: matched
 // by owner UID and a name only it renders, or by its full name. The active
 // agent keeps its own grants and fences, which are separate objects.
-func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
+func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, agent, active *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
 	if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 		return err
 	}
@@ -279,19 +279,35 @@ func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, a
 	}
 	// The session fence selects every session pod in the namespace, so a
 	// parked agent's widens the active agent's: removed once its own session
-	// pods are gone.
-	var fence networkingv1.NetworkPolicy
-	key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionNetpolName(agent)}
-	if err := r.Get(ctx, key, &fence); err == nil {
-		if parkedAgentMayTouch(&fence, agent, others) {
-			if err := client.IgnoreNotFound(r.Delete(ctx, &fence)); err != nil {
-				return fmt.Errorf("delete session fence %s of parked PlatformAgent %s: %w", key.Name, agent.Name, err)
+	// pods are gone, and only while the active agent's own session fence is
+	// in place. NetworkPolicy is default-allow, so removing the only policy
+	// selecting the namespace's session pods would leave them unfenced.
+	activeSessionFence := types.NamespacedName{Namespace: active.Namespace, Name: a2aSessionNetpolName(active)}
+	if r.fenceInPlace(ctx, activeSessionFence) {
+		var fence networkingv1.NetworkPolicy
+		key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionNetpolName(agent)}
+		if err := r.Get(ctx, key, &fence); err == nil {
+			if parkedAgentMayTouch(&fence, agent, others) {
+				if err := client.IgnoreNotFound(r.Delete(ctx, &fence)); err != nil {
+					return fmt.Errorf("delete session fence %s of parked PlatformAgent %s: %w", key.Name, agent.Name, err)
+				}
 			}
+		} else if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("read session fence %s: %w", key, err)
 		}
-	} else if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("read session fence %s: %w", key, err)
 	}
-	return r.deleteParkedProfileFence(ctx, agent, others)
+	return r.deleteParkedProfileFence(ctx, agent, active, others)
+}
+
+// fenceInPlace reports whether the NetworkPolicy at key exists and isn't
+// being deleted. Any read error reads as not in place, so the caller keeps
+// the policy it would have removed (fail closed) and tries again next pass.
+func (r *PlatformAgentReconciler) fenceInPlace(ctx context.Context, key types.NamespacedName) bool {
+	var np networkingv1.NetworkPolicy
+	if err := r.Get(ctx, key, &np); err != nil {
+		return false
+	}
+	return np.DeletionTimestamp.IsZero()
 }
 
 // deleteParkedProfileFence deletes the agent's profile fence, which selects
@@ -299,10 +315,14 @@ func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, a
 // carries no owner reference (the profile namespace is a different
 // namespace), so it is matched by its name and this agent's own labels. On
 // a lone agent's deletion the fence is left for the chart's uninstall
-// (removeProfileQuotaOnDeletion); here another agent is active, and its own
-// fence covers the profile namespace.
-func (r *PlatformAgentReconciler) deleteParkedProfileFence(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
-	if len(others) == 0 {
+// (removeProfileQuotaOnDeletion); here it goes only while the active agent's
+// own profile fence is in place in the profile namespace, so the namespace is
+// never left with no fence. On any doubt it is kept.
+func (r *PlatformAgentReconciler) deleteParkedProfileFence(ctx context.Context, agent, active *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
+	if len(others) == 0 || active == nil {
+		return nil
+	}
+	if !r.fenceInPlace(ctx, types.NamespacedName{Namespace: profileNamespaceName(active), Name: profileNetpolName(active)}) {
 		return nil
 	}
 	var fence networkingv1.NetworkPolicy
