@@ -229,6 +229,13 @@ _PR_URL_REPO_RE = re.compile(
     r"^(https?://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)\d+"
 )
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
+# Set to "true" on the agent container by the operator only when it renders the curator
+# (k8s-operator, a2aCuratorAgentEnv). The bus grants the agent the curator subjects only then,
+# so without it every curator call over NATS is refused (#9190).
+CURATOR_DEPLOYED_ENV = "A2A_CURATOR_ENABLED"
+CURATOR_DEPLOYED_VALUE = "true"
+# The bus URL the operator puts on the agent container; curator calls go over the bus when it is set.
+NATS_URL_ENV = "NATS_URL"
 CURATOR_PENDING_TIMEOUT_S = 10
 CURATOR_EMIT_TIMEOUT_S = 35
 PROPOSAL_LIST_LIMIT = 5
@@ -1159,6 +1166,17 @@ def _gitops_prs_enabled() -> bool:
     return os.environ.get(DECISION_MEMORY_GITOPS_PRS_ENV, "").strip().lower() in _TRUTHY_ENV_VALUES
 
 
+def _curator_on_bus() -> bool:
+    """Whether the curator answers on the bus: NATS_URL is set and the operator rendered the curator.
+
+    Without the curator the operator grants the agent no curator subjects, so a call over NATS
+    is refused and logged by the bus on every cycle (#9190).
+    """
+    return bool(os.environ.get(NATS_URL_ENV, "").strip()) and (
+        os.environ.get(CURATOR_DEPLOYED_ENV, "").strip() == CURATOR_DEPLOYED_VALUE
+    )
+
+
 def _resolve_curator_bin() -> str:
     configured = os.environ.get("CURATOR_BIN", "").strip()
     if configured:
@@ -1713,7 +1731,7 @@ def sweep_memory_proposals(
       indeterminate.
     """
     curator_bin = _resolve_curator_bin()
-    if not curator_bin or not os.environ.get("NATS_URL", "").strip():
+    if not curator_bin or not _curator_on_bus():
         return SweepResult()
 
     try:
@@ -3548,11 +3566,17 @@ def sweep_repo_memory(
     indexes OKF and architecture documents into Hindsight via Curator.
     Step B runs a bounded, read-only history backfill on `managed_repos`
     when NATS is configured, and opens zero Git pull requests.
+
+    On the bus (NATS_URL set) the sweep runs only when the curator is deployed:
+    otherwise every curator call it makes over NATS is refused (#9190).
     """
     if not _repo_scan_enabled():
         return SweepResult()
     curator_bin = _resolve_curator_bin()
-    nats_url = os.environ.get("NATS_URL", "").strip()
+    nats_url = os.environ.get(NATS_URL_ENV, "").strip()
+    if nats_url and not _curator_on_bus():
+        # The curator isn't deployed, so the bus refuses its calls (#9190).
+        return SweepResult()
     hindsight_url = _resolve_hindsight_url()
     if not curator_bin or (not nats_url and not hindsight_url):
         return SweepResult()
@@ -4081,7 +4105,8 @@ def sweep_memory_dream(
     if not _memory_dream_enabled():
         return SweepResult()
     curator_bin = _resolve_curator_bin()
-    nats_url = os.environ.get("NATS_URL", "").strip()
+    # `dream --nats-only` needs the curator on the bus (#9190).
+    nats_url = os.environ.get(NATS_URL_ENV, "").strip() if _curator_on_bus() else ""
     if not curator_bin or not nats_url:
         return SweepResult()
 

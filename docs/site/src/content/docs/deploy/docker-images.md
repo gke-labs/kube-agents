@@ -447,11 +447,15 @@ the same `make` command, for a tag that the mirror holds.
 
 `make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
 The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
-the builder image and not the Go of an upstream release. That stage downloads the source archive
-of the pinned `yq` tag from `github.com`, which redirects to `codeload.github.com`, and checks it
-against a SHA-256 digest in the Dockerfile. It downloads the Go modules of `yq` from
-`proxy.golang.org` and checks each against the `go.sum` file of that source. It does not read the
-Go checksum database.
+the builder image and not the Go of an upstream release. The binary records the `yq` module and
+its version in its Go build information, so a scanner can compare an advisory for `yq` with that
+version.
+
+That stage downloads the Go module of the pinned `yq` version from `proxy.golang.org`, and checks
+its zip file against a module sum in the Dockerfile. It compares the `go.mod` file that the host
+gives beside the zip file with the `go.mod` file of that module. It downloads the Go modules that
+`yq` links from the same host and checks each against the `go.sum` file of that module. It does
+not read the Go checksum database.
 
 The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
 Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a

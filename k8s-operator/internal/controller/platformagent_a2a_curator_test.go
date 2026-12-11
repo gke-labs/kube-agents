@@ -158,6 +158,11 @@ func TestCuratorFlagControlsAuthMapAndNATSPeers(t *testing.T) {
 	if peers := a2aCuratorNATSPeers(agent); len(peers) != 0 {
 		t.Errorf("flag off: a2aCuratorNATSPeers = %v, want empty", peers)
 	}
+	// #9190: the agent container's curator signal follows the flag, as the agent's curator grants do.
+	depOff := buildDeployment(agent, "cfg", "fb", "set", "pol", nil, renderOptions{})
+	if got, found := envValue(containerNamed(t, depOff, appNamePlatformAgent), a2aCuratorAgentEnvVar); found {
+		t.Errorf("flag off: agent container has %s=%q, want it absent", a2aCuratorAgentEnvVar, got)
+	}
 	docOff, err := renderA2AAuthMap(agent, nil)
 	if err != nil {
 		t.Fatalf("renderA2AAuthMap (flag off): %v", err)
@@ -171,6 +176,10 @@ func TestCuratorFlagControlsAuthMapAndNATSPeers(t *testing.T) {
 	t.Setenv(a2aCuratorEnvVar, "true")
 	if peers := a2aCuratorNATSPeers(agent); len(peers) != 1 {
 		t.Fatalf("flag on: a2aCuratorNATSPeers = %d, want 1", len(peers))
+	}
+	depOn := buildDeployment(agent, "cfg", "fb", "set", "pol", nil, renderOptions{})
+	if got, _ := envValue(containerNamed(t, depOn, appNamePlatformAgent), a2aCuratorAgentEnvVar); got != a2aCuratorAgentEnvValue {
+		t.Errorf("flag on: agent container %s = %q, want %q", a2aCuratorAgentEnvVar, got, a2aCuratorAgentEnvValue)
 	}
 	natsNP := buildA2ANATSNetworkPolicy(agent)
 	foundPeer := false
