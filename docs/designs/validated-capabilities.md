@@ -274,9 +274,8 @@ The page is not checked in; when it is, it shows:
   the record recomputable by anyone.
 - **One build of 10.** A single build of 10 repetitions per scenario fills a release's window,
   once the harness writes the case file per repetition so a cut build keeps what it graded;
-  until then 3 per build while the suite is built out, so a release reaches 10 only across several
-  builds. The
-  lane's job (`EVAL_REPETITIONS`, the cron) follows this document in
+  until then 3 per build while the suite is built out, so a release reaches 10 only across four
+  builds or more. The lane's job (`EVAL_REPETITIONS`, the cron) follows this document in
   GoogleCloudPlatform/oss-test-infra#2768.
 - **Part capacity.** A slice runs every scenario of its roster part serially, so a build costs
   scenarios times the repetition count times the unit; the job runs 3 per build now and the

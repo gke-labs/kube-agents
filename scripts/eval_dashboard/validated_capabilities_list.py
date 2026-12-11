@@ -41,8 +41,9 @@ reason. Nothing reads it yet (report-only).
                             partial one, as when Prow's deadline cut it), on a
                             build still running with no release file yet, and on
                             a job whose walk reads MAX_BUILDS_WALKED builds
-                            without reaching TIME. DIR must be empty or absent; a
-                            failed fetch empties it, so write never reads a partial
+                            without reaching TIME. DIR must be empty or absent; the
+                            copy is staged beside it and moved into place only when
+                            the whole fetch succeeds, so write never reads a partial
                             copy (one that could miss the build holding a veto).
     write --lane-dir DIR --release R
                             write the file for R to --out PATH, or print it. It
@@ -62,6 +63,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 try:
     from . import periodics
@@ -134,6 +136,8 @@ NO_OBJECTS_MARK = "matched no objects"
 # --not-before. The lane runs a few builds a week per job, so a release's builds are well inside it.
 MAX_BUILDS_WALKED = 40
 TEMP_SUFFIX = ".tmp"
+# The staging directory a fetch copies into, beside --out-dir, before it is moved into place.
+STAGING_SUFFIX = ".fetching-"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,6 +176,12 @@ def _read_json(path: pathlib.Path):
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def _read_object(path: pathlib.Path) -> dict:
+    """A JSON object from a file; {} when the file is missing, unreadable or holds another JSON type."""
+    value = _read_json(path)
+    return value if isinstance(value, dict) else {}
 
 
 def read_build(build_dir: pathlib.Path) -> Build | None:
@@ -282,7 +292,7 @@ def _started_at(job: str, build: str, build_names: list[str], dest: pathlib.Path
     proc = _gcloud(["cp", f"{logs_root}/{job}/{build}/{STARTED_FILE}", str(dest)], runner)
     if proc.returncode != 0:
         raise FetchError(f"could not copy {STARTED_FILE} of build {build} of {job}: {_first_error_line(proc)}")
-    timestamp = (_read_json(dest / STARTED_FILE) or {}).get(periodics.KEY_TIMESTAMP)
+    timestamp = _read_object(dest / STARTED_FILE).get(periodics.KEY_TIMESTAMP)
     # bool is an int; a started.json without a usable time cannot say the walk may stop.
     if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
         raise FetchError(f"build {build} of {job} has a {STARTED_FILE} with no timestamp")
@@ -311,7 +321,7 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
     proc = _gcloud(["cp", f"{source}/{RELEASE_FILE}", str(artifacts)], runner)
     if proc.returncode != 0:
         raise FetchError(f"could not copy {RELEASE_FILE} of build {build} of {job}: {_first_error_line(proc)}")
-    graded = (_read_json(artifacts / RELEASE_FILE) or {}).get(KEY_RELEASE)
+    graded = _read_object(artifacts / RELEASE_FILE).get(KEY_RELEASE)
     if not graded:
         raise FetchError(f"build {build} of {job} has an unreadable {RELEASE_FILE}")
     if str(graded) != release:
@@ -325,7 +335,7 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
         proc = _gcloud(["cp", f"{logs_root}/{job}/{build}/{periodics.FINISHED}", str(dest)], runner)
         if proc.returncode != 0:
             raise FetchError(f"could not copy {periodics.FINISHED} of build {build} of {job}: {_first_error_line(proc)}")
-        finished = (_read_json(dest / periodics.FINISHED) or {}).get(periodics.KEY_RESULT) in COMPLETED_RESULTS
+        finished = _read_object(dest / periodics.FINISHED).get(periodics.KEY_RESULT) in COMPLETED_RESULTS
     if finished:
         if VERDICT_FILE not in names:
             finished = False
@@ -363,19 +373,24 @@ def fetch(
     holds) is still read. Any failed read raises FetchError, since a build or a case file missing from
     the copy could hold a safety violation; so does a build of `release` that has not finished, and a
     job whose walk reads MAX_BUILDS_WALKED builds without reaching `not_before`. out_dir must be empty
-    or absent, and a failed fetch empties it: a partial copy could lack the build holding a veto.
+    or absent. The copy is staged in a sibling directory and moved onto out_dir only when the whole
+    fetch succeeded, so any failure (an interrupt included) leaves out_dir as it was: a partial copy
+    could lack the build holding a veto.
     """
     if not_before.tzinfo is None:
         raise ValueError("not_before must carry a time zone")
     if out_dir.exists() and any(out_dir.iterdir()):
         raise FetchError(f"{out_dir} is not empty; a fetch writes into an empty directory so no earlier copy mixes in")
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=out_dir.name + STAGING_SUFFIX, dir=out_dir.parent))
     try:
-        return _fetch_into(out_dir, release, not_before, jobs, logs_root, runner)
-    except FetchError:
+        copied = _fetch_into(staging, release, not_before, jobs, logs_root, runner)
         if out_dir.exists():
-            shutil.rmtree(out_dir, ignore_errors=True)
-            out_dir.mkdir()
-        raise
+            out_dir.rmdir()
+        os.replace(staging, out_dir)
+        return copied
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _fetch_into(out_dir: pathlib.Path, release: str, not_before: datetime.datetime, jobs, logs_root, runner) -> int:
