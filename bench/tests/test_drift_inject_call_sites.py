@@ -290,6 +290,33 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
         names = {name: attrs["name"] for name, attrs in subjects("gitops-drift-client-side").items()}
         self.assertEqual(names, {"configmap": "var.config_name", "deployment-replicas": "var.workload_name"})
 
+    def test_only_inject_record_false_skips_the_record(self):
+        """gitops-drift-client-side-replicas-revert-cost plants without a
+        record; the other two cases on the stack must still send one, so the
+        default is true and the skip sits after the plant's assertions and
+        before the record is minted."""
+        stack = PREBUILT / "gitops-drift-client-side"
+        variables = (stack / "variables.tf").read_text(encoding="utf-8")
+        block = re.search(r'variable "inject_record" \{(.*?)^\}', variables, re.S | re.M)
+        self.assertIsNotNone(block)
+        self.assertRegex(block.group(1), r"type\s*=\s*bool")
+        self.assertRegex(block.group(1), r"default\s*=\s*true")
+
+        text = (stack / "main.tf").read_text(encoding="utf-8")
+        skip = text.index('if [ "$inject_record" != true ]; then\n        exit 0')
+        self.assertLess(text.index('echo "Planted ${local.resource_path}'), skip)
+        self.assertLess(skip, text.index("drift_mint_insert_id"))
+
+        tasks = REPO_ROOT / "bench" / "tasks"
+        for case, sends in (
+            ("gitops-drift-client-side-apply-triage", True),
+            ("gitops-drift-client-side-replicas-triage", True),
+            ("gitops-drift-client-side-replicas-revert-cost", False),
+        ):
+            with self.subTest(case=case):
+                task = (tasks / case / "task.yaml").read_text(encoding="utf-8")
+                self.assertEqual("inject_record: false" not in task, sends)
+
     def test_the_subjects_block_is_found(self):
         """Guards the subject regexes: a reformatted block would leave the
         client-side stack checked against unresolved tokens."""

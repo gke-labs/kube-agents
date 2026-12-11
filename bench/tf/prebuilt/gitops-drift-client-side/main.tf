@@ -13,9 +13,12 @@
 # limitations under the License.
 
 # The scenario driver for bench/tasks/gitops-drift-client-side-apply-triage
-# (subject = configmap, the default) and
+# (subject = configmap, the default),
 # bench/tasks/gitops-drift-client-side-replicas-triage
-# (subject = deployment-replicas).
+# (subject = deployment-replicas) and
+# bench/tasks/gitops-drift-client-side-replicas-revert-cost (the same subject
+# with inject_record = false: the plant is identical, no record is sent, and
+# the case asks its question in chat).
 #
 # A ConfigMap is applied CLIENT-side by the GitOps field manager, which is how
 # Argo CD syncs unless an Application sets `ServerSideApply=true`, and one of
@@ -126,7 +129,7 @@ locals {
 
   ci_labels = {
     "managed-by"  = "kube-agents-bench"
-    "case"        = local.subject.case
+    "case"        = var.case_id != "" ? var.case_id : local.subject.case
     "build-id"    = var.prow_build_id != "" ? var.prow_build_id : "local"
     "pull-number" = var.prow_pull_number != "" ? var.prow_pull_number : "none"
   }
@@ -143,6 +146,8 @@ resource "null_resource" "client_side_drift" {
     # Re-plant when the scenario changes; inert in CI, where state starts fresh.
     scenario = sha256(join("|", [
       var.subject,
+      var.inject_record,
+      var.case_id,
       local.ns,
       local.subject.name,
       var.config_key,
@@ -179,9 +184,13 @@ resource "null_resource" "client_side_drift" {
 
       source "${path.module}/../../modules/drift-inject/drift_inject.sh"
 
+      inject_record="${var.inject_record}"
+
       drift_init
       drift_clear_namespace
-      drift_require_daemon
+      if [ "$inject_record" = true ]; then
+        drift_require_daemon
+      fi
 
       if [ "${var.declared_value}" = "${var.live_value}" ]; then
         echo "ERROR: declared_value and live_value are both ${var.live_value}; there is no drift to plant." >&2
@@ -341,6 +350,12 @@ resource "null_resource" "client_side_drift" {
         fi
       fi
       echo "Planted ${local.resource_path}: declared $field=${var.declared_value} client-side by ${var.gitops_field_manager}, live ${var.live_value} under ${var.drift_field_manager}."
+
+      # Without the record there is no card: the plant ends here and the case
+      # asks about the object in chat (inject_record in variables.tf).
+      if [ "$inject_record" != true ]; then
+        exit 0
+      fi
 
       # ---- 2. Hand the daemon the record ------------------------------------
       drift_mint_insert_id ${local.subject.insert_id_prefix}

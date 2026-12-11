@@ -72,7 +72,8 @@ variable "drift_namespace" {
 
 # Which object the client-side apply plants. `configmap` is a data value
 # (gitops-drift-client-side-apply-triage); `deployment-replicas` is a
-# Deployment's spec.replicas (gitops-drift-client-side-replicas-triage), whose
+# Deployment's spec.replicas (gitops-drift-client-side-replicas-triage and
+# gitops-drift-client-side-replicas-revert-cost), whose
 # plant also clears the namespace's events, because a scale's ScalingReplicaSet
 # event names the old count. declared_value and live_value are the data value
 # or the replica count accordingly.
@@ -83,6 +84,29 @@ variable "subject" {
   validation {
     condition     = contains(["configmap", "deployment-replicas"], var.subject)
     error_message = "subject must be configmap or deployment-replicas."
+  }
+}
+
+# Whether the plant hands the daemon the audit record and waits for its triage
+# card. gitops-drift-client-side-replicas-revert-cost sets false: it asks a
+# revert-cost question in chat, and a finished card on the board would hand
+# the agent the card's framing instead. The cluster-side plant and its
+# assertions run either way.
+variable "inject_record" {
+  type        = bool
+  description = "Send the audit record to the Session KV daemon and wait for the triage card"
+  default     = true
+}
+
+# The `case` label on the planted namespace. Empty for the subject's own case
+# (main.tf's `subjects`); a second case on the same subject names itself here.
+variable "case_id" {
+  type        = string
+  description = "Case id for the namespace's case label; empty for the subject's default case"
+  default     = ""
+  validation {
+    condition     = var.case_id == "" || can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.case_id))
+    error_message = "case_id must be empty or a label value of lowercase letters, digits and hyphens, at most 63 characters."
   }
 }
 
