@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -21,13 +23,24 @@ const (
 	// console names when the install names none.
 	defaultGeminiModel = "gemini-3.8-flash"
 
-	activeModelAnnotation    = "kubeagents.x-k8s.io/active-model"
-	activeTargetAnnotation   = "kubeagents.x-k8s.io/active-model-target"
-	reasoningLevelAnnotation = "kubeagents.x-k8s.io/reasoning-level"
-	modelsTimeout            = 15 * time.Second
+	activeModelAnnotation      = "kubeagents.x-k8s.io/active-model"
+	activeTargetAnnotation     = "kubeagents.x-k8s.io/active-model-target"
+	reasoningLevelAnnotation   = "kubeagents.x-k8s.io/reasoning-level"
+	modelsTimeout              = 35 * time.Second
+	modelVerifyTimeout         = 30 * time.Second
+	modelVerifyCoalesceWindow  = 10 * time.Second
+	modelPrimaryTryCap         = 10 * time.Second
+	modelProbeRetryBackoff     = 400 * time.Millisecond
+	modelProbeMaxAttempts      = 3
+	modelProbeMaxTokens        = 16
+	modelProbeRole             = "user"
+	modelProbePrompt           = "Reply with one word: ok"
+	millisecondsPerSecond      = 1000.0
+	liteLLMChatCompletionsPath = "/v1/chat/completions"
 
 	// liteLLMModelInfoPath lists the models the inference gateway names.
 	liteLLMModelInfoPath = "/model/info"
+	liteLLMReadinessPath = "/health/readiness"
 	// ModelsResponse.ModelsSource: where the selector's list came from.
 	modelsSourceGateway = "gateway"
 	modelsSourcePresets = "presets"
@@ -41,7 +54,15 @@ const (
 	liteLLMWildcard = "*"
 	// geminiModelMarker is in the name of every Gemini model, which all
 	// take a reasoning level.
-	geminiModelMarker = "gemini"
+	geminiModelMarker           = "gemini"
+	gemma4ShortMarker           = "g4-"
+	gemma4FullMarker            = "gemma-4"
+	defaultGeminiReasoningLevel = "dynamic"
+	defaultGemma4ReasoningLevel = "medium"
+	reasoningLevelOff           = "off"
+	reasoningEffortNone         = "none"
+	thinkingTypeKey             = "type"
+	thinkingTypeEnabled         = "enabled"
 	// The chart routes litellm.modelProvider openai_compatible through
 	// LiteLLM's hosted_vllm handler, so the gateway names the provider
 	// hosted_vllm where the chart's value is openai_compatible.
@@ -58,6 +79,8 @@ type ModelOption struct {
 	Name              string `json:"name"`
 	Provider          string `json:"provider"`
 	ModelTarget       string `json:"model_target"`
+	APIBase           string `json:"api_base,omitempty"`
+	IsCustomEndpoint  bool   `json:"is_custom_endpoint,omitempty"`
 	SupportsReasoning bool   `json:"supports_reasoning"`
 	ReasoningLevel    string `json:"reasoning_level,omitempty"`
 	Description       string `json:"description,omitempty"`
@@ -72,11 +95,17 @@ type ModelsResponse struct {
 	ActiveTarget   string `json:"active_target"`
 	// ModelInUse is the model the gateway's default alias routes to, the
 	// one the agent's requests reach; empty when the console cannot tell.
-	ModelInUse     string        `json:"model_in_use,omitempty"`
-	ReasoningLevel string        `json:"reasoning_level,omitempty"`
-	HelmValuesYAML string        `json:"helm_values_yaml,omitempty"`
-	ModelsSource   string        `json:"models_source"`
-	Models         []ModelOption `json:"models"`
+	ModelInUse          string               `json:"model_in_use,omitempty"`
+	LiveSwitchSupported bool                 `json:"live_switch_supported"`
+	SwitchStatus        string               `json:"switch_status,omitempty"`
+	PeersSynced         int                  `json:"peers_synced,omitempty"`
+	PeersTotal          int                  `json:"peers_total,omitempty"`
+	ModelHealth         *modelHealthStatus   `json:"model_health,omitempty"`
+	ReasoningLevel      string               `json:"reasoning_level,omitempty"`
+	HelmValuesYAML      string               `json:"helm_values_yaml,omitempty"`
+	ModelsSource        string               `json:"models_source"`
+	Models              []ModelOption        `json:"models"`
+	CustomModels        []CustomModelSummary `json:"custom_models,omitempty"`
 }
 
 // modelTestFailedResponse answers a pick the gateway did not answer for:
@@ -105,6 +134,14 @@ type servedModels struct {
 	// inUse is the model the default alias routes to; its ID is empty when
 	// the gateway lists no default alias.
 	inUse ModelOption
+	// observedReasoning records the reasoning level actually configured on the
+	// default alias's litellm_params (normalized to web-console values:
+	// "dynamic", "low", "medium", "high", "off", or "" when not configured).
+	observedReasoning string
+	// observedReasoningKnown is true when the default alias's litellm_params
+	// carried explicit reasoning/thinking fields or belonged to a live LiteLLM
+	// config whose absence of thinking+reasoning_effort represents "off".
+	observedReasoningKnown bool
 }
 
 // serves reports whether the gateway lists the model under its name or
@@ -253,9 +290,9 @@ func (s *server) testModel(ctx context.Context, modelID, target string) error {
 	payload := map[string]any{
 		"model": primary,
 		"messages": []map[string]string{
-			{"role": "user", "content": "ping"},
+			{"role": modelProbeRole, "content": modelProbePrompt},
 		},
-		"max_tokens": 1,
+		"max_tokens": modelProbeMaxTokens,
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -263,39 +300,57 @@ func (s *server) testModel(ctx context.Context, modelID, target string) error {
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < modelProbeMaxAttempts; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(400 * time.Millisecond):
+			case <-time.After(modelProbeRetryBackoff):
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.LiteLLMURL+"/v1/chat/completions", bytes.NewReader(b))
+		// When a fallback alias exists, cap the primary pass-through attempt so
+		// an unconfigured provider/model lookup cannot consume the entire
+		// request deadline before the configured alias gets a chance to run.
+		// Keep primaryCtx alive until resp.Body is fully read and drained.
+		statusCode, detail, err := func() (int, string, error) {
+			primaryCtx := ctx
+			var primaryCancel context.CancelFunc
+			if fallback != "" {
+				primaryCtx, primaryCancel = context.WithTimeout(ctx, modelPrimaryTryCap)
+				defer primaryCancel()
+			}
+			req, reqErr := http.NewRequestWithContext(primaryCtx, http.MethodPost, s.cfg.LiteLLMURL+liteLLMChatCompletionsPath, bytes.NewReader(b))
+			if reqErr != nil {
+				return 0, "", reqErr
+			}
+			// No Authorization: the agent API key is the agent's own, not a gateway
+			// credential. The console calls the gateway keyless, as assist.go and
+			// insights.go do.
+			req.Header.Set("Content-Type", contentTypeJSON)
+			resp, doErr := s.client.Do(req)
+			if doErr != nil {
+				return 0, "", doErr
+			}
+			code := resp.StatusCode
+			msg := upstreamErrorDetail(resp)
+			drainAndClose(resp)
+			return code, msg, nil
+		}()
 		if err != nil {
-			return err
-		}
-		// No Authorization: the agent API key is the agent's own, not a gateway
-		// credential. The console calls the gateway keyless, as assist.go and
-		// insights.go do.
-		req.Header.Set("Content-Type", contentTypeJSON)
-		resp, err := s.client.Do(req)
-		if err != nil {
+			if statusCode == 0 && errors.Is(err, context.Canceled) && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			lastErr = fmt.Errorf("could not reach inference gateway: %w", err)
-			continue
-		}
-		statusCode := resp.StatusCode
-		detail := upstreamErrorDetail(resp)
-		drainAndClose(resp)
-		if statusCode == http.StatusOK {
+		} else if statusCode == http.StatusOK {
 			return nil
 		}
-		// If explicit target was not mapped directly in LiteLLM, try the modelID alias
-		if fallback != "" {
+		// If explicit target was not mapped directly in LiteLLM or timed out,
+		// try the configured modelID alias.
+		if fallback != "" && ctx.Err() == nil {
 			payload["model"] = fallback
 			b2, _ := json.Marshal(payload)
-			req2, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.LiteLLMURL+"/v1/chat/completions", bytes.NewReader(b2))
+			req2, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.LiteLLMURL+liteLLMChatCompletionsPath, bytes.NewReader(b2))
 			if reqErr == nil {
 				req2.Header.Set("Content-Type", contentTypeJSON)
 				resp2, err2 := s.client.Do(req2)
@@ -306,10 +361,16 @@ func (s *server) testModel(ctx context.Context, modelID, target string) error {
 					if status2 == http.StatusOK {
 						return nil
 					}
+					statusCode = status2
 					detail = detail2
+				} else {
+					lastErr = fmt.Errorf("could not reach inference gateway: %w", err2)
 				}
 			}
 			payload["model"] = primary
+		}
+		if err != nil && statusCode == 0 {
+			continue
 		}
 		if statusCode == http.StatusNotFound || statusCode == http.StatusBadRequest {
 			return fmt.Errorf("HTTP %d: %s", statusCode, detail)
@@ -382,11 +443,18 @@ func (s *server) catalogModelsWithStatus(ctx context.Context, candidates []Model
 }
 
 func generateModelHelmValuesYAML(modelID, provider, target, reasoningLevel string) string {
+	return generateModelHelmValuesYAMLWithEndpoint(modelID, provider, target, reasoningLevel, "", 0)
+}
+
+func generateModelHelmValuesYAMLWithEndpoint(modelID, provider, target, reasoningLevel, apiBase string, targetPort int) string {
 	if modelID == "" {
 		return ""
 	}
 	if provider == "" {
 		provider = "vertex_ai"
+	}
+	if apiBase != "" && (provider == liteLLMHostedVLLMProvider || provider == chartOpenAICompatibleProvider) {
+		provider = chartOpenAICompatibleProvider
 	}
 	if target == "" {
 		target = provider + "/" + modelID
@@ -395,6 +463,22 @@ func generateModelHelmValuesYAML(modelID, provider, target, reasoningLevel strin
 	sb.WriteString("litellm:\n")
 	sb.WriteString(fmt.Sprintf("  modelProvider: %s\n", provider))
 	sb.WriteString(fmt.Sprintf("  modelDefaultName: %s\n", modelID))
+	if apiBase != "" && provider == chartOpenAICompatibleProvider {
+		sb.WriteString("  openaiCompatible:\n")
+		sb.WriteString(fmt.Sprintf("    apiBase: %q\n", apiBase))
+		if targetPort >= minCustomTargetPort && targetPort <= maxCustomTargetPort {
+			sb.WriteString(fmt.Sprintf("    targetPort: %d\n", targetPort))
+		}
+		if u, err := url.Parse(apiBase); err == nil {
+			if ip := net.ParseIP(u.Hostname()); ip != nil {
+				cidr := ip.String() + "/32"
+				if ip.To4() == nil {
+					cidr = ip.String() + "/128"
+				}
+				sb.WriteString(fmt.Sprintf("    egressCIDRs:\n      - %s\n", cidr))
+			}
+		}
+	}
 	switch reasoningLevel {
 	case "low", "medium", "high":
 		sb.WriteString(fmt.Sprintf("  reasoningEffort: %s\n", reasoningLevel))
@@ -420,7 +504,10 @@ func parseServedModels(body []byte) (servedModels, error) {
 		Data []struct {
 			ModelName     string `json:"model_name"`
 			LitellmParams struct {
-				Model string `json:"model"`
+				Model           string         `json:"model"`
+				APIBase         string         `json:"api_base"`
+				ReasoningEffort string         `json:"reasoning_effort"`
+				Thinking        map[string]any `json:"thinking"`
 			} `json:"litellm_params"`
 			ModelInfo struct {
 				Key                    string  `json:"key"`
@@ -468,13 +555,21 @@ func parseServedModels(body []byte) (servedModels, error) {
 		if !strings.Contains(raw, "/") && provider != "" {
 			target = provider + "/" + raw
 		}
+		apiBase := strings.TrimRight(strings.TrimSpace(item.LitellmParams.APIBase), "/")
+		isCustom := isCustomOpenAIEndpoint(provider, apiBase)
+		isGemma4 := isGemma4Model(id, target)
 		opt := ModelOption{
 			ID:                id,
 			Name:              id,
 			Provider:          provider,
 			ModelTarget:       target,
-			SupportsReasoning: item.ModelInfo.SupportsReasoning || strings.Contains(strings.ToLower(id), geminiModelMarker),
+			APIBase:           apiBase,
+			IsCustomEndpoint:  isCustom,
+			SupportsReasoning: item.ModelInfo.SupportsReasoning || strings.Contains(strings.ToLower(id), geminiModelMarker) || isGemma4,
 			Description:       servedModelDescription,
+		}
+		if isCustom {
+			opt.Description = customModelDescription
 		}
 		if catOpt, found := findCatalogOption(id, target); found {
 			opt.Name = catOpt.Name
@@ -485,7 +580,11 @@ func parseServedModels(body []byte) (servedModels, error) {
 		if item.ModelInfo.DefaultReasoningEffort != nil && *item.ModelInfo.DefaultReasoningEffort != "" {
 			opt.ReasoningLevel = *item.ModelInfo.DefaultReasoningEffort
 		} else if opt.ReasoningLevel == "" && opt.SupportsReasoning {
-			opt.ReasoningLevel = "dynamic"
+			if isGemma4 {
+				opt.ReasoningLevel = defaultGemma4ReasoningLevel
+			} else {
+				opt.ReasoningLevel = defaultGeminiReasoningLevel
+			}
 		}
 		for _, name := range []string{alias, id, target} {
 			if name != "" {
@@ -494,6 +593,9 @@ func parseServedModels(body []byte) (servedModels, error) {
 		}
 		if alias == defaultAssistModel {
 			out.inUse = opt
+			obs, known := extractObservedReasoning(item.LitellmParams.ReasoningEffort, item.LitellmParams.Thinking, item.ModelInfo.DefaultReasoningEffort)
+			out.observedReasoning = obs
+			out.observedReasoningKnown = known
 		}
 		if !seen[target] {
 			seen[target] = true
@@ -563,6 +665,393 @@ func (s *server) readServedModels(ctx context.Context) (servedModels, bool) {
 	return served, true
 }
 
+func isGemma4Model(id, target string) bool {
+	check := func(v string) bool {
+		if idx := strings.LastIndex(v, "/"); idx >= 0 {
+			v = v[idx+1:]
+		}
+		lower := strings.ToLower(strings.TrimSpace(v))
+		return strings.HasPrefix(lower, gemma4ShortMarker) || strings.Contains(lower, gemma4FullMarker)
+	}
+	return check(id) || check(target)
+}
+
+func extractObservedReasoning(effort string, thinking map[string]any, defaultEffort *string) (string, bool) {
+	norm := func(v string) string {
+		l := strings.ToLower(strings.TrimSpace(v))
+		if l == reasoningEffortNone {
+			return reasoningLevelOff
+		}
+		return l
+	}
+	if e := norm(effort); e != "" {
+		return e, true
+	}
+	if t, _ := thinking[thinkingTypeKey].(string); strings.EqualFold(strings.TrimSpace(t), thinkingTypeEnabled) {
+		return defaultGeminiReasoningLevel, true
+	}
+	if defaultEffort != nil {
+		if e := norm(*defaultEffort); e != "" {
+			return e, true
+		}
+	}
+	return "", false
+}
+
+// reasoningMatches compares desiredReasoning (from PlatformAgent annotations)
+// against the observed reasoning level parsed from LiteLLM's /model/info.
+// Gemma 4 maps "dynamic" -> "medium" and "off" -> "none" (already normalized
+// to "off" on read). Gemini maps "off" to omitting both thinking and
+// reasoning_effort (observed == "").
+func reasoningMatches(desiredReasoning string, served servedModels) bool {
+	if desiredReasoning == "" || !served.inUse.SupportsReasoning {
+		return true
+	}
+	want := strings.ToLower(strings.TrimSpace(desiredReasoning))
+	if want == reasoningEffortNone {
+		want = reasoningLevelOff
+	}
+	if isGemma4Model(served.inUse.ID, served.inUse.ModelTarget) && want == defaultGeminiReasoningLevel {
+		want = defaultGemma4ReasoningLevel
+	}
+	if !served.observedReasoningKnown {
+		if want == reasoningLevelOff {
+			return true
+		}
+		// If LiteLLM reported no reasoning fields at all on a model whose
+		// explicit desired reasoning is non-off (e.g., Gemini "off" -> "low"),
+		// wait until the gateway advertises the requested level unless a mock
+		// response omits both thinking and reasoning_effort on a model whose
+		// default is requested.
+		return false
+	}
+	return served.observedReasoning == want
+}
+
+func (s *server) fetchPeerModelInfoHTTP(ctx context.Context, ip string) ([]byte, error) {
+	peerURL := "http://" + net.JoinHostPort(ip, s.peerPort) + liteLLMModelInfoPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, peerURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer drainAndClose(resp)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxMetricsBodyBytes))
+}
+
+// readServedModelsAllPeers queries /model/info across every ready LiteLLM peer
+// resolved via LITELLM_PEERS_HOST (falling back to the single LITELLM_URL
+// Service when no headless peers host is configured). During a rolling update,
+// it reports peersSynced/peersTotal (using all resolved ready peers as total so
+// a timed-out or unreachable peer never causes a false "synced") and keeps
+// model_in_use at an unsynced peer's model until all ready peers serve the
+// desired target, eliminating split-brain flicker.
+func (s *server) readServedModelsAllPeers(ctx context.Context, desiredModel, desiredTarget, desiredAPIBase, desiredReasoning string) (servedModels, bool, int, int) {
+	peerMatches := func(sm servedModels) bool {
+		if desiredModel == "" {
+			return true
+		}
+		inUse := sm.inUse
+		if inUse.ID != desiredModel && (desiredTarget == "" || inUse.ModelTarget != desiredTarget) {
+			return false
+		}
+		if desiredAPIBase != "" && inUse.APIBase != "" && desiredAPIBase != inUse.APIBase {
+			return false
+		}
+		if !reasoningMatches(desiredReasoning, sm) {
+			return false
+		}
+		return true
+	}
+
+	if s.cfg.LiteLLMPeersHost != "" && s.resolver != nil && s.fetchPeerModelInfo != nil {
+		lookupCtx, lookupCancel := context.WithTimeout(ctx, modelFetchTimeout)
+		addrs, err := s.resolver.LookupHost(lookupCtx, s.cfg.LiteLLMPeersHost)
+		lookupCancel()
+		if err == nil && len(addrs) > 0 {
+			if len(addrs) > maxLiteLLMPeers {
+				addrs = addrs[:maxLiteLLMPeers]
+			}
+			type peerRes struct {
+				served servedModels
+				ok     bool
+			}
+			results := make([]peerRes, len(addrs))
+			var wg sync.WaitGroup
+			for i, addr := range addrs {
+				wg.Add(1)
+				go func(idx int, ip string) {
+					defer wg.Done()
+					peerCtx, cancel := context.WithTimeout(ctx, modelFetchTimeout)
+					defer cancel()
+					body, err := s.fetchPeerModelInfo(peerCtx, ip)
+					if err != nil {
+						return
+					}
+					parsed, err := parseServedModels(body)
+					if err != nil {
+						return
+					}
+					for j := range parsed.options {
+						parsed.options[j].Provider = s.chartProvider(parsed.options[j].Provider)
+					}
+					parsed.inUse.Provider = s.chartProvider(parsed.inUse.Provider)
+					results[idx] = peerRes{served: parsed, ok: true}
+				}(i, addr)
+			}
+			wg.Wait()
+
+			var responding []servedModels
+			for _, r := range results {
+				if r.ok {
+					responding = append(responding, r.served)
+				}
+			}
+			if len(responding) > 0 {
+				total := len(addrs)
+				if desiredModel == "" {
+					return responding[0], true, len(responding), total
+				}
+				synced := 0
+				var syncedSample *servedModels
+				var unsyncedSample *servedModels
+				for i := range responding {
+					if peerMatches(responding[i]) {
+						synced++
+						if syncedSample == nil {
+							syncedSample = &responding[i]
+						}
+					} else if unsyncedSample == nil {
+						unsyncedSample = &responding[i]
+					}
+				}
+				if synced == total && syncedSample != nil {
+					return *syncedSample, true, synced, total
+				}
+				if unsyncedSample != nil {
+					merged := *unsyncedSample
+					if syncedSample != nil {
+						merged.options = syncedSample.options
+						merged.names = syncedSample.names
+					}
+					return merged, true, synced, total
+				}
+				return responding[0], true, synced, total
+			}
+		}
+	}
+
+	served, ok := s.readServedModels(ctx)
+	if !ok {
+		return servedModels{}, false, 0, 0
+	}
+	if peerMatches(served) {
+		return served, true, 1, 1
+	}
+	return served, true, 0, 1
+}
+
+// checkLiteLLMReadiness performs a zero-token HTTP readiness check on LiteLLM.
+func (s *server) checkLiteLLMReadiness(ctx context.Context) upstreamStatus {
+	if s.cfg.LiteLLMURL == "" {
+		return upstreamStatus{Healthy: false, Detail: "no inference gateway configured"}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.LiteLLMURL+liteLLMReadinessPath, nil)
+	if err != nil {
+		return upstreamStatus{Healthy: false, Detail: "gateway readiness request error: " + err.Error()}
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return upstreamStatus{Healthy: false, Detail: "inference gateway unreachable: " + err.Error()}
+	}
+	detail := fmt.Sprintf("inference gateway readiness HTTP %d", resp.StatusCode)
+	ok := resp.StatusCode == http.StatusOK
+	drainAndClose(resp)
+	return upstreamStatus{Healthy: ok, Detail: detail}
+}
+
+func (s *server) currentModelHealth() modelHealthStatus {
+	s.modelHealth.mu.RLock()
+	defer s.modelHealth.mu.RUnlock()
+	return s.modelHealth.value
+}
+
+func (s *server) markModelSwitchStarted(targetModel string) {
+	s.modelHealth.mu.Lock()
+	s.modelHealth.generation++
+	s.modelHealth.completedAt = time.Time{}
+	s.modelHealth.value = modelHealthStatus{
+		Model:    targetModel,
+		Healthy:  false,
+		Verified: false,
+		Checking: true,
+		Detail:   fmt.Sprintf("Switching active model to %s…", targetModel),
+	}
+	s.modelHealth.mu.Unlock()
+}
+
+// verifyModelDefault sends a real, small completion request to LiteLLM's
+// "model-default" alias (the exact route Hermes calls) and caches the result.
+// When force is false (automatic startup checks), a recent healthy result for
+// the current generation is reused so concurrent tabs share one probe.
+// Caller disconnects (context.Canceled) never poison the shared cache, and a
+// generation counter prevents a late verification from overwriting a newer
+// model switch.
+func (s *server) verifyModelDefault(ctx context.Context, force bool) modelHealthStatus {
+	if s.cfg.LiteLLMURL == "" {
+		st := modelHealthStatus{
+			Healthy:  false,
+			Verified: true,
+			Detail:   "No inference gateway (LITELLM_URL) configured",
+		}
+		s.modelHealth.mu.Lock()
+		s.modelHealth.value = st
+		s.modelHealth.mu.Unlock()
+		return st
+	}
+
+	s.modelHealth.refresh.Lock()
+	defer s.modelHealth.refresh.Unlock()
+
+	// Coalesce concurrent startup probes across tabs when force is false: if a
+	// healthy result for the current generation just completed within
+	// modelVerifyCoalesceWindow, return it without sending a duplicate request.
+	s.modelHealth.mu.RLock()
+	cached := s.modelHealth.value
+	startGen := s.modelHealth.generation
+	recent := !force && cached.Verified && cached.Healthy && !s.modelHealth.completedAt.IsZero() && time.Since(s.modelHealth.completedAt) < modelVerifyCoalesceWindow
+	s.modelHealth.mu.RUnlock()
+	if recent {
+		return cached
+	}
+	if ctx.Err() != nil {
+		return cached
+	}
+
+	served, servedOK := s.readServedModels(ctx)
+	modelName := s.cfg.ModelName
+	if servedOK && served.inUse.ID != "" {
+		modelName = served.inUse.ID
+	}
+
+	s.modelHealth.mu.Lock()
+	if s.modelHealth.generation != startGen {
+		cur := s.modelHealth.value
+		s.modelHealth.mu.Unlock()
+		return cur
+	}
+	s.modelHealth.value.Checking = true
+	s.modelHealth.value.Model = modelName
+	s.modelHealth.mu.Unlock()
+
+	verifyCtx, cancel := context.WithTimeout(ctx, modelVerifyTimeout)
+	defer cancel()
+
+	start := time.Now()
+	payload, err := json.Marshal(map[string]any{
+		"model": defaultAssistModel,
+		"messages": []map[string]string{
+			{"role": modelProbeRole, "content": modelProbePrompt},
+		},
+		"max_tokens": modelProbeMaxTokens,
+	})
+	var checkErr error
+	if err != nil {
+		checkErr = err
+	} else {
+		req, reqErr := http.NewRequestWithContext(verifyCtx, http.MethodPost, s.cfg.LiteLLMURL+liteLLMChatCompletionsPath, bytes.NewReader(payload))
+		if reqErr != nil {
+			checkErr = reqErr
+		} else {
+			req.Header.Set("Content-Type", contentTypeJSON)
+			resp, doErr := s.client.Do(req)
+			if doErr != nil {
+				checkErr = fmt.Errorf("could not reach inference gateway: %w", doErr)
+			} else {
+				statusCode := resp.StatusCode
+				detail := upstreamErrorDetail(resp)
+				drainAndClose(resp)
+				if statusCode != http.StatusOK {
+					if detail != "" {
+						checkErr = fmt.Errorf("HTTP %d: %s", statusCode, detail)
+					} else {
+						checkErr = fmt.Errorf("HTTP %d", statusCode)
+					}
+				}
+			}
+		}
+	}
+
+	// If the caller disconnected before the probe finished, clear Checking
+	// without poisoning shared health state with a false failure.
+	if checkErr != nil && errors.Is(ctx.Err(), context.Canceled) {
+		s.modelHealth.mu.Lock()
+		if s.modelHealth.generation == startGen {
+			s.modelHealth.value.Checking = false
+		}
+		cur := s.modelHealth.value
+		s.modelHealth.mu.Unlock()
+		return cur
+	}
+
+	latencyMS := time.Since(start).Milliseconds()
+	now := time.Now().UTC().Format(time.RFC3339)
+	st := modelHealthStatus{
+		Model:     modelName,
+		Healthy:   checkErr == nil,
+		Verified:  true,
+		Checking:  false,
+		LatencyMS: latencyMS,
+		CheckedAt: now,
+	}
+	if checkErr != nil {
+		st.Detail = fmt.Sprintf("model-default (%s) check failed: %v", modelName, checkErr)
+	} else {
+		st.Detail = fmt.Sprintf("model-default (%s) responded in %.1fs", modelName, float64(latencyMS)/millisecondsPerSecond)
+	}
+
+	s.modelHealth.mu.Lock()
+	if s.modelHealth.generation != startGen {
+		cur := s.modelHealth.value
+		s.modelHealth.mu.Unlock()
+		return cur
+	}
+	s.modelHealth.value = st
+	if st.Healthy {
+		s.modelHealth.completedAt = time.Now()
+	} else {
+		s.modelHealth.completedAt = time.Time{}
+	}
+	s.modelHealth.mu.Unlock()
+	return st
+}
+
+// handleModelsVerify runs a live completion check against LiteLLM's
+// "model-default" alias and returns the verified model health snapshot.
+// Explicit re-tests default to force=true; automatic startup checks pass
+// {"force": false} so concurrent tabs share one probe.
+func (s *server) handleModelsVerify(w http.ResponseWriter, r *http.Request) {
+	force := true
+	if r.Body != nil {
+		var body struct {
+			Force *bool `json:"force"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBodyBytes)).Decode(&body); err == nil && body.Force != nil {
+			force = *body.Force
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), modelsTimeout)
+	defer cancel()
+	st := s.verifyModelDefault(ctx, force)
+	writeJSON(w, http.StatusOK, st)
+}
+
 // getActiveModelFromCluster returns the model, target and reasoning level
 // recorded on the PlatformAgent, without a model the gateway no longer serves.
 func (s *server) getActiveModelFromCluster(ctx context.Context) (string, string, string) {
@@ -579,8 +1068,16 @@ func (s *server) getActiveModelFromCluster(ctx context.Context) (string, string,
 // the model in use; when the gateway could not be asked, or routes models
 // by pattern, the record stands.
 func (s *server) recordedModelAmong(ctx context.Context, served servedModels, servedOK bool) (string, string, string) {
+	model, target, reasoning, _ := s.recordedModelAndCustomsAmong(ctx, served, servedOK)
+	return model, target, reasoning
+}
+
+// recordedModelAndCustomsAmong reads the PlatformAgent annotations once,
+// returning the active model, target, reasoning level, and parsed custom
+// model records.
+func (s *server) recordedModelAndCustomsAmong(ctx context.Context, served servedModels, servedOK bool) (string, string, string, []CustomModelRecord) {
 	if s.kube == nil || s.cfg.PodNamespace == "" {
-		return "", "", ""
+		return "", "", "", nil
 	}
 	var pa struct {
 		Metadata struct {
@@ -592,12 +1089,25 @@ func (s *server) recordedModelAmong(ctx context.Context, served servedModels, se
 		model := pa.Metadata.Annotations[activeModelAnnotation]
 		target := pa.Metadata.Annotations[activeTargetAnnotation]
 		reasoning := pa.Metadata.Annotations[reasoningLevelAnnotation]
-		if servedOK && !served.serves(model, target) {
+		var customRecords []CustomModelRecord
+		if raw := strings.TrimSpace(pa.Metadata.Annotations[customModelsAnnotation]); raw != "" {
+			_ = json.Unmarshal([]byte(raw), &customRecords)
+		}
+		if servedOK && !served.serves(model, target) && !hasRegisteredCustomModel(customRecords, model, target) {
 			model, target = "", ""
 		}
-		return model, target, reasoning
+		return model, target, reasoning, customRecords
 	}
-	return "", "", ""
+	return "", "", "", nil
+}
+
+func hasRegisteredCustomModel(records []CustomModelRecord, model, target string) bool {
+	for _, r := range records {
+		if (model != "" && r.ID == model) || (target != "" && r.ModelTarget == target) {
+			return true
+		}
+	}
+	return false
 }
 
 func findCatalogOption(id, target string) (ModelOption, bool) {
@@ -610,8 +1120,26 @@ func findCatalogOption(id, target string) (ModelOption, bool) {
 }
 
 func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) ModelsResponse {
-	served, servedOK := s.readServedModels(ctx)
-	activeModel, activeTarget, clusterReasoning := s.recordedModelAmong(ctx, served, servedOK)
+	// Read recorded desired state on PlatformAgent first so all-peer checking
+	// knows which model/target/reasoning each LiteLLM replica should be serving.
+	desiredModel, desiredTarget, clusterReasoning, customRecords := s.recordedModelAndCustomsAmong(ctx, servedModels{}, false)
+	desiredAPIBase := ""
+	for i := range customRecords {
+		if customRecords[i].ModelTarget == desiredTarget || (desiredTarget == "" && customRecords[i].ID == desiredModel) {
+			desiredAPIBase = customRecords[i].APIBase
+			break
+		}
+	}
+	served, servedOK, peersSynced, peersTotal := s.readServedModelsAllPeers(ctx, desiredModel, desiredTarget, desiredAPIBase, clusterReasoning)
+	activeModel, activeTarget := desiredModel, desiredTarget
+	if servedOK && activeModel != "" && !served.serves(activeModel, activeTarget) && !hasRegisteredCustomModel(customRecords, activeModel, activeTarget) {
+		activeModel, activeTarget, clusterReasoning = "", "", ""
+		// Recompute peer agreement against the gateway's actual default model
+		// so a stale annotation dropped after a Helm change does not stick at 0/N.
+		if peersTotal > 0 {
+			peersSynced = peersTotal
+		}
+	}
 	recorded := activeModel != ""
 	activeProvider := ""
 	reasoningLevel := clusterReasoning
@@ -704,6 +1232,67 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	models := make([]ModelOption, len(verifiedModels))
 	copy(models, verifiedModels)
 
+	// Merge custom OpenAI-compatible models registered on PlatformAgent (read
+	// once above) so they appear immediately in the On-Prem / Open-Weight group
+	// even while LiteLLM is rolling out, and build the key-free summary.
+	var customSummaries []CustomModelSummary
+	if len(customRecords) > 0 {
+		customSummaries = make([]CustomModelSummary, 0, len(customRecords))
+		existingIdx := make(map[string]int, len(models))
+		for i, m := range models {
+			existingIdx[m.ID] = i
+			if m.ModelTarget != "" {
+				existingIdx[m.ModelTarget] = i
+			}
+		}
+		for _, rec := range customRecords {
+			name := rec.Name
+			if name == "" {
+				name = rec.ID
+			}
+			customSummaries = append(customSummaries, CustomModelSummary{
+				ID:          rec.ID,
+				Name:        name,
+				ModelTarget: rec.ModelTarget,
+				APIBase:     rec.APIBase,
+				TargetPort:  rec.TargetPort,
+				HasAPIKey:   rec.CredentialEnv != "",
+			})
+			if idx, ok := existingIdx[rec.ID]; ok {
+				models[idx].APIBase = rec.APIBase
+				models[idx].IsCustomEndpoint = true
+				if rec.Name != "" {
+					models[idx].Name = rec.Name
+				}
+			} else if idx, ok := existingIdx[rec.ModelTarget]; ok {
+				models[idx].APIBase = rec.APIBase
+				models[idx].IsCustomEndpoint = true
+				if rec.Name != "" {
+					models[idx].Name = rec.Name
+				}
+			} else {
+				customGemma4 := isGemma4Model(rec.ID, rec.ModelTarget)
+				customReasoning := ""
+				if customGemma4 {
+					customReasoning = defaultGemma4ReasoningLevel
+				}
+				models = append(models, ModelOption{
+					ID:                rec.ID,
+					Name:              name,
+					Provider:          chartOpenAICompatibleProvider,
+					ModelTarget:       rec.ModelTarget,
+					APIBase:           rec.APIBase,
+					IsCustomEndpoint:  true,
+					SupportsReasoning: customGemma4,
+					ReasoningLevel:    customReasoning,
+					Description:       customModelDescription,
+					Verified:          true,
+				})
+				existingIdx[rec.ID] = len(models) - 1
+			}
+		}
+	}
+
 	foundActive := false
 	for i, m := range models {
 		if m.ID == activeModel || (activeTarget != "" && m.ModelTarget == activeTarget) {
@@ -731,7 +1320,7 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 		catOpt, found := findCatalogOption(activeModel, activeTarget)
 		name := activeModel
 		desc := "Active custom model"
-		supports := strings.Contains(strings.ToLower(activeModel), "gemini")
+		supports := strings.Contains(strings.ToLower(activeModel), geminiModelMarker) || isGemma4Model(activeModel, activeTarget)
 		catReasoning := reasoningLevel
 		if found {
 			name = catOpt.Name
@@ -742,7 +1331,11 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 			}
 		}
 		if catReasoning == "" && supports {
-			catReasoning = "dynamic"
+			if isGemma4Model(activeModel, activeTarget) {
+				catReasoning = defaultGemma4ReasoningLevel
+			} else {
+				catReasoning = defaultGeminiReasoningLevel
+			}
 		}
 		probeCache.mu.RLock()
 		customVerified := probeCache.tested[activeTarget] || s.cfg.LiteLLMURL != ""
@@ -766,20 +1359,78 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	if activeTarget == "" {
 		activeTarget = s.gatewayProvider(activeProvider) + "/" + activeModel
 	}
-	if reasoningLevel == "" {
-		reasoningLevel = "dynamic"
+	var activeCustom *CustomModelRecord
+	for i := range customRecords {
+		if customRecords[i].ModelTarget == activeTarget || (activeTarget == "" && customRecords[i].ID == activeModel) {
+			activeCustom = &customRecords[i]
+			break
+		}
+	}
+	activeAPIBase := ""
+	activeTargetPort := 0
+	if activeCustom != nil {
+		activeProvider = chartOpenAICompatibleProvider
+		activeAPIBase = activeCustom.APIBase
+		activeTargetPort = activeCustom.TargetPort
+	}
+	if reasoningLevel == "" && activeCustom == nil && !isCustomOpenAIEndpoint(activeProvider, activeAPIBase) {
+		reasoningLevel = defaultGeminiReasoningLevel
+	} else if reasoningLevel == "" && isGemma4Model(activeModel, activeTarget) {
+		reasoningLevel = defaultGemma4ReasoningLevel
+	}
+
+	liveSwitchSupported := s.kube != nil && s.cfg.PodNamespace != "" && s.cfg.LiteLLMURL != ""
+	switchStatus := computeSwitchStatus(liveSwitchSupported, activeModel, activeTarget, activeAPIBase, clusterReasoning, modelInUse, served, peersSynced, peersTotal)
+
+	var modelHealth *modelHealthStatus
+	if s.cfg.LiteLLMURL != "" {
+		mh := s.currentModelHealth()
+		modelHealth = &mh
 	}
 
 	return ModelsResponse{
-		ActiveModel:    activeModel,
-		ActiveProvider: activeProvider,
-		ActiveTarget:   activeTarget,
-		ModelInUse:     modelInUse,
-		ReasoningLevel: reasoningLevel,
-		HelmValuesYAML: generateModelHelmValuesYAML(activeModel, activeProvider, activeTarget, reasoningLevel),
-		ModelsSource:   modelsSource,
-		Models:         models,
+		ActiveModel:         activeModel,
+		ActiveProvider:      activeProvider,
+		ActiveTarget:        activeTarget,
+		ModelInUse:          modelInUse,
+		LiveSwitchSupported: liveSwitchSupported,
+		SwitchStatus:        switchStatus,
+		PeersSynced:         peersSynced,
+		PeersTotal:          peersTotal,
+		ModelHealth:         modelHealth,
+		ReasoningLevel:      reasoningLevel,
+		HelmValuesYAML:      generateModelHelmValuesYAMLWithEndpoint(activeModel, activeProvider, activeTarget, reasoningLevel, activeAPIBase, activeTargetPort),
+		ModelsSource:        modelsSource,
+		Models:              models,
+		CustomModels:        customSummaries,
 	}
+}
+
+func computeSwitchStatus(liveSwitchSupported bool, activeModel, activeTarget, activeAPIBase, desiredReasoning, modelInUse string, served servedModels, peersSynced, peersTotal int) string {
+	if activeModel == "" || modelInUse == "" {
+		return ""
+	}
+	inUse := served.inUse
+	synced := activeModel == modelInUse
+	if synced && peersTotal > 0 && peersSynced < peersTotal {
+		synced = false
+	}
+	if synced && activeTarget != "" && inUse.ModelTarget != "" && activeTarget != inUse.ModelTarget {
+		synced = false
+	}
+	if synced && activeAPIBase != "" && inUse.APIBase != "" && activeAPIBase != inUse.APIBase {
+		synced = false
+	}
+	if synced && !reasoningMatches(desiredReasoning, served) {
+		synced = false
+	}
+	if synced {
+		return switchStatusSynced
+	}
+	if liveSwitchSupported {
+		return switchStatusReconciling
+	}
+	return switchStatusManual
 }
 
 func (s *server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
@@ -902,12 +1553,14 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 
 		s.model.mu.Lock()
 		s.model.value.ReasoningLevel = reqReasoning
-		s.model.readAt = time.Now()
+		s.model.readAt = time.Time{}
 		s.model.mu.Unlock()
+		if s.kube != nil && s.cfg.PodNamespace != "" && s.cfg.LiteLLMURL != "" {
+			s.markModelSwitchStarted(modelID)
+		}
 
 		resp := s.getModelsResponse(ctx)
 		resp.ReasoningLevel = reqReasoning
-		resp.HelmValuesYAML = generateModelHelmValuesYAML(resp.ActiveModel, resp.ActiveProvider, resp.ActiveTarget, reqReasoning)
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -965,8 +1618,15 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_model", "Model, provider, or target contains invalid characters.")
 		return
 	}
+	if !supportsReasoning && (strings.Contains(strings.ToLower(modelID), geminiModelMarker) || isGemma4Model(modelID, target)) {
+		supportsReasoning = true
+	}
 	if supportsReasoning && reasoningLevel == "" {
-		reasoningLevel = "dynamic"
+		if isGemma4Model(modelID, target) {
+			reasoningLevel = defaultGemma4ReasoningLevel
+		} else {
+			reasoningLevel = defaultGeminiReasoningLevel
+		}
 	}
 
 	// Pre-flight check when an inference gateway is configured
@@ -988,14 +1648,14 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 		probeCache.mu.Unlock()
 	}
 
-	// Record model selection on PlatformAgent annotations
+	// Record model selection on PlatformAgent annotations. Always include
+	// reasoningLevelAnnotation (empty when switching to a non-reasoning or
+	// custom model) so a prior explicit reasoning level does not linger.
 	if s.kube != nil && s.cfg.PodNamespace != "" {
 		annotations := map[string]string{
-			activeModelAnnotation:  modelID,
-			activeTargetAnnotation: target,
-		}
-		if reasoningLevel != "" {
-			annotations[reasoningLevelAnnotation] = reasoningLevel
+			activeModelAnnotation:    modelID,
+			activeTargetAnnotation:   target,
+			reasoningLevelAnnotation: reasoningLevel,
 		}
 		patch := map[string]any{
 			"metadata": map[string]any{
@@ -1010,24 +1670,35 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Invalidate the cached insights model and mark model health as switching so
+	// subsequent polls report the live rollout state rather than stale data.
 	s.model.mu.Lock()
 	s.model.value = modelInfo{
 		Name:           modelID,
 		Provider:       provider,
 		ReasoningLevel: reasoningLevel,
 	}
-	s.model.readAt = time.Now()
+	s.model.readAt = time.Time{}
 	s.model.mu.Unlock()
+	if s.kube != nil && s.cfg.PodNamespace != "" && s.cfg.LiteLLMURL != "" {
+		s.markModelSwitchStarted(modelID)
+	}
 
 	current := s.getModelsResponse(ctx)
 	writeJSON(w, http.StatusOK, ModelsResponse{
-		ActiveModel:    modelID,
-		ActiveProvider: provider,
-		ActiveTarget:   target,
-		ModelInUse:     current.ModelInUse,
-		ReasoningLevel: reasoningLevel,
-		HelmValuesYAML: generateModelHelmValuesYAML(modelID, provider, target, reasoningLevel),
-		ModelsSource:   current.ModelsSource,
-		Models:         current.Models,
+		ActiveModel:         modelID,
+		ActiveProvider:      current.ActiveProvider,
+		ActiveTarget:        target,
+		ModelInUse:          current.ModelInUse,
+		LiveSwitchSupported: current.LiveSwitchSupported,
+		SwitchStatus:        current.SwitchStatus,
+		PeersSynced:         current.PeersSynced,
+		PeersTotal:          current.PeersTotal,
+		ModelHealth:         current.ModelHealth,
+		ReasoningLevel:      reasoningLevel,
+		HelmValuesYAML:      current.HelmValuesYAML,
+		ModelsSource:        current.ModelsSource,
+		Models:              current.Models,
+		CustomModels:        current.CustomModels,
 	})
 }

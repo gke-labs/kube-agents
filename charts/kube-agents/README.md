@@ -730,15 +730,21 @@ section on the setting with what the ingress gateway owes. When
 `litellm.enabled`, the chart
 also renders a headless Service, `<release>-web-console-litellm-peers`, that
 selects the LiteLLM pods so the console can read each replica's token and spend
-counters. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
+counters and verify per-replica model rollouts. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
 agent's Google Cloud identity for the console's About panel; the Terraform
 composition fills them from the IAM module, and the console never reads IAM
 itself. With `webConsole.environment.enabled` (the default) the chart also
 renders the console's ServiceAccount, a ClusterRole that lists nodes,
 namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets and
 gets/patches the `PlatformAgent` resource (for repository topology, preferred
-model annotations, applied PR annotations, and the `status.usage` block behind
-the banner's totals and the feedback attachment). `webConsole.resources` is
+model annotations, custom OpenAI-compatible model metadata, applied PR
+annotations, and the `status.usage` block behind the banner's totals and the
+feedback attachment). When `litellm.enabled` is also true, the chart renders
+`Secret/litellm-custom-model-keys` (preserving existing keys across upgrades via
+`lookup` and omitting `data` when empty so GitOps syncs do not wipe runtime
+keys) and grants the namespaced Role `patch` on that single Secret (note that
+Kubernetes `PATCH` returns the patched object, with no access to any other
+Secret) so optional custom endpoint API keys never touch ConfigMaps. `webConsole.resources` is
 sized to run under its requests, which is what GKE Autopilot without Pod
 bursting clamps the limits to; the console reads the memory limit the cluster
 admitted through the Downward API and sets its Go soft memory limit to nine

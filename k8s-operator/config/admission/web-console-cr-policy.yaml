@@ -98,7 +98,8 @@ spec:
     - name: consoleAnnotations
       expression: >-
         ['kubeagents.x-k8s.io/active-model', 'kubeagents.x-k8s.io/active-model-target',
-         'kubeagents.x-k8s.io/reasoning-level', 'kubeagents.x-k8s.io/applied-prs',
+         'kubeagents.x-k8s.io/reasoning-level', 'kubeagents.x-k8s.io/custom-models',
+         'kubeagents.x-k8s.io/applied-prs',
          'kubeagents.x-k8s.io/repository-topology', 'kubeagents.x-k8s.io/repository-metadata']
     - name: oldSpec
       expression: "has(oldObject.spec) ? oldObject.spec : {}"

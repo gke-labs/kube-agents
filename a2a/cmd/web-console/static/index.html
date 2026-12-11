@@ -2347,10 +2347,16 @@
                 </button>
               </div>
             </div>
-            <div class="badge badge-grey" id="agent-badge" title="">
+            <button
+              type="button"
+              class="badge badge-grey"
+              id="agent-badge"
+              style="border: 1px solid transparent; cursor: pointer; font: inherit"
+              title="Checking agent gateway and active model; click to run live model-default check"
+            >
               <span class="badge-dot"></span>
               <span id="agent-status-text">Checking agent&hellip;</span>
-            </div>
+            </button>
             <button
               type="button"
               class="badge"
@@ -2425,9 +2431,21 @@
           </div>
           <div class="model-note-lead" id="model-note-lead"></div>
           <pre class="model-note-yaml" id="model-note-yaml"></pre>
-          <button type="button" class="btn-msg-act" id="model-note-copy">
-            Copy Helm values
-          </button>
+          <div
+            class="model-note-actions"
+            id="model-note-actions"
+            style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px"
+          >
+            <button type="button" class="btn-msg-act" id="model-note-retry" hidden>
+              Retry check
+            </button>
+            <button type="button" class="btn-msg-act" id="model-note-revert" hidden>
+              Revert
+            </button>
+            <button type="button" class="btn-msg-act" id="model-note-copy" hidden>
+              Copy Helm values
+            </button>
+          </div>
         </div>
 
         <section class="insights" aria-label="Agent metrics">
@@ -2971,6 +2989,146 @@
           </div>
         </div>
         <div class="artifact-modal-body" id="skill-modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Guided Custom / On-Prem Model Modal -->
+    <div
+      class="modal-backdrop"
+      id="custom-model-modal"
+      hidden
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="custom-model-modal-title"
+    >
+      <div class="artifact-modal-box" style="width: min(560px, 100%)">
+        <div class="artifact-modal-head">
+          <div class="artifact-modal-title" id="custom-model-modal-title">
+            Connect On-Prem / Open-Weight Model
+          </div>
+          <button
+            type="button"
+            class="btn-close"
+            id="custom-model-close-btn"
+            title="Close (Escape)"
+          >
+            &times;
+          </button>
+        </div>
+        <div class="artifact-modal-body">
+          <p style="margin: 0 0 12px; font-size: 13px; color: var(--text-muted)">
+            Connect any OpenAI-compatible inference server (vLLM, Ollama, TGI,
+            or LiteLLM proxy). The operator registers the model in LiteLLM and
+            rolls out the switch live.
+          </p>
+          <div style="display: flex; flex-direction: column; gap: 12px">
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px">
+              <span>Endpoint Base URL (<code>api_base</code>) *</span>
+              <div style="display: flex; gap: 8px">
+                <input
+                  type="url"
+                  id="custom-model-api-base"
+                  placeholder="http://vllm.ml.svc.cluster.local:8000/v1"
+                  autocomplete="off"
+                  style="flex: 1; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px"
+                />
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  id="custom-model-discover-btn"
+                >
+                  Discover models
+                </button>
+              </div>
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px">
+              <span>API Key (optional)</span>
+              <input
+                type="password"
+                id="custom-model-api-key"
+                placeholder="Leave blank if endpoint requires no key"
+                autocomplete="off"
+                style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px"
+              />
+              <span style="font-size: 11px; color: var(--text-muted)">
+                Stored in Kubernetes Secret <code>litellm-custom-model-keys</code>
+                (never written to ConfigMaps, logs, or API responses).
+              </span>
+            </label>
+            <label
+              id="custom-model-discovered-wrap"
+              hidden
+              style="display: flex; flex-direction: column; gap: 4px; font-size: 12px"
+            >
+              <span>Discovered Models</span>
+              <select
+                id="custom-model-discovered-select"
+                style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px"
+              ></select>
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px">
+              <span>Served Model ID *</span>
+              <input
+                type="text"
+                id="custom-model-id"
+                placeholder="e.g. gemma-4-26b or meta-llama/Llama-3.3-70B-Instruct"
+                autocomplete="off"
+                style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px"
+              />
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px">
+              <span>Display Name (optional)</span>
+              <input
+                type="text"
+                id="custom-model-name"
+                placeholder="Defaults to the served model ID"
+                autocomplete="off"
+                style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px"
+              />
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px">
+              <span>Pod Target Port (optional, for in-cluster Services)</span>
+              <input
+                type="number"
+                min="1"
+                max="65535"
+                id="custom-model-target-port"
+                placeholder="Leave blank if Service port matches pod container port"
+                autocomplete="off"
+                style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px"
+              />
+            </label>
+            <div
+              id="custom-model-status"
+              role="status"
+              hidden
+              style="padding: 10px 12px; border-radius: 6px; font-size: 12px; line-height: 1.45; border: 1px solid var(--border); background: var(--surface)"
+            ></div>
+            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px">
+              <button
+                type="button"
+                class="btn-secondary"
+                id="custom-model-cancel-btn"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="btn-secondary"
+                id="custom-model-test-btn"
+              >
+                Test connection
+              </button>
+              <button
+                type="button"
+                class="btn-primary"
+                id="custom-model-save-btn"
+              >
+                Save &amp; Switch Live
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -6730,33 +6888,27 @@
 
       function renderInsights(data) {
         lastInsights = data;
-        const model = data.model || {};
-        const reasoningTag = model.reasoning_level
-          ? ` (${model.reasoning_level})`
-          : "";
-        setText(
-          "ins-model",
-          (model.name || "Not reported") + reasoningTag,
-          model.name,
-        );
-        const prov = [];
-        if (model.provider) prov.push(`via ${model.provider}`);
-        if (model.reasoning_level)
-          prov.push(`reasoning: ${model.reasoning_level}`);
-        setText("ins-provider", prov.join(" · "));
-        renderAssistLabels();
-
-        if (
-          lastModels &&
-          model.name &&
-          lastModels.active_model !== model.name
-        ) {
-          lastModels.active_model = model.name;
-          if (model.provider) lastModels.active_provider = model.provider;
+        // Never let /api/insights overwrite lastModels or the header dropdown:
+        // /api/models is the single source of truth for model selection and
+        // rollout progress. Only populate the tile from /api/insights before
+        // /api/models has returned its first response.
+        if (!lastModels) {
+          const model = data.model || {};
+          const reasoningTag = model.reasoning_level
+            ? ` (${model.reasoning_level})`
+            : "";
+          setText(
+            "ins-model",
+            (model.name || "Not reported") + reasoningTag,
+            model.name,
+          );
+          const prov = [];
+          if (model.provider) prov.push(`via ${model.provider}`);
           if (model.reasoning_level)
-            lastModels.reasoning_level = model.reasoning_level;
-          renderModelDropdown(lastModels);
+            prov.push(`reasoning: ${model.reasoning_level}`);
+          setText("ins-provider", prov.join(" · "));
         }
+        renderAssistLabels();
 
         const u = data.usage || {};
         // The headline is the operator's totals since install when the
@@ -6826,25 +6978,202 @@
         }
       }
 
-      async function checkStatus() {
+      let lastStatusData = null;
+      let statusFetchError = "";
+      let modelVerifyInFlight = false;
+      let startupVerifyAttempted = false;
+
+      function renderAgentModelBadge() {
         const badge = $("agent-badge");
         const label = $("agent-status-text");
+        if (!badge || !label) return;
+
+        if (statusFetchError) {
+          badge.className = "badge badge-red";
+          badge.title = `${statusFetchError}\nClick to retry.`;
+          label.innerText = "Console unreachable";
+          return;
+        }
+        if (!lastStatusData) {
+          badge.className = "badge badge-grey";
+          badge.title = "Checking agent gateway and active model…";
+          label.innerText = "Checking agent…";
+          return;
+        }
+
+        const agent = lastStatusData.agent || {};
+        const gateway = lastStatusData.gateway || null;
+        const modelHealth =
+          (lastModels && lastModels.model_health) ||
+          lastStatusData.model ||
+          null;
+        const switchStatus = (lastModels && lastModels.switch_status) || "";
+        const peersSynced = (lastModels && lastModels.peers_synced) || 0;
+        const peersTotal = (lastModels && lastModels.peers_total) || 0;
+
+        if (!agent.healthy) {
+          badge.className = "badge badge-amber";
+          badge.title = `${agent.detail || "Agent gateway unreachable"}\nClick to re-check.`;
+          label.innerText = "Agent unreachable";
+          return;
+        }
+        if (gateway && !gateway.healthy) {
+          badge.className = "badge badge-amber";
+          badge.title = `${agent.detail} · ${gateway.detail}\nClick to re-check.`;
+          label.innerText = "Gateway unreachable";
+          return;
+        }
+        if (switchStatus === "reconciling") {
+          badge.className = "badge badge-amber";
+          const podText =
+            peersTotal > 0 ? ` (${peersSynced}/${peersTotal})` : "";
+          badge.title = `Rolling inference gateway to ${lastModels.active_model}${podText}. Will verify model-default once all pods sync.`;
+          label.innerText = `Switching model${podText}…`;
+          return;
+        }
+        if (modelVerifyInFlight || (modelHealth && modelHealth.checking)) {
+          badge.className = "badge badge-amber";
+          badge.title = `Testing live completion against model-default (${(modelHealth && modelHealth.model) || (lastModels && lastModels.model_in_use) || "active model"})…`;
+          label.innerText = "Verifying model…";
+          return;
+        }
+        if (modelHealth && modelHealth.verified && !modelHealth.healthy) {
+          badge.className = "badge badge-red";
+          badge.title = `${agent.detail}\n${modelHealth.detail || "model-default check failed"}\nClick to retry model check.`;
+          label.innerText = "Model check failed";
+          return;
+        }
+        if (modelHealth && modelHealth.verified && modelHealth.healthy) {
+          badge.className = "badge badge-green";
+          const at = modelHealth.checked_at
+            ? ` (checked ${new Date(modelHealth.checked_at).toLocaleTimeString()})`
+            : "";
+          badge.title = `${agent.detail}\n${modelHealth.detail || "model-default verified"}${at}\nClick to re-verify active model.`;
+          label.innerText = "Agent & model ready";
+          return;
+        }
+        badge.className = "badge badge-green";
+        badge.title = gateway
+          ? `${agent.detail || "Agent reachable"}\nClick to run live model-default check.`
+          : `${agent.detail || "Agent reachable"}\nClick to re-check agent gateway.`;
+        label.innerText = "Agent reachable";
+      }
+
+      async function verifyActiveModel(isExplicit) {
+        if (modelVerifyInFlight) return null;
+        modelVerifyInFlight = true;
+        renderAgentModelBadge();
+        syncModelSelectLocks();
+        try {
+          const resp = await fetch("/api/models/verify", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              [CONSOLE_HEADER]: "1",
+            },
+            body: JSON.stringify({ force: Boolean(isExplicit) }),
+          });
+          const mh = await readBody(resp);
+          if (!resp.ok || !mh) {
+            const failHealth = {
+              model:
+                (lastModels && lastModels.active_model) || "model-default",
+              healthy: false,
+              verified: true,
+              checking: false,
+              detail:
+                (mh && (mh.detail || mh.error)) ||
+                `Verification request failed (HTTP ${resp.status})`,
+            };
+            if (!lastStatusData) lastStatusData = { agent: { healthy: true } };
+            lastStatusData.model = failHealth;
+            if (lastModels) lastModels.model_health = failHealth;
+            if (isExplicit) {
+              showPostSwitchVerifyFailedNote(failHealth);
+            }
+            return failHealth;
+          }
+          if (!lastStatusData) lastStatusData = { agent: { healthy: true } };
+          lastStatusData.model = mh;
+          if (lastModels) lastModels.model_health = mh;
+          if (mh.healthy) {
+            failedModelNote = false;
+            if (
+              isExplicit &&
+              pickedModel &&
+              lastModels &&
+              lastModels.active_model === pickedModel
+            ) {
+              const sec =
+                typeof mh.latency_ms === "number"
+                  ? ` in ${(mh.latency_ms / 1000).toFixed(1)}s`
+                  : "";
+              showModelNote(
+                false,
+                `Switched live to ${pickedModel} — verified responding${sec}.`,
+                "",
+                "",
+                "",
+              );
+              scheduleSyncedNoteDismiss(pickedModel);
+            } else if (lastModels) {
+              renderPreferredModelNote(lastModels);
+            } else {
+              $("model-note").hidden = true;
+            }
+          } else if (isExplicit) {
+            showPostSwitchVerifyFailedNote(mh);
+          }
+          return mh;
+        } catch (e) {
+          const failHealth = {
+            model: (lastModels && lastModels.active_model) || "model-default",
+            healthy: false,
+            verified: true,
+            checking: false,
+            detail: e.message || "network error",
+          };
+          if (!lastStatusData) lastStatusData = { agent: { healthy: true } };
+          lastStatusData.model = failHealth;
+          if (lastModels) lastModels.model_health = failHealth;
+          if (isExplicit) {
+            showPostSwitchVerifyFailedNote(failHealth);
+          }
+        } finally {
+          modelVerifyInFlight = false;
+          renderAgentModelBadge();
+          syncModelSelectLocks();
+        }
+        return null;
+      }
+
+      async function checkStatus() {
         try {
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
-          badge.title = data.agent ? data.agent.detail : "";
-          if (data.agent && data.agent.healthy) {
-            badge.className = "badge badge-green";
-            label.innerText = "Agent reachable";
-          } else {
-            badge.className = "badge badge-amber";
-            label.innerText = "Agent unreachable";
+          statusFetchError = "";
+          lastStatusData = data;
+          if (data.model && lastModels) {
+            lastModels.model_health = data.model;
+          }
+          renderAgentModelBadge();
+          // Run one startup live completion verification against model-default
+          // (shared server-side across tabs; zero idle polling tokens).
+          if (
+            data.gateway &&
+            data.gateway.healthy &&
+            data.model &&
+            !data.model.verified &&
+            !data.model.checking &&
+            !startupVerifyAttempted
+          ) {
+            startupVerifyAttempted = true;
+            verifyActiveModel(false);
           }
         } catch (e) {
-          badge.className = "badge badge-red";
-          badge.title = e.message;
-          label.innerText = "Console unreachable";
+          statusFetchError = e.message;
+          renderAgentModelBadge();
         }
       }
 
@@ -8718,15 +9047,145 @@
       }
 
       // ---- Active LLM Model Selector: GET /api/models & POST /api/models ----
+      const MODEL_ROLLOUT_POLL_MS = 2500;
+      const MODEL_ROLLOUT_MAX_POLLS = 80;
+      const MODEL_ROLLOUT_LOCK_MAX_MS = 200000;
+      const MODEL_SYNCED_BANNER_MS = 4500;
+
       let lastModels = null;
+      let modelsReqSeq = 0;
+      let previousModelBeforeSwitch = null;
+      let awaitingPostSwitchVerify = false;
+      let modelRolloutLockUntil = 0;
+      let modelRolloutLockTimedOutFor = "";
+      let modelSwitchInFlight = false;
+
+      function rolloutKey(data) {
+        if (!data) return "";
+        return `${data.active_model || ""}|${data.reasoning_level || ""}`;
+      }
+
+      function findSelectedModelOption(data) {
+        if (!data) return null;
+        const allModels = data.models || [];
+        const activeModel = data.active_model || "";
+        const activeTarget = data.active_target || "";
+        const exactById = allModels.find((m) => m.id === activeModel);
+        if (exactById) return exactById;
+        if (activeTarget) {
+          return allModels.find((m) => m.model_target === activeTarget) || null;
+        }
+        return null;
+      }
+
+      function capturePreviousModelBeforeSwitch(targetModelID) {
+        if (
+          !lastModels ||
+          !lastModels.model_in_use ||
+          lastModels.model_in_use === targetModelID
+        ) {
+          return;
+        }
+        const inUseID = lastModels.model_in_use;
+        const inUseOpt = (lastModels.models || []).find((m) => m.id === inUseID);
+        const sameAsActive = lastModels.active_model === inUseID;
+        previousModelBeforeSwitch = {
+          id: inUseID,
+          provider:
+            (inUseOpt && inUseOpt.provider) ||
+            (sameAsActive ? lastModels.active_provider || "" : ""),
+          target:
+            (inUseOpt && inUseOpt.model_target) ||
+            (sameAsActive ? lastModels.active_target || "" : ""),
+        };
+      }
+
+      function isModelSwitchLocked() {
+        if (modelSwitchInFlight || modelVerifyInFlight) return true;
+        if (
+          lastModels &&
+          lastModels.switch_status === "reconciling" &&
+          modelRolloutLockUntil > 0 &&
+          Date.now() < modelRolloutLockUntil
+        ) {
+          return true;
+        }
+        return false;
+      }
+
+      function syncModelSelectLocks() {
+        const select = $("header-model-select");
+        const spinner = $("header-model-spinner");
+        const rSelect = $("header-reasoning-select");
+        const rSpinner = $("header-reasoning-spinner");
+        const locked = isModelSwitchLocked();
+        if (select) select.disabled = locked;
+        if (spinner) spinner.hidden = !locked;
+        if (rSelect) {
+          const activeOpt = findSelectedModelOption(lastModels);
+          const supportsReasoning = activeOpt
+            ? activeOpt.supports_reasoning
+            : true;
+          rSelect.disabled = locked || !supportsReasoning;
+        }
+        if (rSpinner && !locked) rSpinner.hidden = true;
+      }
+
+      function syncModelTile(data) {
+        if (!data) return;
+        const active = data.active_model || "";
+        const inUse = data.model_in_use || active;
+        const reasoning = data.reasoning_level || "";
+        const provider = data.active_provider || "";
+        if (data.switch_status === "reconciling") {
+          const podText =
+            data.peers_total > 0
+              ? ` (${data.peers_synced || 0}/${data.peers_total} pods)`
+              : "";
+          setText("ins-model", `Switching to ${active}…`, active);
+          setText(
+            "ins-provider",
+            `Rolling gateway${podText} · serving ${inUse}`,
+          );
+          return;
+        }
+        const reasoningTag = reasoning ? ` (${reasoning})` : "";
+        setText(
+          "ins-model",
+          (inUse || "Not reported") + reasoningTag,
+          inUse,
+        );
+        const prov = [];
+        if (provider) prov.push(`via ${provider}`);
+        if (reasoning) prov.push(`reasoning: ${reasoning}`);
+        setText("ins-provider", prov.join(" · "));
+      }
 
       async function fetchModels() {
+        const seq = ++modelsReqSeq;
         try {
           const resp = await fetch("/api/models");
           const data = await readBody(resp);
+          if (seq !== modelsReqSeq) return lastModels;
           if (resp.ok && data) {
             lastModels = data;
+            if (data.model_health && lastStatusData) {
+              lastStatusData.model = data.model_health;
+            }
+            if (data.switch_status === "synced") {
+              modelRolloutLockTimedOutFor = "";
+            }
             renderModelDropdown(data);
+            // Handle synced -> post-switch verify in one place so a 60s
+            // background fetchModels() poll racing with the 2.5s rollout timer
+            // can never cancel the timer and drop verifyActiveModel(true).
+            if (data.switch_status === "synced" && awaitingPostSwitchVerify) {
+              awaitingPostSwitchVerify = false;
+              stopModelRolloutPoll();
+              await verifyActiveModel(true);
+              fetchInsights();
+              checkStatus();
+            }
           }
         } catch (e) {}
         return lastModels;
@@ -8744,19 +9203,46 @@
         // Update wrapper tooltip
         const wrap = $("header-model-wrap");
         if (wrap) {
-          wrap.title = `Preferred model: ${activeModel} (${activeProvider})\nModel in use: ${data.model_in_use || "unknown"}\nTarget: ${activeTarget}${data.reasoning_level ? "\nReasoning: " + data.reasoning_level : ""}\nPick a model to test it through the inference gateway and record it as preferred. Only a Helm change switches the model in use.`;
+          const switchHint = data.live_switch_supported
+            ? "Pick a model to verify and switch live via the operator."
+            : "Pick a model to test it through the inference gateway and record it as preferred. Apply the Helm values to switch the model in use.";
+          wrap.title = `Preferred model: ${activeModel} (${activeProvider})\nModel in use: ${data.model_in_use || "unknown"}\nTarget: ${activeTarget}${data.reasoning_level ? "\nReasoning: " + data.reasoning_level : ""}\n${switchHint}`;
         }
 
-        // Group models by provider
+        // Resolve strictly ONE selected model ID so opt.selected can never
+        // match two distinct options.
+        const allModels = data.models || [];
+        let selectedId = "";
+        const exactById = allModels.find((m) => m.id === activeModel);
+        if (exactById) {
+          selectedId = exactById.id;
+        } else if (activeTarget) {
+          const exactByTarget = allModels.find(
+            (m) => m.model_target === activeTarget,
+          );
+          if (exactByTarget) selectedId = exactByTarget.id;
+        }
+
+        // Group models by provider, keeping self-hosted / on-prem OpenAI-compatible
+        // endpoints separate from hosted OpenAI.
         const groups = {
           "Google Vertex AI": [],
           "Anthropic (Vertex Model Garden)": [],
+          "On-Prem / Open-Weight Models": [],
           OpenAI: [],
           "Other / Custom": [],
         };
 
-        (data.models || []).forEach((m) => {
-          if (m.provider === "vertex_ai") {
+        allModels.forEach((m) => {
+          const isSelfHosted =
+            Boolean(m.is_custom_endpoint) ||
+            m.provider === "openai_compatible" ||
+            m.provider === "hosted_vllm" ||
+            m.provider === "ollama" ||
+            m.provider === "vllm";
+          if (isSelfHosted) {
+            groups["On-Prem / Open-Weight Models"].push(m);
+          } else if (m.provider === "vertex_ai") {
             if (m.id.startsWith("claude")) {
               groups["Anthropic (Vertex Model Garden)"].push(m);
             } else {
@@ -8780,10 +9266,11 @@
             let label = m.name || m.id;
             if (m.reasoning_level) label += ` (${m.reasoning_level})`;
             else if (m.supports_reasoning) label += ` (reasoning)`;
-            const verTag = m.verified ? " \u2713" : "";
-            opt.textContent = label + verTag;
-            opt.title = `${m.model_target}${m.verified ? " (verified working in cluster)" : ""} — ${m.description || ""}`;
-            if (m.id === activeModel || m.model_target === activeTarget) {
+            // Never append "✓" to option labels: the OS/browser native
+            // <select> already draws a checkmark for the single selected item.
+            opt.textContent = label;
+            opt.title = `${m.model_target} — ${m.description || ""}`;
+            if (m.id === selectedId) {
               opt.selected = true;
             }
             optgroup.appendChild(opt);
@@ -8791,66 +9278,243 @@
           select.appendChild(optgroup);
         }
 
-        // Add custom model option
+        // Add custom model options
         const customGroup = document.createElement("optgroup");
         customGroup.label = "Custom Target";
         const customOpt = document.createElement("option");
         customOpt.value = "__custom__";
-        customOpt.textContent = "+ Custom Model…";
+        customOpt.textContent = "+ Connect On-Prem / Custom Endpoint…";
         customGroup.appendChild(customOpt);
+        const customTargetOpt = document.createElement("option");
+        customTargetOpt.value = "__custom_target__";
+        customTargetOpt.textContent = "+ Custom Model Target…";
+        customGroup.appendChild(customTargetOpt);
         select.appendChild(customGroup);
+
+        if (selectedId) {
+          select.value = selectedId;
+        }
 
         // Update reasoning level dropdown and wrapper
         const reasoningSelect = $("header-reasoning-select");
         const reasoningWrap = $("header-reasoning-wrap");
         if (reasoningSelect) {
-          if (data.reasoning_level) {
-            reasoningSelect.value = data.reasoning_level;
-          }
-          const activeOpt = (data.models || []).find(
-            (m) => m.id === activeModel || m.model_target === activeTarget,
-          );
+          const activeOpt = allModels.find((m) => m.id === selectedId);
           const supportsReasoning = activeOpt
             ? activeOpt.supports_reasoning
             : true;
-          reasoningSelect.disabled = !supportsReasoning;
+          if (data.reasoning_level) {
+            const hasOption = Array.from(reasoningSelect.options).some(
+              (o) => o.value === data.reasoning_level,
+            );
+            if (hasOption) reasoningSelect.value = data.reasoning_level;
+          }
           if (reasoningWrap) {
             reasoningWrap.title = supportsReasoning
-              ? `Reasoning & Thinking Level: ${data.reasoning_level || "dynamic"}\nClick dropdown to record preferred reasoning level on PlatformAgent.`
+              ? `Reasoning & Thinking Level: ${data.reasoning_level || "dynamic"}\nClick dropdown to switch reasoning level live.`
               : `Reasoning Level: active model (${activeModel}) does not support reasoning configuration.`;
           }
         }
+        syncModelTile(data);
         renderPreferredModelNote(data);
+        renderAgentModelBadge();
+        syncModelSelectLocks();
       }
 
-      // The note under the header: what a pick in the model selector did,
-      // and the Helm values that switch the model in use. dismissedModelNote
-      // is the preferred model whose note the user closed; pickedModel is
-      // the model last picked in this page; failedModelNote is true while a
-      // failed pick's note shows, so a re-read of the models leaves it up.
+      // The note under the header: rollout progress, verification failure with
+      // Retry/Revert controls, or Helm fallback on non-live installs.
       let dismissedModelNote = "";
       let pickedModel = "";
       let failedModelNote = false;
+      let modelRolloutPollTimer = null;
+      let modelRolloutPollCount = 0;
+      let modelSyncedDismissTimer = null;
 
-      function showModelNote(failed, text, reason, lead, yaml) {
+      function stopModelRolloutPoll() {
+        if (modelRolloutPollTimer) {
+          clearTimeout(modelRolloutPollTimer);
+          modelRolloutPollTimer = null;
+        }
+        modelRolloutPollCount = 0;
+        modelRolloutLockUntil = 0;
+      }
+
+      function scheduleSyncedNoteDismiss(syncedModel) {
+        if (modelSyncedDismissTimer) clearTimeout(modelSyncedDismissTimer);
+        modelSyncedDismissTimer = setTimeout(() => {
+          modelSyncedDismissTimer = null;
+          if (pickedModel === syncedModel && !failedModelNote) {
+            pickedModel = "";
+            $("model-note").hidden = true;
+          }
+        }, MODEL_SYNCED_BANNER_MS);
+      }
+
+      function scheduleModelRolloutPoll() {
+        const key = rolloutKey(lastModels);
+        if (key && key === modelRolloutLockTimedOutFor) {
+          return;
+        }
+        if (
+          modelRolloutPollTimer ||
+          modelRolloutPollCount >= MODEL_ROLLOUT_MAX_POLLS
+        ) {
+          if (modelRolloutPollCount >= MODEL_ROLLOUT_MAX_POLLS) {
+            modelRolloutLockTimedOutFor = key;
+            stopModelRolloutPoll();
+            syncModelSelectLocks();
+          }
+          return;
+        }
+        if (modelRolloutLockUntil === 0) {
+          modelRolloutLockUntil = Date.now() + MODEL_ROLLOUT_LOCK_MAX_MS;
+        }
+        modelRolloutPollCount += 1;
+        modelRolloutPollTimer = setTimeout(async () => {
+          modelRolloutPollTimer = null;
+          const updated = await fetchModels();
+          if (updated && updated.switch_status === "synced") {
+            stopModelRolloutPoll();
+            fetchInsights();
+            checkStatus();
+          } else if (updated && updated.switch_status === "reconciling") {
+            scheduleModelRolloutPoll();
+          } else {
+            stopModelRolloutPoll();
+            syncModelSelectLocks();
+          }
+        }, MODEL_ROLLOUT_POLL_MS);
+      }
+
+      function showModelNote(failed, text, reason, lead, yaml, opts) {
+        const o = opts || {};
         $("model-note").classList.toggle("failed", failed);
         $("model-note-text").textContent = text;
         const reasonEl = $("model-note-reason");
         reasonEl.textContent = reason || "";
         reasonEl.hidden = !reason;
-        $("model-note-lead").textContent = lead;
-        $("model-note-yaml").textContent = yaml;
-        $("model-note-copy").textContent = "Copy Helm values";
+        const hasYaml = Boolean(yaml && yaml.trim());
+        const leadEl = $("model-note-lead");
+        const yamlEl = $("model-note-yaml");
+        const copyEl = $("model-note-copy");
+        const retryEl = $("model-note-retry");
+        const revertEl = $("model-note-revert");
+        leadEl.textContent = lead || "";
+        leadEl.hidden = !lead;
+        yamlEl.textContent = yaml || "";
+        yamlEl.hidden = !hasYaml;
+        copyEl.textContent = "Copy Helm values";
+        copyEl.hidden = !hasYaml;
+        if (retryEl) retryEl.hidden = !o.showRetry;
+        if (revertEl) {
+          if (o.revertLabel) {
+            revertEl.textContent = o.revertLabel;
+            revertEl.hidden = false;
+          } else {
+            revertEl.hidden = true;
+          }
+        }
         $("model-note").hidden = false;
       }
 
-      // A preferred model that is not the model in use: show the Helm
-      // values that switch to it, and for a pick made in this page whether
-      // it passed the gateway test.
+      function showPostSwitchVerifyFailedNote(mh) {
+        failedModelNote = true;
+        const active =
+          (mh && mh.model) ||
+          (lastModels && lastModels.active_model) ||
+          "model-default";
+        const prev =
+          previousModelBeforeSwitch &&
+          previousModelBeforeSwitch.id &&
+          previousModelBeforeSwitch.id !== active
+            ? previousModelBeforeSwitch
+            : null;
+        showModelNote(
+          true,
+          `Switched gateway to ${active}, but live verification against model-default failed.`,
+          (mh && mh.detail) || "model-default did not return HTTP 200.",
+          "",
+          "",
+          {
+            showRetry: true,
+            revertLabel: prev ? `Revert to ${prev.id}` : "",
+          },
+        );
+      }
+
+      // Shows live switch progress (reconciling -> verifying -> synced) when
+      // live operator reconciliation is available, or Helm guidance otherwise.
       function renderPreferredModelNote(data) {
         if (failedModelNote) return;
         const preferred = data.active_model || "";
         const inUse = data.model_in_use || "";
+        const status = data.switch_status || "";
+
+        if (status === "reconciling" && preferred) {
+          if (modelSyncedDismissTimer) {
+            clearTimeout(modelSyncedDismissTimer);
+            modelSyncedDismissTimer = null;
+          }
+          scheduleModelRolloutPoll();
+          if (preferred !== dismissedModelNote) {
+            const podText =
+              data.peers_total > 0
+                ? ` (${data.peers_synced || 0}/${data.peers_total} pods)`
+                : "";
+            showModelNote(
+              false,
+              `Switching active model live to ${preferred} — rolling inference gateway${podText} (currently serving ${inUse || "previous model"})…`,
+              "",
+              "",
+              "",
+            );
+          }
+          return;
+        }
+
+        if (status === "synced") {
+          stopModelRolloutPoll();
+          if (modelVerifyInFlight || awaitingPostSwitchVerify) {
+            if (preferred && preferred !== dismissedModelNote) {
+              showModelNote(
+                false,
+                `Gateway synced to ${preferred} — verifying live completion on model-default…`,
+                "",
+                "",
+                "",
+              );
+            }
+            return;
+          }
+          if (
+            preferred &&
+            preferred === pickedModel &&
+            preferred !== dismissedModelNote
+          ) {
+            const mh = data.model_health;
+            if (mh && mh.verified && !mh.healthy) {
+              showPostSwitchVerifyFailedNote(mh);
+              return;
+            }
+            const sec =
+              mh && mh.verified && typeof mh.latency_ms === "number"
+                ? ` — verified responding in ${(mh.latency_ms / 1000).toFixed(1)}s`
+                : "";
+            showModelNote(
+              false,
+              `Switched live to ${preferred}${sec}.`,
+              "",
+              "",
+              "",
+            );
+            scheduleSyncedNoteDismiss(preferred);
+            return;
+          }
+          $("model-note").hidden = true;
+          return;
+        }
+
+        stopModelRolloutPoll();
         if (
           !preferred ||
           !inUse ||
@@ -8895,11 +9559,18 @@
       }
 
       async function switchReasoningLevel(level) {
+        if (isModelSwitchLocked()) return;
         const select = $("header-reasoning-select");
         const spinner = $("header-reasoning-spinner");
+        const seq = ++modelsReqSeq;
 
+        stopModelRolloutPoll();
+        modelRolloutLockTimedOutFor = "";
+        modelSwitchInFlight = true;
+        modelRolloutLockUntil = Date.now() + MODEL_ROLLOUT_LOCK_MAX_MS;
         if (spinner) spinner.hidden = false;
-        if (select) select.disabled = true;
+        syncModelSelectLocks();
+        renderAgentModelBadge();
 
         const payload = {
           reasoning_level: level,
@@ -8915,7 +9586,9 @@
             body: JSON.stringify(payload),
           });
           const data = await readBody(resp);
+          if (seq !== modelsReqSeq) return;
           if (!resp.ok) {
+            modelRolloutLockUntil = 0;
             const errDetail =
               (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
             alert(`Failed to update reasoning level: ${errDetail}`);
@@ -8923,24 +9596,263 @@
               select.value = lastModels.reasoning_level || "dynamic";
           } else if (data) {
             lastModels = data;
-            renderModelDropdown(data);
+            pickedModel = data.active_model || "";
+            failedModelNote = false;
+            dismissedModelNote = "";
+            if (data.model_health && lastStatusData) {
+              lastStatusData.model = data.model_health;
+            }
+            if (data.switch_status === "reconciling") {
+              awaitingPostSwitchVerify = true;
+              renderModelDropdown(data);
+            } else if (
+              data.switch_status === "synced" &&
+              data.live_switch_supported
+            ) {
+              awaitingPostSwitchVerify = false;
+              modelSwitchInFlight = false;
+              renderModelDropdown(data);
+              await verifyActiveModel(true);
+            } else {
+              awaitingPostSwitchVerify = false;
+              renderModelDropdown(data);
+            }
             fetchInsights();
+            checkStatus();
           }
         } catch (err) {
+          modelRolloutLockUntil = 0;
           alert(`Error updating reasoning level: ${err.message}`);
           if (lastModels && select)
             select.value = lastModels.reasoning_level || "dynamic";
         } finally {
+          modelSwitchInFlight = false;
           if (spinner) spinner.hidden = true;
-          if (select) select.disabled = false;
+          syncModelSelectLocks();
+          renderAgentModelBadge();
         }
       }
 
-      async function switchModel(modelID) {
+      function setCustomModelStatus(kind, message, hint) {
+        const el = $("custom-model-status");
+        if (!el) return;
+        if (!message) {
+          el.hidden = true;
+          el.textContent = "";
+          return;
+        }
+        el.hidden = false;
+        el.style.borderColor =
+          kind === "error"
+            ? "var(--danger, #e5484d)"
+            : kind === "ok"
+              ? "var(--success, #30a46c)"
+              : "var(--border)";
+        el.textContent = hint ? `${message}\n${hint}` : message;
+        el.style.whiteSpace = "pre-line";
+      }
+
+      function openCustomModelModal() {
+        const modal = $("custom-model-modal");
+        if (!modal) return;
+        setCustomModelStatus("", "", "");
+        const wrap = $("custom-model-discovered-wrap");
+        if (wrap) wrap.hidden = true;
+        if ($("custom-model-api-key")) $("custom-model-api-key").value = "";
+        if ($("custom-model-target-port")) $("custom-model-target-port").value = "";
+        modal.hidden = false;
+        const baseInput = $("custom-model-api-base");
+        if (baseInput) baseInput.focus();
+      }
+
+      function closeCustomModelModal() {
+        const modal = $("custom-model-modal");
+        if (modal) modal.hidden = true;
+        if ($("custom-model-api-key")) $("custom-model-api-key").value = "";
+        if ($("custom-model-target-port")) $("custom-model-target-port").value = "";
         const select = $("header-model-select");
-        const spinner = $("header-model-spinner");
+        if (lastModels && select) select.value = lastModels.active_model;
+      }
+
+      async function discoverCustomModels() {
+        const baseInput = $("custom-model-api-base");
+        const keyInput = $("custom-model-api-key");
+        const btn = $("custom-model-discover-btn");
+        const apiBase = (baseInput && baseInput.value.trim()) || "";
+        if (!apiBase) {
+          setCustomModelStatus("error", "Enter an Endpoint Base URL first (e.g. http://host:8000/v1).", "");
+          return;
+        }
+        if (btn) btn.disabled = true;
+        setCustomModelStatus("info", `Querying ${apiBase}/models…`, "");
+        try {
+          const resp = await fetch("/api/models/discover", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              [CONSOLE_HEADER]: "1",
+            },
+            body: JSON.stringify({
+              api_base: apiBase,
+              api_key: (keyInput && keyInput.value.trim()) || "",
+            }),
+          });
+          const data = await readBody(resp);
+          if (!resp.ok || !data || !data.ok) {
+            const detail = (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
+            const hint = (data && data.hint) || "";
+            setCustomModelStatus("error", detail, hint);
+            return;
+          }
+          const sel = $("custom-model-discovered-select");
+          const wrap = $("custom-model-discovered-wrap");
+          if (sel && wrap) {
+            sel.innerHTML = "";
+            (data.models || []).forEach((id) => {
+              const opt = document.createElement("option");
+              opt.value = id;
+              opt.textContent = id;
+              sel.appendChild(opt);
+            });
+            wrap.hidden = false;
+            if (data.models && data.models.length > 0 && $("custom-model-id")) {
+              $("custom-model-id").value = data.models[0];
+            }
+          }
+          setCustomModelStatus(
+            "ok",
+            `Discovered ${data.models.length} model(s) from ${data.api_base}.`,
+            "",
+          );
+        } catch (err) {
+          setCustomModelStatus("error", `Discovery failed: ${err.message}`, "");
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      async function submitCustomModel(dryRun) {
+        if (!dryRun && isModelSwitchLocked()) return;
+        const apiBase = ($("custom-model-api-base") && $("custom-model-api-base").value.trim()) || "";
+        const apiKey = ($("custom-model-api-key") && $("custom-model-api-key").value.trim()) || "";
+        const modelID = ($("custom-model-id") && $("custom-model-id").value.trim()) || "";
+        const displayName = ($("custom-model-name") && $("custom-model-name").value.trim()) || "";
+        const rawTargetPort = ($("custom-model-target-port") && $("custom-model-target-port").value.trim()) || "";
+        const targetPort = rawTargetPort ? parseInt(rawTargetPort, 10) : 0;
+        if (!apiBase || !modelID) {
+          setCustomModelStatus("error", "Endpoint Base URL and Served Model ID are required.", "");
+          return;
+        }
+        if (rawTargetPort && (Number.isNaN(targetPort) || targetPort < 1 || targetPort > 65535)) {
+          setCustomModelStatus("error", "Pod Target Port must be a number between 1 and 65535.", "");
+          return;
+        }
+        let seq = 0;
+        if (!dryRun) {
+          stopModelRolloutPoll();
+          modelRolloutLockTimedOutFor = "";
+          seq = ++modelsReqSeq;
+          modelSwitchInFlight = true;
+          modelRolloutLockUntil = Date.now() + MODEL_ROLLOUT_LOCK_MAX_MS;
+          syncModelSelectLocks();
+          renderAgentModelBadge();
+        }
+        const testBtn = $("custom-model-test-btn");
+        const saveBtn = $("custom-model-save-btn");
+        if (testBtn) testBtn.disabled = true;
+        if (saveBtn) saveBtn.disabled = true;
+        setCustomModelStatus(
+          "info",
+          dryRun ? `Testing ${modelID} at ${apiBase}…` : `Verifying and registering ${modelID}…`,
+          "",
+        );
+        try {
+          const resp = await fetch("/api/models/custom", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              [CONSOLE_HEADER]: "1",
+            },
+            body: JSON.stringify({
+              display_name: displayName,
+              model_id: modelID,
+              api_base: apiBase,
+              target_port: targetPort || undefined,
+              api_key: apiKey,
+              switch_active: !dryRun,
+              dry_run: dryRun,
+            }),
+          });
+          const data = await readBody(resp);
+          if (dryRun) {
+            if (resp.ok && data && data.ok) {
+              setCustomModelStatus("ok", data.detail || `Verified ${modelID}.`, "");
+            } else {
+              const detail = (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
+              setCustomModelStatus("error", detail, (data && data.hint) || "");
+            }
+            return;
+          }
+          if (seq !== modelsReqSeq) return;
+          if (!resp.ok) {
+            modelRolloutLockUntil = 0;
+            const detail = (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
+            setCustomModelStatus("error", detail, (data && data.hint) || "");
+            return;
+          }
+          if (data) {
+            capturePreviousModelBeforeSwitch(data.active_model || modelID);
+            dismissedModelNote = "";
+            failedModelNote = false;
+            pickedModel = data.active_model || modelID;
+            lastModels = data;
+            if (data.model_health && lastStatusData) {
+              lastStatusData.model = data.model_health;
+            }
+            closeCustomModelModal();
+            if (data.switch_status === "reconciling") {
+              modelRolloutLockUntil = Date.now() + MODEL_ROLLOUT_LOCK_MAX_MS;
+              awaitingPostSwitchVerify = true;
+              renderModelDropdown(data);
+            } else if (
+              data.switch_status === "synced" &&
+              data.live_switch_supported
+            ) {
+              awaitingPostSwitchVerify = false;
+              modelSwitchInFlight = false;
+              renderModelDropdown(data);
+              await verifyActiveModel(true);
+            } else {
+              awaitingPostSwitchVerify = false;
+              modelRolloutLockUntil = 0;
+              renderModelDropdown(data);
+            }
+            fetchInsights();
+            checkStatus();
+          }
+        } catch (err) {
+          if (!dryRun) modelRolloutLockUntil = 0;
+          setCustomModelStatus("error", `Request failed: ${err.message}`, "");
+        } finally {
+          if (!dryRun) {
+            modelSwitchInFlight = false;
+            syncModelSelectLocks();
+            renderAgentModelBadge();
+          }
+          if (testBtn) testBtn.disabled = false;
+          if (saveBtn) saveBtn.disabled = false;
+        }
+      }
+
+      async function switchModel(modelID, explicitOpt) {
+        if (isModelSwitchLocked()) return;
+        const select = $("header-model-select");
 
         if (modelID === "__custom__") {
+          openCustomModelModal();
+          return;
+        }
+        if (modelID === "__custom_target__") {
           const customTarget = prompt(
             "Enter custom model target (e.g. vertex_ai/gemini-3.8-flash or openai/gpt-5.4):",
           );
@@ -8951,16 +9863,25 @@
           modelID = customTarget.trim();
         }
 
-        if (spinner) spinner.hidden = false;
-        if (select) select.disabled = true;
+        capturePreviousModelBeforeSwitch(modelID);
 
-        const opt = ((lastModels && lastModels.models) || []).find(
-          (m) => m.id === modelID || m.model_target === modelID,
-        );
+        stopModelRolloutPoll();
+        modelRolloutLockTimedOutFor = "";
+        const seq = ++modelsReqSeq;
+        modelSwitchInFlight = true;
+        modelRolloutLockUntil = Date.now() + MODEL_ROLLOUT_LOCK_MAX_MS;
+        syncModelSelectLocks();
+        renderAgentModelBadge();
+
+        const opt =
+          explicitOpt ||
+          ((lastModels && lastModels.models) || []).find(
+            (m) => m.id === modelID || m.model_target === modelID,
+          );
         const payload = {
           model: modelID,
           provider: opt ? opt.provider : "",
-          model_target: opt ? opt.model_target : "",
+          model_target: opt ? opt.model_target || opt.target || "" : "",
         };
 
         try {
@@ -8973,7 +9894,9 @@
             body: JSON.stringify(payload),
           });
           const data = await readBody(resp);
+          if (seq !== modelsReqSeq) return;
           if (!resp.ok) {
+            modelRolloutLockUntil = 0;
             const errDetail =
               (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
             if (
@@ -8991,15 +9914,35 @@
             failedModelNote = false;
             pickedModel = data.active_model || "";
             lastModels = data;
-            renderModelDropdown(data);
+            if (data.model_health && lastStatusData) {
+              lastStatusData.model = data.model_health;
+            }
+            if (data.switch_status === "reconciling") {
+              awaitingPostSwitchVerify = true;
+              renderModelDropdown(data);
+            } else if (
+              data.switch_status === "synced" &&
+              data.live_switch_supported
+            ) {
+              awaitingPostSwitchVerify = false;
+              modelSwitchInFlight = false;
+              renderModelDropdown(data);
+              await verifyActiveModel(true);
+            } else {
+              awaitingPostSwitchVerify = false;
+              renderModelDropdown(data);
+            }
             fetchInsights();
+            checkStatus();
           }
         } catch (err) {
+          modelRolloutLockUntil = 0;
           alert(`Error switching model: ${err.message}`);
           if (lastModels && select) select.value = lastModels.active_model;
         } finally {
-          if (spinner) spinner.hidden = true;
-          if (select) select.disabled = false;
+          modelSwitchInFlight = false;
+          syncModelSelectLocks();
+          renderAgentModelBadge();
         }
       }
 
@@ -11298,6 +12241,31 @@
       $("header-model-select").addEventListener("change", (e) =>
         switchModel(e.target.value),
       );
+      if ($("custom-model-close-btn")) {
+        $("custom-model-close-btn").addEventListener("click", closeCustomModelModal);
+      }
+      if ($("custom-model-cancel-btn")) {
+        $("custom-model-cancel-btn").addEventListener("click", closeCustomModelModal);
+      }
+      if ($("custom-model-modal")) {
+        $("custom-model-modal").addEventListener("click", (e) => {
+          if (e.target === $("custom-model-modal")) closeCustomModelModal();
+        });
+      }
+      if ($("custom-model-discover-btn")) {
+        $("custom-model-discover-btn").addEventListener("click", discoverCustomModels);
+      }
+      if ($("custom-model-discovered-select")) {
+        $("custom-model-discovered-select").addEventListener("change", (e) => {
+          if ($("custom-model-id")) $("custom-model-id").value = e.target.value;
+        });
+      }
+      if ($("custom-model-test-btn")) {
+        $("custom-model-test-btn").addEventListener("click", () => submitCustomModel(true));
+      }
+      if ($("custom-model-save-btn")) {
+        $("custom-model-save-btn").addEventListener("click", () => submitCustomModel(false));
+      }
       $("header-reasoning-select").addEventListener("change", (e) =>
         switchReasoningLevel(e.target.value),
       );
@@ -11316,6 +12284,27 @@
           await navigator.clipboard.writeText($("model-note-yaml").textContent);
           $("model-note-copy").textContent = "Copied";
         } catch (e) {}
+      });
+      $("model-note-retry").addEventListener("click", async () => {
+        failedModelNote = false;
+        await verifyActiveModel(true);
+        checkStatus();
+      });
+      $("model-note-revert").addEventListener("click", () => {
+        if (!previousModelBeforeSwitch || !previousModelBeforeSwitch.id) return;
+        failedModelNote = false;
+        switchModel(previousModelBeforeSwitch.id, previousModelBeforeSwitch);
+      });
+      $("agent-badge").addEventListener("click", async () => {
+        await checkStatus();
+        if (
+          lastStatusData &&
+          lastStatusData.gateway &&
+          lastModels &&
+          lastModels.switch_status !== "reconciling"
+        ) {
+          await verifyActiveModel(true);
+        }
       });
       const tileModel = $("tile-model");
       if (tileModel) {
@@ -11487,6 +12476,10 @@
           }
           if (!$("upgrade-modal").hidden) {
             closeUpgrade();
+            return;
+          }
+          if ($("custom-model-modal") && !$("custom-model-modal").hidden) {
+            closeCustomModelModal();
             return;
           }
           if (!$("repos-modal").hidden) {

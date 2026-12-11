@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
+	"net/url"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -92,6 +94,12 @@ const (
 	maxLiteLLMUpstreamCIDRs = 50
 	minTCPPortNumber        = 1
 	maxTCPPortNumber        = 65535
+
+	// labelInferenceEndpointOptIn is required on any cross-namespace target
+	// before litellm-policy will open egress to an in-cluster custom model
+	// Service in that namespace.
+	labelInferenceEndpointOptIn = "kubeagents.x-k8s.io/inference-endpoint"
+	labelOptInTrue              = "true"
 
 	managedByHelm      = "Helm"
 	managedByKustomize = "kustomize"
@@ -269,6 +277,9 @@ func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpo
 	if upstreamRule := litellmUpstreamEgressRule(agent); upstreamRule != nil {
 		egressRules = append(egressRules, *upstreamRule)
 	}
+	if customRules := litellmCustomModelEgressRules(agent); len(customRules) > 0 {
+		egressRules = append(egressRules, customRules...)
+	}
 
 	// 7. The outbound proxy (spec.proxy.egress): the chart gives LiteLLM the
 	// proxy variables, and the model provider is then reached through it
@@ -358,6 +369,117 @@ func litellmUpstreamEgressRule(agent *agentv1alpha1.PlatformAgent) *networkingv1
 		return nil
 	}
 	return rule
+}
+
+// blockedCustomEndpointNamespaces are system namespaces that a custom model
+// annotation may never open LiteLLM egress toward.
+var blockedCustomEndpointNamespaces = map[string]bool{
+	"kube-system":        true,
+	"kube-public":        true,
+	"kube-node-lease":    true,
+	"gke-system":         true,
+	"gke-managed-system": true,
+	"istio-system":       true,
+}
+
+// litellmCustomModelEgressRules derives scoped TCP egress rules from validated
+// Web Console custom-models annotations so LiteLLM can reach in-cluster
+// Services (<svc>, <svc>.<ns>.svc[.cluster.local]) and literal private/VPC IPs
+// without opening broad RFC1918 egress. Cross-namespace Services require the
+// target namespace to carry kubeagents.x-k8s.io/inference-endpoint=true, and
+// system namespaces plus blocked loopback/link-local/metadata/multicast/unspecified
+// addresses are rejected.
+func litellmCustomModelEgressRules(agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyEgressRule {
+	raw := trimmedAnnotation(agent, customModelsAnnotation)
+	if raw == "" {
+		return nil
+	}
+	entries, err := parseCustomModelsAnnotation(raw)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var rules []networkingv1.NetworkPolicyEgressRule
+	for _, entry := range entries {
+		peer, port, key, ok := customModelEgressPeer(entry.APIBase, entry.TargetPort, agent.Namespace)
+		if !ok || seen[key] {
+			continue
+		}
+		seen[key] = true
+		rules = append(rules, networkingv1.NetworkPolicyEgressRule{
+			Ports: []networkingv1.NetworkPolicyPort{tcpPort(port)},
+			To:    []networkingv1.NetworkPolicyPeer{peer},
+		})
+	}
+	return rules
+}
+
+func customModelEgressPeer(apiBase string, targetPort int, defaultNamespace string) (networkingv1.NetworkPolicyPeer, int32, string, bool) {
+	u, err := url.Parse(apiBase)
+	if err != nil || u.Hostname() == "" {
+		return networkingv1.NetworkPolicyPeer{}, 0, "", false
+	}
+	port := int32(httpPort)
+	if strings.EqualFold(u.Scheme, schemeHTTPS) {
+		port = int32(httpsPort)
+	}
+	if rawPort := u.Port(); rawPort != "" {
+		var parsed int32
+		if _, err := fmt.Sscanf(rawPort, "%d", &parsed); err != nil || parsed < minTCPPortNumber || parsed > maxTCPPortNumber {
+			return networkingv1.NetworkPolicyPeer{}, 0, "", false
+		}
+		port = parsed
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedCustomEndpointIP(ip) {
+			return networkingv1.NetworkPolicyPeer{}, 0, "", false
+		}
+		// Literal IPs have no Service DNAT; always open the URL port itself.
+		cidr := ip.String() + "/32"
+		if ip.To4() == nil {
+			cidr = ip.String() + "/128"
+		}
+		key := fmt.Sprintf("ip:%s:%d", cidr, port)
+		return networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
+		}, port, key, true
+	}
+	// In-cluster Service DNS: bare <service> (same namespace as PlatformAgent),
+	// <service>.<namespace>.svc, or <service>.<namespace>.svc.cluster.local.
+	parts := strings.Split(host, ".")
+	var ns string
+	switch {
+	case len(parts) == 1 && len(validation.IsDNS1123Label(host)) == 0 && len(validation.IsDNS1123Label(defaultNamespace)) == 0:
+		ns = defaultNamespace
+	case len(parts) == 3 && parts[2] == "svc" &&
+		len(validation.IsDNS1123Label(parts[0])) == 0 && len(validation.IsDNS1123Label(parts[1])) == 0:
+		ns = parts[1]
+	case len(parts) == 5 && parts[2] == "svc" && parts[3] == "cluster" && parts[4] == "local" &&
+		len(validation.IsDNS1123Label(parts[0])) == 0 && len(validation.IsDNS1123Label(parts[1])) == 0:
+		ns = parts[1]
+	}
+	if ns != "" {
+		if blockedCustomEndpointNamespaces[ns] {
+			return networkingv1.NetworkPolicyPeer{}, 0, "", false
+		}
+		// When the Service translates to a different container targetPort,
+		// NetworkPolicy matches the post-DNAT pod port rather than the Service port.
+		if targetPort >= minTCPPortNumber && targetPort <= maxTCPPortNumber {
+			port = int32(targetPort) // #nosec G115 -- bounds checked to [1, 65535]
+		}
+		matchLabels := map[string]string{labelMetadataName: ns}
+		if ns != defaultNamespace {
+			matchLabels[labelInferenceEndpointOptIn] = labelOptInTrue
+		}
+		key := fmt.Sprintf("ns:%s:%d", ns, port)
+		return networkingv1.NetworkPolicyPeer{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: matchLabels,
+			},
+		}, port, key, true
+	}
+	return networkingv1.NetworkPolicyPeer{}, 0, "", false
 }
 
 // parseLiteLLMUpstreamEgress decodes and validates one AnnotationLiteLLMUpstreamEgress
