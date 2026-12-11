@@ -21,6 +21,9 @@
 # ==============================================================================
 
 set -euo pipefail
+# Evidence twin (#8281): the session front door, sized as the session front-door nightly sizes it.
+export EVAL_FRONT_DOOR=session
+export EVAL_FRONT_DOOR_SESSIONS=shipped
 
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what
