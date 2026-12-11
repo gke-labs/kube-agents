@@ -2477,6 +2477,9 @@ func TestPluginCannotOverrideBusEnv(t *testing.T) {
 				{Name: enabledProfilesEnvVar, Value: "tse"},
 				{Name: "NATS_USER", Value: "gateway"},
 				{Name: "NATS_PASSWORD", Value: "hunter2"},
+				// The operator's curator signal (#9190): a plugin must not turn the scan gate's
+				// curator calls on where the bus would refuse them.
+				{Name: a2aCuratorAgentEnvVar, Value: a2aCuratorAgentEnvValue},
 				{Name: "PLUGIN_OWN_KEY", Value: "kept"},
 			},
 		},
@@ -2522,7 +2525,7 @@ func TestPluginCannotOverrideBusEnv(t *testing.T) {
 	// KUBE_AGENTS_ENABLED_PROFILES is the sixth: no optional Hermes profile is
 	// bound on this install, so the operator renders no value, and a plugin's
 	// would scaffold an unapproved specialist profile on the gateway pod.
-	for _, name := range []string{"NATS_USER", "NATS_PASSWORD", a2aBusTokenFileEnv, a2aNotifyPlatformEnvVar, a2aNotifyConversationsEnvVar, enabledProfilesEnvVar} {
+	for _, name := range []string{"NATS_USER", "NATS_PASSWORD", a2aBusTokenFileEnv, a2aNotifyPlatformEnvVar, a2aNotifyConversationsEnvVar, enabledProfilesEnvVar, a2aCuratorAgentEnvVar} {
 		if counts[name] != 0 {
 			t.Errorf("a plugin's %s survived into the agent env", name)
 		}

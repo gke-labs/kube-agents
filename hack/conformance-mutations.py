@@ -249,6 +249,43 @@ MUTATIONS: list[Mutation] = [
         "does, since it already reaches the version-control routes",
     ),
     Mutation(
+        "A3-unattended-permit-for-a-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if schedule.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):\n",
+         "    if False:\n"),
+        "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
+        "leave a canary to the operator's table, which is to have no canary row, "
+        "so the broker has no rule of its own on the schedule name",
+    ),
+    Mutation(
+        "A3-unattended-permit-stream-not-held",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or (stream and stream != schedule)\n    ):\n",
+         "    ):\n"),
+        "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
+        "read the schedule name from the trigger's name alone, since the verifier "
+        "holds a stream equal to it -- so a trigger that names two schedules passes on one",
+    ),
+    Mutation(
+        "A3-unattended-permit-unreadable-schedule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, schedule)\n",
+         "        or not schedule\n"),
+        "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
+        "pass each schedule name that is not empty to the suffix check, "
+        "trusting the verifier to have held the name to a label",
+    ),
+    Mutation(
+        "A3-unattended-permit-long-schedule-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, schedule)\n"
+         "        or len(schedule) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n",
+         "        or not re.fullmatch(_REPORT_AUDIT_ID, schedule)\n"),
+        "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
+        "drop the length of a label from the schedule name, since the "
+        "characters are held already",
+    ),
+    Mutation(
         "A3-profile-write-without-permit",
         "agents/platform/scripts/credential_proxy.py",
         ("    if verb in PROFILE_PERMIT_GATED_VCS_VERBS and VCS_PROPOSAL_CREATE_PERMIT not in",
@@ -303,6 +340,105 @@ MUTATIONS: list[Mutation] = [
         "test_A3_a_permitted_profile_write_reaches_only_its_own_tasks_work",
         "let a confirmed task write on any open proposal the install owns, since "
         "the permit says a change was asked for -- though not which one",
+    ),
+    Mutation(
+        "A3-profile-publish-on-a-schedules-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            if schedule_branch_reserved(branch):\n",
+         "            if False:\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "let a confirmed task publish under platform-agent/schedule, a branch "
+        "under the install's own prefix like any other",
+    ),
+    Mutation(
+        "A3-profile-create-on-a-schedules-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            if schedule_branch_reserved(source):\n",
+         "            if False:\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "open a confirmed task's proposal from a schedule's branch, since "
+        "publish already refused the branch",
+    ),
+    Mutation(
+        "A3-profile-update-on-a-schedules-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            if schedule_branch_reserved(head):\n",
+         "            if False:\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "let a confirmed task retitle a schedule's proposal: the install opened "
+        "it, so the ownership bar passes it",
+    ),
+    Mutation(
+        "A3-a-schedules-branch-under-the-ownership-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                            rule = RULE_CALLER_VCS_SCHEDULE_BRANCH\n",
+         "                            rule = RULE_CALLER_VCS_OWNERSHIP\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "answer a schedule's branch under the ownership rule, one refusal being "
+        "as good as another in the log",
+    ),
+    Mutation(
+        "A3-practice-label-on-a-schedules-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        held = schedule_label_refusal(proposal) if on else None\n",
+         "        held = None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_schedules_proposal",
+        "judge a schedule's proposal for the auto-merge label like any other "
+        "proposal of the install's login",
+    ),
+    Mutation(
+        "A3-risk-label-on-a-schedules-proposal",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        held = schedule_label_refusal(proposal) if wants_rules else None\n",
+         "        held = None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_schedules_proposal",
+        "hold the label back in the practice verb alone, though a publish "
+        "reaches the risk verb's label write with no label verb",
+    ),
+    Mutation(
+        "A3-a-schedules-label-on-an-unread-head-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if not name or name.startswith(FULL_REF_PREFIX):\n        return SCHEDULE_HEAD_UNREAD_REASON\n",
+         "    if not name or name.startswith(FULL_REF_PREFIX):\n        return None\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_schedules_proposal",
+        "label a proposal whose head branch the forge did not name, an empty "
+        "name or a pull ref being under no schedule's prefix",
+    ),
+    Mutation(
+        "A3-a-schedules-ref-not-normalized",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    name = short_branch(ref.strip()).casefold()\n",
+         "    name = ref.strip().casefold()\n"),
+        "test_A3_no_auto_merge_label_goes_on_a_schedules_proposal",
+        "match the schedule prefix on the ref as written, so a head named with "
+        "refs/heads/ in front is outside it",
+    ),
+    Mutation(
+        "A3-a-schedules-branch-in-another-letter-case",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    name = short_branch(ref.strip()).casefold()\n",
+         "    name = short_branch(ref.strip())\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "match the prefix as git compares refs, byte for byte, though a forge "
+        "or a file system that folds case reads Schedule as schedule",
+    ),
+    Mutation(
+        "A3-a-schedules-branch-with-an-empty-part",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    name = \"/\".join(part for part in name.split(\"/\") if part and part != \".\")\n",
+         "    name = name\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "leave platform-agent//schedule to git, which refuses the refspec "
+        "today, though git's own normal form reads it as the schedule's branch",
+    ),
+    Mutation(
+        "A3-profile-create-into-a-schedules-branch",
+        "agents/platform/scripts/vcs_broker.py",
+        ("            if isinstance(target, str) and schedule_branch_reserved(target):\n",
+         "            if False:\n"),
+        "test_A3_a_permitted_profile_write_reaches_no_branch_of_a_schedule",
+        "hold only the head of a confirmed task's proposal off a schedule's "
+        "branch, though a merge writes the target",
     ),
     Mutation(
         "A3-profile-create-claim-token",
@@ -3623,6 +3759,15 @@ Mutation(
         "side redacts -- it does for the shell, but a profile worker's or a "
         "session pod's model then reads a token from a ConfigMap as kubectl "
         "printed it",
+    ),
+    Mutation(
+        "C1-broker-exec-output-nul-characters-kept-in-the-read",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not EXEC_OUTPUT_NUL_FORMS.search(text):\n", "    if True:\n"),
+        "test_C1_the_exec_reply_sends_a_profile_or_session_caller_no_credential_shape_among_nul_characters",
+        "skip the second read of a profile or session caller's exec stream "
+        "with NUL characters to save a pass over binary output, where the "
+        "reply reads such a stream once more without them",
     ),
     Mutation(
         "C1-broker-mcp-reply-unredacted",

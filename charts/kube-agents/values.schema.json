@@ -734,6 +734,14 @@
             "allowServe": {
               "type": "boolean"
             },
+            "serveCases": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+              }
+            },
             "job": {
               "type": "object",
               "additionalProperties": false,
