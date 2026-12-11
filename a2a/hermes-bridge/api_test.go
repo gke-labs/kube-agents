@@ -446,10 +446,6 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 		handle func(w http.ResponseWriter, r *http.Request, c apiCall)
 		want   string
 	}{
-		{"run cap", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"message":"Too many concurrent runs (max 10)"}}`)
-		}, "reason: hermes-rate-limited - HTTP 429; session: a2a-ctx-fail; body tail: "},
 		{"turn failed with text", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 			w.Header().Set("X-Hermes-Completed", "false")
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"The provider rate-limited me."},"finish_reason":"error"}],`+
@@ -474,6 +470,12 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, "boom")
 		}, "reason: hermes-api-failed - HTTP 500; session: a2a-ctx-fail; body tail: boom"},
+		// A 429 whose envelope names no error code is not the run cap's
+		// refusal: it ends the task at once, with no retry.
+		{"429 with no error code", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"Too many concurrent runs (max 10)"}}`)
+		}, "reason: hermes-rate-limited - HTTP 429; session: a2a-ctx-fail; body tail: "},
 		{"key refused", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"error":{"message":"Invalid API key"}}`)
@@ -489,7 +491,8 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, url := startServer(t)
-			startAPIBridge(t, url, newAPIStub(t, tc.handle), nil)
+			stub := newAPIStub(t, tc.handle)
+			startAPIBridge(t, url, stub, nil)
 			c := gatewayClient(t, url)
 			taskID := "task-fail-" + strings.NewReplacer(" ", "-", "'", "").Replace(tc.name)
 			submitIn(t, c, taskID, "ctx-fail", "doomed")
@@ -500,7 +503,372 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 			if reason := terminalReason(t, task); !strings.HasPrefix(reason, tc.want) {
 				t.Fatalf("reason = %q, want prefix %q", reason, tc.want)
 			}
+			// Each answer ends the task as it stands: none is retried.
+			if n := len(stub.seen()); n != 1 {
+				t.Fatalf("requests = %d, want 1", n)
+			}
 		})
+	}
+}
+
+// refuseAtRunCap answers as the API server does while it runs its cap of
+// concurrent turns: 429 with the cap's error envelope, before any turn
+// starts, and retryAfter as the Retry-After it asks for ("" sends none).
+func refuseAtRunCap(w http.ResponseWriter, retryAfter string) {
+	if retryAfter != "" {
+		w.Header().Set("Retry-After", retryAfter)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = io.WriteString(w, `{"error":{"message":"Too many concurrent runs (max 10)","type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
+}
+
+// refuseWhileDraining answers as the API server does while its gateway
+// drains its work before it stops: 503 with the drain's error envelope and
+// the Retry-After it sends, before any turn starts.
+func refuseWhileDraining(w http.ResponseWriter) { refuseWhileDrainingAfter(w, "1") }
+
+// refuseWhileDrainingAfter is refuseWhileDraining with retryAfter as the
+// Retry-After it asks for.
+func refuseWhileDrainingAfter(w http.ResponseWriter, retryAfter string) {
+	w.Header().Set("Retry-After", retryAfter)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = io.WriteString(w, `{"error":{"message":"Gateway is draining existing work; retry shortly.","type":"invalid_request_error","param":null,"code":"gateway_draining"}}`)
+}
+
+// A turn the server refused before it started (a 429 at its concurrent-run
+// cap, or a 503 while its gateway drains, each naming its own error code and
+// no failure reason) never ran, so the bridge sends it again, with the same
+// Idempotency-Key, until the server admits it or the retry runs out, and
+// never sooner than the server's Retry-After asks. A drain refusal the retry
+// did not outlast ends the task hermes-api-refused. A refusal that names a
+// failure reason or another error code, or a Retry-After past half the time
+// the task's deadline leaves, ends the task at once.
+func TestAPI_RunCapRefusalIsRetried(t *testing.T) {
+	const (
+		rateLimited  = "reason: hermes-rate-limited - HTTP 429; session: a2a-ctx-runcap; body tail: "
+		drainRefused = "reason: hermes-api-refused - HTTP 503; session: a2a-ctx-runcap; body tail: "
+	)
+	cases := []struct {
+		name   string
+		answer func(attempt int, w http.ResponseWriter, c apiCall)
+		mutate func(*Config)
+		state  lib.TaskState
+		// reason is the terminal's prefix, checked on a failed task, and
+		// tail its end when set.
+		reason   string
+		tail     string
+		requests int
+		// minGap is the least time between the first two requests.
+		minGap time.Duration
+		// within bounds the time from submission to terminal; zero is none.
+		within time.Duration
+	}{
+		{name: "refused twice then admitted", answer: func(n int, w http.ResponseWriter, c apiCall) {
+			if n <= 2 {
+				refuseAtRunCap(w, "1")
+				return
+			}
+			writeCompletion(w, c.sessionID, "answered once a slot freed")
+		}, state: lib.StateCompleted, requests: 3},
+		{name: "refused past the retry window", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			refuseAtRunCap(w, "1")
+		}, mutate: func(cfg *Config) {
+			// Attempts at 0 s and 1 s; the next wait, 2 s, would pass it.
+			cfg.APIRunCapRetry = 2500 * time.Millisecond
+		}, state: lib.StateFailed, reason: rateLimited, requests: 2},
+		{name: "refused with a failure reason", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			w.Header().Set(apiFailureReasonHeader, "rate_limit")
+			refuseAtRunCap(w, "1")
+		}, state: lib.StateFailed, reason: rateLimited, requests: 1},
+		{name: "refused with another error code", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			// The 503 the server answers on other routes while its session
+			// store is down: not the drain's refusal, so not retried.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"message":"Session database unavailable.","type":"invalid_request_error","param":null,"code":"session_db_unavailable"}}`)
+		}, state: lib.StateFailed, reason: "reason: hermes-api-failed - HTTP 503; session: a2a-ctx-runcap; body tail: ", requests: 1},
+		{name: "Retry-After longer than the backoff", answer: func(n int, w http.ResponseWriter, c apiCall) {
+			if n == 1 {
+				refuseAtRunCap(w, "2")
+				return
+			}
+			writeCompletion(w, c.sessionID, "answered after the server's wait")
+		}, state: lib.StateCompleted, requests: 2, minGap: 2 * time.Second},
+		{name: "Retry-After past half the time to the deadline", answer: func(n int, w http.ResponseWriter, c apiCall) {
+			if n == 1 {
+				refuseAtRunCap(w, "3")
+				return
+			}
+			writeCompletion(w, c.sessionID, "answered with a second left to run the turn")
+		}, mutate: func(cfg *Config) {
+			// About 4 s left at the refusal: a 3 s wait would end inside the
+			// deadline, but past the first half of it, which the retry keeps to.
+			cfg.TaskDeadline = 4 * time.Second
+		}, state: lib.StateFailed, reason: rateLimited, requests: 1, within: 2 * time.Second},
+		{name: "refused while the gateway drains, then admitted", answer: func(n int, w http.ResponseWriter, c apiCall) {
+			if n == 1 {
+				refuseWhileDraining(w)
+				return
+			}
+			writeCompletion(w, c.sessionID, "answered once the gateway was back")
+		}, state: lib.StateCompleted, requests: 2},
+		{name: "refused while the gateway drains past the retry window", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			refuseWhileDraining(w)
+		}, mutate: func(cfg *Config) {
+			// Attempts at 0 s and 1 s; the next wait, 2 s, would pass it.
+			cfg.APIRunCapRetry = 2500 * time.Millisecond
+		}, state: lib.StateFailed, reason: drainRefused, requests: 2},
+		{name: "refused with a body longer than the tail", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"`+strings.Repeat("x", 3*apiBodyTailBytes)+`","code":"rate_limit_exceeded"}}`)
+		}, mutate: func(cfg *Config) {
+			// Shorter than the first wait: the first refusal is the answer.
+			cfg.APIRunCapRetry = time.Second / 2
+		}, state: lib.StateFailed, reason: rateLimited, tail: `x","code":"rate_limit_exceeded"}}`, requests: 1},
+		{name: "refused with a body that breaks off", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			// A Content-Length the body never reaches: the read fails before
+			// the code can be read, and the failure is the answer's, as on
+			// any other status.
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":"rate_l`)
+		}, state: lib.StateFailed, reason: "reason: hermes-api-read-failed - ", requests: 1},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, url := startServer(t)
+			var mu sync.Mutex
+			var at []time.Time
+			stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+				mu.Lock()
+				at = append(at, time.Now())
+				n := len(at)
+				mu.Unlock()
+				tc.answer(n, w, c)
+			})
+			startAPIBridge(t, url, stub, tc.mutate)
+			c := gatewayClient(t, url)
+			taskID := fmt.Sprintf("task-runcap-%d", i)
+			start := time.Now()
+			submitIn(t, c, taskID, "ctx-runcap", "run when a slot frees")
+			task := waitTerminal(t, c, taskID)
+			took := time.Since(start)
+			if task.State != tc.state {
+				t.Fatalf("state = %s (%v), want %s", task.State, task.FinalMessage, tc.state)
+			}
+			if tc.state == lib.StateFailed {
+				reason := terminalReason(t, task)
+				if !strings.HasPrefix(reason, tc.reason) {
+					t.Fatalf("reason = %q, want prefix %q", reason, tc.reason)
+				}
+				if !strings.HasSuffix(reason, tc.tail) {
+					t.Fatalf("reason ends %q, want the body's tail %q", tail(reason, len(tc.tail)), tc.tail)
+				}
+			}
+			calls := stub.seen()
+			if len(calls) != tc.requests {
+				t.Fatalf("requests = %d, want %d", len(calls), tc.requests)
+			}
+			for j, call := range calls {
+				if call.idempotency != taskID {
+					t.Errorf("request %d Idempotency-Key = %q, want the turn's key %q on every attempt", j, call.idempotency, taskID)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.minGap > 0 {
+				if gap := at[1].Sub(at[0]); gap < tc.minGap {
+					t.Fatalf("second request %s after the first, want at least %s", gap, tc.minGap)
+				}
+			}
+			if tc.within > 0 && took > tc.within {
+				t.Fatalf("terminal after %s, want within %s: a wait past the deadline is not started", took, tc.within)
+			}
+		})
+	}
+}
+
+// A cancel during the wait between two attempts ends the wait: the task ends
+// canceled, and neither a further request nor a turn stop is sent, since the
+// server refused the turn before it started.
+func TestAPI_CancelDuringARunCapWaitEndsIt(t *testing.T) {
+	const taskID, contextID = "task-runcap-cancel", "ctx-runcap-cancel"
+	_, url := startServer(t)
+	refused := make(chan struct{}, 1)
+	stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+		if c.idempotency != taskID {
+			writeCompletion(w, c.sessionID, "answered")
+			return
+		}
+		// A wait inside the window and the deadline, and longer than the
+		// terminal wait below, so only the cancel can end it in time.
+		refuseAtRunCap(w, "30")
+		select {
+		case refused <- struct{}{}:
+		default:
+		}
+	})
+	startAPIBridge(t, url, stub, func(cfg *Config) {
+		cfg.APIRunCapRetry = time.Minute
+		cfg.TaskDeadline = 2 * time.Minute
+	})
+	c := gatewayClient(t, url)
+	origin := submitIn(t, c, taskID, contextID, "wait for a slot")
+	select {
+	case <-refused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request never reached the server")
+	}
+	publishCancel(t, c, origin)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCanceled || terminalReason(t, task) != "reason: canceled-by-request" {
+		t.Fatalf("state = %s reason = %q, want canceled-by-request", task.State, terminalReason(t, task))
+	}
+	// A turn stop goes out while the canceled task still holds the session's
+	// turn, so a later task in the session ends only after any stop has.
+	submitIn(t, c, "task-runcap-after-cancel", contextID, "after the cancel")
+	waitTerminal(t, c, "task-runcap-after-cancel")
+	if stops := stub.stopsSeen(); len(stops) != 0 {
+		t.Fatalf("stops = %v, want none: the server refused the turn before it started, so no turn ran to stop", stops)
+	}
+	n := 0
+	for _, call := range stub.seen() {
+		if call.idempotency == taskID {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("requests = %d, want 1: the cancel ended the wait before the next attempt", n)
+	}
+}
+
+// A shutdown ends a wait between two refusals on the card-id restatement too.
+// Its run holds the turn's first answer (answerHeld), so shutdownTasks leaves
+// the request to the worker and sends it no cancel; only the bridge's
+// stopping ends the wait. The server ran no restatement, so the first answer
+// is still the turn's: the task completes with it as the result, with no
+// attempt after the shutdown and no turn stop, and Run returns (the
+// cleanup's check).
+func TestAPI_ShutdownDuringARunCapWaitEndsIt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		refuse func(w http.ResponseWriter)
+	}{
+		// Waits inside the window and the deadline, and longer than the
+		// terminal wait below, so only the shutdown can end them in time.
+		{"run cap", func(w http.ResponseWriter) { refuseAtRunCap(w, "30") }},
+		{"drain", func(w http.ResponseWriter) { refuseWhileDrainingAfter(w, "30") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const taskID, contextID = "task-runcap-shutdown", "ctx-runcap-shutdown"
+			// A card id where the prompt asks about no task, so the bridge
+			// asks the session for the reply again.
+			const answer = "Checked the cluster; see t_0123abcd for the details."
+			restateKey := taskID + cardIDRestateKeySuffix
+			_, url := startServer(t)
+			refused := make(chan struct{}, 1)
+			stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+				if c.idempotency != restateKey {
+					writeCompletion(w, c.sessionID, answer)
+					return
+				}
+				tc.refuse(w)
+				select {
+				case refused <- struct{}{}:
+				default:
+				}
+			})
+			_, stop := startAPIBridgeHooked(t, url, stub, func(cfg *Config) {
+				cfg.APIRunCapRetry = time.Minute
+				cfg.TaskDeadline = 2 * time.Minute
+			}, nil, func(net.Addr) bool { return true })
+			c := gatewayClient(t, url)
+			submitIn(t, c, taskID, contextID, "how is the cluster doing")
+			select {
+			case <-refused:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the restatement never reached the server")
+			}
+			restatements := func() int {
+				n := 0
+				for _, call := range stub.seen() {
+					if call.idempotency == restateKey {
+						n++
+					}
+				}
+				return n
+			}
+			atStop := restatements()
+			stop()
+			task := waitTerminalFor(t, c, taskID, 5*time.Second)
+			if task.State != lib.StateCompleted {
+				t.Fatalf("state = %s (%q), want completed: the shutdown dropped the answer the worker held", task.State, terminalText(t, url, taskID))
+			}
+			if got := artifactsNamed(t, url, taskID, lib.ArtifactResult); !slices.Equal(got, []string{answer}) {
+				t.Fatalf("result %q, want the turn's first answer", got)
+			}
+			if n := restatements(); n != atStop {
+				t.Fatalf("restatement requests = %d, %d at the shutdown: the shutdown ended the wait before the next attempt", n, atStop)
+			}
+			if stops := stub.stopsSeen(); len(stops) != 0 {
+				t.Fatalf("stops = %v, want none: the server refused the restatement before it started", stops)
+			}
+		})
+	}
+}
+
+// A shutdown ends the connect retry on the card-id restatement as well. The
+// server stops listening as it answers the turn, and the answer closes its
+// connection, so the restatement's dial is refused; the run holds the first
+// answer, so no cancel ends that request, and only the bridge's stopping can
+// end the retry inside the task. The shutdown starts while the answer is on
+// its way (closing, then stopping, in Run's order), and the task completes
+// with the first answer.
+func TestAPI_ShutdownDuringARestatementConnectRetryKeepsTheAnswer(t *testing.T) {
+	const taskID, contextID = "task-restate-connect-shutdown", "ctx-restate-connect-shutdown"
+	const answer = "Checked the cluster; see t_0123abcd for the details."
+	_, url := startServer(t)
+	var stub atomic.Pointer[apiStub]
+	var bridge atomic.Pointer[Bridge]
+	stub.Store(newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+		_ = stub.Load().srv.Listener.Close()
+		b := bridge.Load()
+		b.closing.Store(true)
+		b.stopStopping()
+		w.Header().Set("Connection", "close")
+		writeCompletion(w, c.sessionID, answer)
+	}))
+	b, _ := startAPIBridgeHooked(t, url, stub.Load(), func(cfg *Config) {
+		cfg.APIConnectRetry = time.Minute
+		cfg.TaskDeadline = 2 * time.Minute
+	}, nil, func(net.Addr) bool { return true })
+	bridge.Store(b)
+	c := gatewayClient(t, url)
+	submitIn(t, c, taskID, contextID, "how is the cluster doing")
+	task := waitTerminalFor(t, c, taskID, 10*time.Second)
+	if task.State != lib.StateCompleted {
+		t.Fatalf("state = %s (%q), want completed: the shutdown dropped the answer the worker held", task.State, terminalText(t, url, taskID))
+	}
+	if got := artifactsNamed(t, url, taskID, lib.ArtifactResult); !slices.Equal(got, []string{answer}) {
+		t.Fatalf("result %q, want the turn's first answer", got)
+	}
+	if n := len(stub.Load().seen()); n != 1 {
+		t.Fatalf("%d requests reached the server, want the turn's alone", n)
+	}
+}
+
+// The retry's waits start at a second and double up to ten seconds, where
+// they stay.
+func TestAPIRunCapNextWait(t *testing.T) {
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 10 * time.Second, 10 * time.Second}
+	wait := apiRunCapFirstWait
+	for i, w := range want {
+		if wait != w {
+			t.Fatalf("wait %d = %s, want %s", i+1, wait, w)
+		}
+		wait = apiRunCapNextWait(wait)
 	}
 }
 

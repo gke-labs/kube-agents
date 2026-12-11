@@ -19,8 +19,8 @@ import json
 import logging
 import os
 import re
+import select
 import threading
-import time
 import unittest
 import urllib.error
 import urllib.request
@@ -3839,13 +3839,15 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
         # http.client sends headers and body in two writes; when the handler
         # refuses before reading the body (role check, report-credential gate,
         # 404 in do_POST, or 501 in _serve_audit_report_write), it must wait to
-        # drain the framed body so a delayed second write does not land in an
-        # unread receive buffer at socket close and trigger a TCP RST (#8009).
+        # drain the framed body before flushing the response so a delayed second
+        # write does not land in an unread receive buffer at socket close and
+        # trigger a TCP RST (#8009, #9218).
         body = b"{}"
         for method, path in (
             ("POST", "/v1/chat/events/ack"),
             ("POST", "/v1/findings"),
             ("PUT", "/v1/exec"),
+            ("DELETE", "/v1/exec"),
             ("PUT", f"{REPORT_STREAM}/runs/{RUN}"),
         ):
             for token in (CLAIMS_ONLY["token"], None):
@@ -3858,7 +3860,8 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                     if token is not None:
                         connection.putheader(credential_proxy.TASK_CREDENTIAL_HEADER, token)
                     connection.endheaders()
-                    time.sleep(0.05)
+                    readable, _, _ = select.select([connection.sock], [], [], 0.05)
+                    self.assertEqual([], readable, f"{method} {path}: response flushed before body was sent")
                     connection.send(body)
                     response = connection.getresponse()
                     response.read()

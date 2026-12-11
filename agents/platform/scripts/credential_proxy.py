@@ -24477,6 +24477,22 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
 
+    def send_error(
+        self, code: int | HTTPStatus, message: str | None = None, explain: str | None = None
+    ) -> None:
+        """Drain any framed unread request body before flushing built-in error responses.
+
+        BaseHTTPRequestHandler.send_error calls end_headers() directly rather
+        than _end_headers(), so without draining first, a 501 (or other error)
+        is flushed to the peer while a split-write client is still sending its
+        request body, racing the client's body write against connection close.
+        """
+        if self._body_unread():
+            if self._body_length is not None:
+                drain_request_body(self, self._unread_body_drain_limit())
+            self.close_connection = True
+        super().send_error(code, message, explain)
+
     def handle_one_request(self) -> None:
         # The request is counted in flight by parse_request, once its request
         # line has arrived, and left in the finally below once its answer is
@@ -24520,14 +24536,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._disarm_request_read_deadline()
             self._leave_in_flight()
         if self._response_started and self._body_unread():
-            # A response written over a body no route read without going
-            # through _end_headers (such as send_error(501) on an unhandled
-            # method or a non-audit-report PUT/DELETE): drain a framed body
-            # within the cap before closing so the peer does not receive a TCP
-            # reset while its body is still arriving. When no response was
-            # written (e.g. a request read timeout in
-            # BaseHTTPRequestHandler.handle_one_request), _response_started is
-            # False and we do not wait on a second drain.
+            # Fallback for any response written over a body no route read
+            # without going through _end_headers or send_error (such as a route
+            # calling end_headers() directly): drain a framed body within the
+            # cap before closing so the peer does not receive a TCP reset while
+            # its body is still arriving. When no response was written (e.g. a
+            # request read timeout in BaseHTTPRequestHandler.handle_one_request),
+            # _response_started is False and we do not wait on a second drain.
             if self._body_length is not None:
                 drain_request_body(self, self._unread_body_drain_limit())
             if not self.close_connection:
