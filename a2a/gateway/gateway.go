@@ -4243,6 +4243,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// alone: the block gets the value the grant is minted with, and a block
 	// handed in with another (a batch's shared one) is overwritten per task.
 	ts.Authority.ChildScript = routeChildScript(ts.Route)
+	// A child's depth (#9355) the same way, from the record's chain, which
+	// the caller read off the parent's entry: never a value the block or
+	// the submitting task brought.
+	ts.Authority.Depth = submissionDepth(ts)
 	claims := g.runClaimsFor(ts)
 	ts.Authority.RunClaims = authorityRunClaims(claims)
 	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)

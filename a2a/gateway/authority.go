@@ -131,8 +131,18 @@ type Authority struct {
 	// value mintTaskCapability mints into the grant; it overwrites whatever
 	// the block it was handed carried, and Attribution leaves it out, so no
 	// later task, a script child's own child among them, inherits it.
-	ChildScript string          `json:"childScript,omitempty"`
-	Grants      json.RawMessage `json:"grants"`
+	ChildScript string `json:"childScript,omitempty"`
+	// Depth is a child submission's delegation depth (#9355): 1 for a
+	// top-level task's child, 2 for its grandchild. The dispatcher reads it
+	// back (capability.DepthFromAuthority) to let a scheduled chain's
+	// grandchildren take the last shared slot its children may not. Only
+	// startTaskWith sets it, from the gateway's own record of the parent
+	// (taskStart.Depth, the parent's recorded depth plus one), never from
+	// anything the submitting task sends; it overwrites whatever the block
+	// it was handed carried, and Attribution leaves it out, so no later
+	// task inherits it. Zero, rendered as no key, is a top-level task's.
+	Depth  int             `json:"depth,omitempty"`
+	Grants json.RawMessage `json:"grants"`
 }
 
 // AuthorityRunClaims is the authority block's runClaims object: the claims
