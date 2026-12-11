@@ -1035,7 +1035,7 @@ class ConfigConnectorReplyTest(unittest.TestCase):
         listing = ("NAME        READY   STATUS    RESTARTS   AGE\n"
                    "pod/web-1   1/1     Running   0          1d\n"
                    "\n"
-                   "NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
+                   "NAME                                                AGE   READY   STATUS     STATUS AGE\n"
                    "containercluster.container.cnrm.cloud.google.com/c  5m    True    UpToDate   5m\n")
         body = self._output_reply(listing)
         self.reply["body"] = body

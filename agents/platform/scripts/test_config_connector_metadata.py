@@ -194,11 +194,31 @@ class RedactReplyTest(unittest.TestCase):
         table = "NAME   AGE   STARTUP\nc      5m    " + PLANTED + "\n"
         self.assertIsNone(ccm.redact_reply("gke", call(resourceType="containercluster"), reply({"output": table})))
 
+    def test_a_table_row_with_a_cell_outside_the_columns_is_refused(self):
+        header = "NAME   AGE   READY   STATUS     STATUS AGE\n"
+        for row in (
+            "c      5m    True    UpToDate   5m           " + PLANTED,  # past the last column
+            "c      5m                       5m           " + PLANTED,  # with empty cells, so the count still fits
+            "c      5m  " + PLANTED + "     UpToDate   5m",              # between two columns
+            "c      5m    True    UpToDate " + PLANTED + " 5m",          # a cell run into the next column
+            "c      5m    True    UpToDate   5m " + PLANTED,             # a second word in the last column
+            "c" + PLANTED + "   5m    True    UpToDate   5m",          # one word run past its column
+            "c      5m    True    UpToDate   5m\t" + PLANTED,            # a tab
+        ):
+            with self.subTest(row=row.replace(PLANTED, "<planted>")):
+                self.assertIsNone(ccm.redact_reply("gke", call(resourceType="containercluster"),
+                                                   reply({"output": header + row + "\n"})))
+        # An empty cell only makes the row shorter, and it passes.
+        short = ("NAME   AGE   READY   STATUS     STATUS AGE\n"
+                 "c      5m                       5m\n")
+        body = self.redacted(call(resourceType="containercluster"), {"output": short})
+        self.assertEqual(carried(body)[0]["output"], short)
+
     def test_a_mixed_listing_judges_only_the_sections_that_may_list_the_two_kinds(self):
         good = ("NAME                         READY   STATUS    RESTARTS   AGE\n"
                 "pod/web-1                    1/1     Running   0          1d\n"
                 "\n"
-                "NAME                                                  AGE   READY   STATUS     STATUS AGE\n"
+                "NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
                 "containercluster.container.cnrm.cloud.google.com/c   5m    True    UpToDate   5m\n"
                 "\n"
                 "NAME                     TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE\n"

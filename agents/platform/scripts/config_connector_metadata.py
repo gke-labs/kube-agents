@@ -85,6 +85,9 @@ TABLE_FORMATS = frozenset({"", "table", "wide"})
 PARSED_FORMATS = frozenset({"json", "yaml"})
 NO_RESOURCES = re.compile(r"^No resources found( in \S+ namespace)?\.?$")
 COLUMN_GAP = re.compile(r" {2,}")
+# A table cell: words joined by single spaces (a header such as STATUS AGE is one).
+TABLE_CELL = re.compile(r"\S+(?: \S+)*")
+OTHER_WHITESPACE = re.compile(r"[^\S ]")
 
 REDACTED = "[REDACTED]"
 REDACTED_ANNOTATION = "kubeagents.x-k8s.io/redacted"
@@ -349,12 +352,29 @@ def _redact_parsed(output: str, output_format: str) -> str:
     return yaml.safe_dump_all(docs, sort_keys=False)
 
 
+def _cells_under(row: str, header: str) -> bool:
+    """Whether each of a table row's cells sits under one of the header's columns."""
+    if OTHER_WHITESPACE.search(row):
+        return False
+    starts = [cell.start() for cell in TABLE_CELL.finditer(header)]
+    ends = {start: following - len("  ") for start, following in zip(starts, starts[1:])}
+    for cell in TABLE_CELL.finditer(row):
+        # Every column judged here holds one word (a name, an age, a
+        # condition, a label value); only a header such as STATUS AGE has two.
+        if " " in cell.group() or cell.start() not in starts:
+            return False
+        if cell.start() in ends and cell.end() > ends[cell.start()]:
+            return False
+    return True
+
+
 def check_table(output: str) -> None:
     """Refuse a table with a section of the two kinds whose columns aren't all TABLE_COLUMNS.
 
     Sections are separated by blank lines. A section passes as it came only
     when every row names another kind (`kind/name`, as the server writes rows
-    when it lists more than one type); any other section's header is judged.
+    when it lists more than one type); any other section's header is judged,
+    and each of its rows must have its cells under the header's columns.
     """
     for section in re.split(r"\n\s*\n", output.strip("\n")):
         lines = [line for line in section.split("\n") if line.strip()]
@@ -367,6 +387,13 @@ def check_table(output: str) -> None:
         unexpected = [column for column in columns if column not in TABLE_COLUMNS]
         if unexpected:
             raise Unreadable(f"unexpected table columns {unexpected!r}")
+        # The printer starts each cell where its column's header starts and
+        # pads every column but the last to its widest cell, so a cell that
+        # starts anywhere else, runs up to the next column, or holds more than
+        # one word, has no header to judge it by. An empty cell is simply absent. Whitespace other than
+        # spaces would move cells, so it is refused too.
+        if any(not _cells_under(line, lines[0]) for line in lines[1:]):
+            raise Unreadable("a table row has a cell outside the columns")
 
 
 def _redact_response(tool: str, response: Any, output_format: str, by_arguments: bool, custom_columns: bool) -> Any:
