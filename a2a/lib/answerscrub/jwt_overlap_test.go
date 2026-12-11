@@ -115,12 +115,9 @@ func TestJWTOverlapLinear(t *testing.T) {
 	}
 }
 
-// A JWT starting in the match's own middle part does not extend it: a
-// JWT's middle part starts with "eyJ" too, and a "." and a word after the
-// JWT ("….backup") would read as one more part if starts there counted, so
-// the word stays. (Inside a joined JWT, starts in its middle part do count:
-// the run is already one value there.)
-func TestJWTOverlapMiddlePartStartDoesNotExtend(t *testing.T) {
+// A "." and a word after a JWT stay as text: the end stays put where no
+// JWT continues the run.
+func TestJWTOverlapWordAfterAJWTStays(t *testing.T) {
 	jwt := "eyJ" + strings.Repeat("h", 12) + ".eyJ" + strings.Repeat("p", 12) + "." + strings.Repeat("s", 12)
 	in := "saved " + jwt + ".backup here"
 	if got, want := Scrub(in, nil), "saved "+Redacted+".backup here"; got != want {
