@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -165,6 +166,9 @@ func (r *PlatformAgentReconciler) writeScheduleRunners(ctx context.Context, name
 			UID:        agents[i].UID,
 		})
 	}
+	// Sorted by name, so the list's order (not stable across API servers)
+	// never makes an unchanged set of owners look changed.
+	slices.SortFunc(owners, func(x, y metav1.OwnerReference) int { return strings.Compare(x.Name, y.Name) })
 	if apierrors.IsNotFound(getErr) {
 		obj := &agentv1alpha1.ScheduleRunners{
 			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: agentv1alpha1.ScheduleRunnersName, OwnerReferences: owners},

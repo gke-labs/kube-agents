@@ -129,7 +129,9 @@ func TestARunnersCreatorPolicyLoosenedIsNotInPlace(t *testing.T) {
 		loosen func(pb)
 	}{
 		{"param in another group", func(x pb) { x.p.Spec.ParamKind.APIVersion = "kubeagents.example.com/v1alpha1" }},
-		{"param a ConfigMap", func(x pb) { x.p.Spec.ParamKind = &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"} }},
+		{"param a ConfigMap", func(x pb) {
+			x.p.Spec.ParamKind = &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"}
+		}},
 		{"binding names a namespace", func(x pb) { x.b.Spec.ParamRef.Namespace = "kubeagents-system" }},
 		{"binding names another param", func(x pb) { x.b.Spec.ParamRef.Name = "anything" }},
 		{"binding allows a missing param", func(x pb) { x.b.Spec.ParamRef.ParameterNotFoundAction = &allow }},
@@ -231,7 +233,9 @@ func TestTheListNamesOnlyAGatewayRenderedAsTheAgentsOwn(t *testing.T) {
 		mutate func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object
 		listed bool
 	}{
-		{"rendered", func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object { return []client.Object{dep, sa} }, true},
+		{"rendered", func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object {
+			return []client.Object{dep, sa}
+		}, true},
 		{"no Deployment", func(_ *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object { return []client.Object{sa} }, false},
 		{"no ServiceAccount", func(dep *appsv1.Deployment, _ *corev1.ServiceAccount) []client.Object { return []client.Object{dep} }, false},
 		{"a ServiceAccount nobody controls", func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object {
@@ -463,6 +467,18 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(got.Spec.Usernames, want) || len(got.OwnerReferences) != 2 {
 		t.Fatalf("usernames %v owners %d, want %v and 2", got.Spec.Usernames, len(got.OwnerReferences), want)
+	}
+	// Owners sorted by name whatever order the List returns, so an unchanged
+	// set is never rewritten: a second pass leaves the object as it was.
+	if got.OwnerReferences[0].Name != "alpha" || got.OwnerReferences[1].Name != "zeta" {
+		t.Fatalf("owners %s, %s: want them sorted by name", got.OwnerReferences[0].Name, got.OwnerReferences[1].Name)
+	}
+	before := got.ResourceVersion
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := read(); again.ResourceVersion != before {
+		t.Fatalf("an unchanged list was rewritten (resourceVersion %s → %s)", before, again.ResourceVersion)
 	}
 
 	// A hand edit is put back.

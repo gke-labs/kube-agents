@@ -191,7 +191,9 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		return c.Update(ctx, &s)
 	}
 	runNow := func(token string) func(*agentv1alpha1.AgentSchedule) {
-		return func(s *agentv1alpha1.AgentSchedule) { s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = token }
+		return func(s *agentv1alpha1.AgentSchedule) {
+			s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = token
+		}
 	}
 
 	allowed(operator.Create(ctx, schedule(ns, "stamped", stamped())), "the operator's schedule with a creator")
