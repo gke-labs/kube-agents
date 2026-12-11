@@ -102,7 +102,11 @@ class ScheduleToolReplyTest(unittest.TestCase):
         self.assertEqual(list(schedule_tool.VERBS), schema["properties"]["action"]["enum"])
         self.assertFalse(schema["additionalProperties"])
         for tool in tools:
-            self.assertIn(schedule_tool.SCHEDULE_NOT_AVAILABLE, tool["description"])
+            # The model is told what the tool does now: the actions it serves,
+            # and that the others aren't available yet.
+            for word in ("list", "pause", "resume", "delete", "aren't available yet"):
+                self.assertIn(word, tool["description"])
+            self.assertNotIn(schedule_tool.SCHEDULE_NOT_AVAILABLE, tool["description"])
 
     def test_initialize_and_ping_are_answered(self):
         _, reply = schedule_tool.reply({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -284,7 +288,13 @@ class ProfileScheduleRouteTest(_ScheduleRouteBase):
                 self.seen.clear()
                 self.now = case["now"]
                 claims = self.verified(case)
-                self.assert_not_available(*self.call(tools_call("cronjob", "list"), token=case["token"]))
+                status, body = self.call(tools_call("cronjob", "list"), token=case["token"])
+                if interactive:
+                    # A targeted credential (a turn that names a cluster) gets
+                    # the broker's own refusal, never relayed.
+                    self.assertEqual((200, schedule_tool.targeted(1)), (status, body))
+                else:
+                    self.assert_not_available(status, body)
                 self.assertEqual(
                     [credential_proxy.ScheduleClaims(requester=claims.requester, interactive=interactive)], self.seen
                 )
@@ -387,8 +397,8 @@ class ProfileScheduleRouteTest(_ScheduleRouteBase):
         self.assertEqual(
             (200, {"jsonrpc": "2.0", "id": 9, "result": {"isError": True, "content": [{
                 "type": "text",
-                "text": "SCHEDULE_NOT_AVAILABLE: The schedule tool is not available yet. No action reads or "
-                        "changes a schedule in this release, and nothing was changed.",
+                "text": "SCHEDULE_NOT_AVAILABLE: The schedule tool is not available on this install right now, "
+                        "and nothing was changed.",
             }]}}),
             without,
         )
@@ -514,8 +524,6 @@ class RouteSourceTest(unittest.TestCase):
         self.assertTrue(re.search(r"schedule_tool_enabled = schedule_tool\.enabled\(os\.environ\)", source))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class _StubRelay:
@@ -602,6 +610,19 @@ class RelayedScheduleRouteTest(ProfileScheduleRouteTest):
                 self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"), token=token))
         # An action that isn't one of the verbs, or a call of another shape.
         self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "explode", name="daily"), token=CLAIMS_ONLY["token"]))
+        self.assertEqual([], stub.requests)
+
+    def test_a_targeted_credential_is_refused_here_and_never_relayed(self):
+        # A person's turn that names a cluster carries a targeted, interactive
+        # credential with a requester. The gateway serves claims-only ones
+        # alone, so the broker says so itself and sends nothing over the bus.
+        stub = self.relay()
+        self.now = INTERACTIVE_TASK["now"]
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "pause", name="daily"), token=INTERACTIVE_TASK["token"])
+        self.assertEqual(200, status, body)
+        self.assertTrue(body["result"]["isError"])
+        self.assertTrue(body["result"]["content"][0]["text"].startswith(schedule_tool.SCHEDULE_REFUSED + ":"), body)
+        self.assertIn("names no cluster", body["result"]["content"][0]["text"])
         self.assertEqual([], stub.requests)
 
 
@@ -700,3 +721,7 @@ class SessionBindingRefusalTest(SessionScheduleRouteTest):
                 self.assertEqual(403, status, body)
                 self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
                 self.assertEqual([], self.seen)
+
+
+if __name__ == "__main__":
+    unittest.main()

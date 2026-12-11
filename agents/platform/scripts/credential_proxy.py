@@ -7041,8 +7041,9 @@ class ScheduleClaims:
     session credential that verified and bound. _admit_task and
     _admit_session fill Principal.schedule_claims with them only for a
     request to schedule_tool.SCHEDULE_ROUTE, so no other route's handler can
-    read them, and the route grants nothing with them yet: every verb fails
-    closed (schedule_tool.SCHEDULE_NOT_AVAILABLE).
+    read them. The route relays a call to the gateway only when they say a
+    person's own turn (interactive true, a requester) on a claims-only
+    credential; the gateway verifies the credential again and decides.
     """
 
     requester: Any
@@ -22669,13 +22670,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         profile worker gets what it got before the route existed
         (``caller.task-credential`` without a task, ``gcp.mcp.server`` with
         one), and a session caller, refused by its role before, gets
-        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list,
-        and every call of the tool or its alias with
-        schedule_tool.SCHEDULE_NOT_AVAILABLE. Either way it reads no
-        AgentSchedule and calls nothing: no Kubernetes API, no relay, no
-        executor. ``principal.schedule_claims`` holds the verified requester
-        and interactive when the caller's credential carried them; nothing
-        here acts on them yet, and the answer is the same without them.
+        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list
+        itself, and relays a call of the tool or its alias to the gateway
+        (_relay_schedule_call) when ``principal.schedule_claims`` says a
+        person's own turn on a claims-only credential. A call from a turn
+        whose credential names a cluster gets schedule_tool.targeted; any
+        other call, or one the relay can't answer, gets
+        schedule_tool.SCHEDULE_NOT_AVAILABLE. It reads no AgentSchedule
+        itself and calls no Kubernetes API and no executor.
         """
         request_id = str(uuid.uuid4())
         principal = self.principal
@@ -22739,8 +22741,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
 
         A call is relayed only when it's a `tools/call` of the tool with a
         valid action, and the caller's credential verified on this route as a
-        person's own turn: schedule claims with interactive true and a
-        requester. Then the credential, as the caller sent it, the calling
+        person's own turn on a claims-only credential: schedule claims with
+        interactive true and a requester, and no task target (a targeted
+        credential gets schedule_tool.targeted, not relayed). Then the credential, as the caller sent it, the calling
         pod and the call go to the gateway through the relay, and the gateway
         verifies the credential again and decides. No answer from the relay
         (none running, a timeout, a refusal) is SCHEDULE_NOT_AVAILABLE, as
@@ -22752,6 +22755,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         claims = principal.schedule_claims
         if claims is None or claims.interactive is not True or claims.requester is None or not principal.pod:
             return None
+        if principal.task is not None or principal.task_namespace is not None:
+            # A targeted credential (a turn that names a cluster): the gateway
+            # serves claims-only credentials alone, so say so here rather than
+            # send the credential over the bus to be refused.
+            return schedule_tool.targeted(message.get("id"))
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         if len(values) != 1:
             return None
