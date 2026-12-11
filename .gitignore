@@ -13,6 +13,9 @@ vars.sh.tmp
 # neither `.env` nor `.env.*` matches it. Same for tags.env, which is committed.
 install.env
 **/install.env
+# upgrade.sh's record of the one-time notices it has shown, beside install.env.
+.install-notices
+**/.install-notices
 .env
 .env.*
 !.env.example

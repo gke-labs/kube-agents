@@ -725,9 +725,9 @@ litellm:
   # litellm-monitoring when the cluster serves monitoring.googleapis.com/v1/PodMonitoring
   # and nothing elsewhere; true forces it on (fails apply without the CRD); false disables.
   podMonitoring: null
-  # Redaction of every request body the gateway forwards to a provider. Off by
-  # default: on, the ConfigMap also carries the shared redactor module and the
-  # redaction pre-call hook, mounted beside /app/config.yaml, and the hook runs
+  # Redaction of every request body the gateway forwards to a provider. On by
+  # default; false turns it off. On, the ConfigMap also carries the shared
+  # redactor module and the redaction pre-call hook, mounted beside /app/config.yaml, and the hook runs
   # the built-in credential patterns plus the rules below over messages,
   # tool-call arguments, embeddings input and completion prompts before the
   # provider sees them.
@@ -738,16 +738,24 @@ litellm:
   # concepts/inference-gateway page on the site owns the model, including why
   # a pseudonymised identifier is one the agent can no longer act on.
   redaction:
-    enabled: false
-    # IPv4 and IPv6 literals. action: pseudonym replaces each with a stable
-    # [ip:<12 hex>] token salted from SESSION_KV_SALT in the credentials
-    # Secret (a missing salt still redacts, with a per-pod salt); mask
-    # replaces each with [REDACTED_IP]; "off" leaves IP literals alone. Quote
-    # off: YAML reads the bare word as a boolean, and the chart refuses that
-    # rather than guessing. allowCidrs lists networks the model must still
-    # see, in CIDR form.
+    # Unset (the default) is on; false turns it off. Left unset here so the
+    # chart can tell the default from an explicit true: an explicit true with
+    # ip.action unset keeps IP pseudonymisation as before (see ip.action).
+    # enabled: true
+    # IPv4 and IPv6 literals. Unset action is "off" when enabled is unset and
+    # "pseudonym" when enabled is set true explicitly; an explicit action
+    # always wins. With "off" from that default the gateway and the agent pod
+    # leave IP literals alone and redact credential patterns only, while the
+    # trace log below still pseudonymises them. action:
+    # pseudonym replaces each with a stable [ip:<12 hex>] token salted from
+    # SESSION_KV_SALT in the credentials Secret (a missing salt still
+    # redacts, with a per-pod salt); mask replaces each with [REDACTED_IP];
+    # "off" leaves IP literals alone. Set, it applies to the trace log too.
+    # Quote off: YAML reads the bare word as a boolean, and the chart refuses
+    # that rather than guessing. allowCidrs lists networks the model must
+    # still see, in CIDR form.
     ip:
-      action: pseudonym
+      # action: pseudonym
       allowCidrs: []
     # Operator rules, applied in order after the IP rules. Each has a name
     # (starting with a letter or digit, then letters, digits, `_`, `.`, `-`),
@@ -769,8 +777,9 @@ litellm:
   # credential patterns, Secret data blocks, sensitive keys, emails, and IP
   # literals, plus any operator rules when redaction.enabled is also true) and
   # appended as one JSONL record to traceLogPath. IP literals are pseudonymised
-  # by default; with redaction.enabled they follow redaction.ip instead ("off"
-  # writes them verbatim, mask masks them, allowCidrs addresses pass through).
+  # by default, redaction on or off; with redaction.enabled and
+  # redaction.ip.action set, they follow redaction.ip instead ("off" writes
+  # them verbatim, mask masks them, allowCidrs addresses pass through).
   # The file rotates at 5 MiB across 3 backups (.1-.3) under an flock on
   # <path>.lock; a record over 1 MiB keeps its metadata and drops messages,
   # tools and response behind a truncated marker, caller-chosen strings are
