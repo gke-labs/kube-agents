@@ -1,7 +1,7 @@
 # Config Connector node metadata: what a read returns
 
-**Status:** the rule below is in effect in kube-proxy and the broker's MCP relay. The broker's own
-`kubectl` is to follow, citing this document.
+**Status:** the rule below is in effect in kube-proxy, the broker's MCP relay and the broker's own
+`kubectl`.
 
 ## Context
 
@@ -59,16 +59,23 @@ A reply the path can't read is refused, not passed through. That means a body th
 an object of some other kind, or a `spec`, `nodeConfig` or `metadata` of the wrong type. kube-proxy
 answers with a 502 Status (a watch ends with an ERROR event), as its Secret redaction does.
 
+The broker's `kubectl` can't redact every form a read takes, so on these two kinds it refuses
+`describe`, output formats other than a table, `name`, `yaml`, `json` and (for `get`) `wide`,
+watches, `--sort-by` on a field other than name, namespace or creation time, `wait --for=jsonpath`,
+and arguments it can't read. A raw API path to them is already refused by the broker's raw path
+rule. Output it can't read, or that was cut short, is withheld: the command's output is replaced by
+a note.
+
 The rule is a list of two kinds. It is not a walk of every custom resource, and other Config
 Connector kinds pass unchanged.
 
 ## Where it applies
 
-| Path             | Callers                                                           | Where                                                                                                                          |
-| ---------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| kube-proxy       | `kubectl` in the shell sandbox and session pods                   | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on unless `KUBE_PROXY_REDACT_SECRETS` is false (the operator sets it to true) |
-| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
-| broker `kubectl` | profile tasks via `/v1/exec`                                      | TBD, follow-up change                                                                                                          |
+| Path             | Callers                                                             | Where                                                                                                                          |
+| ---------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| kube-proxy       | `kubectl` in the shell sandbox and session pods                     | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on unless `KUBE_PROXY_REDACT_SECRETS` is false (the operator sets it to true) |
+| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds   | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
+| broker `kubectl` | every caller of `/v1/exec`, a profile worker's `kubectl` among them | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's exec route for every caller                     |
 
 kube-proxy asks the API server for JSON on these resources, with no content encoding. The
 caller keeps the view it asked for (a Table, PartialObjectMetadata or the object), always in its
