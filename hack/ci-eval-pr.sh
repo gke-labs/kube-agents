@@ -1412,8 +1412,9 @@ echo "✓ Seeded-fleet credentials finished in $((SECONDS - STEP_START))s"
 # lease, rather than read from the published fixture-state.json: that file is
 # up to an hour old in both directions, so a fixture that drifted since would
 # still red the cases on it, and one repaired since would excuse cases that
-# could have been graded. This read is of this project, now, and costs one
-# kubectl read per assertion and one describe per control-plane role.
+# could have been graded. This read is of this project, now, and costs per
+# pass one kubectl read per subject in a namespace on a cluster, one
+# all-namespaces pod read per role that asks for it, and one describe per cluster.
 # Read-only: every call is a `kubectl get` through the role kubeconfigs (the
 # fleet reader's token), a `gcloud container clusters describe` on this job's
 # own credential, which already lists the same clusters above, a `gcloud
