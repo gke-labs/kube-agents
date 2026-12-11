@@ -1146,10 +1146,65 @@ func TestADelegateRequestFromThePreviousReleaseParses(t *testing.T) {
 		`{"addressee":"platform","text":"look"}`,
 		`{"addressee":"auditor","text":"look","parameters":{"cluster":"c1","location":"us-east1","project":"p1"}}`,
 		`{"tasks":[{"addressee":"auditor","text":"a","parameters":{"cluster":"c1"}},{"addressee":"platform","text":"b"}]}`,
+		// 0.56.0's script entries (#9052), single and in a batch.
+		`{"addressee":"helpers","script":"stall-scan","parameters":{"cluster":"c1","location":"us-east1","project":"p1"}}`,
+		`{"tasks":[{"addressee":"helpers","script":"stall-scan","parameters":{"cluster":"c1"}},{"addressee":"auditor","text":"x"}]}`,
 	} {
 		if _, err := ParseDelegateRequest([]byte(raw)); err != nil {
 			t.Errorf("%s doesn't parse: %v", raw, err)
 		}
+	}
+}
+
+// ParseDelegateRequest refuses anything after the object, a stray } or ]
+// too, and a key given twice in one object at any depth. The same key in
+// two sibling objects (each batch entry's addressee) is no repeat, and white
+// space after the object is no trailing data.
+func TestADelegateRequestRefusesTrailingDataAndRepeatedKeys(t *testing.T) {
+	for name, raw := range map[string]string{
+		"a trailing }":                    `{"addressee":"platform","text":"look"}}`,
+		"a trailing ]":                    `{"addressee":"platform","text":"look"}]`,
+		"a second object":                 `{"addressee":"platform","text":"look"}{"addressee":"auditor","text":"x"}`,
+		"a repeated top-level key":        `{"addressee":"platform","addressee":"auditor","text":"look"}`,
+		"a repeated key in a batch entry": `{"tasks":[{"addressee":"auditor","text":"a","text":"b"}]}`,
+		"a repeated parameter":            `{"addressee":"auditor","text":"look","parameters":{"cluster":"c1","cluster":"c2"}}`,
+		"a repeated tasks key":            `{"tasks":[{"addressee":"auditor","text":"a"}],"tasks":[{"addressee":"platform","text":"b"}]}`,
+	} {
+		if got, err := ParseDelegateRequest([]byte(raw)); err == nil {
+			t.Errorf("%s: %s decoded %+v; want it refused", name, raw, got)
+		}
+	}
+	for name, raw := range map[string]string{
+		"white space after":            "{\"addressee\":\"platform\",\"text\":\"look\"}\n\t ",
+		"one key in sibling entries":   `{"tasks":[{"addressee":"auditor","text":"a","parameters":{"cluster":"c1"}},{"addressee":"platform","text":"b"}]}`,
+		"a value that reads like keys": `{"addressee":"platform","text":"{\"text\":1,\"text\":2}"}`,
+	} {
+		if _, err := ParseDelegateRequest([]byte(raw)); err != nil {
+			t.Errorf("%s: %s doesn't parse: %v", name, raw, err)
+		}
+	}
+}
+
+// A batch as large as a valid one gets, every entry's text at the cap and
+// its parameters set, parses: the repeated-key walk reads a real payload
+// whole.
+func TestTheLargestValidDelegateBatchParses(t *testing.T) {
+	want := DelegateRequest{}
+	for i := range DelegateBatchMax {
+		want.Tasks = append(want.Tasks, DelegateTask{Addressee: fmt.Sprintf("auditor-%d", i),
+			Text:       strings.Repeat("x", DelegateTextCap),
+			Parameters: map[string]string{"project": "p1", "location": "us-east1", "cluster": fmt.Sprintf("c%d", i)}})
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseDelegateRequest(data)
+	if err != nil {
+		t.Fatalf("a %d-byte batch of %d entries doesn't parse: %v", len(data), DelegateBatchMax, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the largest batch decoded to another value")
 	}
 }
 

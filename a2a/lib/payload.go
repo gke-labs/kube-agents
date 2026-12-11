@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"strings"
@@ -240,22 +241,85 @@ const DelegateTextCap = 16 * 1024
 const DelegateBatchMax = 16
 
 // ParseDelegateRequest decodes an ArtifactDelegate data part strictly: a key
-// DelegateRequest or DelegateTask doesn't name, or anything after the object,
-// is an error. A field a newer sender adds is then refused by this reader
-// rather than dropped, so it can't be silently stripped from what the sender
-// asked for. The adapter marshals lib.DelegateRequest itself, so everything it
-// sends is a field here.
+// DelegateRequest or DelegateTask doesn't name, a key given twice in one
+// object, or anything after the object, is an error. A field a newer sender
+// adds is then refused by this reader rather than dropped, so it can't be
+// silently stripped from what the sender asked for, and a repeated key can't
+// say one thing to a reader that keeps the first and another to one that
+// keeps the last. The adapter marshals lib.DelegateRequest itself, so
+// everything it sends is a field here, each once.
 func ParseDelegateRequest(data []byte) (DelegateRequest, error) {
+	if err := noRepeatedKeys(data); err != nil {
+		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
+	}
 	var r DelegateRequest
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&r); err != nil {
 		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
 	}
-	if dec.More() {
+	// More reports false before a stray } or ], so the end is asked for
+	// outright: only white space may follow the object.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return DelegateRequest{}, errors.New("delegate: trailing data after the request")
 	}
 	return r, nil
+}
+
+// noRepeatedKeys reports a key that appears twice in one JSON object of
+// data, at any depth. It walks the tokens only; anything that isn't JSON is
+// left for the decoder to refuse.
+func noRepeatedKeys(data []byte) error {
+	type frame struct {
+		keys    map[string]bool // nil for an array
+		wantKey bool
+	}
+	var stack []*frame
+	// value marks a value read in the innermost object, whose next string
+	// is a key again.
+	value := func() {
+		if n := len(stack); n > 0 && stack[n-1].keys != nil {
+			stack[n-1].wantKey = true
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				value()
+				stack = append(stack, &frame{keys: map[string]bool{}, wantKey: true})
+			case '[':
+				value()
+				stack = append(stack, &frame{})
+			default:
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) == 0 {
+					return nil
+				}
+			}
+		case string:
+			if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].wantKey {
+				if stack[n-1].keys[t] {
+					return fmt.Errorf("key %q appears twice in one object", t)
+				}
+				stack[n-1].keys[t] = true
+				stack[n-1].wantKey = false
+				continue
+			}
+			value()
+		default:
+			value()
+		}
+	}
 }
 
 // IsBatch reports a request that carries a tasks list (possibly empty, which
