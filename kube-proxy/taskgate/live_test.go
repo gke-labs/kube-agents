@@ -461,14 +461,11 @@ func TestFileIdentitiesFollowAVolumeSymlinkSwap(t *testing.T) {
 	}
 }
 
-// With a pin, only a file with that SHA-256 loads: one edited in place of the operator's is
-// a bad file, which keeps the map the gate runs with and is counted, and the operator's own
-// map loads when it is written back.
-// A pinned replica that starts on a file narrower than its pin loads no map: it has none
-// to narrow, so the file is refused and every worker is refused until a pod with the new pin
-// replaces it (#8512). The pin is rendered only in rollout fallback, where each map change
-// rolls the proxy, so the window is a pod of the old ReplicaSet started mid-roll. Nothing is
-// admitted that the operator's map doesn't name.
+// A pinned replica that starts on a file other than its pin's has no map to narrow, so it
+// refuses the file, and every worker, until the file holds the pinned map or a pod with the
+// new pin replaces it (#8512). The pin is rendered only in rollout fallback, where each map
+// change rolls the proxy, so the window is a pod of the old ReplicaSet started mid-roll.
+// Nothing is admitted that the operator's map doesn't name.
 func TestAPinnedReplicaStartedOnANarrowedFileAdmitsNoWorker(t *testing.T) {
 	pinned := entryFor(testWorker, testSecondUser)
 	path := identityFile(t, entryFor(testWorker))
@@ -490,8 +487,18 @@ func TestAPinnedReplicaStartedOnANarrowedFileAdmitsNoWorker(t *testing.T) {
 	if _, worker, _ := f.Live().lookup(testSecondUser); !worker {
 		t.Error("the pinned map, written to the file, is not loaded")
 	}
+
+	// A file that names no worker narrows any map, the empty one included, so it loads.
+	empty := identityFile(t, "{}")
+	g := NewPinnedFileIdentities(empty, generationOf(pinned), time.Hour, slog.New(slog.DiscardHandler))
+	if got := g.Live().Generation(); got != generationOf("{}") {
+		t.Errorf("generation = %q, want the empty map's: a file with no worker loads past the pin", got)
+	}
 }
 
+// With a pin, only a file with that SHA-256 loads: one edited in place of the operator's is
+// a bad file, which keeps the map the gate runs with and is counted, and the operator's own
+// map loads when it is written back.
 func TestPinnedFileIdentitiesLoadOnlyThePinnedMap(t *testing.T) {
 	operators := entryFor(testWorker)
 	path := identityFile(t, operators)
