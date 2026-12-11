@@ -197,6 +197,8 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 	if err := g.reg.DropDoorTasks(ctx, rec); err != nil {
 		g.log.Warn("fresh conversation: door task index cleanup failed", "conversation", rec.Key, "err", err)
 	}
+	// A fresh conversation withdraws any change still waiting for a confirm.
+	g.voidProposals(ctx, rec.Key)
 	// A detached task's routing goes with the record, as the reaper drops it:
 	// its stragglers would find no record to land on.
 	if rec.ActiveTask != nil {
@@ -469,6 +471,13 @@ type Gateway struct {
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
 	reportIncidents reportIncidentWriter
+	// proposals is the registered kinds of a change a person confirms
+	// first (confirm.go), proposalKV the proposals bucket when a test
+	// sets it (else bound per call), and proposalClock what a proposal's
+	// expiry is read against: time.Now, unless a test steps it.
+	proposals     proposalKinds
+	proposalKV    jetstream.KeyValue
+	proposalClock func() time.Time
 	// reportStore reads a builtin audit run's report from the report store
 	// through the broker (report_store.go); nil reads nothing, and every
 	// report is the run's result.
@@ -2000,7 +2009,18 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
 	parked := g.routeParked(rec, msg, backend, stopping)
+	// A press of a proposal's Confirm or Cancel (confirm.go) is the
+	// gateway's whatever the conversation is doing, and never a turn: the
+	// stored proposal decides who may answer and what is applied.
+	proposalID, proposalConfirm, proposalAnswer := parseProposalAnswer(msg.Text)
+	proposalAnswer = proposalAnswer && msg.Intent == ""
+	if stopping && !proposalAnswer {
+		// A stop withdraws any change still waiting for a confirm here.
+		g.voidProposals(ctx, rec.Key)
+	}
 	switch {
+	case proposalAnswer:
+		g.answerProposal(ctx, rec.Key, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}, msg, backend, proposalID, proposalConfirm)
 	case parked:
 	case msg.Intent == "" && newCmd && rec.SessionRouted:
 		g.promptFresh(rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})

@@ -1,0 +1,396 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// confirmRig is a running gateway with the schedule kind registered: a hook
+// that counts its calls and keeps what it was handed.
+type confirmRig struct {
+	*rig
+	mu      sync.Mutex
+	commits []Proposal
+	clock   atomic.Pointer[time.Time]
+}
+
+func startConfirmRig(t *testing.T) *confirmRig {
+	t.Helper()
+	c := &confirmRig{}
+	now := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
+	c.clock.Store(&now)
+	c.rig = startRigOn(t, startServer(t).ClientURL(), nil, nil, func(g *Gateway) {
+		g.proposalClock = func() time.Time { return *c.clock.Load() }
+		g.RegisterProposalKind(ProposalSchedule, func(_ context.Context, p Proposal) CommitOutcome {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.commits = append(c.commits, p)
+			return CommitOutcome{Done: true, Line: "✅ Created schedule nightly-audit."}
+		}, func([]byte) ProposalLabels {
+			return ProposalLabels{Headline: "Create this schedule?", Keys: map[string]string{"spec.schedule": "When", "spec.prompt": "Task"}}
+		})
+	})
+	return c
+}
+
+func (c *confirmRig) step(d time.Duration) {
+	next := c.clock.Load().Add(d)
+	c.clock.Store(&next)
+}
+
+func (c *confirmRig) commitCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.commits)
+}
+
+const (
+	confirmConv     = "discord:g1/confirm"
+	confirmAsker    = "1001"
+	confirmOther    = "1002"
+	confirmSchedule = `{"metadata":{"name":"nightly-audit","namespace":"kubeagents-system"},"spec":{"parameters":["seeded-a","seeded-b"],"prompt":"Audit the fleet for drift and report.","schedule":"0 3 * * *","timezone":"Europe/Paris"},"version":"kube-agents.schedule-proposal/v1"}`
+)
+
+func (c *confirmRig) asker() TaskRequester {
+	return TaskRequester{Backend: "discord", Subject: requesterSubject(c.g.ps, "discord", confirmAsker)}
+}
+
+func (c *confirmRig) propose(t *testing.T, canonical string) string {
+	t.Helper()
+	id, err := c.g.Propose(context.Background(), ProposalSchedule, c.asker(), "task-1", confirmConv, []byte(canonical))
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	return id
+}
+
+func (c *confirmRig) press(author, messageID, text string) {
+	c.adapter.inbox <- InboundMessage{Conversation: confirmConv, Kind: "group", AuthorID: author, MessageID: messageID, Text: text, Click: true, Viewer: "viewer-" + author}
+}
+
+// The whole flow: the card is the gateway's, carries every field in full and
+// two gateway-owned buttons; a bystander's press changes nothing and is told
+// why privately; the requester's press commits the stored bytes exactly once
+// and the card says what happened; a later press finds nothing to confirm.
+func TestAProposalIsConfirmedOnceByItsRequesterAlone(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	c.adapter.mu.Lock()
+	c.adapter.rendersChat = true
+	c.adapter.mu.Unlock()
+	id := c.propose(t, confirmSchedule)
+
+	c.adapter.mu.Lock()
+	if len(c.adapter.chatPosts) != 1 {
+		c.adapter.mu.Unlock()
+		t.Fatalf("chat posts = %d, want the one card", len(c.adapter.chatPosts))
+	}
+	card := c.adapter.chatPosts[0]
+	c.adapter.mu.Unlock()
+	if card.Headline != "Create this schedule?" {
+		t.Errorf("headline = %q", card.Headline)
+	}
+	for _, want := range []string{"nightly-audit", "kubeagents-system", "seeded-a", "seeded-b", "Audit the fleet for drift and report.", "0 3 * * *", "Europe/Paris",
+		"*When*", "*Task*", "*spec.parameters [1]*", "*spec.parameters [2]*", "lapses at 09:15 UTC"} {
+		if !strings.Contains(card.Detail, want) {
+			t.Errorf("the card does not show %q:\n%s", want, card.Detail)
+		}
+	}
+	if len(card.Choices) != 2 || !card.Choices[0].Gateway || !card.Choices[1].Gateway ||
+		card.Choices[0].Reply != proposalConfirmPrefix+id || card.Choices[1].Reply != proposalCancelPrefix+id {
+		t.Fatalf("choices = %+v, want gateway-owned Confirm and Cancel naming %s", card.Choices, id)
+	}
+
+	c.press(confirmOther, "p-1", proposalConfirmPrefix+id)
+	waitFor(t, "the bystander told privately", func() bool { return len(c.adapter.privatePosts()) == 1 })
+	if p := c.adapter.privatePosts()[0]; p.Viewer != "viewer-"+confirmOther || p.Text != proposalNotYoursNotice {
+		t.Errorf("private notice = %+v", p)
+	}
+	if n := c.commitCount(); n != 0 || len(c.adapter.editTexts()) != 0 {
+		t.Fatalf("a bystander's press committed %d or edited %v", n, c.adapter.editTexts())
+	}
+
+	c.press(confirmAsker, "p-2", proposalConfirmPrefix+id)
+	waitFor(t, "the commit", func() bool { return c.commitCount() == 1 })
+	c.mu.Lock()
+	got := c.commits[0]
+	c.mu.Unlock()
+	if string(got.Canonical) != confirmSchedule || got.Requester != c.asker() || got.TaskID != "task-1" || got.ID != id {
+		t.Errorf("committed %+v, want the stored proposal", got)
+	}
+	waitFor(t, "the card edited to the outcome", func() bool {
+		edits := c.adapter.editTexts()
+		return len(edits) == 1 && edits[0] == "✅ Created schedule nightly-audit."
+	})
+
+	c.press(confirmAsker, "p-3", proposalConfirmPrefix+id)
+	waitFor(t, "a second press told nothing is open", func() bool {
+		return slicesContains(c.adapter.postTexts(), proposalGoneNotice)
+	})
+	if n := c.commitCount(); n != 1 {
+		t.Errorf("commits = %d after a second press, want 1", n)
+	}
+}
+
+// A typed copy of the reply, case aside, is a press too: a backend with no
+// buttons gets the card as text naming both replies.
+func TestATextOnlyBackendGetsTheCardAsTextAndATypedReplyCounts(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	id := c.propose(t, confirmSchedule)
+	posts := c.adapter.postTexts()
+	if len(posts) != 1 || !strings.Contains(posts[0], proposalConfirmPrefix+id) || !strings.Contains(posts[0], "Audit the fleet for drift and report.") {
+		t.Fatalf("text card = %q", posts)
+	}
+	c.press(confirmAsker, "p-1", strings.ToLower(proposalConfirmPrefix)+id)
+	waitFor(t, "the commit", func() bool { return c.commitCount() == 1 })
+}
+
+func TestALapsedOrCancelledProposalCommitsNothing(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	id := c.propose(t, confirmSchedule)
+	c.step(proposalTTL)
+	c.press(confirmAsker, "p-1", proposalConfirmPrefix+id)
+	waitFor(t, "the card edited lapsed", func() bool { return slicesContains(c.adapter.editTexts(), proposalLapsedLine) })
+
+	id = c.propose(t, confirmSchedule)
+	c.press(confirmAsker, "p-2", proposalCancelPrefix+id)
+	waitFor(t, "the card edited cancelled", func() bool { return slicesContains(c.adapter.editTexts(), proposalCancelledLine) })
+	c.press(confirmAsker, "p-3", proposalConfirmPrefix+id)
+	waitFor(t, "a confirm after cancel told nothing is open", func() bool {
+		return slicesContains(c.adapter.postTexts(), proposalGoneNotice)
+	})
+	if n := c.commitCount(); n != 0 {
+		t.Errorf("commits = %d, want none", n)
+	}
+}
+
+// A newer proposal in the conversation supersedes the older: its card says
+// so and its buttons find nothing. A stop withdraws the newer one.
+func TestANewerProposalSupersedesAndAStopWithdraws(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	first := c.propose(t, confirmSchedule)
+	second := c.propose(t, strings.Replace(confirmSchedule, "0 3 * * *", "0 4 * * *", 1))
+	if !slicesContains(c.adapter.editTexts(), proposalReplacedLine) {
+		t.Fatalf("edits = %v, want the first card replaced", c.adapter.editTexts())
+	}
+	c.press(confirmAsker, "p-1", proposalConfirmPrefix+first)
+	waitFor(t, "the superseded press told nothing is open", func() bool {
+		return slicesContains(c.adapter.postTexts(), proposalGoneNotice)
+	})
+	c.press(confirmAsker, "p-2", "stop")
+	waitFor(t, "the second card withdrawn", func() bool { return slicesContains(c.adapter.editTexts(), proposalVoidedLine) })
+	c.press(confirmAsker, "p-3", proposalConfirmPrefix+second)
+	waitFor(t, "the withdrawn press told nothing is open", func() bool {
+		n := 0
+		for _, p := range c.adapter.postTexts() {
+			if p == proposalGoneNotice {
+				n++
+			}
+		}
+		return n == 2
+	})
+	if n := c.commitCount(); n != 0 {
+		t.Errorf("commits = %d, want none", n)
+	}
+}
+
+// What is applied is what was hashed: a stored record whose bytes no longer
+// match its hash commits nothing.
+func TestATamperedRecordCommitsNothing(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	id := c.propose(t, confirmSchedule)
+	kv, err := c.g.proposalStore(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := proposalKey(ProposalSchedule, confirmConv)
+	e, err := kv.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p Proposal
+	if err := json.Unmarshal(e.Value(), &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Canonical = []byte(strings.Replace(confirmSchedule, "0 3 * * *", "* * * * *", 1))
+	raw, _ := json.Marshal(p)
+	if _, err := kv.Put(context.Background(), key, raw); err != nil {
+		t.Fatal(err)
+	}
+	c.press(confirmAsker, "p-1", proposalConfirmPrefix+id)
+	waitFor(t, "the card edited failed", func() bool { return slicesContains(c.adapter.editTexts(), proposalFailedLine) })
+	if n := c.commitCount(); n != 0 {
+		t.Errorf("a tampered record committed %d times", n)
+	}
+}
+
+// Two presses at once: the compare-and-set lets one through.
+func TestConcurrentPressesCommitOnce(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	id := c.propose(t, confirmSchedule)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.g.answerProposal(context.Background(), confirmConv, c.asker(), InboundMessage{}, "discord", id, true)
+		}()
+	}
+	wg.Wait()
+	if n := c.commitCount(); n != 1 {
+		t.Errorf("commits = %d from concurrent presses, want 1", n)
+	}
+}
+
+// The approver sees what is applied: a field a card would show differently
+// from its bytes, or a change too long to show whole, is refused before
+// anything is stored or posted.
+func TestAProposalACardCannotShowAsItIsIsRefused(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	long := `{"spec":{"prompt":"` + strings.Repeat("a", proposalCardMax) + `"}}`
+	for name, canonical := range map[string]string{
+		"bidi-override name": `{"metadata":{"name":"nightly-` + "\u202e" + `tidua"}}`,
+		"zero-width padding": `{"spec":{"prompt":"Audit` + "\u200b\u200b" + ` the fleet"}}`,
+		"variation selector": `{"spec":{"prompt":"ok` + "\ufe0f" + `"}}`,
+		"control character":  `{"spec":{"prompt":"a\u0007b"}}`,
+		"code fence":         `{"spec":{"prompt":"a ` + "```" + ` b"}}`,
+		"too long":           long,
+		"not an object":      `["a"]`,
+		"list in a list":     `{"spec":{"parameters":[["a"]]}}`,
+		"trailing data":      `{"a":"b"} {"c":"d"}`,
+		"invisible key":      `{"na` + "\u200d" + `me":"x"}`,
+		"line separator":     `{"spec":{"prompt":"a` + "\u2028" + `b"}}`,
+		"unusual space":      `{"spec":{"prompt":"a` + "\u00a0" + `b"}}`,
+	} {
+		_, err := c.g.Propose(context.Background(), ProposalSchedule, c.asker(), "task-1", confirmConv, []byte(canonical))
+		var refused *ProposalRefusedError
+		if !errors.As(err, &refused) || refused.Reason == "" {
+			t.Errorf("%s: Propose = %v, want a refusal with a reason", name, err)
+		}
+	}
+	// The two the rule names are refused by name, so the person learns why.
+	for name, canonical := range map[string]string{
+		"bidi-override name": `{"metadata":{"name":"nightly-` + "\u202e" + `tidua"}}`,
+		"zero-width padding": `{"spec":{"prompt":"Audit` + "\u200b\u200b" + ` the fleet"}}`,
+	} {
+		_, err := c.g.Propose(context.Background(), ProposalSchedule, c.asker(), "task-1", confirmConv, []byte(canonical))
+		if err == nil || !strings.Contains(err.Error(), "invisible formatting character") {
+			t.Errorf("%s: Propose = %v, want it refused as an invisible formatting character", name, err)
+		}
+	}
+	if posts := c.adapter.postTexts(); len(posts) != 0 {
+		t.Errorf("refused proposals posted %v", posts)
+	}
+	kv, err := c.g.proposalStore(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Get(context.Background(), proposalKey(ProposalSchedule, confirmConv)); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Errorf("a refused proposal was stored: %v", err)
+	}
+}
+
+// An install whose bus has no proposals bucket (older provisioning) cannot
+// confirm, and says so rather than writing unconfirmed.
+func TestNoBucketMeansProposalsUnavailable(t *testing.T) {
+	t.Parallel()
+	c := startConfirmRig(t)
+	ctx := context.Background()
+	js, err := jetstream.New(c.client.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := js.DeleteKeyValue(ctx, lib.ScheduleProposalsBucket); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.g.Propose(ctx, ProposalSchedule, c.asker(), "task-1", confirmConv, []byte(confirmSchedule)); !errors.Is(err, ErrProposalsUnavailable) {
+		t.Errorf("Propose = %v, want ErrProposalsUnavailable", err)
+	}
+}
+
+func TestParseProposalAnswer(t *testing.T) {
+	for text, want := range map[string]struct {
+		id      string
+		confirm bool
+		ok      bool
+	}{
+		"Confirm proposal schedule-0a1b":   {"schedule-0a1b", true, true},
+		"  cancel PROPOSAL schedule-0a1b ": {"schedule-0a1b", false, true},
+		"Confirm proposal schedule":        {"", false, false},
+		"Confirm proposal a b":             {"", false, false},
+		"confirm the proposal":             {"", false, false},
+		"yes":                              {"", false, false},
+	} {
+		id, confirm, ok := parseProposalAnswer(text)
+		if id != want.id || confirm != want.confirm || ok != want.ok {
+			t.Errorf("parseProposalAnswer(%q) = %q %v %v, want %+v", text, id, confirm, ok, want)
+		}
+	}
+}
+
+func slicesContains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// The card lays out on every backend that draws buttons: each value shown
+// literally (in a code block), the buttons gateway-owned, and a value that
+// looks like a mention or formatting stays text.
+func TestTheCardLaysOutOnEveryBackend(t *testing.T) {
+	canonical := `{"spec":{"prompt":"Ping <!channel> and @here, then *rm* _all_ <https://x.example|now>","schedule":"0 3 * * *","timezone":"Europe/Paris"}}`
+	fields, err := proposalFields([]byte(canonical))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, err := proposalCard(ProposalLabels{Headline: "Create this schedule?"}, fields, "schedule-0123", time.Date(2026, 12, 11, 9, 15, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slack, err := renderSlackChat(card.Chat, toMrkdwn(card.Text))
+	if err != nil {
+		t.Fatalf("slack: %v", err)
+	}
+	sj, _ := json.Marshal(slack)
+	gchat, err := renderGchatChat(card.Chat)
+	if err != nil {
+		t.Fatalf("google chat: %v", err)
+	}
+	gj, _ := json.Marshal(gchat)
+	teams, err := renderTeamsChat(card.Chat)
+	if err != nil {
+		t.Fatalf("teams: %v", err)
+	}
+	tj, _ := json.Marshal(teams)
+	for backend, out := range map[string]string{"slack": string(sj), "google chat": string(gj), "teams": string(tj)} {
+		for _, want := range []string{"0 3 * * *", "Europe/Paris", "Ping", "rm"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: the card lost %q", backend, want)
+			}
+		}
+	}
+	if !strings.Contains(string(sj), "kage.gchoice.0") || !strings.Contains(string(gj), `"gateway"`) || !strings.Contains(string(tj), `"gateway":true`) {
+		t.Errorf("a backend drew the buttons without the gateway mark")
+	}
+	if strings.Contains(string(sj), "<!channel>") {
+		t.Errorf("slack: a mention in a value would ping: %s", sj)
+	}
+}
