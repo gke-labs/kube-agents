@@ -515,6 +515,18 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 					task, err = bus.ReadTask(ctx, ref)
 				}
 				if err != nil {
+					// A task with nothing on its stream yet is the one the
+					// gateway's waiting line is about (#9081): answer with
+					// that line, under "no events yet", rather than the
+					// bare not-found.
+					if errors.Is(err, ErrTaskNotFound) && convs != nil {
+						if line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID); line != "" && waitingLine(line) {
+							var sb strings.Builder
+							writeTask(&sb, ref, nil)
+							sb.WriteString("\n" + line + "\n")
+							return sb.String(), nil
+						}
+					}
 					return "", err
 				}
 				// A finished task that delegated nothing is its own

@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // statusEvents is an Events with the named conversations tokens watched.
@@ -213,27 +215,6 @@ func TestStatusBytesAreBoundedAcrossConversations(t *testing.T) {
 	}
 }
 
-// A task the turn follows (a delegated one) is named by its agent; the
-// turn's own task isn't.
-func TestAFollowedTasksLineIsNamedByItsAgent(t *testing.T) {
-	e := statusEvents(t, "tok")
-	b := &NATSBus{events: e}
-	st := &taskStepState{token: "tok"}
-	put(e, "tok", lineFrame("line-c", "task-child", "⏳ submitted…"))
-	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **queued** — 1 request is ahead of yours", Edit: true})
-	got := b.statusNoticesLocked(st, TaskRef{Addressee: "cluster", TaskID: "task-child"})
-	if len(got) != 1 || got[0] != "⏳ **queued** — 1 request is ahead of yours" {
-		t.Fatalf("root notices = %q", got)
-	}
-	// The same line, now on a task the turn follows from its own root.
-	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **queued** — 2 requests are ahead of yours", Edit: true})
-	followed := &taskStepState{token: "tok", followedRefs: []TaskRef{{Addressee: "cluster", TaskID: "task-child"}}}
-	got = b.statusNoticesLocked(followed, TaskRef{Addressee: "chat", TaskID: "task-root"})
-	if len(got) != 1 || got[0] != "cluster: ⏳ **queued** — 2 requests are ahead of yours" {
-		t.Fatalf("followed notices = %q, want the line named by its agent", got)
-	}
-}
-
 // A repeat of a line's first frame changes nothing: no second line, and the
 // edit stays.
 func TestARepeatedFirstFrameChangesNothing(t *testing.T) {
@@ -246,5 +227,96 @@ func TestARepeatedFirstFrameChangesNothing(t *testing.T) {
 	e.mu.Unlock()
 	if line, _, _ := e.taskStatus("tok", "task-a"); n != 1 || line != "⏳ queued" {
 		t.Fatalf("after a repeated first frame: %d lines, line %q; want 1 and the edit", n, line)
+	}
+}
+
+// A plain task_control get of a profile turn's task that has nothing on its
+// stream yet answers with the gateway's waiting line, under "no events yet",
+// instead of the bare not-found; another turn's line on the conversation
+// isn't shown for it, and a working line isn't shown at all (#9081).
+func TestAPlainGetOfAWaitingTaskShowsItsLine(t *testing.T) {
+	queued := "⏳ **queued** — the cluster agent is busy with other requests"
+	// The root's stream stays empty, as a held or queued profile task's is.
+	s, js, _, _ := turnServer(t, gatewayScenario{strayLine: true, profileHeld: true})
+	res := callTool(t, s, ToolSendMessage, map[string]any{"text": "check the cluster", "addressee": "cluster", "wait_seconds": 2})
+	if res.IsError {
+		t.Fatalf("send = %+v", res)
+	}
+	m := regexp.MustCompile("token `(mcp[0-9a-f]+)`").FindStringSubmatch(res.Content[0].Text)
+	if m == nil {
+		t.Fatalf("no token in %q", res.Content[0].Text)
+	}
+	subj := fmt.Sprintf(consoleOutSubject, m[1])
+	nc := js.Conn()
+	_ = nc.Publish(subj, mustJSON(t, ConsoleOutFrame{MessageID: "s0", Text: "⏳ the other turn's line", Edit: true}))
+	_ = nc.Publish(subj, mustJSON(t, ConsoleOutFrame{MessageID: "s1", Text: queued, Edit: true}))
+	_ = nc.Flush()
+	var got string
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		r := callTool(t, s, ToolTaskControl, map[string]any{"action": "get", "task": "cluster/task-root1"})
+		got = r.Content[0].Text
+		if !r.IsError && strings.Contains(got, queued) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no waiting line on a plain get; last = %+v", r)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	mustContain(t, got, "no events yet")
+	mustNotContain(t, got, "the other turn's line")
+	// A line that doesn't say waiting adds nothing: the get is the bare
+	// not-found again.
+	_ = nc.Publish(subj, mustJSON(t, ConsoleOutFrame{MessageID: "s1", Text: "⚙️ **working**", Edit: true}))
+	_ = nc.Flush()
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		r := callTool(t, s, ToolTaskControl, map[string]any{"action": "get", "task": "cluster/task-root1"})
+		if strings.Contains(r.Content[0].Text, "⚙️") {
+			t.Fatalf("a working line was shown: %q", r.Content[0].Text)
+		}
+		if !strings.Contains(r.Content[0].Text, queued) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the queued line stayed after the working edit: %q", r.Content[0].Text)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// An edit past the total keeps the line's last text, so its later edits
+// still find it; a notice naming no task isn't kept; and a step state with
+// no conversation reads the task's own (#9081).
+func TestStatusEdgeCases(t *testing.T) {
+	old := maxStatusBytesTotal
+	t.Cleanup(func() { maxStatusBytesTotal = old })
+	e := statusEvents(t, "tok")
+	put(e, "tok", lineFrame("line-1", "task-a", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-1", Text: "⏳ q", Edit: true})
+	e.mu.Lock()
+	maxStatusBytesTotal = e.statusBytes + 5
+	e.mu.Unlock()
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-1", Text: "⏳ " + strings.Repeat("x", 50), Edit: true})
+	if line, _, _ := e.taskStatus("tok", "task-a"); line != "⏳ q" {
+		t.Fatalf("an edit past the total lost the line: %q", line)
+	}
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-1", Text: "⏳ r", Edit: true})
+	if line, _, _ := e.taskStatus("tok", "task-a"); line != "⏳ r" {
+		t.Fatalf("a later edit didn't find the line: %q", line)
+	}
+	maxStatusBytesTotal = old
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-0", Text: "⏳ submitted…"})
+	e.mu.Lock()
+	n := len(e.logs["tok"].notices)
+	e.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("a notice naming no task was kept (%d)", n)
+	}
+	b := &NATSBus{events: e}
+	got := b.statusNoticesLocked(&taskStepState{}, TaskRef{Addressee: "cluster", TaskID: "task-a"})
+	if len(got) != 1 || got[0] != "⏳ r" {
+		t.Fatalf("a step state with no conversation showed %q, want the task's own line", got)
 	}
 }

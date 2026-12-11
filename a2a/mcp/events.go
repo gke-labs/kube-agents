@@ -186,6 +186,10 @@ const (
 	maxStatusTextRunes = 512
 )
 
+// taskIDPrefix opens every task id (lib.NewTaskID): a notice without it names
+// no task.
+const taskIDPrefix = "task-"
+
 // maxStatusBytesTotal is a var so a test can lower it.
 var maxStatusBytesTotal = 4 << 20
 
@@ -463,8 +467,13 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 	switch {
 	case f.Edit && at >= 0:
 		// Rewritten, and moved last: the least recently written line is the
-		// one a full log drops.
+		// one a full log drops. A rewrite past the total is not kept, and the
+		// line keeps its last text, so its later edits still find it.
 		sl := l.lines[at]
+		grown := len(text) - len(sl.text)
+		if e.statusBytes+grown > maxStatusBytesTotal {
+			return
+		}
 		e.dropLineLocked(l, at)
 		e.statusSeq++
 		sl.text, sl.edited, sl.seq = text, true, e.statusSeq
@@ -473,6 +482,10 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 	case lib.ValidSubjectToken(f.TaskID) && lib.ValidSubjectToken(f.Addressee):
 		e.statusSeq++
 		e.keepLineLocked(l, statusLine{messageID: f.MessageID, taskID: f.TaskID, addressee: f.Addressee, text: text, seq: e.statusSeq})
+	case !strings.Contains(text, taskIDPrefix):
+		// A notice that names no task can't be read by task id
+		// (taskStatus), so it isn't kept: a turn's "⏳ submitted…" and the
+		// like would only push out the ones that do.
 	default:
 		n := lateNotice{text: text}
 		if e.statusBytes+len(n.text) > maxStatusBytesTotal {
