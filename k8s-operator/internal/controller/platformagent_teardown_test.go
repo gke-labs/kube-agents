@@ -51,11 +51,13 @@ import (
 // keyed as teardownKey prints them. Each one must still leak, so a fix that
 // lands without removing its entry fails the test too.
 var teardownKnownLeaks = map[string]string{
-	// TODO(#1730): the shell sandbox's two claims, its data and its sshd host
-	// keys. Its StatefulSet keeps them on deletion (WhenDeleted: Retain), their
-	// templates carry no instance label, and handleDeletion reaps only the bus's
-	// claims. Whether Retain is intended is an open design question; until it is
-	// answered the claims are listed here rather than reaped.
+	// The shell sandbox's two claims, its data and its sshd host keys. Its
+	// StatefulSet keeps them on deletion (WhenDeleted: Retain), their templates
+	// carry no instance label, and handleDeletion reaps only the bus's claims.
+	// On the CI path, hack/ci-teardown.sh (Step 7) and hack/ci-deploy.sh
+	// (delete_orphaned_shell_sandbox_claims) delete them by name, as they do the
+	// bus's claims (tests/test_ci_shell_sandbox_claims.py). Reaping them in the
+	// operator on every uninstall is a separate question, set aside in #1730.
 	"PersistentVolumeClaim/test-ns/" + shellSandboxDataClaimName(a2aTestAgent()):                                        "shell sandbox data claim (#1730)",
 	"PersistentVolumeClaim/test-ns/" + fmt.Sprintf("%s-%s-0", shellSandboxSshdVolume, shellSandboxName(a2aTestAgent())): "shell sandbox sshd host-key claim (#1730)",
 }
