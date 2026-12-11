@@ -5950,6 +5950,12 @@
           states[1] = "done";
           states[2] = post.summary && post.summary.has_diagnosis ? "done" : "blocked";
           states[3] = post.summary && post.summary.has_diagnosis ? "blocked" : "pending";
+        } else if (stage === "no_fix_needed" && hasPR) {
+          states[1] = "done";
+          states[2] = "done";
+          states[3] = "done";
+          states[4] = "blocked";
+          states[5] = "pending";
         } else {
           states[1] = "done";
           states[2] = "done";
@@ -6053,6 +6059,9 @@
           }
           if (stage === "deploy_failed") {
             return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">&#9888; Merged PR failed deployment verification</div><div class="wb-pr-hero-sub">${escapeHtml((post.summary && post.summary.latest) || "Review the execution trace below for details.")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
+          }
+          if (stage === "no_fix_needed") {
+            return `<div class="wb-pr-hero neutral"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Pull request closed without merging</div><div class="wb-pr-hero-sub">${escapeHtml((post.summary && post.summary.latest) || "No further action required.")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
           }
           return `<div class="wb-pr-hero"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Pull request ready to review and merge</div><div class="wb-pr-hero-sub">${escapeHtml(prs[0].repo_name || "GitOps repository")} &middot; opened automatically</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
         }
