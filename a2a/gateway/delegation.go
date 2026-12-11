@@ -426,7 +426,8 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	check := func(e lib.DelegateTask) (*profileRoute, bool) {
 		route, no := g.delegateEntryCheck(rec, parent, profileParent, e, true)
 		if no != nil {
-			refuse(no.rule, no.notice, no.extra...)
+			// A script child's refusal names the script it asked for.
+			refuse(no.rule, no.notice, append(append([]any{}, no.extra...), scriptAttr(e.Script)...)...)
 			return nil, false
 		}
 		return route, true
@@ -517,7 +518,16 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		noChild(notStartedEnd(whyChildOffBus))
 		return
 	}
-	log.Info("delegation minted", "parent", taskID, "child", childID, "addressee", addressee)
+	log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee}, scriptAttr(routeChildScript(route))...)...)
+}
+
+// scriptAttr is the log attribute naming a script child's script, none for
+// a model child (an empty script).
+func scriptAttr(script string) []any {
+	if script == "" {
+		return nil
+	}
+	return []any{"script", script}
 }
 
 // entryRefusal is why delegateEntryCheck refused an entry: the rule and the
@@ -814,7 +824,7 @@ func (g *Gateway) mintBatch(ctx context.Context, rec *SessionRecord, taskID stri
 			return
 		}
 		minted = append(minted, childID)
-		log.Info("delegation minted", "parent", taskID, "child", childID, "addressee", addressee, "batch", len(tasks))
+		log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee, "batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)
 	}
 }
 

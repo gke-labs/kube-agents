@@ -66,6 +66,10 @@ readonly KUBE_AGENTS_RELEASE_BUNDLE_MARKER=".release-bundle"
 readonly KUBE_AGENTS_VALUES_SCHEMA="charts/kube-agents/values.schema.json"
 readonly SIZING_PROFILE_SCHEMA_JQ='.properties.platformAgent.properties.deployment.properties.sizingProfile != null'
 readonly RETAG_SIZING_PROFILE_JQ='.platformAgent.deployment.sizingProfile // ""'
+# The once-only notice for an install.env that records request redaction off
+# (#8467), and the file beside install.env that records it was given.
+readonly REDACTION_DEFAULT_NOTICE_ID="redaction-on-by-default-8467"
+readonly INSTALL_NOTICES_FILE_NAME=".install-notices"
 readonly PLATFORM_AGENT_SIZING_PROFILE_DEFAULT="auto"
 readonly UPGRADE_PLATFORM_AGENT_CRD_NAME="platformagents.kubeagents.x-k8s.io"
 readonly UPGRADE_CRD_SIZING_PROFILE_JQ='[.spec.versions[]? | select(.storage == true or .served == true) | .schema.openAPIV3Schema.properties.spec.properties.deployment.properties.sizingProfile] | map(select(. != null)) | length > 0'
@@ -1970,6 +1974,63 @@ acquire_upgrade_sources() {
   printf -v "$checkout_var" '%s' "$found_checkout"
 }
 
+# Gateway request redaction has been on by default since #8467, but every
+# install.sh first run before it recorded LITELLM_REDACTION_ENABLED=false in
+# install.env, and this script renders from that file, so those installs stay
+# off. Say so once, and how to turn it on; change nothing in install.env (the
+# maintainers' decision on #8467). "Once" is a line in a notices file beside
+# install.env, not a key in it: install.env is the install's configuration,
+# and this is a record of what was said, not a setting. A preview says it
+# without recording it, so the real run says it too.
+# Whether the loaded install.env records LITELLM_REDACTION_ENABLED as a
+# spelling of off: what the tfvars generator would render as enabled = false.
+# A misspelling is not off; the generator refuses it.
+install_env_records_redaction_off() {
+  local file="$1"
+  grep -qE '^[[:space:]]*(export[[:space:]]+)?LITELLM_REDACTION_ENABLED=' "$file" 2>/dev/null || return 1
+  [ -n "${LITELLM_REDACTION_ENABLED:-}" ] || return 1
+  is_bool_spelling "$LITELLM_REDACTION_ENABLED" || return 1
+  ! is_truthy "$LITELLM_REDACTION_ENABLED"
+}
+
+# retag_keeps_redaction_off <install.env> <release values JSON>: a chart-only
+# retag sets litellm.redaction.enabled=false only when install.env records it
+# off and the release's own values don't set it (#8467). Read with python3,
+# which every mode requires (jq is not required for --upgrade-mode=operator).
+# Only a clean "not set" adds the off: values that don't parse, or a python3
+# that fails to run, leave the release's own value (or the chart default, on)
+# in place rather than overriding it.
+retag_keeps_redaction_off() {
+  install_env_records_redaction_off "$1" || return 1
+  local rc=0
+  printf '%s' "$2" | python3 -c '
+import json, sys
+try:
+    values = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+litellm = values.get("litellm") if isinstance(values, dict) else None
+redaction = litellm.get("redaction") if isinstance(litellm, dict) else None
+sys.exit(0 if isinstance(redaction, dict) and "enabled" in redaction else 1)
+' 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+}
+
+notice_recorded_redaction_off() {
+  local file="$1"
+  install_env_records_redaction_off "$file" || return 0
+  local notices
+  notices="$(dirname "$file")/${INSTALL_NOTICES_FILE_NAME}"
+  if [ -f "$notices" ] && grep -qxF "$REDACTION_DEFAULT_NOTICE_ID" "$notices"; then
+    return 0
+  fi
+  print_info "Gateway request redaction is now on by default, but ${file} records LITELLM_REDACTION_ENABLED=${LITELLM_REDACTION_ENABLED}, so this install keeps it off. Nothing is changed."
+  print_info "To turn it on with the new defaults, empty LITELLM_REDACTION_ENABLED and LITELLM_REDACTION_IP_ACTION in ${file}, then run upgrade.sh again; LITELLM_REDACTION_ENABLED=true also turns it on but pseudonymises IP literals unless LITELLM_REDACTION_IP_ACTION names another action. This notice is shown once."
+  if [ "${PARAM_DRY_RUN:-false}" != "true" ] && [ "${PARAM_PLAN:-false}" != "true" ]; then
+    { printf '%s\n' "$REDACTION_DEFAULT_NOTICE_ID" >>"$notices"; } 2>/dev/null || true
+  fi
+}
+
 main() {
   parse_args "$@"
   print_banner
@@ -2120,6 +2181,7 @@ main() {
   unset PROJECT_NUMBER
   if load_install_env "$install_env_file"; then
     print_success "Loaded install configuration from: ${install_env_file}"
+    notice_recorded_redaction_off "$install_env_file"
   else
     local searched="${repo_dir}"
     if [ -n "$install_checkout" ] && [ "$install_checkout" != "$repo_dir" ]; then
@@ -2384,6 +2446,15 @@ main() {
     for set_key in "$@"; do
       set_args+=(--set "${set_key}=${PARAM_IMAGE_TAG}")
     done
+    # Request redaction is on by default since #8467, and a release rendered
+    # before it carries no litellm.redaction key when it was off, so a retag
+    # over the new chart would turn it on. An install.env that records it off
+    # keeps it off here, unless the release's own values set it (an
+    # extra_helm_values or a Helm change turned it on): those are re-applied
+    # above and win, as they do in --upgrade-mode=full.
+    if retag_keeps_redaction_off "${install_env_file:-}" "$RETAG_VALUES_JSON"; then
+      set_args+=(--set "litellm.redaction.enabled=false")
+    fi
     printf '%s\n' "$RETAG_VALUES_JSON" | helm upgrade "$KUBE_AGENTS_HELM_RELEASE" "${repo_dir}/charts/kube-agents" \
       --namespace "$target_namespace" --reset-values --values - \
       "${set_args[@]}" ${HARNESS_EXTRA_SET_ARGS[@]+"${HARNESS_EXTRA_SET_ARGS[@]}"} --wait --timeout 10m

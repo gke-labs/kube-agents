@@ -230,6 +230,11 @@ readonly EVAL_SHAPE_FILE="shape.json"
 # results.json (harness.py, KUBE_AGENTS_EVAL_RUN_FILE), so a retried
 # repetition's attempt is told apart from the first in the replay proxy's log.
 readonly EVAL_RUN_TAG_FILE="eval_run.json"
+# The run's reads of pull requests, each with the repository it named, beside
+# results.json (harness.py, KUBE_AGENTS_PRIOR_PRS_FILE), so a run that looked
+# up an earlier run's pull request in the shared GitOps repository is visible
+# (#1730). Recorded, never scored: neither bench-gate nor the scorer reads it.
+readonly EVAL_PRIOR_PRS_FILE="prior_prs.json"
 # The record's status: what the harness writes for a run that did not succeed.
 readonly EVAL_NOT_RUN_STATUS="failed"
 # Where each unit writes a repetition's log (run_one_unit) and grading reads it
@@ -2546,13 +2551,32 @@ reset_agent_pulls() { # <label>  -> 0 when the repository is clean, non-zero whe
 # lease -- the task loop's tofu stacks repoint the ambient context at their
 # own clusters -- and it refuses a context that does not name PROJECT_ID, an
 # unset namespace, and an audit id that is not a bare label, so it cannot
-# reach another project's pod or a path outside scratch; the path is handed
+# reach another project's pod or a path outside scratch; each path is handed
 # to the pod's shell as a positional, never spliced into a command line. The
 # pod is the operator's StatefulSet for the agent, `<agent>-shell`
 # (shellSandboxName in k8s-operator/internal/controller/shell_sandbox_manifests.go;
 # hack/ci-deploy.sh waits on statefulset/platform-agent-shell), one replica,
-# container `shell`; EVAL_SANDBOX_POD names another. Only the note goes: the
-# `.lock` beside it is the guard's, created once and never removed.
+# container `shell`; EVAL_SANDBOX_POD names another. The note goes, and the
+# chat report below; the `.lock` beside the note is the guard's, created once
+# and never removed.
+#
+# After the note, the same exec removes the stream's chat report,
+# chat_report_<audit>.json, from the scratch directory (#9236). audit_report.py
+# adopts a chat report whose last step is younger than its two-hour TTL as the
+# current run's, and repetitions in one lease run well inside that window. A
+# fresh `start` opens a new record over a finished one, but two leftovers are
+# adopted: a part whose `finish` died after saving its verdict and before its
+# text (kept on purpose so a retried `finish` of the same run is not silent),
+# which hands the next repetition's `finish` an earlier run's verdict as its
+# own (earlier_finish, silent_floor); and any record a `finish` reads when
+# its own `start` did not run (a repetition refused at START REFUSED). It goes
+# after the grace wait, for the same reason the note waits. The findings and
+# manifests a run writes are cleared by its own `start`; the chat route's
+# chat_manifest_<audit>.json is rewritten by each collector and adopted by
+# nothing, and a chat-request case writing one holds no stream lock, so it
+# stays. A failed removal of the report is named and does not change the
+# exit status, which stays the note's: a note that could not be removed still
+# exits non-zero and takes the warning below.
 # A release that cannot run says so and the run goes on as it did before the
 # guard: the note expires on its own, and a repetition refused at `start`
 # prints `START REFUSED` naming the in-flight run, so the artifacts tell a
@@ -2587,31 +2611,41 @@ release_inflight_note() { # <label> <audit-id>
     return 0
   fi
   note="${EVAL_SANDBOX_SCRATCH_DIR}/inflight_${audit_id}.json"
+  local chat_report="${EVAL_SANDBOX_SCRATCH_DIR}/chat_report_${audit_id}.json"
   # The grace wait plus one exec round trip; absent `timeout`, unbounded as
   # the dashboard hook above is.
   local budget=$((EVAL_INFLIGHT_GRACE_SECONDS + EVAL_SANDBOX_EXEC_ROUND_TRIP_SECONDS))
   local bound=(timeout --foreground "${budget}")
   command -v timeout >/dev/null 2>&1 || bound=()
-  # Single quotes on purpose: $1 (the note), $2 (the grace) and $3 (the poll
-  # step) are the pod shell's own positionals, so the path is never spliced
-  # into the script.
+  # Single quotes on purpose: $1 (the note), $2 (the grace), $3 (the poll
+  # step) and $4 (the chat report) are the pod shell's own positionals, so no
+  # path is ever spliced into the script.
   # shellcheck disable=SC2016
   out="$(${bound[@]+"${bound[@]}"} kubectl --context "${ctx}" -n "${ns}" exec "${pod}" -c "${EVAL_SANDBOX_CONTAINER}" \
     --request-timeout="${EVAL_SANDBOX_EXEC_TIMEOUT}" -- \
     sh -c '
       n=0
+      note_rc=0
       while [ -e "$1" ] && [ "$n" -lt "$2" ]; do sleep "$3"; n=$((n + $3)); done
-      if [ -e "$1" ]; then rm -f -- "$1" && echo "removed $1 after waiting ${n}s for its run"
+      if [ -e "$1" ]; then
+        if rm -f -- "$1"; then echo "removed $1 after waiting ${n}s for its run"; else note_rc=1; fi
       elif [ "$n" -gt 0 ]; then echo "released by its own run after ${n}s: $1"
       else echo "none at $1"; fi
-    ' sh "${note}" "${EVAL_INFLIGHT_GRACE_SECONDS}" "${EVAL_INFLIGHT_POLL_STEP_SECONDS}" 2>&1)" || rc=$?
+      if [ -e "$4" ]; then
+        if rm -f -- "$4"; then echo "removed $4, an earlier run record"
+        else echo "could not remove $4; the next run may adopt it"; fi
+      fi
+      exit "$note_rc"
+    ' sh "${note}" "${EVAL_INFLIGHT_GRACE_SECONDS}" "${EVAL_INFLIGHT_POLL_STEP_SECONDS}" "${chat_report}" 2>&1)" || rc=$?
   if [ "${rc}" -eq 0 ]; then
     echo "In-flight note (${label}): ${out}"
   else
     # 124 is timeout(1)'s own status for a command it had to stop. It stops
     # kubectl; the shell loop in the pod is not signalled and ends at its
-    # next write to the closed stream, which comes after its rm.
-    [ "${rc}" -eq 124 ] && out="timed out after ${budget}s; the loop left in the pod may still remove the note${out:+; ${out}}"
+    # next write to the closed stream, which comes after the note's rm. That
+    # write is the note's line, so the chat report is most likely left: the
+    # next unit's release takes it.
+    [ "${rc}" -eq 124 ] && out="timed out after ${budget}s; the loop left in the pod may still remove the note, and the chat report most likely stays for the next unit's release${out:+; ${out}}"
     echo "WARNING: In-flight note (${label}): kubectl exec into ${ns}/${pod} exited ${rc} (${out}); the ${audit_id} stream keeps whatever note is on the sandbox, and a repetition refused at start prints START REFUSED naming it." >&2
   fi
   return 0
@@ -6940,6 +6974,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # The same for the eval run tag (harness.py, KUBE_AGENTS_EVAL_RUN_FILE).
   local eval_run="${STATE_DIR}/${name}.rep${rep}.${EVAL_RUN_TAG_FILE}"
   rm -f "${eval_run}"
+  # The same for the run's pull request lookups (harness.py, KUBE_AGENTS_PRIOR_PRS_FILE).
+  local prior_prs="${STATE_DIR}/${name}.rep${rep}.${EVAL_PRIOR_PRS_FILE}"
+  rm -f "${prior_prs}"
   # A stack that writes to the leased GitOps repository gets its own write
   # token, minted here, after the waits, as the grading token is above, and
   # renewed until devops-bench returns, which is after the stack's destroy
@@ -6964,7 +7001,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   local token_file="${STATE_DIR}/${name}.rep${rep}.ledger-token"
   start_ledger_token_renewal "${name} rep ${rep}" "${token_file}"
   start="$(_now_ms)"
-  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
+  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
   end="$(_now_ms)"
   stop_ledger_token_renewal "${token_file}"
   if [ -n "${gitops_writer}" ]; then
@@ -6986,6 +7023,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   fi
   if [ -n "${dir}" ] && [ -f "${eval_run}" ]; then
     cp "${eval_run}" "${dir}/${EVAL_RUN_TAG_FILE}" 2>/dev/null || true
+  fi
+  if [ -n "${dir}" ] && [ -f "${prior_prs}" ]; then
+    cp "${prior_prs}" "${dir}/${EVAL_PRIOR_PRS_FILE}" 2>/dev/null || true
   fi
   # The broker's own record of a forge rate-limit refusal in this
   # repetition's window, beside its results (hack/ci-env.sh, #8277). Read

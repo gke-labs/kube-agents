@@ -16,11 +16,12 @@ import (
 )
 
 // A script run (#8282) is a trigger run whose submission names a script
-// (`spec.script`). The gateway takes its delegation exactly as a prompt run's:
-// the task record is the same, and no delegation check reads the script. The
-// worker adapter is what lets a script delegate; these cases hold that,
+// (`spec.script`). The gateway takes a model child from it exactly as from a
+// prompt run's: the task record is the same, and these cases hold that,
 // whichever worker sends the request, a script parent gets no check a prompt
-// parent doesn't and skips none it does.
+// parent doesn't and skips none it does. The script matters only for a
+// script child, which only a script run may ask for (#9052) and
+// delegation_script_child_test.go covers.
 
 // scriptParentOutcome is what one delegation came to: how the parent's
 // delegation ended and each child minted, as `profile/tier/trigger`.

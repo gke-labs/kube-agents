@@ -1453,13 +1453,31 @@ class InstallerCommonTest(unittest.TestCase):
     }
 
     def test_tfvars_carry_litellm_redaction(self):
-        # Off writes the toggle alone: the other keys are inert, so a leftover
-        # value is neither read nor checked. The composition renders nothing
-        # into the chart while enabled is false.
+        # On by default (#8467), with an unset toggle and an unset IP action
+        # left out so the chart's own defaults apply: the chart reads an
+        # explicit true as an opt-in that keeps IP pseudonymisation, so only a
+        # recorded true renders enabled = true. Off writes the toggle alone:
+        # the other keys are inert, so a leftover value is neither read nor
+        # checked.
         with tempfile.TemporaryDirectory() as out_dir:
             dest = pathlib.Path(out_dir) / "terraform.tfvars"
             for env, expected in (
-                ({}, "litellm_redaction = { enabled = false }\n"),
+                ({}, "litellm_redaction = {\n  allow_cidrs = []\n  rules       = []\n}\n"),
+                (
+                    {"LITELLM_REDACTION_ENABLED": "true"},
+                    "litellm_redaction = {\n  enabled     = true\n  allow_cidrs = []\n  rules       = []\n}\n",
+                ),
+                (
+                    # An install.env from before #8467 that opted in: explicit
+                    # either way, so it keeps pseudonym.
+                    {"LITELLM_REDACTION_ENABLED": "true", "LITELLM_REDACTION_IP_ACTION": "pseudonym"},
+                    "litellm_redaction = {\n"
+                    "  enabled     = true\n"
+                    '  ip_action   = "pseudonym"\n'
+                    "  allow_cidrs = []\n"
+                    "  rules       = []\n"
+                    "}\n",
+                ),
                 (
                     {
                         "LITELLM_REDACTION_ENABLED": "off",

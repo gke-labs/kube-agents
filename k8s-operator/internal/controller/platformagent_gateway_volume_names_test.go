@@ -242,10 +242,10 @@ func TestVolumesDroppedNamesTheGatewayVolumeEntries(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("entries =\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
 	}
-	if r := volumesDroppedReason(agent); r != gatewayVolumeDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != gatewayVolumeDroppedReason {
 		t.Errorf("reason = %q, want %q", r, gatewayVolumeDroppedReason)
 	}
-	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, noPluginVolumes)
 	for _, e := range want {
 		if !strings.Contains(msg, e) {
 			t.Errorf("message does not name %s: %q", e, msg)
@@ -253,7 +253,7 @@ func TestVolumesDroppedNamesTheGatewayVolumeEntries(t *testing.T) {
 	}
 	// A CA-bundle entry beside them takes the reason, as before #8853.
 	agent.Spec.Deployment.ExtraVolumes = append(agent.Spec.Deployment.ExtraVolumes, corev1.Volume{Name: agentv1alpha1.A2ANATSCAVolumeName})
-	if r := volumesDroppedReason(agent); r != caBundleDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != caBundleDroppedReason {
 		t.Errorf("with a CA-bundle entry too, reason = %q, want %q", r, caBundleDroppedReason)
 	}
 }
