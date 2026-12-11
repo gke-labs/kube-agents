@@ -44,7 +44,7 @@ type platformReporter struct {
 }
 
 func (p *platformReporter) homeChannel() string { return p.home }
-func (p *platformReporter) platform() string    { return p.name }
+func (p *platformReporter) Backend() string     { return p.name }
 
 func (p *platformReporter) postHomeReport(_ context.Context, home, thread, text string, _ json.RawMessage) (homePost, error) {
 	return p.take(destPost{home, thread, text, false})
@@ -598,5 +598,33 @@ func TestARefusedDestinationPostDoesNotBlameTheHomeChannel(t *testing.T) {
 		if got := strings.Contains(logged.String(), "spec.integration.slack.homeChannel"); got == destination {
 			t.Fatalf("destination %v: home-channel hint logged = %v: %s", destination, got, logged.String())
 		}
+	}
+}
+
+// TestAThreadDeliveryTakesNoDestination: a run whose delivery names a thread
+// posts into that thread in the home channel, whatever the table holds for
+// its schedule: a destination moves a schedule's own reports, never a reply
+// into a thread the gateway opened.
+func TestAThreadDeliveryTakesNoDestination(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	slack := &platformReporter{name: lib.NotifyPlatformSlack, home: threadedHomeID}
+	r.g.setHomeReporters(slack)
+	writeDestinations(t, r.g, `{"compliance-audit":{"slack":"`+destSlack+`"}}`)
+	const taskID = "task-00000000000000f3"
+	rec, ref, s := threadRun(taskID, threadDelivery())
+	ref.TriggerOrigin, ref.TriggerStream = lib.TriggerOriginBuiltin, "compliance-audit"
+	if name := builtinScheduleName(rec, ref); name != "compliance-audit" {
+		t.Fatalf("the run is looked up as %q: this would not test the thread delivery's own path", name)
+	}
+	if r.g.deliverScheduledReport(context.Background(), rec, ref, taskID, s, "Triage: the pod is out of memory.", terminalTry{redeliverable: false, delivery: 1}) {
+		t.Fatal("handed back")
+	}
+	got := readScheduledReport(t, r, threadDelivJob, taskID)
+	if got.Status != scheduledPosted || got.ChatID != threadedHomeID || got.ThreadID != alertThreadTS {
+		t.Fatalf("record = %+v, want posted in the home channel's thread %s", got, alertThreadTS)
+	}
+	if posts := slack.all(); len(posts) != 1 || posts[0].destination || posts[0].channel != threadedHomeID {
+		t.Fatalf("posts = %+v, want one in the home channel", posts)
 	}
 }

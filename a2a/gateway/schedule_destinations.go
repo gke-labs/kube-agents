@@ -84,12 +84,10 @@ var scheduleDestinationShapes = map[string]struct {
 }
 
 // destinationReporter is a route that also posts to a schedule's
-// destination: platform names it for the table (lib's NotifyPlatform name),
-// and postDestinationReport posts text to channel after the platform's check
+// destination: its Backend names it for the table, and postDestinationReport posts text to channel after the platform's check
 // of it, which fails closed.
 type destinationReporter interface {
 	homeReporter
-	platform() string
 	postDestinationReport(ctx context.Context, channel, thread, text string, chat json.RawMessage) (homePost, error)
 }
 
@@ -124,7 +122,7 @@ func (rt reportRoute) threadKey(jobKey string, at time.Time) string {
 	if rt.destination == nil {
 		return key
 	}
-	sum := sha256.Sum256([]byte(rt.destination.platform() + scheduleDestinationDigestSep + rt.channel))
+	sum := sha256.Sum256([]byte(rt.destination.Backend() + scheduleDestinationDigestSep + rt.channel))
 	return key + scheduledKeySeparator + hex.EncodeToString(sum[:])[:scheduleDestinationDigestHex]
 }
 
@@ -193,7 +191,7 @@ func (g *Gateway) reportRoute(rec *SessionRecord, ref TaskRef, logArgs []any) re
 			if !ok {
 				continue
 			}
-			shape, known := scheduleDestinationShapes[dr.platform()]
+			shape, known := scheduleDestinationShapes[dr.Backend()]
 			if !known {
 				continue
 			}
@@ -216,9 +214,6 @@ func (g *Gateway) reportRoute(rec *SessionRecord, ref TaskRef, logArgs []any) re
 	}
 	return reportRoute{}
 }
-
-// platform is the route's backend, as lib's NotifyPlatform spells it.
-func (n *Notifier) platform() string { return n.backend }
 
 // postDestinationReport posts text to a schedule's destination through the
 // route's worker, as postHomeReport posts to the home channel, after the
