@@ -67,14 +67,18 @@ class Tool(typing.NamedTuple):
     downloads: tuple[Download, ...] = ()
     #: The files the build proves are there, under /usr/share/licenses/<name>/.
     license_files: tuple[str, ...] = ("LICENSE",)
+    #: For a license that a COPY brings from a build stage: that instruction.
+    copy: str | None = None
 
 
 KUBERNETES_TAR = Download("https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz", "/tmp/kubernetes.tar.gz", KUBERNETES_TAR_ARG)
 SANDBOX_TOOLS = (
+    # yq is compiled from its source archive (tests/test_sandbox_yq_from_source.py
+    # holds that archive's digest), and its LICENSE is the file of that archive.
     Tool(
         "yq",
-        "-o /usr/local/bin/yq ",
-        (Download("https://raw.githubusercontent.com/mikefarah/yq/v${YQ_VERSION}/LICENSE", "/usr/share/licenses/yq/LICENSE", "YQ_LICENSE_SHA256"),),
+        "yq --version ",
+        copy="COPY --from=yq-source --chmod=0644 /src/yq/LICENSE /usr/share/licenses/yq/LICENSE",
     ),
     Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),
     Tool("helm", "/usr/local/bin/helm "),
@@ -173,6 +177,8 @@ def faults(text: str, tool: Tool) -> list[str]:
     for license_file in tool.license_files:
         if f"test -s {directory}/{license_file} " not in run:
             wrong.append(f"the RUN that installs {tool.name} does not prove {directory}/{license_file} is there")
+    if tool.copy is not None and tool.copy not in found:
+        wrong.append(f"{tool.name}'s license is not copied by: {tool.copy}")
     for download in tool.downloads:
         if f'-o {download.file} "{download.url}" ' not in run:
             wrong.append(f"{tool.name}'s license is not downloaded from {download.url}")
@@ -197,6 +203,9 @@ class ImageToolNoticesTest(unittest.TestCase):
                 self.assertEqual(faults(text, tool), [])
                 for license_file in tool.license_files:
                     self.assertNotEqual(faults(text.replace(f"test -s {LICENSES_ROOT}/{tool.name}/{license_file}", "true"), tool), [])
+                if tool.copy is not None:
+                    self.assertNotEqual(faults(text.replace(tool.copy, "RUN true"), tool), [])
+                    self.assertNotEqual(faults(text.replace("--from=yq-source ", "--from=base "), tool), [])
                 for download in tool.downloads:
                     self.assertRegex(download.url, VERSION_IN_URL)
                     check = f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c -'
