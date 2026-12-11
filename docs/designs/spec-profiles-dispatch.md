@@ -53,7 +53,8 @@ The persona is built into the profile's `persona.image` and mounted read-only at
 
 ```
 persona.yaml            apiVersion, name, description, model hint,
-                        declared task parameters, tool allowlist, harness hints
+                        declared task parameters, tool allowlist, harness hints,
+                        an optional answer contract (answer.opensWith)
 instructions.md         the profile's instructions; plain markdown, AGENTS.md-compatible
 skills/<name>/SKILL.md  one directory per skill, Agent Skills format
                         (frontmatter name + description, body, optional scripts/)
@@ -386,6 +387,9 @@ leave open:
   write, so it expires a lease after that like any record. A renewal from the pod its key
   names has the dispatcher, the bucket's one writer, write it back readable. Answers a pod
   sends for tasks it doesn't hold are held to a small budget per pod.
+  An accept can carry `restartsAfterTask`: a worker that ends after each task that reached its
+  start, so that the kubelet starts its container again, sets it in each answer, each other
+  worker leaves it out, and no reader uses it yet.
 - **Task credentials.** With a task-signing key (a cluster seed, read from the file
   `A2A_TASK_SIGNING_SEED_FILE` names), the confirm carries two credentials the dispatcher
   mints for the pod that accepted, before the lease record is written (contract addendum 8, #3889).
@@ -415,8 +419,10 @@ leave open:
   no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
   repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
-  the audit-report routes only and refuses it on every other route, `/v1/exec` included (#5619). The worker sends a report credential
-  only on the audit-report routes, so its other calls go as a task with no `proxyToken`'s do.
+  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). The one exception is the seven
+  version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its profile; the table
+  ships empty. The worker sends a report credential only on the audit-report routes and those read verbs, so its other calls
+  go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
   scheduled run, never at `unattended`. The dispatcher mints it for a top-level task that names no
@@ -475,13 +481,18 @@ leave open:
   or holds another key type stops the dispatcher at startup. The dispatcher logs a
   credential's `jti`, never the token.
 - **Script-run tasks.** A script must run in Job mode: admission refuses `script-not-allowed` where the
-  profile has no Job template at an unattended tier. The dispatcher resolves the script from the config
+  profile has no Job template at an unattended tier. A script child (#8282) is the one exception: a
+  child submission whose authority block names a `childScript` runs that script at `read`, on its own
+  Job, which needs per-tier Job templates. Admission refuses it beside a trigger, at another tier,
+  without a cluster or without a Job runner, and copies it into the credential-proxy credential only
+  when the verifier's answer says it compared it with the grant's. The dispatcher resolves the script from the config
   snapshot it admitted the task on, and the confirm carries `script` (`{name, path, timeoutSeconds}`).
   Only the dispatcher may publish on a dispatch subject (`TestOnlyTheDispatcherPublishesAConfirm`). The
   one-shot worker runs the script in place of the harness when all of these hold:
   - its task credential verifies against `A2A_TASK_SIGNING_PUBLIC_KEYS`, which the operator renders into
     each Job template from the key the callout and the proxy use;
-  - the credential names this task and pod, and a trigger whose `script` is the confirm's;
+  - the credential names this task and pod, and the confirm's script: its trigger's `script`, or with
+    no trigger its `child_script`;
   - the path resolves to a regular file under the script root, owned by root, writable by no group
     or other, and neither setuid nor setgid, in directories that are the same on both the named path
     and the resolved one, and the worker isn't its owner. The file itself may be one symlink within
@@ -659,9 +670,10 @@ leave open:
   `tier-not-allowed`, `tier-withdrawn` (queued at a tier its profile now drains, #3659),
   `no-worker` (an unattended task with no runner, under Job mode below),
   `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
-  `queue-timeout`, `script-not-allowed` (the trigger names a script its profile's `spec.scripts` doesn't list, or one
-  where the profile has no Job mode at an unattended tier, #5622), `scripts-only` (the submission names no script
-  and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
+  `queue-timeout`, `script-not-allowed` (the trigger or the child script names a script its profile's `spec.scripts`
+  doesn't list, or one where the profile has no Job mode for it: an unattended tier for a trigger's,
+  #5622, or the `read` tier on a cluster target for a child script's, #8282), `scripts-only` (the submission names no
+  script, neither a trigger's nor a child script, and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
   `parent-unchecked`, `parent-cycle` and `outside-parent-scope` (the dispatcher's re-check of the
   gateway's chain and scope rules, from the parent's chain and scope in the child's `via`) at
   admission, and `lease-expired`
@@ -724,15 +736,22 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   stop or not, is counted, whether the lease runs out first or the stop's grace does (the
   grace is never shorter than a renewal and two ticks, so one silent since before the stop is
   always past the count's threshold when it ends). The
-  state is in memory, and the dispatcher's health lists open and half-open breakers. A held
-  task's requester is to be told it is queued (#4362), by the dispatcher's hold notice on
+  state is in memory, and the dispatcher's health lists open and half-open breakers. A task
+  held for capacity tells its requester it is queued (#4362), by the dispatcher's hold notice on
   the task's `…supervisor` subject: a non-final `submitted` status from `DispatcherSession`,
   the one non-final status a supervisor subject carries (payload spec 22). The dispatcher
-  sends it once per hold, and a restart may repeat it; readers tolerate a repeat, and the
+  sends it from the holds that wait for capacity: a breaker holding the task back, a cap, no
+  worker taking it, or a hand-off that failed (`sayHeld`). It doesn't send one for a hold
+  that waits on something other than capacity: no config for the profile, an unread lease, a
+  draining profile or an unreachable verifier. It says, by the profile's name, that the agent is busy
+  with other requests, or for a breaker, a failed hand-off or a pool with no pod that it isn't
+  starting new work right now, with no task id, reason code or promise of when it starts. It sends it at most once per hold
+  (marked before the publish, since a timed-out publish may have been stored; kept in memory,
+  so a restart may repeat it, as may a later capacity hold after a long wait on something else), only while the task is noted waiting, so before it is dispatched
+  or ended, and under an envelope id of its own prefix with random bits, never a terminal's; readers tolerate a repeat, and the
   gateway shows it on a chat or console turn's status line once per task (a gateway restart
   may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a
-  task that hasn't started, so the gateway's never-started release is unchanged. The
-  readers ship first; until the dispatcher's sender ships after them, no notice is sent. The breaker guards the tier's runner: at an
+  task that hasn't started, so the gateway's never-started release is unchanged. The breaker guards the tier's runner: at an
   unattended tier that is Job mode, and at any other tier the warm pool. A permit-carrying
   task's own Job at a pool's tier (#5646) stays clear of that breaker: it doesn't wait on it,
   is never its probe, and its finish or lost worker neither opens nor closes it.
@@ -820,7 +839,26 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
 ### Results and stop
 
 - A top-level task's results and progress go back through the gateway relay to the asking
-  conversation, whichever door it came in on. A child's terminal goes to its parent task.
+  conversation, whichever door it came in on. A child's terminal goes to its parent task: a
+  child that completes while its profile parent waits open on it posts nothing to the
+  conversation, and the parent's answer, built from the child's result, is the one post. A child
+  that fails still posts its notice. A stop or a withdrawn batch cancels the children still
+  running, and a canceled child posts nothing, as before. A child that completes after its
+  parent's end was read but before that end canceled it posts its answer, since no parent will
+  read it. A parent that is ending, but whose end the gateway hasn't read yet, still counts as
+  waiting, so a child completing in that window is handed to a parent that won't answer with it.
+  The same holds for a parent that fails, is stopped or times out after its child completed:
+  the conversation sees the parent's notice, not the child's answer. A child whose result
+  couldn't be handed to its parent (the publish failed) posts its answer instead, except a batch
+  child, whose end the gateway sends the parent again later (the heal). The parent's executor
+  says when it stops waiting on a round (its children's results were delivered, or its
+  deadline reserve delivered without some), and from then a child of that round that completes
+  posts its answer, since the parent would drop it. A refused request minted no child, so its
+  wait closes without saying so. A result already on its way to the parent
+  when the wait closes is still dropped: a narrow window the gateway can't see. Only the
+  child's result is left to the parent; a turn answer the child posts before its result still
+  posts. While a profile task waits on its children, its waiting note isn't posted: the child's status
+  line, "(delegated to <profile>)", shows the wait (#7904).
 - Stop on a conversation cancels its task tree through the supervisor path: the dispatcher
   tells warm workers to abandon the task (and resets them) or deletes the Job. It learns of the
   stop from a stop record the gateway writes beside each profile task's cancel

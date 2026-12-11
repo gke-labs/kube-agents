@@ -395,6 +395,41 @@ class KubectlRawPathTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertTrue(evaluate(argv).allowed, evaluate(argv).message)
 
+    def test_istio_serviceentries_page_on_v1_and_v1beta1_and_nothing_else_of_istio(self):
+        """§2.19 pages ServiceEntries on Istio's v1 and falls back to v1beta1;
+        the grant is those two list paths, read-only, and no other Istio kind."""
+        for argv in (
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/serviceentries?limit=500"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1beta1/serviceentries?limit=500&continue=eyJ2IjoxfQ"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, evaluate(argv).message)
+        for argv in (
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1alpha3/serviceentries"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/virtualservices"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/destinationrules"],
+            ["kubectl", "get", "--raw", "/apis/security.istio.io/v1/authorizationpolicies"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries/egress"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/serviceentries?watch=true"],
+            ["kubectl", "describe", "--raw", "/apis/networking.istio.io/v1/serviceentries"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        for argv in (
+            ["kubectl", "delete", "--raw", "/apis/networking.istio.io/v1/serviceentries"],
+            ["kubectl", "create", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries", "-f", "se.json"],
+            ["kubectl", "replace", "--raw", "/apis/networking.istio.io/v1beta1/namespaces/team-a/serviceentries/egress", "-f", "se.json"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+        self.assertEqual(
+            {"/apis/networking.istio.io/v1/serviceentries", "/apis/networking.istio.io/v1beta1/serviceentries"},
+            {path for path in command_policy.KUBECTL_RAW_COLLECTIONS if path.startswith("/apis/networking.istio.io/")},
+        )
+
     def test_secrets_are_never_a_raw_collection(self):
         for argv in (
             ["kubectl", "get", "--raw", "/api/v1/secrets?limit=1"],
@@ -2519,6 +2554,7 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
         # them were refused when the allowlist first shipped, which would have
         # left the cron reporting a fleet it never measured.
         for argv, desc in (
+            (["gcloud", "compute", "reservations", "describe", "res-1", "--zone", "us-central1-a"], "reservation slot count"),
             (["gcloud", "compute", "reservations", "list"], "committed capacity"),
             (["gcloud", "compute", "regions", "describe", "us-central1"], "quota headroom"),
             (["gcloud", "compute", "machine-types", "list", "--filter=x"], "placeable shapes"),
@@ -2823,6 +2859,7 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
             (["gcloud", "compute", "instance-groups", "managed", "describe",
               "mig-1", "--region=us-east4", "--format=json"],
              "SOP 2.2 describe"),
+            (["gcloud", "compute", "instance-groups", "managed", "list-instances", "mig-1", "--zone", "us-central1-a"], "per-instance MIG status"),
             (["gcloud", "compute", "instance-groups", "managed", "list",
               "--project=p", "--format=json"],
              "MIG discovery"),

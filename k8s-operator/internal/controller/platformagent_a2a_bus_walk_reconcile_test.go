@@ -331,6 +331,10 @@ func TestABusMigrationWaitsForTheWalk(t *testing.T) {
 		t.Error("no Event for the waiting migration")
 	}
 	m.agent.Annotations[a2aBusVersionAnnotation] = recJSON("2.14.10")
+	// On 2.14.10: its roll to it has finished, and a read found every server
+	// on it (#8986).
+	setBusRollout(t, m.cl, types.NamespacedName{Namespace: m.sts.Namespace, Name: m.sts.Name}, 3)
+	m.r.busServersSettled.Store(m.agent.UID, true)
 	if err := m.r.resolveA2ABusReplicas(context.Background(), m.agent); err != nil {
 		t.Fatal(err)
 	}
@@ -951,6 +955,60 @@ func TestTheMixedHoldLastsPastTheFirstReconcile(t *testing.T) {
 	}
 	if g := rig.reconcile(); g.image != "" {
 		t.Fatalf("second pass = %+v, record %s; want the hold to last while servers lag several versions", g, rig.record())
+	}
+}
+
+// The mixed hold lasts past one reconcile when the StatefulSet already names
+// the operator's image: once the record is raised to it, the second pass
+// must not count the bus as steady, skip the read and report Current while
+// servers lag more than a released line behind (#8951).
+func TestTheMixedHoldUnderTheOperatorsImageIsNotReportedCurrentOnItsSecondPass(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
+	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	for pass := 1; pass <= 2; pass++ {
+		g := rig.reconcile()
+		if g.image != "" || g.message == "" || g.version.reason == a2aBusVersionReasonCurrent {
+			t.Fatalf("pass %d = %+v, record %s; want the hold, not Current", pass, g, rig.record())
+		}
+	}
+	// Once every server runs the record, the bus is steady again.
+	rig.rolled("2.14.10")
+	pod := &corev1.Pod{}
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-0"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	pod.Status.StartTime = &now
+	if err := rig.cl.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if g := rig.reconcile(); g.message != "" || g.version.reason != a2aBusVersionReasonCurrent {
+		t.Fatalf("after the roll = %+v; want Current", g)
+	}
+	if g := rig.reconcile(); g.message != "" || g.version.reason != a2aBusVersionReasonCurrent {
+		t.Fatalf("steady after the roll = %+v; want Current", g)
+	}
+}
+
+// A steady bus with a running server whose /varz never answers still
+// settles: a hold needs a server that answered behind the record, so an
+// unanswering one alone doesn't keep every reconcile reading (#8951).
+func TestASteadyBusWithAServerThatNeverAnswersStillSettles(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	unreadBusServers(rig, "test-agent-a2a-nats-1")
+	r := rig.poller.r
+	inner := r.busVarz
+	reads := 0
+	r.busVarz = func(ctx context.Context, a *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
+		reads++
+		return inner(ctx, a, pod)
+	}
+	rig.reconcile()
+	for pass := 2; pass <= 4; pass++ {
+		reads = 0
+		if g := rig.reconcile(); g.message != "" || reads != 0 {
+			t.Fatalf("pass %d = %+v, %d /varz reads; want a settled bus read only when a pod changes", pass, g, reads)
+		}
 	}
 }
 

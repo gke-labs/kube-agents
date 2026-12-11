@@ -42,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,6 +94,16 @@ VOLATILE_CANDIDATE_KEYS = frozenset({"excerpt", "impact", "corroboration"})
 # the previous arm's title and remediation under this arm's impact.
 IMPACT_KEY = "impact"
 IMPACT_AUTHORITATIVE_KEY = "impact_authoritative"
+# A candidate's own `command` counts, because on some checks it is the only key
+# that records what the collector read (the machine type of `spot-scarcity-risk`,
+# the pods read `single-zone-nodepool` adds for a backlog). The kubeconfig path in
+# it does not: it follows the Hermes home the run had (a profile's, the image's, a
+# worker's scratch), so each `KUBECONFIG=` value is replaced before the digest.
+# The file name in that path names the target, which the cluster entry the
+# candidate sits under already carries.
+CANDIDATE_COMMAND_KEY = "command"
+KUBECONFIG_ASSIGNMENT = re.compile(r"KUBECONFIG=(?:'[^']*'|[^\s;)]+)")
+KUBECONFIG_STAND_IN = "KUBECONFIG=<kubeconfig>"
 CANDIDATES_KEY = "candidates"
 COMMANDS_KEY = "commands"
 CLUSTERS_KEY = "clusters"
@@ -161,14 +172,18 @@ def _volatile_candidate_keys(candidate: dict) -> frozenset[str]:
 
 
 def _normalized_candidates(candidates: object) -> list:
-    """Each candidate without its prose keys, sorted so order does not count."""
+    """Each candidate without its prose keys and with its command's kubeconfig
+    paths replaced, sorted so order does not count."""
     if not isinstance(candidates, list):
         return [candidates]
     rows = []
     for candidate in candidates:
         if isinstance(candidate, dict):
             volatile = _volatile_candidate_keys(candidate)
-            rows.append({k: v for k, v in candidate.items() if k not in volatile})
+            row = {k: v for k, v in candidate.items() if k not in volatile}
+            if isinstance(row.get(CANDIDATE_COMMAND_KEY), str):
+                row[CANDIDATE_COMMAND_KEY] = KUBECONFIG_ASSIGNMENT.sub(KUBECONFIG_STAND_IN, row[CANDIDATE_COMMAND_KEY])
+            rows.append(row)
         else:
             rows.append(candidate)
     return sorted(rows, key=lambda row: json.dumps(row, sort_keys=True, default=str))

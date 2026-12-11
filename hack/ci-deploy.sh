@@ -456,6 +456,14 @@ readonly NAMESPACE_CONDITIONS_JSONPATH='{range .status.conditions[*]}{.type}={.s
 readonly A2A_NATS_STATEFULSET_NAME="${PLATFORM_AGENT_CR_NAME}-a2a-nats"
 readonly A2A_NATS_CLAIM_NAME_RE="^persistentvolumeclaim/data-${A2A_NATS_STATEFULSET_NAME}-[0-9]+\$"
 readonly A2A_NATS_CLAIM_DELETE_TIMEOUT="60s"
+# The shell sandbox StatefulSet the operator renders, and its two claims,
+# data-<statefulset>-<ordinal> and sshd-<statefulset>-<ordinal> (shellSandboxName,
+# shellSandboxDataVolume and shellSandboxSshdVolume in shell_sandbox_manifests.go).
+# They are retained on deletion too, and nothing reaps them; a pair an earlier
+# lease left would hand this install's sandbox that lease's /opt/data (#1730).
+# 5b‴ deletes them while no StatefulSet owns them.
+readonly SHELL_SANDBOX_STATEFULSET_NAME="${PLATFORM_AGENT_CR_NAME}-shell"
+readonly SHELL_SANDBOX_CLAIM_NAME_RE="^persistentvolumeclaim/(data|sshd)-${SHELL_SANDBOX_STATEFULSET_NAME}-[0-9]+\$"
 # The Slack lane's nightly (EVAL_SLACK_LANE=1 on ci-kube-agents-eval-nightly-slack): the install gets Slack through the eval Slack app, and
 # hack/ci-eval-pr.sh runs hack/slack-lane/run.sh in place of the matrix. The app's
 # tokens, the CI channel and the test user's member id live in Secret Manager in
@@ -466,6 +474,19 @@ readonly SLACK_LANE_BOT_TOKEN_SECRET="slack-eval-bot-token"
 readonly SLACK_LANE_APP_TOKEN_SECRET="slack-eval-app-token"
 readonly SLACK_LANE_CHANNEL_SECRET="slack-eval-channel-id"
 readonly SLACK_LANE_TEST_USER_SECRET="slack-eval-test-user-id"
+# The billing export fixture (bench/tf/fleet/billing-export.tf): the view the
+# install's billingExport names, the table behind it, the column the view
+# dates its rows on, the job role the fleet stack binds on the platform
+# service account, and the limits on what the fixture's queries may be billed.
+# The names are the stack's locals, restated; tests/test_ci_deploy_billing_export.py
+# holds the two equal.
+readonly BILLING_EXPORT_FIXTURE_VIEW="billing_export_fixture.gcp_billing_export_v1_fixture"
+readonly BILLING_EXPORT_FIXTURE_ROWS="billing_export_fixture_rows.rows"
+readonly BILLING_EXPORT_FIXTURE_LOCATION="US"
+readonly BILLING_EXPORT_FIXTURE_PARTITION_COLUMN="partition_time"
+readonly BILLING_EXPORT_JOBS_ROLE_ID="kubeAgentsBillingExportJobs"
+readonly BILLING_EXPORT_MAX_BYTES_PER_QUERY="1Gi"
+readonly BILLING_EXPORT_MAX_BYTES_PER_DAY="50Gi"
 readonly AGENT_DEPLOYMENT_NAME="${PLATFORM_AGENT_CR_NAME}-gateway"
 
 # The agent gateway runs one replica, so a node drain or an autoscaler
@@ -581,6 +602,15 @@ readonly PUBSUB_RELAY_DIAG_LOG_LINES=200
 readonly SHIPPED_PLUGINS_IMAGE_DIR="/opt/defaults/plugins"
 readonly SHIPPED_PLUGINS_HOME_DIR="/opt/data/plugins"
 readonly SHIPPED_PLUGINS_CONTAINER="${PUBSUB_RELAY_GATEWAY_CONTAINER}"
+# Where step 7e runs agent_tool_surface.py: the image's Hermes checkout and
+# interpreter, and the homes it reads (#9065).
+readonly AGENT_TOOL_SURFACE_HERMES_DIR="/opt/hermes"
+readonly AGENT_TOOL_SURFACE_PYTHON="/opt/hermes/.venv/bin/python3"
+# label=home, read in this order: the gateway's own home, which the inject
+# door's turn runs under, then the platform profile's, which its workers read.
+readonly AGENT_TOOL_SURFACE_HOMES=("default=/opt/data" "platform=/opt/data/profiles/platform")
+readonly AGENT_TOOL_SURFACE_MARKER="AGENT_TOOL_SURFACE "
+readonly AGENT_TOOL_SURFACE_TIMEOUT_SECONDS=120
 readonly SHIPPED_PLUGINS_READ_ATTEMPTS=3
 readonly SHIPPED_PLUGINS_READ_INTERVAL_SECONDS=5
 # The maxSessions section 2b sizes for the rendered bridge's workers goes
@@ -658,8 +688,10 @@ readonly BRIDGE_EXECUTOR_EXPECTED="api"
 # never approaches it, so the bound below catches a typo, not a sizing. Under
 # the api executor each worker's turn also counts against the pod's Hermes API
 # server cap, gateway.api_server.max_concurrent_runs (10 by default at the
-# pinned hermes-agent tag), which kanban card-completion wakes share; a turn
-# refused there ends `hermes-rate-limited`, infrastructure, not graded.
+# pinned hermes-agent tag), which kanban card-completion wakes share; the
+# bridge retries a turn refused there for up to five minutes
+# (DefaultAPIRunCapRetry in a2a/hermes-bridge/api.go), and one still refused
+# ends `hermes-rate-limited`, infrastructure, not graded.
 readonly EVAL_TASK_PARALLELISM_DEFAULT=4
 readonly BRIDGE_QUEUE_CAPACITY=1024
 # The TASKS consumer budget's terms, as the operator sizes it
@@ -822,6 +854,14 @@ readonly PERSONA_FLEET_AUDIT_IMAGE_NAME="persona-fleet-audit"
 # The helpers AgentProfile's persona image (a2a/Dockerfile.persona-helpers,
 # context agents/helpers/persona), built the same way (#5622).
 readonly PERSONA_HELPERS_IMAGE_NAME="persona-helpers"
+# The helpers-cluster AgentProfile's persona image
+# (a2a/Dockerfile.persona-helpers-cluster, context
+# agents/helpers-cluster/persona), built the same way (#5622).
+readonly PERSONA_HELPERS_CLUSTER_IMAGE_NAME="persona-helpers-cluster"
+# The project planner AgentProfile's persona image
+# (a2a/Dockerfile.persona-project-planner, context agents/project-planner/persona),
+# built the same way (#8279).
+readonly PERSONA_PROJECT_PLANNER_IMAGE_NAME="persona-project-planner"
 # The bridge image goes to the operator too (A2A_BRIDGE_IMAGE_ENV_VAR), which
 # renders the bridge sidecar from it.
 readonly A2A_BRIDGE_IMAGE_NAME="hermes-bridge"
@@ -1355,6 +1395,39 @@ if [ "${EVAL_SLACK_LANE:-}" = "1" ]; then
     )
     echo "Slack lane: Slack on through the eval app, home channel ${SLACK_LANE_CHANNEL}, test user ${SLACK_LANE_TEST_USER} allowed and listed in operator.slackTestUsers"
   fi
+fi
+
+# ─── 2a-ii. The billing export fixture ───────────────────────────────────────
+# The install answers cost questions from the fleet stack's billing export
+# fixture, on a project that already carries it. The reconcile plants the
+# fixture and binds the job role in one apply, some hours after the merge that
+# adds them, project by project; until it has reached the leased project the
+# install is left without billingExport, so no query is sent that BigQuery
+# would refuse. The binding is read, never made: the policy read is the
+# runner's roles/viewer. A read that fails leaves the setting off and says so.
+BILLING_EXPORT_HELM_ARGS=()
+billing_export_role="projects/${PROJECT_ID}/roles/${BILLING_EXPORT_JOBS_ROLE_ID}"
+billing_export_member="serviceAccount:${GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+if billing_export_bound="$(gcloud projects get-iam-policy "${PROJECT_ID}" \
+  --flatten='bindings[].members' \
+  --filter="bindings.role=${billing_export_role} AND bindings.members=${billing_export_member}" \
+  --format='value(bindings.role)' 2>/dev/null)"; then
+  if [ "${billing_export_bound}" = "${billing_export_role}" ]; then
+    BILLING_EXPORT_HELM_ARGS=(
+      --set-string "platformAgent.integration.billingExport.jobProject=${PROJECT_ID}"
+      --set-string "platformAgent.integration.billingExport.location=${BILLING_EXPORT_FIXTURE_LOCATION}"
+      --set-string "platformAgent.integration.billingExport.standardTable.table=${PROJECT_ID}.${BILLING_EXPORT_FIXTURE_VIEW}"
+      --set-string "platformAgent.integration.billingExport.standardTable.viewSources[0]=${PROJECT_ID}.${BILLING_EXPORT_FIXTURE_ROWS}"
+      --set-string "platformAgent.integration.billingExport.standardTable.partitionColumn=${BILLING_EXPORT_FIXTURE_PARTITION_COLUMN}"
+      --set-string "platformAgent.integration.billingExport.maxBytesBilledPerQuery=${BILLING_EXPORT_MAX_BYTES_PER_QUERY}"
+      --set-string "platformAgent.integration.billingExport.maxBytesBilledPerDay=${BILLING_EXPORT_MAX_BYTES_PER_DAY}"
+    )
+    echo "Billing export: ${billing_export_role} is bound on ${PROJECT_ID}; the install reads the fixture view ${BILLING_EXPORT_FIXTURE_VIEW}"
+  else
+    echo "Billing export: ${billing_export_role} is not bound on ${PROJECT_ID} (the fleet reconcile has not planted the fixture here); installing without billingExport"
+  fi
+else
+  echo "Billing export: could not read ${PROJECT_ID}'s IAM policy; installing without billingExport"
 fi
 
 # ─── 2b. GitOps Repository for This Run ───────────────────────────────────────
@@ -2188,6 +2261,8 @@ PERSONA_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}:${TAG}"
 PERSONA_TSE_URI="${A2A_IMAGE_PREFIX}/${PERSONA_TSE_IMAGE_NAME}:${TAG}"
 PERSONA_FLEET_AUDIT_URI="${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_IMAGE_NAME}:${TAG}"
 PERSONA_HELPERS_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}:${TAG}"
+PERSONA_HELPERS_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}:${TAG}"
+PERSONA_PROJECT_PLANNER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}:${TAG}"
 A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[0].name=${A2A_GATEWAY_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[0].value=${A2A_GATEWAY_URI}"
@@ -2246,6 +2321,14 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "profiles.helpers.persona.image.tag=${TAG}"
   --set-string "profiles.helpers.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
   --set-string "profiles.helpers.harness.image.tag=${TAG}"
+  --set-string "profiles.helpersCluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}"
+  --set-string "profiles.helpersCluster.persona.image.tag=${TAG}"
+  --set-string "profiles.helpersCluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.helpersCluster.harness.image.tag=${TAG}"
+  --set-string "profiles.projectPlanner.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}"
+  --set-string "profiles.projectPlanner.persona.image.tag=${TAG}"
+  --set-string "profiles.projectPlanner.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.projectPlanner.harness.image.tag=${TAG}"
   # The A2A door, for the card-wait stopped ask (above).
   --set-string "operator.extraEnv[11].name=${A2A_AGENT_DOOR_ENV_VAR}"
   --set-string "operator.extraEnv[11].value=${A2A_AGENT_DOOR_ON}"
@@ -2313,7 +2396,7 @@ esac
 # a rebuild would not be grading the thing the release ships.
 if [ -n "${RC_COMMIT_SHA:-}" ]; then
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Skipping image builds: installing published images at ${RC_COMMIT_SHA:0:7} ==="
-  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit and helpers personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
+  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
@@ -2340,8 +2423,8 @@ else
   # The web console, built on every lane for the same reason: the deploy
   # installs it on every lane, at the reference section 2a gave the chart.
   WEB_CONSOLE_BUILD_SUBSTITUTIONS=",_WEB_CONSOLE_URI=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}:${TAG}"
-  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI}"
-  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit and helpers personas and the Hermes bridge sidecar"
+  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI}"
+  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
     REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"
@@ -2683,6 +2766,45 @@ delete_orphaned_nats_claims() {
 }
 delete_orphaned_nats_claims
 
+# ─── 5b‴. Delete shell sandbox claims no StatefulSet owns ──────────────────
+# The same, for the shell sandbox's data and sshd claims: teardown deletes them
+# (hack/ci-teardown.sh Step 7), and this takes any a pool project already holds
+# with no StatefulSet, such as the claims of an install from before Step 7. It
+# does not cover a run killed before its teardown: that run leaves its
+# StatefulSet standing, the claims are then its data and stay, and this lease's
+# sandbox starts on them until this lease's teardown reaps them. Never fatal.
+#
+# The delete does not wait, as teardown's does not: a pod left from an
+# interrupted recreate can still hold a claim (kubernetes.io/pvc-protection),
+# and the claim goes when that pod does.
+delete_orphaned_shell_sandbox_claims() {
+  local sts claims
+  if ! sts="$(kubectl get statefulset "${SHELL_SANDBOX_STATEFULSET_NAME}" -n "${NAMESPACE}" \
+    --ignore-not-found -o name 2>&1)"; then
+    echo "WARNING: could not check for statefulset/${SHELL_SANDBOX_STATEFULSET_NAME} (${sts}); leaving any shell sandbox claims in place."
+    return 0
+  fi
+  if [ -n "${sts}" ]; then
+    echo "statefulset/${SHELL_SANDBOX_STATEFULSET_NAME} exists; leaving its claims in place."
+    return 0
+  fi
+  if ! claims="$(kubectl get persistentvolumeclaims -n "${NAMESPACE}" -o name 2>&1)"; then
+    echo "WARNING: could not list claims in ${NAMESPACE} (${claims}); leaving any shell sandbox claims in place."
+    return 0
+  fi
+  claims="$(grep -E "${SHELL_SANDBOX_CLAIM_NAME_RE}" <<<"${claims}" || true)"
+  if [ -z "${claims}" ]; then
+    return 0
+  fi
+  while IFS= read -r claim; do
+    echo "WARNING: ${claim} outlived its StatefulSet (a previous lease left it, #1730); deleting it."
+    if ! kubectl delete -n "${NAMESPACE}" "${claim}" --ignore-not-found --wait=false; then
+      echo "WARNING: could not delete ${claim}; this install's shell sandbox may start on the last lease's files."
+    fi
+  done <<<"${claims}"
+}
+delete_orphaned_shell_sandbox_claims
+
 # ─── 5c. Deploy the chart ─────────────────────────────────────────────────────
 # Named in the build log so a run's dispatcher behaviour can be read against
 # the cap it was given without opening the rendered CR.
@@ -2727,6 +2849,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     "${FORGE_ARGS[@]}" \
     "${GITHUB_MINTER_ARGS[@]}" \
     ${SLACK_LANE_HELM_ARGS[@]+"${SLACK_LANE_HELM_ARGS[@]}"} \
+    ${BILLING_EXPORT_HELM_ARGS[@]+"${BILLING_EXPORT_HELM_ARGS[@]}"} \
     --set "platformAgent.credentials.create=true" \
     --set-string "platformAgent.credentials.data.API_SERVER_KEY=${API_SERVER_KEY}" \
     --set-string "platformAgent.credentials.data.GEMINI_API_KEY=${AGENT_GEMINI_API_KEY}" \
@@ -3886,6 +4009,55 @@ STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Dry-running the rendered templates against this cluster's admission (advisory) ==="
 python3 "${SCRIPT_DIR}/autopilot_dry_run.py" --namespace "${NAMESPACE}" --profiles-namespace "${NAMESPACE}${PROFILES_NAMESPACE_SUFFIX}" --out "${DEPLOY_ARTIFACT_DIR}/autopilot-dry-run.json" || echo "note: the template dry-run did not complete; see above"
 echo "✓ Template dry-run finished in $((SECONDS - STEP_START))s"
+
+# ─── 7e. The tools the gateway's Hermes profiles offer the model (advisory) ───
+# A model turn's tool list is built at request time, so a tool that drops out
+# shows in no log and in no check above (#9065). agent_tool_surface.py asks the
+# image's own Hermes, in the gateway's platform-agent container, for the
+# api_server and cli routes' tool lists, the terminal requirement check, and
+# which TERMINAL_* keys are set, once per home: the gateway's own (default),
+# which the bridge's API turn and so the inject door run under, and the
+# platform profile's, which its kanban workers read. Names only, no tool schema
+# and no value. Advisory: it never stops the deploy. The reports, keyed by
+# home, are platform-agent-tools.json in the artifacts.
+STEP_START=$SECONDS
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Reading the tools the gateway's Hermes profiles offer the model (advisory) ==="
+agent_tool_surface_dir="$(mktemp -d)"
+for agent_tool_surface_entry in "${AGENT_TOOL_SURFACE_HOMES[@]}"; do
+  agent_tool_surface_label="${agent_tool_surface_entry%%=*}"
+  agent_tool_surface_home="${agent_tool_surface_entry#*=}"
+  # Bounded: the read imports the gateway's plugins in the live pod, and a hang
+  # there must not hold the deploy. Its stderr (Hermes prints import errors with
+  # their text) stays out of the job log; only the marked report line is kept,
+  # and the result is judged by that line, not by the pipeline's status, so a
+  # report printed before a timeout still counts.
+  # shellcheck disable=SC2016 # the script is for the pod's shell, not this one
+  timeout "${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}" kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${SHIPPED_PLUGINS_CONTAINER}" -- \
+    sh -c 'cd "$1" && HERMES_HOME="$2" "$3" -' sh "${AGENT_TOOL_SURFACE_HERMES_DIR}" "${agent_tool_surface_home}" "${AGENT_TOOL_SURFACE_PYTHON}" \
+    < "${SCRIPT_DIR}/agent_tool_surface.py" 2>/dev/null | sed -n "s/^${AGENT_TOOL_SURFACE_MARKER}//p" | tail -n 1 > "${agent_tool_surface_dir}/${agent_tool_surface_label}.json" || true
+  if [ ! -s "${agent_tool_surface_dir}/${agent_tool_surface_label}.json" ]; then
+    rm -f "${agent_tool_surface_dir}/${agent_tool_surface_label}.json"
+    echo "note: the ${agent_tool_surface_label} home's tool list could not be read (kubectl exec failed, timed out after ${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}s, or printed no report)"
+  fi
+done
+python3 -c 'import json, os, sys
+d = sys.argv[1]
+reports = {}
+for name in sorted(os.listdir(d)):
+    label = name[:-len(".json")]
+    try:
+        reports[label] = json.load(open(os.path.join(d, name)))
+    except ValueError:
+        print("note: the %s home'"'"'s tool report did not parse" % label)
+json.dump(reports, open(sys.argv[2], "w"), sort_keys=True)
+for label, r in sorted(reports.items()):
+    routes = r.get("routes", {})
+    print("Tools offered (%s home): " % label + "; ".join("%s terminal=%s (%d tools)" % (k, v.get("terminal"), len(v.get("tools", []))) for k, v in sorted(routes.items()))
+          + "; terminal requirements=%s, backend=%s" % (r.get("terminal_requirements"), r.get("terminal_backend"))
+          + ("" if r.get("config_loaded", True) else "; Hermes config did not load")
+          + ("; error=%s" % r["error"] if "error" in r else ""))' "${agent_tool_surface_dir}" "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json" 2>/dev/null || echo "note: the tool reports could not be merged; see the job log above"
+rm -rf "${agent_tool_surface_dir}"
+echo "✓ Tool read finished in $((SECONDS - STEP_START))s"
 
 TOTAL_DURATION=$((SECONDS - START_TIME))
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deployment Ready in Namespace: ${NAMESPACE} (Total Duration: ${TOTAL_DURATION}s) ==="

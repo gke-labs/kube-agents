@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"strings"
@@ -200,18 +201,30 @@ func UsageTotal(turns []Usage) Usage {
 // advertised a width over one on the turn (DelegateTargets.WidthMax), so a
 // gateway built before batches never sees one, and a request without Tasks is
 // the single shape on the wire, unchanged.
+//
+// Script asks for a script child (#8282): the child runs that one script
+// from its own profile's spec.scripts, takes no text (a script entry with
+// text is malformed) and takes the parameters as a model child does. Only a
+// script run's task may ask for one, the gateway checks the name against the
+// child profile's card (AgentCard.Scripts), and a sender sets it only for a
+// target the turn's delegateTargets part lists with that script
+// (DelegateTargets.ScriptChildren), so a model child's request carries no
+// such key and a gateway built before the field never sees one.
 type DelegateRequest struct {
 	Addressee  string            `json:"addressee,omitempty"`
 	Text       string            `json:"text,omitempty"`
+	Script     string            `json:"script,omitempty"`
 	Parameters map[string]string `json:"parameters,omitempty"`
 	Tasks      []DelegateTask    `json:"tasks,omitempty"`
 }
 
 // DelegateTask is one entry of a batch delegation: the child's addressee, its
-// text (held to DelegateTextCap, like the single shape's) and its parameters.
+// text (held to DelegateTextCap, like the single shape's) or, for a script
+// child, its script (DelegateRequest.Script), and its parameters.
 type DelegateTask struct {
 	Addressee  string            `json:"addressee"`
 	Text       string            `json:"text"`
+	Script     string            `json:"script,omitempty"`
 	Parameters map[string]string `json:"parameters,omitempty"`
 }
 
@@ -227,6 +240,122 @@ const DelegateTextCap = 16 * 1024
 // use is the gateway's setting, advertised as DelegateTargets.WidthMax.
 const DelegateBatchMax = 16
 
+// ParseDelegateRequest decodes an ArtifactDelegate data part strictly: a key
+// DelegateRequest or DelegateTask doesn't name, a key given twice in one
+// object, or anything after the object, is an error. A field a newer sender
+// adds is then refused by this reader rather than dropped, so it can't be
+// silently stripped from what the sender asked for, and a repeated key can't
+// say one thing to a reader that keeps the first and another to one that
+// keeps the last. The adapter marshals lib.DelegateRequest itself, so
+// everything it sends is a field here, each once.
+func ParseDelegateRequest(data []byte) (DelegateRequest, error) {
+	if err := noRepeatedKeys(data); err != nil {
+		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
+	}
+	var r DelegateRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
+	}
+	// More reports false before a stray } or ], so the end is asked for
+	// outright: only white space may follow the object.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return DelegateRequest{}, errors.New("delegate: trailing data after the request")
+	}
+	return r, nil
+}
+
+// noRepeatedKeys reports a key that appears twice in one JSON object of
+// data, at any depth. A struct's keys (the request's and each task entry's)
+// are compared as encoding/json matches them to fields, case folded, so
+// "text" and "Text" are one key; a parameters map's are compared exactly,
+// as it decodes them. It walks the tokens only; anything that isn't JSON is
+// left for the decoder to refuse.
+func noRepeatedKeys(data []byte) error {
+	type frame struct {
+		keys    map[string]bool // nil for an array
+		fold    bool            // keys name struct fields
+		wantKey bool
+		lastKey string
+	}
+	var stack []*frame
+	// value marks a value read in the innermost object, whose next string
+	// is a key again.
+	value := func() {
+		if n := len(stack); n > 0 && stack[n-1].keys != nil {
+			stack[n-1].wantKey = true
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				// Only the parameters map decodes to a map; every other
+				// object the request may hold decodes to a struct.
+				fold := true
+				if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].lastKey == foldKey("parameters") {
+					fold = false
+				}
+				value()
+				stack = append(stack, &frame{keys: map[string]bool{}, fold: fold, wantKey: true})
+			case '[':
+				value()
+				stack = append(stack, &frame{})
+			default:
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) == 0 {
+					return nil
+				}
+			}
+		case string:
+			if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].wantKey {
+				f := stack[n-1]
+				key := t
+				if f.fold {
+					key = foldKey(t)
+				}
+				if f.keys[key] {
+					return fmt.Errorf("key %q appears twice in one object", t)
+				}
+				f.keys[key] = true
+				f.lastKey = foldKey(t)
+				f.wantKey = false
+				continue
+			}
+			value()
+		default:
+			value()
+		}
+	}
+}
+
+// foldKey maps each rune of key to the least rune of its simple case
+// folding orbit, as encoding/json's own fold of a field name does, so two
+// keys it matches to one field (the long s and the Kelvin sign included)
+// map to one string. TestTheRepeatedKeyFoldMatchesTheDecoders holds the two
+// together.
+func foldKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < least {
+				least = f
+			}
+		}
+		return least
+	}, key)
+}
+
 // IsBatch reports a request that carries a tasks list (possibly empty, which
 // ValidateDelegateRequest refuses).
 func (r DelegateRequest) IsBatch() bool {
@@ -239,17 +368,19 @@ func (r DelegateRequest) Entries() []DelegateTask {
 	if r.IsBatch() {
 		return r.Tasks
 	}
-	return []DelegateTask{{Addressee: r.Addressee, Text: r.Text, Parameters: r.Parameters}}
+	return []DelegateTask{{Addressee: r.Addressee, Text: r.Text, Script: r.Script, Parameters: r.Parameters}}
 }
 
 // ValidateDelegateRequest holds a request to its shape: the single fields or a
 // batch, never both; a batch neither empty nor past DelegateBatchMax; and each
-// entry's text present and within DelegateTextCap. The addressee and the
-// parameters are checked by each side's own rules per entry (the adapter's
-// validateDelegate, the gateway's route and allowlists).
+// entry either a model child's, its text present and within DelegateTextCap,
+// or a script child's, its script a name ValidateChildScript takes and its
+// text empty. The addressee and the parameters are checked by each side's own
+// rules per entry (the adapter's validateDelegate, the gateway's route and
+// allowlists), and a script by the gateway against the child's card.
 func ValidateDelegateRequest(r DelegateRequest) error {
 	if r.IsBatch() {
-		if r.Addressee != "" || r.Text != "" || len(r.Parameters) > 0 {
+		if r.Addressee != "" || r.Text != "" || r.Script != "" || len(r.Parameters) > 0 {
 			return errors.New("delegate: send either addressee and text, or tasks, not both")
 		}
 		if len(r.Tasks) == 0 {
@@ -259,16 +390,29 @@ func ValidateDelegateRequest(r DelegateRequest) error {
 			return fmt.Errorf("delegate: %d tasks, at most %d in one request", len(r.Tasks), DelegateBatchMax)
 		}
 		for i, e := range r.Tasks {
-			if err := validateDelegateText(e.Text); err != nil {
+			if err := validateDelegateEntry(e.Text, e.Script); err != nil {
 				return fmt.Errorf("delegate: task %d: %w", i+1, err)
 			}
 		}
 		return nil
 	}
-	if err := validateDelegateText(r.Text); err != nil {
+	if err := validateDelegateEntry(r.Text, r.Script); err != nil {
 		return fmt.Errorf("delegate: %w", err)
 	}
 	return nil
+}
+
+// validateDelegateEntry is one child's text or script: a script child takes
+// no text at all, so a stray one never becomes a prompt anywhere, and a model
+// child takes validateDelegateText's.
+func validateDelegateEntry(text, script string) error {
+	if script == "" {
+		return validateDelegateText(text)
+	}
+	if text != "" {
+		return errors.New("a script task takes no text")
+	}
+	return ValidateChildScript(script)
 }
 
 func validateDelegateText(text string) error {
@@ -441,11 +585,22 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // RoundsMax is how many delegate requests this turn's task may make (the
 // gateway's A2A_DELEGATION_ROUNDS_MAX), at most DelegateRoundsCeiling. Absent
 // means one, which is all a gateway built before rounds takes (Rounds).
+//
+// ScriptChildren says the gateway takes a script child (DelegateRequest.Script)
+// from this task: set only on a script run's task, the one parent a script
+// child may come from. A target then lists the scripts its card names
+// (DelegateTarget.Scripts), and a scriptsOnly profile is listed, marked
+// ScriptsOnly, for its scripts alone. A sender names a script only for a
+// target listed with it. The list grants nothing: the gateway checks a script
+// child against the child's card when the delegation arrives. Absent, as
+// every other task's part and a gateway built before script children send
+// it, means none.
 type DelegateTargets struct {
-	Targets   []DelegateTarget `json:"targets"`
-	Truncated bool             `json:"truncated,omitempty"`
-	WidthMax  int              `json:"widthMax,omitempty"`
-	RoundsMax int              `json:"roundsMax,omitempty"`
+	Targets        []DelegateTarget `json:"targets"`
+	Truncated      bool             `json:"truncated,omitempty"`
+	WidthMax       int              `json:"widthMax,omitempty"`
+	RoundsMax      int              `json:"roundsMax,omitempty"`
+	ScriptChildren bool             `json:"scriptChildren,omitempty"`
 }
 
 // DelegateRoundsCeiling bounds a task's delegation rounds: the most
@@ -478,22 +633,29 @@ func (t DelegateTargets) Width() int {
 
 // DelegateTarget is one agent a session may delegate to: its addressee, its
 // card's routing blurb, and the parameters its card declares (a pinned
-// profile's cluster, say), which a delegation may pass.
+// profile's cluster, say), which a delegation may pass. Scripts and
+// ScriptsOnly ride only a part that says ScriptChildren: the scripts a script
+// child to it may name, and that it takes a script child alone.
 type DelegateTarget struct {
 	Name        string             `json:"name"`
 	Description string             `json:"description,omitempty"`
 	Parameters  []ProfileParameter `json:"parameters,omitempty"`
+	Scripts     []string           `json:"scripts,omitempty"`
+	ScriptsOnly bool               `json:"scriptsOnly,omitempty"`
 }
 
 // The bounds a delegateTargets part is held to. A name is a subject token (an
 // addressee); a description is one line of at most DelegateTargetDescriptionMax
 // bytes, cut by the gateway (DelegateTargetDescription); a parameter is named
-// by TaskParameterNameRE, at most TaskParametersMax a target. The encoded part
-// is at most DelegateTargetsMaxBytes, so the session pod can hand it to its
-// tool server in one environment variable.
+// by TaskParameterNameRE, at most TaskParametersMax a target; a script is a
+// name ValidateChildScript takes, at most DelegateTargetScriptsMax a target
+// (spec.scripts's own bound), none twice. The encoded part is at most
+// DelegateTargetsMaxBytes, so the session pod can hand it to its tool server
+// in one environment variable.
 const (
 	DelegateTargetsMax           = 32
 	DelegateTargetDescriptionMax = 200
+	DelegateTargetScriptsMax     = 16
 	DelegateTargetsMaxBytes      = 16 * 1024
 )
 
@@ -547,9 +709,39 @@ func validateDelegateTargets(t DelegateTargets) error {
 				return fmt.Errorf("delegate target %s: parameter %q is not a lower-case identifier", d.Name, p.Name)
 			}
 		}
+		if err := validateTargetScripts(t.ScriptChildren, d); err != nil {
+			return err
+		}
 	}
 	if raw, err := json.Marshal(t); err != nil || len(raw) > DelegateTargetsMaxBytes {
 		return fmt.Errorf("delegate targets: encoded past %d bytes", DelegateTargetsMaxBytes)
+	}
+	return nil
+}
+
+// validateTargetScripts holds a target's scripts to the part's bounds: only
+// on a part that says ScriptChildren, a scriptsOnly target with a script to
+// offer, each a child script's name, at most DelegateTargetScriptsMax, none
+// twice.
+func validateTargetScripts(scriptChildren bool, d DelegateTarget) error {
+	if !scriptChildren && (len(d.Scripts) > 0 || d.ScriptsOnly) {
+		return fmt.Errorf("delegate target %s: scripts on a part that takes no script children", d.Name)
+	}
+	if d.ScriptsOnly && len(d.Scripts) == 0 {
+		return fmt.Errorf("delegate target %s: scripts only, and no script listed", d.Name)
+	}
+	if len(d.Scripts) > DelegateTargetScriptsMax {
+		return fmt.Errorf("delegate target %s: %d scripts, at most %d", d.Name, len(d.Scripts), DelegateTargetScriptsMax)
+	}
+	seen := map[string]bool{}
+	for _, sc := range d.Scripts {
+		if err := ValidateChildScript(sc); err != nil {
+			return fmt.Errorf("delegate target %s: %w", d.Name, err)
+		}
+		if seen[sc] {
+			return fmt.Errorf("delegate target %s: script %q listed twice", d.Name, sc)
+		}
+		seen[sc] = true
 	}
 	return nil
 }
@@ -1187,6 +1379,59 @@ func SteerNoticeOf(parts []Part) (SteerNotice, bool) {
 	return SteerNotice{}, false
 }
 
+// ChildWait is the childWait data part beside a working status's text: the
+// executor's word that the task is waiting open on its delegated tasks, and
+// how many are still out (#7904). A gateway that knows it doesn't post the
+// note: the delegated child's status line shows the wait. A reader that does
+// not sees the text part beside it.
+//
+// Closed is the executor's word that the task has stopped waiting: its
+// delegated tasks' results were delivered, or its deadline reserve delivered
+// without some, so a later child result is one it drops. Round is the
+// delegation round that wait was on (omitted for round one, as
+// ChildResult.Round is). A closed part goes on a status with no text, so a
+// reader that doesn't know it has nothing to post.
+type ChildWait struct {
+	Outstanding int  `json:"outstanding"`
+	Closed      bool `json:"closed,omitempty"`
+	Round       int  `json:"round,omitempty"`
+}
+
+const childWaitKey = "childWait"
+
+// ChildWaitPart is w as the data part a status message carries.
+func ChildWaitPart(w ChildWait) (Part, error) {
+	data, err := json.Marshal(map[string]ChildWait{childWaitKey: w})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// ChildWaitOf finds the child-wait part among parts. A data part that is not
+// one, or one that is neither closed nor has a task outstanding, is skipped.
+func ChildWaitOf(parts []Part) (ChildWait, bool) {
+	for _, p := range parts {
+		if p.Kind != "data" || len(p.Data) == 0 {
+			continue
+		}
+		var wrap map[string]json.RawMessage
+		if json.Unmarshal(p.Data, &wrap) != nil {
+			continue
+		}
+		raw, ok := wrap[childWaitKey]
+		if !ok {
+			continue
+		}
+		var w ChildWait
+		if json.Unmarshal(raw, &w) != nil || (w.Outstanding < 1 && !w.Closed) || w.Round < 0 {
+			continue
+		}
+		return w, true
+	}
+	return ChildWait{}, false
+}
+
 // CardStop is the cardStop data part: the gateway's request that the
 // executor stop the kanban cards a conversation's turns filed (#3263), and
 // the executor's answer. It rides a task of its own, so the request is
@@ -1413,8 +1658,9 @@ type AgentCard struct {
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
 	// ScriptsOnly says the profile runs script-run tasks alone (AgentProfile
 	// spec.scriptsOnly, #5622): the gateway refuses it any other submission,
-	// a chat turn, a delegation or a schedule run with a prompt, and leaves
-	// it off a delegating task's target list. A card from an operator that
+	// a chat turn, a model child or a schedule run with a prompt, and leaves
+	// it off a delegating task's target list but a script run's, which may
+	// hand it a script child (#8282). A card from an operator that
 	// predates the field doesn't say so, and the dispatcher's own refusal
 	// (DispatchProfile.ScriptsOnly) is the second check.
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
@@ -1425,6 +1671,13 @@ type AgentCard struct {
 	// profile's own list. A card from an operator that predates the field
 	// names none, so such a check refuses every script.
 	Scripts []string `json:"scripts,omitempty"`
+	// Concurrency is the most of the profile's tasks of one kind, top-level
+	// or delegated, that run at once (AgentProfile spec.concurrency, #8830).
+	// The gateway reads it to tell a requester, at submit, that the profile
+	// already has that many of the new task's kind, so the task is queued. A
+	// card from an operator that predates the field has none (0), and no such
+	// notice is shown.
+	Concurrency int `json:"concurrency,omitempty"`
 }
 
 // ClusterRef names one GKE cluster.

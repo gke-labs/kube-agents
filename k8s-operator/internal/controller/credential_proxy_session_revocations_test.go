@@ -79,10 +79,11 @@ func publishReaches(allow, deny []string) bool {
 	return matches(allow) && !matches(deny)
 }
 
-// The revocation principal's grants, exactly: one subscription, the turn-end
-// subject, and a publish allow held off whole by a deny of `>`, on the
-// broker's own ServiceAccount, through the callout, in the gateway's account.
-func TestTheSessionRevocationsPrincipalSubscribesToTurnEndsAlone(t *testing.T) {
+// The broker identity's grants, exactly (cron epic #4685, piece 4 widened
+// them): it subscribes to the turn-end subject and the schedule answers, and
+// publishes the schedule asks and its own inbox, nothing else, on the broker's own
+// ServiceAccount, through the callout, in the gateway's account.
+func TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone(t *testing.T) {
 	agent := identityTestAgent()
 	var found []a2aIdentity
 	for _, id := range a2aIdentities(agent) {
@@ -95,12 +96,12 @@ func TestTheSessionRevocationsPrincipalSubscribesToTurnEndsAlone(t *testing.T) {
 	}
 	id := found[0]
 	switch {
-	case !slices.Equal(id.subscribe, []string{a2aSessionTurnEndSubject}):
-		t.Errorf("subscribe %q, want only %q", id.subscribe, a2aSessionTurnEndSubject)
-	case !slices.Equal(id.publish, []string{"_INBOX.session-revocations.>"}):
-		t.Errorf("publish %q, want only its own inbox, denied below", id.publish)
-	case !slices.Equal(id.denyPublish, []string{">"}):
-		t.Errorf("publish deny %q, want [>]: it publishes nothing", id.denyPublish)
+	case !slices.Equal(id.subscribe, []string{a2aSessionTurnEndSubject, "credential.schedule.reply.>"}):
+		t.Errorf("subscribe %q, want only %q and the schedule answers", id.subscribe, a2aSessionTurnEndSubject)
+	case !slices.Equal(id.publish, []string{"credential.schedule.ask.*", "_INBOX.session-revocations.>"}):
+		t.Errorf("publish %q, want only the schedule asks and its own inbox", id.publish)
+	case len(id.denyPublish) != 0:
+		t.Errorf("publish deny %q, want none: the allow is the whole surface", id.denyPublish)
 	case len(id.denySubscribe) != 0 || id.narrowing != "" || id.credsKey != "":
 		t.Errorf("deny-subscribe %q narrowing %q creds %q, want none", id.denySubscribe, id.narrowing, id.credsKey)
 	case id.auth != a2aAuthCallout || id.account != a2aAccountControl:

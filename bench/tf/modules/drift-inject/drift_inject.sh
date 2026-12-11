@@ -22,8 +22,8 @@
 
 # The scaffolding a gitops-drift fixture needs around its own plant -- for the
 # stacks that hand the record straight to the Session KV daemon:
-# gitops-drift, gitops-drift-deleted-policy, gitops-drift-load-bearing and
-# gitops-drift-unmanaged-object.
+# gitops-drift, gitops-drift-deleted-policy, gitops-drift-load-bearing,
+# gitops-drift-unmanaged-object and gitops-drift-client-side.
 #
 # gitops-drift-noise is NOT one of them. It publishes to Pub/Sub and drives the
 # real detector, so only step 0 is common ground, and it still carries its own

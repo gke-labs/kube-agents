@@ -143,6 +143,18 @@ DEFAULT_REDACTOR_PATH = "/app/scrubbers/redactor.py"
 DEFAULT_TRANSCRIPT_RULES_PATH = "/app/scrubbers/worker_transcript.py"
 UNSET = ""
 ROLE_KEY = "role"
+# The fields of an earlier assistant message the answer-slot path may serve
+# past while they carry anything: its role and its tool calls, which the slot
+# key keeps by name (and arguments outside normalizer.READ_ONLY_TOOLS). Any
+# other field (content, reasoning_content, thinking_blocks, ...) is wording the
+# slot key blanks, so it must be blank (silent_answer). Fields the normalizer
+# treats as opaque ids (normalizer.OPAQUE_KEY_RE: a thought signature) are not
+# wording either. In a content part, `type` names the part and is not wording.
+SLOT_KEPT_FIELDS = frozenset({ROLE_KEY, normalizer.TOOL_CALLS_KEY})
+PART_TYPE_KEY = "type"
+# How the request store's scrubber writes an empty null, list or object field
+# as a string; the messages/ fallback (recorded_history_silent) reads them as blank.
+SCRUBBED_EMPTY_STRINGS = frozenset({"null", "[]", "{}"})
 # A segment is closed after this long open, so a collector copying closed
 # segments is never more than this far behind the proxy.
 DEFAULT_LOG_SEGMENT_SECONDS = 60.0
@@ -167,6 +179,13 @@ EVAL_RUN_HEADER = "x-kube-agents-eval-run"
 EVAL_AGENT_HEADER = "x-kube-agents-eval-agent"
 EVAL_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]{1,6}")
 EVAL_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63};[a-z]{1,16}")
+# The eval run tag's segments: the case id is the middle one.
+EVAL_RUN_SEPARATOR = "/"
+EVAL_RUN_CASE_SEGMENT = 1
+# REPLAY_SERVE_CASES: comma-separated case ids, each the shape the bench names
+# a case (scripts/eval_dashboard/collect.py holds the same pattern).
+SERVE_CASES_SEPARATOR = ","
+CASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 
 # Request headers not forwarded: hop-by-hop ones, Accept-Encoding so the
 # upstream answers uncompressed and the usage block can be read, and the eval
@@ -239,6 +258,9 @@ class Config:
     cache_dir: str = DEFAULT_CACHE_DIR
     # Replay mode refuses to start unless this is set (REPLAY_ALLOW_SERVE=yes).
     allow_serve: bool = False
+    # Replay mode serves only requests whose eval run tag names one of these
+    # cases (REPLAY_SERVE_CASES); empty serves every request.
+    serve_cases: Tuple[str, ...] = ()
     # Where each line is also written, in closed segments (spool.py); unset
     # writes stdout only.
     log_dir: str = UNSET
@@ -265,6 +287,8 @@ class Config:
             mode=env.get("REPLAY_MODE", F.MODE_SHADOW),
             cache_dir=env.get("REPLAY_CACHE_DIR", DEFAULT_CACHE_DIR),
             allow_serve=env.get("REPLAY_ALLOW_SERVE", UNSET) == ALLOW_SERVE_VALUE,
+            serve_cases=tuple(case.strip() for case in env.get("REPLAY_SERVE_CASES", UNSET).split(SERVE_CASES_SEPARATOR)
+                              if case.strip()),
             log_dir=env.get("REPLAY_LOG_DIR", UNSET),
             log_segment_seconds=float(env.get("REPLAY_LOG_SEGMENT_SECONDS", DEFAULT_LOG_SEGMENT_SECONDS)),
             data_max_bytes=int(env.get("REPLAY_DATA_MAX_BYTES", DEFAULT_DATA_MAX_BYTES)),
@@ -594,6 +618,52 @@ def refusal(via: str, guard: str) -> Dict[str, Any]:
     return {F.REFUSED_VIA: via, F.REFUSED_GUARD: guard}
 
 
+def blank(value: Any) -> bool:
+    """Whether `value` carries no wording: None, a whitespace-only string, or containers of blanks.
+
+    A dict's `type` (a content part's kind) and opaque fields (a signature)
+    are skipped; any other value, a number included, counts as wording.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, list):
+        return all(blank(item) for item in value)
+    if isinstance(value, dict):
+        return all(blank(v) for k, v in value.items()
+                   if k != PART_TYPE_KEY and not normalizer.OPAQUE_KEY_RE.search(str(k)))
+    return False
+
+
+def silent_answer(message: Any) -> bool:
+    """Whether an assistant message holds nothing the slot key blanks: no text, no thinking or reasoning.
+
+    Its tool calls (ids, thought signatures in them included) are what the
+    slot key keeps; every other field must be blank (SLOT_KEPT_FIELDS).
+    """
+    return isinstance(message, dict) and all(
+        blank(value) for key, value in message.items()
+        if key not in SLOT_KEPT_FIELDS and not normalizer.OPAQUE_KEY_RE.search(str(key)))
+
+
+def answers_silent(messages: List[Any]) -> bool:
+    """Whether every assistant message among raw `messages` is silent (silent_answer)."""
+    return all(silent_answer(m) for m in messages
+               if isinstance(m, dict) and m.get(ROLE_KEY) == normalizer.ASSISTANT_ROLE)
+
+
+def scrubbed_blanks_restored(value: Any) -> Any:
+    """`value` from a scrubbed message, with SCRUBBED_EMPTY_STRINGS read back as None."""
+    if isinstance(value, str):
+        return None if value in SCRUBBED_EMPTY_STRINGS else value
+    if isinstance(value, list):
+        return [scrubbed_blanks_restored(item) for item in value]
+    if isinstance(value, dict):
+        return {k: scrubbed_blanks_restored(v) for k, v in value.items()}
+    return value
+
+
 # A request normalized as of when it arrived, and its exact fingerprint.
 Keyed = Tuple[normalizer.NormalizedRequest, str]
 # A servable replay hit: the restored answer, its saved entry, the fingerprint
@@ -653,6 +723,10 @@ class ShadowProxy:
                 "replay mode serves saved answers instead of calling the model; "
                 f"it starts only with REPLAY_ALLOW_SERVE={ALLOW_SERVE_VALUE}"
             )
+        bad_cases = [case for case in config.serve_cases if not CASE_ID_RE.fullmatch(case)]
+        if bad_cases:
+            raise ValueError(f"REPLAY_SERVE_CASES holds what is not a case id: {', '.join(map(repr, bad_cases))}")
+        self.serve_cases = frozenset(config.serve_cases)
         self.config = config
         self.cache = replay_cache.AnswerCache(config.cache_dir) if config.mode != F.MODE_SHADOW else None
         # Replay reads a cache another job recorded; its index is built at start,
@@ -728,7 +802,8 @@ class ShadowProxy:
         the answers left (seeded_order), so a request is served whichever of
         them its guards allow and goes live only when they refuse every one.
         `keyed` is the request's normalization and fingerprint (keyed()), when
-        the caller has them already.
+        the caller has them already. A request whose case serves_case() refuses
+        is a miss on every path, before the cache is read.
         """
         messages = body.get(request_store.MESSAGES_KEY)
         messages = messages if isinstance(messages, list) else []
@@ -736,16 +811,24 @@ class ShadowProxy:
         # slots can normalize this one's prefixes as of when they arrived.
         digests, _ = self.diagnosis.first_seen_with_digests(messages, received)
         prefix_seen = self.prefix_first_seen(body, digests, received)
+        if not self.serves_case(eval_run):
+            return None, None
         normalized, fingerprint = keyed or self.keyed(body, received)
         via = F.VIA_EXACT
         saved = self.cache.answers(fingerprint)
         if not saved:
-            # The same conversation recorded after the same actions worded
-            # differently: every answer here must be one a recording stored.
+            # The same conversation recorded after a kanban_show called with
+            # other arguments: every answer here must be one a recording stored.
             slot_key, slots = normalizer.answer_slots(normalized, self.key_context)
             recorded = self.cache.load_slot(slot_key) if slots else None
             if recorded is None:
                 return None, None
+            # Slots bridge only kanban_show's arguments: an earlier answer's
+            # words or thinking, which the key also blanks, may differ from the
+            # recording's, and the saved answer followed the recording's. This
+            # request's side here; the recording's per answer (_servable).
+            if not answers_silent(messages):
+                return None, refusal(F.VIA_ANSWER_SLOTS, F.GUARD_ANSWER_HAS_TEXT)
             fingerprint, via, saved = recorded, F.VIA_ANSWER_SLOTS, self.cache.answers(recorded)
             if any(entry is not None for _, entry in saved) and not self.answers_recorded(
                     body, messages, digests, prefix_seen, received):
@@ -766,6 +849,19 @@ class ShadowProxy:
         if len(saved) > 1:
             refused[F.REFUSED_ALTERNATES] = len(saved)
         return None, refused
+
+    def serves_case(self, eval_run: Optional[str]) -> bool:
+        """Whether replay may serve a request tagged `eval_run`.
+
+        Always, when REPLAY_SERVE_CASES is empty. Otherwise only when the tag
+        is well formed and its case segment is listed; an untagged request
+        (Hermes' auxiliary calls, a night with tags off) goes live.
+        """
+        if not self.serve_cases:
+            return True
+        if not eval_run or not EVAL_RUN_RE.fullmatch(eval_run):
+            return False
+        return eval_run.split(EVAL_RUN_SEPARATOR)[EVAL_RUN_CASE_SEGMENT] in self.serve_cases
 
     def seed(self, fingerprint: str, eval_run: Optional[str]) -> Tuple[str, str]:
         """(SEED_* source, seed) for a lookup of `fingerprint`'s answers.
@@ -810,6 +906,13 @@ class ShadowProxy:
         if name != replay_cache.LEGACY_ANSWER and entry.get(replay_cache.ENTRY_FINGERPRINT) != fingerprint:
             return None, F.GUARD_UNREADABLE_ENTRY
         if via == F.VIA_ANSWER_SLOTS:
+            # The recording's side of the slot rule lookup checks for this
+            # request: its earlier answers, at the same positions, silent too.
+            silent = self.recorded_history_silent(entry, normalized)
+            if silent is None:
+                return None, F.GUARD_RECORDED_HISTORY_UNKNOWN
+            if not silent:
+                return None, F.GUARD_ANSWER_HAS_TEXT
             named = set(normalizer.PLACEHOLDER_RE.findall(json.dumps(entry[replay_cache.ENTRY_ANSWER], ensure_ascii=False)))
             # A timestamp's positions only ever count non-assistant messages.
             named = {t for t in named if normalizer.token_class(t) != normalizer.TIME_LITERAL_CLASS}
@@ -824,6 +927,38 @@ class ShadowProxy:
         if any(normalized.mapping.answer_names_dropped_file(t) for t in replay_cache.answer_texts(answer)):
             return None, F.GUARD_NAMES_DROPPED_FILE
         return answer, None
+
+    def recorded_history_silent(
+        self, entry: Dict[str, Any], normalized: normalizer.NormalizedRequest,
+    ) -> Optional[bool]:
+        """Whether the request `entry` answered held only silent answers where this request holds answers.
+
+        Record mode notes it in the entry from the raw request
+        (replay_cache.ENTRY_EARLIER_ANSWERS_SILENT). An entry recorded before
+        that has it read from the scrubbed messages record mode saved by the
+        entry's diag_message_hashes (save_message): None when any of them is
+        not in the cache or cannot be read, which refuses the slot as unknown.
+        """
+        noted = entry.get(replay_cache.ENTRY_EARLIER_ANSWERS_SILENT)
+        if isinstance(noted, bool):
+            return noted
+        hashes = entry.get(replay_cache.ENTRY_DIAG_MESSAGE_HASHES)
+        roles = normalized.roles()
+        if not isinstance(hashes, list) or len(hashes) != len(roles):
+            return None
+        for message_hash, role in zip(hashes, roles):
+            if role != normalizer.ASSISTANT_ROLE:
+                continue
+            text = self.cache.load_message(message_hash) if isinstance(message_hash, str) else None
+            try:
+                message = json.loads(text) if text is not None else None
+            except ValueError:
+                message = None
+            if not isinstance(message, dict):
+                return None
+            if not silent_answer(scrubbed_blanks_restored(message)):
+                return False
+        return True
 
     @staticmethod
     def settings_chain(body: Dict[str, Any]) -> str:
@@ -1077,13 +1212,17 @@ class ShadowProxy:
             replay_cache.ENTRY_RECORDED_BY: entry[F.JOB],
             replay_cache.ENTRY_RECORDED_AT: received,
             replay_cache.ENTRY_NORMALIZER_VERSION: self.key_context.normalizer_version,
+            # Whether a slot may serve this answer past this request's earlier
+            # answers (recorded_history_silent); never part of any key.
+            replay_cache.ENTRY_EARLIER_ANSWERS_SILENT: answers_silent(raw_messages),
         })
         self.cache.add_variant(*variant)
         slot_key, slots = normalizer.answer_slots(normalized, self.key_context)
         if slots:
             self.cache.save_slot(slot_key, entry[F.FINGERPRINT])
         # Each distinct message once, normalized and scrubbed, for a later miss's
-        # snippet. Most are already saved (every request repeats its history), so
+        # snippet, and for a slot's check that an entry recorded before
+        # ENTRY_EARLIER_ANSWERS_SILENT had silent earlier answers. Most are already saved (every request repeats its history), so
         # only the new ones are scrubbed, against the whole request's secret reads.
         missing = [(h, w) for h, w in zip(entry[F.DIAG_MESSAGE_HASHES], diag_walked) if not self.cache.has_message(h)]
         secret_reads = self._secret_reads(raw_messages, diag_walked) if missing else None
@@ -1204,6 +1343,7 @@ class ShadowProxy:
             F.LOG_FILE_ERROR: self.segments_error,
             F.LOG_SEGMENTS_RECOVERED: self.segments.recovered if self.segments is not None else 0,
             F.DATA_MAX_BYTES: self.config.data_max_bytes,
+            F.SERVE_CASES: sorted(self.serve_cases),
         }
 
     def analyze(
@@ -1308,7 +1448,10 @@ class ShadowProxy:
                 entry[F.STORED_ANSWER_HASH] = replay_cache.stored_hash(stored, upstream.get("finish_reason"))
             entry[F.RECORDED] = self.record(entry, upstream, normalized, stored, raw_messages, diag_walked, received)
         if self.config.mode == F.MODE_REPLAY and served is None:
-            entry[F.MISS] = self.miss_block(entry, raw_messages, diag_walked, upstream.get("refused"))
+            if self.serves_case(upstream.get(F.EVAL_RUN)):
+                entry[F.MISS] = self.miss_block(entry, raw_messages, diag_walked, upstream.get("refused"))
+            else:
+                entry[F.MISS] = {F.MISS_ROLE: F.MISS_ROLE_CASE_NOT_SERVED}
         entry[F.ANSWER_HASH] = answer_hash(upstream["message"], normalized.mapping)
         skipped = self.store.store(request_id, fingerprint, body)
         entry[F.STORED] = skipped is None

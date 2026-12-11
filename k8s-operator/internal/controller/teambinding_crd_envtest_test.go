@@ -3,14 +3,19 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -20,6 +25,15 @@ const (
 	// teamBindingRefusedNamespaceMessage is the message of the CRD rule that
 	// refuses the default namespace and the three kube- system namespaces.
 	teamBindingRefusedNamespaceMessage = "a binding can't list the default, kube-system, kube-public or kube-node-lease namespace"
+	teamBindingCRDFile                 = "kubeagents.x-k8s.io_teambindings.yaml"
+	teamBindingCRDName                 = "teambindings.kubeagents.x-k8s.io"
+	// teamBindingMemberUserWords must be in a refusal of the pattern of the
+	// user of a member.
+	teamBindingMemberUserWords = "should match"
+	// The pattern of the user of a member in this release's CRD, and the
+	// pattern that the field had before it.
+	teamBindingMemberUserPattern        = `^[^,=\s\v\x85\p{Z}]+$`
+	teamBindingMemberUserEarlierPattern = `^[^,=\s]+$`
 )
 
 // validTeamBinding is a binding the CRD accepts: one member, and one cluster
@@ -85,6 +99,7 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		{"8 clusters", func(b *agentv1alpha1.TeamBinding) { b.Spec.Clusters = teamBindingClusters(8) }},
 		{"32 namespaces", func(b *agentv1alpha1.TeamBinding) { b.Spec.Clusters[0].Namespaces = teamBindingNamespaces(32) }},
 		{"a user of 128 characters", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = strings.Repeat("u", 128) }},
+		{"a user with a letter that is not ASCII", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "zo\u00eb@example.com" }},
 		{"one member on each backend of the list", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Members = nil
 			for _, backend := range []string{"gchat", "slack", "discord", "a2a-google", "a2a-entra"} {
@@ -152,6 +167,26 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		{"a user with a tab", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\tben" },
 			"spec.members[0].user", "should match"},
 		{"a user with a newline", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\nben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a carriage return", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\rben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a form feed", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\fben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a vertical tab", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\vben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a next line character", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u0085ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a no-break space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u00a0ben" },
+			"spec.members[0].user", "should match"},
+		{"a user that is one no-break space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "\u00a0" },
+			"spec.members[0].user", "should match"},
+		{"a user with an em space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2003ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a line separator", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2028ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a paragraph separator", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2029ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with an ideographic space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u3000ben" },
 			"spec.members[0].user", "should match"},
 		{"one person two times", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Members = []agentv1alpha1.TeamBindingMember{{Backend: "slack", User: "ana"}, {Backend: "slack", User: "ana"}}
@@ -377,4 +412,141 @@ func validTeamBindingClustersJSON() []any {
 		"cluster":    map[string]any{"projectId": "team-project", "location": "us-central1", "clusterName": "prod-cluster"},
 		"namespaces": []any{"payments"},
 	}}
+}
+
+// refusedByTheTeamBindingMemberUserPattern says if err is the API server's
+// refusal of the user of a member for its pattern.
+func refusedByTheTeamBindingMemberUserPattern(err error) bool {
+	return apierrors.IsInvalid(err) && strings.Contains(err.Error(), ".user") && strings.Contains(err.Error(), teamBindingMemberUserWords)
+}
+
+// teamBindingCRDWithTheEarlierUserPattern is this release's TeamBinding CRD
+// with the pattern of the user of a member swapped for the earlier one, so a
+// test can create what an install of an earlier release can hold, then move
+// the CRD to this release's under it.
+func teamBindingCRDWithTheEarlierUserPattern(t *testing.T) (earlier []byte, full map[string]any) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(envtestCRDDir, teamBindingCRDFile))
+	if err != nil {
+		t.Fatalf("reading the CRD: %v", err)
+	}
+	if err := yaml.Unmarshal(raw, &full); err != nil {
+		t.Fatalf("parsing the CRD: %v", err)
+	}
+	line := "pattern: " + teamBindingMemberUserPattern + "\n"
+	if got := strings.Count(string(raw), line); got != 1 {
+		t.Fatalf("the CRD file has the pattern of the user of a member %d times, want 1; the fixture would not be an upgrade", got)
+	}
+	return []byte(strings.Replace(string(raw), line, "pattern: "+teamBindingMemberUserEarlierPattern+"\n", 1)), full
+}
+
+// A TeamBinding that holds a member under the earlier pattern stays writable
+// after the CRD moves to this release's pattern: the API server does not
+// check a stored member that an update leaves as it is. The pattern holds for
+// each new member: a new TeamBinding with such a user is refused, and so is
+// an update that adds such a member.
+func TestAStoredTeamBindingMemberStaysWritableAfterTheCRDGetsTheUserPattern(t *testing.T) {
+	earlier, full := teamBindingCRDWithTheEarlierUserPattern(t)
+	crdDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(crdDir, teamBindingCRDFile), earlier, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, scheme := startEnvtestConfigWithCRDs(t, crdDir)
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const ns = "teambinding-crd-upgrade"
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	binding := func(name, user string) *agentv1alpha1.TeamBinding {
+		b := validTeamBinding(name)
+		b.Namespace = ns
+		b.Spec.Members[0].User = user
+		return b
+	}
+	// A user id with a no-break space after it, as a paste can leave it.
+	const stored = "U0ABC123\u00a0"
+	if err := c.Create(ctx, binding("stored", stored)); err != nil {
+		t.Fatalf("creating the TeamBinding under the earlier CRD: %v", err)
+	}
+
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+	if err := c.Get(ctx, client.ObjectKey{Name: teamBindingCRDName}, live); err != nil {
+		t.Fatalf("reading the served CRD: %v", err)
+	}
+	live.Object["spec"] = full["spec"]
+	if err := c.Update(ctx, live); err != nil {
+		t.Fatalf("moving the CRD to this release's: %v", err)
+	}
+
+	// The pattern is in force once a new TeamBinding with such a user is
+	// refused. Until the server takes the new CRD such a create is still
+	// admitted, so each try has its own name and an admitted one is deleted.
+	deadline := time.Now().Add(crdSettleTimeout)
+	for i := 0; ; i++ {
+		probe := binding(fmt.Sprintf("new-%03d", i), stored)
+		err := c.Create(ctx, probe)
+		if refusedByTheTeamBindingMemberUserPattern(err) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("a new TeamBinding with such a user: %v", err)
+		}
+		if err := c.Delete(ctx, probe); err != nil {
+			t.Fatalf("deleting a TeamBinding admitted under the earlier CRD: %v", err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the pattern was not in force after %s", crdSettleTimeout)
+		}
+		time.Sleep(crdSettlePoll)
+	}
+
+	get := func() *agentv1alpha1.TeamBinding {
+		t.Helper()
+		var b agentv1alpha1.TeamBinding
+		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "stored"}, &b); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		return &b
+	}
+
+	b := get()
+	b.Spec.Clusters[0].Namespaces = append(b.Spec.Clusters[0].Namespaces, "billing")
+	if err := c.Update(ctx, b); err != nil {
+		t.Errorf("an update of another field, with the stored member as it is: %v", err)
+	}
+
+	b = get()
+	b.Finalizers = append(b.Finalizers, "teambinding-member.test/finalizer")
+	if err := c.Update(ctx, b); err != nil {
+		t.Errorf("an update that adds a finalizer: %v", err)
+	}
+
+	b = get()
+	b.Spec.Members = append(b.Spec.Members, agentv1alpha1.TeamBindingMember{Backend: "slack", User: "U0DEF456"})
+	if err := c.Update(ctx, b); err != nil {
+		t.Errorf("an update that adds a member the pattern takes: %v", err)
+	}
+
+	b = get()
+	b.Spec.Members = append(b.Spec.Members, agentv1alpha1.TeamBindingMember{Backend: "slack", User: "U0GHI789\u00a0"})
+	if err := c.Update(ctx, b); !refusedByTheTeamBindingMemberUserPattern(err) {
+		t.Errorf("an update that adds a member with such a user: %v, want the refusal of the pattern", err)
+	}
+
+	b = get()
+	if got := b.Spec.Members[0].User; got != stored {
+		t.Errorf("the stored member's user is %q, want it as it was stored", got)
+	}
+	b.Finalizers = nil
+	if err := c.Update(ctx, b); err != nil {
+		t.Errorf("an update that removes the finalizer: %v", err)
+	}
+	if err := c.Delete(ctx, b); err != nil {
+		t.Errorf("the delete of the TeamBinding: %v", err)
+	}
 }

@@ -42,7 +42,7 @@ import re
 import secrets
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger("hermes.plugin.common.redactor")
 
@@ -103,6 +103,10 @@ EMAIL_MARKER = "[REDACTED_EMAIL]"
 # holds one is left alone rather than masked again, which is what used to turn
 # a blanked `password: [REDACTED_SECRET]` line into `[REDACTED_SECRET]]`.
 REDACTED_MARKER_PREFIX = "[REDACTED_"
+# A value that is nothing but redaction markers is already masked. One that
+# starts with a marker and holds more is not: an earlier pass masked a token
+# at its start (a glued-key head, #9136) and the rest may be a secret.
+ALREADY_MASKED_VALUE_PATTERN = re.compile(r"(?:\[REDACTED_[A-Z0-9_]*\]\s*)+")
 WHOLE_MARKER_PATTERN = re.compile(r"^\[REDACTED_[A-Z0-9_]+\]$")
 #: A marker this module writes, wherever it sits in a text: a mask ``[REDACTED_<NAME>]``
 #: or a pseudonym ``[<name>:<hex>]``. ``apply_rules`` never rewrites one, so a second
@@ -233,16 +237,29 @@ class AuditRedactor:
     )
     GCP_API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z\-_]{35}")
     GCP_OAUTH_TOKEN_PATTERN = re.compile(r"ya29\.[0-9A-Za-z\-_.]{20,}")
-    # A credential key glued to a ya29. token's end (#8714): the token's body
-    # takes the key's letters, so its mask leaves the key/value rule no key.
+    # A credential key glued to an open-ended token's end (#8714, #8828): the
+    # token's body takes the key's letters, so its mask leaves the key/value
+    # rule no key. GLUED_TOKEN_PATTERNS, below, lists those tokens; a JWT is
+    # read the same way (`_glued_token_matches`, #9136).
     # The sign after a token match, as the key/value rule's separator allows
     # it, and the credential name word that ends the match.
     GLUED_KEY_SIGN_PATTERN = re.compile(r"[\"']?[ \t]*[:=]")
     GLUED_KEY_NAME_PATTERN = re.compile(r"(?i)" + CREDENTIAL_NAME_WORDS + r"$")
+    # The rest of a key whose first part a token's body took, up to the sign:
+    # a `ghp_`, `sk-` or `xoxb-` body stops at `_` or `-`, so in
+    # `sk-<body>api_key=v` the match ends at `api` and `_key` is left. Bounded,
+    # so reading it after every match stays linear.
+    GLUED_KEY_TAIL_PATTERN = re.compile(r"[A-Za-z0-9_\-]{0,64}")
     # `basic` as well as `bearer`, and the base64 alphabet in the value: a
     # `Authorization: Basic <b64>` header is a credential in exactly the way a
     # bearer token is. The scheme is preserved so the record still says which.
     BEARER_TOKEN_PATTERN = re.compile(r"(?i)\b(bearer|basic)\s+([a-zA-Z0-9_\-.=+/]{12,})")
+    # On a glued line, a bearer value that runs into a glued token's head mask
+    # (`Bearer Zk9-[REDACTED_SECRET]token=v`): the mask cut it short of the
+    # bearer rule's 12 characters, so its start is masked with the head.
+    BEARER_INTO_GLUED_HEAD_PATTERN = re.compile(
+        r"(?i)\b(bearer|basic)\s+[a-zA-Z0-9_\-.=+/]*" + re.escape(REDACTED_SECRET_MARKER)
+    )
     GITHUB_TOKEN_PATTERN = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")
     OPENAI_TOKEN_PATTERN = re.compile(r"sk-[A-Za-z0-9]{20,}")
     # `sk-` keys with a hyphenated family segment -- Anthropic (`sk-ant-api03-…`)
@@ -295,6 +312,23 @@ class AuditRedactor:
     # is the one most likely to reach a tool result in this deployment.
     GITHUB_PAT_PATTERN = re.compile(r"github_pat_[A-Za-z0-9_]{20,}")
     SLACK_TOKEN_PATTERN = re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}")
+    # The token patterns whose open-ended body takes a glued key's letters
+    # (#8714, #8828): `_redact_glued_kv_pairs` masks each such token up to the
+    # key first, and a JWT too (`_glued_token_matches`, #9136), whose last
+    # part takes a glued key's letters the same way. Not covered: a key glued
+    # to a bearer or basic value with no listed token in it
+    # (`Bearer <value>token: v`), whose mask takes the key with the value, so
+    # the value after the sign stays. Nor is an AWS access key
+    # id with a key glued on (`AKIA<16>token=v`): its pattern's `\b` refuses
+    # the match, so the id stays and only the value is masked.
+    GLUED_TOKEN_PATTERNS = (
+        GCP_OAUTH_TOKEN_PATTERN,
+        GITHUB_TOKEN_PATTERN,
+        GITHUB_PAT_PATTERN,
+        SLACK_TOKEN_PATTERN,
+        PREFIXED_SK_TOKEN_PATTERN,
+        OPENAI_TOKEN_PATTERN,
+    )
     JWT_PATTERN = re.compile(
         r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
     )
@@ -302,9 +336,9 @@ class AuditRedactor:
     # from #8092, which the credential broker's tool-output redactor follows
     # too). The head is a token's prefix and as much of the joiner alphabet
     # as follows it (WRAPPED_TOKEN_HEAD_PATTERN), ending in one of
-    # WRAPPED_TOKEN_JOINERS; then a line break, the next line's indent, and the
-    # run that starts that line. The head, the break and the run become one
-    # marker when:
+    # WRAPPED_TOKEN_JOINERS; then any spaces or tabs, a line break, the next
+    # line's indent, and the run that starts that line. The head, the blanks,
+    # the break and the run become one marker when:
     # - the run is all its line holds up to the line's end (trailing spaces or
     #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that
     #   blanks and then a `:` or `=` don't follow. Anything else after the
@@ -314,6 +348,10 @@ class AuditRedactor:
     #   runs on into the run. So a head shorter than its shape's minimum length
     #   still goes, a token already whole on its line keeps the next line, and
     #   a prefix with a word after it ("ya29." then "Thanks") is not a token.
+    # A token wrapped more than once goes on past its rest
+    # (`_wrapped_chain_end`): while the last run ends in a joiner and is alone
+    # on its line, the next line's run is more of the token when it is a rest
+    # by the same rule, with no cap on the number of lines.
     # A token that ends in a letter or digit before the break isn't read as
     # wrapped, since a whole token may end there. The shapes whose alphabet
     # holds no joiner (GitHub's classic tokens, the bare sk- key, an AWS key
@@ -588,10 +626,12 @@ class AuditRedactor:
         """False for what a credential-named field can hold that is not one.
 
         A block scalar indicator is one of those: the value is on the lines
-        below it, which the block rules mask.
+        below it, which the block rules mask. So is a value that is only
+        redaction markers (ALREADY_MASKED_VALUE_PATTERN); one that only starts
+        with a marker is still masked whole.
         """
         return bool(value) and not (
-            value.startswith(REDACTED_MARKER_PREFIX)
+            ALREADY_MASKED_VALUE_PATTERN.fullmatch(value)
             or value.lower() in NON_CREDENTIAL_VALUES
             or ENV_REFERENCE_PATTERN.match(value)
             or BLOCK_SCALAR_PATTERN.match(value)
@@ -981,13 +1021,20 @@ class AuditRedactor:
     def _wrapped_token_span(cls, text: str, head: "re.Match[str]") -> Optional[Tuple[int, int]]:
         """Where the wrapped token in `head` starts and ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS).
 
+        The head and its first rest decide whether it is a token; the lines
+        it was wrapped across after that are taken by `_wrapped_chain_end`.
         The token may start after the head does: an earlier prefix glued to it
         by a joiner (`eyJAAAA.` before a JWT, `AIza-` before a Slack token)
         starts the head too, and fails its own shape.
         """
         if head.end() == head.start() or text[head.end() - 1] not in cls.WRAPPED_TOKEN_JOINERS:
             return None
-        rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, head.end())
+        # Blanks between the joiner and the break are still the line's end,
+        # as `_wrapped_chain_end` reads them on every later line (#9003).
+        at = head.end()
+        while at < len(text) and text[at] in " \t":
+            at += 1
+        rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, at)
         if rest is None or not cls._wrapped_rest_ends_its_line(text, rest.end()):
             return None
         joined = head.group(0) + rest.group(1)
@@ -998,7 +1045,31 @@ class AuditRedactor:
         ]
         if not starts:
             return None
-        return head.start() + min(starts), rest.end()
+        return head.start() + min(starts), cls._wrapped_chain_end(text, rest.end())
+
+    @classmethod
+    def _wrapped_chain_end(cls, text: str, end: int) -> int:
+        """Where a wrapped token whose rest ends at `end` ends, past any further lines it was wrapped across.
+
+        While the run before `end` ends in a joiner and only blanks follow it
+        to its line's end, the next line's run is taken too if it is a rest by
+        the same rule (WRAPPED_TOKEN_REST_PATTERN, `_wrapped_rest_ends_its_line`).
+        No cap: each line taken is consumed, so the work is linear in what is
+        taken. A line that is one word ending in a joiner after a wrapped
+        token ("pre-", "v1.") is read as more of it, and so is the lone run on
+        the line after; a false positive redacts text rather than leaking a
+        credential. A value folded at a fixed width usually breaks after a
+        letter or digit, so it isn't joined.
+        """
+        while text[end - 1] in cls.WRAPPED_TOKEN_JOINERS:
+            at = end
+            while at < len(text) and text[at] in " \t":
+                at += 1
+            rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, at)
+            if rest is None or not cls._wrapped_rest_ends_its_line(text, rest.end()):
+                break
+            end = rest.end()
+        return end
 
     @classmethod
     def _start_across(cls, shape: "re.Pattern[str]", joined: str, split: int) -> Optional[int]:
@@ -1113,36 +1184,79 @@ class AuditRedactor:
 
     @classmethod
     def _has_glued_key(cls, text: str) -> bool:
-        """True when a ``ya29.`` token runs straight into ``=`` or ``:``.
+        """True when a token of ``GLUED_TOKEN_PATTERNS``, or a JWT, runs
+        straight into ``=`` or ``:`` (`_glued_token_matches`).
 
-        Linear: the token matches don't overlap, and each sign match reads only
-        the whitespace after one of them. A regex with the sign after the token
-        would rescan the rest of a long run from every ``ya29.`` inside it.
+        Linear in the text for each pattern: one pattern's matches don't
+        overlap (JWTs are found by `_search_jwt`, linear itself), and each
+        sign match reads only the whitespace after one of them. A regex with the sign after the token would rescan the rest of a
+        long run from every token start inside it.
         """
         return any(
-            cls.GLUED_KEY_SIGN_PATTERN.match(text, found.end())
-            for found in cls.GCP_OAUTH_TOKEN_PATTERN.finditer(text)
+            cls.GLUED_KEY_SIGN_PATTERN.match(text, cls.GLUED_KEY_TAIL_PATTERN.match(text, found.end()).end())
+            for found in cls._glued_token_matches(text)
         )
 
     @classmethod
-    def _mask_glued_token_heads(cls, line: str) -> str:
-        """Each ``ya29.`` token that a credential key is glued to, masked up to
-        the key, which stays: ``ya29.<body>token=v`` becomes
-        ``[REDACTED_SECRET]token=v``. The key/value rule can then find the key
-        whatever the token's length; its walk back from the key's name stops
-        after SECRET_KV_PREFIX_MAX characters, short of a real token's start.
+    def _glued_token_matches(cls, text: str) -> Iterator["re.Match[str]"]:
+        """Each match of a token a glued key may end: every pattern of
+        ``GLUED_TOKEN_PATTERNS``, then each JWT (#9136).
+
+        A JWT's last part takes a glued key's letters as the open-ended token
+        bodies do, so its mask took the key and the value after the sign stayed.
+        JWTs are found by `_search_jwt`, not JWT_PATTERN.finditer, so the search
+        stays linear in a long run of `eyJ` with no `.`; one pattern's matches
+        don't overlap, as `finditer`'s don't.
         """
+        for pattern in cls.GLUED_TOKEN_PATTERNS:
+            yield from pattern.finditer(text)
+        position = 0
+        while True:
+            found = cls._search_jwt(text, position)
+            if found is None:
+                return
+            yield found
+            position = found.end()
+
+    @classmethod
+    def _mask_glued_token_heads(cls, line: str) -> str:
+        """Each token of ``GLUED_TOKEN_PATTERNS``, and each JWT, that a
+        credential key is glued to, masked up to the key, which stays: ``ya29.<body>token=v``
+        becomes ``[REDACTED_SECRET]token=v``. The key/value rule can then find
+        the key whatever the token's length; its walk back from the key's name
+        stops after SECRET_KV_PREFIX_MAX characters, short of a real token's
+        start. Spans from different patterns are taken in order of their
+        start; one that starts inside a span already taken extends it, so a
+        token starting inside another and running past it (`ghp_<body>`
+        followed by `github_pat_<body>`) is masked to its own key too.
+        """
+        spans = []
+        for found in cls._glued_token_matches(line):
+            key_end = cls.GLUED_KEY_TAIL_PATTERN.match(line, found.end()).end()
+            if not cls.GLUED_KEY_SIGN_PATTERN.match(line, key_end):
+                continue
+            name = cls.GLUED_KEY_NAME_PATTERN.search(line, found.start(), key_end)
+            if name is not None:
+                # Masked up to the key's name. Text between the token's end
+                # and the name (`ghp_<body>-<more>_token=v`) goes with the
+                # mask: left, inside a bearer value it stayed, since
+                # BEARER_INTO_GLUED_HEAD_PATTERN takes the value only up to
+                # the mask. A gap of only `_` and `-` (`ghp_<body>_token=v`)
+                # stays, as before.
+                kept_from = name.start()
+                if kept_from > found.end() and not line[found.end():kept_from].strip("_-"):
+                    kept_from = found.end()
+                spans.append((found.start(), kept_from))
+        spans.sort()
         out: List[str] = []
         last = 0
-        for found in cls.GCP_OAUTH_TOKEN_PATTERN.finditer(line):
-            if not cls.GLUED_KEY_SIGN_PATTERN.match(line, found.end()):
+        for start, kept_from in spans:
+            if start < last:
+                last = max(last, kept_from)
                 continue
-            name = cls.GLUED_KEY_NAME_PATTERN.search(found.group())
-            if name is None:
-                continue
-            out.append(line[last:found.start()])
+            out.append(line[last:start])
             out.append(REDACTED_SECRET_MARKER)
-            last = found.start() + name.start()
+            last = kept_from
         if not out:
             return line
         out.append(line[last:])
@@ -1150,8 +1264,9 @@ class AuditRedactor:
 
     @classmethod
     def _redact_glued_kv_pairs(cls, text: str) -> str:
-        """The key/value rule, ahead of the ``ya29.`` mask, on each line where
-        a credential key is glued to a ``ya29.`` token's end (#8714).
+        """The key/value rule, ahead of the token masks, on each line where a
+        credential key is glued to the end of a token of
+        ``GLUED_TOKEN_PATTERNS`` (#8714, #8828) or of a JWT (#9136).
 
         The token's body takes the key's letters, so masking the token first
         leaves the key/value rule no key, and the value after the sign would
@@ -1160,14 +1275,20 @@ class AuditRedactor:
         line just before it, as it does before the key/value rule everywhere:
         run first, the key/value rule would take only the scheme word of a
         ``token: Bearer <value>`` on the same line, and the bearer rule would
-        then find no scheme. Every other line is left to the passes in their
-        usual order.
+        then find no scheme. It runs after the head mask, so a glued key after
+        a bearer token keeps its key (the bearer value takes `=` but no other
+        sign, and would take the key with it); a bearer value the head mask
+        cut short is masked with the head instead. Every other line is left to
+        the passes in their usual order.
         """
         if not cls._has_glued_key(text):
             return text
         return "".join(
             cls._redact_kv_pairs(
-                cls.BEARER_TOKEN_PATTERN.sub(r"\1 [REDACTED_SECRET]", cls._mask_glued_token_heads(line))
+                cls.BEARER_TOKEN_PATTERN.sub(
+                    r"\1 [REDACTED_SECRET]",
+                    cls.BEARER_INTO_GLUED_HEAD_PATTERN.sub(r"\1 [REDACTED_SECRET]", cls._mask_glued_token_heads(line)),
+                )
             )
             if cls._has_glued_key(line)
             else line

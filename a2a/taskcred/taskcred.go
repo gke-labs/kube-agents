@@ -187,23 +187,48 @@ func ParseTrustedKeys(raw string) ([]string, error) {
 // names a script asks it, and an unsigned or forged claim can only make it
 // refuse more. Nothing may grant on what it returns.
 func UnverifiedTrigger(token string) (*Trigger, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return nil, errors.New("a task credential is three dot-separated parts")
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, fmt.Errorf("the task credential's claims aren't base64url: %w", err)
-	}
 	var claims struct {
 		Nats struct {
 			Trigger *Trigger `json:"trigger"`
 		} `json:"nats"`
 	}
-	if err := json.Unmarshal(raw, &claims); err != nil {
-		return nil, fmt.Errorf("the task credential's claims aren't JSON: %w", err)
+	if err := unverifiedClaims(token, &claims); err != nil {
+		return nil, err
 	}
 	return claims.Nats.Trigger, nil
+}
+
+// UnverifiedChildScript is the child script (#8282) a credential's claims
+// name, read without checking its signature, "" for none. Like
+// UnverifiedTrigger it marks a task as a script task, which only ever
+// refuses more; it never clears a script to run.
+func UnverifiedChildScript(token string) (string, error) {
+	var claims struct {
+		Nats struct {
+			ChildScript string `json:"child_script"`
+		} `json:"nats"`
+	}
+	if err := unverifiedClaims(token, &claims); err != nil {
+		return "", err
+	}
+	return claims.Nats.ChildScript, nil
+}
+
+// unverifiedClaims decodes a credential's claims into v without checking
+// its signature.
+func unverifiedClaims(token string, v any) error {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return errors.New("a task credential is three dot-separated parts")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return fmt.Errorf("the task credential's claims aren't base64url: %w", err)
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("the task credential's claims aren't JSON: %w", err)
+	}
+	return nil
 }
 
 // UnverifiedTarget is the target a credential's claims name, read without
@@ -402,7 +427,9 @@ type Claims struct {
 	// entry in its profile's spec.scripts. Only at ChildScriptTier, and never
 	// beside a Trigger or Interactive. Mint omits it when empty, so a
 	// credential without it is the same bytes as before, and Verify refuses
-	// it present and empty. Readers came first: nothing mints it yet.
+	// it present and empty. The dispatcher mints it on a script child's
+	// credential, from the script the gateway wrote to the child's authority
+	// block, once the verifier has checked it.
 	ChildScript string
 	// RepoRead marks a repository-read credential (RepoReadOnly): an
 	// AudienceCredentialProxy credential with no Target that the broker
