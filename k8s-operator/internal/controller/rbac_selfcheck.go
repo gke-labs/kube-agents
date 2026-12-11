@@ -216,6 +216,12 @@ var requiredPermissions = []requiredPermission{
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules"}, Verbs: rbacReadVerbs},
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules"}, Verbs: agentScheduleWriteVerbs, Namespaced: true},
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules/status"}, Verbs: []string{"get", "update"}},
+	// schedulerunners: the PlatformAgent reconciler writes each namespace's
+	// list of gateways the creator policy lets run a schedule now, and the
+	// AgentSchedule reconciler reads it (schedule_runners.go, #9233). The
+	// operator alone writes the kind: no aggregated role grants it.
+	{Group: "kubeagents.x-k8s.io", Resources: []string{"schedulerunners"}, Verbs: rbacReadVerbs},
+	{Group: "kubeagents.x-k8s.io", Resources: []string{"schedulerunners"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	// Every rendered kind is two tuples: the reads cluster-wide, for the
 	// informers and for escalation prevention, and the writes namespaced, in
 	// the Role document (the markers carry `namespace=`), which both install

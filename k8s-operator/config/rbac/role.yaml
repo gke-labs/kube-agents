@@ -121,6 +121,7 @@ rules:
     resources:
       - agentplugins
       - agentschedules
+      - schedulerunners
       - tiers
     verbs:
       - get
@@ -174,18 +175,6 @@ rules:
       - platformagents/finalizers
     verbs:
       - update
-  - apiGroups:
-      - kubeagents.x-k8s.io
-    resources:
-      - schedulerunners
-    verbs:
-      - create
-      - delete
-      - get
-      - list
-      - patch
-      - update
-      - watch
   - apiGroups:
       - kubeagents.x-k8s.io
     resources:
@@ -357,6 +346,7 @@ rules:
     resources:
       - agentschedules
       - dispatchjobtemplates
+      - schedulerunners
     verbs:
       - create
       - delete

@@ -41,7 +41,8 @@ import (
 // reads it, and is the only writer: no aggregated role grants the kind, so a
 // namespace admin can't list another identity.
 //
-// +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=schedulerunners,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=schedulerunners,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=schedulerunners,verbs=create;update;patch;delete,namespace=kubeagents-system
 
 // scheduleRunnersUsername is the API server's username for the gateway
 // ServiceAccount of agent.
