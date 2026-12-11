@@ -2,8 +2,8 @@
 bbd089f1456c6ed78060656c18e5df8eba225739edd5201a7e8b290d7923eb0e  ./instructions.md
 d645a6972c13b32de43d130c59cb02ab38053904f7f4939eeffab8d439bc2bf4  ./persona.yaml
 7c70c03a13b5c17dee9f7763e05f3fb5aab3fc3d06b7bb08541d2e822667bc62  ./skills/project-records/SKILL.md
-df43813b96fcbb9f3b3c6d5eb82d57e31089969d2cf7a21ae1f26644c6bd2dbe  ./skills/project-review/SKILL.md
-671e2ff808856970da94a5e319faf04ea5957a35ee142bcf0c86812f6aa93b06  ./skills/project-review/scripts/planner_state.py
+be254921c412238287f3dab471b3921ec11b36cbd914377609d914e5cedef2ce  ./skills/project-review/SKILL.md
+a6a845bce550f601fb5a8ec30e0a95d09a9688187003df5f6fd554666ef71aa8  ./skills/project-review/scripts/planner_state.py
 27ed1645e67c76a781d273624f4c60f5b9412bcae2965e1053ba7087f840c08b  ./skills/record-proposal/SKILL.md
 88f2151c4a221f4c6b06d69a31dba2de82bd6a9cdb7a5544cc16c93de602beb4  ./skills/version-control/SKILL.md
 98a9fff845b5885d3f600c9a7252695ac70600bdaee47b439a71fe1cf4bf47cb  ./skills/version-control/scripts/vcs.py

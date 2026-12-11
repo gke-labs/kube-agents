@@ -34,7 +34,13 @@ REPORT_SCRIPTS = HERE.parents[1] / "platform" / "skills" / "fleet-audit" / "scri
 
 _spec = importlib.util.spec_from_file_location("planner_state", SCRIPT)
 ps = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(ps)
+# No __pycache__ inside the persona: its skills manifest lists every file the
+# skill ships, and the persona loader refuses one it doesn't list.
+_write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+try:
+    _spec.loader.exec_module(ps)
+finally:
+    sys.dont_write_bytecode = _write_bytecode
 sys.path.insert(0, str(REPORT_SCRIPTS))
 import report_status  # noqa: E402
 
@@ -221,6 +227,21 @@ class TheCaps(unittest.TestCase):
         self.assertEqual(out["reported"], {"acme/infra#42": "2026-12-01T07:00:00Z"})
         self.assertNotIn("closed", out)
 
+    def test_a_named_entry_is_kept_with_its_first_time(self):
+        old = {key(3, base): "2026-12-01T07:00:00Z" for base in (1, 11, 21, 31, 41)}
+        dropped = {k: v for k, v in old.items() if k != key(3, 1)}
+        restamped = {**old, key(3, 1): STAMP}
+        for given in (dropped, {}, restamped):
+            with self.subTest(n=len(given)), self.assertRaisesRegex(ps.Refused, "keeps its first time"):
+                ps.next_state(state(named=old), state(named=given), None, NOW)
+
+    def test_an_entry_stamped_in_the_future_is_refused(self):
+        for field in ("named", "reported"):
+            ref = key(3) if field == "named" else "acme/infra#41"
+            prev = state(named={ref: "2036-12-07T07:00:00Z"}) if field == "named" else state()
+            with self.subTest(field=field), self.assertRaisesRegex(ps.Refused, "stamped in the future"):
+                ps.next_state(prev, state(**{field: {ref: "2036-12-07T07:00:00Z"}}), None, NOW)
+
     def test_an_entry_older_than_ninety_days_is_dropped(self):
         old = {key(3): "2026-09-07T06:00:00Z", key(3, 11): "2026-09-08T08:00:00Z"}
         out = ps.next_state(state(named=old), state(named=dict(old)), None, NOW)
@@ -257,6 +278,11 @@ class TheDigestRules(unittest.TestCase):
     def test_a_rule_and_a_candidates_heading_are_ordinary_text(self):
         digest = digest_naming() + "---\nCandidates: none\n- Candidates withheld while five are unrecorded\n"
         ps.next_state({}, state(), digest, NOW)
+
+    def test_a_reworded_candidate_line_is_refused(self):
+        with self.assertRaisesRegex(ps.Refused, "must read"):
+            ps.next_state({}, state(), digest_naming() + f"- new record candidates: {key(3)}\n", NOW)
+        ps.next_state({}, state(), digest_naming() + "Candidate facts: none\n", NOW)
 
     def test_silent_is_no_digest_and_names_nothing(self):
         with self.assertRaisesRegex(ps.Refused, "passes no --digest"):

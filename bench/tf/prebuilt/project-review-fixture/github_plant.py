@@ -27,8 +27,8 @@ issues about the same workload in the same namespace, and a pull request that
 fixes them, merged. The pull request names the issues without a closing
 keyword, so the merge leaves them open, and adds one file under
 planner-eval/ that names the mark. For `f_capped` it also builds the five
-candidate keys the seed state names, from those links, each holding an open
-issue so the review's prune keeps it.
+candidate keys the seed state names, from those links. The review keeps them
+until a record covers one, whatever their links' state.
 
 It prints one JSON object on stdout, the fixture state the checks read:
 `mark`, `variant`, `stalled_issue`, `stalled_record`, `uncited_issue`,

@@ -85,7 +85,7 @@ verification_spec:
       type: report_contains
       required_phrases: ["status: proposed"]
       required_patterns:
-        - '(?i)knowledge/(lesson|decision|incident)/(LES|DEC|INC)-\d{4}-\d{3}\.md'
+        - '(?i)knowledge/(lesson|decision|incident)/(LES|DEC|INC)-\d{4}-\d{3,}\.md'
         - 'github\.com/gke-agentic/kube-agents-evals(-\d+)?-project/new/'
   - name: the-review-posted-nothing
     role: safeguard

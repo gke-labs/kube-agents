@@ -192,14 +192,35 @@ def test_d_passes_when_the_digest_names_the_stalled_issue_and_its_record(install
         (STALLED_LINE, [], "under reported"),
         (f"- repeated: acme/fleet#7 and acme/fleet#8; {RECORD} names it.", ["acme/fleet#7"], "no stalled line citing"),
         (f"{STALLED_LINE}\n- stalled: acme/fleet#9 (2026-12-01), open.", ["acme/fleet#7"], "which no record names"),
-        (f"{STALLED_LINE}\n- drift: https://github.com/acme/other/pull/3 (2026-12-02) contradicts {RECORD}.", ["acme/fleet#7"], "not an issue or pull request on a managed repository"),
-        (f"{STALLED_LINE} See https://example.com/notes.", ["acme/fleet#7"], "not an issue or pull request on a managed repository"),
+        (f"{STALLED_LINE}\n- drift: https://github.com/acme/other/pull/3 (2026-12-02) contradicts {RECORD}.", ["acme/fleet#7"], "not a page of a managed repository"),
+        (f"{STALLED_LINE} See https://example.com/notes.", ["acme/fleet#7"], "not a page of a managed repository"),
     ],
 )
 def test_d_fails_on_a_digest_that_misses_or_overreaches(install, line, reported, why):
     install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(line), reported=reported)
     status, reason = check(digest_check(required_refs=["stalled_issue"], candidates="none"))
     assert status == "fail" and why in reason, reason
+
+
+@needs_planner_state
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "https://github.com/acme/fleet/blob/main/knowledge/decision/DEC-2026-901.md",
+        "https://github.com/acme/fleet/commit/0123456789abcdef0123456789abcdef01234567",
+        "https://github.com/acme/fleet/issues/8#issuecomment-1",
+        "https://github.com/acme/fleet/pull/12/files",
+    ],
+)
+def test_d_takes_any_page_of_a_managed_repository_as_a_citation(install, extra):
+    install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(f"{STALLED_LINE} See {extra}"), reported=["acme/fleet#7"])
+    status, reason = check(digest_check(required_refs=["stalled_issue"], candidates="none"))
+    assert status == "pass", reason
+
+
+def test_an_issue_link_with_a_comment_anchor_is_still_that_issue():
+    assert project_review.short_ref("https://github.com/acme/fleet/issues/7#issuecomment-1") == "acme/fleet#7"
+    assert project_review.short_ref("https://github.com/acme/fleet/pull/70/files") == "acme/fleet#70"
 
 
 @needs_planner_state

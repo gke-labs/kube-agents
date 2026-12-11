@@ -114,7 +114,7 @@ func TestTheProjectPlannerPersonaNamesNoPlatformHomeOrCluster(t *testing.T) {
 }
 
 // The weekly review and the chat proposal keep the lines that hold them to
-// no write (a person commits a proposed record, I-203) and keep a candidate
+// no write (a person commits a proposed record) and keep a candidate
 // in the digest to its links and label.
 func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)

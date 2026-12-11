@@ -13,7 +13,7 @@
 #
 # What it proves. The second run published a ring entry saying `silent_ok`,
 # saved its state, and wrote no report record, after a first run that did
-# write one. A first run that wrote no digest is an error, not a pass: silence
+# write one. A first run that wrote no digest fails the check: silence
 # after silence shows nothing.
 #
 # Red: main, with no project-review-canary row. Green: the row and the skill,

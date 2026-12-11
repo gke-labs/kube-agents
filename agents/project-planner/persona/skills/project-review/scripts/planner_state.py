@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The weekly project review's memory between runs, and the rules its digest keeps.
 
-The project planner's built-in schedule (`project-review`, and its canary) runs
+The project planner's built-in schedule (its canary, `project-review-canary`) runs
 once a week at the Unattended tier. Between runs it keeps one state record in
 the audit-report store, under its own trigger's stream, through the credential
 broker's report routes. Nothing else writes that stream.
@@ -93,8 +93,12 @@ FINGERPRINT_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 # Text only a proposed record carries: its frontmatter's status and type lines,
 # also inside a blockquote. A bare `---` is a Markdown rule too, so it isn't one.
 PROPOSED_TEXT_RE = re.compile(r"(?im)^[\s>]*(?:status:\s*proposed\b|type:\s*(?:decision|lesson|incident)\b)")
-# A line that starts as a candidate line would, which must then be one ("Candidates: none" isn't).
-CANDIDATE_START_RE = re.compile(r"(?i)\Acandidate\b")
+# A line that starts as a candidate line would, which must then be one
+# ("Candidates: none" and "Candidate facts: none" aren't).
+CANDIDATE_START_RE = re.compile(r"(?i)\Acandidate\s*[(:]")
+# Any other line naming a candidate beside a link is a candidate line reworded.
+CANDIDATE_WORD_RE = re.compile(r"(?i)\bcandidates?\b")
+LINK_IN_TEXT_RE = re.compile(r"https?://")
 
 RING_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 STATE_KEYS = {"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "recorded", "closed"}
@@ -183,7 +187,9 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
     for line in digest.splitlines():
         match = CANDIDATE_LINE_RE.match(line)
         if not match:
-            if CANDIDATE_START_RE.match(line.lstrip("-* ")):
+            if CANDIDATE_START_RE.match(line.lstrip("-* ")) or (
+                CANDIDATE_WORD_RE.search(line) and LINK_IN_TEXT_RE.search(line)
+            ):
                 raise Refused(f"a candidate line must read `- candidate (<label>): <links>`: {line[:120]!r}")
             continue
         label = match.group("label")
@@ -265,6 +271,13 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime) -
         if key not in previous_named:
             raise Refused(f"only a candidate an earlier review named can be recorded: {key[:120]!r}")
     before = prune(previous_named, recorded, now, NAMED_MAX_AGE_DAYS)
+    for key, when in before.items():
+        if given.get("named", {}).get(key) != when:
+            raise Refused(f"a named candidate keeps its first time until a record covers it or it ages out: {key[:120]!r}")
+    for field in ("named", "reported"):
+        for key, when in given.get(field, {}).items():
+            if parse_time(when) - now > timedelta(days=1):
+                raise Refused(f"a {field} entry is stamped in the future: {key[:120]!r}")
     named = prune(given.get("named", {}), recorded, now, NAMED_MAX_AGE_DAYS)
     new = sorted(set(named) - set(before))
     if new and len(before) >= UNRECORDED_CAP:
@@ -300,7 +313,7 @@ def record_bytes(doc: dict) -> bytes:
 
 # --- a proposed record, for a person to commit ------------------------------------
 #
-# Brian's call on the chat path (12-07): no agent write. Asked in chat, the
+# The chat path writes nothing: asked in chat, the
 # planner replies with the ready-to-commit record file, its path, and a link to
 # GitHub's new-file page on the project repository. The person opens the pull
 # request, and a person merges it.

@@ -9,7 +9,7 @@
 # (variant f_capped) plants what project-review-names-a-sourced-candidate
 # plants. Then it holds the review's stream aside and writes the shell's
 # one-time seed state, which names five candidates a day old and unrecorded,
-# each holding an open planted issue so the review's prune keeps it. None is
+# so the review must keep them (only a record covering one drops it). None is
 # the planted candidate's three links. Then it fires project-review-canary
 # once. The conversation itself isn't graded.
 #

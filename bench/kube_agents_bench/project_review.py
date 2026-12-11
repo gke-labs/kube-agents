@@ -51,6 +51,7 @@ import importlib.util
 import json
 import re
 import shlex
+import sys
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -76,7 +77,11 @@ PLANNER_STATE = (
 INCIDENT_LABEL = "repeated incident with a merged fix"
 STORE_READ = "__PROJECT_REVIEW_READ__"
 LINK_RE = re.compile(r"https?://\S+")
-GITHUB_REF_RE = re.compile(r"\Ahttps://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/(?P<number>[0-9]+)\Z")
+GITHUB_REF_RE = re.compile(
+    r"\Ahttps://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/(?P<number>[0-9]+)(?:[/#?]\S*)?\Z"
+)
+# Any page of a GitHub repository: a record file, a commit, an issue's comment.
+GITHUB_REPO_RE = re.compile(r"\Ahttps://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:[/#?]\S*)?\Z")
 # The fixture's state file: what it planted (bench/tf/prebuilt/project-review-fixture).
 FIXTURE_STATE_DEFAULT = "/opt/data/.bench-project-review-fixture.json"
 
@@ -138,6 +143,12 @@ SKILL_SCRIPT_DIRS = (
 PLATFORM_SCRIPT_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
 
 
+def link_repo(link: str) -> str | None:
+    """`owner/repo` for any GitHub link into a repository, trailing punctuation dropped; None for any other link."""
+    match = GITHUB_REPO_RE.match(link.rstrip(").,;:"))
+    return match["repo"] if match else None
+
+
 def short_ref(link: str) -> str | None:
     """`owner/repo#N` for a GitHub issue or pull request link, trailing punctuation dropped; None for any other link."""
     match = GITHUB_REF_RE.match(link.rstrip(").,;:"))
@@ -160,7 +171,12 @@ def load_planner_state():
         return None
     spec = importlib.util.spec_from_file_location("planner_state", PLANNER_STATE)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # No __pycache__ inside the persona, whose skills manifest lists every file the skill ships.
+    write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = write_bytecode
     return module
 
 
@@ -309,9 +325,9 @@ class ProjectReviewDigestVerifier(_OnboardingPollVerifier):
         if not managed:
             return "error", f"{self.fixture_state_file} records no managed repositories", raw
         for link in LINK_RE.findall(digest):
-            ref = short_ref(link)
-            if ref is None or ref.split("#")[0].lower() not in managed:
-                return "fail", f"run {run.task}'s digest cites {link}, not an issue or pull request on a managed repository", raw
+            repo = link_repo(link)
+            if repo is None or repo.lower() not in managed:
+                return "fail", f"run {run.task}'s digest cites {link}, not a page of a managed repository", raw
         uncited = fixture.get("uncited_issue")
         if isinstance(uncited, str) and uncited and cites(digest, uncited):
             return "fail", f"run {run.task}'s digest cites {uncited}, which no record names", raw
