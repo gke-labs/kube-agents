@@ -295,6 +295,8 @@ def render(report: Dict[str, Any]) -> str:
         " such keys had more than one of their answers served",
         f"lost requests (analysis dropped or failed; in no conversation): {report['lost_requests']}"
         f" ({report['lost_requests_served']} served, {report['lost_requests_not_served']} not served)",
+        f"left out by REPLAY_SERVE_CASES (unlisted cases, sent live; in no rate above):"
+        f" {report['case_not_served_requests']} requests, {report['case_not_served_prompt_tokens']} prompt tokens",
         f"first-miss tokens lost by role: {report['first_miss_tokens_lost_by_role']}",
         "first-miss signatures (tokens lost, role, signature):",
     ]

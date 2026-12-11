@@ -138,6 +138,12 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(report["served_token_percent"], 30.0)
         self.assertNotIn("case_not_served", report["first_miss_tokens_lost_by_role"])
 
+    def test_the_text_report_names_what_serve_cases_left_out(self):
+        unlisted = [line("x1", 10, ["sx", "ux"], False, tokens=400, miss={"role": "case_not_served"})]
+        text = analyze_replay.render(analyze_replay.summarize(analyze_replay.load([write(entries() + unlisted)])))
+        self.assertIn("left out by REPLAY_SERVE_CASES", text)
+        self.assertIn("1 requests, 400 prompt tokens", text)
+
     def test_a_hit_after_the_first_miss_counts_as_served_but_not_before_it(self):
         report = analyze_replay.summarize(analyze_replay.load([write([
             line("a1", 1, ["s", "u"], False, miss=MISS_USER),
