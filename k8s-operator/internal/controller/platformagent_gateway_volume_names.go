@@ -181,15 +181,18 @@ func StorageDropped(agent *agentv1alpha1.PlatformAgent, storageName string) bool
 	return StorageVolumeNameCollides(agent, storageName) || StorageVolumeNameInvalid(storageName)
 }
 
-// renderedStorages is spec.deployment.storages without the ones StorageDropped
-// leaves out, in order. Every storage builder reads it rather than the spec.
+// renderedStorages is spec.deployment.storages without the ones the render
+// leaves out, in order: those StorageDropped names and those whose claim is a
+// managed claim (managedClaimStorage). Every storage builder reads it rather
+// than the spec, so a dropped storage gets no volume, no mount, no claim and
+// no claim template.
 func renderedStorages(agent *agentv1alpha1.PlatformAgent) []agentv1alpha1.StorageSpec {
 	if agent.Spec.Deployment == nil {
 		return nil
 	}
 	var kept []agentv1alpha1.StorageSpec
 	for _, st := range agent.Spec.Deployment.Storages {
-		if !StorageDropped(agent, st.Name) {
+		if !StorageDropped(agent, st.Name) && !managedClaimStorage(agent, st) {
 			kept = append(kept, st)
 		}
 	}
