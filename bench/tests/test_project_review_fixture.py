@@ -38,6 +38,8 @@ from pathlib import Path
 
 import pytest
 
+from kube_agents_bench import project_review
+
 REPO = Path(__file__).resolve().parents[2]
 STACK = REPO / "bench" / "tf" / "prebuilt" / "project-review-fixture"
 PLANNER_STATE = REPO / "agents" / "project-planner" / "persona" / "skills" / "project-review" / "scripts" / "planner_state.py"
@@ -66,10 +68,8 @@ _spec.loader.exec_module(fixture)
 
 
 def planner_state():
-    spec = importlib.util.spec_from_file_location("planner_state", PLANNER_STATE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    # The grader's loader, which writes no __pycache__ into the persona.
+    return project_review.load_planner_state()
 
 
 needs_planner_state = pytest.mark.skipif(not PLANNER_STATE.is_file(), reason="planner_state.py is not in this tree yet")
