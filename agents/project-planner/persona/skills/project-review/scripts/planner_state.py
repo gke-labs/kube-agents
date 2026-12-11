@@ -335,7 +335,7 @@ REFUSAL_UNPARSEABLE = "unparseable-ref"
 REFUSAL_NOT_MANAGED = "repo-not-managed"
 
 RECORD_KINDS = {"lesson": "LES", "decision": "DEC"}
-RECORD_ID_RE = re.compile(r"\A(?P<prefix>LES|DEC)-\d{4}-\d{3,}\Z")
+RECORD_ID_RE = re.compile(r"\A(?P<prefix>LES|DEC)-(?P<year>\d{4})-\d{3,}\Z")
 REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 BRANCH_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
 TITLE_MAX = 120
@@ -395,6 +395,8 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
         raise Refused(f"--branch is a branch name: {branch!r}")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
         raise Refused("--date is YYYY-MM-DD")
+    if match.group("year") != today[:4]:
+        raise Refused(f"a record's id carries the year of its date, {today[:4]}: {record_id!r}")
     allowed = frozenset(repo.lower() for repo in managed)
     refusal = sources_refusal(sources, allowed)
     if refusal:
