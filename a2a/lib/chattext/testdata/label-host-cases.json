@@ -136,5 +136,29 @@
     "label": "\u202etroper\u202c",
     "dest": "https://evil.example/y",
     "misnames": true
+  },
+  {
+    "name": "bidi mark beside a reversed URL",
+    "label": "\u200fmoc.elgoog//:sptth",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark beside the reversed scheme alone",
+    "label": "\u200fsptth elgoog",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark beside the scheme alone",
+    "label": "\u200ehttp good.example",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark beside slashes alone",
+    "label": "\u200f//good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
   }
 ]

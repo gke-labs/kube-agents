@@ -1538,6 +1538,19 @@ func firstRunes(xs []int) []rune {
 	return out
 }
 
+// TestPageLabelIgnorableIsWrittenAsRanges: the page's LABEL_IGNORABLE names
+// its characters as code-point ranges with the u flag, never as Unicode
+// properties or with the v flag: a property reads the reader's browser's
+// Unicode tables, and the v flag is a syntax error in older browsers that
+// stops the page's whole script. The set comparison runs in Node and can't
+// see either (#9316).
+func TestPageLabelIgnorableIsWrittenAsRanges(t *testing.T) {
+	decl := pageJS(t, "LABEL_IGNORABLE")
+	if strings.Contains(decl, `\p{`) || !strings.HasSuffix(strings.TrimSpace(decl), "/gu;") {
+		t.Errorf("LABEL_IGNORABLE = %s, want code-point ranges with the u flag", strings.TrimSpace(decl))
+	}
+}
+
 func TestPageLabelHostCheckMatchesTheGoRule(t *testing.T) {
 	raw, err := os.ReadFile("../../lib/chattext/testdata/label-host-cases.json")
 	if err != nil {
