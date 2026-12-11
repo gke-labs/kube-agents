@@ -121,6 +121,27 @@ export RELEASE_HELM_CHARTS=(
   "charts/kube-agents"
 )
 
+# The images of the chart's shipped profiles (charts/kube-agents/templates/
+# profiles.yaml) whose digests the stamped release commit records, so the
+# chart renders them as repository:tag@sha256:<digest> (kube-agents.profileImage).
+# Persona and worker images only (#6827): a tools image waits for the
+# security approver's answer on #6526.
+export RELEASE_PROFILE_DIGEST_IMAGES=(
+  "persona-tse"
+  "persona-cluster"
+  "persona-fleet-audit"
+  "persona-helpers"
+  "persona-helpers-cluster"
+  "persona-project-planner"
+  "a2a-worker"
+)
+# The chart file the stamp writes and the chart reads (.Files.Get). It is
+# absent on main, so an install of a main commit renders by tag. It is a file,
+# not values, so a --set cannot hand the chart a digest.
+readonly RELEASE_DIGESTS_CHART="charts/kube-agents"
+readonly RELEASE_DIGESTS_FILE="${RELEASE_DIGESTS_CHART}/release-digests.yaml"
+readonly RELEASE_DIGEST_PATTERN='^sha256:[a-f0-9]{64}$'
+
 export RELEASE_TERRAFORM_EXAMPLE_VARS="terraform/examples/full-install/variables.tf"
 export RELEASE_TERRAFORM_EXAMPLE_TFVARS="terraform/examples/full-install/terraform.tfvars.example"
 
@@ -2216,6 +2237,97 @@ stamp_release_versions() {
   stamp_terraform_release_versions "${version}" "${repo_dir}" || return 1
 }
 
+# Writes RELEASE_DIGESTS_FILE: the chart appVersion and, for each image in
+# RELEASE_PROFILE_DIGEST_IMAGES, the digest of the candidate's image
+# (<candidate prefix>/<image>:<candidate commit>, the source the promotion
+# copies). Runs only when RELEASE_STAMP_IMAGE_DIGESTS is "true", as the release
+# workflow's tag step sets it; elsewhere (tests, local dry runs) it writes
+# nothing. A lookup that fails, or a digest of another shape, fails the stamp:
+# a release with some images pinned and some silently not is worse than none.
+stamp_release_image_digests() {
+  local version="${1:-}"
+  local target_sha="${2:-}"
+  local repo_dir="${3:-${REPO_ROOT}}"
+
+  if [ "${RELEASE_STAMP_IMAGE_DIGESTS:-}" != "true" ]; then
+    return 0
+  fi
+  if [ -z "${version}" ] || [ -z "${target_sha}" ]; then
+    echo "❌ ERROR: version and target_sha are required for stamp_release_image_digests." >&2
+    return 1
+  fi
+
+  local candidate_prefix img digest
+  candidate_prefix="$(get_candidate_registry_prefix)"
+  local body
+  body="# Written by the release stamp (scripts/release/common.sh, stamp_release_image_digests).
+# The digests of this release's shipped profile images, which the chart renders
+# as repository:tag@sha256:<digest> (kube-agents.profileImage). Not on main.
+appVersion: \"${version}\"
+images:"
+  for img in "${RELEASE_PROFILE_DIGEST_IMAGES[@]}"; do
+    if ! digest="$(get_image_manifest_digest "${candidate_prefix}/${img}:${target_sha}")"; then
+      echo "❌ ERROR: Failed to read the digest of ${candidate_prefix}/${img}:${target_sha} for the release stamp." >&2
+      return 1
+    fi
+    if ! grep -qE "${RELEASE_DIGEST_PATTERN}" <<<"${digest}"; then
+      echo "❌ ERROR: ${candidate_prefix}/${img}:${target_sha} has digest '${digest}', which is not sha256:<64 hex>." >&2
+      return 1
+    fi
+    body="${body}
+  ${img}: ${digest}"
+  done
+  printf '%s\n' "${body}" > "${repo_dir}/${RELEASE_DIGESTS_FILE}"
+  echo "📌 Recorded ${#RELEASE_PROFILE_DIGEST_IMAGES[@]} profile image digests in ${RELEASE_DIGESTS_FILE}." >&2
+}
+
+# Checks, after promotion, that each digest the release commit records is what
+# the promoted <registry prefix>/<image>:<version> names: the same manifest, or
+# an index that lists it. Fails when the release commit carries no digest file,
+# so a stamp that did not run is caught here rather than shipping by tag.
+verify_release_image_digests() {
+  local version="${1:-}"
+  local release_commit="${2:-}"
+
+  if [ -z "${version}" ] || [ -z "${release_commit}" ]; then
+    echo "❌ ERROR: version and release_commit are required for verify_release_image_digests." >&2
+    return 1
+  fi
+
+  local recorded
+  if ! recorded="$(git show "${release_commit}:${RELEASE_DIGESTS_FILE}" 2>/dev/null)"; then
+    echo "❌ ERROR: Release commit ${release_commit:0:7} carries no ${RELEASE_DIGESTS_FILE}; its profile images would render by tag." >&2
+    return 1
+  fi
+  if ! grep -qE "^appVersion: \"${version}\"$" <<<"${recorded}"; then
+    echo "❌ ERROR: ${RELEASE_DIGESTS_FILE} at ${release_commit:0:7} is not for ${version}." >&2
+    return 1
+  fi
+
+  local registry_prefix img digest promoted raw failed=0
+  registry_prefix="$(get_registry_prefix)"
+  for img in "${RELEASE_PROFILE_DIGEST_IMAGES[@]}"; do
+    digest="$(sed -n -E "s/^  ${img}: (sha256:[a-f0-9]{64})$/\1/p" <<<"${recorded}")"
+    if [ -z "${digest}" ]; then
+      echo "❌ ERROR: ${RELEASE_DIGESTS_FILE} records no digest for ${img}." >&2
+      failed=1
+      continue
+    fi
+    promoted="$(get_image_manifest_digest "${registry_prefix}/${img}:${version}" || true)"
+    if [ "${promoted}" = "${digest}" ]; then
+      echo "    ✅ ${img}:${version} is ${digest}"
+      continue
+    fi
+    if raw="$(docker buildx imagetools inspect --raw "${registry_prefix}/${img}:${version}" 2>/dev/null)" && grep -q "${digest}" <<<"${raw}"; then
+      echo "    ✅ ${img}:${version} lists ${digest}"
+      continue
+    fi
+    echo "❌ ERROR: ${registry_prefix}/${img}:${version} is '${promoted:-unreadable}', not the recorded ${digest}." >&2
+    failed=1
+  done
+  return "${failed}"
+}
+
 # Validates if a release tag commit is either directly the candidate commit
 # or a single-parent stamped child commit derived from the candidate.
 is_valid_stamped_or_direct_release_commit() {
@@ -2292,6 +2404,7 @@ create_stamped_release_commit() {
   candidate_files+=(
     "${RELEASE_TERRAFORM_EXAMPLE_VARS}"
     "${RELEASE_TERRAFORM_EXAMPLE_TFVARS}"
+    "${RELEASE_DIGESTS_FILE}"
   )
 
   # Refuse to proceed if any release candidate files have uncommitted changes
@@ -2321,6 +2434,11 @@ create_stamped_release_commit() {
   # 2. Stamp release versions across installer scripts, Helm Chart.yaml, and Terraform defaults
   if ! stamp_release_versions "${version}" "${repo_dir}"; then
     echo "❌ ERROR: Failed to stamp release versions." >&2
+    return 1
+  fi
+  # 2b. Record the shipped profile images' digests (RELEASE_STAMP_IMAGE_DIGESTS).
+  if ! stamp_release_image_digests "${version}" "${target_sha}" "${repo_dir}"; then
+    echo "❌ ERROR: Failed to stamp release image digests." >&2
     return 1
   fi
 

@@ -21,6 +21,22 @@ the way (a gateway its egress rules do not name), set
 hindsight.api.networkPolicy.enabled=false or name the gateway in
 hindsight.api.networkPolicy.additionalEgress, and leave this one on.
 {{- end }}
+{{- $releaseDigests := (.Files.Get "release-digests.yaml" | fromYaml) | default dict }}
+{{- if and .Values.platformAgent.enabled $releaseDigests.images }}
+{{- $profileImageTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString }}
+
+{{- if ne $profileImageTag (toString .Chart.AppVersion) }}
+NOTE: platformAgent.deployment.image.tag is {{ $profileImageTag }}, not this chart's
+appVersion {{ .Chart.AppVersion }}, so the shipped profiles' persona and worker images render
+by tag, not by the digests this release recorded.
+{{- else }}
+NOTE: the shipped profiles' persona and worker images render by the digests this
+release recorded, for each profile that keeps the chart's own repository and tag.
+{{- end }}
+Each AgentProfile's kubeagents.x-k8s.io/image-pin annotation says which images are
+pinned and why:
+  kubectl -n {{ .Release.Namespace }} get agentprofiles -o custom-columns='NAME:.metadata.name,PIN:.metadata.annotations.kubeagents\.x-k8s\.io/image-pin'
+{{- end }}
 {{- $profiles := .Values.profiles | default dict }}
 {{- $fleetAudit := $profiles.fleetAudit | default dict }}
 {{- $clusterProfile := $profiles.cluster | default dict }}

@@ -1,0 +1,129 @@
+"""The release stamp records the shipped profile images' digests in the stamped
+release commit (stamp_release_image_digests), and the verify step checks them
+against the promoted images (verify_release_image_digests).
+
+A fake `docker` on PATH answers `docker buildx imagetools inspect` with a digest
+derived from the image's name, so the candidate's and the promoted image of one
+name agree unless FAKE_DOCKER_SALT moves the promoted side.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import stat
+import subprocess
+import tempfile
+import unittest
+
+from tests.testing.common import create_mock_git_repo, get_isolated_test_env
+from tests.testing.release import MOCK_TARGET_RELEASE_TAG, populate_mock_release_files
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_TAG_GA_RELEASE_SH = _REPO_ROOT / "scripts" / "release" / "tag_ga_release.sh"
+_COMMON_SH = _REPO_ROOT / "scripts" / "release" / "common.sh"
+_DIGESTS_FILE = "charts/kube-agents/release-digests.yaml"
+_STAMPED_IMAGES = re.findall(
+    r'"([a-z0-9-]+)"', re.search(r"RELEASE_PROFILE_DIGEST_IMAGES=\(\n(.*?)\n\)", _COMMON_SH.read_text(), re.S).group(1)
+)
+
+_FAKE_DOCKER = r"""#!/usr/bin/env bash
+img="${!#}"
+name="${img##*/}"
+name="${name%%:*}"
+case "${img}" in
+  *":${FAKE_DOCKER_PROMOTED_TAG:-__none__}") salt="${FAKE_DOCKER_SALT:-}" ;;
+  *) salt="" ;;
+esac
+if [ -n "${FAKE_DOCKER_FAIL:-}" ] && [ "${name}" = "${FAKE_DOCKER_FAIL}" ]; then
+  exit 1
+fi
+digest="sha256:$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "${name}${salt}")"
+case " $* " in
+  *" --raw "*) printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"digest":"%s"}}' "${digest}" ;;
+  *) echo "${digest}" ;;
+esac
+"""
+
+
+def _expected_digest(name):
+    import hashlib
+
+    return "sha256:" + hashlib.sha256(name.encode()).hexdigest()
+
+
+class ReleaseImageDigestsTest(unittest.TestCase):
+    def setUp(self):
+        self._bin = tempfile.TemporaryDirectory()
+        docker = pathlib.Path(self._bin.name) / "docker"
+        docker.write_text(_FAKE_DOCKER)
+        docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
+        self.temp_dir, self.repo_dir, self.git = create_mock_git_repo()
+        populate_mock_release_files(self.repo_dir)
+        self.git("add", ".")
+        self.git("commit", "-m", "feat: populate release files")
+        self.head = self.git("rev-parse", "HEAD").stdout.strip()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+        self._bin.cleanup()
+
+    def _env(self, **overrides):
+        return get_isolated_test_env(overrides=overrides, bin_dir=self._bin.name)
+
+    def _tag(self, **env):
+        return subprocess.run(
+            ["bash", str(_TAG_GA_RELEASE_SH), MOCK_TARGET_RELEASE_TAG, self.head],
+            capture_output=True, text=True, cwd=self.repo_dir, env=self._env(**env),
+        )
+
+    def _verify(self, release_commit, **env):
+        script = f'source "{_COMMON_SH}"; verify_release_image_digests "{MOCK_TARGET_RELEASE_TAG}" "{release_commit}"'
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=self.repo_dir, env=self._env(**env))
+
+    def test_the_release_commit_records_each_profile_image_digest(self):
+        proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recorded = self.git("show", f"{MOCK_TARGET_RELEASE_TAG}:{_DIGESTS_FILE}").stdout
+        self.assertIn(f'appVersion: "{MOCK_TARGET_RELEASE_TAG}"', recorded)
+        self.assertEqual(7, len(_STAMPED_IMAGES))
+        for img in _STAMPED_IMAGES:
+            self.assertIn(f"  {img}: {_expected_digest(img)}\n", recorded, img)
+        # main keeps no digest file: a checkout of main renders by tag.
+        self.assertFalse((pathlib.Path(self.repo_dir) / _DIGESTS_FILE).exists())
+
+    def test_without_the_switch_the_stamp_records_no_digests(self):
+        proc = self._tag()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        listed = self.git("ls-tree", "-r", "--name-only", MOCK_TARGET_RELEASE_TAG).stdout.split()
+        self.assertNotIn(_DIGESTS_FILE, listed)
+
+    def test_a_digest_that_cannot_be_read_fails_the_stamp(self):
+        proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true", FAKE_DOCKER_FAIL="persona-tse")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Failed to read the digest", proc.stderr)
+        self.assertNotIn(MOCK_TARGET_RELEASE_TAG, self.git("tag", "--list").stdout.split())
+
+    def test_the_verify_step_passes_when_the_promoted_images_match(self):
+        self.assertEqual(self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true").returncode, 0)
+        commit = self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip()
+        proc = self._verify(commit)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_the_verify_step_fails_when_a_promoted_image_differs(self):
+        self.assertEqual(self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true").returncode, 0)
+        commit = self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip()
+        proc = self._verify(commit, FAKE_DOCKER_PROMOTED_TAG=MOCK_TARGET_RELEASE_TAG, FAKE_DOCKER_SALT="-rebuilt")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("not the recorded", proc.stderr)
+
+    def test_the_verify_step_fails_without_a_digest_file(self):
+        self.assertEqual(self._tag().returncode, 0)
+        commit = self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip()
+        proc = self._verify(commit)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("carries no", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
