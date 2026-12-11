@@ -7,6 +7,16 @@ import (
 	"unicode"
 )
 
+const (
+	// lineQuotes counts four kinds of quote: " and ', plain and escaped.
+	// The escaped kinds follow the plain ones.
+	escapedQuoteKinds = 2
+	quoteKinds        = 2 * escapedQuoteKinds
+	// kvSeparators are the bytes inlineKVSecretPattern takes between a key
+	// and its value.
+	kvSeparators = "=:"
+)
+
 var (
 	inlineTokenValuePattern = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|ya29\.[A-Za-z0-9._-]{16,}|1//[0-9A-Za-z_-]{20,}|AIza[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|r8_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})`)
 	// A private-key armour header ends in "PRIVATE KEY-----" (PEM, OpenSSH,
@@ -1654,15 +1664,122 @@ func scrubProseSecrets(s string, sink secretSink) string {
 // value where it stands in s. A bare lower-case key used as a label in the
 // middle of a sentence ("rotate the token: run ...") keeps a value that is
 // one plain word.
+//
+// Text inside a JSON, Go or shell string holds its line breaks and tabs as
+// backslash escapes, and a key straight after one stands glued to the
+// escape's last byte. The text is read a second time with the escapes
+// written out (escapesWrittenOut), for those keys only: such a key then
+// opens a line or follows a blank, and its pair is read as it is with the
+// line break or the blank itself. What either read finds is redacted.
 func scrubInlineKVSecrets(s string, sink secretSink) string {
-	return scrubNormalized(s, sink, kvSecretSpans)
+	n, idx, code := normalizeMarkdownSpans(s)
+	var spans [][2]int
+	// A span that both reads report is tracked one time.
+	var tracked map[[2]int]bool
+	rec := func(lo, hi int, named bool) {
+		if hi <= lo {
+			return
+		}
+		if idx != nil {
+			lo, hi = idx[lo], idx[hi-1]+1
+		}
+		span := [2]int{lo, hi}
+		spans = append(spans, span)
+		if named && !tracked[span] {
+			if tracked == nil {
+				tracked = make(map[[2]int]bool)
+			}
+			tracked[span] = true
+			sink.emit(s[lo:hi])
+		}
+	}
+	kvSecretSpans(n, code, nil, rec)
+	if written, ok := escapesWrittenOut(n); ok {
+		afterEscape := func(at int) bool { return at > 0 && written[at-1] != n[at-1] }
+		kvSecretSpans(written, code, afterEscape, rec)
+	}
+	return redactSpans(s, mergeSpans(spans))
 }
 
+// escapesWrittenOut is s with each backslash escape of a line break, a
+// carriage return or a tab written out at the same length, so every byte
+// keeps its place: \n is a line break and a blank, \r a carriage return and
+// a blank, \t two blanks. Backslashes in front of the escape's own, as a
+// string escaped two times has them, are part of it and are blanks too. A
+// key after an escaped line break then opens a line. ok is false when s
+// holds no such escape. Any other backslash sequence is left as written.
+func escapesWrittenOut(s string) (written string, ok bool) {
+	if strings.IndexByte(s, '\\') < 0 {
+		return "", false
+	}
+	var out []byte
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			continue
+		}
+		last := i
+		for last+1 < len(s) && s[last+1] == '\\' {
+			last++
+		}
+		c, isEscape := escapeAt(s, last+1)
+		if !isEscape {
+			i = last
+			continue
+		}
+		if out == nil {
+			out = []byte(s)
+		}
+		out[i] = c
+		for j := i + 1; j <= last+1; j++ {
+			out[j] = ' '
+		}
+		i = last + 1
+	}
+	if out == nil {
+		return "", false
+	}
+	return string(out), true
+}
+
+// escapeAt reads the letter after a backslash at s[at]: the byte that
+// escapesWrittenOut writes for the escape, a blank for a tab, or ok false
+// when the letter makes no escape that it writes out.
+func escapeAt(s string, at int) (c byte, ok bool) {
+	if at >= len(s) {
+		return 0, false
+	}
+	switch s[at] {
+	case 'n':
+		return '\n', true
+	case 'r':
+		return '\r', true
+	case 't':
+		return ' ', true
+	}
+	return 0, false
+}
+
+// noSpan is the rec of a pair that kvSecretSpans reads and does not report.
+func noSpan(int, int, bool) {}
+
 // kvSecretSpans reports, through rec, the span of each value
-// scrubInlineKVSecrets redacts in s.
-func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
+// scrubInlineKVSecrets redacts in s. With only, it reports a pair only where
+// only says so of the place its key (an opening quote included) starts; each
+// other pair is read and not reported, so the loop goes on as it does in a
+// read of the whole text.
+func kvSecretSpans(s string, code [][2]int, only func(at int) bool, rec func(lo, hi int, named bool)) {
 	pos := 0
-	for pos < len(s) {
+	var quotes lineQuotes
+	// A later pair of a run is read out of turn (below); after it the loop
+	// goes on from resumeAt, the place it goes on from with no such pair,
+	// also when the later pair's value ends the text.
+	laterPair, resumeAt := false, 0
+	for pos < len(s) || resumeAt > 0 {
+		if laterPair {
+			laterPair = false
+		} else if resumeAt > 0 {
+			pos, resumeAt = resumeAt, 0
+		}
 		loc := inlineKVSecretPattern.FindStringSubmatchIndex(s[pos:])
 		if loc == nil {
 			return
@@ -1679,6 +1796,10 @@ func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
 		pos = matchEnd
 		if !inlineSecretKey(key) {
 			continue
+		}
+		rec := rec
+		if only != nil && !only(matchStart) {
+			rec = noSpan
 		}
 		rest := s[matchEnd:]
 		if rest == "" || rest[0] == '\r' || rest[0] == '\n' {
@@ -1828,8 +1949,90 @@ func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
 			}
 			rec(matchEnd, matchEnd+valLen, named)
 			pos = matchEnd + valLen
+			// In a run of pairs with no blank between them
+			// (password=x&token="y") the scan above ends after a later pair's
+			// key and separator, at the quote that opens its value. The loop
+			// reads that pair next, as its own pair, and then goes on from
+			// the quote.
+			if k, ok := tailKeyStart(rest[:valLen]); ok && quotes.opensAt(s, pos) {
+				laterPair, resumeAt, pos = true, pos, matchEnd+k
+			}
 		}
 	}
+}
+
+// lineQuotes counts the quotes on the line up to a place that only moves
+// forward through the text, so that one read of the text costs one pass. It
+// counts the two quote characters apart, and an escaped quote apart from a
+// plain one.
+type lineQuotes struct {
+	at     int
+	counts [quoteKinds]int
+}
+
+// quoteKindAt is which kind of quote stands at s[at:], and how many bytes it
+// takes: a plain " or ', or one behind a backslash.
+func quoteKindAt(s string, at int) (kind, n int) {
+	if at >= len(s) {
+		return 0, 0
+	}
+	switch s[at] {
+	case '"':
+		return 0, 1
+	case '\'':
+		return 1, 1
+	case '\\':
+		if plain, m := quoteKindAt(s, at+1); m == 1 {
+			return plain + escapedQuoteKinds, 1 + m
+		}
+	}
+	return 0, 0
+}
+
+// opensAt says whether a quote stands at s[at:] and opens a quoted text: an
+// even count of its kind stands before it on its line. A quote with an odd
+// count before it closes what an earlier one opened.
+func (q *lineQuotes) opensAt(s string, at int) bool {
+	for q.at < at {
+		if s[q.at] == '\n' {
+			q.counts = [quoteKinds]int{}
+		}
+		kind, n := quoteKindAt(s, q.at)
+		if n == 0 || q.at+n > at || apostropheAt(s, q.at) {
+			q.at++
+			continue
+		}
+		q.counts[kind]++
+		q.at += n
+	}
+	kind, n := quoteKindAt(s, at)
+	return n > 0 && q.counts[kind]%2 == 0
+}
+
+// tailKeyStart says whether an unquoted value ends in a key and its
+// separator, and where in the value that key starts.
+func tailKeyStart(value string) (int, bool) {
+	sepAt := len(value) - 1
+	if sepAt < 0 || !strings.Contains(kvSeparators, value[sepAt:]) {
+		return 0, false
+	}
+	k := sepAt
+	for k > 0 && isKVKeyByte(value[k-1]) {
+		k--
+	}
+	return k, k < sepAt
+}
+
+// apostropheAt says whether a ' at s[at] stands between two letters or
+// digits, as in "don't": it is part of a word, and lineQuotes does not count
+// it.
+func apostropheAt(s string, at int) bool {
+	return s[at] == '\'' && at > 0 && at+1 < len(s) && isWordByte(s[at-1]) && isWordByte(s[at+1])
+}
+
+// isKVKeyByte says whether c can stand in a key inlineKVSecretPattern reads.
+func isKVKeyByte(c byte) bool {
+	return isWordByte(c) || c == '_' || c == '.' || c == '-'
 }
 
 var (
