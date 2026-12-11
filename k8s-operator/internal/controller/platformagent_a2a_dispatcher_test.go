@@ -12,6 +12,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -886,4 +887,34 @@ func without(s, drop []string) []string {
 		}
 	}
 	return out
+}
+
+// The dispatcher's fence admits the collector's namespace on the metrics port
+// and nothing else, on the dispatcher's own pods: the counter names every
+// profile, tier and failure share, so the pod network does not read it.
+func TestTheDispatcherFenceAdmitsOnlyTheCollectorOnTheMetricsPort(t *testing.T) {
+	agent := a2aTestAgent()
+	np := buildA2ADispatcherNetworkPolicy(agent)
+	if np.Name != a2aDispatcherName(agent) || np.Namespace != agent.Namespace {
+		t.Errorf("fence %s/%s", np.Namespace, np.Name)
+	}
+	sel := np.Spec.PodSelector.MatchLabels
+	if len(sel) != len(a2aDispatcherPodSelector(agent)) || sel["app"] != a2aDispatcherName(agent) {
+		t.Errorf("fence selects %v, want the dispatcher's pods", sel)
+	}
+	if len(np.Spec.PolicyTypes) != 1 || np.Spec.PolicyTypes[0] != networkingv1.PolicyTypeIngress {
+		t.Errorf("policy types %v, want Ingress alone", np.Spec.PolicyTypes)
+	}
+	if len(np.Spec.Ingress) != 1 {
+		t.Fatalf("%d ingress rules, want the collector's alone", len(np.Spec.Ingress))
+	}
+	rule := np.Spec.Ingress[0]
+	if len(rule.From) != 1 || rule.From[0].PodSelector != nil || rule.From[0].IPBlock != nil ||
+		rule.From[0].NamespaceSelector == nil || len(rule.From[0].NamespaceSelector.MatchLabels) != 1 ||
+		rule.From[0].NamespaceSelector.MatchLabels[labelMetadataName] != gmpNamespace {
+		t.Errorf("peers %+v, want the %s namespace alone", rule.From, gmpNamespace)
+	}
+	if len(rule.Ports) != 1 || rule.Ports[0].Port == nil || rule.Ports[0].Port.IntVal != a2aDispatcherMetricsPort {
+		t.Errorf("ports %+v, want %d alone", rule.Ports, a2aDispatcherMetricsPort)
+	}
 }

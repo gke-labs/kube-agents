@@ -230,7 +230,7 @@ class HealthRulesRenderTest(unittest.TestCase):
         series = "_".join((consts["metricsNamespace"], consts["metricsSubsystem"], consts["taskEndsName"]))
         ends = dict(re.findall(r'^\s*(End[A-Za-z]+)\s*=\s*"([a-z_]+)"', go, re.MULTILINE))
         failed = {v for v in ends.values() if re.fullmatch("failed_.*", v)}
-        self.assertEqual({"failed_deadline", "failed_lease", "failed_no_worker", "failed_other"}, failed)
+        self.assertEqual({"failed_deadline", "failed_lease", "failed_no_worker", "failed_queue_timeout", "failed_other"}, failed)
         self.assertEqual({"finished", "canceled", "rejected"}, set(ends.values()) - failed)
         # The dispatcher seeds every end at zero from metricsEnds; an End* left
         # out of it would not be seeded, and its first end would be missed.

@@ -84,7 +84,7 @@ func TestEndOfNamesEachDispatcherEnd(t *testing.T) {
 		{lib.StateCanceled, ReasonStopped, EndCanceled},
 		{lib.StateCanceled, ReasonTierEnded, EndCanceled},
 		{lib.StateRejected, ReasonVerifierRefused, EndRejected},
-		{lib.StateRejected, ReasonQueueTimeout, EndRejected},
+		{lib.StateRejected, ReasonQueueTimeout, EndFailedQueue},
 	}
 	for _, c := range cases {
 		if got := endOf(c.state, c.reason); got != c.want {

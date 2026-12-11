@@ -5289,6 +5289,44 @@ Mutation(
         "namespace to kube-proxy's metrics port",
     ),
     Mutation(
+        "C1-dispatcher-fence-selects-no-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("      app: platformagent-a2a-dispatcher\n  policyTypes:\n",
+         "      app: platformagent-a2a-dispatcher-gone\n  policyTypes:\n"),
+        "test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else",
+        "point the dispatcher's fence at a label no pod carries, which leaves "
+        "the dispatcher's metrics listener open to the whole pod network",
+    ),
+    Mutation(
+        "C1-dispatcher-fence-on-the-status-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("      ports:\n        - port: 9098\n          protocol: TCP\n  podSelector:\n",
+         "      ports:\n        - port: 8080\n          protocol: TCP\n  podSelector:\n"),
+        "test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else",
+        "point the dispatcher's fence at the status port instead of the "
+        "metrics port, so the collector cannot scrape and the counter is "
+        "fenced by nothing the scrape needs",
+    ),
+    Mutation(
+        "C1-dispatcher-fence-on-every-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("              kubernetes.io/metadata.name: gke-gmp-system\n      ports:\n        - port: 9098\n          protocol: TCP\n",
+         "              kubernetes.io/metadata.name: gke-gmp-system\n"),
+        "test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else",
+        "drop the ports from the dispatcher's fence, which admits the "
+        "collector's namespace on every port of the dispatcher",
+    ),
+    Mutation(
+        "C1-dispatcher-fence-every-pod-peer",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("              kubernetes.io/metadata.name: gke-gmp-system\n      ports:\n        - port: 9098\n          protocol: TCP\n",
+         "              kubernetes.io/metadata.name: gke-gmp-system\n        - podSelector: {}\n      ports:\n        - port: 9098\n          protocol: TCP\n"),
+        "test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else",
+        "add a peer to the dispatcher's fence admitting every pod in its "
+        "namespace, the agent's own sandbox included on a single-namespace "
+        "install, to the counter",
+    ),
+    Mutation(
         "C1-kube-proxy-proxy-port-admits-every-pod",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",

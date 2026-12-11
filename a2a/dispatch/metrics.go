@@ -38,12 +38,16 @@ const (
 // which carries no state today, so it says the task ended and not how. Every
 // other end is one the dispatcher decided and wrote itself: a failure, by
 // its reason, a cancel (a stop, or an administrator ending the tier), or a
-// refusal at admission. The health rule reads the failed_ values only.
+// refusal at admission. A task that waited past its queue timeout is a
+// failure, though its terminal is rejected: no slot or ready worker took it,
+// which is how a profile whose pods never get Ready shows. The health rule
+// reads the failed_ values only.
 const (
 	EndFinished       = "finished"
 	EndFailedDeadline = "failed_deadline"
 	EndFailedLease    = "failed_lease"
 	EndFailedNoWorker = "failed_no_worker"
+	EndFailedQueue    = "failed_queue_timeout"
 	EndFailedOther    = "failed_other"
 	EndCanceled       = "canceled"
 	EndRejected       = "rejected"
@@ -54,7 +58,7 @@ const (
 var metricsKinds = lib.DispatcherSubmitKinds()
 
 // metricsEnds is every value of the end label, for seed.
-var metricsEnds = []string{EndFinished, EndFailedDeadline, EndFailedLease, EndFailedNoWorker, EndFailedOther, EndCanceled, EndRejected}
+var metricsEnds = []string{EndFinished, EndFailedDeadline, EndFailedLease, EndFailedNoWorker, EndFailedQueue, EndFailedOther, EndCanceled, EndRejected}
 
 // taskDurationBuckets spans a quick lookup to the longest profile deadline
 // in practice: one second to two hours.
@@ -116,8 +120,9 @@ func (m *Metrics) taskEnded(profile, tier, kind, end string, ran time.Duration, 
 // increase() over it misses that first end; a series scraped at zero first
 // does not. The dispatcher runs as one pod, and a new pod starts every series
 // again, so ends between its start and its first scrape can still be missed.
-// That is 14 series per profile and tier. Durations are not seeded: the health
-// rule reads the counter only.
+// That is 16 series per profile and tier. Durations are not seeded: the health
+// rule reads the counter only, and a histogram series is 15 (12 buckets, +Inf,
+// sum, count), up to 150 per profile and tier once each held end has occurred.
 func (m *Metrics) seed(profile, tier, kind string) {
 	if m == nil || !slices.Contains(metricsKinds, kind) {
 		return
@@ -130,6 +135,9 @@ func (m *Metrics) seed(profile, tier, kind string) {
 // endOf names the end of a terminal the dispatcher wrote, in state with
 // reason.
 func endOf(state lib.TaskState, reason string) string {
+	if reason == ReasonQueueTimeout {
+		return EndFailedQueue
+	}
 	switch state {
 	case lib.StateCanceled:
 		return EndCanceled

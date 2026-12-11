@@ -139,8 +139,9 @@ spec:
 The profile dispatcher's metrics-only listener (a2aDispatcherMetricsPort in
 the operator): profile task ends and their durations by profile, tier, kind
 and end (a2a/dispatch/metrics.go). The selector is the operator's app label
-for the dispatcher's pod. No NetworkPolicy selects that pod, so the collector
-needs no rule to reach the port. Empty where the dispatcher does not run.
+for the dispatcher's pod. The operator's fence on that pod
+(buildA2ADispatcherNetworkPolicy) admits the collector on this port and no
+other peer. Empty where the dispatcher does not run.
 */}}
 apiVersion: monitoring.googleapis.com/v1
 kind: PodMonitoring
@@ -865,6 +866,34 @@ spec:
       ports:
         - protocol: TCP
           port: 9096
+---
+{{- /*
+The profile dispatcher's metrics port, for the scraper namespace. The
+operator's own fence on the dispatcher (buildA2ADispatcherNetworkPolicy)
+admits gke-gmp-system alone; this admits the Prometheus or VictoriaMetrics
+scraper beside it.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Values.platformAgent.name }}-disp-mon-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ .Values.platformAgent.name }}-a2a-dispatcher
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.platformAgent.monitoringScraperNamespace | quote }}
+      ports:
+        - protocol: TCP
+          port: 9098
 ---
 {{- if and .Values.platformAgent.integration.teams.enabled (dig "inbound" "enabled" false .Values.platformAgent.integration.teams) }}
 apiVersion: networking.k8s.io/v1

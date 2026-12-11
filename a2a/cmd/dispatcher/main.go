@@ -336,15 +336,19 @@ func serve(ctx context.Context, log *slog.Logger, s settings, kube kubernetes.In
 	// operator builds warm pools for the read tier only).
 	d.UseJobs(dispatch.NewKubeJobs(kube, store.Config))
 	if s.metricsPort != 0 {
+		// A listener that can't bind costs the counters, never the
+		// dispatching, as the gateway's metrics listener never stops the
+		// gateway: logged, and the scrape alert sees the job down.
 		msrv, err := serveMetrics(log, s.metricsPort, d.Metrics().Handler())
 		if err != nil {
-			return err
+			log.Error("metrics listener not started; dispatching without it", "err", err)
+		} else {
+			defer func() {
+				sctx, scancel := context.WithTimeout(context.Background(), statusTimeout)
+				defer scancel()
+				_ = msrv.Shutdown(sctx)
+			}()
 		}
-		defer func() {
-			sctx, scancel := context.WithTimeout(context.Background(), statusTimeout)
-			defer scancel()
-			_ = msrv.Shutdown(sctx)
-		}()
 	}
 	pr.setDispatcher(d.Ready)
 	log.Info("dispatching", "configmap", s.configMap, "profileNamespace", profileNS)
@@ -508,9 +512,10 @@ func metricsPort(value string) (int, error) {
 }
 
 // serveMetrics serves handler on metricsPath at port, on every interface:
-// its caller, the collector, is on the pod network. Every other path is 404,
-// and every method but GET (and HEAD) 405. A port that can't be bound is an
-// error, so a misdeclared port fails the start rather than go dark.
+// its caller, the collector, is on the pod network (the operator's fence
+// admits it alone). Every other path is 404, and every method but GET (and
+// HEAD) 405. A port that can't be bound is an error to the caller, which
+// logs it and dispatches on.
 func serveMetrics(log *slog.Logger, port int, handler http.Handler) (*http.Server, error) {
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
