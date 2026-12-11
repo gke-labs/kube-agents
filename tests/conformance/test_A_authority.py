@@ -2306,6 +2306,105 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs(self) -> None:
+        # I-145: a report credential also reaches the seven read verbs a
+        # repository-read credential reaches, but only for a built-in run of a
+        # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
+        # it. The table ships empty, so the readers are inert until a later
+        # release names a schedule. Driven through _admit_task with a gate
+        # that admits a stand-in, with one schedule listed for the test.
+        cp = h.credential_proxy
+        self.assertEqual({}, dict(cp.REPORT_VCS_READ_SCHEDULES), "the readers ship before any schedule is listed")
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        def tick(**over):
+            # The stand-in carries a write permit the verifier would never
+            # pass on a report credential, so the gate is seen holding the
+            # writes on its own.
+            trigger = dict(name="schedule/project-review", origin="builtin", stream="project-review")
+            changes = over.pop("trigger", {})
+            trigger.update(changes or {})
+            fields = dict(
+                report_only=True, repo_read_only=False, claims_only=False, profile="project-planner",
+                trigger=None if changes is None else types.SimpleNamespace(**trigger),
+                permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}),
+            )
+            fields.update(over)
+            return types.SimpleNamespace(**fields)
+
+        def admit(task, method: str, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        reads = [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.REPO_READ_VCS_VERBS)]
+        self.assertEqual(7, len(reads))
+        # Shipped empty: a tick of any schedule keeps the audit-report routes alone.
+        for method, path in reads:
+            with self.subTest(table="shipped", path=path):
+                admitted, replies = admit(tick(), method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        original = cp.REPORT_VCS_READ_SCHEDULES
+        cp.REPORT_VCS_READ_SCHEDULES = types.MappingProxyType({"project-review": "project-planner"})
+        try:
+            for method, path in reads + [("GET", "/v1/audit-reports/project-review/acme%2Fgitops/latest")]:
+                with self.subTest(listed=path):
+                    admitted, replies = admit(tick(), method, path)
+                    self.assertTrue(admitted, replies)
+            refused = [
+                ("POST", "/v1/exec"),
+                ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
+                ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+                ("GET", "/v1/a-route-added-later"),
+                ("GET", "/v1/vcs/clone"),
+                ("POST", "/v1/vcs/clone?x=1"),
+                ("POST", "/v1/vcs/issue_list"),
+                ("POST", "/v1/vcs/capabilities"),
+            ]
+            refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(
+                cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - cp.REPO_READ_VCS_VERBS
+            )]
+            self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+            self.assertIn(("POST", "/v1/vcs/publish"), refused)
+            for method, path in refused:
+                with self.subTest(listed_refused=path):
+                    admitted, replies = admit(tick(), method, path)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+            # Only that schedule, as a built-in run, on that profile.
+            for name, task in (
+                ("another schedule", tick(trigger=dict(name="schedule/other", stream="other"))),
+                ("another profile", tick(profile="fleet-audit")),
+                ("a padded profile", tick(profile=" project-planner")),
+                ("not a built-in", tick(trigger=dict(origin="user"))),
+                ("a name the stream doesn't make", tick(trigger=dict(name="schedule/other"))),
+                ("no stream", tick(trigger=dict(name="schedule/", stream=""))),
+                ("no trigger", tick(trigger=None)),
+            ):
+                with self.subTest(refused=name):
+                    admitted, replies = admit(task, "POST", "/v1/vcs/clone")
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        finally:
+            cp.REPORT_VCS_READ_SCHEDULES = original
+        # On a project repository the planner-only gate still decides: the
+        # tick's profile reads one with clone alone, and only as the planner.
+        role = cp.CALLER_ROLE_PROFILE
+        self.assertIsNone(cp.project_read_refusal(role, "project-planner", "project-planner", "clone"))
+        self.assertEqual(cp.RULE_PROJECT_VERB, cp.project_read_refusal(role, "project-planner", "project-planner", "issue-list"))
+        self.assertEqual(cp.RULE_PROJECT_NOT_PLANNER, cp.project_read_refusal(role, "fleet-audit", "project-planner", "clone"))
+        self.assertEqual(cp.RULE_PROJECT_NO_PLANNER, cp.project_read_refusal(role, "project-planner", "", "clone"))
+
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
         # (docs/designs/profile-namespace-bound.md, "Each other route"): no
@@ -5987,6 +6086,37 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('browser.Subscribe("a2a.>",', crosses)
         self.assertIn('t.Fatalf("a browser\'s grants received %s", subj)', crosses)
 
+    def test_A3_the_curator_subscribes_the_project_query_only_with_the_switch(self) -> None:
+        # The operator renders CURATOR_PROJECT_QUERY=true only with the
+        # curator's grants on the project subject and the service replies;
+        # the curator subscribes only when it reads that variable. The two
+        # modules spell it apart, so the names are held equal here: a rename
+        # on one side would silently stop the curator answering.
+        query = (h.REPO_ROOT / "a2a/memory/project_query.go").read_text()
+        curator_go = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator.go").read_text()
+        a2a_name = re.search(r'\bProjectQueryEnvVar\s*=\s*"([^"]+)"', query)
+        op_name = re.search(r'\ba2aCuratorProjectQueryEnvVar\s*=\s*"([^"]+)"', curator_go)
+        self.assertTrue(a2a_name and op_name)
+        self.assertEqual(a2a_name.group(1), op_name.group(1))
+        self.assertRegex(self._go_body(query, "func projectQueryEnabled("),
+                         r'(?m)^\treturn os\.Getenv\(ProjectQueryEnvVar\) == "true"$')
+        curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
+        start = self._go_body(curator, "func (c *Curator) Start(")
+        self.assertRegex(start, r"if projectQueryEnabled\(\) \{\n\t\tpSub, pErr := c\.cfg\.Client\.SubscribeCore\(SubjectProjectQuery,")
+        self.assertEqual(curator.count("SubscribeCore(SubjectProjectQuery"), 1)
+        bus = (h.REPO_ROOT / self._BUS_TEST).read_text()
+        switch = self._go_body(bus, "func TestStartSubscribesTheProjectQueryOnlyWithTheSwitch(")
+        self.assertIn("cur.Start(ctx)", switch)
+        self.assertIn("errors.Is(err, nats.ErrNoResponders)", switch)
+        # The curator's own grant on the subject, and the real-server test
+        # answering with the curator's rendered grants rather than its own.
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        self.assertIn("\t\t\ta2aMemoryProjectSubject,\n", self._go_body(identities, "func curatorIdentity("))
+        nats_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_project_nats_test.go").read_text()
+        crosses = self._go_body(nats_test, "func TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer(")
+        self.assertIn("cur := curatorIdentity(agent, agent.Namespace)", crosses)
+        self.assertIn("publish: { allow: `+quoted(cur.publish)+` }, subscribe: { allow: `+quoted(cur.subscribe)+` }", crosses)
+
     def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
         # The broker answers a refused profile as if a project repository were
         # unregistered; the worker's copy of the gitops-state ConfigMap naming
@@ -6737,6 +6867,123 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         )
 
 
+class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
+    """A3: kubectl through kube-proxy returns no node metadata value of a
+    Config Connector GKE cluster or node pool.
+
+    docs/designs/config-connector-node-metadata.md holds the rule. The
+    redaction is Go and this suite runs no Go:
+    k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go and policy_test.go hold
+    its behaviour (each response shape, the annotations, a body it can't
+    read, and the refused writes). These rows hold the wiring: the two kinds,
+    the value and annotation steps on every view, the refusal of any other kind, the hooks
+    in the handler (before the response cache), the write refusal in the
+    policy, and the switch the operator always sets.
+    """
+
+    def test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads(self) -> None:
+        source = h.text("k8s_api_proxy_nodemetadata_go")
+        self.assertIn('kccContainerGroup     = "container.cnrm.cloud.google.com"', source)
+        self.assertIn('kccClustersResource   = "containerclusters"', source)
+        self.assertIn('kccNodePoolsResource  = "containernodepools"', source)
+        self.assertIn('redactedNodeMetadataValue          = "[REDACTED]"', source)
+        self.assertIn(
+            "return info.IsResourceRequest && info.APIGroup == kccContainerGroup &&\n"
+            "\t\t(info.Resource == kccClustersResource || info.Resource == kccNodePoolsResource)\n",
+            h.go_function_body(source, "isKCCNodeMetadataResource"),
+        )
+        # The annotation values a read keeps: Config Connector's settings, by exact key.
+        kept = re.search(r"var kccSettingAnnotations = sets\.New\(\n(.*?)\n\)\n", source, re.S)
+        self.assertIsNotNone(kept)
+        assert kept is not None
+        self.assertEqual(
+            sorted(re.findall(r'^\t"([^"]+)",$', kept.group(1), re.M)),
+            sorted("cnrm.cloud.google.com/" + key for key in (
+                "project-id", "folder-id", "organization-id", "deletion-policy", "state-into-spec",
+                "management-conflict-prevention-policy", "reconcile-interval-in-seconds",
+                "remove-default-node-pool",
+            )),
+        )
+        redact = h.go_function_body(source, "redactKCCObject")
+        self.assertIn("redacted := redactAnnotations(obj)\n", redact)
+        self.assertRegex(redact, r"\t+for key := range metadata \{\n\t+metadata\[key\] = redactedNodeMetadataValue\n")
+        self.assertIn(
+            "\t\tif key == initialEventsEndAnnotation && value == \"true\" {\n\t\t\tcontinue\n\t\t}\n"
+            "\t\tif !kccSettingAnnotations.Has(key) {\n"
+            "\t\t\tannotations[key] = redactedNodeMetadataValue\n",
+            h.go_function_body(source, "redactAnnotations"),
+        )
+        self.assertIn('initialEventsEndAnnotation = "k8s.io/initial-events-end"', source)
+        # A Table may carry only the printer columns, none of which reads spec.
+        columns = re.search(r"var kccTableColumns = sets\.New\(([^)]*)\)\n", source)
+        self.assertIsNotNone(columns)
+        assert columns is not None
+        self.assertEqual(sorted(re.findall(r'"([^"]+)"', columns.group(1))), ["Age", "Name", "Ready", "Status", "Status Age"])
+        self.assertIn(
+            "kind == asTable:\n\t\tif err := s.checkTableColumns(obj); err != nil {\n\t\t\treturn err\n",
+            h.go_function_body(source, "redactInStream"),
+        )
+        # Column definitions that aren't an array are refused. None at all passes only after an
+        # earlier Table of the same response had its definitions judged (a watch's later
+        # events); a buffered body and a watch each get their own stream.
+        check = h.go_function_body(source, "checkTableColumns")
+        self.assertIn("\tif raw == nil {\n\t\tif s.columnsJudged {\n\t\t\treturn nil\n\t\t}\n\t\treturn errors.New(", check)
+        self.assertIn("\tcolumns, ok := raw.([]any)\n\tif !ok {\n\t\treturn errors.New(", check)
+        self.assertIn("\t\tif !kccTableColumns.Has(name) {\n\t\t\treturn fmt.Errorf(", check)
+        self.assertIn("\ts.columnsJudged = true\n\treturn nil\n", check)
+        self.assertIn("\tstream := &nodeMetadataStream{}\n", h.go_function_body(source, "redactNodeMetadataResponse"))
+        # A metadata-only view of these kinds takes the same steps.
+        self.assertRegex(
+            h.go_function_body(source, "redactInStream"),
+            r"kind == asPartial:\n\t\treturn redactKCCObject\(obj\)\n"
+            r"[^\n]*kind == asPartialList:\n\t\treturn eachItem\(obj, redactKCCObject\)\n",
+        )
+        self.assertRegex(
+            h.go_function_body(source, "redactInStream"),
+            r"\tdefault:\n\t\treturn fmt\.Errorf\(",
+        )
+
+        handler = h.text("k8s_api_proxy_handler_go")
+        self.assertRegex(
+            handler,
+            r"\tif h\.policy\.RedactSecrets && isKCCNodeMetadataResource\(info\) \{\n"
+            r"\t\tctx = context\.WithValue\(ctx, nodeMetadataRedactionKey\{\}, rewriteNodeMetadataRequest\(out\.Header, info\)\)\n",
+        )
+        # In the upstream round trip, so the response cache stores the redacted body.
+        start = handler.index("baseRoundTrip := func(")
+        end = handler.index("\n\t}\n", start)
+        self.assertRegex(
+            handler[start:end],
+            r"nodeMetadataRedactionKey\{\}\)\.\(\*nodeMetadataRedaction\); ok && resp != nil \{\n"
+            r"\t\t\tredactNodeMetadataResponse\(resp, plan,",
+        )
+
+        self.assertIn('redactSecretsEnv  = "KUBE_PROXY_REDACT_SECRETS"', h.text("k8s_api_proxy_server_go"))
+        self.assertIn('{Name: "KUBE_PROXY_REDACT_SECRETS", Value: "true"},', h.text("kube_proxy_manifests_go"))
+        for fixture, documents in h.golden_documents().items():
+            proxies = [
+                d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith("-kube-proxy")
+            ]
+            self.assertEqual(1, len(proxies), fixture)
+            values = [
+                env.get("value")
+                for container in h.containers_of(proxies[0])
+                for env in container.get("env") or []
+                if env["name"] == "KUBE_PROXY_REDACT_SECRETS"
+            ]
+            self.assertEqual(["true"], values, fixture)
+
+    def test_A3_kube_proxy_refuses_writes_to_config_connector_clusters_and_node_pools(self) -> None:
+        # A write answers with the stored object, and a JSON patch can copy a
+        # node metadata value into a field the redaction keeps.
+        self.assertRegex(
+            h.go_function_body(h.text("k8s_api_proxy_policy_go"), "Evaluate"),
+            r"\tif p\.RedactSecrets && isKCCNodeMetadataResource\(info\) && "
+            r"\(info\.Verb == verbUpdate \|\| info\.Verb == verbPatch\) \{\n"
+            r"\t\treturn forbidden\(ReasonNodeMetadataWriteBlocked,",
+        )
+
+
 class A2EffectiveAuthorityIsAnIntersection(unittest.TestCase):
     """A2: bucket 3 for the mechanism, bucket 2 for the outcome.
 
@@ -6849,24 +7096,6 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             h.text("exec_tier_env_go"),
             r"credentialProxyA2AChatCallersEnvVar:\s*true",
             "the exec tier drops the a2a-chat binding while keeping the A2A gateway as a caller",
-        )
-
-    def test_A3_the_exec_tier_keeps_only_two_secret_volumes(self) -> None:
-        # The exec tier runs N copies of the broker with no credential: it
-        # drops every Secret-backed volume by source, keeping by name only the
-        # outbound proxy's CA bundle (public certificates) and the profile
-        # identity map (ServiceAccount names). A third name there would hand a
-        # Secret to every exec pod.
-        match = re.search(
-            r"if volumeHoldsSecret\(v\)((?:\s*&&\s*v\.Name != \w+)+)\s*\{",
-            h.text("exec_tier_volumes_go"),
-        )
-        self.assertIsNotNone(match, "the exec tier's Secret volume filter moved")
-        assert match is not None
-        self.assertEqual(
-            sorted(re.findall(r"v\.Name != (\w+)", match.group(1))),
-            ["outboundCAVolumeName", "profileIdentitiesVolumeName"],
-            "the exec tier keeps a Secret volume beyond the outbound CA and the profile identity map",
         )
 
     def test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule(self) -> None:
@@ -7221,6 +7450,44 @@ def parity_drift(derived: set[str], recorded: set[str]) -> list[str]:
             lines.append(PARITY_COUNT_CHANGED.format(stem=stem, old=counted(before)[1] or 1, new=count or 1))
     lines.extend(PARITY_STALE_SITE.format(site=site) for site in sorted(stale.values()))
     return lines
+
+
+class A3TheExecTierMountsNoSecretBeyondTwo(unittest.TestCase):
+    """A3: the exec tier keeps only two Secret-backed volumes, by name.
+
+    The exec tier is N copies of the broker with no credential of its own. Its
+    volume filter drops every Secret-backed volume by source, except the
+    outbound proxy's CA bundle and the profile identity map. This class pins
+    the filter's text; the Go tests named below hold what it renders.
+    """
+
+    def test_A3_the_exec_tier_keeps_only_two_secret_volumes(self) -> None:
+        # A text pin, not a render check: it reads the filter's condition and
+        # the names it keeps, so a change that keeps the same text but drops
+        # nothing (`dropped[v.Name] = false`, or a second loop that adds a
+        # volume back) passes it. The rendered volumes are held in Go:
+        # TestTheExecTierMountsNoForgeCredentials and
+        # TestTheExecTierDropsEverySecretBackedVolume
+        # (credential_proxy_exec_tier_test.go), and
+        # TestTheExecTierKeepsTheBundleAndNoOtherSecretVolume
+        # (platformagent_outbound_ca_test.go) for the outbound CA it keeps.
+        #
+        # The exec tier runs N copies of the broker with no credential: it
+        # drops every Secret-backed volume by source, keeping by name only the
+        # outbound proxy's CA bundle (public certificates) and the profile
+        # identity map (ServiceAccount names). A third name there would hand a
+        # Secret to every exec pod.
+        match = re.search(
+            r"if volumeHoldsSecret\(v\)((?:\s*&&\s*v\.Name != \w+)+)\s*\{",
+            h.text("exec_tier_volumes_go"),
+        )
+        self.assertIsNotNone(match, "the exec tier's Secret volume filter moved")
+        assert match is not None
+        self.assertEqual(
+            sorted(re.findall(r"v\.Name != (\w+)", match.group(1))),
+            ["outboundCAVolumeName", "profileIdentitiesVolumeName"],
+            "the exec tier keeps a Secret volume beyond the outbound CA and the profile identity map",
+        )
 
 
 class A3TheBrokersProfileKubectlRulesNameTheirKubeProxyCounterparts(unittest.TestCase):

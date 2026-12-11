@@ -12,3 +12,10 @@ tools:
   - shell
 requires:
   commands: [python3, git]
+answer:
+  # The verdict lines "## The answer" in instructions.md tells the model to
+  # open with. The worker withholds a reply that opens any other way, so a
+  # reply carrying the model's working ahead of its answer never reaches the
+  # asker (#8767). TestTheProjectPlannerAnswerContractMatchesItsVerdictLines
+  # keeps this list and those lines the same.
+  opensWith: ["Yes:", "Not that I can find", "Partly:"]
