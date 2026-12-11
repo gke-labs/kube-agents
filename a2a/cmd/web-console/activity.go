@@ -166,8 +166,8 @@ var (
 	gkeLocationSuffix       = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
 	prLifecycleStatePattern   = regexp.MustCompile(`^\[pr-lifecycle\]\s+state=([a-z_]+)`)
 	selfHealedSignalPattern   = regexp.MustCompile(`(?i)\b(self-healed|already healthy|already running and ready|back to healthy|no longer failing|resolved on its own|no action needed|no fix required|no code change needed|workload (?:has )?recovered|pods? (?:have |has )?recovered)\b`)
-	negatedRecoveryPattern    = regexp.MustCompile(`(?i)\b(not|never|hasn't|haven't|didn't|did not|has not|have not|cannot|unable to|failed to)\s+(?:self-heal\w*|recover\w*|resolv\w*|healthy)\b`)
-	stillFailingSignalPattern = regexp.MustCompile(`(?i)\b(still failing|still crashloop|still oom|still pending|unschedulable|needs manual|manual intervention|requires fix|needs fix|recommend (?:raising|increasing|updating|changing|setting|adding)|should (?:raise|increase|update|change|set|add)|open a pr|manifest fix)\b`)
+	negatedRecoveryPattern    = regexp.MustCompile(`(?i)\b(?:not|never|hasn't|haven't|didn't|did not|has not|have not|cannot|can't|unable|failed)\b[^.!?\n;]{0,48}\b(?:self-heal\w*|recover\w*|resolv\w*|healthy|running and ready)\b`)
+	stillFailingSignalPattern = regexp.MustCompile(`(?i)\b(still\s+\w+|crashloop\w*|oomkill\w*|imagepullbackoff|errimagepull|unschedulable|evicted|degraded|unhealthy|restarting|partially\s+recover\w*|partial\s+recovery|remaining\s+(?:pods?|failures?|errors?|issues?)|needs manual|manual intervention|requires fix|needs fix|recommend (?:raising|increasing|updating|changing|setting|adding)|should (?:raise|increase|update|change|set|add)|open a pr|manifest fix|[1-9]\d*\s+(?:pods?|replicas?|containers?)\s+(?:still|failing|crashing|pending|unhealthy|not ready))\b`)
 
 	// summaryKinds are the kinds a channel reads content for.
 	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true}
@@ -566,26 +566,33 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 	var agents []string
 	var prRefs []pullRequestRef
 	var sawKanban bool
+	var crossedFollowupUser bool
 	var newestKanbanDiag string
 	var postKanbanAssistant string
+	headTruncated := len(first) > 0 && len(latest) > 0 && latest[0].ID > first[0].ID
 	for i := len(latest) - 1; i >= 0; i-- {
 		_, mSkills := extractMessageToolActivity(latest[i])
 		skills = mergeSkills(skills, mSkills...)
 		if hasText(latest[i]) {
 			skills = mergeSkills(skills, extractTextSkills(kind, sid, *latest[i].Content, nil)...)
 			if latest[i].Role == roleUser {
+				trimmedUser := strings.TrimSpace(*latest[i].Content)
 				if card, ok := s.parseKanbanCard(*latest[i].Content); ok {
-					sawKanban = true
+					if !crossedFollowupUser {
+						sawKanban = true
+					}
 					if card.Assignee != "" {
 						agents = mergeSkills(agents, card.Assignee)
 					}
 					if strings.TrimSpace(card.Summary) != "" {
 						prRefs = mergePullRequestRefs(prRefs, extractPullRequestRefs(card.Summary)...)
 						cardBlocked, cardFailed := classifyKanbanStatus(strings.ToLower(card.Status))
-						if newestKanbanDiag == "" && !cardBlocked && !cardFailed {
+						if !crossedFollowupUser && newestKanbanDiag == "" && !cardBlocked && !cardFailed {
 							newestKanbanDiag = strings.TrimSpace(card.Summary)
 						}
 					}
+				} else if !strings.HasPrefix(trimmedUser, prLifecyclePrefix) && (i > 0 || headTruncated) {
+					crossedFollowupUser = true
 				}
 			}
 		}
@@ -596,10 +603,10 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 		trimmedReply := strings.TrimSpace(*latest[i].Content)
 		isNoiseReply := strings.EqualFold(trimmedReply, "[SILENT]") ||
 			strings.HasPrefix(trimmedReply, prLifecyclePrefix)
-		if !sawKanban && postKanbanAssistant == "" && !isNoiseReply {
+		if !crossedFollowupUser && !sawKanban && postKanbanAssistant == "" && !isNoiseReply {
 			postKanbanAssistant = trimmedReply
 		}
-		if out.Latest == "" && !isNoiseReply {
+		if !crossedFollowupUser && out.Latest == "" && !isNoiseReply {
 			out.Latest = summaryLine(*latest[i].Content)
 		}
 		out.Replies++
@@ -613,7 +620,6 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 	out.Skills = skills
 	out.Agents = agents
 	out.PullRequests = prRefs
-	headTruncated := len(first) > 0 && len(latest) > 0 && latest[0].ID > first[0].ID
 	fullDiag := postKanbanAssistant
 	if fullDiag == "" || isRoutingAck(fullDiag) {
 		fullDiag = newestKanbanDiag
@@ -805,6 +811,10 @@ func (s *server) derivePipelineAndTrace(
 					Timestamp: ts,
 				})
 			} else {
+				// A follow-up operator prompt (such as "Re-validate live") starts
+				// a fresh triage turn, so clear prior terminal PR/kanban outcomes.
+				lastPRLifecycleState = ""
+				lastTerminalStatus = ""
 				hops = append(hops, traceHop{
 					Direction: hopDashboardToModel,
 					Actor:     "You",

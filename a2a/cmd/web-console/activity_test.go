@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -705,9 +706,12 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 	if stage != stageNoFixNeeded {
 		t.Fatalf("mixed-signal diagnosis: want %q, got %q", stageNoFixNeeded, stage)
 	}
-	// Negated recovery and transient-cause fix recommendation must stay stageNoFixNeeded.
+	// Negated recovery (including with intervening adverbs) and partial-recovery failure reports must stay stageNoFixNeeded.
 	for _, diag := range []string{
 		"Pod has not recovered after restart; no code change needed yet while investigating.",
+		"Pod did not cleanly recover after restart; pods are still restarting.",
+		"Workload has not yet self-healed and 1 pod not ready.",
+		"2/3 pods recovered, 1 pod still CrashLoopBackOff.",
 		"Transient memory spike triggered OOMKilled; recommend raising memory limit to 512Mi.",
 	} {
 		stage, _, _ = s.derivePipelineAndTrace(
@@ -721,6 +725,49 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		if stage != stageNoFixNeeded {
 			t.Fatalf("negated/fix diagnosis %q: want %q, got %q", diag, stageNoFixNeeded, stage)
 		}
+	}
+
+	// A follow-up prompt ("Re-validate live") after deploy_failed or closed_unmerged
+	// clears the prior PR lifecycle state so the alert re-enters active triage.
+	stage, _, _ = s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleUser, Content: strPtr("Event watcher alert"), Timestamp: fPtr(now - 120)},
+			{Role: roleUser, Content: strPtr("[pr-lifecycle] state=deploy_failed pr=#7"), Timestamp: fPtr(now - 90)},
+			{Role: roleUser, Content: strPtr("Please re-validate this workload live."), Timestamp: fPtr(now - 10)},
+		},
+		nil,
+		false,
+		"",
+		false,
+	)
+	if stage != stageRouting {
+		t.Fatalf("follow-up after deploy_failed: want %q, got %q", stageRouting, stage)
+	}
+}
+
+func TestSummarizeFollowupRevalidateClearsStaleDiagnosis(t *testing.T) {
+	now := float64(time.Now().Unix())
+	body := fmt.Sprintf(`{"data":[
+		{"id":1,"role":"user","content":"Event watcher alert","timestamp":%.0f},
+		{"id":2,"role":"assistant","content":"The pod self-healed and is now Running and Ready.","timestamp":%.0f},
+		{"id":3,"role":"user","content":"Re-validate live: check whether this workload is still healthy.","timestamp":%.0f}
+	]}`, now-120, now-100, now-5)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer gw.Close()
+	s := newServer(config{HermesURL: gw.URL})
+	out, ok := s.summarizeWithCount(context.Background(), "k8s-evt-abcdef12", 3)
+	if !ok {
+		t.Fatalf("expected summarizeWithCount ok")
+	}
+	if out.HasDiagnosis {
+		t.Fatalf("expected HasDiagnosis=false while follow-up re-validation is in flight, got true (Latest=%q)", out.Latest)
+	}
+	if out.PipelineStage != stageRouting {
+		t.Fatalf("expected PipelineStage=%q while follow-up re-validation is in flight, got %q", stageRouting, out.PipelineStage)
 	}
 }
 
