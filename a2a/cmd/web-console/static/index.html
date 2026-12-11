@@ -5858,6 +5858,7 @@
       const ALERTS_STREAM_MAX_BACKOFF_MS = 30000;
       let alertsMobileDetailOpen = false;
       const alertsTraceExpanded = {};
+      let consoleChatPlatform = "";
 
       const WB_STAGE_META = {
         routing: { text: "Routing", cls: "active" },
@@ -5960,7 +5961,8 @@
         } else if (stage === "no_fix_needed") {
           states[1] = "done";
           states[2] = "done";
-          states[3] = "blocked";
+          states[3] = hasPR ? "done" : "blocked";
+          states[4] = hasPR ? "blocked" : "pending";
         } else {
           states[1] = "done";
           states[2] = "done";
@@ -6065,6 +6067,9 @@
           if (stage === "deploy_failed") {
             return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">&#9888; Merged PR failed deployment verification</div><div class="wb-pr-hero-sub">${escapeHtml((post.summary && post.summary.latest) || "Review the execution trace below for details.")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
           }
+          if (stage === "no_fix_needed") {
+            return `<div class="wb-pr-hero neutral"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Pull request closed without merging</div><div class="wb-pr-hero-sub">${escapeHtml((post.summary && post.summary.latest) || "No further action required.")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
+          }
           return `<div class="wb-pr-hero"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Pull request ready to review and merge</div><div class="wb-pr-hero-sub">${escapeHtml(prs[0].repo_name || "GitOps repository")} &middot; opened automatically</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
         }
         if (stage === "opening_pr") {
@@ -6136,9 +6141,10 @@
           "Waiting for specialist diagnosis…";
         const isPinned = pinnedIds.has(post.id);
         const stage = alertPipelineStageOf(post);
+        const busyReval = !!inflight[post.id];
         const revalidateBtn =
-          stage === "no_fix_needed" || stage === "self_healed"
-            ? `<button type="button" class="wb-btn" data-wb-revalidate="${escapeHtml(post.id)}">&#8635; Re-validate live</button>`
+          !consoleChatPlatform && (stage === "no_fix_needed" || stage === "self_healed")
+            ? `<button type="button" class="wb-btn" data-wb-revalidate="${escapeHtml(post.id)}"${busyReval ? " disabled" : ""}>&#8635; ${busyReval ? "Re-validating…" : "Re-validate live"}</button>`
             : "";
         return `
           <div class="wb-detail">
@@ -7724,6 +7730,11 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          const nextChatPlatform = (data && data.chat_platform) || "";
+          if (nextChatPlatform !== consoleChatPlatform) {
+            consoleChatPlatform = nextChatPlatform;
+            if (view === "alerts") renderFeed(false);
+          }
           badge.title = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
             badge.className = "badge badge-green";
@@ -11983,9 +11994,9 @@
         const wbRevalidate = e.target.closest("[data-wb-revalidate]");
         if (wbRevalidate) {
           const id = wbRevalidate.dataset.wbRevalidate;
-          if (id) {
+          if (id && !consoleChatPlatform && !inflight[id]) {
             openPost(id).then(() => {
-              if (pane.mode !== "post" || pane.id !== id) return;
+              if (pane.mode !== "post" || pane.id !== id || inflight[id]) return;
               const inp = $("side-input");
               if (inp) {
                 inp.value = REVALIDATE_ALERT_PROMPT;

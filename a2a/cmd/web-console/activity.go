@@ -165,8 +165,9 @@ var (
 	titleClusterPattern     = regexp.MustCompile(`\bon\s+([a-z0-9-]+)$`)
 	gkeLocationSuffix       = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
 	prLifecycleStatePattern   = regexp.MustCompile(`^\[pr-lifecycle\]\s+state=([a-z_]+)`)
-	selfHealedSignalPattern   = regexp.MustCompile(`(?i)\b(self-healed|recovered|transient|already healthy|already running|back to healthy|no longer failing|resolved on its own|no action needed|no fix required|no code change needed)\b`)
-	stillFailingSignalPattern = regexp.MustCompile(`(?i)\b(still failing|still crashloop|still oom|still pending|unschedulable|needs manual|manual intervention|requires fix|needs fix)\b`)
+	selfHealedSignalPattern   = regexp.MustCompile(`(?i)\b(self-healed|already healthy|already running and ready|back to healthy|no longer failing|resolved on its own|no action needed|no fix required|no code change needed|workload (?:has )?recovered|pods? (?:have |has )?recovered)\b`)
+	negatedRecoveryPattern    = regexp.MustCompile(`(?i)\b(not|never|hasn't|haven't|didn't|did not|has not|have not|cannot|unable to|failed to)\s+(?:self-heal\w*|recover\w*|resolv\w*|healthy)\b`)
+	stillFailingSignalPattern = regexp.MustCompile(`(?i)\b(still failing|still crashloop|still oom|still pending|unschedulable|needs manual|manual intervention|requires fix|needs fix|recommend (?:raising|increasing|updating|changing|setting|adding)|should (?:raise|increase|update|change|set|add)|open a pr|manifest fix)\b`)
 
 	// summaryKinds are the kinds a channel reads content for.
 	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true}
@@ -628,7 +629,9 @@ func isSelfHealedDiagnosis(text string) bool {
 	if strings.TrimSpace(text) == "" {
 		return false
 	}
-	return selfHealedSignalPattern.MatchString(text) && !stillFailingSignalPattern.MatchString(text)
+	return selfHealedSignalPattern.MatchString(text) &&
+		!negatedRecoveryPattern.MatchString(text) &&
+		!stillFailingSignalPattern.MatchString(text)
 }
 
 func isPRTaskTitleOrAssignee(title, assignee string) bool {

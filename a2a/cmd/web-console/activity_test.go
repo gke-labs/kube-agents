@@ -705,6 +705,23 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 	if stage != stageNoFixNeeded {
 		t.Fatalf("mixed-signal diagnosis: want %q, got %q", stageNoFixNeeded, stage)
 	}
+	// Negated recovery and transient-cause fix recommendation must stay stageNoFixNeeded.
+	for _, diag := range []string{
+		"Pod has not recovered after restart; no code change needed yet while investigating.",
+		"Transient memory spike triggered OOMKilled; recommend raising memory limit to 512Mi.",
+	} {
+		stage, _, _ = s.derivePipelineAndTrace(
+			kindEventTriage,
+			[]hermesMessage{{Role: roleUser, Content: strPtr("Event watcher alert"), Timestamp: fPtr(now - 60)}},
+			nil,
+			true,
+			diag,
+			false,
+		)
+		if stage != stageNoFixNeeded {
+			t.Fatalf("negated/fix diagnosis %q: want %q, got %q", diag, stageNoFixNeeded, stage)
+		}
+	}
 }
 
 func TestSummarizeSilentWakeFallsBackToKanbanDiagnosis(t *testing.T) {
