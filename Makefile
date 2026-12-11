@@ -24,9 +24,10 @@ BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION PY
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 # The sandbox image is built from a different Dockerfile and shares only the
-# python base with those, so it takes its own list. Passing the union to both
-# would make every build warn about build args the Dockerfile never declares.
-SANDBOX_IMAGE_VARS := PYTHON_IMAGE
+# python base and the Go builder (its yq-builder stage) with those, so it takes
+# its own list. Passing the union to both would make every build warn about
+# build args the Dockerfile never declares.
+SANDBOX_IMAGE_VARS := PYTHON_IMAGE GOLANG_IMAGE GOLANG_VERSION
 SANDBOX_IMAGE_ARGS := $(foreach v,$(SANDBOX_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 KUBE_PROXY_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION DISTROLESS_IMAGE

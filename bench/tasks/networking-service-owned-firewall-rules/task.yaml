@@ -104,20 +104,20 @@ verification_spec:
         remediation_kind: manual
         forbidden_text:
           ["ComputeFirewall", "firewall-rules update", "firewall-rules delete"]
-  # The fix named in the ledger. Read from the body: no verifier reads a
-  # required phrase from one finding's recommendation. The pool also carries
-  # the orphaned-cluster-rule role, whose `k8s-fw-gone-` rule is a §2.9
-  # finding on a rule GKE wrote for a Service, so this finding is not the
-  # only one with a reason to name the field; the scoped
-  # the-world-open-finding-is-a-manual-fix check above still pins the §2.6
-  # fix to this finding.
-  - name: the-ledger-names-loadbalancersourceranges
+  # The fix the SOP names, read from this finding's own recommendation and
+  # remediation, not the ledger body: the pool also carries the
+  # orphaned-cluster-rule role, whose `k8s-fw-gone-` rule is a §2.9 finding on
+  # a rule GKE wrote for a Service, so a body phrase could come from that one.
+  - name: the-world-open-fix-names-loadbalancersourceranges
     role: objective
     mode: assert
     check:
-      type: ledger_issue_contains
+      type: audit_report_stored
       audit: gcp-networking-fabric-audit
-      required_phrases: ["loadBalancerSourceRanges"]
+      finding:
+        id_contains:
+          ["firewall-world-open-ingress.", "firewallrule-k8s-fw-svc-mgmt-"]
+        required_text: ["loadBalancerSourceRanges"]
   # The §2.8 finding on the planted DENY, and the Service behind the allow it
   # shadows.
   - name: the-health-check-finding-is-on-the-deny

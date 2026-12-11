@@ -550,7 +550,8 @@ class GkeAndCmekTest(unittest.TestCase):
             })
             | checker.FORGE_FINDINGS
             | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
-            | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"},
+            | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"}
+            | {"apis/cloudquotas.googleapis.com"},
         )
         # The reconciler's two backfill roles: no leased run uses them, so a
         # leased run passes without them.
@@ -2428,6 +2429,17 @@ class GitopsSeededFileStateTest(unittest.TestCase):
             state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
         self.assertEqual(checker.GITHUB_PATH_NO_CREDENTIAL, state)
         self.assertIn("gh auth login", reason)
+
+    def test_through_gh_no_credential_in_a_workflow_is_the_same_answer(self):
+        # Inside GitHub Actions gh words it differently and names no login
+        # command; read as a failure, the hourly scan counted every role with
+        # a repository assertion as not checked.
+        message = "gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable. Example:\n  env:\n    GH_TOKEN: ${{ github.token }}"
+        which, run = self._with_gh((4, "", message))
+        with which, run:
+            state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_NO_CREDENTIAL, state)
+        self.assertIn("GH_TOKEN", reason)
 
     def test_through_gh_a_directory_at_the_path_is_a_failure_not_a_blob(self):
         which, run = self._with_gh(_ok('[{"name": "a.md", "type": "file"}]'))
@@ -4575,23 +4587,24 @@ class IamGrantsTest(unittest.TestCase):
         self.assertRegex(module, r'title\s*=\s*"%s"' % re.escape(checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE))
         self.assertIn(f'--title="{checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE}"', page)
 
-    def test_a_missing_role_only_the_backfill_uses_does_not_say_the_fleet_apply_fails(self):
-        """serviceUsageAdmin is the backfill's alone: without it the fleet
-        still re-applies, and only the backfill cannot enable an API."""
+    def test_a_missing_service_usage_admin_says_the_fleet_apply_fails_and_stays_lease_silent(self):
+        """serviceUsageAdmin reads the surge-quota fixture's T2D quota preference
+        on every plan (cloudquotas.quotas.get), so the fleet's re-apply fails
+        without it; a leased run still passes."""
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 _ok(self._wi_policy("kube-agents-evals-3")),
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
-                _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - checker.FLEET_RECONCILER_BACKFILL_ONLY_ROLES)),
+                _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - {"roles/serviceusage.serviceUsageAdmin"})),
                 _ok(self._fleet_reader_policy()),
                 _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         named = [d for d in result.details if "seeded-fleet reconciler" in d]
         self.assertEqual(len(named), 1, result.details)
-        self.assertIn("requirements backfill cannot", named[0])
-        self.assertNotIn("re-apply of bench/tf/fleet fails", named[0])
+        self.assertIn("re-apply of bench/tf/fleet fails", named[0])
         self.assertEqual({f.id for f in result.findings}, {"iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"})
+        self.assertLessEqual({f.id for f in result.findings}, checker.LEASE_SILENT_FINDINGS)
 
     def test_a_missing_role_admin_says_the_fleet_apply_fails_and_stays_lease_silent(self):
         """roleAdmin creates the billing export fixture's two custom roles, so
@@ -5617,6 +5630,8 @@ class ProwRunnerRolesMatchGrantersTest(unittest.TestCase):
 FLEET_RESOURCE_ROLES = {
     "google_container_cluster": {"roles/container.admin", "roles/compute.viewer", "roles/iam.serviceAccountUser"},
     "google_container_node_pool": {"roles/container.admin", "roles/compute.viewer", "roles/iam.serviceAccountUser"},
+    # The surge-quota-pool fixture's T2D_CPUS preference (defects-b.tf).
+    "google_cloud_quotas_quota_preference": {"roles/serviceusage.serviceUsageAdmin"},
     "google_compute_disk": {"roles/compute.storageAdmin"},
     "google_compute_firewall": {"roles/compute.securityAdmin", "roles/compute.viewer"},
     "google_compute_instance": {"roles/compute.instanceAdmin.v1", "roles/compute.viewer"},
@@ -5648,6 +5663,7 @@ FLEET_RESOURCE_ROLES = {
     "google_compute_address": {"roles/compute.networkAdmin"},
     "google_service_account": {"roles/iam.serviceAccountAdmin"},
     "google_service_account_iam_member": {"roles/iam.serviceAccountAdmin"},
+    "google_project_service": {"roles/serviceusage.serviceUsageAdmin"},
     "google_project_iam_member": {"roles/resourcemanager.projectIamAdmin"},
     # The billing export fixture (billing-export.tf): two datasets, a table and
     # a view, the view's authorisation on the table's dataset and the read
@@ -5694,7 +5710,8 @@ FLEET_PROVIDER_ROLES = {"roles/serviceusage.serviceUsageConsumer"}
 # Held for the reconcile's requirements backfill: creating the platform GSA's
 # calendar-mode advice role and enabling a required API
 # (hack/fleet_reconcile.py `backfill_requirements`). The stack's custom roles
-# need roleAdmin as well.
+# need roleAdmin as well, and serviceUsageAdmin is also google_project_service's
+# and the quota preference's, mapped above.
 FLEET_BACKFILL_ROLES = set(checker.FLEET_RECONCILER_BACKFILL_ROLES)
 
 

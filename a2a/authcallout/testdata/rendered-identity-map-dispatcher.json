@@ -1,5 +1,5 @@
 {
-  "version": "a49e9b9c8fd7d1a5",
+  "version": "9b5eb5e5cc9be560",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -139,13 +139,12 @@
       "account": "TRUSTED",
       "grants": {
         "publish": [
+          "credential.schedule.ask.*",
           "_INBOX.session-revocations.>"
         ],
         "subscribe": [
-          "credential.session.turnend"
-        ],
-        "denyPublish": [
-          ">"
+          "credential.session.turnend",
+          "credential.schedule.reply.>"
         ]
       }
     },
@@ -196,6 +195,7 @@
           "chat.incident",
           "credential.session.turnend",
           "credential.session.turnreply.>",
+          "credential.schedule.reply.>",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -246,6 +246,7 @@
           "a2a.trigger.*.stop",
           "chat.incident.reply.gateway.>",
           "credential.session.turn.*",
+          "credential.schedule.ask.*",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

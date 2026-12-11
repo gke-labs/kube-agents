@@ -37,6 +37,14 @@ type scheduledReportsPrincipal struct {
 // ServiceAccount and, for an entry that narrows on its pod, a pod.
 func connectEveryRenderedPrincipal(t *testing.T) (*harness, []scheduledReportsPrincipal) {
 	t.Helper()
+	return connectEveryRenderedPrincipalWith(t)
+}
+
+// connectEveryRenderedPrincipalWith is connectEveryRenderedPrincipal on a
+// harness started with tweaks. renderedPrincipalToken is each callout
+// principal's token.
+func connectEveryRenderedPrincipalWith(t *testing.T, tweaks ...harnessOption) (*harness, []scheduledReportsPrincipal) {
+	t.Helper()
 	m, err := ParseIdentityMap([]byte(renderedProfilesMap(t)))
 	if err != nil {
 		t.Fatalf("the rendered profiles map does not parse: %v", err)
@@ -45,7 +53,7 @@ func connectEveryRenderedPrincipal(t *testing.T) (*harness, []scheduledReportsPr
 	var callouts []callout
 	tokens := map[string]Attested{}
 	for _, id := range m.Identities {
-		token := "token-for-" + id.User + "-padded-to-a-realistic-length-for-the-review"
+		token := renderedPrincipalToken(id.User)
 		a := Attested{ServiceAccount: id.ServiceAccount}
 		user := id.User
 		if id.Narrowing == NarrowingPod || id.Narrowing == NarrowingProfile {
@@ -55,7 +63,7 @@ func connectEveryRenderedPrincipal(t *testing.T) (*harness, []scheduledReportsPr
 		tokens[token] = a
 		callouts = append(callouts, callout{user, token})
 	}
-	h := startHarness(t, renderedProfilesMap(t), tokens)
+	h := startHarness(t, renderedProfilesMap(t), tokens, tweaks...)
 
 	var out []scheduledReportsPrincipal
 	for _, user := range renderedFixtureAuthUsers(t) {
@@ -220,4 +228,10 @@ func assertGatewayOnlyBucket(t *testing.T, bucket, key string) {
 	if err != nil || e.Revision() != last {
 		t.Fatalf("the record moved past the gateway's write: %v (%v)", e, err)
 	}
+}
+
+// renderedPrincipalToken is the token connectEveryRenderedPrincipal attests
+// for a callout principal, so a test can open a second connection as one.
+func renderedPrincipalToken(user string) string {
+	return "token-for-" + user + "-padded-to-a-realistic-length-for-the-review"
 }

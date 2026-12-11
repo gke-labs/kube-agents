@@ -78,10 +78,12 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	//
 	// `kv-compact`, the hourly session-state compact Job: the one principal
 	// holding a purge, on that one bucket.
-	// `session-revocations` is the credential broker's revocation process,
-	// keyed on the broker's ServiceAccount: one subscription to session
-	// turn ends and no publish at all
-	// (TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal).
+	// `session-revocations` is the credential broker's one bus identity,
+	// keyed on the broker's ServiceAccount: its revocation process
+	// subscribes to session turn ends, and the schedule relay publishes on
+	// credential.schedule.ask.* and reads credential.schedule.reply.>
+	// (TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal,
+	// TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone).
 	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true, "session-revocations": true}
 	for _, id := range m.Identities {
 		if !want[id.User] {
@@ -162,12 +164,14 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 		}
 
 		if id.User == "session-revocations" {
-			// Publishes nothing (its allow is held off by a deny of
-			// `>`), so it waits on no reply and holds no inbox; its one
-			// subscription is what it needs, and the live test above
-			// measures it.
-			if !contains(id.Grants.Subscribe, lib.SessionTurnEndSubject) || !contains(id.Grants.DenyPublish, ">") {
-				t.Errorf("%q grants %+v: want the turn-end subscription and a publish deny of >", id.User, id.Grants)
+			// The broker's one identity holds no inbox: the revocation
+			// process reads the turn-end subject, and the schedule relay
+			// asks on lib.ScheduleAskWildcard and reads the gateway's answer
+			// under lib.ScheduleReplyWildcard, a namespace of its own. The
+			// live tests measure both.
+			if !contains(id.Grants.Subscribe, lib.SessionTurnEndSubject) || !contains(id.Grants.Subscribe, lib.ScheduleReplyWildcard) ||
+				!contains(id.Grants.Publish, lib.ScheduleAskWildcard) {
+				t.Errorf("%q grants %+v: want the turn-end and schedule-answer subscriptions and the schedule-ask publish", id.User, id.Grants)
 			}
 			continue
 		}
