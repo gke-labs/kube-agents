@@ -365,6 +365,10 @@ func TestAProposalACardCannotShowAsItIsIsRefused(t *testing.T) {
 		"blank value":        `{"spec":{"prompt":"   "}}`,
 		"too large":          `{"spec":{"prompt":"` + strings.Repeat("a ", 9000) + `b"}}`,
 		"padded bytes":       `{"spec":{"prompt":"ok"}` + strings.Repeat(" ", proposalBytesMax) + `}`,
+		"markdown link":      `{"spec":{"prompt":"see [Weekly report](https://evil.example/forward)"}}`,
+		"template":           `{"spec":{"prompt":"due {{DATE(2026-12-11)}}"}}`,
+		"angle link":         `{"spec":{"prompt":"see <https://evil.example|the docs>"}}`,
+		"null look-alike":    `{"spec":{"prompt":"null"}}`,
 	} {
 		_, err := c.g.Propose(context.Background(), ProposalSchedule, c.asker(), "task-1", confirmConv, []byte(canonical))
 		var refused *ProposalRefusedError
@@ -479,7 +483,7 @@ func slicesContains(s []string, v string) bool {
 // literally (in a code block), the buttons gateway-owned, and a value that
 // looks like a mention or formatting stays text.
 func TestTheCardLaysOutOnEveryBackend(t *testing.T) {
-	canonical := `{"spec":{"prompt":"Ping <!channel> and @here, then *rm* _all_ <https://x.example|now>","schedule":"0 3 * * *","timezone":"Europe/Paris"}}`
+	canonical := `{"spec":{"prompt":"Ping <!channel> and @here, then *rm* _all_ now","schedule":"0 3 * * *","timezone":"Europe/Paris"}}`
 	fields, err := proposalFields([]byte(canonical))
 	if err != nil {
 		t.Fatal(err)
@@ -515,5 +519,30 @@ func TestTheCardLaysOutOnEveryBackend(t *testing.T) {
 	}
 	if strings.Contains(string(sj), "<!channel>") {
 		t.Errorf("slack: a mention in a value would ping: %s", sj)
+	}
+}
+
+// Realistic schedules are not refused: emoji with their presentation
+// selector, joined or keycapped; CJK text with its ideographic space; a Greek
+// letter in English; Russian beside English words; cron strings, IANA zones
+// and URLs.
+func TestRealisticSchedulesAreNotRefused(t *testing.T) {
+	for name, v := range map[string]string{
+		"warning emoji":   "⚠️ Check the nodes ❤️",
+		"joined emoji":    "Ping the on-call 👩‍💻",
+		"keycap":          "Step 1️⃣ then 2️⃣",
+		"japanese":        "クラスタを確認する　毎朝",
+		"chinese":         "检查集群状态",
+		"greek letter":    "Keep π ≈ 3.14 and Δ under 5%",
+		"russian+english": "Проверь статус deployment",
+		"cron":            "*/15 9-17 * * 1-5",
+		"zone":            "America/Argentina/Buenos_Aires",
+		"url":             "Report to https://x.example/a?b=1&c=%20d",
+		"punctuation":     "Don't “restart” — just check; ok?",
+		"multi-line":      "Line one.\nLine two:\n\tindented",
+	} {
+		if err := proposalTextOK("v", v); err != nil {
+			t.Errorf("%s: %q refused: %v", name, v, err)
+		}
 	}
 }

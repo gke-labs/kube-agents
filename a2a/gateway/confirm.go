@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -396,7 +397,7 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 	p, rev, err := readProposal(ctx, kv, key)
 	if err != nil {
 		g.log.Warn("proposal answer: read failed", "conversation", conversation, "err", err)
-		g.post(conversation, proposalUncheckedLine)
+		g.tellPresserOnly(conversation, msg, proposalUncheckedLine)
 		return
 	}
 	if p == nil || p.ID != id || p.State != proposalOpen || p.Conversation != conversation {
@@ -452,7 +453,8 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 		g.editLine(conversation, p.MessageID, proposalFailedLine, "")
 		return
 	}
-	out := entry.hook(ctx, *p)
+	// The hook's own work never parks this press as a turn to retry.
+	out := entry.hook(withoutParking(ctx), *p)
 	line := strings.TrimSpace(out.Line)
 	if line == "" {
 		line = proposalFailedLine
@@ -655,13 +657,18 @@ func walkProposalValue(dec *json.Decoder, path string, index int, out *[]proposa
 		if err := proposalTextOK(path, v); err != nil {
 			return err
 		}
+		if v == "null" || v == "(empty)" || v == "(empty list)" {
+			// Text the card uses for a null, {} or []: a value spelled so
+			// would read as one.
+			return &ProposalRefusedError{Reason: fmt.Sprintf("%s is the text %q, which a confirm card would show as an empty or missing value", path, v)}
+		}
 		*out = append(*out, proposalField{Path: path, Index: index, Value: v})
 	case json.Number:
 		*out = append(*out, proposalField{Path: path, Index: index, Value: v.String()})
 	case bool:
 		*out = append(*out, proposalField{Path: path, Index: index, Value: fmt.Sprint(v)})
 	case nil:
-		*out = append(*out, proposalField{Path: path, Index: index, Value: "(none)"})
+		*out = append(*out, proposalField{Path: path, Index: index, Value: "null"})
 	}
 	return nil
 }
@@ -686,19 +693,37 @@ func proposalTextOK(where, s string) error {
 			return refuse("trailing blank space, which a card does not show")
 		}
 	}
-	latin, confusable := false, false
-	for _, r := range s {
-		switch {
-		case unicode.Is(unicode.Latin, r):
-			latin = true
-		case unicode.Is(unicode.Cyrillic, r) || unicode.Is(unicode.Greek, r):
-			confusable = true
+	if strings.Contains(s, "](") || strings.Contains(s, "{{") || proposalAngleLinkRE.MatchString(s) {
+		// Link or template markup some backend draws even in a code block,
+		// so the card could show words where the value holds a target.
+		return refuse("link or template markup")
+	}
+	if mixedScriptWord(s) {
+		return refuse("a word mixing Latin letters with Cyrillic or Greek ones, which can look alike")
+	}
+	runes := []rune(s)
+	for i, r := range runes {
+		prev, next := rune(0), rune(0)
+		if i > 0 {
+			prev = runes[i-1]
 		}
-	}
-	if latin && confusable {
-		return refuse("Latin letters mixed with Cyrillic or Greek ones, which can look alike")
-	}
-	for _, r := range s {
+		if i+1 < len(runes) {
+			next = runes[i+1]
+		}
+		switch {
+		case (r == 0xFE0F || r == 0xFE0E) && (unicode.Is(unicode.So, prev) || next == 0x20E3):
+			// An emoji's presentation selector, after the symbol it styles.
+			continue
+		case r == 0x200D && unicode.Is(unicode.So, prev) && unicode.Is(unicode.So, next):
+			// A joiner between two emoji, which draw as one.
+			continue
+		case r == 0x20E3 && (prev == 0xFE0F || unicode.IsDigit(prev) || prev == '#' || prev == '*'):
+			// The keycap mark of an emoji like 1️⃣.
+			continue
+		case r == 0x3000:
+			// The ideographic space CJK input puts between words.
+			continue
+		}
 		switch {
 		case r == '\n' || r == '\t':
 		case r == utf8.RuneError:
@@ -728,6 +753,33 @@ func proposalTextOK(where, s string) error {
 		}
 	}
 	return nil
+}
+
+// proposalAngleLinkRE is Slack's and Chat's <target|label> link markup.
+var proposalAngleLinkRE = regexp.MustCompile(`<[^<>|]+\|[^<>]*>`)
+
+// mixedScriptWord reports a run of letters holding both Latin letters and
+// Cyrillic or Greek ones: the shape of a look-alike (a Cyrillic о in prod).
+// A Greek letter standing alone (π, Δ) or a Russian word beside an English
+// one is no such run.
+func mixedScriptWord(s string) bool {
+	latin, other := false, false
+	for _, r := range s + " " {
+		if !unicode.IsLetter(r) {
+			if latin && other {
+				return true
+			}
+			latin, other = false, false
+			continue
+		}
+		switch {
+		case unicode.Is(unicode.Latin, r):
+			latin = true
+		case unicode.Is(unicode.Cyrillic, r) || unicode.Is(unicode.Greek, r):
+			other = true
+		}
+	}
+	return false
 }
 
 // proposalCard is the card that puts a proposal to its requester: the kind's

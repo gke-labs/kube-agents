@@ -424,6 +424,7 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 			Text:           reply,
 			Click:          true,
 			GatewayPressOn: ev.Message.Name,
+			Viewer:         gatewayPressViewer(click.User.Name),
 		}, ""
 	}
 	if ux.answered[ev.Message.Name] {
@@ -467,6 +468,16 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		Text:         reply,
 		Click:        true,
 	}, ""
+}
+
+// gatewayPressViewer is a gateway-owned press's clicker as Chat addresses a
+// private message (InboundMessage.Viewer), as the Stop press reads it: a
+// name that is not a user's is no viewer.
+func gatewayPressViewer(name string) string {
+	if !strings.HasPrefix(name, gchatUsersToken) {
+		return ""
+	}
+	return name
 }
 
 // clickConversationLocked is the conversation a click on ev's message binds
