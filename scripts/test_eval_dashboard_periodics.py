@@ -196,15 +196,18 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(periodics.assess(readings, NOW, {}, watched=(CERT, CERT_2)), {})
         self.assertEqual(REPLAY_LANE.stale_after, timedelta(hours=36), "a daily run: one missed morning reads STALE")
 
-    def lane_with_sunday_skip(self, saturday_passed, skip_marker):
+    LANE_ROOT = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{CERT.job}"
+    SKIP_MARKER_PATH = f"{LANE_ROOT}/301/{periodics.ARTIFACTS_DIR}/lane-skip.json"
+
+    def lane_with_sunday_skip(self, saturday_passed, skip_marker, saturday_finished=None, log=print, **faults):
         """CERT's Saturday build 300 and a Sunday backup 301 that skipped (exit 0)
-        and wrote `skip_marker` as artifacts/lane-skip.json."""
-        root = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{CERT.job}"
-        objects = archive_at(root, {"300": finished(NOW - timedelta(days=1, hours=2), passed=saturday_passed), "301": finished(NOW - timedelta(hours=2))})
+        and wrote `skip_marker` as artifacts/lane-skip.json; `faults` go to FakeGcloud."""
+        saturday = saturday_finished if saturday_finished is not None else finished(NOW - timedelta(days=1, hours=2), passed=saturday_passed)
+        objects = archive_at(self.LANE_ROOT, {"300": saturday, "301": finished(NOW - timedelta(hours=2))})
         if skip_marker is not None:
-            objects[f"{root}/301/{periodics.ARTIFACTS_DIR}/lane-skip.json"] = skip_marker
+            objects[self.SKIP_MARKER_PATH] = skip_marker
         with tempfile.TemporaryDirectory() as tmp:
-            readings = periodics.fetch(pathlib.Path(tmp), watched=(CERT,), runner=FakeGcloud(objects))
+            readings = periodics.fetch(pathlib.Path(tmp), watched=(CERT,), runner=FakeGcloud(objects, **faults), log=log)
         return readings, periodics.assess(readings, NOW, {}, watched=(CERT,))
 
     def test_a_sunday_skip_after_a_red_saturday_still_notes_the_saturday_build(self):
@@ -221,6 +224,37 @@ class FetchTest(unittest.TestCase):
     def test_a_sunday_skip_after_a_green_saturday_writes_no_note(self):
         readings, notes = self.lane_with_sunday_skip(saturday_passed=True, skip_marker=json.dumps({"saturday_build": "300"}))
         self.assertEqual((readings[CERT.job]["build"], readings[CERT.job]["passed"]), ("300", True))
+        self.assertEqual(notes, {})
+
+    def test_a_skip_marker_whose_read_fails_leaves_the_job_unread(self):
+        # A failure other than NotFound is a blind tick, as for finished.json:
+        # reading the skip build as passed would clear a red Saturday's note
+        # for one tick and post it again on the next.
+        marker = json.dumps({"saturday_build": "300"})
+        for name, faults in (
+            ("denied", {"denied": (self.SKIP_MARKER_PATH,)}),
+            ("server error", {"partial": (self.SKIP_MARKER_PATH,)}),
+            ("timeout", {"hanging": (self.SKIP_MARKER_PATH,)}),
+        ):
+            with self.subTest(name):
+                warnings = []
+                readings, notes = self.lane_with_sunday_skip(saturday_passed=False, skip_marker=marker, log=lambda *a, **k: warnings.append(" ".join(map(str, a))), **faults)
+                self.assertEqual(readings, {})
+                self.assertEqual(notes, {})
+                self.assertTrue(any(line.startswith(periodics.WARNING_PREFIX) for line in warnings), warnings)
+
+    def test_a_named_saturday_build_whose_finished_json_read_fails_leaves_the_job_unread(self):
+        marker = json.dumps({"saturday_build": "300"})
+        saturday_finished = f"{self.LANE_ROOT}/300/{periodics.FINISHED}"
+        for name, faults in (("denied", {"denied": (saturday_finished,)}), ("server error", {"partial": (saturday_finished,)})):
+            with self.subTest(name):
+                readings, _ = self.lane_with_sunday_skip(saturday_passed=False, skip_marker=marker, log=lambda *a, **k: None, **faults)
+                self.assertEqual(readings, {})
+
+    def test_a_skip_marker_naming_an_aborted_build_leaves_the_skip_build_as_read(self):
+        aborted = {"timestamp": epoch(NOW - timedelta(days=1)), "passed": False, "result": periodics.RESULT_ABORTED}
+        readings, notes = self.lane_with_sunday_skip(saturday_passed=False, skip_marker=json.dumps({"saturday_build": "300"}), saturday_finished=aborted)
+        self.assertEqual((readings[CERT.job]["build"], readings[CERT.job]["passed"]), ("301", True))
         self.assertEqual(notes, {})
 
     def test_a_skip_marker_that_names_nothing_readable_leaves_the_skip_build_as_read(self):

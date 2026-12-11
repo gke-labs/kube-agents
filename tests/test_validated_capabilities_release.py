@@ -16,6 +16,7 @@ import json
 import subprocess
 import sys
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,6 +38,8 @@ FULL_RED = {"outcome": "red"}
 FULL_GREEN = {"outcome": "green"}
 NO_OUTCOME = {}
 PARTIAL = {"outcome": "red", "partial": True}
+# The longest a Sunday may wait on one bucket read before treating it as absent.
+MAX_READ_SECONDS = 300
 # bench-gate writes a full verdict with this outcome when infrastructure lost every repetition.
 NOT_EVALUATED = {"outcome": "not_evaluated"}
 
@@ -193,6 +196,29 @@ class DecideTest(unittest.TestCase):
         with self.subTest("garbled release"):
             bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, verdict=FULL_GREEN, raw={"artifacts/release-under-test.json": "{not json"})
             self.assertEqual(self.decide(bucket), ("grade", NEW_GA))
+
+
+class BucketReadTimeoutTest(unittest.TestCase):
+    """The default reads go through gsutil; a hung read must not hold Sunday to the job's deadline."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load()
+
+    def test_a_hung_bucket_read_is_bounded_and_counts_as_absent(self):
+        calls = []
+
+        def hung(cmd, *args, **kwargs):
+            calls.append(kwargs.get("timeout"))
+            timeout = kwargs.get("timeout")
+            if not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_READ_SECONDS:
+                raise AssertionError(f"gsutil called with timeout={timeout!r}: an unbounded read can hang Sunday")
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=hung):
+            decision = tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY))
+        self.assertTrue(calls, "Sunday reads the bucket")
+        self.assertEqual(decision, ("grade", NEW_GA))
 
 
 class CliTest(unittest.TestCase):
