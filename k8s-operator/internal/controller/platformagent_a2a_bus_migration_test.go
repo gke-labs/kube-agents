@@ -1778,6 +1778,10 @@ func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 		"buildScopePublisherRole":              buildScopePublisherRole(agent).Rules,
 		"buildA2ADispatcherJobsRole":           buildA2ADispatcherJobsRole(agent).Rules,
 		"buildMinimalPlatformRoleWithSecrets":  buildMinimalPlatformRoleWithSecrets(agent, true).Rules,
+		// A tier's ClusterRole is rendered into a ConfigMap for the customer's
+		// provisioning to apply, never applied by the operator; its rules are
+		// read-only by the Tier CRD's validation.
+		"tierClusterRole": tierClusterRole(tierPermissionsEntries(fixtureTiers())[1]).Rules,
 	}
 	if got := buildersReturning(t, map[string]bool{"Role": true, "ClusterRole": true}); len(got) != len(roles) {
 		var names []string
