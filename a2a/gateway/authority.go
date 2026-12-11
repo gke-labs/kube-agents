@@ -140,7 +140,8 @@ type Authority struct {
 	// (taskStart.Depth, the parent's recorded depth plus one), never from
 	// anything the submitting task sends; it overwrites whatever the block
 	// it was handed carried, and Attribution leaves it out, so no later
-	// task inherits it. Zero, rendered as no key, is a top-level task's.
+	// task inherits it. Zero, rendered as no key, is anything but a profile
+	// child's.
 	Depth  int             `json:"depth,omitempty"`
 	Grants json.RawMessage `json:"grants"`
 }
