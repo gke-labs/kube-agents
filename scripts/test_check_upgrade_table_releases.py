@@ -416,6 +416,25 @@ class CheckUpgradeTableReleasesTest(unittest.TestCase):
         self.assertIn('no table under "### Breaking changes in recent releases" starts with the header '
                       '"| Release | Change |"', err)
 
+    def test_a_pending_row_after_the_tables_end_fails_too(self):
+        """A `| pending | ... |` line below the table is not one of its rows, so release_cell_problems does not
+        read it; problems() reports it with the same message, on every run."""
+        page = self.repo.root / PAGE
+        page.write_text(page.read_text(encoding="utf-8") + "\nSome prose.\n\n| pending | change x | y |\n",
+                        encoding="utf-8")
+        base = self.repo.commit("docs: a stray row", code=False)
+        message = ('the row "change x" is labelled pending in the table; a breaking change that hasn\'t shipped '
+                   "goes in docs/upgrade-pending/<slug>.yaml")
+        code, err = self.repo.check(GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 1)
+        self.assertIn(message, err)
+        self.repo.git("update-ref", "refs/remotes/origin/main", base)
+        self.repo.pull_request(page=False)  # a change that leaves it alone fails too
+        code, err = self.repo.check(GITHUB_EVENT_NAME="pull_request")
+        self.assertEqual(code, 1)
+        self.assertIn(message, err)
+        self.assertNotIn(f"warning: {PAGE}", err)
+
     def test_a_misspelt_release_cell_fails(self):
         for cell in ("`pending`", "Pending", "next"):
             self.repo.rows = [r for r in self.repo.rows if "change m" not in r]

@@ -315,6 +315,14 @@ def table_rows(text: str) -> list[Row]:
     return [row for row in rows(text) if row.line in body]
 
 
+def pending_row_problem(line: int, change: str) -> str:
+    """Why a row labelled `pending` fails, in the table (release_cell_problems) or anywhere else on the page
+    (problems): a change that has not shipped is a fragment."""
+    return (f"{UPGRADE_PAGE}:{line}: the row \"{change}\" is labelled {PENDING} in the table; a breaking change that "
+            f"hasn't shipped goes in {FRAGMENT_PATH} (see {FRAGMENT_DIR}/{FRAGMENT_README}), and the release job's "
+            "relabel moves it into the table once a release contains it")
+
+
 def release_cell_problems() -> list[str]:
     """The rows of the breaking-changes table whose Release cell is not a release number: a `pending` one, which
     belongs in a fragment, or any other text."""
@@ -331,11 +339,7 @@ def release_cell_problems() -> list[str]:
         cells = lines[number].split(TABLE_CELL_SEPARATOR)
         cell = cells[1].strip()
         if cell == PENDING:
-            change = change_key(cells[2]) if len(cells) > 2 else ""
-            found.append(f"{UPGRADE_PAGE}:{number + 1}: the row \"{change}\" is labelled {PENDING} in the table; a "
-                         f"breaking change that hasn't shipped goes in {FRAGMENT_PATH} (see {FRAGMENT_DIR}/"
-                         f"{FRAGMENT_README}), and the release job's relabel moves it into the table once a "
-                         "release contains it")
+            found.append(pending_row_problem(number + 1, change_key(cells[2]) if len(cells) > 2 else ""))
         elif not RELEASE_TAG.match(cell):
             found.append(f"{UPGRADE_PAGE}:{number + 1}: the Release cell \"{cell}\" is not a release number, so "
                          "the row cannot be checked")
@@ -462,9 +466,13 @@ def problems(traced: dict[str, str]) -> list[tuple[Row, str]]:
     found = []
     table_added = oldest_adding(TABLE_HEADING)
     table_time = commit_time(table_added) if table_added else 0
+    # A `pending` row in the table fails release_cell_problems; one anywhere else on the page (after the
+    # table's end, say) is reported here, so no `pending` row escapes, and main() fails it on every run too.
+    in_table = {row.line for row in table_rows(working_file(UPGRADE_PAGE))}
     for row in page_rows():
-        # A `pending` row fails release_cell_problems on every run.
         if row.release == PENDING:
+            if row.line not in in_table:
+                found.append((row, pending_row_problem(row.line, row.change)))
             continue
         if row.release not in tags or tag_time(row.release) < table_time:
             continue
@@ -776,8 +784,9 @@ def main() -> int:
     for row, _ in found:
         if base_entries.get(row.change.strip(), (0, ""))[1] != entries.get(row.change.strip(), (0, ""))[1]:
             untouched.discard((row.release, row.change))
-    warned = [problem for row, problem in found if (row.release, row.change) in untouched]
-    failed = [problem for row, problem in found if (row.release, row.change) not in untouched]
+    # A `pending` row fails every run, as one in the table does (release_cell_problems).
+    warned = [problem for row, problem in found if (row.release, row.change) in untouched and row.release != PENDING]
+    failed = [problem for row, problem in found if (row.release, row.change) not in untouched or row.release == PENDING]
     for problem in warned:
         print(WARNING_PREFIX + problem, file=sys.stderr)
     if warned:

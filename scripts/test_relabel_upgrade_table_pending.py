@@ -87,6 +87,19 @@ class RelabelUpgradeTablePendingTest(unittest.TestCase):
         self.assertEqual(page(self.repo), before)
         self.assertEqual(self.repo.git("diff", "--cached", "--name-only"), "")
 
+    def test_a_pending_table_row_stays_on_top_while_a_shipped_fragment_moves(self):
+        """The sort keeps a row with no release number on top rather than fail on it, so a stray `pending` row
+        (which the check fails) never stops a release's move."""
+        self.repo.commit("feat: stray", row=row("pending", "a stray change"))
+        fragment(self.repo, "shipped", "a shipped change")
+        self.repo.commit("feat: shipped")
+        self.repo.tag("1.0.0")
+        code, out, err = relabel(self.repo)
+        self.assertEqual((code, out, err), (0, "1.0.0\ta shipped change\n", ""))
+        table = [line for line in page(self.repo).splitlines() if line.startswith("| ") and "| x |" in line]
+        self.assertEqual([(line.split("|")[1].strip(), line.split("|")[2].strip()) for line in table],
+                         [("pending", "a stray change"), ("1.0.0", "a shipped change"), ("0.9.0", "an old change")])
+
     def test_a_fragment_an_earlier_release_already_contains_takes_that_release(self):
         """A fragment a release shipped but nobody moved takes the first release that contains it."""
         fragment(self.repo, "missed", "a missed change")

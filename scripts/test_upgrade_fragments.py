@@ -6,6 +6,7 @@ site's renderer, on the small git repository the check's tests build.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -110,6 +111,37 @@ class FragmentCheckTest(unittest.TestCase):
         code, err = self.repo.check()
         self.assertEqual(code, 1)
         self.assertNotIn("warning:", err)
+
+    def test_the_grace_for_a_fresh_release_applies_to_a_push_alone(self):
+        """A release tagged under 48 hours ago contains the fragment: a push warns while the relabel is in
+        review, but a pull request or merge group that edits the fragment fails, and one that leaves it alone
+        gets the untouched warning, not the grace."""
+        added = self.add_fragment("change-f", "change f")
+        self.repo.git("tag", "-a", "1.0.0", "-m", "1.0.0", at=int(time.time()) - FRESH_TAG_AGE)
+        code, err = self.repo.check(GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 0)
+        self.assertIn("the release job's relabel pull request is expected", err)
+        write_fragment(self.repo, "change-f", "change f", meets="reworded")
+        self.repo.commit("docs: edit f", code=False)
+        event = Path(self.tmp.name) / "event.json"
+        for name, payload in (("pull_request", {"pull_request": {"base": {"sha": added}}}),
+                              ("merge_group", {"merge_group": {"base_sha": added}})):
+            with self.subTest(event=name, fragment="edited"):
+                event.write_text(json.dumps(payload), encoding="utf-8")
+                code, err = self.repo.check(GITHUB_EVENT_NAME=name, GITHUB_EVENT_PATH=str(event))
+                self.assertEqual(code, 1)
+                self.assertNotIn("warning:", err)
+                self.assertIn('the fragment "change f" is still pending, but 1.0.0 contains', err)
+        edited = self.repo.git("rev-parse", "HEAD").strip()
+        self.repo.commit("feat: other code")
+        for name, payload in (("pull_request", {"pull_request": {"base": {"sha": edited}}}),
+                              ("merge_group", {"merge_group": {"base_sha": edited}})):
+            with self.subTest(event=name, fragment="left alone"):
+                event.write_text(json.dumps(payload), encoding="utf-8")
+                code, err = self.repo.check(GITHUB_EVENT_NAME=name, GITHUB_EVENT_PATH=str(event))
+                self.assertEqual(code, 0)
+                self.assertIn("this change does not edit these fragments", err)
+                self.assertNotIn("the release job's relabel pull request is expected", err)
 
     def test_a_fragment_cherry_picked_into_a_release_fails_and_names_it(self):
         base = self.repo.commit("feat: before the branch point")
@@ -317,6 +349,22 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(err.count("this change removes the"), 1, err)
         self.assertIn('removes the fragment "change f"', err)
+
+    def test_an_untraced_row_of_that_release_does_not_excuse_a_removal(self):
+        """Only a row with a trace entry is a recorded reword. A new row labelled with the release that passes
+        the label check another way (the release's own table holds it) excuses no removed fragment."""
+        base = self.add_fragment("change-q", "change q")
+        self.repo.git("checkout", "-q", "-b", "release", base)
+        self.repo.commit("docs: r on the release branch", row=row("1.0.0", "change r"), code=False)
+        self.repo.tag("1.0.0")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        (self.repo.root / FRAGMENTS / "change-q.yaml").unlink()
+        self.repo.write_page()  # the row "change r", labelled 1.0.0, with no trace entry
+        code, err = self.repo.check()
+        self.assertEqual(code, 1)
+        self.assertNotIn('"change r" is labelled', err)  # the row itself passes
+        self.assertIn('this change removes the fragment "change q", which 1.0.0 already contains', err)
 
     def test_a_recorded_reword_labelled_with_a_later_release_does_not_excuse_a_removal(self):
         shipped = self.add_fragment("change-q", "change q")

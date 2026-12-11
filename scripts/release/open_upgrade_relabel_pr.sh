@@ -135,7 +135,7 @@ The page keeps its structure. In the breaking-changes table, the rows above chan
 
 ## Self-Review
 
-No review pass ran: a script wrote this change, so no author exists to review it. The script that wrote the cells applies the same rule as the check that reads them. The reviewer is the first reader: confirm that the diff stays inside the breaking-changes table and that Documentation Checks pass.
+No review pass ran: a script wrote this change, so no author exists to review it. The script that wrote the cells applies the same rule as the check that reads them. The reviewer is the first reader: confirm that the diff touches only the breaking-changes table on \`${UPGRADE_PAGE}\`, the deleted fragment files under \`docs/upgrade-pending/\` and \`docs/upgrade-table-traces.txt\` (the only paths the script lets into its commit), and that Documentation Checks pass.
 
 ## Roster Admission
 
