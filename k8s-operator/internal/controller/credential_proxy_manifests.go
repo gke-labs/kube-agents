@@ -868,7 +868,8 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	mounts = append(mounts, tiersMount)
 	mounts = append(mounts, outboundCABrokerMounts(agent)...)
 	mounts = append(mounts, buildVCSForgesVolumeMounts(agent)...)
-	return append(mounts, buildBillingExportVolumeMounts(agent)...)
+	mounts = append(mounts, buildBillingExportVolumeMounts(agent)...)
+	return append(mounts, buildExternalMCPServersVolumeMounts(agent)...)
 }
 
 // buildCredentialProxyFederationEnv points the proxy's Google clients at a token
