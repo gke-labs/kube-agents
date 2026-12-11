@@ -53,6 +53,7 @@ Each check also runs against a changed copy of the Dockerfile that breaks it.
 from __future__ import annotations
 
 import re
+import shlex
 import unittest
 from pathlib import Path
 
@@ -127,7 +128,7 @@ _STEPS = (
     (
         _COMPILE,
         re.compile(
-            re.escape('GOPROXY="file://${MODULE_CACHE}/cache/download" go install ') + r"(?P<flags>[^&;|]*)" + re.escape(f"{_VERSIONED_MODULE} &&")
+            re.escape('GOPROXY="file://${MODULE_CACHE}/cache/download" go install ') + r"(?P<flags>[^&;|`$\\]*)" + re.escape(f"{_VERSIONED_MODULE} &&")
         ),
     ),
     (_OUTPUT, _step('INSTALLED="$(go env GOPATH)/bin/yq" &&')),
@@ -162,6 +163,9 @@ _UNKNOWN_TEXT = f"the RUN of {_BUILDER_STAGE} has text that is not one of its st
 _BUILDER_ARGS = ("TARGETOS", "TARGETARCH", _VERSION_ARG, _SUM_ARG, _MIN_GO_ARG)
 _UNKNOWN_INSTRUCTION = f"{_BUILDER_STAGE} has an instruction that is not its FROM, its two ENV lines, its ARG lines or its RUN"
 _TRIMPATH = "-trimpath"
+# The flags of the compile, as the shell gives them to `go install`. Another
+# flag can name a program or a file that the build then reads.
+_COMPILE_FLAGS = [_TRIMPATH, "-ldflags=-s -w"]
 # The Go commands that read modules, as the RUN must have them: no second one
 # may fetch or compile after the checks.
 _GO_COMMAND = re.compile(r"\bgo (?:install|get|run|build|test|list|work|generate|tool|mod [a-z]+)\b")
@@ -275,6 +279,8 @@ def problems(text: str) -> list[str]:
     install = next(step for rule, step in _STEPS if "flags" in step.groupindex).search(run)
     if install and _TRIMPATH not in install["flags"].split():
         found.append(f"{_BUILDER_STAGE} builds without {_TRIMPATH}")
+    if install and shlex.split(install["flags"]) != _COMPILE_FLAGS:
+        found.append(f"{_BUILDER_STAGE} compiles with flags that are not {' '.join(_COMPILE_FLAGS)}")
 
     # The floor.
     minimum = _RELEASE.fullmatch(builder_args.get(_MIN_GO_ARG, ""))
@@ -485,6 +491,20 @@ class SandboxYqFromSourceTest(unittest.TestCase):
         ):
             with self.subTest(new=new):
                 self._caught(self._COMPILE_PROBLEM, self._changed(old, new))
+
+    def test_a_command_among_the_flags_of_the_compile_is_caught(self) -> None:
+        flags = '-trimpath -ldflags="-s -w"'
+        self.assertIn(flags, self._INSTALL)
+        for new in (
+            '-trimpath $(cp /bin/busybox /go/bin/yq) -ldflags="-s -w"',
+            '-trimpath `cp /bin/busybox /go/bin/yq` -ldflags="-s -w"',
+            # A flag that names a program, on the line and on a continuation line.
+            '-trimpath -toolexec=/tmp/x -ldflags="-s -w"',
+            '-trimpath -ldflags="-s -w" \\\n    -toolexec=/tmp/x',
+            '-trimpath -ldflags="-s -w -extld=/tmp/x"',
+        ):
+            with self.subTest(new=new):
+                self.assertNotEqual([], problems(self._changed(flags, new)))
 
     def test_a_compile_before_the_checks_is_caught(self) -> None:
         self.assertIn(self._DEPS + self._INSTALL, self.text)
