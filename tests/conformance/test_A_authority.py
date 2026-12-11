@@ -185,7 +185,16 @@ class A3TextTheBrokerPostsToGitLabActsAsNothing(unittest.TestCase):
     under the credential that posted it, so no text the broker posts there may
     carry one."""
 
-    TEXT = "Pin the chart.\r\n/label ~x\n/approve\r/close"
+    TEXT = "/approve\nPin the chart.\r\n/label ~x\n/approve\r/close"
+
+    VERBS = ("proposal_create", "proposal_update", "proposal_comment", "issue_create", "issue_update", "issue_comment")
+
+    # Writes whose text GitLab doesn't read for quick actions, each with why.
+    NOT_QUICK_ACTION_TEXT = {
+        "label_ensure": "a label's description",
+        "commit_status_set": "a commit status's description",
+        "proposal_acknowledge": "an award emoji on a note, no text",
+    }
 
     @staticmethod
     def _forge():
@@ -205,6 +214,20 @@ class A3TextTheBrokerPostsToGitLabActsAsNothing(unittest.TestCase):
 
         getattr(self._forge(), verb)(api, "acme/infra", payload)
         return sent
+
+    def test_A3_every_gitlab_text_write_is_covered(self) -> None:
+        import inspect
+
+        cls = type(self._forge())
+        writers = set()
+        for name, fn in inspect.getmembers(cls, inspect.isfunction):
+            if fn.__module__ != cls.__module__:
+                continue
+            src = inspect.getsource(fn)
+            if ('"POST"' in src or '"PUT"' in src) and ('"description"' in src or "/notes" in src or "_text_fields" in src):
+                writers.add(name)
+        self.assertEqual(set(), writers - set(self.VERBS) - set(self.NOT_QUICK_ACTION_TEXT),
+                         "a GitLab write that sends text is in neither list")
 
     def test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash(self) -> None:
         for verb, payload in (

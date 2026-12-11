@@ -7192,12 +7192,12 @@ Mutation(
         "text field does",
     ),
     Mutation(
-        "A3-gitlab-text-guard-first-line-only",
+        "A3-gitlab-text-guard-not-at-start",
         "agents/platform/scripts/providers/gitlab/forge.py",
         ('QUICK_ACTION_LINE = re.compile(r"(\\A|[\\r\\n])/")\n',
-         'QUICK_ACTION_LINE = re.compile(r"(\\A|\\n)/")\n'),
+         'QUICK_ACTION_LINE = re.compile(r"([\\r\\n])/")\n'),
         "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
-        "split lines on newline only, the way most line handling does",
+        "guard only lines after a line break, missing the text's first line",
     ),
     Mutation(
         "A3-gitlab-note-unguarded",

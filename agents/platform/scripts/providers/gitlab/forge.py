@@ -85,8 +85,9 @@ DEFAULT_LABEL_COLOR = "#6699cc"
 
 #: A line that starts with `/` in a note or a description: GitLab reads it as
 #: a quick action and runs it under the credential that posted it. The line
-#: starts the text or follows a line break (`\n`, or `\r` on its own, which
-#: GitLab may also read as one).
+#: starts the text or follows a `\n`. GitLab deletes `\r` before it reads the
+#: text, so a `\r` on its own is no line break there; it is treated as one here
+#: anyway, which costs a space and closes the case if that ever changes.
 QUICK_ACTION_LINE = re.compile(r"(\A|[\r\n])/")
 
 #: What goes in front of such a line so GitLab no longer reads it as a quick

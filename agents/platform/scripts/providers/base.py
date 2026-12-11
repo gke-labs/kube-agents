@@ -337,8 +337,9 @@ class Forge:
     # Whether the broker can record SHA-bound commit statuses on this forge.
     # Broker-internal only: no caller route exposes commit-status writes.
     commit_statuses = False
-    # Whether text a caller writes -- a comment, a description -- can itself
-    # set a label on this forge (a `/label` quick action). Where it
+    # Whether text anyone writes on this forge -- a comment, a description --
+    # can set a label there (a `/label` quick action), whatever the broker
+    # does to the text it posts itself. Where it
     # can, no label is the broker's alone, so the broker applies none it
     # reserves (`vcs_broker.VcsBroker.proposal_practice_label`).
     text_sets_labels = False
