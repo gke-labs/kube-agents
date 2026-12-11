@@ -116,3 +116,18 @@ func TestAChatConversationTakesNoHandOffMark(t *testing.T) {
 		t.Fatal("the inject door does not take the hand-off mark")
 	}
 }
+
+// The relay logs, for each completed turn, which sign of cards it carried,
+// so a turn that filed a card but reads as neither can be found (#8908).
+func TestTheRelayLogsACompletedTurnsHandOffRead(t *testing.T) {
+	t.Parallel()
+	r, _ := startRigWithSpawner(t)
+	r.adapter.inbox <- InboundMessage{Conversation: "discord:g1/handoff-log", Kind: "group", AuthorID: "1001", MessageID: "hl-1", Text: "why is inference-gpu pending?"}
+	origin := r.awaitTask(t, "platform")
+	exec := r.execFor(t, origin, "platform")
+	if err := exec.PublishArtifact(context.Background(), lib.Artifact{Name: lib.ArtifactHandoff, Parts: []lib.Part{{Kind: "text", Text: lib.HandoffCards}}}); err != nil {
+		t.Fatal(err)
+	}
+	completeTask(t, exec, "reviewing inference-gpu.")
+	waitFor(t, "the hand-off read logged", loggedContaining(r, "completed turn's hand-off read", origin.TaskID, "handoffArtifact=true", "toCards=true"))
+}
