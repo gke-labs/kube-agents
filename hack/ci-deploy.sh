@@ -594,6 +594,15 @@ readonly PUBSUB_RELAY_DIAG_LOG_LINES=200
 readonly SHIPPED_PLUGINS_IMAGE_DIR="/opt/defaults/plugins"
 readonly SHIPPED_PLUGINS_HOME_DIR="/opt/data/plugins"
 readonly SHIPPED_PLUGINS_CONTAINER="${PUBSUB_RELAY_GATEWAY_CONTAINER}"
+# Where step 7e runs agent_tool_surface.py: the image's Hermes checkout and
+# interpreter, and the homes it reads (#9065).
+readonly AGENT_TOOL_SURFACE_HERMES_DIR="/opt/hermes"
+readonly AGENT_TOOL_SURFACE_PYTHON="/opt/hermes/.venv/bin/python3"
+# label=home, read in this order: the gateway's own home, which the inject
+# door's turn runs under, then the platform profile's, which its workers read.
+readonly AGENT_TOOL_SURFACE_HOMES=("default=/opt/data" "platform=/opt/data/profiles/platform")
+readonly AGENT_TOOL_SURFACE_MARKER="AGENT_TOOL_SURFACE "
+readonly AGENT_TOOL_SURFACE_TIMEOUT_SECONDS=120
 readonly SHIPPED_PLUGINS_READ_ATTEMPTS=3
 readonly SHIPPED_PLUGINS_READ_INTERVAL_SECONDS=5
 # The maxSessions section 2b sizes for the rendered bridge's workers goes
@@ -3949,6 +3958,55 @@ STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Dry-running the rendered templates against this cluster's admission (advisory) ==="
 python3 "${SCRIPT_DIR}/autopilot_dry_run.py" --namespace "${NAMESPACE}" --profiles-namespace "${NAMESPACE}${PROFILES_NAMESPACE_SUFFIX}" --out "${DEPLOY_ARTIFACT_DIR}/autopilot-dry-run.json" || echo "note: the template dry-run did not complete; see above"
 echo "✓ Template dry-run finished in $((SECONDS - STEP_START))s"
+
+# ─── 7e. The tools the gateway's Hermes profiles offer the model (advisory) ───
+# A model turn's tool list is built at request time, so a tool that drops out
+# shows in no log and in no check above (#9065). agent_tool_surface.py asks the
+# image's own Hermes, in the gateway's platform-agent container, for the
+# api_server and cli routes' tool lists, the terminal requirement check, and
+# which TERMINAL_* keys are set, once per home: the gateway's own (default),
+# which the bridge's API turn and so the inject door run under, and the
+# platform profile's, which its kanban workers read. Names only, no tool schema
+# and no value. Advisory: it never stops the deploy. The reports, keyed by
+# home, are platform-agent-tools.json in the artifacts.
+STEP_START=$SECONDS
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Reading the tools the gateway's Hermes profiles offer the model (advisory) ==="
+agent_tool_surface_dir="$(mktemp -d)"
+for agent_tool_surface_entry in "${AGENT_TOOL_SURFACE_HOMES[@]}"; do
+  agent_tool_surface_label="${agent_tool_surface_entry%%=*}"
+  agent_tool_surface_home="${agent_tool_surface_entry#*=}"
+  # Bounded: the read imports the gateway's plugins in the live pod, and a hang
+  # there must not hold the deploy. Its stderr (Hermes prints import errors with
+  # their text) stays out of the job log; only the marked report line is kept,
+  # and the result is judged by that line, not by the pipeline's status, so a
+  # report printed before a timeout still counts.
+  # shellcheck disable=SC2016 # the script is for the pod's shell, not this one
+  timeout "${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}" kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${SHIPPED_PLUGINS_CONTAINER}" -- \
+    sh -c 'cd "$1" && HERMES_HOME="$2" "$3" -' sh "${AGENT_TOOL_SURFACE_HERMES_DIR}" "${agent_tool_surface_home}" "${AGENT_TOOL_SURFACE_PYTHON}" \
+    < "${SCRIPT_DIR}/agent_tool_surface.py" 2>/dev/null | sed -n "s/^${AGENT_TOOL_SURFACE_MARKER}//p" | tail -n 1 > "${agent_tool_surface_dir}/${agent_tool_surface_label}.json" || true
+  if [ ! -s "${agent_tool_surface_dir}/${agent_tool_surface_label}.json" ]; then
+    rm -f "${agent_tool_surface_dir}/${agent_tool_surface_label}.json"
+    echo "note: the ${agent_tool_surface_label} home's tool list could not be read (kubectl exec failed, timed out after ${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}s, or printed no report)"
+  fi
+done
+python3 -c 'import json, os, sys
+d = sys.argv[1]
+reports = {}
+for name in sorted(os.listdir(d)):
+    label = name[:-len(".json")]
+    try:
+        reports[label] = json.load(open(os.path.join(d, name)))
+    except ValueError:
+        print("note: the %s home'"'"'s tool report did not parse" % label)
+json.dump(reports, open(sys.argv[2], "w"), sort_keys=True)
+for label, r in sorted(reports.items()):
+    routes = r.get("routes", {})
+    print("Tools offered (%s home): " % label + "; ".join("%s terminal=%s (%d tools)" % (k, v.get("terminal"), len(v.get("tools", []))) for k, v in sorted(routes.items()))
+          + "; terminal requirements=%s, backend=%s" % (r.get("terminal_requirements"), r.get("terminal_backend"))
+          + ("" if r.get("config_loaded", True) else "; Hermes config did not load")
+          + ("; error=%s" % r["error"] if "error" in r else ""))' "${agent_tool_surface_dir}" "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json" 2>/dev/null || echo "note: the tool reports could not be merged; see the job log above"
+rm -rf "${agent_tool_surface_dir}"
+echo "✓ Tool read finished in $((SECONDS - STEP_START))s"
 
 TOTAL_DURATION=$((SECONDS - START_TIME))
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deployment Ready in Namespace: ${NAMESPACE} (Total Duration: ${TOTAL_DURATION}s) ==="
