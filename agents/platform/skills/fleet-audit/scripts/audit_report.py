@@ -372,6 +372,7 @@ AUDITS: dict[str, AuditSpec] = {
             "observability-agent-oom-or-crashloop",
             "fluentbit-cpu-throttling-backpressure",
             "hostpath-mount-propagation",
+            "pid-exhaustion",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -1468,6 +1469,7 @@ CHECK_PHRASES = {
     "observability-agent-oom-or-crashloop": "{object} is OOM-killed, crash-looping, or unschedulable",
     "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
     "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
+    "pid-exhaustion": "{object} starts processes on a pool with no pod PID limit",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
@@ -3357,9 +3359,10 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 # one-file pull request, for a person who knows to add the selector to it.
 #
 # The stockout collector also sets `reserved-pool` on a §3.10(d) finding, a
-# node pool whose named reservation is in none of its zones. Each fix creates
+# node pool whose named reservation is in none of its zones, and on a §3.11
+# finding for `scale.up.error.reservation.not.found`. Each fix creates
 # a reservation, which is billed from the moment it exists, or replaces the
-# pool. The SOP has that finding published as `manual`, and the marker keeps a
+# pool. The SOP has each finding published as `manual`, and the marker keeps a
 # `manifest` the model wrote anyway out of the sweep.
 #
 # The cost collector sets `autopilot-bumped` on a sizing finding (§3.1, §3.12)

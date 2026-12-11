@@ -363,7 +363,11 @@ func (r *PlatformAgentReconciler) a2aProfileSupervisorFormAndHold(ctx context.Co
 	}
 	// Readers ready: the third filter renders. The switch waits for the
 	// Job that applies it.
-	job := a2aProvisionJobForm(agent, true)
+	capAge, _, err := r.a2aCapBucketAgeFor(ctx, agent)
+	if err != nil {
+		return true, "", "", err
+	}
+	job := a2aProvisionJobForm(agent, true, capAge)
 	existing := &batchv1.Job{}
 	if err := r.a2aReader().Get(ctx, client.ObjectKeyFromObject(job), existing); err != nil {
 		if apierrors.IsNotFound(err) {

@@ -281,7 +281,7 @@ func parseFlags(args []string) (flags, map[string]int, error) {
 	fs := flag.NewFlagSet(programName, flag.ContinueOnError)
 	fs.StringVar(&f.kubeconfig, "kubeconfig", "", "path of the kubeconfig for the kwok cluster (required)")
 	fs.StringVar(&f.kubeContext, "context", "", "kubeconfig context; empty uses the file's current context")
-	fs.StringVar(&f.profilePath, "profile", "", "JSON profile holding the counts: nodes, pods, namespaces, services, events")
+	fs.StringVar(&f.profilePath, "profile", "", "JSON profile holding the counts: nodes, pods, namespaces, services, events; and, optionally, pod_payload_bytes")
 	counts := make(map[string]*int, len(countFields))
 	for _, c := range countFields {
 		counts[c.name] = new(int)
@@ -373,6 +373,9 @@ func seed(ctx context.Context, client kubernetes.Interface, metaClient metadata.
 	s.Phases.Pods = runPhase(ctx, phasePods, prof.Pods, f.workers, errs, func(ctx context.Context, i int) error {
 		pod := gen.Pod(i)
 		lay.preparePod(pod, i)
+		if prof.PodPayloadBytes > 0 {
+			addPodPayload(pod, f.seed, i, prof.PodPayloadBytes)
+		}
 		_, err := core.Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 		return err
 	})

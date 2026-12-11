@@ -53,7 +53,7 @@ const ProfileLeaseRefusedPod = "_refused"
 
 // DispatcherSession is the `from.session` of the terminals the profile
 // dispatcher writes on a profile task's `…supervisor` subject (a refusal at
-// admission, a lease or deadline failure). A consumer that names its
+// admission, a lease or deadline failure), and of its hold notice there. A consumer that names its
 // supervisor (AgreementPolicy.Supervisor) lists it in OtherSupervisors to
 // read them.
 const DispatcherSession = "dispatcher"
@@ -177,7 +177,11 @@ type DispatchMessage struct {
 	// routes (#5619), and a top-level interactive turn whose run claims the
 	// verifier checked, which gets a claims-only credential with no target,
 	// carrying its requester and interactive, that grants nothing (#5624,
-	// taskcred.Claims.ClaimsOnly). Both name the task, its profile and tier, the pod and its UID,
+	// taskcred.Claims.ClaimsOnly), and a read-tier task of a profile that set
+	// spec.repositoryReads, which gets a repository-read credential with no
+	// target that the broker holds to the version-control read verbs (#8290,
+	// taskcred.Claims.RepoRead) and takes precedence over the claims-only
+	// one. Each names the task, its profile and tier, the pod and its UID,
 	// and expire at the task's deadline plus a clock-skew allowance, never
 	// past the configured maximum lifetime.
 	TaskCredential string `json:"taskCredential,omitempty"`
@@ -239,6 +243,13 @@ type DispatchAccept struct {
 	Accepted bool   `json:"accepted"`
 	// Reason says why an offer is declined.
 	Reason string `json:"reason,omitempty"`
+	// RestartsAfterTask says that the worker ends after each task that
+	// reached its start, so that the kubelet starts its container again.
+	// Only a profile worker that runs this way sets it (the worker adapter's
+	// RestartAfterTask), on each answer; every other worker leaves the key
+	// out. No reader uses it yet: the dispatcher decodes it and does nothing
+	// with it.
+	RestartsAfterTask bool `json:"restartsAfterTask,omitempty"`
 }
 
 // Validate reports the first way a is malformed, or nil.

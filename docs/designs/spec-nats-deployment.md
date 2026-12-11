@@ -89,6 +89,44 @@ progress is in the operator's memory; after a restart it resumes on the recorded
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
 through the guard; the rollback floor is 0.51.0.
 
+**Amended 12/09 (#8568, #8951):** the walk holds on the servers it reads, not only on the record
+and the StatefulSet's image. This replaces the 12/06 paragraph's sentences on a one-server bus's gate, a
+record the bus doesn't run, and a record below the running version. The gate needs at least one stream seen. A
+one-server bus is judged by its server alone and needs `BusStreamsPresent` True; a larger one is
+held by it only when it is False, not while it is Unknown (as without the exporter image). A
+record naming a version no hop or running image has holds the bus unless every server runs it,
+when the walk takes the next step. A StatefulSet image newer than the record doesn't decide where
+the walk starts; the servers do. A server that answers with a version above the record raises
+the record, which the operator never lowers. Any change of the bus image waits for every server
+to answer, except a roll back to the recorded version. That repair goes ahead unless an
+unanswering server started on an image above the record (or one with no version tag or a
+pre-release tag), its pod is missing or can't be read, or no server can be listed. The image must
+be no older than the newest of the record and every server that answers, and at most one released
+minor line above every server (2.13 was never released, so 2.12 to 2.14 is one line). Otherwise
+the bus is held, decided again on every reconcile. A hold offers a safe image when there is one.
+When servers are more than a line apart it says no image is safe and names the ways out, removing
+the annotation (which loses the bus's data) among them. A bus on the image the operator renders
+(a pin included), at its record and not walking, is read again only when a bus pod changes, and
+only once its last read found every server that answered at the record. Until then every
+reconcile reads it, so a hold is never reported `Current` because the bus looks steady. A server
+that doesn't answer doesn't keep it reading. So the walk never
+renders below what has run.
+
+**Amended 12/10 (#8986):** the walk counts as done once the record reaches the operator's
+version, which a server read raises before the roll to it finishes, and an operator that restarts
+during the last roll has no walk progress to go on. So a busReplicas change and a bus reshape on
+a walked bus (a record, not a pin) also wait while the bus StatefulSet's roll hasn't finished: the
+controller hasn't observed its spec, or a server isn't on its new revision, Ready or not. A server
+that isn't Ready on a settled revision doesn't hold them, since a shrink is how a person brings
+such a bus down. The Event or refusal names the StatefulSet and how many servers are updated and
+Ready. A server whose pod is terminating or missing on a settled revision doesn't hold them either:
+the revisions decide, and a pod that isn't terminating on another revision is a roll reverted to
+the current one. The walk also counts as under way until a read of the servers finds every one
+that answers at the record, which holds these changes over servers more than a released line
+apart under a steady StatefulSet, and after an operator restart until its first read. Until then
+`A2ABusServerVersion` says `Stepping`, naming the servers behind, never `Current`, unless the bus
+is held, when it is absent and `A2ABusImageHeld` says why.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -494,7 +532,14 @@ Eight KV buckets ride the same JetStream deployment:
   is `$JS.API.STREAM.CREATE.KV_cap` and `$JS.API.STREAM.INFO.KV_cap`, held by the
   callout-authenticated `provision` principal the rendered Job runs as and by the static `seed`
   identity the hand-applied tooling still uses - the `kv info cap || kv add cap` guard needs both
-  verbs, and neither returns an entry. That asymmetry is
+  verbs, and neither returns an entry. Nothing deletes an entry, so the bucket has a max age
+  (#8910): the operator's bound on the longest an entry can still be resolved, at least 7
+  days, longer when a profile's queue timeout needs it (`a2aCapBucketAge`). The bound is
+  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one, so a bucket created
+  before #8910 keeps no age until #8958 sets it. The Job also checks the bucket's fixed
+  limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
+  byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
+  condition turns False at 80% full; at 100% new mints are refused. That asymmetry is
   the point - the minter must not be able to see what anyone else minted - and because
   it is a denial it has to be enumerated over every principal on the bus rather than
   asserted of one. 09 §3 owns the entry shape; the permissions are asserted in
@@ -1518,7 +1563,8 @@ door, serves the same certificate from the same files (below).
 
 **A new profile waits for its deny.** The dispatch config, the dispatcher's identity-map
 grant and the agent card take a newly bound AgentProfile only once every bus server has
-loaded the config carrying its deny; until then the profile's `CardPublished` condition is
+loaded the config carrying its deny, and every proxy replica its identities (see
+[kube-proxy §11](kube-proxy.md)); until then the profile's `CardPublished` condition is
 `False` with reason `BusConfigPending`. The config Secret records the previous list while a
 reload is pending on any server or a server restarts, and the profile counts as loaded once
 every server is on the new config. An earlier operator rolled a cluster onto each profile
@@ -1561,6 +1607,8 @@ check reads the controller ownerReference, which anyone able to create the Secre
 write, so it does not stop a caller with Secret write access in the namespace, who can
 already read the callout's issuer seed there. Anchoring the CA to something only the
 operator writes, such as a fingerprint in the status, is not done yet.
+
+**Update (#8701):** the A2A console is removed. The bus renders no websocket listener, its Service and fence drop 9222, and nats.conf renders no `console` login; the name stays reserved, so no narrowed pod can take its inbox prefix. What follows describes the listener as it was.
 
 **The websocket listener and the console (#3651).** The `websocket { }` block has its own
 `tls { }` on the same serving pair, since nats-server does not apply the top-level block
@@ -1727,8 +1775,10 @@ and the property is what conformance tests.
   randomized exponential backoff with full jitter to connection and reconnection
   attempts. A NATS or callout restart otherwise turns every client into one synchronized
   thundering herd against the callout service and the API server behind its TokenReviews.
-  Test: force a reconnect storm across N clients; assert attempt timestamps spread rather
-  than align.
+  Each dial the server refuses is a callout request too. So once a rebuild's dials have
+  been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
+  redialed as before (#8752). Test: force a reconnect storm across N clients; assert
+  attempt timestamps spread rather than align.
 
 ## Conformance
 

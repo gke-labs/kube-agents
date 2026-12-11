@@ -1,0 +1,263 @@
+package memory
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+// The project memory query (slice 2 of the project planner). The gateway asks
+// it on behalf of the named planner profile; the curator answers from
+// ProjectBankID alone. Its subject, request and reply are separate from
+// a2a.memory.query's so neither path can be asked for the other's records.
+const (
+	// SubjectProjectQuery is the project memory query's request/reply subject.
+	SubjectProjectQuery = "a2a.memory.project"
+	// ProjectQuerySchema is the only request schema the curator accepts on it.
+	ProjectQuerySchema = "kube-agents.memory.project-query.v1"
+	// ProjectReplySchema marks a reply as the project query's, so the gateway
+	// refuses a shared-path reply arriving on this subject.
+	ProjectReplySchema = "kube-agents.memory.project-reply.v1"
+
+	maxProjectRequestBytes    = 8 << 10
+	maxProjectQueryBytes      = 2 << 10
+	maxProjectTaskBytes       = 256
+	maxProjectResultTextBytes = 4 << 10
+	maxProjectRecords         = 10
+	defaultProjectRecords     = 5
+
+	// projectSourcesMetadataKey holds a project document's sources, as JSON,
+	// in its Hindsight metadata (RetainProjectRecord).
+	projectSourcesMetadataKey = "sources"
+)
+
+// ProjectQueryRequest is the project memory query. It names no repository,
+// tags, bank or action: the curator searches every repository the install's
+// project_repos lists, with tags it fixes itself.
+type ProjectQueryRequest struct {
+	Schema     string `json:"schema"`
+	Query      string `json:"query"`
+	MaxRecords int    `json:"max_records,omitempty"`
+	// Task is the asking task's id, for the curator's log line only, so it
+	// must look like one (reProjectTaskID): free text never reaches a log.
+	Task string `json:"task,omitempty"`
+}
+
+// decodeProjectQuery reads a request strictly: one JSON object, no field the
+// schema doesn't name, the exact schema, and every field within its cap.
+func decodeProjectQuery(raw []byte) (ProjectQueryRequest, error) {
+	var req ProjectQueryRequest
+	if len(raw) > maxProjectRequestBytes {
+		return req, fmt.Errorf("request exceeds %d bytes", maxProjectRequestBytes)
+	}
+	// encoding/json matches keys case-insensitively and keeps the last of a
+	// repeated key, which DisallowUnknownFields lets through; strict here
+	// means each key exactly as the schema spells it, once.
+	if err := checkProjectQueryKeys(raw); err != nil {
+		return req, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return ProjectQueryRequest{}, fmt.Errorf("invalid request: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return ProjectQueryRequest{}, errors.New("invalid request: trailing data after the object")
+	}
+	if req.Schema != ProjectQuerySchema {
+		return ProjectQueryRequest{}, fmt.Errorf("unsupported schema %q", req.Schema)
+	}
+	req.Query = strings.TrimSpace(req.Query)
+	switch {
+	case req.Query == "":
+		return ProjectQueryRequest{}, errors.New("query is required")
+	case len(req.Query) > maxProjectQueryBytes:
+		return ProjectQueryRequest{}, fmt.Errorf("query exceeds %d bytes", maxProjectQueryBytes)
+	case req.MaxRecords < 0 || req.MaxRecords > maxProjectRecords:
+		return ProjectQueryRequest{}, fmt.Errorf("max_records must be between 0 and %d", maxProjectRecords)
+	case len(req.Task) > maxProjectTaskBytes:
+		return ProjectQueryRequest{}, fmt.Errorf("task exceeds %d bytes", maxProjectTaskBytes)
+	case req.Task != "" && !reProjectTaskID.MatchString(req.Task):
+		return ProjectQueryRequest{}, errors.New("task is not a task id")
+	}
+	if req.MaxRecords == 0 {
+		req.MaxRecords = defaultProjectRecords
+	}
+	return req, nil
+}
+
+// reProjectTaskID is the shape of a task id the project query logs.
+var reProjectTaskID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+
+// projectQueryKeys are the request's keys, spelled exactly.
+var projectQueryKeys = map[string]bool{"schema": true, "query": true, "max_records": true, "task": true}
+
+// checkProjectQueryKeys refuses a request whose top-level object has a key
+// not spelled exactly as the schema names it, or any key twice.
+func checkProjectQueryKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errors.New("invalid request: not a JSON object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("invalid request: %w", err)
+		}
+		key, _ := tok.(string)
+		if !projectQueryKeys[key] {
+			return fmt.Errorf("invalid request: unknown field %q", key)
+		}
+		if seen[key] {
+			return fmt.Errorf("invalid request: field %q repeated", key)
+		}
+		seen[key] = true
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return fmt.Errorf("invalid request: %w", err)
+		}
+	}
+	return nil
+}
+
+// configuredProjectRepoKeys is the canonical key of every repository the
+// install's project_repos lists, deduplicated, in list order.
+func configuredProjectRepoKeys() ([]string, error) {
+	entries, err := configuredProjectEntries()
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for _, entry := range entries {
+		if key := CanonicalRepoID(entry); key != "" && !slices.Contains(keys, key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
+// HandleProjectQuery answers one project memory query from ProjectBankID: the
+// active records of every listed project repository, each with its
+// repository, tags, text (capped) and sources as indexed. With no Hindsight,
+// or no project repository listed, project memory is off: backend "off" and
+// no results. Logs carry ids and counts only, never the query, text or tags.
+func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQueryResponse {
+	resp := MemoryQueryResponse{Schema: ProjectReplySchema, Bank: ProjectBankID, Results: []HindsightRecallResult{}}
+	req, err := decodeProjectQuery(raw)
+	if err != nil {
+		resp.Error = err.Error()
+		c.log.Info("curator: project query refused", "reason", "decode")
+		return resp
+	}
+	if c.cfg.Hindsight == nil {
+		resp.Backend = "off"
+		return resp
+	}
+	repos, err := configuredProjectRepoKeys()
+	if err != nil {
+		resp.Error = "the project repository list could not be read"
+		c.log.Warn("curator: project query refused", "task", req.Task, "reason", "project list unreadable")
+		return resp
+	}
+	if len(repos) == 0 {
+		resp.Backend = "off"
+		return resp
+	}
+	resp.Backend = "hindsight"
+	hs := c.cfg.Hindsight
+	for _, repo := range repos {
+		if len(resp.Results) >= req.MaxRecords {
+			break
+		}
+		repoTag := ProjectTagPrefix + repo
+		hits, err := hs.RecallScoped(ctx, ProjectBankID, RecallQuery{
+			Query: req.Query, Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,
+		})
+		if err != nil {
+			resp.Results = []HindsightRecallResult{}
+			resp.Error = "project recall failed"
+			c.log.Warn("curator: project recall failed", "task", req.Task, "reason", "recall")
+			return resp
+		}
+		if len(hits) == 0 {
+			continue
+		}
+		sources, err := projectDocumentSources(ctx, hs, repoTag)
+		if err != nil {
+			resp.Results = []HindsightRecallResult{}
+			resp.Error = "project recall failed"
+			c.log.Warn("curator: project recall failed", "task", req.Task, "reason", "document list")
+			return resp
+		}
+		prefix := DocPrefix + repo + ":"
+		for _, hit := range hits {
+			if len(resp.Results) >= req.MaxRecords {
+				break
+			}
+			// Belt and braces over the bank's own filter: a hit is this
+			// repository's active project document, or it isn't returned.
+			if !strings.HasPrefix(hit.DocumentID, prefix) || !slices.Contains(hit.Tags, repoTag) ||
+				!slices.Contains(hit.Tags, "status:"+string(StatusActive)) {
+				continue
+			}
+			src, ok := sources[hit.DocumentID]
+			if !ok {
+				src = []RecordSource{}
+			}
+			resp.Results = append(resp.Results, HindsightRecallResult{
+				ID:         hit.ID,
+				DocumentID: hit.DocumentID,
+				Repo:       repo,
+				Tags:       hit.Tags,
+				Text:       capUTF8(hit.Text, maxProjectResultTextBytes),
+				Source:     &src,
+			})
+		}
+	}
+	c.log.Info("curator: project query answered", "task", req.Task, "repos", len(repos), "results", len(resp.Results))
+	return resp
+}
+
+// projectDocumentSources maps each project document of one repository to the
+// sources RetainProjectRecord stored with it. A document whose metadata holds
+// none, or holds them unreadably, maps to no entry, which the caller answers
+// as an empty list: the gateway refuses that record as having no source.
+func projectDocumentSources(ctx context.Context, hs *HindsightClient, repoTag string) (map[string][]RecordSource, error) {
+	docs, err := hs.ListDocumentsTagged(ctx, ProjectBankID, []string{repoTag})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]RecordSource, len(docs))
+	for _, doc := range docs {
+		raw, ok := doc.DocumentMetadata[projectSourcesMetadataKey]
+		if !ok {
+			continue
+		}
+		var src []RecordSource
+		if json.Unmarshal([]byte(raw), &src) != nil || src == nil {
+			continue
+		}
+		out[doc.ID] = src
+	}
+	return out, nil
+}
+
+// capUTF8 cuts s to at most n bytes without splitting a rune.
+func capUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}

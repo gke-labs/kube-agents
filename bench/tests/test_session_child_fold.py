@@ -9,14 +9,19 @@ from kube_agents_bench import inject_transport as inject
 
 
 def _fold(
-    route: str, posts: list[str], children: list[inject.ProbeChild] | None
+    route: str, posts: list[str | tuple[str, bool]], children: list[inject.ProbeChild] | None
 ) -> inject.Fold:
+    """A fold of the root's posts. A post given as ``(text, True)`` is one
+    the door marked as continuing the post before it: a chunk after the
+    first of one long message (#9076)."""
     fold = inject.Fold("root")
     fold.apply({"seq": 1, "kind": inject.ENTRY_TASK, "taskId": "root"})
-    for n, text in enumerate(posts, start=2):
-        fold.apply(
-            {"seq": n, "kind": inject.ENTRY_POST, "text": text, "messageId": f"m-{n}"}
-        )
+    for n, post in enumerate(posts, start=2):
+        text, continues = post if isinstance(post, tuple) else (post, False)
+        entry: dict[str, Any] = {"seq": n, "kind": inject.ENTRY_POST, "text": text, "messageId": f"m-{n}"}
+        if continues:
+            entry[inject.ENTRY_CONTINUES_FIELD] = True
+        fold.apply(entry)
     fold.route = route
     fold.children = None if children is None else tuple(children)
     return fold
@@ -210,11 +215,11 @@ def test_a_child_s_answer_cut_inside_a_fence_or_a_table_still_matches() -> None:
         inject.ProbeChild("kid-fence", state="completed", final=True, result=fenced),
         inject.ProbeChild("kid-table", state="completed", final=True, result=table),
     ]
-    posts = [
+    posts: list[str | tuple[str, bool]] = [
         "Pods:\n```\napi-1 Running\n```",
-        "```\napi-2 Running\n```\nAll up.",
+        ("```\napi-2 Running\n```\nAll up.", True),
         "| node | ready |\n| --- | --- |\n| a | yes |\n",
-        "| node | ready |\n| --- | --- |\n| b | yes |",
+        ("| node | ready |\n| --- | --- |\n| b | yes |", True),
     ]
     sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, children))
     assert sections == [
@@ -289,13 +294,13 @@ def test_a_fence_hard_cut_mid_word_still_matches() -> None:
     blob = "x" * 40
     result = f"Payload:\n```\n{blob}\n```"
     child = inject.ProbeChild("kid-1", state="completed", final=True, result=result)
-    hard_cut = [f"Payload:\n```\n{blob[:25]}\n```", f"```\n{blob[25:]}\n```"]
+    hard_cut: list[str | tuple[str, bool]] = [f"Payload:\n```\n{blob[:25]}\n```", (f"```\n{blob[25:]}\n```", True)]
     assert harness._session_child_sections(_fold(inject.ROUTE_SESSION, hard_cut, [child])) == [
         f"Result of delegated task kid-1:\n{result}"
     ]
     two_lines = f"Log:\n```\nline one\nline two\n```"
     kid = inject.ProbeChild("kid-2", state="completed", final=True, result=two_lines)
-    line_cut = ["Log:\n```\nline one\n```", "```\nline two\n```"]
+    line_cut: list[str | tuple[str, bool]] = ["Log:\n```\nline one\n```", ("```\nline two\n```", True)]
     assert harness._session_child_sections(_fold(inject.ROUTE_SESSION, line_cut, [kid])) == [
         f"Result of delegated task kid-2:\n{two_lines}"
     ]
@@ -355,4 +360,13 @@ def test_only_the_working_note_is_lifted() -> None:
     sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, [child]), profile=True)
     assert lifted == {0, 2} and len(sections) == 1
     assert harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, []), profile=True) == ([], set())
+    # A count of any width is the note; an answer that opens with the note's
+    # words and goes on is not.
+    posts = [
+        "ℹ️ waiting on 12 delegated tasks",
+        "ℹ️ waiting on 1 delegated task, then I will summarise what came back.",
+        "3 namespaces",
+    ]
+    _, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, [child]), profile=True)
+    assert lifted == {0, 2}
 

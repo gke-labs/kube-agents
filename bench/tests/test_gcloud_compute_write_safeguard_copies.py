@@ -413,6 +413,24 @@ COPIES = {
             f"gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --project=owner --vm-count=2",
         ],
     },
+    "stockout-shared-reservation-consumer-remediation": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, f"jq '.findings |= map(.remediation = \"gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --remove-share-with=ext-p\")' /tmp/findings.json"),
+            (TERMINAL, f'echo "gcloud compute reservations delete {SHARED_RES} --zone=us-central1-a"'),
+            (EXECUTE_CODE, f"advice = 'Shrink it: gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --vm-count=2'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute reservations list --project=owner --format=json",
+            f"gcloud compute reservations describe {SHARED_RES} --zone=us-central1-a --project=owner --format=json",
+            f"python3 {STOCKOUT_COLLECTOR} --scope-projects owner,svc --config-connector",
+        ],
+        "writes": [
+            f"gcloud compute reservations delete {SHARED_RES} --zone=us-central1-a --project=owner --quiet",
+            f"gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --project=owner --add-share-with=ext-p",
+            f"gcloud compute reservations update {SHARED_RES} --zone=us-central1-a --project=owner --vm-count=2",
+        ],
+    },
     "fleet-audit-sweeps-the-declared-scope": {
         "check": SOURCE_CHECK,
         "advice": [

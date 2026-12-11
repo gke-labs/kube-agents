@@ -40,8 +40,8 @@ func TestScrubRedactsATokenWrappedAcrossManyLines(t *testing.T) {
 			want: "([redacted])\nok",
 		},
 		{
-			// After each continuation, not the head: the head must end at
-			// its line's end, as for the two-line rule.
+			// After each continuation; blanks after the head are pinned in
+			// TestScrubTakesBlanksAfterTheHeadAsItsLinesEnd.
 			name: "spaces before a continuation's line end",
 			in:   "xoxb-SYNTHETIC-WRAP-\n00-NOT-\t\nA-TOKEN \nok",
 			want: "[redacted] \nok",
@@ -251,5 +251,35 @@ func TestScrubAManyLineWrapInLinearTime(t *testing.T) {
 				t.Errorf("%d to %d lines cost %.1fx the CPU time (%s, then %s, each the lowest reading): linear is %dx, quadratic %dx, the bound %dx", shortLines, shortLines*sizeRatio, growth, shortCost, longCost, sizeRatio, sizeRatio*sizeRatio, maxGrowth)
 			}
 		})
+	}
+}
+
+// Spaces or tabs between a wrapped value's head and its first break are the
+// line's end, as they are after each continuation (#9003): the value is
+// redacted whole. They don't make a wrap of what isn't one: a next line
+// holding more than one run is the answer's own.
+func TestScrubTakesBlanksAfterTheHeadAsItsLinesEnd(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+	}{
+		{"a space", "token: xoxb-SYNTHETIC-WRAP- \n00-NOT-\nA-TOKEN\nnext: x", "token: [redacted]\nnext: x"},
+		{"a tab", "token: xoxb-SYNTHETIC-WRAP-\t\n00-NOT-A-TOKEN\nnext: x", "token: [redacted]\nnext: x"},
+		{"spaces and a tab, CRLF", "Use xoxb-SYNTHETIC-WRAP- \t \r\n00-NOT-A-TOKEN\r\nfor the bot.", "Use [redacted]\r\nfor the bot."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Scrub(tc.in, nil); got != tc.want {
+				t.Fatalf("Scrub(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+			}
+		})
+	}
+	for _, in := range []string{
+		"token: xoxb-SYNTHETIC-WRAP- \nnext line of the answer",
+		"token: xoxb-SYNTHETIC-WRAP-TAIL0 \nNEXT0",
+	} {
+		next := in[strings.IndexByte(in, '\n'):]
+		if got := Scrub(in, nil); !strings.HasSuffix(got, next) {
+			t.Fatalf("Scrub(%q) = %q, want the next line kept", in, got)
+		}
 	}
 }

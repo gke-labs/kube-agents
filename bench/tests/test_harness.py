@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -5157,6 +5158,35 @@ def test_a_purge_that_printed_nothing_is_owed_from_the_shell(
     assert "could not delete the board rows of cards t_1, t_kid; owed to a later purge" in caplog.text
 
 
+def test_the_pod_clock_script_sees_only_a_pending_file_younger_than_the_purge_gives_up_at(tmp_path: Path) -> None:
+    """A pending file the retry could never clear must not mark every later repetition for good:
+    one older than the purge's own 24 h limit is not reported, a fresh one is, and a pod with no
+    ``find`` still sees any file (the retry is never silently skipped)."""
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    script = harness._POD_CLOCK_SCRIPT.replace(harness._PURGE_PENDING_DIR, str(pending))
+
+    def run(path: str) -> list[str]:
+        out = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env={"PATH": path}, check=True)
+        return out.stdout.split()[1:]
+
+    stale = pending / f"old{harness._PURGE_PENDING_SUFFIX}"
+    stale.write_text("{}")
+    old = time.time() - harness._PURGE_PENDING_MAX_AGE_SECONDS - 3600
+    os.utime(stale, (old, old))
+    assert run("/usr/bin:/bin") == []
+
+    (pending / f"new{harness._PURGE_PENDING_SUFFIX}").write_text("{}")
+    assert run("/usr/bin:/bin") == [harness._PURGE_PENDING_PRESENT]
+
+    (pending / f"new{harness._PURGE_PENDING_SUFFIX}").unlink()
+    no_find = tmp_path / "bin"
+    no_find.mkdir()
+    for tool in ("date", "head"):
+        (no_find / tool).symlink_to(subprocess.run(["/usr/bin/which", tool], capture_output=True, text=True).stdout.strip())
+    assert run(str(no_find)) == [harness._PURGE_PENDING_PRESENT]
+
+
 def test_the_owe_script_writes_what_the_purge_script_reads(tmp_path: Path) -> None:
     """The shell's file and the script's agree: a shell-owed purge is retried like any other."""
     kb = _purge_board(tmp_path)
@@ -5192,10 +5222,62 @@ def test_a_run_retries_owed_purges_before_its_agent_is_invoked(
     stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
 
     with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
-        KubeAgentsHarness().run("What is six times seven?")
+        result = KubeAgentsHarness().run("What is six times seven?")
 
     assert turns_at_retry == [0]
     assert "cards t_prev, left by an earlier run's purge, are still on the board" in caplog.text
+    # #4658: t_prev's summary can reach this run's digest, so the record says it is not independent.
+    (marker,) = [e for e in result.errors if harness.NOT_INDEPENDENT_MARKER in e]
+    assert marker.startswith(f"{harness.NOT_INDEPENDENT_MARKER}: cards t_prev, which an earlier run's purge owed")
+
+
+def test_a_run_whose_owed_purges_all_cleared_is_not_marked(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The twin: the retry deleted everything owed, so nothing of an earlier run is left to read."""
+    def _shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{_FLOOR}\n{harness._PURGE_PENDING_PRESENT}\n"
+        return "purged\n" if _is_purge(script) else ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+    stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
+
+    result = KubeAgentsHarness().run("What is six times seven?")
+
+    assert not any(harness.NOT_INDEPENDENT_MARKER in e for e in result.errors), result.errors
+
+
+@pytest.mark.parametrize(
+    ("out", "want"),
+    [
+        ("purged\n", None),
+        ("foreign t_old\npurged\n", None),
+        ("kept t_x\npending t_x\npurged\n", "cards t_x, which an earlier run's purge owed"),
+        ("", "the retry of the purges earlier runs left pending failed"),
+        ("kept t_x\n", "cards t_x, which an earlier run's purge owed"),
+    ],
+)
+def test_a_retry_returns_why_the_run_is_not_independent(
+    monkeypatch: pytest.MonkeyPatch, out: str, want: str | None
+) -> None:
+    """A card still owed, or a retry that never finished, is a reason; a clean retry, or a card the
+    floor leaves for good (an earlier run's that was never owed, already warned about), is not."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: out)
+    got = harness._retry_pending_purges(5.0)
+    assert got == want if want is None else got.startswith(want)
+
+
+def test_a_record_is_marked_not_independent_on_one_line_naming_each_cause() -> None:
+    """A second cause joins the one line; an earlier cause (the pre-run retry's, added after the
+    run returns) leads, so the record names what happened first first."""
+    result = AgentResult(output="", trajectory=[], errors=["something else"])
+    harness._mark_not_independent(result, "the wait's")
+    harness._mark_not_independent(result, "the retry's", earlier=True)
+    assert result.errors == ["something else", f"{harness.NOT_INDEPENDENT_MARKER}: the retry's; and the wait's"]
+    harness._mark_not_independent(result, "a later one")
+    assert result.errors[1].endswith("; and the wait's; and a later one")
+    assert sum(harness.NOT_INDEPENDENT_MARKER in e for e in result.errors) == 1
 
 
 def test_the_pod_clock_read_is_the_floor_or_none(
@@ -5266,6 +5348,147 @@ def test_a_transport_exhausted_run_floors_its_purge_too(
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     (purge,) = [s for s in scripts if _is_purge(s)]
     assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([_TASK_ID], floor=_FLOOR)))
+
+
+def _fan_out_capture(monkeypatch: pytest.MonkeyPatch, root: str, child: str, child_status: str = "done") -> None:
+    """A worker capture in which ``root``'s worker fanned out ``child``, which is ``child_status``."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": root, "status": "done", "fanned_out": [child], "children": [child]},
+            {"task": child, "status": child_status, "fanned_out": [], "children": []},
+        ]},
+    ))
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: pytest.fail(f"archived {ids}"))
+
+
+def test_a_purge_without_a_settle_takes_the_fan_out_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1730: the paths that end a run without settling it purged only their roots, so a child a
+    worker fanned out (a Cluster Agent profile's card) stayed in that profile's digest."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid")
+    calls: list[tuple[list[str], list[str], int | None]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned), floor)))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert calls == [(["t_root"], ["t_kid"], _FLOOR)]
+
+
+@pytest.mark.parametrize("capture", [lambda shell, cards, to: None, "raises"])
+def test_a_fan_out_that_cannot_be_read_still_purges_the_roots(monkeypatch: pytest.MonkeyPatch, capture: object) -> None:
+    """No capture (or one that raises) is the roots-only purge these paths did before, never none."""
+    def boom(shell, cards, to):
+        raise RuntimeError("board gone")
+
+    monkeypatch.setattr(harness.worker_trajectory, "capture", boom if capture == "raises" else capture)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None)
+    assert calls == [(["t_root"], [])]
+
+
+def test_a_fanned_out_child_still_running_is_archived_before_the_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card that ended can have a child that has not; the purge keeps a running card, so it is
+    archived first, as the session-door path always did."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid", child_status="running")
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {ids}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {ids} {list(fanned)}"))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert order == ["archive ['t_kid']", "purge ['t_root'] ['t_kid']"]
+
+
+def test_a_path_whose_board_just_failed_skips_the_fan_out_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``read_fan_out=False``: no capture (it would most likely fail too), the roots-only purge."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda *a: pytest.fail("read the fan-out"))
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None, read_fan_out=False)
+    assert calls == [(["t_root"], [])]
+
+
+def test_no_cards_is_no_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_purge_card_state", lambda *a, **k: pytest.fail("purged nothing"))
+    harness._purge_with_fan_out([], 5.0, None)
+
+
+def test_an_infra_status_turn_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The status-turn infrastructure path ends the run unsettled; its purge follows the fan-out now."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+def test_a_transport_exhausted_run_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+    stub_agent.fail_on_status = 429
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+@pytest.mark.parametrize("give_up", ["infra_status_turn", "transport_exhausted"])
+def test_a_root_still_running_is_archived_before_a_give_up_purge(
+    give_up: str,
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A still-running root is kept by the purge, and could file a child no purge knows about
+    (the #1730 leak): both status-turn give-up paths archive it before purging."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("running")]
+    if give_up == "infra_status_turn":
+        stub_agent.fail_on = frozenset({2})
+        stub_agent.fail_on_status = 502
+        stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    else:
+        stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+        stub_agent.fail_on_status = 429
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": _TASK_ID, "status": "running", "fanned_out": ["t_cluster_kid"], "children": ["t_cluster_kid"]},
+            {"task": "t_cluster_kid", "status": "done", "fanned_out": [], "children": []},
+        ]},
+    ))
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {list(ids)}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {list(ids)} {list(fanned)}"))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert order[0] == f"archive {[_TASK_ID]}", order
+    assert order[-1] == f"purge {[_TASK_ID]} ['t_cluster_kid']", order
 
 
 def test_an_infra_status_turn_floors_its_purge_too(

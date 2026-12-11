@@ -314,16 +314,18 @@ env:
   WEBHOOK_SECRET_PROJECT: kube-agents-prow
   # The seeded-fleet scan's knobs (scripts/eval_dashboard/fixture_state.py):
   # projects scanned at once, the ceiling per project for the runner and the
-  # state check together (a healthy project takes ~20 s; the ceiling is for
-  # a hung API server), and the ceiling for the whole scan. The scan ceiling
-  # must cover every wave of the mapped pool at the per-project ceiling plus
-  # the 60 s token mint that precedes it (ceil(50 / 10) = 5 waves of 360 s,
-  # 1800 s, plus a margin; a test pins it against hack/ci-deploy.sh's
-  # mapping), or a pool-wide stall kills the step and publishes nothing
-  # instead of "not checked" entries.
+  # state check together, and the ceiling for the whole scan. A healthy
+  # project took 227-283 s at ten at once on 2026-12-10, and in a slow hour
+  # the 300 s ceiling cut off most of the pool; 420 s leaves room until the
+  # scan is faster (each project's entry carries its steps' seconds). The
+  # scan ceiling must cover every wave of the mapped pool at the per-project
+  # ceiling plus the 60 s token mint that precedes it (ceil(50 / 10) = 5
+  # waves of 480 s, 2400 s, plus a margin; a test pins it against
+  # hack/ci-deploy.sh's mapping), or a pool-wide stall kills the step and
+  # publishes nothing instead of "not checked" entries.
   FIXTURE_STATE_WORKERS: "10"
-  FIXTURE_STATE_PROJECT_TIMEOUT_S: "300"
-  FIXTURE_STATE_TIMEOUT_S: "1920"
+  FIXTURE_STATE_PROJECT_TIMEOUT_S: "420"
+  FIXTURE_STATE_TIMEOUT_S: "2520"
   # The pool-state scan's knobs (scripts/eval_dashboard/pool_state.py), the
   # same arithmetic without the mint (5 waves of 300 s, plus a margin).
   POOL_STATE_WORKERS: "10"
@@ -1261,7 +1263,7 @@ jobs:
     if: github.repository == 'gke-labs/kube-agents' && github.ref == 'refs/heads/main' && (github.event.schedule == '0 * * * *' || (github.event_name == 'workflow_dispatch' && inputs.fixture_state_scan))
     runs-on: ubuntu-latest
     # FIXTURE_STATE_TIMEOUT_S plus POOL_STATE_TIMEOUT_S plus setup and the uploads.
-    timeout-minutes: 70
+    timeout-minutes: 80
     # The publisher's grant on the bucket is all this job writes with; it
     # holds no GitHub write at all.
     permissions:

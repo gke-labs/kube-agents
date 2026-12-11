@@ -64,6 +64,7 @@ import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
 import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
+import task_credential  # noqa: E402
 import watcher_policy  # noqa: E402
 
 # The name the gateway redactor is registered under in sys.modules when a test
@@ -299,6 +300,17 @@ SOURCES: dict[str, Source] = {
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
     ),
+    # C3 reads the AgentProfile CRD's rule holding the chart's helper
+    # profiles to scriptsOnly when they list unattended, in the generated CRD
+    # and the chart's copy.
+    "agentprofile_crd": Source(
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
+    ),
+    "chart_agentprofile_crd": Source(
+        "charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
+    ),
     # C1 reads the guard on the hindsight-postgresql NetworkPolicy, the only
     # thing between a passwordless Postgres and the namespace. The template
     # carries multi-line Helm comments, which helm_documents() cannot read, so
@@ -508,7 +520,7 @@ SOURCES: dict[str, Source] = {
     # The grant a profile task's claims are minted into.
     "a2a_task_grant": Source(
         "a2a/gateway/profiles.go",
-        ("func (g *Gateway) mintTaskCapability(",),
+        ("func (g *Gateway) mintTaskCapability(", "func routeChildScript(", "func (g *Gateway) profileRouteRunning("),
     ),
     # The capability chain's own rules for the child-script claim (#8282): a
     # hop carries it unchanged, and profile.run requires the request's to
@@ -524,18 +536,20 @@ SOURCES: dict[str, Source] = {
     # The gateway's other two mints, which name no run claims.
     "a2a_trigger_grant": Source(
         "a2a/gateway/trigger_ingress.go",
-        ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant("),
+        ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
+         "func (g *Gateway) publishTriggerRun("),
     ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
-        ("func (g *Gateway) mintCapability(",),
+        ("func (g *Gateway) mintCapability(", "func (a Authority) Attribution("),
     ),
     # The dispatcher's admission, which refuses an interactive child
     # submission: the backstop to isTurnRoot.
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
         ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
-         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget("),
+         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget(",
+         "func credentialChildScript(", "func (d *Dispatcher) withChildScript("),
     ),
     # The capability verifier's profile.run answer and the scope kinds it
     # reads: under a project's grant, that project's own scope alone (#6667);
@@ -559,6 +573,12 @@ SOURCES: dict[str, Source] = {
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
         ("func (s Scope) IsProject() bool", "func (s Scope) HasNamespace() bool", "func (s Scope) Contains("),
+    ),
+    # The dispatcher's holding and credential mint: a task's child script is
+    # the admitted one, and reaches a credential-proxy token only on a Job.
+    "a2a_dispatch_dispatcher": Source(
+        "a2a/dispatch/dispatcher.go",
+        ("func (d *Dispatcher) taskCredentials(", "proxy.ChildScript = h.childScript"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
@@ -644,12 +664,27 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/audit_report_store.py",
         ("ALLOWED_SUBJECT_ENV", "DEFAULT_API_SERVER", "DEFAULT_REPORTS_DIR"),
     ),
-    # The task-credential verifier, read as text for the same reason
-    # (cryptography). The A3 permit row spells this permit as a literal; a
-    # rename in the verifier turns the anchor check red.
+    # The task-credential verifier, read as text. The A3 permit row spells
+    # this permit as a literal; a rename in the verifier turns the anchor
+    # check red.
     "task_credential_verifier": Source(
         "agents/platform/scripts/task_credential.py",
         ('PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"',),
+    ),
+    # The credentials that the two verifiers share: signed with fixed test
+    # keys, each with the clock that it was signed for. The A3 row of the
+    # task gate reads the valid one and five refused ones; the row of the
+    # exec handler reads the valid one.
+    "task_credential_fixtures": Source(
+        "a2a/taskcred/testdata/credential_proxy_fixtures.json",
+        (
+            '"name": "valid"',
+            '"name": "tampered after signing"',
+            '"name": "signed by an untrusted key, naming it"',
+            '"name": "the nats audience"',
+            '"name": "expiry past the ceiling plus skew from now"',
+            '"name": "a span past the ceiling, with exp-now inside it"',
+        ),
     ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",
@@ -759,6 +794,18 @@ SOURCES: dict[str, Source] = {
             "a2aBusUserEnv",
             "a2aAgentBusUser",
             "a2aBridgeUser",
+        ),
+    ),
+    # The broker's one bus identity is built in its own file too: the session
+    # revocation process and the schedule relay (cron epic #4685, piece 4)
+    # share it, since the callout allows one identity per ServiceAccount.
+    "a2a_session_revocations": Source(
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        (
+            "func sessionRevocationsIdentity(",
+            "a2aSessionRevocationsUser",
+            "a2aScheduleAskWildcard",
+            "a2aScheduleReplyWildcard",
         ),
     ),
     # The AgentProfile dispatcher's identity is built in its own file, from the
@@ -894,7 +941,8 @@ SOURCES: dict[str, Source] = {
     # "the delegate artifact is spelled once").
     "a2a_payload": Source(
         "a2a/lib/payload.go",
-        ('ArtifactDelegate = "delegate"', "type DelegateRequest struct {", "DelegateTextCap = "),
+        ('ArtifactDelegate = "delegate"', "type DelegateRequest struct {", "DelegateTextCap = ",
+         "func validateDelegateEntry(", "func (r DelegateRequest) Entries("),
     ),
     # The worker-adapter's publish site: the one place a session's delegate
     # ask becomes the reserved artifact on the bus.
@@ -908,6 +956,13 @@ SOURCES: dict[str, Source] = {
     "a2a_worker_adapter_verbatim": Source(
         "a2a/worker-adapter/verbatimresult.go",
         ("func (c *verbatimCapture) compose(", "func (c *verbatimCapture) ended("),
+    ),
+    # The worker-adapter's MCP relay: which task credential it sends to which
+    # brokered server. The A3 schedule-tool rows hold its claims-only rule to
+    # the Python client's (credential_proxy_client.task_credential_headers).
+    "a2a_worker_adapter_mcprelay": Source(
+        "a2a/worker-adapter/mcprelay.go",
+        ("func relayCredentials(", "func isReportCredential(", "func isClaimsOnlyCredential("),
     ),
     "a2a_worker_adapter_delegationfiles": Source(
         "a2a/worker-adapter/delegationfiles.go",
@@ -942,7 +997,8 @@ SOURCES: dict[str, Source] = {
     ),
     "a2a_gateway_delegation": Source(
         "a2a/gateway/delegation.go",
-        ("func (g *Gateway) handleDelegateRequest(", "lib.DelegateTextCap"),
+        ("func (g *Gateway) handleDelegateRequest(", "lib.DelegateTextCap", "func (g *Gateway) delegateEntryCheck(",
+         "func cardListsScript("),
     ),
     # The profile-parent rules a delegated child meets: no profile twice on a
     # chain, and no child outside its parent's scope (#6744). A script run's

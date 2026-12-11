@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Read ``deploy/docker/python-security-overrides.txt`` for the image build.
 
+``gates`` also reads ``deploy/docker/python-excluded-packages.txt``.
+
 Run by ``deploy/docker/Dockerfile``, with the interpreter of Hermes' venv. The
 override file raises Python packages past the version Hermes pins. The build
 has to hold six things about it, and each is one subcommand here so that the
@@ -8,9 +10,13 @@ Dockerfile's shell holds none of the logic and the tests beside this file hold
 all of it:
 
 ``plan OVERRIDES FREEZE``
-    Print the lines to install. Fails on a line that is not ``name==version``
-    in the form ``uv pip freeze`` prints, on a name Hermes' venv does not hold,
-    and on a line Hermes has reached or passed ("drop the line"). Versions are
+    Print the lines to install: the ones whose package Hermes' venv holds.
+    Fails on a line that is not ``name==version`` in the form ``uv pip freeze``
+    prints, and on a line Hermes has reached or passed ("drop the line"). A
+    line whose package the venv does not hold is not installed by name: it is
+    for a dependency that a raised package adds, the install takes its version
+    from the file as an override, and ``closed`` fails if nothing brought it.
+    Versions are
     compared as PEP 440 versions, so a pre-release of the override's version is
     raised and an epoch is not read as a small number. No line at all is not an
     error: it is the file's end state, when Hermes has caught up with every fix,
@@ -30,9 +36,12 @@ all of it:
 ``closed OVERRIDES BEFORE AFTER``
     Compare the venv before and after the install. The packages that moved
     must be the file's lines and nothing else, each at its version. A raised
-    package that pulls a newer dependency with it fails here until that
-    dependency has a line, so the copied layer never depends on the day's
-    newest release of something the file does not name.
+    package that pulls a newer dependency with it, or a dependency the venv
+    did not hold, fails here until that dependency has a line, so the copied
+    layer never depends on the day's newest release of something the file does
+    not name. A line for a package the venv did not hold fails here when the
+    install did not bring the package: a misspelt name, or a package that only
+    this image installs.
 
 ``pins OVERRIDES HERMES_ROOT``
     Hermes compares installed versions with exact pins of its own, in
@@ -51,15 +60,22 @@ all of it:
     package, so a new line is imported without an edit and a dropped line
     leaves no import behind.
 
-``gates OVERRIDES HERMES_ROOT PIP_CHECK FREEZE``
+``gates OVERRIDES HERMES_ROOT PIP_CHECK FREEZE EXCLUDED``
     The finished environment: every line is installed at its version; no
     package that Hermes' lazy-install table names is installed at a version
     the table refuses; the Google Chat helper finds its packages; and
     ``uv pip check`` reports nothing but hermes-agent's own pins on the file's
-    packages and the conflicts listed in ``EXPECTED_CONFLICTS``.
+    packages, the conflicts listed in ``EXPECTED_CONFLICTS``, and the packages
+    of ``EXCLUDED`` as requirements of hermes-agent that are not installed.
+    ``EXCLUDED`` is ``deploy/docker/python-excluded-packages.txt``, the
+    packages the image leaves out: one that is installed fails, and so does
+    one that hermes-agent no longer reports as missing ("drop the line").
 
 ``at-least HAVE WANT``
-    Exit 0 when version ``HAVE`` is ``WANT`` or newer, for the uv and npm floors.
+    Exit 0 when version ``HAVE`` is ``WANT`` or newer and 1 when it is older,
+    for the uv, Node and npm floors. A version that is not a PEP 440 version
+    exits ``EXIT_UNREADABLE``, so a caller can tell "older" from "cannot say":
+    the Node floor fails the build on it, and does not replace that Node.
 
 Usage::
 
@@ -119,7 +135,13 @@ GOOGLE_CHAT_MISSING = "_missing_required_packages"
 PIP_CHECK_CONFLICT = re.compile(
     r"^The package `(?P<package>[^`]+)` requires `(?P<requirement>[^`]+)`, but `(?P<installed>[^`]+)` is installed$"
 )
+# A requirement that no installed package meets.
+PIP_CHECK_MISSING = re.compile(
+    r"^The package `(?P<package>[^`]+)` requires `(?P<requirement>[^`]+)`, but it's not installed$"
+)
 PIP_CHECK_PROBLEM_PREFIX = "The package `"
+# One line of the excluded-packages file: a normalized name and nothing else.
+EXCLUDED_LINE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 # The package whose pins the override file is there to pass.
 HERMES_DISTRIBUTION = "hermes-agent"
 # Conflicts the image had before the override file: (package, requirement name).
@@ -128,6 +150,8 @@ HERMES_DISTRIBUTION = "hermes-agent"
 EXPECTED_CONFLICTS = frozenset({("msal", "cryptography")})
 
 EXIT_USAGE = 2
+# `at-least` on a version it cannot read: not 0 (met) and not 1 (older).
+EXIT_UNREADABLE = 3
 
 # uv's per-package form of `exclude-newer`; the value turns the filter off for
 # that one package (uv 0.13 reads it; the build holds uv at that floor).
@@ -169,6 +193,21 @@ def parse_overrides(text: str) -> dict[str, str]:
     return overrides
 
 
+def parse_excluded(text: str) -> frozenset[str]:
+    """The names of the excluded-packages file, or SystemExit naming the bad line."""
+    excluded: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(COMMENT_PREFIX):
+            continue
+        if EXCLUDED_LINE.match(raw) is None:
+            raise fail(f"not a package name as uv pip freeze prints it: {raw!r}")
+        if raw in excluded:
+            raise fail(f"{raw} has two lines")
+        excluded.add(raw)
+    return frozenset(excluded)
+
+
 def parse_freeze(text: str) -> dict[str, str]:
     """``{name: version}`` for `uv pip freeze` output, without editable installs."""
     installed: dict[str, str] = {}
@@ -187,15 +226,16 @@ def parse_freeze(text: str) -> dict[str, str]:
 
 
 def plan(overrides: dict[str, str], shipped: dict[str, str]) -> list[str]:
-    """The lines to install, or SystemExit on a line that cannot be an upgrade."""
+    """The lines to install, or SystemExit on a line that cannot be an upgrade.
+
+    A line whose package the venv does not hold gives no spec: `closed` holds
+    that a raised package brought it, at the line's version.
+    """
     specs = []
     for name, wanted in overrides.items():
         have = shipped.get(name)
         if have is None:
-            raise fail(
-                f"{name}=={wanted} names a package Hermes' venv does not hold. A line raises a "
-                "package Hermes ships; a package only this image installs is pinned where it is installed."
-            )
+            continue
         have_version = version_of(have, what=f"the installed version of {name}")
         wanted_version = version_of(wanted, what=f"the version of {name}")
         if have_version == wanted_version:
@@ -225,7 +265,13 @@ def closed(overrides: dict[str, str], before: dict[str, str], after: dict[str, s
     problems = []
     for name, wanted in overrides.items():
         have = after.get(name)
-        if have is None or version_of(have, what=f"the installed version of {name}") != Version(wanted):
+        if have is None and name not in before:
+            problems.append(
+                f"{name}=={wanted} names a package Hermes' venv does not hold, and no raised package brought it. "
+                "A line raises a package Hermes ships, or names a dependency that a raised package adds; "
+                "a package only this image installs is pinned where it is installed."
+            )
+        elif have is None or version_of(have, what=f"the installed version of {name}") != Version(wanted):
             problems.append(f"not at its override: {name}=={wanted} (installed: {have})")
     for name in sorted(set(before) | set(after)):
         if name in overrides or before.get(name) == after.get(name):
@@ -341,12 +387,40 @@ def import_all(overrides: dict[str, str], root: Path, modules: list[str]) -> Non
 # -- gates --------------------------------------------------------------------
 
 
-def unexpected_conflicts(pip_check: str, overrides: dict[str, str]) -> list[str]:
-    """The lines of `uv pip check` output that the override file does not explain."""
+def hermes_missing(line: str) -> str | None:
+    """The package a `uv pip check` line says hermes-agent requires and is not installed."""
+    match = PIP_CHECK_MISSING.match(line.strip())
+    if match is None or canonical(match["package"]) != HERMES_DISTRIBUTION:
+        return None
+    try:
+        return canonical(Requirement(match["requirement"]).name)
+    except InvalidRequirement:
+        return None
+
+
+def excluded_problems(pip_check: str, installed: dict[str, str], excluded: frozenset[str]) -> list[str]:
+    """What the finished environment holds against the excluded-packages file."""
+    problems = []
+    missing = {hermes_missing(line) for line in pip_check.splitlines()}
+    for name in sorted(excluded):
+        if name in installed:
+            problems.append(f"left out of the image and installed again: {name}=={installed[name]}")
+        elif name not in missing:
+            problems.append(
+                f"{HERMES_DISTRIBUTION} does not report {name} as a missing requirement, "
+                f"so nothing asks for it any more: drop the line"
+            )
+    return problems
+
+
+def unexpected_conflicts(
+    pip_check: str, overrides: dict[str, str], excluded: frozenset[str] = frozenset()
+) -> list[str]:
+    """The lines of `uv pip check` output that neither file explains."""
     unexpected = []
     for raw in pip_check.splitlines():
         line = raw.strip()
-        if not line.startswith(PIP_CHECK_PROBLEM_PREFIX):
+        if not line.startswith(PIP_CHECK_PROBLEM_PREFIX) or hermes_missing(line) in excluded:
             continue
         match = PIP_CHECK_CONFLICT.match(line)
         if match is None:
@@ -382,7 +456,13 @@ def refused_installed_pins(lazy_deps) -> list[str]:
     return refused
 
 
-def gates(overrides: dict[str, str], root: Path, pip_check: str, installed: dict[str, str]) -> None:
+def gates(
+    overrides: dict[str, str],
+    root: Path,
+    pip_check: str,
+    installed: dict[str, str],
+    excluded: frozenset[str],
+) -> None:
     problems = []
     for name, wanted in overrides.items():
         have = installed.get(name)
@@ -391,7 +471,8 @@ def gates(overrides: dict[str, str], root: Path, pip_check: str, installed: dict
                 f"not installed at its override (a misspelt name, or a package the image no longer has): "
                 f"{name}=={wanted} (installed: {have})"
             )
-    problems.extend(f"uv pip check: {line}" for line in unexpected_conflicts(pip_check, overrides))
+    problems.extend(f"uv pip check: {line}" for line in unexpected_conflicts(pip_check, overrides, excluded))
+    problems.extend(f"excluded package: {line}" for line in excluded_problems(pip_check, installed, excluded))
 
     sys.path.insert(0, str(root))
     lazy_deps = importlib.import_module(LAZY_DEPS_MODULE)
@@ -403,7 +484,11 @@ def gates(overrides: dict[str, str], root: Path, pip_check: str, installed: dict
     if missing:
         problems.append(f"the Google Chat sign-in helper would try to install: {', '.join(missing)}")
     if problems:
-        raise fail("\n  ".join(["the finished environment is not what the override file promises:", *problems]))
+        raise fail(
+            "\n  ".join(
+                ["the finished environment is not what the override and excluded-packages files promise:", *problems]
+            )
+        )
 
 
 # -- command line -------------------------------------------------------------
@@ -419,7 +504,11 @@ def main(argv: list[str]) -> int:
         return EXIT_USAGE
     command, arguments = argv[1], argv[2:]
     if command == "at-least" and len(arguments) == 2:
-        have, want = (version_of(text, what="the version") for text in arguments)
+        try:
+            have, want = (Version(text) for text in arguments)
+        except InvalidVersion as error:
+            print(f"{PATCH_PREFIX}: at-least cannot read a version: {error}", file=sys.stderr)
+            return EXIT_UNREADABLE
         return 0 if have >= want else 1
     if not arguments:
         print(__doc__, file=sys.stderr)
@@ -427,8 +516,14 @@ def main(argv: list[str]) -> int:
     overrides = parse_overrides(_read(arguments[0]))
     if command == "plan" and len(arguments) == 2:
         specs = plan(overrides, parse_freeze(_read(arguments[1])))
-        if not specs:
+        if not overrides:
             print(f"{PATCH_PREFIX}: the override file has no line, so no Python package is raised", file=sys.stderr)
+        elif not specs:
+            print(
+                f"{PATCH_PREFIX}: no line of the override file names a package Hermes' venv holds, so no Python "
+                "package is raised",
+                file=sys.stderr,
+            )
         else:
             print("\n".join(specs))
     elif command == "unfiltered" and len(arguments) == 1:
@@ -439,8 +534,14 @@ def main(argv: list[str]) -> int:
         apply_pins(Path(arguments[1]), overrides)
     elif command == "imports" and len(arguments) >= 2:
         import_all(overrides, Path(arguments[1]), arguments[2:])
-    elif command == "gates" and len(arguments) == 4:
-        gates(overrides, Path(arguments[1]), _read(arguments[2]), parse_freeze(_read(arguments[3])))
+    elif command == "gates" and len(arguments) == 5:
+        gates(
+            overrides,
+            Path(arguments[1]),
+            _read(arguments[2]),
+            parse_freeze(_read(arguments[3])),
+            parse_excluded(_read(arguments[4])),
+        )
     else:
         print(__doc__, file=sys.stderr)
         return EXIT_USAGE

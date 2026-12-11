@@ -339,6 +339,7 @@ WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
     "Bus nats-server Version Tests",
+    "Chart Release Size Encoder Tests",
     "CodeQL",
     "Conformance",
     "Docker Build",

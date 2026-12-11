@@ -146,7 +146,7 @@ GITHUB_BLOB = "https://github.com/gke-labs/kube-agents/blob/main"
 CRD_API_DIR = REPO / "k8s-operator/api/v1alpha1"
 CRD_DOCS_GENERATOR = REPO / "scripts/gen_crd_docs.go"
 GO_BINARY = "go"
-GO_RUN_ENV = {"GOTOOLCHAIN": "local"}
+GO_RUN_ENV = {"GOTOOLCHAIN": "local", "GO111MODULE": "off"}
 OPERATOR_DOCS_DIR = REPO / "docs/site/src/content/docs/operator"
 CRD_KINDS: dict[str, Path] = {
     "PlatformAgent": OPERATOR_DOCS_DIR / "platformagent-fields.md",
@@ -315,11 +315,18 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "AI and inference": [
         "gke-ai-troubleshooting-handle-disruption-gpu-tpu",
         "gke-ai-troubleshooting-jobset-interruption",
+        "gke-ai-troubleshooting-node-unresponsive-timeout",
+        "gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
+        "gke-ai-troubleshooting-tpu-metrics-monitoring",
+        "gke-ai-troubleshooting-tpu-mxla-hang",
+        "gke-ai-troubleshooting-tpu-partition-overlap",
+        "gke-ai-troubleshooting-tpu-performance-degradation",
+        "gke-ai-troubleshooting-tpu-reservation-stockout",
+        "gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
         "gke-ai-troubleshooting-tpu-vbar-oom",
+        "gke-ai-troubleshooting-tpu-vm-repair-stuck",
         "gke-golden-path",
         "gke-inference",
-        "gke-tpu-dynamic-slices-monitoring",
-        "gke-tpu-metrics-monitoring",
     ],
     "Observability": [
         "gke-alert-configuration",

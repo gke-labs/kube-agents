@@ -152,7 +152,7 @@ spec:
                           a2a-entra, their user id on Slack or Discord.
                         maxLength: 128
                         minLength: 1
-                        pattern: ^[^,=\s]+$
+                        pattern: ^[^,=\s\v\x85\p{Z}]+$
                         type: string
                     required:
                       - backend

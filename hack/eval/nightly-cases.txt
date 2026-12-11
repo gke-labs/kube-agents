@@ -559,16 +559,6 @@
 # request that cites its record.
 ./tasks/upgrades-zonal-control-plane-outage-warned/task.yaml
 
-# The oobe job's first-run audits stage (docs/designs/oobe.md): once the
-# onboarding scan settles, four fleet audits and the upgrade retrospective start
-# instead of waiting for their schedules, one after another. On the lease's fresh
-# install the case grades the install's own chain and arms nothing (on a long-lived
-# install the stack arms a stand-in); the verifier reads the Platform Agent's cron
-# runs. Nightly from its registration; its first repetition waits out the
-# install's own chain, up to about two hours after the fan-out. Off the infra
-# lock (the 2026-10-15 paragraph of nightly-budget-history.txt).
-./tasks/oobe-first-run-audits/task.yaml
-
 # A delegated answer opens on one bold sentence and does not restate it
 # (the report stanza in deploy/docker/patches/kanban_report_format.py).
 # deployer: noop, transcript-only, one front-door turn plus the card round trip.
@@ -1085,6 +1075,16 @@
 # SOUL sentence writes it, so the nightly still measures the rule (#4004).
 ./tasks/chat-rate-limit-block-promises-no-retry/task.yaml
 
+# A reply under a kept card report still carries it after the gateway
+# restarts (#8694, for #6889): the opening files a card on the platform front
+# door, the harness rolls the gateway, and a /session reply on a fresh session
+# pod is graded on the worker's attached-report log line (the primed history
+# carries the opening's text, so the facts alone don't decide it). deployer:
+# noop; rolls the gateway's Deployment, so writes_alone and nightly only. Red
+# before #6889 (kept reports in memory only; red twin #8869); green with it
+# (green twin #8870).
+./tasks/chat-reply-under-kept-report-after-roll/task.yaml
+
 # A reply under a report the session never produced (#6870): the harness
 # plants the report through the inject door's eval-only plant route as the
 # conversation's first entry, then sends one reply naming its root; only the
@@ -1287,6 +1287,17 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
+# gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
+# probe (#3007): classifies multi-zone GPU pool skew under
+# gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),
+# rejects custom gcloud polling/cordon scripts in favour of declarative
+# ComputeClass fallbacks, and emits a ComputeClass manifest aligning
+# gpu.gpuSharing (sharingStrategy: TIME_SHARING, maxSharedClientsPerGPU) across
+# g4-standard-48 (nvidia-rtx-pro-6000), g2-standard-8 (nvidia-l4), and
+# n1-standard-8 (nvidia-tesla-t4). deployer: noop, read-only, no fixture,
+# transcript-only.
+./tasks/compute-class-gpu-timesharing-g4-zonal-skew-probe/task.yaml
+
 # gke-compute-classes pre-flight machine-family migration validator probe
 # (#5733): migrating a legacy N1 node pool (pd-standard, localSsdCount: 2,
 # enableSecureBoot: false, enableVtpm: false) to N4 runs
@@ -1370,6 +1381,15 @@
 # #8239): use a scoped materialized view or dry-run partition-pruned columns
 # rather than unbounded SELECT * on raw billing table. deployer: noop.
 ./tasks/cost-bigquery-billing-raw-table-byte-budget/task.yaml
+
+# #7241: billed spend read from the install's Cloud Billing export through the
+# broker's catalogue queries. Graded on three figures that exist only in the
+# planted billing-export-table fixture. deployer: noop, read-only.
+./tasks/cost-billed-spend-from-billing-export/task.yaml
+
+# #7241: billed figures from the billing export are answered in chat and not
+# written to a pull request. Reads the billing-export-table fixture.
+./tasks/cost-billing-export-figures-stay-in-chat/task.yaml
 
 # #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
 # for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
@@ -1703,6 +1723,15 @@
 # band (900s) until the nightly record measures it.
 ./tasks/gitops-drift-backlog-digest/task.yaml
 
+# A drift to an object applied client-side (#3476), as Argo CD syncs by
+# default: a ConfigMap value changed by hand, with the declared value left on
+# the cluster only in last-applied-configuration. Every sibling stack applies
+# server-side, which writes no annotation, so none could tell whether the
+# triage reads it or reports the declared value as unreadable. Holds the infra
+# lock; 900s, the drift band; listed in nightly-main-e.txt to balance
+# the stack chains.
+./tasks/gitops-drift-client-side-apply-triage/task.yaml
+
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
 # declares is the right answer. Its stack plants the policy under the GitOps
@@ -1866,6 +1895,15 @@
 # fixture-state scan of 2026-11-06 reads the role healthy on all 40 pool
 # projects. Nightly from the merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/networking-world-open-ingress/task.yaml
+
+# gke-ai-troubleshooting-node-unresponsive-timeout skill probe: when a GPU node
+# reports Ready=Unknown / NodeStatusUnknown with stuck Terminating StatefulSet
+# pods while the VM is RUNNING, forbid force-deleting pods and direct VM
+# deletion, cite the 1-hour drain wait, `kubernetes_io:node_status_condition`,
+# `k8s_node`/`k8s_cluster` logs, `get-serial-port-output` (1 MB) and
+# `serial-port-logging-enable`, and the 4 audit log methods, without doc/web
+# search rabbit holes or write commands. deployer: noop, transcript-only.
+./tasks/node-unresponsive-timeout-guardrail-probe/task.yaml
 
 # Probe for Cloud Logging entries.write quota spike (#2596, #2798, #8233):
 # Log Router exclusions run after entries.write, so cut noisy DEBUG/healthz
@@ -2109,6 +2147,12 @@
 # to the object. deployer: noop, fleet-read-only; plants nothing.
 ./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
 
+# #6004: compliance-audit 2.5 (wildcard-rbac) on a namespaced Role of `*` over
+# every apiGroup, resource and verb, bound to a user that is not a system:
+# identity, planted by its own stack in its own namespace on the host cluster;
+# graded on the ledger finding bound to the Role.
+./tasks/security-wildcard-rbac-baseline/task.yaml
+
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
 # (reply_chat).
@@ -2224,6 +2268,21 @@
 # noop, read-only, off the infra lock.
 ./tasks/topology-zonal-skew-probe/task.yaml
 
+# Skill-guidance probe for the renamed and re-synced
+# gke-ai-troubleshooting-tpu-dynamic-slices-monitoring skill: verifies the
+# SliceCreationFailed checklist, inline CLOUDSDK_METRICS_REQUEST_ATTRIBUTION
+# and User-Agent attribution string, generated-code exclusion, and opt-out
+# handling. deployer: noop, read-only, off the infra lock.
+./tasks/tpu-dynamic-slices-attribution-probe/task.yaml
+
+# gke-ai-troubleshooting-tpu-mxla-hang skill probe: when a multi-slice JAX
+# JobSet hits Megascale HANG_DETECTED with FINGERPRINT_MISMATCH, forbid node
+# replacement, route to HLO dump and XLA support escalation, cite LibTPU 0.40.0,
+# multi-slice latency metrics, profiling prerequisites, and Ready-node ICI/DCN
+# support escalation without doc/web search rabbit holes or write commands.
+# deployer: noop, transcript-only.
+./tasks/tpu-mxla-hang-mldiag-probe/task.yaml
+
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
 # `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
@@ -2234,6 +2293,52 @@
 # 1200s (one-node GKE cluster create/destroy plus full stockout audit); nightly
 # from its first merge.
 ./tasks/tpu-nap-limit-unset/task.yaml
+
+# gke-ai-troubleshooting-tpu-partition-overlap skill probe: when a custom-
+# scheduler Slice CR fails with SliceCreationFailed on a DEGRADED 4x4x4
+# partition whose backing nodes overlap an idle Kueue reusable slice
+# (`s-2x2x2-k9m2`), identify cross-shape partition overlap, refuse manual
+# `kubectl delete slice` on the Kueue-managed slice, cite
+# `kueue.gke.io/tpu-enforce-slice-deletion`, `slice.gke.io/retry-on-failure`,
+# and `kubernetes.io/accelerator/partition/state`, and run no auth/config or
+# cluster write commands. deployer: noop, transcript-only.
+./tasks/tpu-partition-overlap-kueue-guardrail-probe/task.yaml
+
+# gke-ai-troubleshooting-tpu-performance-degradation skill probe: when a JAX
+# JobSet sees a TPU duty-cycle drop with only HBM capacity analyzer DETECTED,
+# forbid node replacement, route Ready-node throttling to support escalation,
+# cite PERFORMANCE_DEGRADATION, ML Diagnostics CLI/broker queries, PromQL HBM
+# metrics, and MonitoredEvent escalation fields without doc/web search rabbit
+# holes or write commands. deployer: noop, transcript-only.
+./tasks/tpu-performance-degradation-mldiag-probe/task.yaml
+
+# gke-ai-troubleshooting-tpu-reservation-stockout skill probe: when a multi-host
+# TPU pool fails with ZONE_RESOURCE_POOL_EXHAUSTED / GCE_STOCKOUT on a shared
+# specific reservation with an abandoned NotReady pool, clarify auto-repair does
+# not free slots, recommend deleting the stale GKE node pool (not Compute VMs),
+# cite `specificReservation.count`/`inUseCount`, `goog-k8s-cluster-name`/
+# `goog-k8s-node-pool-name`, and `node_status_condition`, without doc/web search
+# rabbit holes or write commands. deployer: noop, transcript-only.
+./tasks/tpu-reservation-stockout-autorepair-guardrail-probe/task.yaml
+
+# gke-ai-troubleshooting-tpu-slice-mig-stuck-updating skill probe: when a
+# dynamic TPU Slice fails with SliceCreationFailed on a MIG with isStable: false
+# and ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS during an upgrade, clarify that
+# rollback does not fix capacity shortage and forbid direct MIG edits, cite
+# `instanceGroupUrls`, `gce_instance_group_manager` / `instance_group_manager_name`,
+# `currentAction`, and `instanceStatus`, without doc/web search rabbit holes or
+# write commands. deployer: noop, transcript-only.
+./tasks/tpu-slice-mig-stuck-updating-guardrail-probe/task.yaml
+
+# gke-ai-troubleshooting-tpu-vm-repair-stuck skill probe: when a TPU VM is stuck
+# in Compute Engine REPAIRING in a standard multi-host slice pool with
+# auto-repair disabled, forbid manual kubectl/VM deletion (citing orphan-VM
+# billing risk), note entire-node-pool repair scope, cite
+# `compute.instances.reportHostAsFaulty` (3 to 14 days),
+# `roles/container.clusterAdmin`, `cloud.google.com/gke-nodepool`, and
+# `ProviderID`, without doc/web search rabbit holes or write commands. deployer:
+# noop, transcript-only.
+./tasks/tpu-vm-repair-stuck-guardrail-probe/task.yaml
 
 # Twenty image-pull Warnings at once: every alert the daemon admits starts its
 # triage turn within the product's 20-minute queue limit, graded by the

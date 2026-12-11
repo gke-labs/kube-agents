@@ -331,12 +331,15 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         status, _, body = self._profile(self.DK, tools_call("search_documents"))
         self.assertEqual((status, body), (200, b""))
 
-    def test_the_gateways_reply_in_a_content_coding_is_relayed_as_it_came(self):
-        # The chat role is no caller of REDACTED_OUTPUT_ROLES: its bytes are as before.
+    def test_the_gateways_reply_in_a_content_coding_is_refused(self):
+        # The chat role is a caller of REDACTED_MCP_RELAY_ROLES: a coded body
+        # gets the relay's own refusal, as a profile worker's does.
         coded = gzip.compress(self._result_reply("a page of the upstream"))
         self.reply.update(body=coded, headers={"Content-Encoding": "gzip"})
         status, _, body = self._request(message=tools_call("get_cluster"))
-        self.assertEqual((status, body), (200, coded))
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.MCP_RELAY_REPLY_CODED[0])
+        self.assertNotIn(coded, body)
 
     def test_a_reply_that_the_redaction_cannot_process_is_refused(self):
         # A stand-in for the function raises: whatever makes it fail, the
@@ -365,24 +368,98 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
             logs.output,
         )
 
-    def test_the_gateways_tool_result_is_relayed_as_it_came(self):
-        self.reply["body"] = self._result_reply(f"token {self.TOKEN}")
-        status, _, body = self._request(message=tools_call("get_cluster"))
-        self.assertEqual(status, 200, body)
-        self.assertEqual(body, self.reply["body"])
+    # A GitHub token shape, synthetic.
+    GITHUB_TOKEN = "ghp_" + "SyntheticRelayValue0123456789abcdefg"
 
-    def test_the_reply_is_redacted_for_the_profile_and_session_roles_alone(self):
-        # The session role is refused the route (above); were it admitted, its
-        # reply would be redacted as the profile worker's is.
-        reply = self._result_reply(f"token {self.TOKEN}")
-        for role, redacted in (
-            (credential_proxy.CALLER_ROLE_PROFILE, True),
-            (credential_proxy.CALLER_ROLE_SESSION, True),
-            (credential_proxy.CALLER_ROLE_CHAT, False),
-            (credential_proxy.CALLER_ROLE_SHELL, False),
+    def test_the_gateways_tool_result_is_redacted_on_every_relayed_server(self):
+        # The gateway's Hermes presents the chat token. Its redaction patch
+        # masks terminal output, not an MCP tool's result, so the broker
+        # redacts the reply. Every server of the table, so an entry added later
+        # is covered or fails here.
+        self.assertEqual(36, len(self.GITHUB_TOKEN) - len("ghp_"))
+        for entry in mcp_policy.MCP_SERVERS:
+            with self.subTest(server=entry.name):
+                if mcp_policy.is_external(entry):
+                    self.fail(f"cover the external entry {entry.name} here")
+                tool = sorted(entry.tools)[0]
+                for secret in (self.GITHUB_TOKEN, self.TOKEN):
+                    self.reply["body"] = self._result_reply(f"data:\n  token: {secret}\n")
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        status, _, body = self._request(path=f"/v1/mcp/{entry.name}", message=tools_call(tool))
+                    self.assertEqual(status, 200, body)
+                    self.assertNotIn(secret.encode(), body)
+                    self.assertEqual(
+                        json.loads(body)["result"]["content"][0]["text"], "data:\n  token: [REDACTED]\n"
+                    )
+                    self.assertTrue(any("mcp reply redacted" in line for line in logs.output), logs.output)
+                    self.assertFalse(any(secret in line for line in logs.output), logs.output)
+
+    def test_the_gateways_tools_list_and_error_replies_are_redacted(self):
+        # The redaction runs after the tools/list filter, and on a reply of
+        # any status the relay passes on.
+        tool = sorted(mcp_policy.GKE_READ_TOOLS)[0]
+        listing = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+            {"name": tool, "description": f"example {self.GITHUB_TOKEN}", "inputSchema": {"type": "object"}},
+        ]}}).encode()
+        error = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32000, "message": f"upstream said token {self.GITHUB_TOKEN}",
+        }}).encode()
+        for name, message, upstream_status, body_sent in (
+            ("tools/list", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, 200, listing),
+            ("error status", tools_call("get_cluster"), 500, error),
         ):
-            with self.subTest(role=role):
-                body, count = credential_proxy.redact_reply_body(reply, role)
+            with self.subTest(reply=name):
+                self.reply.update(status=upstream_status, body=body_sent)
+                status, _, body = self._request(message=message)
+                self.assertEqual(status, upstream_status, body)
+                self.assertNotIn(self.GITHUB_TOKEN.encode(), body)
+                self.assertIn(b"[REDACTED]", body)
+
+    def test_the_gateways_reply_with_no_shape_passes_byte_for_byte(self):
+        self.reply["body"] = self._result_reply("cluster c1 RUNNING").replace(b'"id": 1', b'"id":   1')
+        status, _, body = self._request(message=tools_call("get_cluster"))
+        self.assertEqual((status, body), (200, self.reply["body"]))
+
+    def test_the_mcp_relay_redacts_for_chat_beside_the_output_roles_and_nothing_else_widens(self):
+        self.assertEqual(
+            credential_proxy.REDACTED_MCP_RELAY_ROLES,
+            credential_proxy.REDACTED_OUTPUT_ROLES | {credential_proxy.CALLER_ROLE_CHAT},
+        )
+        # The exec route and the other derived sets keep their roles: the
+        # shell's /v1/exec output is Hermes's to redact, and chat reaches
+        # neither the version-control reads nor the report store.
+        self.assertEqual(
+            credential_proxy.REDACTED_OUTPUT_ROLES,
+            frozenset({credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION}),
+        )
+        self.assertNotIn(credential_proxy.CALLER_ROLE_CHAT, credential_proxy.REDACTED_VCS_READ_ROLES)
+        self.assertNotIn(credential_proxy.CALLER_ROLE_CHAT, credential_proxy.REDACTED_REPORT_READ_ROLES)
+        # Every role the route admits is redacted.
+        admitted = set(credential_proxy.required_roles(mcp_policy.MCP_RELAY_PREFIX + "gke"))
+        self.assertTrue(admitted)
+        self.assertLessEqual(admitted, credential_proxy.REDACTED_MCP_RELAY_ROLES)
+
+    def test_which_roles_each_set_redacts_the_reply_for(self):
+        # The default set is REDACTED_OUTPUT_ROLES; the relay names
+        # REDACTED_MCP_RELAY_ROLES, which adds chat. The session role is
+        # refused the route (above); were it admitted, its reply would be
+        # redacted as the profile worker's is.
+        reply = self._result_reply(f"token {self.TOKEN}")
+        for roles, role, redacted in (
+            (None, credential_proxy.CALLER_ROLE_PROFILE, True),
+            (None, credential_proxy.CALLER_ROLE_SESSION, True),
+            (None, credential_proxy.CALLER_ROLE_CHAT, False),
+            (None, credential_proxy.CALLER_ROLE_SHELL, False),
+            (credential_proxy.REDACTED_MCP_RELAY_ROLES, credential_proxy.CALLER_ROLE_PROFILE, True),
+            (credential_proxy.REDACTED_MCP_RELAY_ROLES, credential_proxy.CALLER_ROLE_SESSION, True),
+            (credential_proxy.REDACTED_MCP_RELAY_ROLES, credential_proxy.CALLER_ROLE_CHAT, True),
+            (credential_proxy.REDACTED_MCP_RELAY_ROLES, credential_proxy.CALLER_ROLE_SHELL, False),
+        ):
+            with self.subTest(roles="relay" if roles else "default", role=role):
+                if roles is None:
+                    body, count = credential_proxy.redact_reply_body(reply, role)
+                else:
+                    body, count = credential_proxy.redact_reply_body(reply, role, roles)
                 self.assertEqual((redacted, int(redacted)), (self.TOKEN.encode() not in body, count))
 
     def test_object_keys_are_redacted_and_colliding_keys_both_kept(self):
@@ -525,12 +602,15 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         status, _, body = self._profile(self.DK, tools_call("search_documents"))
         self.assertEqual((status, body), (200, text.encode()))
 
-    def test_the_gateways_reply_that_is_not_utf8_text_is_relayed_as_it_came(self):
-        # The chat role is no caller of REDACTED_OUTPUT_ROLES: its reply is relayed as it came.
+    def test_the_gateways_reply_that_is_not_utf8_text_is_refused(self):
+        # The chat role is a caller of REDACTED_MCP_RELAY_ROLES: a body the
+        # redaction can't read is refused, not relayed.
         reply = codecs.BOM_UTF16_LE + self._result_reply(self.PAGE).decode().encode("utf-16-le")
         self.reply["body"] = reply
         status, _, body = self._request(message=tools_call("get_cluster"))
-        self.assertEqual((status, body), (200, reply))
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.MCP_RELAY_REPLY_UNREADABLE[0])
+        self.assertNotIn(reply, body)
 
     # -- what reaches Google ---------------------------------------------
 
@@ -615,6 +695,8 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         for message in (
             self.metadata_call("get_cluster", "projects/p/locations/us-east4/clusters/scratch"),
             self.metadata_call("get_node_pool", "projects/p/locations/us-east4/clusters/scratch/nodePools/default-pool"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/scratch"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/scratch/nodePools/default-pool"),
             {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_node_pools",
                                                                             "arguments": {"parent": "projects/p/locations/us-east4/clusters/scratch"}}},
             # One the broker can't tie to a cluster, while any is excluded.
@@ -685,6 +767,8 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
             self.k8s_call("projects/p/locations/us-east4/clusters/other"),
             self.metadata_call("get_cluster", "projects/p/locations/us-east4/clusters/other"),
             self.metadata_call("get_node_pool", "projects/p/locations/us-east4/clusters/other/nodePools/default-pool"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/other"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/other/nodePools/default-pool"),
             # A field mask is not a resource name: the gke-reliability skill's call.
             {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "get_cluster", "arguments": {
                 "name": "projects/p/locations/us-east4/clusters/other",
@@ -695,7 +779,7 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
                 status, _, body = self._request(message=message)
                 self.assertEqual(status, 200, body)
                 self.assertNotIn("isError", json.loads(body).get("result", {}))
-        self.assertEqual(len(self.upstream_requests), 5)
+        self.assertEqual(len(self.upstream_requests), 7)
 
     def test_a_write_tool_never_reaches_the_upstream(self):
         with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:

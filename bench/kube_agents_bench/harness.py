@@ -600,6 +600,17 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 # ``test_scoring.py`` asserts the two agree.
 DELEGATION_FALLBACK_NOTE = "the delegation wait fell back to the trajectory's cards"
 
+# Leads the errors line that says a repetition was not independent of an
+# earlier one (#4658): cards an earlier run's purge owed were still on the
+# board when this run started, or their retry failed, so its role-history
+# digest could show their summaries; or a card this run waited on was filed
+# before it started, handed back by its idempotency key (#4794). ``scoring.py``
+# matches it and sets the repetition aside like an infrastructure run, under a
+# reason that leads with the marker so the dashboard counts it apart from a
+# quota storm. One line per record, naming each cause. Duplicated in ``scoring.py`` for the
+# reason the markers above give; ``test_scoring.py`` asserts the two agree.
+NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
+
 # The addressee the door reports for a child task handed to the platform agent
 # (a profile's child carries the profile's name). Only that child's turn runs
 # in the conversation's Hermes session, so only it can have filed the cards
@@ -745,10 +756,18 @@ _EXEC_TIMEOUT = 60.0
 # ``date``, not python3: that takes about 30 s to start in the sandboxed
 # container, so it is started only when there is something to retry. Shorter
 # than ``_EXEC_TIMEOUT`` because the run waits on it before the agent is invoked.
+# Only a pending file younger than ``_PURGE_PENDING_MAX_AGE_SECONDS`` counts, the
+# age the purge itself gives a debt up at: on a pod where the retry can never run,
+# an old file would otherwise mark every later repetition as not independent for
+# good. ``find`` gives the age; a pod without it falls back to any file at all.
 _PURGE_PENDING_PRESENT = "purge-pending"
 _POD_CLOCK_SCRIPT = (
-    f"date +%s; for f in {_PURGE_PENDING_DIR}/*{_PURGE_PENDING_SUFFIX}; do "
-    f'[ -e "$f" ] && echo {_PURGE_PENDING_PRESENT}; break; done'
+    "date +%s; if command -v find >/dev/null 2>&1; then "
+    f"if [ -n \"$(find {_PURGE_PENDING_DIR} -maxdepth 1 -name '*{_PURGE_PENDING_SUFFIX}' "
+    f"-mmin -{_PURGE_PENDING_MAX_AGE_SECONDS // 60} 2>/dev/null | head -n 1)\" ]; "
+    f"then echo {_PURGE_PENDING_PRESENT}; fi; "
+    f"else for f in {_PURGE_PENDING_DIR}/*{_PURGE_PENDING_SUFFIX}; do "
+    f'[ -e "$f" ] && echo {_PURGE_PENDING_PRESENT}; break; done; fi'
 )
 _POD_CLOCK_TIMEOUT_SECONDS = 15.0
 # How long the purge's shell fallback (clearing the run's files when the script
@@ -1294,6 +1313,22 @@ def _guardrail_blocked_cards(
             return []
         blocked.append(tid)
     return blocked
+
+
+def _mark_not_independent(result: AgentResult, detail: str, *, earlier: bool = False) -> None:
+    """Put :data:`NOT_INDEPENDENT_MARKER` on ``result``'s errors, on one line whatever the number of causes.
+
+    A second cause joins the line rather than adding one. ``earlier`` is a cause
+    that happened before the one already written (the pre-run retry's, which is
+    added after the run returns), so it leads.
+    """
+    for i, e in enumerate(result.errors):
+        if NOT_INDEPENDENT_MARKER in str(e):
+            already = str(e).partition(NOT_INDEPENDENT_MARKER)[2].lstrip(": ").strip()
+            causes = (detail, already) if earlier else (already, detail)
+            result.errors[i] = f"{NOT_INDEPENDENT_MARKER}: {'; and '.join(causes)}"
+            return
+    result.errors.append(f"{NOT_INDEPENDENT_MARKER}: {detail}")
 
 
 def _mark_result_infra_failure(result: AgentResult, detail: str) -> None:
@@ -2678,7 +2713,7 @@ def _log_retried(lines: list[str], mine: Collection[str] = ()) -> list[str]:
     return [t for t in dict.fromkeys(owed) if t not in mine]
 
 
-def _retry_pending_purges(timeout: float) -> None:
+def _retry_pending_purges(timeout: float) -> str | None:
     """Take on the purges earlier runs could not finish, before this run's agent is invoked.
 
     A purge keeps a card it cannot safely delete (it, or a card in its
@@ -2687,21 +2722,32 @@ def _retry_pending_purges(timeout: float) -> None:
     A later repetition is a separate process, so the retry happens here: by the
     time the next run starts, the card that was running has usually settled,
     and deleting it now keeps its summary out of this run's role-history
-    digest (#4658). What is still owed after this is logged; this run is not
-    independent of it.
+    digest (#4658). What is still owed after this is logged, and returned as
+    the reason this run is not independent of it (``None`` when nothing is):
+    :meth:`KubeAgentsHarness.run` puts it on the record's errors.
     """
     out = _agent_shell(_purge_python([], [], None), timeout)
     lines = out.splitlines()
+    owed: str | None = None
     if still := _log_retried(lines):
         _log.warning(
             "cards %s, left by an earlier run's purge, are still on the board; this run's "
             "role-history digest can show their summaries", ", ".join(still),
+        )
+        owed = (
+            f"cards {', '.join(still)}, which an earlier run's purge owed, were still on the board when "
+            "this run started, so its role-history digest could show their summaries"
         )
     if _PURGE_DONE_MARKER not in lines:
         _log.warning(
             "could not retry the purges earlier runs left pending; their cards' summaries can reach "
             "this run's role-history digest (%s)", out[:_LOG_EXCERPT_CHARS] or "no output",
         )
+        owed = owed or (
+            "the retry of the purges earlier runs left pending failed, so their cards may still have "
+            "been on the board and in this run's role-history digest"
+        )
+    return owed
 
 
 def _fanned_out_closure(
@@ -2721,6 +2767,40 @@ def _fanned_out_closure(
     for tid in out:
         out.extend(c for c in edges.get(tid, []) if c not in out)
     return out[len(set(awaited)):]
+
+
+def _purge_with_fan_out(
+    task_ids: list[str], timeout: float, floor: int | None, *, read_fan_out: bool = True
+) -> None:
+    """:func:`_purge_card_state` on ``task_ids`` and every card their workers fanned out.
+
+    A Cluster Agent profile outlives the run, and its digest would carry the
+    children's summaries into the next run (#1730). The fan-out comes from a
+    worker capture read here; a child still running is archived first, since a
+    card that had ended can have a child that has not, and the purge keeps a
+    running card. A capture that fails leaves the walk empty: the roots-only
+    purge. ``read_fan_out=False`` skips the read on a path that fires because
+    the board could not be read, where it would most likely fail too and only
+    add an exec's timeout before the purge.
+    """
+    if not task_ids:
+        return
+    task_ids = list(task_ids)
+    captured = None
+    if read_fan_out:
+        try:
+            captured = worker_trajectory.capture(_agent_shell, task_ids, timeout)
+        except Exception as exc:  # noqa: BLE001 - the purge of the roots must still run
+            _log.warning("fan-out of cards %s could not be read for the purge: %r", ", ".join(task_ids), exc)
+    children = _fanned_out_closure(task_ids, captured)
+    statuses = {
+        str(c.get("task") or ""): str(c.get("status"))
+        for c in ((captured.summary.get("cards") if captured else None) or [])
+        if isinstance(c, dict)
+    }
+    if running := [t for t in children if statuses.get(t) not in _TERMINAL_STATUSES]:
+        _archive_stalled_cards(running, timeout, floor=floor)
+    _purge_card_state(task_ids, timeout, children, floor)
 
 
 def _worker_token_buckets(
@@ -4686,9 +4766,10 @@ class KubeAgentsHarness(AgentHarness):
         # before this run's first card view digests them.
         self._pod_floor_asked = time.monotonic()
         self._pod_floor, pending = _pod_start()
-        if pending:
-            _retry_pending_purges(_EXEC_TIMEOUT)
+        owed = _retry_pending_purges(_EXEC_TIMEOUT) if pending else None
         result = super().run(prompt, workspace_path)
+        if owed:
+            _mark_not_independent(result, owed, earlier=True)
         transcript.set(
             result.output,
             result.trajectory,
@@ -4866,18 +4947,9 @@ class KubeAgentsHarness(AgentHarness):
         if live:
             # Their fan-out too, before anything is read for the purge.
             _archive_stalled_cards(live, _EXEC_TIMEOUT, floor=self._pod_floor)
-        captured = worker_trajectory.capture(_agent_shell, cards, _EXEC_TIMEOUT)
-        children = _fanned_out_closure(cards, captured)
         # A child of a card that had ended can still be running: the archive
-        # above followed only the live cards' fan-out.
-        statuses = {
-            str(c.get("task") or ""): str(c.get("status"))
-            for c in ((captured.summary.get("cards") if captured else None) or [])
-            if isinstance(c, dict)
-        }
-        if running := [t for t in children if statuses.get(t) not in _TERMINAL_STATUSES]:
-            _archive_stalled_cards(running, _EXEC_TIMEOUT, floor=self._pod_floor)
-        _purge_card_state(cards, _EXEC_TIMEOUT, children, self._pod_floor)
+        # above followed only the live cards' fan-out, and the helper archives it.
+        _purge_with_fan_out(cards, _EXEC_TIMEOUT, self._pod_floor)
 
     def _execute_session_cap(self, prompt: str) -> AgentResult:
         """A session-cap ask (:mod:`session_cap`, #6882): fill the install's
@@ -5583,7 +5655,7 @@ class KubeAgentsHarness(AgentHarness):
                     live = [t for t in got.card_ids if str(got.cards.get(t, {}).get("status")) not in _TERMINAL_STATUSES]
                     if live:
                         _archive_stalled_cards(live, _EXEC_TIMEOUT, floor=self._pod_floor)
-                    _purge_card_state(list(got.card_ids), _EXEC_TIMEOUT, floor=self._pod_floor)
+                    _purge_with_fan_out(list(got.card_ids), _EXEC_TIMEOUT, self._pod_floor)
             return _infra_failure(detail)
 
         # The pod's clock at the run's start, when known: the board's
@@ -6890,9 +6962,10 @@ class KubeAgentsHarness(AgentHarness):
             # fold leaves that child's acknowledgement in the turn's text and
             # the cards' results are the delivered ones, as on the platform
             # door. A turn whose children filed none is graded on the fold
-            # alone, with no status turn, as before; one whose children all
-            # went to profiles can have filed none, and the store is not read
-            # for it. A door older than the list reports no child, and the
+            # alone, with no status turn, as before; a session-routed one
+            # whose children all went to profiles can have filed none, and
+            # the store is not read for it (a profile-addressed turn on the
+            # platform door still reads it). A door older than the list reports no child, and the
             # turn falls through.
             # Whether each fold changed the turn's text: a section, or a
             # lifted working note with no section (#7904).
@@ -7072,7 +7145,7 @@ class KubeAgentsHarness(AgentHarness):
             _archive_stalled_cards(still, _EXEC_TIMEOUT, floor=self._pod_floor)
         # As every other path that learns card ids ends: the pod outlives the
         # run, and a worker log left on it is there for the next run to find.
-        _purge_card_state(known, _EXEC_TIMEOUT, floor=self._pod_floor)
+        _purge_with_fan_out(known, _EXEC_TIMEOUT, self._pod_floor)
 
         if unreachable is not None:
             # The door, not the agent: infrastructure, never graded.
@@ -7160,7 +7233,9 @@ class KubeAgentsHarness(AgentHarness):
         :data:`_MAX_UNKNOWN_CARD_READS` reads running is dropped from the
         wait with a line on ``errors`` (:func:`_vanished_card_error`), and
         nothing is graded for it. A card filed before the run started
-        (:func:`_predates_run`) is logged as a warning when first read.
+        (:func:`_predates_run`) is logged as a warning when first read, and
+        the first such card marks the record not independent
+        (:func:`_mark_not_independent`), which the scorer sets aside.
 
         Every read is retried up to :data:`_MAX_TRANSPORT_FAILURES` times
         running. Returns ``False``, having changed nothing else, when the store
@@ -7244,15 +7319,20 @@ class KubeAgentsHarness(AgentHarness):
         # Each awaited card's ``created_at`` from the last read that had its row,
         # and the awaited cards already logged as filed before the run started
         # (_predates_run): this run did not file them, so it is not independent
-        # whether they settle or leave the board mid-wait (#4794). Logged, not put
-        # on errors, which the scorer reads: what such a run counts for is
-        # #4658's call. A dropped one also gets its errors line.
+        # whether they settle or leave the board mid-wait (#4794). Logged, and
+        # marked on errors (_mark_not_independent) so the scorer sets the
+        # repetition aside (#4658). A dropped one also gets its errors line.
         created: dict[str, int | None] = {}
         predating: set[str] = set()
 
         def _exhausted(still: list[str]) -> _DelegationTransportExhausted:
-            _purge_card_state(
-                awaited or (read.card_ids if read is not None else []), _EXEC_TIMEOUT, floor=self._pod_floor
+            # The board just failed three reads running: a capture would most
+            # likely fail too, so the purge goes without the fan-out read.
+            _purge_with_fan_out(
+                awaited or (list(read.card_ids) if read is not None else []),
+                _EXEC_TIMEOUT,
+                self._pod_floor,
+                read_fan_out=False,
             )
             return _DelegationTransportExhausted(
                 f"the kanban board could not be read {_MAX_TRANSPORT_FAILURES} times running; "
@@ -7294,6 +7374,12 @@ class KubeAgentsHarness(AgentHarness):
                         "awaited card %s was filed before this run started, so this run did not "
                         "file it and this repetition is not independent", t,
                     )
+                    if len(predating) == 1:  # the first adopted card names the cause
+                        _mark_not_independent(
+                            result,
+                            f"awaited card {t} was filed before this run started, so this run did not file "
+                            "it (most likely an earlier repetition's card, handed back by its idempotency key)",
+                        )
             gone = [t for t in awaited if unknown[t] >= _MAX_UNKNOWN_CARD_READS]
             for t in gone:
                 result.errors.append(_vanished_card_error(t, created.get(t), self._pod_floor))
@@ -7541,7 +7627,12 @@ class KubeAgentsHarness(AgentHarness):
                 status_turn, turn_session = turn(poll, min(timeout, remaining))
             except _TransportError as exc:
                 if exc.failure_reason in _INFRA_FAILURE_REASONS and opening_turn:
-                    _purge_card_state(awaited, _EXEC_TIMEOUT, floor=self._pod_floor)
+                    # A root still running is kept by the purge, and could file a
+                    # child no purge would know about: archive it first, as the
+                    # other paths that give up on a run do.
+                    if outstanding:
+                        _archive_stalled_cards(list(outstanding), _EXEC_TIMEOUT, floor=self._pod_floor)
+                    _purge_with_fan_out(awaited, _EXEC_TIMEOUT, self._pod_floor)
                     raise _DelegationTransportExhausted(
                         f"status turn hit infrastructure failure ({exc.failure_reason}): {exc}"
                     ) from exc
@@ -7585,7 +7676,12 @@ class KubeAgentsHarness(AgentHarness):
                     # settled into a record that is about to be replaced, but
                     # a rerun must not find this attempt's leavings), then the
                     # run becomes infrastructure, mirroring the opening turn.
-                    _purge_card_state(awaited, _EXEC_TIMEOUT, floor=self._pod_floor)
+                    # A root still running is kept by the purge, and could file a
+                    # child no purge would know about: archive it first, as the
+                    # other paths that give up on a run do.
+                    if outstanding:
+                        _archive_stalled_cards(list(outstanding), _EXEC_TIMEOUT, floor=self._pod_floor)
+                    _purge_with_fan_out(awaited, _EXEC_TIMEOUT, self._pod_floor)
                     raise _DelegationTransportExhausted(
                         f"status turns failed in transport {transport_failures} times "
                         "running; still waiting on: " + ", ".join(outstanding) + "; "

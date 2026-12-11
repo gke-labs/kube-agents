@@ -731,6 +731,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// writer, and the callout lets each pod read only its own
 		// credential.session.turnreply.<pod>.>.
 		a2aSessionTurnCredentialReplyWildcard,
+		// The answer to the broker's schedule tool ask (cron epic #4685,
+		// piece 4): the gateway is the one writer, and the broker identity
+		// the one reader (sessionRevocationsIdentity).
+		a2aScheduleReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -824,6 +828,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			// callout binds each pod to its own credential.session.turn.<pod>,
 			// so the token names the caller.
 			a2aSessionTurnCredentialAskWildcard,
+			// The broker's schedule tool asks (cron epic #4685, piece 4),
+			// one subject per calling pod. The broker identity is the one
+			// writer (sessionRevocationsIdentity).
+			a2aScheduleAskWildcard,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was
@@ -946,9 +954,9 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.DISPATCH_STOPS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
-			// The two TASKS durables it makes (#4173), as natscli 0.1.5's
-			// consumer add asks for them: INFO, then CREATE with the filter
-			// token for one filter and without it for two. CREATE is
+			// The two TASKS durables it makes (#4173), as natscli's consumer
+			// add asks for them, 0.1.5 and 0.5.1 alike: INFO, then CREATE with
+			// the filter token for one filter and without it for two. CREATE is
 			// create-or-update, which is how the Job brings a durable an older
 			// reader made to its settings. No delete, and no listing.
 			"$JS.API.CONSUMER.INFO." + a2aTasksStream + "." + a2aGatewayRelayDurable,
@@ -1270,8 +1278,7 @@ func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // a2aBridgeJetStreamGrants' comment.
 //
 // Dropped rather than carried across: `agents.hb.>`. Nothing in the tree
-// publishes a heartbeat — a2a/web/README.md and a2a/docs/hermes-bridge.md both
-// say so — and the bridge is explicitly not the thing that would.
+// publishes a heartbeat — a2a/docs/hermes-bridge.md says so — and the bridge is explicitly not the thing that would.
 func bridgeIdentity() a2aIdentity {
 	publish := []string{
 		"a2a.tasks." + a2aBridgeAddressee + ".*.events",
@@ -1516,9 +1523,13 @@ func webIdentity() a2aIdentity {
 // dispatcher's hand-off, and the stop records.
 var a2aBrowserSubscribeDeny = []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">"}
 
-// console: the web console's credential - the read surface plus narrow
-// publishes: the inbound chat subject the gateway's console adapter
-// subscribes, and the console confirmation subject.
+// console: the retired A2A console page's credential (#8701). nats.conf
+// renders no login for it (consoleLoginWithheld); it stays in a2aIdentities
+// so its name stays reserved. What follows describes the grants it carried,
+// which an older release still renders after a rollback.
+//
+// It was the read surface plus narrow publishes: the inbound chat subject the
+// gateway's console adapter subscribes, and the console confirmation subject.
 //
 // STATIC permanently, for web's reason: a browser holds no ServiceAccount
 // token. What makes this credential a chat identity rather than a read

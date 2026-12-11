@@ -25,8 +25,10 @@
 // or Job pod that takes its tasks from the dispatcher (workeradapter.
 // RunProfileWorker). It needs no TASK_ID, and A2A_PROFILE_TIER names its
 // pool. It answers /readyz on lib.ProfileWorkerStatusPort once it's
-// listening. It exits 0 when it stops (at SIGTERM, or after one task with
-// PROFILE_WORKER_ONE_SHOT), and 1 if it can't start.
+// listening. It exits 0 when it stops (at SIGTERM, after one task with
+// PROFILE_WORKER_ONE_SHOT, or after each task that reached its start with
+// A2A_PROFILE_RESTART_AFTER_TASK=true, where the kubelet then starts the
+// container again), and 1 if it can't start.
 // A2A_PERSONA_INTEGRITY=required refuses a persona without a build-time
 // content manifest; any other non-empty value exits 1.
 package main
@@ -116,7 +118,9 @@ const (
 	delegateToolID = "mcp__" + workeradapter.DelegateMCPServer + "__" + workeradapter.DelegateToolName
 	// delegatePrompt tells the model the tool exists and when to reach for
 	// it; the tool's own schema (mcp.go) covers how to call it. Only session
-	// pods carry it (an AgentProfile pool sets A2A_DELEGATE_TOOL=off). Its
+	// pods carry it (an AgentProfile pool sets A2A_DELEGATE_TOOL=off for a
+	// profile that does not delegate, and profileModeConfig gives a profile
+	// that delegates the tool with no prompt). Its
 	// last two sentences are for a session with the cluster view: its own
 	// reads pull it toward reading first, and an ask that also needs a change
 	// then splits into read delegations whose change never reaches platform
@@ -292,6 +296,10 @@ func run() int {
 			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
 			// The emptyDirs reset after each task.
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
+			// The warm pool of a profile with the mark: the worker ends
+			// after each task that reached its start, and the kubelet starts
+			// the container again.
+			RestartAfterTask: workeradapter.ProfileRestartAfterTask(os.Getenv),
 			// What a script-run task's credential is verified against
 			// (#5622): rendered into Job templates only.
 			TaskSigningKeys: os.Getenv("A2A_TASK_SIGNING_PUBLIC_KEYS"),
