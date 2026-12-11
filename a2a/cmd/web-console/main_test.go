@@ -1471,11 +1471,111 @@ func pageSnippet(t *testing.T, start, end string) string {
 func TestPageSkillPillsNeedAKnownSkill(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map([["custom-skill", {}]]);
-` + pageJS(t, "escapeHtml", "skillInfo", "renderInline") + `
+` + pageJS(t, "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
 const pills = s => (renderInline(s).match(/class="skill-pill/g) || []).length;
 console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name first"), pills("use $gke-cost-analysis now"), pills("ran $custom-skill")]));`
 	if got, want := runPageJS(t, script), "[0,0,1,1]"; got != want {
 		t.Errorf("skill pills for [dollar amount, shell variable, catalog skill, reported skill] = %s, want %s", got, want)
+	}
+}
+
+// A markdown link renders as an anchor, inside bold too (#8867), and only
+// for an http(s) URL. Code spans keep a link written inside them literal, and
+// the neighbours a link rule could break stay as they were: inline code
+// inside bold, bold alone, and pills next to a link.
+func TestPageRendersMarkdownLinksInsideAndOutsideBold(t *testing.T) {
+	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
+const skillUsage = new Map();
+` + pageJS(t, "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
+const cases = {
+  boldLink: "**No pods in ` + "`kube-system`" + ` on [seeded-a](https://console.cloud.google.com/k/seeded-a?project=p&x=1) restarted.**",
+  plainLink: "see [seeded-a](https://example.com/a) now",
+  italicLink: "*[seeded-a](https://example.com/a)*",
+  scriptLink: "[click](javascript:alert(1))",
+  linkInCode: "run ` + "`[a](https://example.com/a)`" + ` as text",
+  codeInBold: "**use ` + "`kubectl get pods`" + ` first**",
+  boldOnly: "**bold** text",
+  quoteInUrl: "[x](https://example.com/a\"onmouseover=\"y)",
+  pillsAround: "@alice see [docs](https://example.com/@bob/$gke-cost-analysis) and $gke-cost-analysis",
+  starsInUrl: "**a [b](https://example.com/**y)**",
+  starsInLabel: "**a [b**](https://example.com/c)**",
+  codeInUrl: "[a](https://example.com/` + "`q`" + `)",
+  codeInLabel: "[` + "`x`" + `](https://example.com/x)",
+  pillInLabel: "[ask $gke-cost-analysis](https://example.com/x)",
+  boldInLabel: "[**seeded-a**](https://example.com/a)",
+  outerBracket: "[see [seeded-a](https://example.com/a)]",
+  parenURL: "[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))",
+  misnamedHost: "[https://console.cloud.google.com/x](https://evil.example/y)",
+  sameHost: "[https://example.com/a](https://example.com/b)",
+  backtickLabel: "[` + "`https://good.example/x`" + `](https://evil.example/y)",
+  userInfoLabel: "[https://user@example.com/a](https://example.com/b)",
+  unreadableTarget: "[https://example.com/a](https://[bad/x)",
+  caseAndPort: "[https://Example.COM:8443/a](https://example.com/b)",
+  forgedPlaceholder: "\u00000\u0000 and \u00010\u0001 and ` + "`c`" + ` and [d](https://example.com/d)",
+};
+const out = {};
+for (const [k, v] of Object.entries(cases)) out[k] = renderInline(v);
+const dots = "[https://" + ".".repeat(40000) + "x](https://example.com/)";
+const t0 = Date.now();
+renderInline(dots);
+out.dotsMs = String(Date.now() - t0);
+console.log(JSON.stringify(out));`
+	var got map[string]string
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	anchor := func(href, label string) string {
+		return `<a href="` + href + `" target="_blank" rel="noopener noreferrer">` + label + `</a>`
+	}
+	for name, want := range map[string][]string{
+		"boldLink":          {"<strong>No pods in <code>kube-system</code> on " + anchor("https://console.cloud.google.com/k/seeded-a?project=p&amp;x=1", "seeded-a") + " restarted.</strong>"},
+		"plainLink":         {"see " + anchor("https://example.com/a", "seeded-a") + " now"},
+		"italicLink":        {"*" + anchor("https://example.com/a", "seeded-a") + "*"},
+		"linkInCode":        {"run <code>[a](https://example.com/a)</code> as text"},
+		"codeInBold":        {"<strong>use <code>kubectl get pods</code> first</strong>"},
+		"boldOnly":          {"<strong>bold</strong> text"},
+		"pillsAround":       {`<span class="mention-pill">@alice</span>`, anchor("https://example.com/@bob/$gke-cost-analysis", "docs"), `data-skill="gke-cost-analysis"`},
+		"starsInUrl":        {"<strong>a " + anchor("https://example.com/**y", "b") + "</strong>"},
+		"starsInLabel":      {"<strong>a " + anchor("https://example.com/c", "b**") + "</strong>"},
+		"codeInLabel":       {anchor("https://example.com/x", "<code>x</code>")},
+		"pillInLabel":       {anchor("https://example.com/x", "ask $gke-cost-analysis")},
+		"boldInLabel":       {anchor("https://example.com/a", "<strong>seeded-a</strong>")},
+		"outerBracket":      {"[see " + anchor("https://example.com/a", "seeded-a") + "]"},
+		"parenURL":          {anchor("https://console.cloud.google.com/logs/query;query=severity%3D(ERROR)", "logs") + "</p>"},
+		"sameHost":          {anchor("https://example.com/b", "https://example.com/a")},
+		"caseAndPort":       {anchor("https://example.com/b", "https://Example.COM:8443/a")},
+		"forgedPlaceholder": {"<p>0 and 0 and <code>c</code> and " + anchor("https://example.com/d", "d") + "</p>"},
+	} {
+		for _, w := range want {
+			if !strings.Contains(got[name], w) {
+				t.Errorf("%s: renderInline = %s\nwant it to contain %s", name, got[name], w)
+			}
+		}
+	}
+	if strings.Contains(got["scriptLink"], "<a ") {
+		t.Errorf("a javascript: link became an anchor: %s", got["scriptLink"])
+	}
+	if strings.Contains(got["quoteInUrl"], `onmouseover="`) {
+		t.Errorf("a quote in a link's URL left the href: %s", got["quoteInUrl"])
+	}
+	// A label naming another host than its target stays text, as the chat
+	// renderers leave it (chattext.LinkLabelMisnamesHost).
+	// So do a URL in backticks, user info, and a target whose host can't be
+	// read; a host differing only in case or by a port is the same host.
+	for _, k := range []string{"misnamedHost", "backtickLabel", "userInfoLabel", "unreadableTarget"} {
+		if strings.Contains(got[k], "<a ") {
+			t.Errorf("%s: a label naming another host became a link: %s", k, got[k])
+		}
+	}
+	// A long run of punctuation in a label's URL renders in linear time.
+	if ms, err := strconv.Atoi(got["dotsMs"]); err != nil || ms > 250 {
+		t.Errorf("a label of 40,000 dots took %s ms to render, want under 250", got["dotsMs"])
+	}
+	if strings.Contains(got["codeInUrl"], "<a ") {
+		t.Errorf("a link whose URL holds a code span became an anchor: %s", got["codeInUrl"])
+	}
+	if strings.Count(got["pillsAround"], "skill-pill") != 1 {
+		t.Errorf("a $name inside a link's URL became a skill pill: %s", got["pillsAround"])
 	}
 }
 
