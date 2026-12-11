@@ -330,7 +330,9 @@ WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 # `Hold Unresolved Threads`, `Merge Gate`, `Auto Enqueue`), which are not checks
 # on the tree at all; and `Scale Lane`, a measurement lane that downloads a
 # control plane and seeds a cluster, gates nothing, and reports a red of its
-# own fixture through its job and artifact rather than as a flake.
+# own fixture through its job and artifact rather than as a flake; and
+# `Self-hosted runner trial`, which tries a runner pool, gates nothing, and
+# whose re-run going green is the pool, which the trial is there to show.
 # `test_integration_contracts.py` holds every pull-request check to this list
 # or to its exclusion list, and
 # `test_notify_flaky_check.py` checks that every name here is a workflow's.

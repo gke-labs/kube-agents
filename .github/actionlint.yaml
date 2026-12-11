@@ -30,13 +30,6 @@
 # neither guard above would catch it: both concern that one job. A
 # new job reading these secrets needs its own `environment:` and its own
 # assertion; nothing here will tell you otherwise.
-# The label of the self-hosted runner pool that selfhosted-runner-trial.yml
-# tries out. actionlint knows GitHub's hosted labels only, and reports any
-# other `runs-on` value as unknown unless it is listed here.
-self-hosted-runner:
-  labels:
-    - selfhosted-ubuntu-latest
-
 paths:
   .github/workflows/deploy-environment.yml:
     ignore:
@@ -45,3 +38,10 @@ paths:
       - 'property "openai_api_key" is not defined in object type \{.*gemini_api_key:'
       - 'property "slack_bot_token" is not defined in object type \{.*gemini_api_key:'
       - 'property "slack_app_token" is not defined in object type \{.*gemini_api_key:'
+
+# The label of the self-hosted runner pool that selfhosted-runner-trial.yml
+# tries out. actionlint knows GitHub's hosted labels only, and reports any
+# other `runs-on` value as unknown unless it is listed here.
+self-hosted-runner:
+  labels:
+    - selfhosted-ubuntu-latest

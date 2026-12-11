@@ -6,7 +6,12 @@ name: Self-hosted runner trial
 # two legs of one run compare on the same commit. That job is the copy because
 # it needs no cluster and no credentials, and because it is not a required
 # check: nothing here renames or replaces it, and kube-proxy-test.yml still
-# decides the module.
+# decides the module. The gosec step is left out: gosec runs in the module
+# checks alone (tests/test_gosec_in_module_checks.py).
+#
+# The pool leg shares nothing with the hosted jobs: the Go cache is off, so a
+# pool host never writes a cache that kube-proxy-test.yml restores and each
+# leg's time is a cold one, and the checkout leaves no token in the workspace.
 #
 # It starts by hand, or on a pull request that changes this file. No other pull
 # request runs it, so a pool that is slow or down holds up nobody else's
@@ -24,11 +29,6 @@ concurrency:
 
 permissions:
   contents: read
-
-env:
-  # As in kube-proxy-test.yml: .agents/rules/github_actions.md, "Cap the
-  # Actions cache segment download wait".
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
 
 jobs:
   test:
@@ -54,28 +54,26 @@ jobs:
           grep MemTotal /proc/meminfo
           df -h "${GITHUB_WORKSPACE}" | tail -n 1
           uname -srm
+          # go test -race needs cgo: a pool image with no C compiler fails the
+          # Test step for that reason, not for the pool's health.
+          for tool in git gcc; do command -v "${tool}" || echo "${tool}: missing"; done
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "kube-proxy/go.mod"
-          cache-dependency-path: |
-            kube-proxy/go.sum
-            k8s-operator/go.sum
+          cache: false
 
       - name: Check formatting
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
 
       - name: Vet
         run: go vet ./...
-
-      - name: Run gosec
-        run: |
-          go -C ../k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
-          "$RUNNER_TEMP/gosec" ./...
 
       - name: Test
         run: go test -race -count=1 ./...
