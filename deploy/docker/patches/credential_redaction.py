@@ -498,6 +498,18 @@ PEM_REDACTED = "[REDACTED PRIVATE KEY]"
 #: BEGIN cannot silence the rest of the log.
 PEM_MAX_LINES = 200
 
+#: How far back from the cap a piece's end may move so that it doesn't cut a
+#: ``-----BEGIN ... PRIVATE KEY-----`` marker in two.
+_PEM_MARKER_HOLD = 64
+
+
+def _piece_end(pending: str) -> int:
+    """Where to cut a held line that passed the cap: at the cap, or earlier, at
+    the first ``-`` of its last :data:`_PEM_MARKER_HOLD` characters, so a key
+    marker the cap would split goes whole into the next piece."""
+    dash = pending.find("-", MAX_PENDING_CHARS - _PEM_MARKER_HOLD, MAX_PENDING_CHARS)
+    return dash if dash > 0 else MAX_PENDING_CHARS
+
 
 class MaskingLineWriter:
     """Masks text fed in arbitrary pieces, a line at a time, onto ``sink``.
@@ -527,8 +539,9 @@ class MaskingLineWriter:
                 for line in block.split(LINE_TERMINATOR)[:-1]:
                     out.append(self._mask(line + LINE_TERMINATOR))
         while len(self._pending) > MAX_PENDING_CHARS:
-            piece = self._pending[:MAX_PENDING_CHARS]
-            self._pending = self._pending[MAX_PENDING_CHARS:]
+            cut = _piece_end(self._pending)
+            piece = self._pending[:cut]
+            self._pending = self._pending[cut:]
             out.append(self._mask(piece))
         self._write("".join(out))
 
@@ -543,27 +556,37 @@ class MaskingLineWriter:
             self._sink.flush()
 
     def _mask(self, line: str) -> str:
+        """``line`` masked, with every private key block in it, or begun or
+        ended by it, replaced; a line may close one block and open another."""
         newline = LINE_TERMINATOR if line.endswith(LINE_TERMINATOR) else ""
-        if self._pem_lines >= 0:
-            end = _PEM_END_RE.search(line)
-            if end is None:
-                self._pem_lines += 1
-                if self._pem_lines >= PEM_MAX_LINES:
-                    self._pem_lines = -1
-                return ""
-            self._pem_lines = -1
-            rest = line[end.end():]
-            return self._redact(rest) if rest.strip() else newline
-        begin = _PEM_BEGIN_RE.search(line)
-        if begin is None:
-            return self._redact(line)
-        before = self._redact(line[: begin.start()])
-        end = _PEM_END_RE.search(line, begin.end())
-        if end is None:
+        out: list[str] = []
+        pos = 0
+        opened_here = False
+        while True:
+            if self._pem_lines >= 0:
+                end = _PEM_END_RE.search(line, pos)
+                if end is None:
+                    if not opened_here:  # the BEGIN line isn't one of the block's lines
+                        self._pem_lines += 1
+                    if self._pem_lines >= PEM_MAX_LINES:
+                        self._pem_lines = -1
+                    # The block's line is dropped; the line's own end stays
+                    # only where something before the block was written.
+                    return "".join(out) + (newline if out else "")
+                self._pem_lines = -1
+                pos = end.end()
+                continue
+            begin = _PEM_BEGIN_RE.search(line, pos)
+            if begin is None:
+                rest = line[pos:]
+                if pos and not rest.strip():
+                    return "".join(out) + newline
+                out.append(self._redact(rest))
+                return "".join(out)
+            out.append(self._redact(line[pos : begin.start()]) + PEM_REDACTED)
             self._pem_lines = 0
-            return before + PEM_REDACTED + newline
-        return before + PEM_REDACTED + self._redact(line[end.end():])
-
+            opened_here = True
+            pos = begin.end()
 
 def pump_masked(fd: int, sink: TextIO, redact: Redactor | None = None) -> None:
     """Read ``fd`` to end of file, masking each line onto ``sink``.
@@ -587,6 +610,11 @@ def pump_masked(fd: int, sink: TextIO, redact: Redactor | None = None) -> None:
         except InterruptedError:
             continue
         except OSError:
+            # The descriptor itself is gone (EBADF, EIO): nothing more can be
+            # read, so writers on it may block. Said, since it can't be fixed here.
+            logging.getLogger(__name__).warning(
+                "kube-agents: output masking stopped: the pipe can no longer be read", exc_info=True
+            )
             break
         if dropping:
             if not chunk:

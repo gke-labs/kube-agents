@@ -68,21 +68,33 @@ def run(argv: list[str], load=load_pump) -> int:
         sink.flush()
         pump = None
 
+    # Handlers first: a signal that arrives before the command exists is held
+    # and sent as soon as it does, so the wrapper can't die and leave the
+    # command running with a pipe nobody reads.
+    children: list[subprocess.Popen] = []
+    held: list[int] = []
+
+    def forward(signum, _frame):
+        if not children:
+            held.append(signum)
+            return
+        try:
+            children[0].send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    for signum in FORWARDED_SIGNALS:
+        signal.signal(signum, forward)
+
     child = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if pump else subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
     )
-
-    def forward(signum, _frame):
-        try:
-            child.send_signal(signum)
-        except ProcessLookupError:
-            pass
-
-    for signum in FORWARDED_SIGNALS:
-        signal.signal(signum, forward)
+    children.append(child)
+    for signum in held:
+        forward(signum, None)
 
     drain = None
     if pump is not None:

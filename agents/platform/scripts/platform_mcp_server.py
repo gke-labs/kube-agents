@@ -1700,7 +1700,7 @@ def start_session_kv_server() -> None:
                 "SESSION_KV_DB_PATH": os.environ.get("SESSION_KV_DB_PATH", DEFAULT_SESSION_KV_DB_PATH),
             },
         )
-        log("Session KV server spawned successfully.")
+        log("Session KV server wrapper started; the server's own output is in session_kv_server.log.")
     except Exception as exc:
         log(f"Failed to start Session KV server: {exc}")
 

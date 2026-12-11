@@ -1477,6 +1477,35 @@ class MaskingLineWriterTest(unittest.TestCase):
         self.assertNotIn(f"line {cr.PEM_MAX_LINES - 1}\n", out)
         self.assertIn(f"line {cr.PEM_MAX_LINES}\n", out)
 
+    def test_a_line_that_ends_one_block_and_begins_another_drops_both(self):
+        body = "MIIB" + "Q" * 60 + "\n"
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n" + body)
+        self.writer.feed("-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\n" + body)
+        self.writer.feed("-----END PRIVATE KEY-----\nafter\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertTrue(out.endswith("after\n"), out)
+
+    def test_a_one_line_block_followed_by_a_begin_drops_the_next_body(self):
+        self.writer.feed("a -----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("MIIB" + "Q" * 60 + "\n-----END PRIVATE KEY-----\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertEqual(out.count(cr.PEM_REDACTED), 2, out)
+
+    def test_the_cap_never_cuts_a_begin_marker(self):
+        marker = "-----BEGIN PRIVATE KEY-----"
+        for offset in range(1, len(marker)):
+            sink = FakeStream()
+            writer = cr.MaskingLineWriter(sink, stub_redact)
+            # No newline yet: the held line passes the cap with the marker
+            # across it, as a writer that never sends one would leave it.
+            writer.feed("x" * (cr.MAX_PENDING_CHARS - offset) + marker)
+            writer.feed("\n" + "MIIB" + "Q" * 60 + "\n")
+            writer.feed("-----END PRIVATE KEY-----\n")
+            with self.subTest(offset=offset):
+                self.assertNotIn("MIIB", sink.getvalue())
+
     def test_a_whole_block_in_one_line_is_replaced(self):
         self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
         self.assertEqual(self.sink.getvalue(), "a [REDACTED PRIVATE KEY] b\n")
@@ -1523,6 +1552,16 @@ class PumpMaskedTest(unittest.TestCase):
         writer.join(10)
         self.assertFalse(writer.is_alive())
         os.close(read_fd)
+
+
+class PumpStopsTest(unittest.TestCase):
+    def test_an_unreadable_descriptor_is_said(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        os.close(write_fd)
+        with self.assertLogs(cr.__name__, "WARNING") as logs:
+            cr.pump_masked(read_fd, io.StringIO(), stub_redact)
+        self.assertIn("can no longer be read", logs.output[0])
 
 
 class OpenMaskedLogTest(unittest.TestCase):
