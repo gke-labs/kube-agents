@@ -634,7 +634,11 @@ parent's stored `authority` with fresh grants and `via: {taskId, session}` namin
 incarnation that asked. The conversation's rolling line for it, on a backend that keeps one (not
 Slack, a `StatusShower`), is the same "working on" line any task gets, suffixed
 `(delegated to platform)`. A single child a session turn delegates to an AgentProfile gets its `(delegated to <profile>)` line on Slack as well (#6532), since Slack's own status carries nothing of a profile worker's progress; the parent's own line is left in place on the
-parent's history entry and closes on the parent's own terminal, not the child's. From the mint on,
+parent's history entry and closes on the parent's own terminal, not the child's. The delegating turn's own result, the bare hand-off
+line (`delegated to platform`, or `delegated N tasks to …`), isn't posted when every child it minted has its own line: that line
+already names the delegation, and the post led the room's reply ahead of an answer whose opening the person had fixed (#8908). A
+child with no line keeps the post, as the room's only sign of the delegation: on a `StatusShower` backend that is every child but a single
+profile child, and anywhere a child whose placeholder post failed. From the mint on,
 the child is the conversation's active task: a follow-up steers it, `stop` cancels it, a status ask
 reports it. A heal releases the child from the conversation's active-task slot, and retires its
 route the same way a terminal would, in its two ordinary cases only: the child's terminal is on the
@@ -726,7 +730,7 @@ addressee and its parameters (`cluster (cluster=web-1, location=…, project=…
 failed or ran out of time (the supervisor's `failed`) is listed with that outcome and its reason,
 never left out. Each child's text is cut to the single child's budget divided by the number of
 children, the cut named in the text, so the wake is no larger than a single child's. Its reply
-guide is the single child's, the full-answer one when the chain's answer goes to a program behind a door or when any child's
+guide is the single child's, chosen the same way, and the full-answer one with the result unseen when any child's
 result was found by a heal. A
 canceled child counts as ended for the last-child rule, but a batch whose every child was canceled
 by the gateway wakes nothing, and nor does one whose delegating turn was stopped while it ran, or a
@@ -772,8 +776,9 @@ a session turn's `completed` with neither a child nor a refusal on record runs t
 off the stream first. Both outcomes are written to the record when they are made - the child's
 link in the mint's own write, the refusal in its own - so neither path runs a request twice. The wake's text then closes with a guide chosen by where the chain's answer goes. In a chat the
 child's result is already posted, so it tells the session to reply with what it means rather than
-repeat it; to a program behind a door, which sees only the wake's reply, it asks for the whole
-answer. Either way it says to state plainly when the child failed or reports more work still
+repeat it. Behind the inject door the transcript carries the posted result too, but the caller reads the wake's reply as the
+answer, so it asks for the whole answer without saying the result went unseen; behind the A2A door, which sees only the wake's
+reply, it asks for the whole answer. The door guides open by saying that when the question fixed how the answer starts or the form of its lines, the reply starts with exactly that, filled in from what came back, quoting the report where that form does (#8908); the chat guide does not, since the child's result is already the first thing posted there. Each says to state plainly when the child failed or reports more work still
 running. A session's single child on platform holds its turn open while its cards run, as a console turn does, and ends with their answer folded in (#8909), so its wake hands the session the cards' answer and not an acknowledgement. The gateway marks that child `via.waitCards`; a batch's children carry no mark, since they share the conversation's executor session, which runs one turn at a time. When the child still handed its work to kanban cards (a wait that ended before the cards settled: a follow-up, a shutdown, the deadline, or a board the bridge could not read), a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. Since #6861 a session wake may delegate again, within the depth bound. The gateway grants it only when the wake is in a session's chain and not below a schedule, its depth is under `A2A_DELEGATION_DEPTH_MAX`, and no Cluster Agent card report is still to come. The grant is `delegate: true` on the wake's `via`, which only the gateway can publish. A pod spawned for a granted wake gets the delegate tool, and a pod that serves every turn keeps it for that task. A granted wake delegates only to an agent profile: a delegation to `platform` from a wake is refused (`delegation.target`), its delegate-targets list leaves `platform` out, and a change the person still needs is theirs to ask for on their own turn. The granted wake's guide says not to delegate again for anything the result says is still running or will follow, only for a different read, and to name any change still needed rather than ask for it. Every other wake runs without the tool: a pod spawned for one gets `A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn turns it off for any task whose `via` lacks the grant. Its guide says it can't delegate on this turn, and the gateway refuses a delegation from it anyway (`delegation.wake`). A wake that could delegate on any interim answer such as "still checking, the results will post here" asked again, and each ask woke another pod until the depth bound refused, with nothing answered (#2819). A wake's delegations are held to the depth and width bounds like any turn's. A message the person sends while the wake runs steers the wake like any other running turn. A question sent after the wake answers is a new human turn and has the tool.
 
 **To a program behind a door, the chain is one task.** A caller through the A2A door (or the
