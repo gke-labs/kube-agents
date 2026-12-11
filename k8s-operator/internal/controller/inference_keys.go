@@ -715,8 +715,8 @@ func (r *PlatformAgentReconciler) reconcileInferenceKeys(ctx context.Context, ag
 	if err := r.List(ctx, &agents, client.InNamespace(agent.Namespace)); err != nil {
 		return notWritten("the PlatformAgents in the namespace could not be listed: "+apiFailure(err), true)
 	}
-	if len(agents.Items) != 1 {
-		return notWritten(fmt.Sprintf("%d PlatformAgents share namespace %s; the operator writes caller keys only for the one PlatformAgent in a namespace", len(agents.Items), agent.Namespace), false)
+	if !isActiveAgent(agent, agents.Items) {
+		return notWritten(fmt.Sprintf("%d PlatformAgents share namespace %s and this one is not the active one; the operator writes caller keys only for the active PlatformAgent in a namespace", len(agents.Items), agent.Namespace), false)
 	}
 
 	// No write of any kind until the served CRD can hold the record: with an

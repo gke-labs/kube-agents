@@ -1025,8 +1025,10 @@ func TestARefusedProfileRendersNothingAndWithdrawsItsCard(t *testing.T) {
 	}
 }
 
-// With no PlatformAgent, or two, a profile cannot bind and renders nothing.
-func TestAProfileWithNoSinglePlatformAgentRendersNothing(t *testing.T) {
+// With no PlatformAgent a profile cannot bind and renders nothing. With two,
+// it binds to the active (oldest) one, and the parked newer agent renders
+// none of it (#9261).
+func TestAProfileBindsToTheNamespacesActivePlatformAgent(t *testing.T) {
 	withOperatorBusPrincipal(t)
 	p := testAgentProfile("lonely", "auditor")
 	h := newProfileHarness(t, &p)
@@ -1035,23 +1037,32 @@ func TestAProfileWithNoSinglePlatformAgentRendersNothing(t *testing.T) {
 		t.Errorf("reason = %q, want %q", c.Reason, reasonAgentProfileNoAgent)
 	}
 
+	// The newer agent's name sorts first, so only the timestamp makes a1
+	// the active one.
 	a1, a2 := a2aTestAgent(), a2aTestAgent()
-	a2.Name = "second"
+	a1.UID, a2.UID = "uid-older", "uid-newer"
+	a1.CreationTimestamp = metav1.NewTime(time.Unix(1_700_000_000, 0))
+	a2.CreationTimestamp = metav1.NewTime(time.Unix(1_700_000_600, 0))
+	a2.Name = "aaa-newer"
 	p2 := testAgentProfile(a1.Namespace, "auditor")
 	h2 := newProfileHarness(t, a1, a2, &p2)
 	h2.reconcile(a1.Namespace, "auditor")
-	if c := condition(h2.profile(a1.Namespace, "auditor"), agentv1alpha1.AgentProfileConditionIdentityReady); c.Reason != reasonAgentProfileManyAgents {
-		t.Errorf("reason = %q, want %q", c.Reason, reasonAgentProfileManyAgents)
+	if c := condition(h2.profile(a1.Namespace, "auditor"), agentv1alpha1.AgentProfileConditionIdentityReady); c.Reason == reasonAgentProfileNoAgent {
+		t.Errorf("a profile beside two agents reads as unbound: %+v", c)
 	}
-	if _, ok := h2.serviceAccount(a1.Namespace, "agentprofile-auditor"); ok {
-		t.Error("a profile that cannot choose between two PlatformAgents created a ServiceAccount")
+	if _, ok := h2.serviceAccount(profileNamespaceName(a1), "agentprofile-auditor-read"); !ok {
+		t.Error("a parked newer agent stopped the profile rendering its ServiceAccount for the active one")
 	}
-	if entries := renderedMapEntries(t, a1, nil); len(entries) == 0 {
-		t.Fatal("precondition")
+	if got := h2.profile(a1.Namespace, "auditor"); got.Status.AgentRef != a1.Name {
+		t.Errorf("status.agentRef = %q, want the active agent %q", got.Status.AgentRef, a1.Name)
 	}
 	profiles, err := boundAgentProfiles(context.Background(), h2.c, a1, false)
+	if err != nil || len(profiles) != 1 {
+		t.Errorf("boundAgentProfiles for the active agent = %v, %v; want the profile", profiles, err)
+	}
+	profiles, err = boundAgentProfiles(context.Background(), h2.c, a2, false)
 	if err != nil || len(profiles) != 0 {
-		t.Errorf("boundAgentProfiles with two agents = %v, %v; want none", profiles, err)
+		t.Errorf("boundAgentProfiles for the parked agent = %v, %v; want none", profiles, err)
 	}
 }
 

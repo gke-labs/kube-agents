@@ -85,30 +85,33 @@ func a2aGatewayRendered(ctx context.Context, reader client.Reader, agent *agentv
 }
 
 // scheduleRunnersFor is the sorted set of A2A gateway usernames of the
-// PlatformAgents in namespace whose gateway is rendered (a2aGatewayRendered),
-// read uncached, and the live agents. An agent on its way out (a deletion
-// timestamp) is left out, so its gateway stops being listed the moment it
-// starts to go. The set is empty when no agent here has a rendered gateway:
-// the list then names no one, and run-now has no runner.
+// namespace's active PlatformAgent (activeAgentOf) when its gateway is
+// rendered (a2aGatewayRendered), read uncached, and the live agents, which own
+// the object. Only the active agent's gateway is listed: a newer agent in the
+// namespace is parked (#9261) and never runs a schedule. An active agent on
+// its way out (a deletion timestamp) is not listed either, so no run-now
+// exemption outlives the agent, even while its finalizer is stuck. The set is
+// empty when the active agent has no rendered gateway: the list then names no
+// one, and run-now has no runner.
 func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace string) ([]string, []agentv1alpha1.PlatformAgent, error) {
 	var agents agentv1alpha1.PlatformAgentList
 	if err := reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
 		return nil, nil, fmt.Errorf("list the PlatformAgents in namespace %s: %w", namespace, err)
 	}
 	var live []agentv1alpha1.PlatformAgent
-	usernames := []string{}
 	for i := range agents.Items {
-		agent := &agents.Items[i]
-		if !agent.DeletionTimestamp.IsZero() {
-			continue
+		if agents.Items[i].DeletionTimestamp.IsZero() {
+			live = append(live, agents.Items[i])
 		}
-		live = append(live, *agent)
-		rendered, err := a2aGatewayRendered(ctx, reader, agent)
+	}
+	usernames := []string{}
+	if active := activeAgentOf(agents.Items); active != nil && active.DeletionTimestamp.IsZero() {
+		rendered, err := a2aGatewayRendered(ctx, reader, active)
 		if err != nil {
 			return nil, nil, err
 		}
 		if rendered {
-			usernames = append(usernames, scheduleRunnersUsername(agent))
+			usernames = append(usernames, scheduleRunnersUsername(active))
 		}
 	}
 	slices.Sort(usernames)
