@@ -9,9 +9,14 @@ Before a record reaches disk, `AuditRedactor` from the sibling `redactor.py`
 module strips credentials, Secret payloads, sensitive key/value pairs, email
 addresses, and IP literals (plus any operator rules in
 `KUBE_AGENTS_REDACTION_CONFIG` when `litellm.redaction.enabled` is also set).
-IP literals are pseudonymised by default; with that rule file they follow its
-`ip` block (`litellm.redaction.ip`) instead: `off` writes them verbatim, `mask`
-masks them, and addresses in `allowCidrs` pass through.
+IP literals are pseudonymised by default. With `litellm.redaction.enabled` on
+and `litellm.redaction.ip.action` set, they follow the rule file's `ip` block
+instead: `off` writes them
+verbatim, `mask` masks them, and addresses in `allowCidrs` pass through. While
+it is unset and `litellm.redaction.enabled` is left at the chart default (so
+the gateway's own IP action defaults to off), the chart hands this logger a
+rule file of its own (`KUBE_AGENTS_TRACE_REDACTION_CONFIG`) that keeps
+pseudonymising them.
 The trace file rotates at `TRACE_FILE_MAX_BYTES` (5 MiB) across
 `TRACE_FILE_BACKUP_COUNT` (3) backups under an `flock` on `<path>.lock`. A
 record over `TRACE_RECORD_MAX_BYTES` (1 MiB) keeps its metadata and drops
@@ -59,6 +64,10 @@ DEFAULT_TRACE_LOG_PATH = "/tmp/litellm_traces.jsonl"
 TRACE_LOG_PATH = os.environ.get(TRACE_LOG_PATH_ENV, DEFAULT_TRACE_LOG_PATH)
 
 REDACTION_CONFIG_PATH_ENV = "KUBE_AGENTS_REDACTION_CONFIG"
+# The trace log's own rule file, read before the request hook's: the chart
+# sets it while litellm.redaction.ip.action is unset, so the hook leaves IP
+# literals alone and the trace log still pseudonymises them (#8467).
+TRACE_REDACTION_CONFIG_PATH_ENV = "KUBE_AGENTS_TRACE_REDACTION_CONFIG"
 REDACTOR_FILE_NAME = "redactor.py"
 REDACTOR_MODULE_NAME = "kube_agents_litellm_trace_redactor"
 # The name litellm_redaction_callback.py loads redactor.py under. That hook
@@ -139,8 +148,11 @@ AuditRedactor = _redactor.AuditRedactor
 
 
 def _resolve_redaction_rules() -> List[Any]:
-    """Load operator rules from KUBE_AGENTS_REDACTION_CONFIG when set, else default IP rules."""
-    config_path = os.environ.get(REDACTION_CONFIG_PATH_ENV, "").strip()
+    """Load operator rules from KUBE_AGENTS_TRACE_REDACTION_CONFIG or else
+    KUBE_AGENTS_REDACTION_CONFIG, the first that is set, else default IP rules."""
+    config_path = (
+        os.environ.get(TRACE_REDACTION_CONFIG_PATH_ENV, "").strip() or os.environ.get(REDACTION_CONFIG_PATH_ENV, "").strip()
+    )
     if config_path and yaml is not None and os.path.isfile(config_path):
         with open(config_path, "r", encoding=_ENCODING) as handle:
             config = yaml.safe_load(handle) or {}

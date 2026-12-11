@@ -119,7 +119,13 @@ a walked bus (a record, not a pin) also wait while the bus StatefulSet's roll ha
 controller hasn't observed its spec, or a server isn't on its new revision, Ready or not. A server
 that isn't Ready on a settled revision doesn't hold them, since a shrink is how a person brings
 such a bus down. The Event or refusal names the StatefulSet and how many servers are updated and
-Ready.
+Ready. A server whose pod is terminating or missing on a settled revision doesn't hold them either:
+the revisions decide, and a pod that isn't terminating on another revision is a roll reverted to
+the current one. The walk also counts as under way until a read of the servers finds every one
+that answers at the record, which holds these changes over servers more than a released line
+apart under a steady StatefulSet, and after an operator restart until its first read. Until then
+`A2ABusServerVersion` says `Stepping`, naming the servers behind, never `Current`, unless the bus
+is held, when it is absent and `A2ABusImageHeld` says why.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
@@ -584,14 +590,19 @@ Nine KV buckets ride the same JetStream deployment:
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
   seed hold CREATE and INFO on it for the info-then-add guard. The
   [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
-- `SCHEDULE_PROPOSALS` - each conversation's open schedule proposal, keyed
-  `<kind>.<conversation hash>`: the exact schedule a person is asked to confirm, hashed,
-  with its requester and expiry, so a gateway failover still honours a pending confirm
-  (I-453). The gateway is its only reader and writer by grant, with STREAM.INFO and
-  DIRECT.GET on `KV_SCHEDULE_PROPOSALS` and no consumer verb: a confirm's compare-and-set
-  needs the key alone, and expiry is the bucket's age. A 1-hour max age (`--ttl=1h`; a
-  proposal lapses in 15 minutes), a 64KiB value cap and an 8MiB bucket cap. Provision and
-  seed hold CREATE and INFO on it for the info-then-add guard.
+- `NOTIFY_THREADS` - the home-channel threads the gateway opened with a keyed `chat.notify`
+  post (an alert's), keyed `<platform>.<hash of chat and thread>`. A thread delivery may
+  name only a thread on it. The gateway is its only reader and writer by grant, with
+  STREAM.INFO and DIRECT.GET on `KV_NOTIFY_THREADS` and no consumer verb. A 7-day max age
+  (`--ttl=168h`), a 1KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE
+  and INFO on it for the info-then-add guard. The
+  [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
+- `SCHEDULE_PROPOSALS` - a schedule change awaiting the confirm of the person who asked for
+  it, held on the bus so a gateway failover keeps a pending confirm. The gateway is its only
+  reader and writer by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_PROPOSALS` and
+  no consumer verb: an entry is read by its key. A 1-hour max age (`--ttl=1h`) clears an entry
+  after that, a 64KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE and
+  INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 
@@ -827,7 +838,10 @@ Layout:
 - **The web read surface (amended 8/31; rewritten the same day after review).** One
   `web` user for the read-only web UI, one of the two bus credentials published to a
   browser by design (the other is `console`, below). Subscribe on `a2a.>` (less `a2a.cap.>`,
-  so it cannot join the verifier's queue group) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
+  so it cannot join the verifier's queue group; **amended 12/11:** with the memory curator
+  on, less `a2a.memory.project` too, since a project query crossing into APP reaches every
+  APP subscriber on that subject; `console` and `console-mcp` share the list, though CONSOLE
+  never receives the query) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
   `CONSUMER.CREATE`, `CONSUMER.INFO`, `CONSUMER.MSG.NEXT` **enumerated per stream** over
   the four message streams - plus its own inbox. It rides a websocket listener on 9222
   ~~rendered plain (`no_tls: true`)~~ **amended 10/21 (#3651):** on TLS (see "Transport

@@ -65,10 +65,10 @@ func TestEveryPrincipalMaySubscribeToItsOwnInbox(t *testing.T) {
 		}
 		want := "_INBOX." + id.user + ".>"
 		if id.user == a2aSessionRevocationsUser {
-			// Publishes nothing (its allow is held off by a deny of `>`)
-			// and so waits on no reply: its one subscription is the
-			// turn-end subject, pinned in
-			// TestTheSessionRevocationsPrincipalSubscribesToTurnEndsAlone.
+			// Waits on no reply in its inbox: it publishes only the
+			// schedule asks, answered in the schedule reply namespace, and
+			// subscribes to the turn-end subject and that namespace,
+			// pinned in TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone.
 			continue
 		}
 		if !slices.Contains(id.subscribe, want) {

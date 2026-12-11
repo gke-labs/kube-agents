@@ -427,7 +427,9 @@ type Claims struct {
 	// entry in its profile's spec.scripts. Only at ChildScriptTier, and never
 	// beside a Trigger or Interactive. Mint omits it when empty, so a
 	// credential without it is the same bytes as before, and Verify refuses
-	// it present and empty. Readers came first: nothing mints it yet.
+	// it present and empty. The dispatcher mints it on a script child's
+	// credential, from the script the gateway wrote to the child's authority
+	// block, once the verifier has checked it.
 	ChildScript string
 	// RepoRead marks a repository-read credential (RepoReadOnly): an
 	// AudienceCredentialProxy credential with no Target that the broker

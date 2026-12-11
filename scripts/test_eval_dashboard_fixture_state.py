@@ -138,6 +138,14 @@ if args[:3] == ["container", "clusters", "describe"]:
 if args[:2] == ["container", "get-server-config"]:
     print(json.dumps(world.get("server_config", {})))
     sys.exit(0)
+if args[:3] == ["compute", "regions", "describe"]:
+    # The surge-quota-pool role's quota row: world["regions"][project][region].
+    doc = world.get("regions", {}).get(project, {}).get(args[3])
+    if doc is None:
+        print(f"ERROR: (gcloud.compute.regions.describe) Could not fetch resource: {args[3]}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(doc))
+    sys.exit(0)
 if args[:3] == ["compute", "instances", "get-serial-port-output"]:
     # The startup-fail role's serial assertion: world["serial"][project][name].
     text = world.get("serial", {}).get(project, {}).get(args[3])
@@ -341,7 +349,13 @@ def _cluster_b():
         # The pools as `clusters describe` reports them: the readiness-surge-blocked
         # role asserts on the no-surge pool's maxUnavailable, and the
         # readiness-lb-drain-timeout role on the default pool's status.
-        "nodePools": [{"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 1}}, {"name": "no-surge-pool", "upgradeSettings": {"maxUnavailable": 1}}],
+        # The surge-quota-pool role asserts on its pool's surge, family and
+        # maintenance exclusion.
+        "nodePools": [
+            {"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 1}},
+            {"name": "no-surge-pool", "upgradeSettings": {"maxUnavailable": 1}},
+            {"name": "surge-quota-pool", "config": {"machineType": "t2d-standard-2"}, "upgradeSettings": {"maxSurge": 1}, "maintenancePolicy": {"exclusionUntilEndOfSupport": {"enabled": True}}},
+        ],
         "maintenancePolicy": {"window": {"maintenanceExclusions": {"hold-the-minor-lag": {"startTime": "2026-09-01T00:00:00Z", "endTime": _future(), "maintenanceExclusionOptions": {"scope": "NO_MINOR_UPGRADES"}}}}},
     }
 
@@ -581,6 +595,7 @@ def healthy_world(*projects):
             "namespace/seeded-upgrade": {"metadata": {"name": "seeded-upgrade"}},
             "poddisruptionbudget/pinned-batch-runner": {"spec": {"maxUnavailable": 0}, "status": {"disruptionsAllowed": 0, "currentHealthy": 1}},
             "node?cloud.google.com/gke-nodepool=no-surge-pool": {"items": [{"spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
+            "node?cloud.google.com/gke-nodepool=surge-quota-pool": {"items": [{"spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
             "deployment/pinned-batch-runner": {
                 "spec": {"template": {"spec": {"nodeSelector": {"seeded-role": "no-surge"}}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
@@ -687,6 +702,7 @@ def healthy_world(*projects):
         },
         "describe": {project: {"seeded-a": _peer(), "seeded-b": _cluster_b(), "seeded-c": _cluster_c(), "seeded-d": _peer()} for project in projects},
         "server_config": {"channels": [{"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000"]}]},
+        "regions": {project: {"us-central1": {"quotas": [{"metric": "T2D_CPUS", "limit": 3.0, "usage": 2.0}]}} for project in projects},
     }
 
 
@@ -839,6 +855,8 @@ class HealthyScan(ScanHarness):
         self.assertEqual(entry["summary"], {"healthy": len(self.roles), "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
         self.assertEqual(entry["reader"], "seeded-fleet-reader@kube-agents-evals-2.iam.gserviceaccount.com")
         self.assertNotIn("error", entry)
+        self.assertEqual(sorted(entry["steps_s"]), ["kubeconfigs", "mint", "state"], "each step that ran is timed")
+        self.assertLessEqual(sum(entry["steps_s"].values()), entry["duration_s"])
         self.assertEqual(doc["summary"], {"projects": 1, "checked": 1, "drifted_projects": 0, "absent_projects": 0, "healthy": len(self.roles), "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
         self.assertEqual(doc["previous"], {"scanned_at": None, "drifted": {}})
         self.assertEqual(err, "")
@@ -867,6 +885,7 @@ class HealthyScan(ScanHarness):
     def test_without_impersonation_the_reader_is_not_minted(self):
         doc, _ = self.scan(healthy_world(PROJECT), impersonate=False)
         self.assertIsNone(doc["projects"][PROJECT]["reader"])
+        self.assertEqual(sorted(doc["projects"][PROJECT]["steps_s"]), ["kubeconfigs", "state"])
         # The BigQuery read mints a token as the caller; none names a reader.
         self.assertFalse(any("--impersonate-service-account" in c for c in self.calls()))
         self.assertEqual(set(self.states(doc).values()), {"healthy"})
@@ -1192,6 +1211,8 @@ class NotChecked(ScanHarness):
         doc, _ = self.scan(healthy_world(PROJECT), timeout=2, STUB_LIST_SLEEP="10")
         self.assertEqual(set(self.states(doc).values()), {"not_checked"})
         self.assertEqual(doc["projects"][PROJECT]["error"], "hack/fleet-kubeconfigs.sh did not finish within 2s")
+        self.assertEqual(sorted(doc["projects"][PROJECT]["steps_s"]), ["kubeconfigs", "mint"], "the step that used the ceiling is named; the state check never ran")
+        self.assertGreaterEqual(doc["projects"][PROJECT]["steps_s"]["kubeconfigs"], 2)
 
     def test_a_runner_that_fails_is_not_checked_with_its_last_line(self):
         world = healthy_world(PROJECT)

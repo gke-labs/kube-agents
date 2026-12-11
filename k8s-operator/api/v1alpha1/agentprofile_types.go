@@ -211,10 +211,12 @@ type AgentProfileSpec struct {
 
 	// ScriptsOnly, set, makes the profile run script-run tasks alone
 	// (#5622): the gateway refuses any other submission to it, a chat turn,
-	// a delegation or a schedule run with a prompt, and the dispatcher
-	// refuses one that reaches it anyway. It is an opt-in, never inferred
-	// from spec.scripts, so a profile with no scripts listed yet can still
-	// refuse model turns. Absent or false, the profile takes both.
+	// a model child or a schedule run with a prompt, and the dispatcher
+	// refuses one that reaches it anyway. A scheduled script run's child
+	// for a script spec.scripts lists is the one child it takes, and only
+	// while allowedTiers lists both unattended and read. It is an opt-in,
+	// never inferred from spec.scripts, so a profile with no scripts listed
+	// yet can still refuse model turns. Absent or false, the profile takes both.
 	// +optional
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 
@@ -548,6 +550,18 @@ type AgentProfileStatus struct {
 // index rather than iterating: all() or exists() over the list, through the
 // optional oldSelf, is estimated far over the CEL cost budget even at 4.
 // +kubebuilder:validation:XValidation:rule="(!has(self.spec.allowedTiers) ? self.metadata.name.size() <= 50 : (self.metadata.name.size() + self.spec.allowedTiers[0].size() <= 54 && (size(self.spec.allowedTiers) < 2 || self.metadata.name.size() + self.spec.allowedTiers[1].size() <= 54) && (size(self.spec.allowedTiers) < 3 || self.metadata.name.size() + self.spec.allowedTiers[2].size() <= 54) && (size(self.spec.allowedTiers) < 4 || self.metadata.name.size() + self.spec.allowedTiers[3].size() <= 54))) || (oldSelf.hasValue() && !(!has(oldSelf.value().spec.allowedTiers) ? oldSelf.value().metadata.name.size() <= 50 : (oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[0].size() <= 54 && (size(oldSelf.value().spec.allowedTiers) < 2 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[1].size() <= 54) && (size(oldSelf.value().spec.allowedTiers) < 3 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[2].size() <= 54) && (size(oldSelf.value().spec.allowedTiers) < 4 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[3].size() <= 54))))",optionalOldSelf=true,message="AgentProfile name is too long for its tiers: each tier's bus identity is profile-<name>-<tier>, which must fit one 63-character label, so the name plus its longest allowed tier is at most 54 characters (50 with read alone, 44 with a 10-character tier such as unattended)"
+// The chart's helper profiles, helpers and helpers-cluster, take the
+// unattended tier only with spec.scriptsOnly set: a scheduled run may hand
+// them a script, never a prompt (a script child only while allowedTiers also
+// lists read). scriptsOnly is no chart value on
+// either, so the rule holds a hand-applied or hand-edited profile, and the
+// chart itself against a regression. The rule ratchets like the name bound,
+// so a helpers profile an earlier chart created with unattended and no
+// scriptsOnly keeps taking writes (status and finalizer removal included)
+// until the chart's next apply sets scriptsOnly on it. Like the name bound it
+// reads allowedTiers' four items by index: membership over the list, through
+// the optional oldSelf, is estimated far over the CEL cost budget.
+// +kubebuilder:validation:XValidation:rule="((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster') || !has(self.spec.allowedTiers) || !(self.spec.allowedTiers[0] == 'unattended' || (size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[1] == 'unattended') || (size(self.spec.allowedTiers) >= 3 && self.spec.allowedTiers[2] == 'unattended') || (size(self.spec.allowedTiers) >= 4 && self.spec.allowedTiers[3] == 'unattended')) || (has(self.spec.scriptsOnly) && self.spec.scriptsOnly)) || (oldSelf.hasValue() && !((oldSelf.value().metadata.name != 'helpers' && oldSelf.value().metadata.name != 'helpers-cluster') || !has(oldSelf.value().spec.allowedTiers) || !(oldSelf.value().spec.allowedTiers[0] == 'unattended' || (size(oldSelf.value().spec.allowedTiers) >= 2 && oldSelf.value().spec.allowedTiers[1] == 'unattended') || (size(oldSelf.value().spec.allowedTiers) >= 3 && oldSelf.value().spec.allowedTiers[2] == 'unattended') || (size(oldSelf.value().spec.allowedTiers) >= 4 && oldSelf.value().spec.allowedTiers[3] == 'unattended')) || (has(oldSelf.value().spec.scriptsOnly) && oldSelf.value().spec.scriptsOnly)))",optionalOldSelf=true,message="AgentProfile helpers or helpers-cluster may list the unattended tier only with spec.scriptsOnly set: a scheduled run may hand it a script, never a prompt"
 
 // AgentProfile is the Schema for the agentprofiles API.
 type AgentProfile struct {

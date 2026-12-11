@@ -263,6 +263,7 @@ _UV_SETTINGS = (
     f'uv_settings="$({_UV_INSTALL} --show-settings --no-cache'
     " --python /opt/hermes/.venv/bin/python --directory /mnt"
     " --override /tmp/python-security-overrides.txt"
+    " --excludes /tmp/python-excluded-packages.txt"
     " $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered"
     ' /tmp/python-security-overrides.txt) ddgs)" && '
 )

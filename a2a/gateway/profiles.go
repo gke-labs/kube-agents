@@ -79,11 +79,15 @@ const (
 	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
 	noticeBelowScheduleSession = "a turn in a chain a schedule started doesn't delegate"
 	// noticeScriptChildParent refuses a script child (#8282) asked for by a
-	// task that isn't a script run.
-	noticeScriptChildParent = "only a scheduled script run can hand a script to another agent"
+	// task that isn't a script run, and says what works instead (chat_ux.md,
+	// "A failure is one plain line").
+	noticeScriptChildParent = "only a scheduled script run can hand a script to another agent; ask for the work in words instead"
 	// noticeUnknownScript refuses a script child whose script the child
 	// profile's card doesn't name.
 	noticeUnknownScript = "%s has no script %s"
+	// noticeScriptNeedsCluster refuses a script child whose target names no
+	// cluster: the dispatcher runs a child script only for one.
+	noticeScriptNeedsCluster = "%s runs a script only on a cluster; name one, or hand the script to an agent whose card lists it and takes a cluster"
 	// noticeWakeNotGranted refuses a delegation from a wake the gateway
 	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
 	// so one arriving anyway is refused.

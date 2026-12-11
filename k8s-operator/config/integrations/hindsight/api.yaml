@@ -217,9 +217,20 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 60
+          # Liveness reads /metrics, which the API serves in-process without
+          # the database, not /health, which fails while hindsight-postgresql
+          # is unavailable (#8439). A database move then takes the API out of
+          # rotation through readiness, which still reads /health, instead of
+          # restarting it: on GKE Autopilot the autoscaler moves the one
+          # postgres pod during scale-down, and each move had restarted the
+          # API. Measured on a dev install with postgres scaled to zero for 3
+          # minutes: /metrics answered 200 throughout, readiness took the pod
+          # out, and it came back about 25s after postgres did, with no restart.
+          # An HTTP path rather than a bare TCP check, so a process that still
+          # accepts connections but no longer answers is restarted.
           livenessProbe:
             httpGet:
-              path: /health
+              path: /metrics
               port: 8888
             periodSeconds: 10
             timeoutSeconds: 5

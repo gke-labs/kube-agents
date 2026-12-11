@@ -521,7 +521,7 @@ func TestAMissingBucketIsConfirmedOnThreePollsThenTheJobRunsAgain(t *testing.T) 
 	}
 }
 
-// An upgrade onto the release that adds SCHEDULE_PROPOSALS (I-453): the bus
+// An upgrade onto the release that adds SCHEDULE_PROPOSALS: the bus
 // the older provision Job made has every stream but the new bucket, so the
 // walk's gate (BusStreamsPresent) reads it missing, the Job runs again and
 // creates it, and the condition goes True counting it.
