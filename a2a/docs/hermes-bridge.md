@@ -932,7 +932,8 @@ a status message is the bridge's own text. There are two passes:
      `kubectl describe secret`, a phrase after a label), nor what the auth-scheme, password-file
      and YAML-block rules catch on one line, so an image digest is not. A credential after an auth
      scheme word wrapped past its line is tracked joined when it is token-shaped, and so is each
-     prefixed token in it.
+     prefixed token in it. A run of JWTs joined end to end is tracked whole, and so is each JWT in
+     it.
 
    A value under 8 bytes is not tracked. Each pool has a fixed reserve: Secret data 384 entries
    and 768 KiB, shape-caught values 128 entries and 256 KiB. Each tool result has an allowance in
