@@ -22,7 +22,8 @@ def tearDownModule():
     shutil.rmtree(TEMP_DIR, ignore_errors=True)
 
 
-def line(request_id, ts, messages, served, tokens=100, build="b1", miss=None, served_from=None, mode="replay"):
+def line(request_id, ts, messages, served, tokens=100, build="b1", miss=None, served_from=None, mode="replay",
+         eval_run=None):
     entry = {
         "event": "replay_shadow_request", "mode": mode, "request_id": request_id, "ts": ts,
         "job": {"kind": "nightly", "project": "p", "build": build},
@@ -35,6 +36,8 @@ def line(request_id, ts, messages, served, tokens=100, build="b1", miss=None, se
         entry["miss"] = miss
     if served_from is not None:
         entry["served_from"] = {"build": served_from}
+    if eval_run is not None:
+        entry["eval_run"] = eval_run
     return entry
 
 
@@ -140,15 +143,33 @@ class SummaryTest(unittest.TestCase):
 
     def test_an_untagged_line_inside_a_listed_conversation_is_its_first_miss(self):
         not_served = {"role": "case_not_served"}
-        mixed = [
-            line("m1", 20, ["sm", "um"], True, served_from="rec-1"),
-            line("m2", 21, ["sm", "um", "am", "tm"], False, miss=not_served),
-            line("m3", 22, ["sm", "um", "am", "tm", "am2", "tm2"], False, miss=MISS_TOOL),
-        ]
-        report = analyze_replay.summarize(analyze_replay.load([write(entries() + mixed)]))
-        self.assertEqual((report["case_not_served_requests"], report["conversations"]), (0, 4))
-        m = next(c for c in report["per_conversation"] if c["first_request_id"] == "m1")
-        self.assertEqual((m["first_miss_index"], m["first_miss_role"], m["tokens_lost"]), (1, "case_not_served", 200))
+        for tag in (None, "not-a-tag"):
+            with self.subTest(tag=tag):
+                mixed = [
+                    line("m1", 20, ["sm", "um"], True, served_from="rec-1"),
+                    line("m2", 21, ["sm", "um", "am", "tm"], False, miss=not_served, eval_run=tag),
+                    line("m3", 22, ["sm", "um", "am", "tm", "am2", "tm2"], False, miss=MISS_TOOL),
+                ]
+                report = analyze_replay.summarize(analyze_replay.load([write(entries() + mixed)]))
+                self.assertEqual((report["case_not_served_requests"], report["conversations"]), (0, 4))
+                m = next(c for c in report["per_conversation"] if c["first_request_id"] == "m1")
+                self.assertEqual((m["first_miss_index"], m["first_miss_role"], m["tokens_lost"]),
+                                 (1, "case_not_served", 200))
+
+    def test_a_tagged_unlisted_worker_never_takes_a_listed_workers_continuation(self):
+        # Same build, identical openings: grouped together, B2 would take A1's
+        # conversation and A2 B1's, leaving both mixed and in the rates.
+        not_served = {"role": "case_not_served"}
+        report = analyze_replay.summarize(analyze_replay.load([write([
+            line("a1", 1, ["s", "u"], True, eval_run="r1/listed/1"),
+            line("b1", 1.1, ["s", "u"], False, miss=not_served, eval_run="r1/unlisted/1"),
+            line("b2", 2, ["s", "u", "ab", "tb"], False, miss=not_served, eval_run="r1/unlisted/1"),
+            line("a2", 2.1, ["s", "u", "aa", "ta"], True, eval_run="r1/listed/1"),
+        ])]))
+        self.assertEqual((report["requests"], report["conversations"]), (2, 1))
+        self.assertEqual(report["served_token_percent"], 100.0)
+        self.assertEqual(report["case_not_served_requests"], 2)
+        self.assertNotIn("case_not_served", report["first_miss_tokens_lost_by_role"])
 
     def test_the_text_report_names_what_serve_cases_left_out(self):
         unlisted = [line("x1", 10, ["sx", "ux"], False, tokens=400, miss={"role": "case_not_served"})]

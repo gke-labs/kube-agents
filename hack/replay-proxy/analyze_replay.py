@@ -23,11 +23,13 @@ Reported:
 - lost requests: replay lines whose analysis was dropped or failed, so they
   carry no hashes and join no conversation. They are counted, served or not;
   a conversation that lost a request not served may show its first miss late.
-- not served by case: a conversation whose every line REPLAY_SERVE_CASES sent
-  live (miss role `case_not_served`, an unlisted case) went live by design, so
-  it is counted apart and left out of every rate and first-miss table above. A
-  conversation that mixes listed and unlisted lines (a listed case's request
-  that went out untagged) stays in, and that line can be its first miss.
+- not served by case: a line REPLAY_SERVE_CASES sent live (miss role
+  `case_not_served`) whose `eval_run` tag is well formed names an unlisted
+  case, so it is counted apart before grouping and left out of every rate and
+  first-miss table above. An untagged or malformed one (a listed case's
+  request that went out untagged, perhaps) is grouped: a conversation made
+  only of such lines is counted apart too, and in one with listed lines it
+  stays in and can be the first miss.
 - undated requests: replay lines whose `ts` is missing or not a finite number
   (`dated`). Conversations are grouped in `ts` order, so these join none and
   are counted apart, in no rate above.
@@ -47,6 +49,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import replay_cache
 import schema as F
+from run_attribution import EVAL_RUN_RE
 
 DEFAULT_TOP = 20
 PERCENT = 100.0
@@ -82,6 +85,8 @@ class Line:
     lost: bool = False
     # Whether the request holds an assistant message: a conversation already under way.
     continues: bool = False
+    # The proxy's `eval_run` tag (`<run>/<case>/<rep>`); empty when untagged.
+    eval_run: str = ""
 
     @classmethod
     def from_entry(cls, entry: Dict[str, Any]) -> "Line":
@@ -107,6 +112,7 @@ class Line:
             served_alternate=str(entry.get(F.SERVED_ALTERNATE) or ""),
             lost=not entry.get(F.FINGERPRINT),
             continues=ASSISTANT_ROLE in (entry.get(F.ROLES) or []),
+            eval_run=str(entry.get(F.EVAL_RUN) or ""),
         )
 
 
@@ -243,18 +249,28 @@ def outside_serve_cases(line: Line) -> bool:
     return line.miss.get(F.MISS_ROLE) == F.MISS_ROLE_CASE_NOT_SERVED
 
 
+def unlisted_case(line: Line) -> bool:
+    """Whether REPLAY_SERVE_CASES sent `line` live under a well-formed tag: an unlisted case's request."""
+    return outside_serve_cases(line) and EVAL_RUN_RE.fullmatch(line.eval_run) is not None
+
+
 def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top: int = DEFAULT_TOP,
               undated: int = 0) -> Dict[str, Any]:
     """The report over `lines`; `undated` is load_counted's count of lines it left out."""
     lost_lines = [line for line in lines if line.lost]
-    # A conversation every line of which REPLAY_SERVE_CASES sent live (an
-    # unlisted case) is counted apart. One that mixes listed and unlisted lines
-    # (a listed case's request that went out untagged) stays, and its
-    # case_not_served line can be its first miss.
-    unlisted, convs = [], []
-    for conv in conversations([line for line in lines if not line.lost]):
-        (unlisted if all(outside_serve_cases(line) for line in conv.lines) else convs).append(conv)
-    not_served_by_case = [line for conv in unlisted for line in conv.lines]
+    # A well-tagged case_not_served line is an unlisted case's, counted apart
+    # before grouping: parallel workers of two cases in one build open alike
+    # and could otherwise swap continuations. An untagged or malformed one is
+    # grouped; a conversation made only of those is counted apart, and in one
+    # with listed lines it can be the first miss.
+    kept = [line for line in lines if not line.lost]
+    not_served_by_case = [line for line in kept if unlisted_case(line)]
+    convs = []
+    for conv in conversations([line for line in kept if not unlisted_case(line)]):
+        if all(outside_serve_cases(line) for line in conv.lines):
+            not_served_by_case += conv.lines
+        else:
+            convs.append(conv)
     lines = [line for conv in convs for line in conv.lines]
     total = sum(line.prompt_tokens for line in lines)
     served = sum(line.prompt_tokens for line in lines if line.served)
