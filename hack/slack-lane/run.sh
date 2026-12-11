@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The Slack lane: run hack/slack-lane/cases.txt through real Slack, advisory.
+# The Slack lane: run hack/slack-lane/cases.txt through real Slack.
 #
 # Each case runs once with AGENT_TRANSPORT=slack: a test user mentions the
 # install's bot in a CI channel and bench/kube_agents_bench/slack_transport.py
@@ -9,8 +9,13 @@
 # marker since the case's start, which the runner exports per case as
 # BENCH_SLACK_CASE_START. A
 # "then:" line adds a second turn in the same thread (BENCH_SLACK_THEN), timed
-# as slack_then_* and not graded. The
-# lane gates nothing and always exits 0; a case's result and timing land under
+# as slack_then_* and not graded. The script itself always exits 0 so Prow
+# records every case; scripts/release/check_slack_canary_gate.py reads
+# summary.jsonl to gate staging promotion on the last 3 UTC nights, so adding a
+# case or a "then:" reply to hack/slack-lane/cases.txt blocks staging promotion
+# until 3 new nightlies have run the updated list. A case's result,
+# verification verdict (passed, verification_status, failed_checks, error via
+# hack/slack-lane/grade.py in summary.jsonl) and timing land under
 # ${SLACK_LANE_ARTIFACTS}, with the run's Slack overhead (delivery lag, a
 # post's time, the first ack's quantiles: what the gateway's metrics gained
 # between a scrape before the cases and one after) in slack-overhead.json
@@ -149,8 +154,11 @@ main() {
       BENCH_SLACK_USER_TOKEN="${token}" BENCH_SLACK_CHANNEL_ID="${channel}" BENCH_SLACK_BOT_USER_ID="${bot}" \
       KUBE_AGENTS_TIMING_FILE="${dir}/${TIMING_FILE_NAME}" BENCH_SLACK_TIMING_FILE="${timing}" \
       uv run devops-bench "./tasks/${case_id}" --agent-type kubeagents >"${log}" 2>&1) || rc=$?
-    printf '{"case": "%s", "exit": %d, "timing": %s}\n' "${case_id}" "${rc}" "$(cat "${timing}" 2>/dev/null || echo null)" >>"${summary}"
-    echo "slack lane: ${case_id} exit=${rc} timing=$(cat "${timing}" 2>/dev/null || echo none)"
+    local row
+    row="$(python3 "${SCRIPT_DIR}/grade.py" --case "${case_id}" --exit "${rc}" --log "${log}" --timing "${timing}" --base-dir "${BENCH_DIR}")" || \
+      row="$(printf '{"case": "%s", "exit": %d, "passed": false, "verification_status": null, "failed_checks": [], "error": "grade.py failed", "timing": null}' "${case_id}" "${rc}")"
+    printf '%s\n' "${row}" >>"${summary}"
+    echo "slack lane: ${case_id} ${row}"
   done <"${CASES_FILE}"
   scrape_gateway "${after}"
   record_overhead "${before}" "${after}" "${SLACK_LANE_ARTIFACTS}/${OVERHEAD_FILE_NAME}"

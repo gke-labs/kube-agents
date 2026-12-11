@@ -74,8 +74,7 @@ func turnDelegateServer(tmpl *persona.MCPServer, delegate bool, socket string, o
 	delete(s.Env, EnvScopeClusters)
 	if raw, ok := delegateTargetsJSON(origin); ok {
 		s.Env[EnvDelegateTargets] = raw
-		// A scopeClusters part goes beside the targets, as it does on
-		// Claude Code's delegate server (withDelegateTargetsFor).
+		// A scopeClusters part goes beside the targets.
 		if scope, ok := delegateScopeJSON(origin); ok {
 			s.Env[EnvScopeClusters] = scope
 		}

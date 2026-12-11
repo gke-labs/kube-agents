@@ -53,7 +53,8 @@ After this change, through the A2A gateway:
   without that gateway, so one case grades both.
 - **The session route.** A conversation on `/session` is answered by the session persona.
   The gateway's bare `/feedback` answer is the same on every route; `/feedback <text>` there
-  is an ordinary turn.
+  is an ordinary turn, which the session persona composes and confirms the same way and files
+  by delegating to `platform` (#8879).
 - **A switch on the `PlatformAgent`.** Decided 2026-10-19: no field marks an install as unable
   to post. The worker tries, and the skill's failure path is the fallback.
 - **Filing to GitHub directly.** The form needs no credential and works when the install's
@@ -268,7 +269,7 @@ ahead of `/session`, status, stop and steer, and changes nothing about the recor
 state. `a2a/lib/feedbacksummary/summary.go`, which the built-in web console serves the same block from, renders the install's usage and feedback summary
 deterministically, with the environment, usage, performance and feedback sections `scripts/feedback-summary.sh`
 prints from a workstation (epic #3426's share surface; the script alone adds the cluster scale
-counts, LiteLLM's live figures and recent task rows): environment (tag, mode, model from
+counts, the active schedule count, LiteLLM's live figures and recent task rows): environment (tag, mode, model from
 `status.inference` or `unavailable`, its reasoning effort or `unset`, Kubernetes version, install
 age, readiness, active interfaces), the `status.usage` counters, the credential broker's top five tool and subcommand
 pairs from `status.usage.topTools` (the operator's reading of the broker's counter,
@@ -276,9 +277,15 @@ pairs from `status.usage.topTools` (the operator's reading of the broker's count
 metrics directly when it can and falls back to the same status list), a roll-up of the
 gateway's own task records, the token and spend totals since install (`status.usage.inputTokensTotal`,
 `outputTokensTotal` and `spendMicrosUSDTotal`, the last in micro-dollars printed as USD), and
-the feedback template. That roll-up is labelled `chat turns`, not `tasks`:
+the feedback template. That roll-up is labelled `gateway tasks`, not `tasks`:
 the script's `tasks` line counts kanban cards, and two pastes from one install must not
-disagree under one label. The roll-up splits by what a `TaskRef` holds: the
+disagree under one label. The gateway's records hold a schedule's and an event trigger's runs
+beside the conversations' tasks, so the roll-up also splits by trigger, on a `by trigger:` line
+in the script's closed vocabulary: a record whose key starts
+`trigger:schedule/` is a schedule's (`cron`), any other `trigger:` record is an event
+trigger's run (`event`), and every other record is a conversation's (`chat`); the gateway's
+records never need `unknown`. Like the origin line it carries only fixed words and digits and
+is removed before the audit. The roll-up splits by what a `TaskRef` holds: the
 record's `ActiveTask` names the running task, `Canceled` marks a published cancel, and the
 rest ended (the ordinary relay path writes no end marker; `TerminalObserved` is the heal
 path's dedupe flag, not an outcome), so its buckets are `ended`, `cancelled`, `active` where
@@ -299,7 +306,7 @@ settled, like the bare form, sends it from a `usage summary` button in the chat 
 a `copy` button on any gateway notice that holds a fenced block, so the block reaches the
 clipboard in one click (the third surface #3428 asks for). The built-in web console
 (`a2a/cmd/web-console`) is a fourth: its `/feedback summary` prints the block from its own
-read of the resource, with the `chat turns` line `unavailable` over the default fourteen days,
+read of the resource, with the `gateway tasks` line `unavailable` over the default fourteen days,
 since it cannot read the gateway's session records. No model is in the loop, so the eval
 loop does not apply.
 

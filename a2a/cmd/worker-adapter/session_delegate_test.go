@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
@@ -47,5 +48,33 @@ func TestSessionDelegateServerAndPromptComeTogether(t *testing.T) {
 	})
 	if cfg.DelegateMCP != nil || cfg.DelegateInstructions != nil {
 		t.Errorf("a profile worker kept the session's delegate: %+v %q", cfg.DelegateMCP, cfg.DelegateInstructions)
+	}
+
+	t.Setenv(lib.EnvProfileDelegates, "true")
+	t.Setenv(lib.EnvDelegateTool, "")
+	// A delegating profile (its socket kept) on core-agent gets the same
+	// per-turn delegate server a session does, at its own socket, and no
+	// session-worded prompt. On any other harness its persona render carries
+	// the tool, so it gets no server here.
+	for name, c := range map[string]struct {
+		d      workeradapter.Driver
+		server bool
+	}{"core-agent": {ca, true}, "agy": {agy, false}} {
+		got := profileModeConfig(workeradapter.Config{
+			Driver:               c.d,
+			DelegateSocket:       "/run/profile-d.sock",
+			DelegateMCP:          s,
+			DelegateInstructions: []string{delegatePrompt},
+		})
+		if got.DelegateInstructions != nil {
+			t.Errorf("%s: a profile turn got the session's delegate prompt %q", name, got.DelegateInstructions)
+		}
+		if (got.DelegateMCP != nil) != c.server {
+			t.Fatalf("%s: delegate server = %+v, want one: %v", name, got.DelegateMCP, c.server)
+		}
+		if c.server && (got.DelegateMCP.Name != persona.ReservedServer || got.DelegateMCP.Env[workeradapter.EnvDelegateSocket] != "/run/profile-d.sock" ||
+			!slices.Equal(got.DelegateMCP.Tools, []string{workeradapter.DelegateToolName})) {
+			t.Errorf("%s: delegate server = %+v, want the reserved server at the profile's socket with the one delegate tool", name, got.DelegateMCP)
+		}
 	}
 }

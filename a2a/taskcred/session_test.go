@@ -194,9 +194,14 @@ func buildSessionFixtures(t *testing.T) sessionFixtureFile {
 		sign(sessionKP, target, requester+`,"interactive":true,"permits":["vcs:proposal-create"]`), false, false)
 	add("claims-only with a scheduled run, signed by the session key",
 		sign(sessionKP, target, requester+`,"interactive":true,"scheduled_run":{"origin":"user","schedule":"ns/daily"}`), false, false)
+	add("claims-only with a report run, signed by the session key",
+		sign(sessionKP, target, requester+`,"interactive":true,"report_run":{"task":"task-1","stream":"a"}`), false, false)
 	add("a report credential, signed by the session key",
 		sign(sessionKP, target, `,"trigger":{"name":"schedule/a","origin":"builtin","stream":"a"}`, `"tier":"read"`, `"tier":"unattended"`), false, false)
 	add("a requester without interactive and no target, signed by the session key", sign(sessionKP, target, requester), false, false)
+	add("a repository-read credential, signed by the session key", sign(sessionKP, target, `,"repo_read":true`), false, false)
+	add("claims-only claiming repo_read, signed by the session key",
+		sign(sessionKP, target, requester+`,"interactive":true,"repo_read":true`), false, false)
 	add("claims-only on the nats audience, signed by the session key",
 		sign(sessionKP, append(claimsOnly, `"aud":"credential-proxy"`, `"aud":"nats"`)...), false, false)
 	// A null target, trigger or scheduled run: Verify reads each as absent,

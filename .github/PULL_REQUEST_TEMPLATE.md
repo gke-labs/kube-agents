@@ -53,7 +53,10 @@ for the mechanics.
 ## Testing
 
 <!-- Automated checks: unit tests, builds, `make docs-check`, `prettier --check`.
-A new or changed test: the line `scripts/dev/repeat_under_load.sh` printed, one per test command. -->
+A new or changed test: the line `scripts/dev/repeat_under_load.sh` printed, one per test command.
+A version this PR introduces (dependency, tool, image, GitHub Action): what `make new-pins LATEST=1`
+printed, with the reason beside a `behind`, `ahead` or `not checked` line; `current`, `cooldown` and
+`floor` need none (.agents/rules/dependency_pins.md). -->
 
 -
 
@@ -107,7 +110,7 @@ for the mechanics.
 
 <!--
 Required when this PR changes what a user sees: a chat reply or card in Slack or Google Chat,
-the docs site's rendering, the web console or the A2A console, or an installer prompt. Paste at least one
+the docs site's rendering, the web console, or an installer prompt. Paste at least one
 screenshot of the new UX, and a before shot beside it when the PR changes output that exists
 today; `scripts/pr_evidence_screenshot.sh` publishes one and prints the Markdown, or drag the
 image into the editor. Otherwise write "[x]" in the box below.

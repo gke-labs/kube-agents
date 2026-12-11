@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import credential_proxy
+import instance_metadata
 import scope_exclude
 import task_confinement
 from credential_proxy import CredentialProxyHandler
@@ -52,6 +53,10 @@ NAMESPACE_CLAUSE = (
     'NOT (resource.type="k8s_container" AND '
     f'resource.labels.namespace_name=~"^({PROFILE_NAMESPACE}|{PLATFORM_NAMESPACE})$")'
 )
+# Every caller's logging read also leaves out Compute Engine audit entries
+# other than the kept methods (instance_metadata), after the exclusion clause
+# and before the namespace clause.
+COMPUTE = instance_metadata.COMPUTE_AUDIT_CLAUSE
 
 
 class MetadataScopeRouteTest(_RouteHarness):
@@ -103,7 +108,7 @@ class MetadataScopeRouteTest(_RouteHarness):
         self.assertEqual(200, status, body)
         (ran, _), = self.executor.calls
         self.assertEqual(
-            ["gcloud", "logging", "read", f'(\nresource.type="k8s_container"\n) AND {CLAUSE}', "--limit=5",
+            ["gcloud", "logging", "read", f'(\n(\nresource.type="k8s_container"\n) AND {CLAUSE}\n) AND {COMPUTE}', "--limit=5",
              f"--project={TARGET.project}"],
             ran,
         )
@@ -170,8 +175,9 @@ class ProfileMetadataScopeRouteTest(_RouteHarness):
         status, body = self.post({"argv": ["gcloud", "logging", "read", "severity>=ERROR"]})
         self.assertEqual(200, status, body)
         (ran, kwargs), = self.executor.calls
-        # The exclusion clause goes on first, then the namespace clause around it.
-        self.assertIn(f"(\n(\nseverity>=ERROR\n) AND {CLAUSE}\n) AND {NAMESPACE_CLAUSE}", ran)
+        # The exclusion clause goes on first, then the compute clause, then
+        # the namespace clause around them.
+        self.assertIn(f"(\n(\n(\nseverity>=ERROR\n) AND {CLAUSE}\n) AND {COMPUTE}\n) AND {NAMESPACE_CLAUSE}", ran)
         self.assertEqual(ran, kwargs["confined"].argv)
 
 
@@ -193,10 +199,10 @@ class ProfileLogReadRouteTest(_RouteHarness):
         if value is not None:
             os.environ[credential_proxy.PLATFORM_NAMESPACE_ENV] = value
 
-    def assert_withheld(self, argv):
+    def assert_withheld(self, argv, rule=task_confinement.RULE_PROFILE_LOG_READ):
         self.executor.calls.clear()
         status, body = self.post({"argv": argv})
-        self.assert_refused(status, body, task_confinement.RULE_PROFILE_LOG_READ)
+        self.assert_refused(status, body, rule)
         self.assertEqual([], self.executor.calls)
 
     def assert_runs(self, argv):
@@ -209,11 +215,11 @@ class ProfileLogReadRouteTest(_RouteHarness):
 
     def test_a_logging_read_runs_with_the_namespace_clause_on_its_filter(self):
         ran = self.assert_runs(["gcloud", "logging", "read", "severity>=ERROR"])
-        self.assertIn(f"(\nseverity>=ERROR\n) AND {NAMESPACE_CLAUSE}", ran)
+        self.assertIn(f"(\n(\nseverity>=ERROR\n) AND {COMPUTE}\n) AND {NAMESPACE_CLAUSE}", ran)
 
     def test_a_logging_read_with_no_filter_runs_with_the_clause_as_its_filter(self):
         ran = self.assert_runs(["gcloud", "logging", "read", "--limit=5"])
-        self.assertIn(NAMESPACE_CLAUSE, ran)
+        self.assertIn(f"(\n{COMPUTE}\n) AND {NAMESPACE_CLAUSE}", ran)
 
     def test_a_logging_read_the_clause_can_not_go_on_is_refused(self):
         for argv in (
@@ -223,13 +229,15 @@ class ProfileLogReadRouteTest(_RouteHarness):
             ["gcloud", "logging", "read", "--log-filter=severity>=ERROR"],
         ):
             with self.subTest(argv=argv):
+                # The compute clause, which every caller's read gets, is the
+                # first that can't go on; a profile task still gets its own rule.
                 self.assert_withheld(argv)
 
     def test_a_logging_read_with_a_help_flag_runs_with_the_clause(self):
         for flag in ("--help=false", "--help="):
             with self.subTest(flag=flag):
                 ran = self.assert_runs(["gcloud", "logging", "read", flag, "severity>=ERROR"])
-                self.assertIn(f"(\nseverity>=ERROR\n) AND {NAMESPACE_CLAUSE}", ran)
+                self.assertIn(f"(\n(\nseverity>=ERROR\n) AND {COMPUTE}\n) AND {NAMESPACE_CLAUSE}", ran)
 
     def test_a_release_track_this_rule_does_not_strip_is_refused_by_confinement(self):
         self.executor.calls.clear()
@@ -308,6 +316,43 @@ class ProfileLogReadRouteTest(_RouteHarness):
                 status, body = self.post({"argv": argv})
                 self.assertEqual(200, status, body)
 
+    def test_a_kubectl_logs_with_the_help_flag_given_two_times_is_read_by_its_last_value(self):
+        # kubectl takes the last value of a flag that is given more than once
+        # (#7794). A last value that is not true makes the call a log read.
+        for namespace in (PLATFORM_NAMESPACE, PROFILE_NAMESPACE):
+            for flags in (["--help", "--help=false"], ["-h", "--help=false"], ["--help=true", "--help=false"]):
+                with self.subTest(namespace=namespace, flags=flags):
+                    self.assert_withheld(["kubectl", "logs", "web-1", "-n", namespace, *flags])
+            for flags in (["--help=false", "--help"], ["--help=false", "-h"], ["--help=false", "--help=true"]):
+                with self.subTest(namespace=namespace, flags=flags):
+                    self.executor.calls.clear()
+                    status, body = self.post({"argv": ["kubectl", "logs", "web-1", "-n", namespace, *flags]})
+                    self.assertEqual(200, status, body)
+                    (_, kwargs), = self.executor.calls
+                    # A help read: it runs isolated, with no kubeconfig.
+                    self.assertTrue(kwargs["confined"].isolated)
+
+    def test_a_help_value_that_only_kubectl_reads_as_true_is_refused_in_those_namespaces(self):
+        # kubectl reads `--help=1` and `--help=True` as a help query. The check
+        # reads a bare flag and `=true` only (TRUE_VALUES), so it refuses the
+        # call in a withheld namespace: it errs to the strict side.
+        for namespace in (PLATFORM_NAMESPACE, PROFILE_NAMESPACE):
+            for value in ("1", "True"):
+                with self.subTest(namespace=namespace, value=value):
+                    self.assert_withheld(["kubectl", "logs", "web-1", "-n", namespace, f"--help={value}"])
+
+    def test_a_kubectl_logs_with_a_flag_the_broker_can_not_read_does_not_run_in_those_namespaces(self):
+        # A short flag with `=value` is a form that the broker's walks do not
+        # read. The route refuses the call before the log check, whatever the
+        # help flag beside it says, and nothing reaches the executor.
+        for namespace in (PLATFORM_NAMESPACE, PROFILE_NAMESPACE):
+            for flags in (["-h=false"], ["--help", "-h=false"]):
+                with self.subTest(namespace=namespace, flags=flags):
+                    self.executor.calls.clear()
+                    status, body = self.post({"argv": ["kubectl", "logs", "web-1", "-n", namespace, *flags]})
+                    self.assertEqual(403, status, body)
+                    self.assertEqual([], self.executor.calls)
+
     def test_each_log_read_is_refused_when_the_broker_can_not_name_the_platform_namespace(self):
         for value in (None, "", "   ", "Not_A_Namespace"):
             with self.subTest(platform_namespace=value):
@@ -329,9 +374,9 @@ class ProfileLogReadRouteTest(_RouteHarness):
         self.assert_withheld(["gcloud", "logging", "read", "severity>=ERROR"])
         self.assert_withheld(["kubectl", "logs", "web-1", "-n", "team-a"])
 
-    def test_the_shell_role_s_logging_read_runs_unchanged(self):
-        # The rule is the profile role's. (The shell role runs no kubectl
-        # through the broker.)
+    def test_the_shell_role_s_logging_read_gets_only_the_compute_clause(self):
+        # The namespace rule is the profile role's; the compute clause is
+        # every caller's. (The shell role runs no kubectl through the broker.)
         self.principal = credential_proxy.Principal(
             workload=SHELL_SA, uid="sa-uid", role=credential_proxy.CALLER_ROLE_SHELL, pod=POD, pod_uid=POD_UID,
         )
@@ -340,7 +385,7 @@ class ProfileLogReadRouteTest(_RouteHarness):
         status, body = self.post({"argv": argv}, token=None)
         self.assertEqual(200, status, body)
         (ran, _), = self.executor.calls
-        self.assertEqual(argv, ran)
+        self.assertEqual(["gcloud", "logging", "read", f"(\nseverity>=ERROR\n) AND {COMPUTE}", f"--project={TARGET.project}"], ran)
 
 
 class ListingRouteTest(_RouteHarness):

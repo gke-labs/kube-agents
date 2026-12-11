@@ -395,6 +395,41 @@ class KubectlRawPathTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertTrue(evaluate(argv).allowed, evaluate(argv).message)
 
+    def test_istio_serviceentries_page_on_v1_and_v1beta1_and_nothing_else_of_istio(self):
+        """§2.19 pages ServiceEntries on Istio's v1 and falls back to v1beta1;
+        the grant is those two list paths, read-only, and no other Istio kind."""
+        for argv in (
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/serviceentries?limit=500"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1beta1/serviceentries?limit=500&continue=eyJ2IjoxfQ"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, evaluate(argv).message)
+        for argv in (
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1alpha3/serviceentries"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/virtualservices"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/destinationrules"],
+            ["kubectl", "get", "--raw", "/apis/security.istio.io/v1/authorizationpolicies"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries/egress"],
+            ["kubectl", "get", "--raw", "/apis/networking.istio.io/v1/serviceentries?watch=true"],
+            ["kubectl", "describe", "--raw", "/apis/networking.istio.io/v1/serviceentries"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        for argv in (
+            ["kubectl", "delete", "--raw", "/apis/networking.istio.io/v1/serviceentries"],
+            ["kubectl", "create", "--raw", "/apis/networking.istio.io/v1/namespaces/team-a/serviceentries", "-f", "se.json"],
+            ["kubectl", "replace", "--raw", "/apis/networking.istio.io/v1beta1/namespaces/team-a/serviceentries/egress", "-f", "se.json"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+        self.assertEqual(
+            {"/apis/networking.istio.io/v1/serviceentries", "/apis/networking.istio.io/v1beta1/serviceentries"},
+            {path for path in command_policy.KUBECTL_RAW_COLLECTIONS if path.startswith("/apis/networking.istio.io/")},
+        )
+
     def test_secrets_are_never_a_raw_collection(self):
         for argv in (
             ["kubectl", "get", "--raw", "/api/v1/secrets?limit=1"],
@@ -960,6 +995,343 @@ class KubectlFileWriteFlagTest(unittest.TestCase):
         self.assertEqual("kubernetes.file-write-forbidden", decision.rule_id)
 
 
+class KubectlFlagNameSpellingTest(unittest.TestCase):
+    """kubectl reads `_` in a long flag's name as `-`, so the policy judges both spellings.
+
+    kubectl installs `WordSepNormalizeFunc` on every command's flag set, so
+    `--cache_dir=/x` is `--cache-dir=/x` to it (confirmed on v1.35.10 and
+    v1.36.7). A refused flag is refused in either spelling, and nothing the
+    argv as written is refused for is allowed by the other reading.
+    """
+
+    # Every multi-word flag the policy refuses by name, by the rule that
+    # refuses it. Written out, not read from the tables, so an entry dropped
+    # from a table is a red test.
+    REFUSED = {
+        "--as-group": "identity.caller-supplied-impersonation",
+        "--as-uid": "identity.caller-supplied-impersonation",
+        "--as-user-extra": "identity.caller-supplied-impersonation",
+        "--impersonate-service-account": "identity.caller-supplied-impersonation",
+        "--client-certificate": "kubernetes.identity-change-forbidden",
+        "--client-key": "kubernetes.identity-change-forbidden",
+        "--certificate-authority": "kubernetes.identity-change-forbidden",
+        "--tls-server-name": "kubernetes.identity-change-forbidden",
+        "--insecure-skip-tls-verify": "kubernetes.identity-change-forbidden",
+        "--profile-output": "kubernetes.file-write-forbidden",
+        "--cache-dir": "kubernetes.file-write-forbidden",
+        "--output-directory": "kubernetes.file-write-forbidden",
+    }
+
+    @staticmethod
+    def _spellings(flag):
+        """Every way to write `flag` with some of its hyphens as underscores, the flag itself excluded."""
+        words = flag[2:].split("-")
+        spellings = set()
+        for mask in range(1, 2 ** (len(words) - 1)):
+            name = words[0]
+            for position, word in enumerate(words[1:]):
+                name += ("_" if mask >> position & 1 else "-") + word
+            spellings.add("--" + name)
+        return sorted(spellings)
+
+    @staticmethod
+    def _positions(flag, value):
+        """One flag in each place kubectl reads it: both value forms, around the verb, past `--`."""
+        return (
+            (["kubectl", f"{flag}={value}", "get", "pods"], "=value before the verb"),
+            (["kubectl", flag, value, "get", "pods"], "detached value before the verb"),
+            (["kubectl", "get", f"{flag}={value}", "pods"], "=value between the words"),
+            (["kubectl", "get", "pods", f"{flag}={value}"], "=value after the verb"),
+            (["kubectl", "get", "pods", flag, value], "detached value after the verb"),
+            (["kubectl", "get", "pods", "-n", "prod", flag, value], "after another flag"),
+            (["kubectl", "get", "pods", "--", f"{flag}={value}"], "after --"),
+            # pflag takes `--` as the namespace here, so the flag after it is a flag.
+            (["kubectl", "get", "pods", "-n", "--", f"{flag}={value}"], "after a -- that is a value"),
+            # The token kubectl takes as another flag's value. The scans judge
+            # it as the flag it may be, in either spelling.
+            (["kubectl", "get", "pods", "-n", f"{flag}={value}"], "as the value of -n"),
+            (["kubectl", "get", "pods", "-l", f"{flag}={value}"], "as the value of -l"),
+            (["kubectl", "get", "pods", "-o", f"{flag}={value}"], "as the value of -o"),
+            (["kubectl", "get", "pods", "--field-manager", f"{flag}={value}"], "as the value of --field-manager"),
+            (["kubectl", "--namespace", f"{flag}={value}", "get", "pods"], "as the value of --namespace before the verb"),
+        )
+
+    def test_the_spelling_table_covers_every_multi_word_refused_flag(self):
+        refused = (
+            command_policy._IMPERSONATION_FLAGS
+            | command_policy._KUBECTL_IDENTITY_FLAGS
+            | command_policy._KUBECTL_FILE_WRITE_FLAGS
+        )
+        self.assertEqual({flag for flag in refused if "-" in flag[2:]}, set(self.REFUSED))
+
+    def test_spellings_helper_writes_every_mix(self):
+        self.assertEqual(["--cache_dir"], self._spellings("--cache-dir"))
+        self.assertEqual(
+            ["--as-user_extra", "--as_user-extra", "--as_user_extra"], self._spellings("--as-user-extra")
+        )
+        self.assertEqual(7, len(self._spellings("--insecure-skip-tls-verify")))
+
+    def test_a_refused_flag_is_refused_in_every_spelling_and_position(self):
+        for flag, rule in self.REFUSED.items():
+            for spelling in [flag] + self._spellings(flag):
+                for argv, desc in self._positions(spelling, "x"):
+                    with self.subTest(spelling=spelling, desc=desc):
+                        decision = evaluate(argv)
+                        self.assertFalse(decision.allowed, argv)
+                        self.assertEqual(rule, decision.rule_id, argv)
+                        # The name the tables hold, never the caller's spelling.
+                        self.assertEqual(flag, decision.offending_flag, argv)
+
+    def test_the_four_observed_argv_are_refused(self):
+        for argv, rule in (
+            ("kubectl get pods --cache_dir=/x", "kubernetes.file-write-forbidden"),
+            ("kubectl cluster-info --output_directory=/x dump", "kubernetes.file-write-forbidden"),
+            ("kubectl get pods --tls_server_name=h", "kubernetes.identity-change-forbidden"),
+            ("kubectl get pods --profile=cpu --profile_output=/x", "kubernetes.file-write-forbidden"),
+            ("kubectl get pods --profile_output=/x", "kubernetes.file-write-forbidden"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual(rule, decision.rule_id)
+
+    def test_a_refused_flag_given_in_both_spellings_is_refused_in_either_order(self):
+        # kubectl resolves a repeated flag last-wins, and both spellings are one flag.
+        for argv in (
+            "kubectl get pods --cache-dir=/a --cache_dir=/b",
+            "kubectl get pods --cache_dir=/a --cache-dir=/b",
+            "kubectl get pods --request-timeout=5s --cache_dir=/b --request-timeout=6s",
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual("kubernetes.file-write-forbidden", evaluate(shlex.split(argv)).rule_id)
+
+    def test_a_write_is_refused_whatever_spelling_a_flag_beside_it_has(self):
+        for argv in (
+            "kubectl --request_timeout 5s delete pod x",
+            "kubectl --request_timeout=5s delete pod x",
+            "kubectl --log_flush_frequency 5s delete pod x",
+            "kubectl --match_server_version delete pod x",
+            "kubectl delete pod x --grace_period=0",
+            "kubectl rollout --request_timeout 5s restart deploy/x",
+            "kubectl rollout --request_timeout=5s restart deploy/x",
+            "kubectl apply -f m.yaml --dry_run=client",
+            "kubectl apply -f m.yaml --server_side",
+        ):
+            with self.subTest(argv=argv):
+                self.assertFalse(evaluate(shlex.split(argv)).allowed)
+
+    def test_the_second_word_is_read_past_an_underscore_spelling(self):
+        # As written the walk stops at `--request_timeout` and reads a bare
+        # `cluster-info`; kubectl skips the flag and runs `dump`.
+        for argv in (
+            "kubectl cluster-info --request_timeout=5s dump",
+            "kubectl cluster-info --request_timeout 5s dump",
+            "kubectl cluster-info --match_server_version dump",
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+                self.assertEqual(("cluster-info", "dump"), decision.verb_tuple)
+
+    def test_nothing_refused_as_written_is_allowed_by_the_other_reading(self):
+        # Each is refused with the names as written: the verb walk cannot
+        # size the flag. The hyphenated command is an allowed read, and the
+        # underscore one stays refused, under the rule it had.
+        for argv, rule in (
+            ("kubectl --request_timeout=5s get pods", "kubernetes.unreadable-command"),
+            ("kubectl --request_timeout 5s get pods", "kubernetes.unreadable-command"),
+            ("kubectl --match_server_version get pods", "kubernetes.unreadable-command"),
+            ("kubectl --disable_compression get pods", "kubernetes.unreadable-command"),
+            ("kubectl --warnings_as_errors get pods", "kubernetes.unreadable-command"),
+            ("kubectl --log_flush_frequency=5s get pods", "kubernetes.unreadable-command"),
+            ("kubectl rollout --request_timeout 5s status deploy/x", "kubernetes.read-only"),
+        ):
+            with self.subTest(argv=argv):
+                words = shlex.split(argv)
+                self.assertTrue(evaluate([word.replace("_", "-") for word in words]).allowed)
+                decision = evaluate(words)
+                self.assertFalse(decision.allowed)
+                self.assertEqual(rule, decision.rule_id)
+
+    def test_an_underscore_spelling_is_never_allowed_where_either_reading_is_refused(self):
+        # Every flag whose name the policy holds, in every spelling and
+        # position, over a read, a two-word read and a write.
+        names = sorted(
+            flag
+            for flag in (
+                command_policy._KUBECTL_FLAGS_WITH_VALUE
+                | command_policy._KUBECTL_BOOLEAN_FLAGS
+                | command_policy._IMPERSONATION_FLAGS
+                | command_policy._KUBECTL_IDENTITY_FLAGS
+                | command_policy._KUBECTL_FILE_WRITE_FLAGS
+            )
+            if flag.startswith("--") and "-" in flag[2:]
+        )
+        self.assertIn("--request-timeout", names)
+        checked = allowed = 0
+        for flag in names:
+            for spelling in self._spellings(flag):
+                for tail in (["get", "pods"], ["rollout", "status", "deploy/x"], ["delete", "pod", "x"]):
+                    for argv in (
+                        ["kubectl", f"{spelling}=x", *tail],
+                        ["kubectl", spelling, "x", *tail],
+                        ["kubectl", spelling, *tail],
+                        ["kubectl", tail[0], f"{spelling}=x", *tail[1:]],
+                        ["kubectl", tail[0], spelling, "x", *tail[1:]],
+                        ["kubectl", tail[0], spelling, *tail[1:]],
+                        ["kubectl", *tail, f"{spelling}=x"],
+                        ["kubectl", *tail, spelling, "x"],
+                    ):
+                        hyphenated = [
+                            flag + token[len(spelling):] if token.startswith(spelling) else token for token in argv
+                        ]
+                        as_written = command_policy._evaluate(argv, as_written=True)
+                        as_kubectl_reads = evaluate(hyphenated)
+                        decision = evaluate(argv)
+                        checked += 1
+                        allowed += decision.allowed
+                        with self.subTest(argv=argv):
+                            self.assertEqual(
+                                as_written.allowed and as_kubectl_reads.allowed, decision.allowed, argv
+                            )
+        # Both outcomes occur, so the comparison is not of refusals alone.
+        self.assertGreater(checked, 500)
+        self.assertGreater(allowed, 0)
+        self.assertLess(allowed, checked)
+
+    def test_only_the_name_of_a_long_flag_is_rewritten(self):
+        canonical = command_policy.kubectl_canonical_flag_names
+        for argv, expected in (
+            (["kubectl", "get", "pods"], ["kubectl", "get", "pods"]),
+            (["kubectl", "--cache_dir=/a_b"], ["kubectl", "--cache-dir=/a_b"]),
+            (["kubectl", "--cache_dir", "/a_b"], ["kubectl", "--cache-dir", "/a_b"]),
+            (["kubectl", "--as_user_extra=k_1=v_1"], ["kubectl", "--as-user-extra=k_1=v_1"]),
+            (["kubectl", "--insecure_skip-tls_verify"], ["kubectl", "--insecure-skip-tls-verify"]),
+            # A value, a bare word and a single-dash token are not names.
+            (["kubectl", "get", "my_pod", "-l", "app_name=x_y"], ["kubectl", "get", "my_pod", "-l", "app_name=x_y"]),
+            (["kubectl", "get", "pods", "-lapp_name=x"], ["kubectl", "get", "pods", "-lapp_name=x"]),
+            (["kubectl", "get", "pods", "-n=kube_system"], ["kubectl", "get", "pods", "-n=kube_system"]),
+            (["kubectl", "get", "pods", "--selector=app_name=x"], ["kubectl", "get", "pods", "--selector=app_name=x"]),
+            (["kubectl", "get", "pods", "-_"], ["kubectl", "get", "pods", "-_"]),
+            # A bare `--` is kept, and a `--` token after it is still read.
+            (["kubectl", "get", "--", "--cache_dir=/x"], ["kubectl", "get", "--", "--cache-dir=/x"]),
+            # argv[0] is never a flag.
+            (["--cache_dir"], ["--cache_dir"]),
+            ([], []),
+        ):
+            with self.subTest(argv=argv):
+                before = list(argv)
+                result = canonical(argv)
+                self.assertEqual(expected, result)
+                self.assertEqual(before, argv, "the caller's argv is not changed")
+                self.assertEqual(result, canonical(result), "a second pass changes nothing")
+                self.assertEqual(len(argv), len(result))
+
+    def test_ordinary_commands_pass_through_unchanged(self):
+        for argv in (
+            "kubectl get pods",
+            "kubectl get pods -A -o wide",
+            "kubectl get pods -n kube_system",
+            "kubectl get pods -l app_name=x_y",
+            "kubectl get pods --selector=app.kubernetes.io/name=my_app",
+            "kubectl get pod my_pod -o jsonpath={.metadata.labels.app_name}",
+            "kubectl logs my_pod -c side_car --tail=5",
+            "kubectl --request-timeout=5s get pods",
+            "kubectl rollout --request-timeout 5s status deploy/x",
+            "kubectl get --raw /api/v1/pods?limit=5&labelSelector=app_name%3Dx",
+            "kubectl describe node gke_node_1",
+        ):
+            with self.subTest(argv=argv):
+                words = shlex.split(argv)
+                self.assertEqual(words, command_policy.kubectl_canonical_flag_names(words))
+                self.assertTrue(evaluate(words).allowed)
+
+    def test_an_underscore_spelling_of_a_command_flag_on_a_read_is_still_allowed(self):
+        # After the verb the walk sizes no flag, so these were allowed as
+        # written, and kubectl reads each as the hyphenated flag of a read.
+        for argv in (
+            "kubectl get pods --all_namespaces",
+            "kubectl get pods --field_selector=status.phase=Running",
+            "kubectl get pods --sort_by=.metadata.name",
+            "kubectl get pods --request_timeout=5s",
+            "kubectl get --request_timeout 5s pods",
+            "kubectl logs x --since_time=2026-01-01T00:00:00Z",
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(shlex.split(argv)).allowed)
+
+    def test_the_value_rules_hold_beside_an_underscore_spelling(self):
+        for argv, rule in (
+            ("kubectl get secrets --all_namespaces", "kubernetes.secret-read-forbidden"),
+            ("kubectl get --raw /api/v1/secrets --all_namespaces", "kubernetes.raw-path"),
+            ("kubectl logs x --all_namespaces --raw /api/v1/pods", "kubernetes.raw-path"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual(rule, decision.rule_id)
+
+    def test_the_verb_reader_reads_past_an_underscore_spelling(self):
+        read = command_policy._kubectl_verb_and_flag
+        written = command_policy._kubectl_verb_and_flag_as_written
+        for argv, verb in (
+            ("kubectl --request_timeout 5s delete pod x", ("delete", "pod")),
+            ("kubectl --request_timeout=5s delete pod x", ("delete", "pod")),
+            ("kubectl --match_server_version rollout restart deploy/x", ("rollout", "restart")),
+            ("kubectl rollout --log_flush_frequency 5s restart deploy/x", ("rollout", "restart")),
+        ):
+            with self.subTest(argv=argv):
+                words = shlex.split(argv)
+                self.assertEqual((verb, None), read(words))
+                self.assertEqual(read([word.replace("_", "-") for word in words]), read(words))
+                self.assertNotEqual(verb, written(words)[0])
+        self.assertEqual((None, "--no-such-flag"), read(shlex.split("kubectl --no_such_flag get pods")))
+
+    def test_a_dry_run_is_read_in_either_spelling(self):
+        apply = ["kubectl", "apply", "-f", "m.yaml"]
+        self.assertTrue(command_policy.local_render(apply + ["--dry_run=client"]))
+        self.assertTrue(command_policy.local_render(apply + ["--dry_run"]))
+        self.assertFalse(command_policy.local_render(apply + ["--dry_run=server"]))
+        # Last one wins across the two spellings.
+        self.assertFalse(command_policy.local_render(apply + ["--dry-run=client", "--dry_run=none"]))
+        self.assertTrue(command_policy.local_render(apply + ["--dry_run=none", "--dry-run=client"]))
+        # Past `--` it is no flag.
+        self.assertFalse(command_policy.local_render(["kubectl", "exec", "x", "--", "--dry_run=client"]))
+
+    def test_a_write_is_marked_in_either_spelling(self):
+        definitive = command_policy.kubectl_definitive_write
+        self.assertEqual(("delete",), definitive(shlex.split("kubectl --request_timeout 5s delete pod x")))
+        self.assertEqual(("delete",), definitive(shlex.split("kubectl --request-timeout 5s delete pod x")))
+        self.assertIsNone(definitive(shlex.split("kubectl apply -f m.yaml --dry_run=client")))
+        self.assertIsNone(definitive(shlex.split("kubectl --request_timeout 5s get pods")))
+        attempt = command_policy.kubectl_write_attempt
+        dry_run_mode = command_policy.KUBE_PROXY_MODE_READ_ONLY_DRY_RUN
+        self.assertIsNone(attempt(shlex.split("kubectl apply -f m.yaml --dry_run=server"), dry_run_mode))
+        self.assertEqual(("delete",), attempt(shlex.split("kubectl delete pod x --dry_run=server"), dry_run_mode))
+        self.assertEqual(
+            ("apply",),
+            attempt(shlex.split("kubectl apply -f m.yaml --dry_run=server"), command_policy.KUBE_PROXY_MODE_READ_ONLY),
+        )
+
+    def test_gcloud_names_are_read_as_written(self):
+        # gcloud has no such alias: argparse answers `unrecognized arguments`
+        # for `--flags_file`. The policy refuses each as a flag it does not
+        # know, and names it as the caller wrote it.
+        for argv, flag in (
+            ("gcloud container clusters list --flags_file=/x", "--flags_file"),
+            ("gcloud container clusters list --access_token_file=/x", "--access_token_file"),
+            ("gcloud container clusters list --impersonate_service_account=x", "--impersonate_service_account"),
+            ("gcloud container clusters list --log_http_log_file=/x", "--log_http_log_file"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual("gcp.unreadable-command", decision.rule_id)
+                self.assertEqual(flag, decision.offending_flag)
+        self.assertTrue(evaluate(shlex.split("gcloud container clusters list --filter=name:my_cluster")).allowed)
+
+
 class KubectlConfigViewTest(unittest.TestCase):
     """`config view --flatten` prints what `config view` redacts."""
 
@@ -1030,6 +1402,248 @@ class KubectlClusterInfoDumpTest(unittest.TestCase):
     def test_bare_cluster_info_stays_allowed(self):
         self.assertTrue(evaluate(["kubectl", "cluster-info"]).allowed)
         self.assertTrue(evaluate(["kubectl", "cluster-info", "-n", "kube-system"]).allowed)
+
+    # Flags the verb walk cannot size, in the forms kubectl takes them. The
+    # first four ran `dump` on v1.36.7; the rest kubectl rejects or reads as a
+    # bare `cluster-info`, and they are refused all the same.
+    UNSIZED_FLAGS = (
+        (["--all-namespaces=true"], "a boolean of dump with =value"),
+        (["--output=json"], "a value flag of dump with =value"),
+        (["-o", "json"], "a shorthand of dump with a detached value"),
+        (["--namespaces", "x"], "a value flag of dump with a detached value"),
+        (["-ojson"], "a shorthand of dump with an attached value"),
+        (["--namespaces=x"], "a value flag of dump with =value"),
+        (["--pod-running-timeout", "5s"], "another value flag of dump"),
+        (["--all-namespaces"], "a bare boolean, which kubectl reads as taking `dump`"),
+        (["-A"], "a bare shorthand"),
+        (["--no-such-flag"], "a flag kubectl does not know"),
+        (["--no-such-flag=1"], "an unknown flag with =value"),
+        (["--no-such-flag", "x"], "an unknown flag with a detached value"),
+        (["--all_namespaces=true"], "an underscore spelling"),
+        (["--"], "a bare --"),
+    )
+
+    def test_a_flag_the_walk_cannot_size_does_not_hide_dump(self):
+        for flag, desc in self.UNSIZED_FLAGS:
+            for argv, where in (
+                (["kubectl", "cluster-info", *flag, "dump"], "between the words"),
+                (["kubectl", "cluster-info", *flag, "dump", "default"], "between, with a namespace after"),
+                (["kubectl", "cluster-info", *flag, "-n", "prod", "dump"], "between, before a known flag"),
+                (["kubectl", "cluster-info", "-n", "prod", *flag, "dump"], "between, after a known flag"),
+                (["kubectl", "-n", "prod", "cluster-info", *flag, "dump"], "between, a known flag first"),
+                (["kubectl", "cluster-info", *flag, "--output=yaml", "dump"], "between, with a second flag"),
+                (["kubectl", "cluster-info", "dump", *flag], "after the pair"),
+            ):
+                with self.subTest(desc=desc, where=where):
+                    decision = evaluate(argv)
+                    self.assertFalse(decision.allowed, argv)
+                    self.assertEqual("kubernetes.read-only", decision.rule_id, argv)
+                    self.assertEqual(("cluster-info", "dump"), decision.verb_tuple, argv)
+
+    def test_an_unsized_flag_before_the_pair_is_still_unreadable(self):
+        # kubectl resolves `--namespaces x cluster-info dump` to dump as well.
+        # Ahead of the first word the walk refuses any flag it cannot size.
+        for flag, desc in self.UNSIZED_FLAGS:
+            if flag == ["--"]:
+                continue
+            with self.subTest(desc=desc):
+                decision = evaluate(["kubectl", *flag, "cluster-info", "dump"])
+                self.assertFalse(decision.allowed)
+                self.assertEqual("kubernetes.unreadable-command", decision.rule_id)
+
+    def test_cluster_info_without_dump_passes_through(self):
+        for argv in (
+            "kubectl cluster-info",
+            "kubectl cluster-info -n kube-system",
+            "kubectl cluster-info --context gke_p_l_c",
+            "kubectl cluster-info --request-timeout=5s",
+            "kubectl --request-timeout 5s cluster-info",
+            # A flag the walk cannot size, and no `dump` after it.
+            "kubectl cluster-info --output=json",
+            "kubectl cluster-info -o json",
+            "kubectl cluster-info --no-such-flag x",
+            # `dump` sized by the walk as a value is no subcommand, and
+            # kubectl agrees: none of these ran `dump` on v1.36.7.
+            "kubectl cluster-info -n dump",
+            "kubectl cluster-info --context dump",
+            "kubectl cluster-info --namespace=dump",
+            # A second word that is not `dump` ends kubectl's search too.
+            "kubectl cluster-info x dump",
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(shlex.split(argv)).allowed)
+
+    def test_the_word_dump_is_refused_on_cluster_info_alone(self):
+        for argv in (
+            "kubectl get pods --output=json dump",
+            "kubectl get --output=json pods dump",
+            "kubectl describe --show-events=false pod dump",
+            "kubectl logs --tail=5 dump",
+            "kubectl top --containers=true pod dump",
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(shlex.split(argv)).allowed)
+
+    def test_the_refused_subcommand_reader(self):
+        read = command_policy._kubectl_refused_subcommand
+        pair = ("cluster-info", "dump")
+        self.assertEqual(pair, read(shlex.split("kubectl cluster-info dump")))
+        self.assertEqual(pair, read(shlex.split("kubectl cluster-info -n x dump")))
+        self.assertEqual(pair, read(shlex.split("kubectl cluster-info --output=json dump")))
+        self.assertEqual(pair, read(shlex.split("kubectl cluster-info -o json --namespaces x dump y")))
+        self.assertIsNone(read(shlex.split("kubectl cluster-info")))
+        self.assertIsNone(read(shlex.split("kubectl cluster-info -n dump")))
+        self.assertIsNone(read(shlex.split("kubectl cluster-info --output=json")))
+        self.assertIsNone(read(shlex.split("kubectl cluster-info x dump")))
+        self.assertIsNone(read(shlex.split("kubectl get --output=json dump")))
+        self.assertIsNone(read(shlex.split("kubectl --no-such-flag cluster-info dump")))
+        self.assertIsNone(read(["kubectl"]))
+        # A value flag with no value steps past the end of the argv.
+        self.assertIsNone(read(shlex.split("kubectl cluster-info -n")))
+
+    def test_the_walk_says_where_it_stopped(self):
+        walk = command_policy._kubectl_verb_walk
+        for argv, expected in (
+            ("kubectl cluster-info", (("cluster-info",), None, 2)),
+            ("kubectl cluster-info -n", (("cluster-info",), None, 3)),
+            ("kubectl cluster-info -n x", (("cluster-info",), None, 4)),
+            ("kubectl cluster-info -n x dump", (("cluster-info", "dump"), None, 5)),
+            ("kubectl cluster-info --output=json dump", (("cluster-info",), None, 2)),
+            ("kubectl cluster-info -n x -o json dump", (("cluster-info",), None, 4)),
+            ("kubectl --no-such-flag cluster-info", (None, "--no-such-flag", 1)),
+            ("kubectl -n x", (None, None, 3)),
+        ):
+            with self.subTest(argv=argv):
+                words = shlex.split(argv)
+                self.assertEqual(expected, walk(words))
+                self.assertEqual(expected[:2], command_policy._kubectl_verb_and_flag_as_written(words))
+
+    def test_an_empty_word_does_not_hide_dump(self):
+        # cobra drops an empty argument when it looks for the subcommand:
+        # `cluster-info "" dump` ran `dump` on v1.35.10 and v1.36.7, and the
+        # walk read `("cluster-info", "")`. An empty element where a verb word
+        # could stand makes the verb unreadable.
+        for argv, rule in (
+            (["kubectl", "cluster-info", "", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "dump", "--all-namespaces"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "dump", "--output", "json"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "dump", "default"], "kubernetes.unreadable-command"),
+            (["kubectl", "", "cluster-info", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "-n", "prod", "", "cluster-info", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "-n", "prod", "", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "", "cluster-info", "", "dump"], "kubernetes.unreadable-command"),
+            # After the pair, and as a known flag's value, the pair is read.
+            (["kubectl", "cluster-info", "dump", ""], "kubernetes.read-only"),
+            (["kubectl", "cluster-info", "-n", "", "dump"], "kubernetes.read-only"),
+            # Past a flag the walk cannot size, `dump` is a candidate already.
+            (["kubectl", "cluster-info", "--output=json", "", "dump"], "kubernetes.read-only"),
+            (["kubectl", "cluster-info", "-o", "json", "", "dump"], "kubernetes.read-only"),
+            # The flag refusals come first, as for any argv.
+            (["kubectl", "cluster-info", "", "dump", "--output-directory=/x"], "kubernetes.file-write-forbidden"),
+            (["kubectl", "cluster-info", "", "dump", "--output_directory=/x"], "kubernetes.file-write-forbidden"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(rule, decision.rule_id, argv)
+                # No caller bytes in what the refusal logs.
+                self.assertIn(decision.offending_flag, (None, "--output-directory"))
+
+    def test_an_empty_word_makes_any_verb_unreadable(self):
+        # kubectl runs `get` for `"" get pods` and `status` for
+        # `rollout "" status x`. No command needs an empty word there.
+        for argv in (
+            ["kubectl", ""],
+            ["kubectl", "", "get", "pods"],
+            ["kubectl", "", "", "get", "pods"],
+            ["kubectl", "get", "", "pods"],
+            ["kubectl", "-n", "prod", "", "get", "pods"],
+            ["kubectl", "get", "-n", "prod", "", "pods"],
+            ["kubectl", "", "delete", "pod", "x"],
+            ["kubectl", "delete", "", "pod", "x"],
+            ["kubectl", "rollout", "", "status", "deploy/x"],
+            ["kubectl", "rollout", "", "restart", "deploy/x"],
+            ["kubectl", "auth", "", "can-i", "get", "pods"],
+            ["kubectl", "config", "", "view"],
+            ["kubectl", "cluster-info", ""],
+            ["kubectl", "", "version", "--client"],
+            ["kubectl", "", "--help"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.unreadable-command", decision.rule_id, argv)
+                self.assertIsNone(decision.offending_flag)
+                self.assertIsNone(decision.verb_tuple)
+                self.assertEqual((None, None), command_policy._kubectl_verb_and_flag(argv))
+                self.assertIsNone(command_policy.kubectl_definitive_write(argv))
+
+    def test_an_empty_element_that_is_no_verb_word_passes_through(self):
+        for argv in (
+            # A known flag's value, before and after the verb.
+            ["kubectl", "-n", "", "get", "pods"],
+            ["kubectl", "get", "-n", "", "pods"],
+            ["kubectl", "--context", "", "cluster-info"],
+            # After both words.
+            ["kubectl", "get", "pods", ""],
+            ["kubectl", "get", "pods", "-l", ""],
+            ["kubectl", "rollout", "status", "deploy/x", ""],
+            # Past a flag the walk cannot size on a verb with no refused pair.
+            ["kubectl", "get", "--output=json", "", "pods"],
+            # A blank is a word to kubectl and to the walk: `cluster-info " "
+            # dump` ran a bare `cluster-info`.
+            ["kubectl", "cluster-info", " ", "dump"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, argv)
+
+    def test_gcloud_reads_an_empty_word_as_a_word(self):
+        # gcloud does not drop it: `gcloud "" config list` and `gcloud config
+        # "" list` answer `Invalid choice: ''` (SDK 592.0.0). The policy reads
+        # it as a word too, so the path is on no list.
+        for argv in (
+            ["gcloud", "", "container", "clusters", "list"],
+            ["gcloud", "container", "", "clusters", "list"],
+            ["gcloud", "container", "clusters", "", "list"],
+            ["gcloud", "", "projects", "delete", "x"],
+            ["gcloud", "container", "clusters", "", "delete", "x"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("gcp.read-only", decision.rule_id, argv)
+
+    def test_every_other_two_word_verb_is_refused_when_a_flag_hides_its_second_word(self):
+        # The first word of each is on no list by itself, so a walk that
+        # stops there refuses: reads and writes alike.
+        for argv in (
+            "kubectl rollout --revision=1 history deploy/x",
+            "kubectl rollout --timeout 5s status deploy/x",
+            "kubectl rollout --revision=1 undo deploy/x",
+            "kubectl rollout --selector=a=b restart deploy",
+            "kubectl auth --list=true can-i",
+            "kubectl auth --output=json whoami",
+            "kubectl auth --filename=x reconcile",
+            "kubectl config --minify=true view",
+            "kubectl config --output=name get-contexts",
+            "kubectl certificate --force=true approve x",
+            "kubectl set --local=false image deploy/x a=b",
+            "kubectl apply --output=json view-last-applied deploy/x",
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+
+    def test_every_refused_pair_starts_with_a_verb_that_is_allowed_alone(self):
+        # The reader past a flag exists for exactly these. A pair whose first
+        # word is not allowed alone needs no entry: it is refused already.
+        for pair in command_policy.KUBECTL_REFUSED_SUBCOMMANDS:
+            with self.subTest(pair=pair):
+                self.assertEqual(2, len(pair))
+                self.assertIn(pair[:1], command_policy.KUBECTL_READ_VERBS)
+                self.assertFalse(evaluate(["kubectl", pair[0], "--output=json", pair[1]]).allowed)
 
 
 class PreviouslyAllowedReadsTest(unittest.TestCase):
@@ -1289,6 +1903,96 @@ class GcloudReadOnlyTest(unittest.TestCase):
             for argv in (listed, described, short_id):
                 with self.subTest(argv=argv):
                     self.assertTrue(evaluate(argv).allowed, argv)
+
+    def test_per_family_cpu_quota_read_is_allowed_on_the_alpha_track(self):
+        # The spellings capacity-obtainability and the stockout SOP give for
+        # the per-family CPU quota of N4, C4 and the other families `compute
+        # regions describe` does not list.
+        for argv in (
+            ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p", "--flatten=consumerQuotaLimits[].quotaBuckets[]",
+             "--filter=metric=compute.googleapis.com/cpus_per_vm_family"
+             " AND consumerQuotaLimits.quotaBuckets.dimensions.region=us-central1"
+             " AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=N4",
+             "--format=value(consumerQuotaLimits.quotaBuckets.effectiveLimit)"],
+            ["gcloud", "alpha", "services", "quota", "list", "--service", "compute.googleapis.com",
+             "--consumer", "projects/p", "--format=json"],
+            ["gcloud", "--project", "p", "alpha", "services", "quota", "list",
+             "--service=compute.googleapis.com", "--consumer=projects/p"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, argv)
+
+    def test_the_quota_read_is_held_to_a_project_consumer_and_the_compute_service(self):
+        # The read the capacity skills and the stockout SOP give is one
+        # project's compute quotas. --consumer also takes folders/ and
+        # organizations/, scopes above a project, and --service any API.
+        base = ["gcloud", "alpha", "services", "quota", "list"]
+        cases = (
+            ("a folder consumer", [*base, "--service=compute.googleapis.com", "--consumer=folders/123"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("an organization consumer", [*base, "--service=compute.googleapis.com",
+                                          "--consumer=organizations/456"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("no consumer", [*base, "--service=compute.googleapis.com"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a consumer with a path under the project", [*base, "--service=compute.googleapis.com",
+                                                          "--consumer=projects/p/services/x"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a second consumer behind the project one", [*base, "--service=compute.googleapis.com",
+                                                          "--consumer=projects/p", "--consumer", "folders/123"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a dot segment", [*base, "--service=compute.googleapis.com", "--consumer=projects/.."],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("an escaped slash", [*base, "--service=compute.googleapis.com", "--consumer=projects/p%2Ffolders%2F1"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("the flag ahead of the command", ["gcloud", "--consumer=folders/1", *base[1:],
+                                               "--service=compute.googleapis.com"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("another service", [*base, "--service=storage.googleapis.com", "--consumer=projects/p"],
+             "gcp.quota-service-required", "--service"),
+            ("no service", [*base, "--consumer=projects/p"],
+             "gcp.quota-service-required", "--service"),
+            ("--consumer on another read", ["gcloud", "container", "clusters", "list", "--consumer=projects/p"],
+             "gcp.quota-consumer-project", "--consumer"),
+        )
+        for name, argv, rule, flag in cases:
+            with self.subTest(name):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(decision.rule_id, rule, argv)
+                self.assertEqual(decision.offending_flag, flag, argv)
+        for consumer in ("projects/my-project-123", "projects/example.com:my-project", "projects/123456789012",
+                         "projects/<project>"):
+            with self.subTest(consumer=consumer):
+                self.assertTrue(evaluate([*base, "--service=compute.googleapis.com", f"--consumer={consumer}"]).allowed)
+
+    def test_quota_writes_and_other_quota_spellings_are_refused(self):
+        # `quota update` and `delete` set and remove a consumer override; the
+        # allowlist matches the track word as typed, so the GA and beta
+        # spellings of the read grant nothing. Cloud Quotas reads stay out:
+        # their permission is in no default role. Every argv carries only
+        # flags the table knows, so the refusal is the allowlist's and not the
+        # unknown-flag gate's.
+        for argv in (
+            ["gcloud", "alpha", "services", "quota", "update", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "alpha", "services", "quota", "delete", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "beta", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "beta", "quotas", "info", "describe", "CPUS-PER-VM-FAMILY-per-project-region",
+             "--service=compute.googleapis.com", "--project=p"],
+            ["gcloud", "beta", "quotas", "info", "list", "--service=compute.googleapis.com", "--project=p"],
+            ["gcloud", "beta", "quotas", "preferences", "create", "--service=compute.googleapis.com",
+             "--project=p"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("gcp.read-only", decision.rule_id, argv)
 
     def test_monitoring_alert_policy_writes_and_channel_reads_are_refused(self):
         # The writes one word away change or remove alerting. Channel reads are
@@ -1736,6 +2440,7 @@ class GcloudBillingAccountFlagTest(unittest.TestCase):
         ("asset", "search-all-resources"): ["--scope=projects/p", "--asset-types=container.googleapis.com/Cluster"],
         ("recommender", "recommendations", "list"): ["--recommender=google.container.DiagnosisRecommender"],
         ("recommender", "insights", "list"): ["--insight-type=google.container.DiagnosisInsight"],
+        ("alpha", "services", "quota", "list"): ["--service=compute.googleapis.com", "--consumer=projects/p"],
     }
 
     def test_logging_read_refuses_a_billing_account_in_every_spelling(self):
@@ -1849,6 +2554,7 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
         # them were refused when the allowlist first shipped, which would have
         # left the cron reporting a fleet it never measured.
         for argv, desc in (
+            (["gcloud", "compute", "reservations", "describe", "res-1", "--zone", "us-central1-a"], "reservation slot count"),
             (["gcloud", "compute", "reservations", "list"], "committed capacity"),
             (["gcloud", "compute", "regions", "describe", "us-central1"], "quota headroom"),
             (["gcloud", "compute", "machine-types", "list", "--filter=x"], "placeable shapes"),
@@ -2153,6 +2859,7 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
             (["gcloud", "compute", "instance-groups", "managed", "describe",
               "mig-1", "--region=us-east4", "--format=json"],
              "SOP 2.2 describe"),
+            (["gcloud", "compute", "instance-groups", "managed", "list-instances", "mig-1", "--zone", "us-central1-a"], "per-instance MIG status"),
             (["gcloud", "compute", "instance-groups", "managed", "list",
               "--project=p", "--format=json"],
              "MIG discovery"),
@@ -2253,6 +2960,35 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
                               "vm-1", "--zone=us-east4-a"]).allowed,
                     verb,
                 )
+
+    def test_the_orphaned_rule_instance_templates_read_is_allowed(self):
+        # The command the networking collector names in a flagged
+        # firewall-orphaned-cluster-rule excerpt, as shlex.join prints it:
+        # one dead tag bare, several as gcloud's `=(a,b)` any-of list.
+        tag = "gke-gone-abc-0badf00d-node"
+        for argv, desc in (
+            (["gcloud", "compute", "instance-templates", "list", "--project=acme-prod",
+              f"--filter=properties.tags.items={tag}"],
+             "one tag, the excerpt's spelling"),
+            (["gcloud", "compute", "instance-templates", "list", "--project=acme-prod",
+              f"--filter=properties.tags.items=({tag},gke-old-def-12345678-node)"],
+             "several tags"),
+            (["gcloud", "compute", "instance-templates", "list", "--project", "acme-prod",
+              "--filter", f"properties.tags.items={tag}", "--format=json"],
+             "space-separated flags, JSON"),
+        ):
+            with self.subTest(desc=desc):
+                decision = evaluate(argv)
+                self.assertTrue(decision.allowed, f"{desc}: {decision.message}")
+
+    def test_instance_template_writes_stay_refused(self):
+        # Only `list` was admitted; `describe` is not listed either.
+        for verb in ("create", "delete", "create-with-container", "set-iam-policy",
+                     "add-iam-policy-binding", "describe"):
+            with self.subTest(verb=verb):
+                decision = evaluate(["gcloud", "compute", "instance-templates", verb, "tpl-1"])
+                self.assertFalse(decision.allowed, verb)
+                self.assertEqual("gcp.read-only", decision.rule_id, verb)
 
     def test_the_world_open_ingress_firewall_read_is_allowed(self):
         # A rule's `sourceRanges`, `allowed` and `direction` have no other

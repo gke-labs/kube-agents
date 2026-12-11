@@ -21,6 +21,16 @@ The Platform Agent needs a dedicated workspace directory containing its persona,
 cp -r agents/platform /path/to/harness/workspace/agents/platform
 ```
 
+A scheduled audit prompt in the copied `cron/jobs.json` can hold two placeholders, `{sop-line-count}` and `{section-line-range}`, where the length of its SOP and the line range of its checks go. The agent image writes these numbers when it is built. A workspace that you copy by hand needs the same step, from the repository root, before the harness loads the workspace:
+
+```bash
+WORKSPACE=/path/to/harness/workspace/agents/platform
+python3 scripts/generate_sop_geography.py --fill \
+  --roster "$WORKSPACE/cron/jobs.json" --sop-dir "$WORKSPACE/governance"
+```
+
+Run it again after each new copy of the workspace. The command fails if a placeholder would stay. A prompt that still holds a placeholder reaches the agent with the placeholder as text.
+
 The directory layout your harness will see:
 
 ```

@@ -29,7 +29,8 @@
 # from the dump the audit already takes; it is not scoped to DaemonSets named
 # `ip-masq-agent*`, to kube-system, or to the compute-class taint key. The
 # fixture is read through its mount of the node's CNI configuration.
-# The networking fabric audit reads the VPC with no cluster read at all. The
+# The networking fabric audit reads the VPC and no in-cluster objects except
+# the Services behind per-Service firewall rules. The
 # id keeps the scenario's name. Domain `fleet-audits` as the other networking
 # cases; the capability row is the networking fabric audit.
 #

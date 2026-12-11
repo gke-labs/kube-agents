@@ -169,7 +169,7 @@ class LockTest(unittest.TestCase):
 
 
 class QueueOrderTest(unittest.TestCase):
-    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "") -> list[tuple[int, int, int]]:
+    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "") -> list[tuple[int, int, int]]:
         src = SCRIPT.read_text(encoding="utf-8")
         match = re.search(rf'^{block}="\$\(\n.*?^\)"$', src, re.DOTALL | re.MULTILINE)
         if match is None:  # pragma: no cover
@@ -185,6 +185,7 @@ class QueueOrderTest(unittest.TestCase):
                 lifted("first_queued_rep"),
                 f"EVAL_REPETITIONS={reps}",
                 f'INJECT_LANE_REQUESTING="{requesting}"',
+                f'DEFERRED_CASES="{deferred}"',
                 # compliance carries a 1000 hint, the probe 200: order within a
                 # repetition must be cost-descending.
                 'TASKS=("t/reliability-pdb-probe/task.yaml" "t/compliance-rbac-overgrant/task.yaml")',
@@ -200,6 +201,14 @@ class QueueOrderTest(unittest.TestCase):
                 rep, cost, idx = line.split()
                 rows.append((int(rep), int(cost), int(idx)))
         return rows
+
+    def test_a_deferred_case_leaves_the_first_phase_for_its_own_queue(self):
+        # #5570: compliance (index 1) deferred, as deferred_cases_for_matrix would name it.
+        first = self.queue(reps=3, deferred="compliance-rbac-overgrant")
+        self.assertEqual([(r, i) for r, _, i in first], [(1, 0), (2, 0), (3, 0)])
+        own = self.queue(reps=3, block="UNIT_QUEUE_DEFERRED", deferred="compliance-rbac-overgrant")
+        self.assertEqual([(r, i) for r, _, i in own], [(1, 1), (2, 1), (3, 1)])
+        self.assertEqual(self.queue(reps=3, block="UNIT_QUEUE_DEFERRED"), [])
 
     def test_case_major_cost_descending_then_rep_ascending(self):
         rows = self.queue(reps=3)
@@ -253,7 +262,10 @@ class DelegationCeilingTest(unittest.TestCase):
             "networking-shared-vpc-host-read",
             "networking-orphaned-cluster-firewall-rule",
             "networking-service-owned-firewall-rules",
+            "networking-orphaned-service-firewall-rule",
             "stockout-shared-reservation-consumers",
+            "stockout-shared-reservation-owner-reference",
+            "stockout-shared-reservation-consumer-remediation",
             "obtainability-pdb-kustomize-overlay",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
         ):
@@ -528,20 +540,23 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
         with tempfile.TemporaryDirectory() as tmp:
             record = pathlib.Path(tmp) / "ports"
             ports = (
-                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}}" >> "{record}"; '
+                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}}" >> "{record}"; '
                 'echo "ran 1 task(s); results: /tmp/fake/run_${rep}/results.json"; }'
             )
             result = self.run_reps(ports)
             self.assertEqual(result.returncode, 0, result.stderr)
             recorded = record.read_text(encoding="utf-8") if record.exists() else ""
-        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+)$", recorded, re.MULTILINE)
-        self.assertEqual([rep for rep, _, _ in seen], ["1", "2", "3"], recorded)
+        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+) door=(\d+)$", recorded, re.MULTILINE)
+        self.assertEqual([rep for rep, _, _, _ in seen], ["1", "2", "3"], recorded)
         base = int(lifted_constant("EVAL_INJECT_LOCAL_PORT_BASE").split("=")[1])
-        for rep, api, inject in seen:
+        for rep, api, inject, door in seen:
             self.assertEqual(int(api), 28642 + int(rep))
             self.assertEqual(int(inject), base + int(rep))
-        self.assertEqual(len({inject for _, _, inject in seen}), 3)
-        self.assertFalse({api for _, api, _ in seen} & {inject for _, _, inject in seen})
+            self.assertEqual(int(door), base + 1000 + int(rep))
+        self.assertEqual(len({inject for _, _, inject, _ in seen}), 3)
+        self.assertEqual(len({door for _, _, _, door in seen}), 3)
+        apis, injects, doors = ({row[i] for row in seen} for i in (1, 2, 3))
+        self.assertFalse(apis & injects or apis & doors or injects & doors)
 
     def stamps(self, audit_id: str, gitops_override: str = "") -> list[str]:
         """EVAL_STREAM_STARTED_AT, EVAL_AUDIT_STREAM and EVAL_STREAM_REPO as each of case-y's
@@ -762,12 +777,44 @@ EXEMPT_CASES = (
     "oobe-first-run-audits",
     "autoops-warning-event-no-action-triage",
     "fleet-audit-scheduled-run-files-the-finding",
+    "fleet-audit-scheduled-drift-run-files-the-finding",
+    "fleet-audit-scheduled-obtainability-run-files-the-finding",
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
+    "fleet-audit-scheduled-networking-run-files-the-finding",
+    "fleet-audit-scheduled-patch-run-files-the-finding",
+    "fleet-audit-scheduled-cost-run-files-the-finding",
+    "fleet-audit-canary-shadow-run-stores-only",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
 # variables, which the case may set.
 EXEMPT_STACK_WAITS = ("own_wait", "chain_wait")
-EXEMPT_STACK_WAITS_BY_CASE = {"fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait")}
+# The audit job each scheduled-run case on audit-chat-report fires, past the
+# compliance case's default.
+SCHEDULED_RUN_JOBS = {
+    "fleet-audit-scheduled-drift-run-files-the-finding": "fleet-consistency-drift",
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": "obtainability-audit",
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": "stockout-prevention",
+    "fleet-audit-scheduled-networking-run-files-the-finding": "gcp-networking-fabric-audit",
+    "fleet-audit-scheduled-patch-run-files-the-finding": "security-patch-orchestrator",
+    "fleet-audit-scheduled-cost-run-files-the-finding": "fleet-wide-cost-analysis",
+}
+# The stack whose cases share one state file, and the state lock they hold.
+AUDIT_CHAT_REPORT_STACK = "prebuilt/audit-chat-report"
+AUDIT_CHAT_REPORT_LOCK = "audit-chat-report"
+EXEMPT_STACK_WAITS_BY_CASE = {
+    "fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-drift-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-networking-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-patch-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-cost-run-files-the-finding": ("own_wait", "run_wait"),
+    # The fleet-audit lane's canary (#7832): its stack
+    # (prebuilt/builtin-schedule-run-now) waits for the schedule to be idle,
+    # out the fired run, and for its delivery, all in its apply.
+    "fleet-audit-canary-shadow-run-stores-only": ("idle_wait", "run_wait", "delivery_wait"),
+}
 
 
 def task_stack(case: str) -> str:
@@ -791,8 +838,9 @@ class StateLockTest(unittest.TestCase):
     an exempt case needs two things in its place: a private kubeconfig, since
     devops-bench runs get-credentials for the stack's output on the shared one,
     and a state lock with the cases whose stacks rewrite the same install state.
-    One state is kept apart by the nightly's parts and by no lock: the Platform
-    Agent's cron roster (scripts/test_ci_eval_nightly.py holds the parts).
+    One state is kept apart across stacks by the nightly's parts and by no
+    lock: the Platform Agent's cron roster (scripts/test_ci_eval_nightly.py
+    holds the parts).
     """
 
     def exempt(self, case: str) -> bool:
@@ -839,14 +887,32 @@ class StateLockTest(unittest.TestCase):
                 self.assertEqual(self.state_lock(case), "onboarding")
         self.assertEqual(self.state_lock("capacity-pinned-pool-probe"), "")
 
+    def test_every_case_on_the_audit_chat_report_stack_holds_its_lock(self):
+        # Against the real files: each apply of the stack clears its one state
+        # file first and the grade reads that file for its clock, so two of its
+        # cases on one install at once would reset each other's clock.
+        cases = [t.parent.name for t in sorted(TASKS_DIR.glob("*/task.yaml")) if task_stack(t.parent.name) == AUDIT_CHAT_REPORT_STACK]
+        self.assertIn("fleet-audit-scheduled-run-files-the-finding", cases)
+        self.assertIn("fleet-audit-scheduled-drift-run-files-the-finding", cases)
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(self.state_lock(case), AUDIT_CHAT_REPORT_LOCK)
+        self.assertNotEqual(self.state_lock("fleet-audit-unchanged-manifest-skips-synthesis"), AUDIT_CHAT_REPORT_LOCK)
+
     def test_an_exempt_stack_reaches_its_cluster_through_its_own_kubeconfig(self):
         for case in EXEMPT_CASES:
             with self.subTest(case=case):
                 self.assertTrue(self.exempt(case))
                 main = (TF_ROOT / task_stack(case) / "main.tf").read_text(encoding="utf-8")
-                own = re.search(r'KUBECONFIG="\$\w+/config"', main).start()
-                self.assertLess(own, main.index("get-credentials"))
-                self.assertLess(own, main.index("kubectl"))
+                # Code only: a stack's header comment may name kubectl before
+                # any command runs (builtin-schedule-run-now's does).
+                code = re.sub(r"(?m)^\s*#.*$", "", main)
+                own = re.search(r'KUBECONFIG="\$\w+/config"', code).start()
+                self.assertLess(own, code.index("get-credentials"))
+                # builtin-schedule-run-now runs its kubectl through run_now.py,
+                # under the same exported KUBECONFIG, so it may name none here.
+                if "kubectl" in code:
+                    self.assertLess(own, code.index("kubectl"))
 
     def test_the_state_lock_is_taken_after_the_stream_waits_or_with_the_infra_lock(self):
         # Off the infra lock, a unit takes it once its stream locks are held and
@@ -1000,6 +1066,10 @@ class StateLockTest(unittest.TestCase):
         self.assertEqual(self.stack_variable(case, "own_wait"), "3600")
         self.assertEqual(self.stack_variable(case, "audit_job"), "compliance-audit")
         self.assertIsNone(self.stack_variable(case, "no_such_variable"))
+        # The other cases set the job they fire, which the stream test reads.
+        for case, job in SCHEDULED_RUN_JOBS.items():
+            with self.subTest(case=case):
+                self.assertEqual(self.stack_variable(case, "audit_job"), job)
 
     def test_an_exempt_stack_that_fires_an_audit_job_holds_that_audits_stream(self):
         # Off the infra lock, the stream lock is what keeps a stack that sets
@@ -1111,6 +1181,451 @@ class StateLockTest(unittest.TestCase):
         # it is enough that the shared file is not what the bench saw.
         self.assertNotIn("KUBECONFIG=/shared/config\n", exempt.split("AFTER=")[0])
         self.assertIn("KUBECONFIG=/shared/config", run_bash(body_for(False)).stdout)
+
+
+class DeferredUnitsTest(unittest.TestCase):
+    """A deferred case (deferred_case_rep_seconds, #5570) leaves the first phase's lanes and
+    runs once the install's own first-run stage is done, from a launcher outside the job
+    table. These hold which cases are deferred, that the launcher waits for `clear` and then
+    launches, that its wait ends at EVAL_DEFERRED_STAGE_WAIT_SECONDS with the repetitions
+    recorded as infrastructure, and that the join is bounded."""
+
+    CONSTANT_NAMES = (
+        "EVAL_DEFERRED_STAGE_POLL_SECONDS",
+        "EVAL_DEFERRED_STAGE_WAIT_SECONDS",
+        "EVAL_DEFERRED_RUN_SECONDS",
+        "EVAL_DEFERRED_DONE_FILE",
+        "EVAL_DEFERRED_ABANDONED_FILE",
+        "EVAL_OWN_STAGE_UNAVAILABLE",
+        "EVAL_OWN_STAGE_CLEAR",
+        "EVAL_OWN_STAGE_PENDING",
+        "EVAL_OWN_STAGE_UNREADABLE",
+        "EVAL_OWN_STAGE_SCRIPT",
+        "EVAL_PAUSE_AUDITS_POD_POLL_SECONDS",
+        "EVAL_UNIT_LAUNCH_STAGGER_SECONDS",
+        "EVAL_CANCEL_MARKER",
+        "EVAL_DEFERRED_LOG_FILE",
+        "EVAL_DEFERRED_EXIT_WAIT_SECONDS",
+        "EVAL_DEFERRED_LOG_TAIL_LINES",
+    )
+
+    def constants(self, writable: bool = False) -> str:
+        """The script's own values; `writable` drops `readonly` so a test can shorten a bound."""
+        text = "\n".join(lifted_constant(name) for name in self.CONSTANT_NAMES)
+        return text.replace("readonly ", "") if writable else text
+
+    def matrix(self, *names: str) -> subprocess.CompletedProcess:
+        body = "\n".join(
+            [
+                lifted("deferred_case_rep_seconds"),
+                lifted("unit_state_lock"),
+                lifted("deferred_cases_for_matrix"),
+                "unit_phase() { echo 0; }",
+                "first_queued_rep() { echo 1; }",
+                "TASK_NAMES=(" + " ".join(names) + ")",
+                'echo "DEFERRED=$(deferred_cases_for_matrix)"',
+            ]
+        )
+        return run_bash(body)
+
+    def test_the_presubmit_shape_defers_the_oobe_case(self):
+        out = self.matrix("reliability-pdb-probe", "oobe-first-run-audits", "compliance-rbac-overgrant")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("DEFERRED=oobe-first-run-audits\n", out.stdout)
+
+    def test_a_case_sharing_its_state_lock_keeps_it_in_the_first_phase(self):
+        # The base nightly: the onboarding cases rewrite the markers the install's own stage
+        # reads, and before the deferral the oobe case held the lock that kept them off it.
+        out = self.matrix("bootstrap-discovery-fanout", "oobe-first-run-audits")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("DEFERRED=\n", out.stdout)
+        self.assertIn("bootstrap-discovery-fanout shares its state lock (onboarding)", out.stderr)
+
+    def test_a_case_not_named_is_never_deferred(self):
+        out = self.matrix("reliability-pdb-probe", "compliance-rbac-overgrant")
+        self.assertIn("DEFERRED=\n", out.stdout)
+
+    def launcher(self, states: list[str], *, started_ago: int = 0, wait: int | None = None, owner: str = "$$",
+                 abandoned: bool = False, cancelled: bool = False,
+                 abandon_after_first: bool = False) -> subprocess.CompletedProcess:
+        """run_deferred_units with own_stage_state answering `states` in turn (the last one
+        repeats), launch_units and the not-run path stubbed to log what they were given."""
+        body = "\n".join(
+            [
+                self.constants(writable=True),
+                lifted("deferred_launcher_may_go"),
+                lifted("deferred_launcher_gate"),
+                lifted("run_deferred_units"),
+                f"STATES=({' '.join(states)})",
+                # A file, not a variable: run_deferred_units reads the state in $(...).
+                'own_stage_state() { local i; i="$(cat "${TMPDIR}/n" 2>/dev/null || echo 0)"; '
+                'echo $((i + 1)) > "${TMPDIR}/n"; [ "${i}" -lt "${#STATES[@]}" ] || i=$((${#STATES[@]} - 1)); echo "${STATES[i]}"; }',
+                "sleep() { :; }",
+                'launch_units() { echo "LAUNCH parallelism=$2 pause=$3 seq=${UNIT_SEQ} env=${IN_DEFERRED_LAUNCHER:-}"; '
+                'printf "%s\\n" "$1" | sed "s/^/  QUEUED /"; '
+                + ('touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"; ' if abandon_after_first else "") + '}',
+                'STATE_DIR="${TMPDIR}"',
+                "UNIT_SEQ=4",
+                "DEFERRED_UNIT_SEQ_BASE=40",
+                *(['touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"'] if abandoned else []),
+                *(['touch "${STATE_DIR}/${EVAL_CANCEL_MARKER}"'] if cancelled else []),
+                'record_unit_not_run() { echo "NOT-RUN $1 rep $2: $3"; : > "${TMPDIR}/$1.rep$2.end"; }',
+                'finished_rep_count() { ls "${TMPDIR}/$1".rep*.end 2>/dev/null | wc -l | tr -d " "; }',
+                "case_repetitions() { echo 3; }",
+                'finish_case() { echo "GRADED $2"; }',
+                "TASK_NAMES=(other oobe-first-run-audits)",
+                "TASKS=(./tasks/other/task.yaml ./tasks/oobe-first-run-audits/task.yaml)",
+                "DEFERRED_CASES=oobe-first-run-audits",
+                "UNIT_QUEUE_DEFERRED=$'1 3000 1\\n2 3000 1\\n3 3000 1'",
+                f"EVAL_FANOUT_STARTED_EPOCH=$(( $(date -u +%s) - {started_ago} ))",
+                *([f"EVAL_DEFERRED_STAGE_WAIT_SECONDS={wait}"] if wait is not None else []),
+                f"run_deferred_units {owner}",
+                'echo "POLLS=$(cat "${TMPDIR}/n")"',
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            return subprocess.run(["bash", "-c", "set -uo pipefail\n" + body], capture_output=True, text=True,
+                                  check=False, env={**os.environ, "TMPDIR": tmp})
+
+    def test_it_waits_for_clear_then_launches_the_queue_one_at_a_time(self):
+        out = self.launcher(["pending", "unreadable", "pending", "clear"])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("POLLS=4\n", out.stdout)
+        # Numbered past the main shell's units, whose local ports derive from the same counter, one
+        # repetition per launch, each marked as the launcher's.
+        # launch_units does the stagger itself and checks the launcher's gate after it.
+        self.assertEqual(out.stdout.count("LAUNCH parallelism=1 pause=5 seq=40 env=1\n"), 3)
+        self.assertEqual(out.stdout.count("QUEUED "), 3)
+        self.assertNotIn("NOT-RUN", out.stdout)
+
+    def test_with_nothing_to_read_the_stage_with_it_launches_at_once(self):
+        # The case's own stack still waits for the stage, as before the deferral.
+        out = self.launcher(["unavailable"])
+        self.assertIn("POLLS=1\n", out.stdout)
+        self.assertEqual(out.stdout.count("LAUNCH parallelism=1"), 3)
+
+    def test_past_the_wait_it_records_each_repetition_and_grades_the_case_once(self):
+        out = self.launcher(["pending"], started_ago=100, wait=50)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("LAUNCH", out.stdout)
+        for rep in (1, 2, 3):
+            self.assertIn(f"NOT-RUN oobe-first-run-audits rep {rep}: deferred: the install's own first-run stage was still pending", out.stdout)
+        self.assertEqual(out.stdout.count("GRADED oobe-first-run-audits"), 1)
+        self.assertIn("still pending", out.stderr)
+
+    def test_after_the_join_gave_up_it_launches_and_records_nothing(self):
+        for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):
+            with self.subTest(states=states):
+                out = self.launcher(states, started_ago=ago, wait=wait, abandoned=True)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertNotIn("LAUNCH", out.stdout)
+                self.assertNotIn("NOT-RUN", out.stdout)
+                self.assertNotIn("GRADED", out.stdout)
+
+    def test_a_run_that_stops_waiting_mid_queue_starts_no_further_repetition(self):
+        out = self.launcher(["clear"], abandon_after_first=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.count("LAUNCH "), 1)
+
+    def test_a_stop_during_launch_units_own_pause_starts_nothing(self):
+        """lapis2002's repro, with the real launch_units: a stop that lands during its minter budget
+        pause, after the launcher's own check, must still start nothing (LAUNCH_GATE)."""
+        with tempfile.TemporaryDirectory() as state:
+            for stop, started in ((True, False), (False, True)):
+                with self.subTest(stop=stop):
+                    marker = pathlib.Path(state, "deferred-launcher.abandoned")
+                    marker.unlink(missing_ok=True)
+                    body = "\n".join([
+                        self.constants(),
+                        lifted("deferred_launcher_may_go"),
+                        lifted("deferred_launcher_gate"),
+                        lifted("launch_units"),
+                        f"STATE_DIR={state}",
+                        "TASK_NAMES=(oobe-first-run-audits)",
+                        "TASKS=(./tasks/oobe-first-run-audits/task.yaml)",
+                        'TASK_REUSE=("")', 'TASK_HAS_STACK=("")', 'TASK_STREAMS=("")',
+                        "INFRA_IN_FLIGHT_MAX=2",
+                        "unit_counts_toward_infra_limit() { return 1; }",
+                        "unit_takes_infra_lock() { return 1; }",
+                        "infra_lock_exempt() { return 0; }",
+                        "case_repetitions() { echo 3; }",
+                        "fence_live_cards() { :; }",
+                        ('minter_budget_pause() { touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"; }'
+                         if stop else "minter_budget_pause() { :; }"),
+                        'run_one_unit() { echo "STARTED $2 rep $3"; }',
+                        "DEFERRED_LAUNCHER_OWNER=$$",
+                        "LAUNCH_GATE=deferred_launcher_gate",
+                        'launch_units "1 3000 0" 1 0',
+                        "wait",
+                    ])
+                    out = run_bash(body)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertEqual("STARTED oobe-first-run-audits rep 1" in out.stdout, started, out.stdout + out.stderr)
+
+    def test_launch_units_without_a_gate_launches_as_before(self):
+        body = lifted("launch_units")
+        gate = body.index('if [ -n "${LAUNCH_GATE:-}" ]')
+        self.assertLess(body.index('sleep "${pause}"'), gate, "the gate runs after the pauses")
+        self.assertLess(body.index("minter_budget_pause"), gate)
+        self.assertLess(gate, body.index("run_one_unit "))
+
+    def test_a_cancelled_run_launches_and_records_nothing(self):
+        for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):
+            with self.subTest(states=states):
+                out = self.launcher(states, started_ago=ago, wait=wait, cancelled=True)
+                self.assertNotIn("LAUNCH", out.stdout)
+                self.assertNotIn("NOT-RUN", out.stdout)
+
+    def test_a_clear_read_after_the_script_is_gone_launches_nothing(self):
+        for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):
+            with self.subTest(states=states):
+                out = self.launcher(states, started_ago=ago, wait=wait, owner="2147483646")
+                self.assertNotIn("LAUNCH", out.stdout)
+                self.assertNotIn("GRADED", out.stdout)
+
+    def test_it_stops_when_the_script_that_started_it_is_gone(self):
+        out = self.launcher(["pending"], owner="2147483646")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("LAUNCH", out.stdout)
+        self.assertNotIn("NOT-RUN", out.stdout)
+
+    def join_body(self, state: str, *lines: str, writable: bool = False) -> str:
+        return "\n".join(
+            [
+                self.constants(writable=writable),
+                lifted("deferred_launcher_log"),
+                lifted("show_deferred_launcher_log"),
+                lifted("finish_deferred_launcher_on_exit"),
+                lifted("start_deferred_launcher"),
+                lifted("join_deferred_launcher"),
+                f"STATE_DIR={state}",
+                "DEFERRED_CASES=oobe-first-run-audits",
+                "UNIT_QUEUE_DEFERRED='1 3000 0'",
+                "EVAL_FANOUT_STARTED_EPOCH=$(date -u +%s)",
+                *lines,
+            ]
+        )
+
+    def test_the_launcher_writes_its_done_file_and_the_join_returns(self):
+        with tempfile.TemporaryDirectory() as state:
+            out = run_bash(self.join_body(
+                state,
+                'run_deferred_units() { echo "ran for $1" > "${STATE_DIR}/ran"; }',
+                "start_deferred_launcher",
+                "join_deferred_launcher",
+                'cat "${STATE_DIR}/ran"',
+                '[ -e "${STATE_DIR}/${EVAL_DEFERRED_DONE_FILE}" ] && echo DONE',
+            ))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("ran for ", out.stdout)
+        self.assertIn("DONE\n", out.stdout)
+
+    def test_a_failing_launcher_still_writes_its_done_file(self):
+        with tempfile.TemporaryDirectory() as state:
+            out = run_bash(self.join_body(
+                state,
+                "run_deferred_units() { exit 7; }",
+                "start_deferred_launcher",
+                "join_deferred_launcher",
+                "echo JOINED",
+            ))
+        self.assertIn("JOINED\n", out.stdout)
+        self.assertNotIn("going on without it", out.stderr)
+
+    def test_the_launcher_does_not_hold_the_jobs_stdout_or_stderr(self):
+        """bnaylor's review: a deferred unit still running after the script ends must not keep the
+        Prow job open, so the launcher and its units write to their own log, not the job's pipes."""
+        import time
+        with tempfile.TemporaryDirectory() as state:
+            body = self.join_body(
+                state,
+                'run_deferred_units() { echo LAUNCHER-OUT; echo LAUNCHER-ERR >&2; sleep 4; echo LATE; }',
+                "start_deferred_launcher",
+                "echo SCRIPT-DONE",
+            )
+            started = time.monotonic()
+            out = subprocess.run(["bash", "-c", "set -uo pipefail\n" + body], capture_output=True, text=True,
+                                 check=False, timeout=30)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3, "the job's pipes closed while the launcher still ran")
+            self.assertIn("SCRIPT-DONE", out.stdout)
+            for line in ("LAUNCHER-OUT", "LAUNCHER-ERR", "LATE"):
+                self.assertNotIn(line, out.stdout + out.stderr)
+            time.sleep(5)
+            log = pathlib.Path(state, "deferred-launcher.log").read_text(encoding="utf-8")
+            for line in ("LAUNCHER-OUT", "LAUNCHER-ERR", "LATE"):
+                self.assertIn(line, log)
+
+    def test_the_join_prints_the_log_once_and_the_exit_does_not_repeat_it(self):
+        with tempfile.TemporaryDirectory() as state:
+            out = run_bash(self.join_body(
+                state,
+                'run_deferred_units() { echo FROM-THE-LAUNCHER; }',
+                "start_deferred_launcher",
+                "join_deferred_launcher",
+                "finish_deferred_launcher_on_exit",
+            ))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.count("FROM-THE-LAUNCHER"), 1)
+
+    def test_the_exit_waits_only_its_bound_then_tails_the_log(self):
+        import time
+        with tempfile.TemporaryDirectory() as state:
+            pathlib.Path(state, "deferred-launcher.log").write_text("".join(f"line {n}\n" for n in range(300)),
+                                                                     encoding="utf-8")
+            body = self.join_body(state, "EVAL_DEFERRED_EXIT_WAIT_SECONDS=2", "EVAL_DEFERRED_LOG_TAIL_LINES=5",
+                                  "finish_deferred_launcher_on_exit", writable=True)
+            started = time.monotonic()
+            out = run_bash(body)
+            elapsed = time.monotonic() - started
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertGreaterEqual(elapsed, 2)
+        self.assertLess(elapsed, 6)
+        self.assertIn("still running 2s into the exit", out.stderr)
+        self.assertIn("line 299\n", out.stdout)
+        self.assertNotIn("line 294\n", out.stdout)
+
+    def test_the_exit_returns_once_the_launcher_is_done(self):
+        import time
+        with tempfile.TemporaryDirectory() as state:
+            pathlib.Path(state, "deferred-launcher.done").touch()
+            started = time.monotonic()
+            out = run_bash(self.join_body(state, "finish_deferred_launcher_on_exit"))
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2)
+        self.assertNotIn("still running", out.stderr)
+
+    def test_the_exit_trap_waits_after_the_dashboard_and_before_the_heartbeat_stops(self):
+        body = lifted("profile_and_dump_on_exit")
+        wait = body.index("finish_deferred_launcher_on_exit")
+        self.assertLess(body.index("publish_eval_dashboard"), wait)
+        self.assertLess(wait, body.index('kill "${EVAL_HEARTBEAT_PID'))
+
+    def test_the_join_gives_up_at_its_bound(self):
+        with tempfile.TemporaryDirectory() as state:
+            out = run_bash(self.join_body(
+                state,
+                "EVAL_DEFERRED_STAGE_WAIT_SECONDS=1",
+                "EVAL_DEFERRED_RUN_SECONDS=1",
+                "EVAL_FANOUT_STARTED_EPOCH=$(( $(date -u +%s) - 10 ))",
+                "join_deferred_launcher",
+                "echo JOINED",
+                writable=True,
+            ))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("JOINED\n", out.stdout)
+        self.assertIn("going on without it", out.stderr)
+
+    def test_a_join_that_gives_up_tells_the_launcher_to_stop(self):
+        with tempfile.TemporaryDirectory() as state:
+            out = run_bash(self.join_body(
+                state,
+                "EVAL_DEFERRED_STAGE_WAIT_SECONDS=1",
+                "EVAL_DEFERRED_RUN_SECONDS=1",
+                "EVAL_FANOUT_STARTED_EPOCH=$(( $(date -u +%s) - 10 ))",
+                "join_deferred_launcher",
+                '[ -e "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}" ] && echo MARKED',
+                writable=True,
+            ))
+        self.assertIn("MARKED\n", out.stdout)
+
+    def test_a_launcher_unit_does_not_grade_once_the_run_abandoned_it(self):
+        with tempfile.TemporaryDirectory() as state:
+            base = [
+                self.constants(),
+                lifted("finish_case"),
+                f"STATE_DIR={state}",
+                f"EVAL_GRADING_LOG={state}/grading.log",
+                "EVAL_GRADING_LOG_FILE=grading.log",
+                "lock_acquire() { :; }",
+                "lock_release() { :; }",
+                'grade_case() { echo "GRADED $2" >&2; }',
+                "record_case() { :; }",
+            ]
+            for env, marker, graded in (("1", True, False), ("", True, True), ("1", False, True)):
+                with self.subTest(env=env, marker=marker):
+                    lines = [*base, f"IN_DEFERRED_LAUNCHER={env}"]
+                    lines.append('touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"' if marker
+                                 else 'rm -f "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"')
+                    out = run_bash("\n".join([*lines, "finish_case ./tasks/x/task.yaml case-x"]))
+                    self.assertEqual("GRADED case-x" in out.stderr, graded, out.stderr)
+
+    def test_every_exit_abandons_the_launcher_before_anything_slow(self):
+        body = lifted("profile_and_dump_on_exit")
+        write = body.index('"${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"')
+        # Right after the collector's signal, which stays first (tests/test_ci_replay_shadow.py).
+        self.assertLess(body.index("signal_replay_shadow_collector"), write)
+        self.assertLess(write, body.index("collect_bench_results"))
+
+    def test_the_stage_wait_is_the_stacks_own_wait(self):
+        # The case gave up at the stack's own_wait before the deferral; the launcher gives up at
+        # the same point, counted from the same start.
+        tf = (REPO_ROOT / "bench" / "tf" / "prebuilt" / "oobe-first-run-audits" / "main.tf").read_text(encoding="utf-8")
+        own_wait = int(re.search(r"^\s*own_wait\s*=\s*(\d+)", tf, re.MULTILINE).group(1))
+        wait = int(lifted_constant("EVAL_DEFERRED_STAGE_WAIT_SECONDS").split("=", 1)[1])
+        self.assertEqual(wait, own_wait)
+
+    def test_the_seq_base_clears_every_main_shell_unit(self):
+        src = SCRIPT.read_text(encoding="utf-8")
+        line = re.search(r"^DEFERRED_UNIT_SEQ_BASE=.*$", src, re.MULTILINE).group(0)
+        # CLUSTER_TOTAL: the cases whose stack creates a GKE cluster, run last (#8819).
+        for total in ("UNIT_TOTAL", "WRITER_TOTAL", "SCOPE_TOTAL", "CLUSTER_TOTAL", "UNIT_SEQ"):
+            self.assertIn(total, line)
+        # Set after the replay lane's live arm has numbered its units, before the launcher forks.
+        self.assertLess(src.index("\nrun_replay_lane_live_arm\n"), src.index(line))
+        self.assertLess(src.index(line), src.index("\nstart_deferred_launcher\n"))
+
+    def test_with_no_deferred_queue_nothing_starts_or_waits(self):
+        with tempfile.TemporaryDirectory() as state:
+            out = run_bash(self.join_body(
+                state,
+                "UNIT_QUEUE_DEFERRED=''",
+                "run_deferred_units() { echo RAN; }",
+                "start_deferred_launcher",
+                "join_deferred_launcher",
+                'ls "${STATE_DIR}"',
+                "echo END",
+            ))
+        self.assertEqual(out.stdout, "END\n")
+
+    def test_own_stage_state_refuses_without_a_project_context(self):
+        for setup, why in (
+            ("PROJECT_ID=''; AGENT_CLUSTER_CONTEXT=gke_p_z_c; TARGET_NAMESPACE=ns", "no project"),
+            ("PROJECT_ID=p; AGENT_CLUSTER_CONTEXT=gke_other_z_c; TARGET_NAMESPACE=ns", "a context outside the project"),
+        ):
+            with self.subTest(why=why):
+                out = run_bash("\n".join([
+                    self.constants(),
+                    lifted("own_stage_state"),
+                    'kubectl() { echo "SHOULD-NOT-RUN"; }',
+                    "ready_gateway_pod() { echo pod-0; }",
+                    setup,
+                    "own_stage_state",
+                ]))
+                self.assertEqual(out.stdout, "unavailable\n")
+
+    def test_own_stage_state_passes_clear_and_pending_and_nothing_else(self):
+        for answer, expected in (("clear", "clear"), ("pending", "pending"), ("Traceback", "unreadable"), ("", "unreadable")):
+            with self.subTest(answer=answer):
+                out = run_bash("\n".join([
+                    self.constants(),
+                    lifted_constant("EVAL_GATEWAY_CONTAINER"),
+                    lifted_constant("EVAL_GATEWAY_PYTHON"),
+                    lifted_constant("EVAL_GATEWAY_HOME"),
+                    lifted_constant("EVAL_SANDBOX_EXEC_TIMEOUT"),
+                    lifted_constant("EVAL_PAUSE_AUDITS_POD_WAIT_SECONDS"),
+                    lifted("own_stage_state"),
+                    f"SCRIPT_DIR={REPO_ROOT / 'hack'}",
+                    "PROJECT_ID=p; AGENT_CLUSTER_CONTEXT=gke_p_z_c; TARGET_NAMESPACE=ns",
+                    "ready_gateway_pod() { echo pod-0; }",
+                    f'kubectl() {{ cat >/dev/null; printf "%s" "{answer}"; }}',
+                    "own_stage_state",
+                ]))
+                self.assertEqual(out.stdout, expected + "\n", out.stderr)
+
+    def test_own_stage_state_reads_with_the_cases_own_script(self):
+        path = re.search(r'"(.*)"', lifted_constant("EVAL_OWN_STAGE_SCRIPT")).group(1)
+        self.assertTrue((REPO_ROOT / path).is_file())
 
 
 if __name__ == "__main__":

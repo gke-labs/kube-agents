@@ -354,7 +354,6 @@ LINK_EXEMPT_FAMILY_GLOBS = (
     # Persona fixtures and adapter goldens: test inputs and outputs a test reads, named
     # as a harness names them (CLAUDE.md, SKILL.md); a reader reaches the package README.
     "a2a/lib/persona/testdata/example/**",
-    "a2a/lib/persona/claudecode/testdata/golden/**",
     "agents/chat/defaults/onboarding/*.md",
     "agents/cluster/*.md",
     "agents/cluster/skills/*/SKILL.md",

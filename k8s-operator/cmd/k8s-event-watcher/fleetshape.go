@@ -24,7 +24,6 @@ import (
 	"time"
 
 	container "google.golang.org/api/container/v1"
-	"k8s.io/client-go/kubernetes"
 
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/clusterprofiles"
 )
@@ -248,7 +247,7 @@ func (p *fleetShapeProbe) measureCluster(ctx context.Context, tc targetCluster) 
 // remainingItemCount the server reports beside it. A list the server did not
 // page is complete, and its length is the count; one it paged without a
 // remaining count is errListUncountable.
-func countList(ctx context.Context, client kubernetes.Interface, path string, timeout time.Duration) (int64, error) {
+func countList(ctx context.Context, client coreV1Client, path string, timeout time.Duration) (int64, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	raw, err := client.CoreV1().RESTClient().Get().

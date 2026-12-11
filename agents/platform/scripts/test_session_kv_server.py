@@ -375,6 +375,20 @@ class TestSessionKvServerApi(unittest.TestCase):
             self.assertEqual(self.client.put(f"/v1/sessions/{sid}/route", json=body).status_code, 200, bad)
             self.assertNotIn("task_id", self.client.get(f"/v1/sessions/{sid}/metadata").json()["conversation_route"], bad)
 
+    def test_an_inject_route_is_held_to_the_inject_doors_key(self):
+        # The eval inject door's conversations are a platform the gateway can
+        # hold (its chat.notify.inject route, armed on an eval install only):
+        # a route naming it is recorded for an inject: key and refused for
+        # any other backend's key, as every platform's is.
+        sid = "a2a-ctx-0123abcd"
+        body = {"platform": "inject", "conversation": "inject:eval/run-1", "context_id": "ctx-0123abcd"}
+        self.assertEqual(self.client.put(f"/v1/sessions/{sid}/route", json=body).status_code, 200)
+        self.assertEqual(self.client.get(f"/v1/sessions/{sid}/metadata").json()["conversation_route"],
+                         {"platform": "inject", "conversation": "inject:eval/run-1", "context_id": "ctx-0123abcd"})
+        for conversation in ("console:tab-1", "slack:dm/D123", "inject:"):
+            body["conversation"] = conversation
+            self.assertEqual(self.client.put(f"/v1/sessions/{sid}/route", json=body).status_code, 400, conversation)
+
     def test_a_route_keeps_valid_user_id_and_chat_type(self):
         sid = "a2a-ctx-0123abcd"
         hmac_user = "hmac:0123456789abcdef0123456789abcdef"
@@ -482,6 +496,139 @@ class TestSessionKvServerApi(unittest.TestCase):
         self.assertEqual(data["chat_id"], "test-chat")
         self.assertEqual(data["thread_id"], "test-thread")
         self.assertEqual(data["report"], "This is a test report with Option A and Option B")
+
+    def test_a_second_incident_for_a_thread_keeps_the_first_by_default(self):
+        # The kanban notifier's writes: the first report, the one carrying
+        # the options, is the one a reply reads.
+        for report in ("first, with Option A", "second"):
+            resp = self.client.post("/v1/incidents", json={"chat_id": "c1", "thread_id": "t1", "report": report})
+            self.assertEqual(resp.status_code, 200)
+        resp = self.client.post(
+            "/v1/incidents", json={"chat_id": "c1", "thread_id": "t1", "report": "third", "replace": False}
+        )
+        self.assertEqual(resp.status_code, 200)
+        got = self.client.get("/v1/incidents/by-thread?chat_id=c1&thread_id=t1").json()
+        self.assertEqual(got["report"], "first, with Option A")
+
+    def test_a_replacing_incident_keeps_the_newest_and_restarts_its_age(self):
+        # The gateway's scheduled reports: one thread per schedule per day,
+        # and a reply reads the newest, aged from when it was stored, on a
+        # row the same source wrote.
+        import sqlite3
+        from datetime import datetime, timedelta, timezone
+
+        old_time = (datetime.now(timezone.utc) - timedelta(days=13)).strftime("%Y-%m-%d %H:%M:%S")
+        with sqlite3.connect(temp_db_path) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, created_at, source) VALUES (?, ?, ?, ?, ?)",
+                    ("C0HOME", "1763100000.000100", "the day's first report", old_time, "a2a-schedule"),
+                )
+        resp = self.client.post(
+            "/v1/incidents",
+            json={"chat_id": "C0HOME", "thread_id": "1763100000.000100", "report": "the newest",
+                  "replace": True, "source": "a2a-schedule"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"status": "stored"})
+        got = self.client.get("/v1/incidents/by-thread?chat_id=C0HOME&thread_id=1763100000.000100").json()
+        self.assertEqual(got["report"], "the newest")
+        with sqlite3.connect(temp_db_path) as conn:
+            (created_at,) = conn.execute(
+                "SELECT created_at FROM incidents WHERE chat_id = ? AND thread_id = ?",
+                ("C0HOME", "1763100000.000100"),
+            ).fetchone()
+        self.assertGreater(created_at, old_time, "the replaced report kept the old report's age")
+        # A first write with replace stores as any first write does.
+        resp = self.client.post(
+            "/v1/incidents",
+            json={"chat_id": "C0HOME", "thread_id": "1763100000.000200", "report": "x", "replace": True,
+                  "source": "a2a-schedule"},
+        )
+        self.assertEqual(resp.json(), {"status": "stored"})
+        # A second replacing write through the API, as the gateway's second
+        # report of the day sends it, replaces the first the API stored.
+        resp = self.client.post(
+            "/v1/incidents",
+            json={"chat_id": "C0HOME", "thread_id": "1763100000.000200", "report": "the day's second report",
+                  "replace": True, "source": "a2a-schedule"},
+        )
+        self.assertEqual(resp.json(), {"status": "stored"})
+        got = self.client.get("/v1/incidents/by-thread?chat_id=C0HOME&thread_id=1763100000.000200").json()
+        self.assertEqual(got["report"], "the day's second report")
+
+    def test_a_replacing_incident_leaves_another_writers_row(self):
+        # A row the relay, the notifier or a triage card stored (source ''),
+        # or another named source, stays first-write-wins under replace.
+        for thread, (first_source, first_body) in {
+            "t-legacy": ("", {}),
+            "t-other": ("other-writer", {"replace": True, "source": "other-writer"}),
+        }.items():
+            resp = self.client.post(
+                "/v1/incidents", json={"chat_id": "C0HOME", "thread_id": thread, "report": "the first", **first_body}
+            )
+            self.assertEqual(resp.json(), {"status": "stored"}, thread)
+            resp = self.client.post(
+                "/v1/incidents",
+                json={"chat_id": "C0HOME", "thread_id": thread, "report": "the gateway's", "replace": True,
+                      "source": "a2a-schedule"},
+            )
+            self.assertEqual(resp.status_code, 200, thread)
+            self.assertEqual(resp.json(), {"status": "kept"}, thread)
+            got = self.client.get(f"/v1/incidents/by-thread?chat_id=C0HOME&thread_id={thread}").json()
+            self.assertEqual(got["report"], "the first", f"{thread} (first written by {first_source!r})")
+
+    def test_an_incident_replace_that_is_not_a_boolean_is_refused(self):
+        for value in ("true", 1, None, [True]):
+            resp = self.client.post(
+                "/v1/incidents",
+                json={"chat_id": "c2", "thread_id": "t2", "report": "r", "replace": value, "source": "a2a-schedule"},
+            )
+            self.assertEqual(resp.status_code, 400, f"replace={value!r}")
+        self.assertEqual(
+            self.client.get("/v1/incidents/by-thread?chat_id=c2&thread_id=t2").status_code, 404,
+            "a refused write stored something",
+        )
+
+    def test_an_incident_replace_needs_a_valid_source(self):
+        for body, why in (
+            ({"replace": True}, "replace with no source"),
+            ({"replace": True, "source": ""}, "replace with an empty source"),
+            ({"replace": True, "source": "A2A_Schedule"}, "a source outside a-z0-9-"),
+            ({"replace": True, "source": "x" * 33}, "a source over 32 characters"),
+            ({"source": 7}, "a source that is not a string"),
+        ):
+            resp = self.client.post("/v1/incidents", json={"chat_id": "c3", "thread_id": "t3", "report": "r", **body})
+            self.assertEqual(resp.status_code, 400, why)
+        self.assertEqual(self.client.get("/v1/incidents/by-thread?chat_id=c3&thread_id=t3").status_code, 404)
+
+    def test_init_db_adds_the_incident_source_column_to_an_existing_table(self):
+        # A database from before `source`: init_db adds it, keeps the rows,
+        # reads them back as '' (never replaceable), and runs again cleanly.
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        legacy_db = Path(tempfile.mkdtemp()) / "legacy.db"
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute(
+                "CREATE TABLE incidents (chat_id TEXT NOT NULL, thread_id TEXT NOT NULL, report TEXT NOT NULL, "
+                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (chat_id, thread_id))"
+            )
+            conn.execute("INSERT INTO incidents (chat_id, thread_id, report) VALUES ('C0HOME', 't1', 'legacy')")
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(legacy_db)):
+            session_kv_server.init_db()
+            session_kv_server.init_db()
+            with sqlite3.connect(legacy_db) as conn:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(incidents)")}
+                rows = conn.execute("SELECT report, source FROM incidents").fetchall()
+            self.assertIn("source", columns)
+            self.assertEqual(rows, [("legacy", "")])
+            resp = self.client.post(
+                "/v1/incidents",
+                json={"chat_id": "C0HOME", "thread_id": "t1", "report": "new", "replace": True, "source": "a2a-schedule"},
+            )
+            self.assertEqual(resp.json(), {"status": "kept"})
 
     def test_get_incident_not_found(self):
         get_resp = self.client.get("/v1/incidents/by-thread?chat_id=missing&thread_id=missing")
@@ -1542,6 +1689,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
         ("GET", "/v1/sessions/sess-1/tasks", None),
         ("POST", "/v1/sessions/sess-1/cards/stop", {"context_id": "c"}),
         ("POST", "/v1/board/actions", {"action": "retry", "tasks": ["t-1"]}),
+        ("POST", "/v1/kanban/session-cards", {"session_id": "a2a-c"}),
         ("GET", "/v1/tasks", None),
         ("GET", "/v1/tasks/t-1", None),
         ("PUT", "/v1/sessions/sess-1/origin", {"origin": "chat", "platform": "slack"}),
@@ -1646,7 +1794,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
         answer for them rather than a fallback.
         """
         watcher_kinds = {"k8s-event", "k8s-event-followup"}
-        handled = watcher_kinds | {session_kv_server.INJECT_KIND_DRIFT, session_kv_server.INJECT_KIND_STALL}
+        handled = watcher_kinds | {session_kv_server.INJECT_KIND_DRIFT, session_kv_server.INJECT_KIND_STALL, session_kv_server.INJECT_KIND_STALL_UPDATE}
         self.assertEqual(set(session_kv_server.INJECT_KINDS_SUPPORTED), handled)
 
     def test_protected_routes_reject_a_missing_key(self):
@@ -2781,8 +2929,11 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             self._board(cards=[("t-label", "a2a-elsewhere", self.FIX_URL)], subs=[("t-label", "C1", "1700.1")])
             self.assertEqual(self._inject("threadfix-api-6cfdb6b98b-bbbbb")["status"], "injected")
 
-    def _apply_in_thread(self, session, thread_id):
-        """Route `session` to Slack thread C1/`thread_id`, store its report and an `apply` there; returns the apply's time."""
+    def _apply_in_thread(self, session, thread_id, card=None):
+        """Route `session` to Slack thread C1/`thread_id`, store its report and an `apply` there; returns the apply's time.
+
+        `card` is the (card_chat_id, card_thread_id) the A2A gateway's bridge sends with it, if any.
+        """
         import sqlite3
         with sqlite3.connect(temp_db_path) as conn, conn:
             conn.execute(
@@ -2792,10 +2943,10 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             conn.execute(
                 "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES ('C1', ?, 'report')", (thread_id,)
             )
-        self.assertEqual(
-            self.client.post("/v1/incidents/apply", json={"chat_id": "C1", "thread_id": thread_id}).json(),
-            {"status": "recorded"},
-        )
+        body = {"chat_id": "C1", "thread_id": thread_id}
+        if card:
+            body.update(card_chat_id=card[0], card_thread_id=card[1])
+        self.assertEqual(self.client.post("/v1/incidents/apply", json=body).json(), {"status": "recorded"})
         with sqlite3.connect(temp_db_path) as conn:
             return conn.execute(
                 "SELECT MAX(applied_at) FROM incident_applies WHERE chat_id = 'C1' AND thread_id = ?", (thread_id,)
@@ -2817,6 +2968,48 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             reply = self._inject("applyfix-api-6cfdb6b98b-bbbbb")
         self.assertEqual(reply, {"status": "folded", "duplicate_of": str(anchor_id), "pull_request": self.FIX_URL})
         remind.assert_called_once_with(session, "applyfix-api", "BackOff", self.FIX_URL)
+
+    def test_the_card_an_apply_through_the_a2a_gateway_files_holds(self):
+        # #4381: a card filed in an A2A turn is subscribed to that turn's
+        # session and conversation key, not to the incident's thread, so the
+        # hold finds it by the address the bridge recorded with the apply.
+        assignee = session_kv_server.INCIDENT_PR_ASSIGNEE
+        card = ("a2a-ctx-apply", "slack:C1/1700.5")
+        with patch.object(session_kv_server, "INCIDENT_WORKLOAD_DEDUP_SECONDS", self.WINDOW), \
+                patch.object(session_kv_server, "_proposal_state", return_value="open"), \
+                patch.object(session_kv_server, "_remind_fix_pull_request") as remind:
+            anchor_id, session = self._first_incident("a2aapply-api-6cfdb6b98b-aaaaa")
+            applied_at = self._apply_in_thread(session, "1700.5", card=card)
+            self._board(
+                cards=[("t-a2a", card[0], self.FIX_URL, assignee, applied_at + 60)],
+                subs=[("t-a2a", *card)],
+            )
+            reply = self._inject("a2aapply-api-6cfdb6b98b-bbbbb")
+        self.assertEqual(reply, {"status": "folded", "duplicate_of": str(anchor_id), "pull_request": self.FIX_URL})
+        remind.assert_called_once_with(session, "a2aapply-api", "BackOff", self.FIX_URL)
+
+    def test_an_a2a_card_does_not_hold_for_an_apply_recorded_without_its_address(self):
+        # The control, and the bug as it stood: the apply alone, at the
+        # incident's thread, cannot reach a card subscribed elsewhere.
+        assignee = session_kv_server.INCIDENT_PR_ASSIGNEE
+        with patch.object(session_kv_server, "INCIDENT_WORKLOAD_DEDUP_SECONDS", self.WINDOW), \
+                patch.object(session_kv_server, "_proposal_state", return_value="open"):
+            _anchor, session = self._first_incident("a2anocard-api-6cfdb6b98b-aaaaa")
+            applied_at = self._apply_in_thread(session, "1700.6")
+            self._board(
+                cards=[("t-a2a", "a2a-ctx-apply", self.FIX_URL, assignee, applied_at + 60)],
+                subs=[("t-a2a", "a2a-ctx-apply", "slack:C1/1700.6")],
+            )
+            self.assertEqual(self._inject("a2anocard-api-6cfdb6b98b-bbbbb")["status"], "injected")
+
+    def test_an_apply_names_its_card_address_whole_or_not_at_all(self):
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES ('C1', '1700.7', 'report')")
+        for half in ({"card_chat_id": "a2a-x"}, {"card_thread_id": "slack:C1/1700.7"}):
+            with self.subTest(half=half):
+                response = self.client.post("/v1/incidents/apply", json={"chat_id": "C1", "thread_id": "1700.7", **half})
+                self.assertEqual(response.status_code, 400)
 
     def test_only_the_first_fix_card_after_an_apply_counts(self):
         # A later card in the thread is something else asked there.
@@ -8905,6 +9098,141 @@ class TestStallInject(unittest.TestCase):
         response = self.client.get("/healthz")
         self.assertIn(session_kv_server.INJECT_KIND_STALL, response.json()["inject_kinds"])
 
+    # #8868: a stall whose workload's event incident is open folds into it.
+
+    def _event_anchor(self, fold_key, session="evt-sess", kind="Pod", severity="Warning", notified=True, namespace="checkout", cluster="prod-us-east1"):
+        return session_kv_server.record_intercepted_event(
+            cluster=cluster, namespace=namespace, workload=fold_key, object_uid=f"uid-{fold_key}-{session}",
+            object_kind=kind, reason="BackOff", message="back-off restarting", severity=severity, occurrences=1,
+            notified=notified, session_id=session, fold_key=fold_key,
+        )
+
+    def _clear_events(self):
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            with conn:
+                conn.execute("DELETE FROM intercepted_events WHERE reason = 'BackOff'")
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_a_stall_every_object_of_which_has_an_open_event_incident_folds(self, trigger, post):
+        self.addCleanup(self._clear_events)
+        anchor_deploy = self._event_anchor("checkout-api", session="evt-a")
+        # An event on the Gateway itself folds on its own name (_fold_key).
+        self._event_anchor("edge", session="evt-b", kind="Gateway")
+        response = self._inject()
+        self.assertEqual(response.json()["status"], session_kv_server.STALL_FOLDED_STATUS)
+        trigger.assert_not_called()
+        self.assertEqual(sorted((c.args[0], tuple(c.args[2])) for c in post.call_args_list),
+                         [("evt-a", ("Deployment/checkout-api",)), ("evt-b", ("Gateway/edge",))])
+        (row,) = self._rows()
+        self.assertEqual(row[8], 0, "a folded row is not notified, so it never anchors or spends a budget")
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            dup = conn.execute("SELECT duplicate_of FROM intercepted_events WHERE reason = ?", (session_kv_server.STALL_LEDGER_REASON,)).fetchone()[0]
+        self.assertEqual(dup, anchor_deploy)
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_a_partly_covered_stall_alerts_only_what_no_incident_covers(self, trigger, post):
+        self.addCleanup(self._clear_events)
+        self._event_anchor("checkout-api", session="evt-a")
+        self.assertEqual(self._inject().json()["status"], "injected")
+        delivered = trigger.call_args.args[2]
+        self.assertEqual({o["object"] for o in delivered["objects"]}, {"Gateway/edge"})
+        self.assertIn("Gateway/edge", trigger.call_args.args[1])
+        self.assertNotIn("checkout-api", trigger.call_args.args[1])
+        self.assertEqual([(c.args[0], c.args[2]) for c in post.call_args_list], [("evt-a", ["Deployment/checkout-api"])])
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_no_fold_without_an_open_admitted_incident_in_the_same_place(self, trigger, post):
+        self.addCleanup(self._clear_events)
+        self._event_anchor("checkout-api", session="evt-x", notified=False)
+        self._event_anchor("checkout-api", session="evt-y", namespace="other")
+        self._event_anchor("checkout-api", session="evt-z", cluster="other-cluster")
+        self._event_anchor("checkout-api", session="evt-w", kind="StatefulSet")
+        self.assertEqual(self._inject().json()["status"], "injected")
+        post.assert_not_called()
+        self.assertEqual(len(trigger.call_args.args[2]["objects"]), 3)
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_no_fold_past_the_window_or_with_folding_off(self, trigger, post):
+        self.addCleanup(self._clear_events)
+        anchor = self._event_anchor("checkout-api", session="evt-old")
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            with conn:
+                conn.execute("UPDATE intercepted_events SET created_at = datetime('now', ?) WHERE id = ?",
+                             (f"-{session_kv_server.INCIDENT_WORKLOAD_DEDUP_SECONDS + 60} seconds", anchor))
+        self.assertEqual(self._inject().json()["status"], "injected")
+        self._event_anchor("checkout-api", session="evt-new")
+        with patch.object(session_kv_server, "INCIDENT_WORKLOAD_DEDUP_SECONDS", 0):
+            self.assertEqual(self._inject().json()["status"], "injected")
+        post.assert_not_called()
+
+    def test_the_stall_fold_key_matches_the_event_sides(self):
+        # A Pod with a controller folds on it (_fold_key); the stall names the controller itself.
+        cases = {
+            "Deployment/crashy": ("Deployment", session_kv_server._fold_key("Pod", "crashy-6d9f-abcde", "Deployment/crashy"), session_kv_server._fold_key("Deployment", "crashy")),
+            "StatefulSet/web": ("StatefulSet", session_kv_server._fold_key("Pod", "web-0", "StatefulSet/web"), session_kv_server._fold_key("StatefulSet", "web")),
+        }
+        for obj, want in cases.items():
+            self.assertEqual(session_kv_server._stall_fold_key(obj), want, obj)
+        self.assertIsNone(session_kv_server._stall_fold_key("noslash"))
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_the_cuj_ledger_gives_two_alerts_not_five(self, trigger, post):
+        # #8868's run: two event alerts, then the stall watch at 11:30, 12:00 and 12:30.
+        self.addCleanup(self._clear_events)
+        self._event_anchor("crashy", session="evt-crashy", namespace="cuj-demo")
+        self._event_anchor("checkout", session="evt-checkout", namespace="cuj-demo")
+        for session, objects in (("s1", ["Deployment/crashy"]), ("s2", ["Deployment/checkout"]), ("s3", ["Deployment/crashy", "Deployment/checkout"])):
+            answer = self._inject(session_id=session, namespace="cuj-demo",
+                                  objects=[{"object": o, "heuristic": "stale-condition", "stalled_for": "30m"} for o in objects])
+            self.assertEqual(answer.json()["status"], session_kv_server.STALL_FOLDED_STATUS)
+        trigger.assert_not_called()
+        self.assertEqual({c.args[0] for c in post.call_args_list}, {"evt-crashy", "evt-checkout"})
+
+    def _update(self, session_id="stall-sess", **overrides):
+        payload = {"kind": session_kv_server.INJECT_KIND_STALL_UPDATE, "cluster": "prod-us-east1", "namespace": "checkout",
+                   "objects": [{"object": "Deployment/cart-api"}], **overrides}
+        return self.client.post(f"/sessions/{session_id}/inject", json={"message": json.dumps(payload)})
+
+    @patch.object(session_kv_server, "_send_to_chat", return_value="ts")
+    @patch.object(session_kv_server, "_comment_alert_card", return_value=True)
+    @patch.object(session_kv_server, "_lookup_session_routing", return_value=("slack", "C1", "1234.5"))
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_an_update_is_one_line_in_the_thread_with_no_row_quota_turn_or_card(self, trigger, routing, comment, send):
+        before = len(self._rows())
+        self.assertEqual(self._update().json()["status"], session_kv_server.STALL_UPDATED_STATUS)
+        trigger.assert_not_called()
+        self.assertEqual(len(self._rows()), before)
+        (call,) = send.call_args_list
+        self.assertEqual(call.args[2:4], ("C1", "1234.5"), "a reply in the alert's own thread")
+        self.assertIn("Deployment/cart-api", call.args[1])
+        self.assertIn("`checkout`", call.args[1])
+        comment.assert_not_called()  # the card is what a triage agent reads; no text of this reaches a model
+
+    @patch.object(session_kv_server, "_send_to_chat")
+    @patch.object(session_kv_server, "_comment_alert_card")
+    @patch.object(session_kv_server, "_lookup_session_routing", return_value=("", "", ""))
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_an_update_with_no_thread_is_a_ledger_row_only(self, trigger, routing, comment, send):
+        before = len(self._rows())
+        self.assertEqual(self._update().json()["status"], session_kv_server.STALL_UPDATED_STATUS)
+        comment.assert_not_called()
+        send.assert_not_called()
+        trigger.assert_not_called()
+        rows = self._rows()
+        self.assertEqual(len(rows), before + 1)
+        self.assertEqual(rows[-1][8], 0, "unnotified: it neither anchors nor spends a budget")
+
+    def test_an_update_naming_nothing_is_refused(self):
+        self.assertEqual(self._update(objects=[]).status_code, 400)
+
     @patch.object(session_kv_server, "trigger_agent_troubleshooter")
     def test_a_stall_record_is_not_rendered_as_a_pod_event(self, trigger):
         self.assertEqual(self._inject().json()["status"], "injected")
@@ -9420,6 +9748,31 @@ class TestReadOnlyActivityFeed(unittest.TestCase):
         self.assertEqual(len(detail["events"]), 1)
         self.assertEqual(len(detail["comments"]), 1)
         self.assertEqual(self.client.get("/v1/tasks/no-such-task").status_code, 404)
+
+    def test_kanban_task_feeds_carry_the_cards_origin_stamp(self):
+        import sqlite3
+
+        self._create_kanban_schema()
+        with sqlite3.connect(self.kanban_path) as conn:
+            for task_id, created in (("t_1", 100.0), ("t_2", 110.0)):
+                conn.execute(
+                    "INSERT INTO tasks (id, title, assignee, status, session_id, created_at) "
+                    "VALUES (?, 'card', 'platform', 'done', 'k8s-evt-1', ?)",
+                    (task_id, created),
+                )
+        # A board with no stamp table yet: every card's origin is null, not a 503.
+        feed = self.client.get("/v1/tasks").json()
+        self.assertEqual({t["id"]: t["origin"] for t in feed["tasks"]}, {"t_1": None, "t_2": None})
+        self.assertIsNone(self.client.get("/v1/tasks/t_1").json()["task"]["origin"])
+
+        with sqlite3.connect(self.kanban_path) as conn:
+            conn.execute(session_kv_server.KANBAN_TASK_ORIGINS_SCHEMA)
+            conn.execute("INSERT INTO kanban_task_origins (task_id, origin, origin_platform) VALUES ('t_1', 'event', '')")
+        feed = self.client.get("/v1/tasks").json()
+        self.assertEqual({t["id"]: t["origin"] for t in feed["tasks"]}, {"t_1": "event", "t_2": None})
+        sess = self.client.get("/v1/sessions/k8s-evt-1/tasks").json()
+        self.assertEqual([(t["id"], t["origin"]) for t in sess["tasks"]], [("t_1", "event"), ("t_2", None)])
+        self.assertEqual(self.client.get("/v1/tasks/t_1").json()["task"]["origin"], "event")
 
     def test_init_db_adds_changed_paths_to_an_existing_post_merge_records(self):
         import sqlite3
@@ -10414,10 +10767,10 @@ class TestTaskWorkerStepsFeed(unittest.TestCase):
         import time
 
         crafted_line = "curl " * 20000 + "mysql " * 20000
-        t0 = time.monotonic()
+        t0 = time.process_time()
         cleaned = session_kv_server._scrub_worker_step_text("tool_result", crafted_line)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.0, f"regex took {elapsed:.2f}s, expected < 1s")
+        elapsed = time.process_time() - t0
+        self.assertLess(elapsed, 1.0, f"regex took {elapsed:.2f}s CPU, expected < 1s")
         self.assertEqual(cleaned, crafted_line)
 
     def test_secret_read_command_detector_covers_every_output_form(self):
@@ -11954,6 +12307,21 @@ class TestCardStop(unittest.TestCase):
         body = self.stop(conversation=conversation).json()
         self.assertEqual(self.stopped_ids(body), ["t_console", "t_console_bare"])
         self.assertEqual(self.status("t_other_tab"), "running")
+
+    def test_an_inject_card_whose_thread_names_its_turn_is_found(self):
+        # An eval install's inject card carries its turn's task the same way
+        # ("inject:<key>#<taskId>", or a bare "#" with none), so the seed
+        # matches it by the key before the separator too.
+        conversation = "inject:eval-1"
+        self.card("t_inject", "running", session=None)
+        self.subscribe("t_inject", thread_id=conversation + "#task-7")
+        self.card("t_inject_no_task", "running", session=None)
+        self.subscribe("t_inject_no_task", thread_id=conversation + "#")
+        self.card("t_other_case", "running", session=None)
+        self.subscribe("t_other_case", thread_id="inject:eval-10#task-8")
+        body = self.stop(conversation=conversation).json()
+        self.assertEqual(self.stopped_ids(body), ["t_inject", "t_inject_no_task"])
+        self.assertEqual(self.status("t_other_case"), "running")
 
     def test_link_children_that_inherited_our_subscription_are_left_alone(self):
         """Hermes copies our card's subscription onto every link child, from
@@ -15817,6 +16185,33 @@ def closing_state(path):
     return closing(conn)
 
 
+class TestIncidentAppliesMigration(unittest.TestCase):
+    """#4381: incident_applies gains the fix card's subscription in place."""
+
+    def test_a_table_from_before_the_card_columns_gains_them_and_its_rows_still_match_the_thread(self):
+        import sqlite3
+        path = os.path.join(tempfile.mkdtemp(), "old.db")
+        with sqlite3.connect(path) as conn:
+            conn.execute(
+                "CREATE TABLE incident_applies (chat_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
+                "applied_at REAL NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            )
+            conn.execute("INSERT INTO incident_applies (chat_id, thread_id, applied_at) VALUES ('C1', '1700.9', 1000.0)")
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", path):
+            session_kv_server.init_db()
+            session_kv_server.init_db()  # and again, as a restart does
+            with sqlite3.connect(path) as conn:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(incident_applies)")}
+                conn.execute(
+                    "INSERT OR REPLACE INTO session_metadata (session_id, metadata) VALUES ('sess-old', ?)",
+                    (json.dumps({"platform": "slack", "chat_id": "C1", "thread_id": "1700.9"}),),
+                )
+            self.assertLessEqual(set(session_kv_server.INCIDENT_APPLY_CARD_COLUMNS), columns)
+            self.assertEqual(
+                session_kv_server._incident_apply_times("sess-old"), ("C1", "1700.9", [(1000.0, None, None)])
+            )
+
+
 class TestKeptRefusals(unittest.TestCase):
     """`a2a notify` exit 5: the gateway kept a home post for its digest. The
     re-senders treat it as handled, so the keep is not filled with retries."""
@@ -15831,6 +16226,62 @@ class TestKeptRefusals(unittest.TestCase):
         exc = session_kv_server.subprocess.CalledProcessError(chat_notify.NOTIFY_KEPT, ["a2a"], stderr="kept")
         with patch.object(session_kv_server, "_run_alert_send", side_effect=exc):
             self.assertEqual(session_kv_server._post_initial_alert("slack", "an alert"), session_kv_server.ALERT_KEPT_FOR_DIGEST)
+
+    def test_initial_alert_send_runs_under_a_timeout(self):
+        """#2460: the send was untimed, so a hung `hermes send` logged nothing."""
+        res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
+        with patch.object(session_kv_server.subprocess, "run", return_value=res) as run, \
+                patch.object(session_kv_server.chat_notify, "routes", return_value=False):
+            session_kv_server._run_alert_send("google_chat", "an alert")
+        self.assertEqual(run.call_args.kwargs["timeout"], session_kv_server.CHAT_SEND_TIMEOUT_SECONDS)
+
+    def test_initial_alert_killed_by_its_timeout_counts_as_sent_and_logs(self):
+        """The post may have landed before the hang, so it is not re-sent elsewhere,
+        and the kill leaves a log line where it used to leave nothing."""
+        exc = session_kv_server.subprocess.TimeoutExpired(["hermes", "send"], 600)
+        with patch.object(session_kv_server, "_run_alert_send", side_effect=exc), \
+                self.assertLogs(session_kv_server.logger, level="ERROR") as logs:
+            outcome = session_kv_server._post_initial_alert("google_chat", "an alert")
+        self.assertEqual(outcome, session_kv_server.ALERT_SENT_WITHOUT_THREAD)
+        self.assertIn("did not finish in 600s", "\n".join(logs.output))
+
+    def test_a_chat_send_without_a_deadline_still_runs_under_one(self):
+        """#2460 review: seven _send_to_chat callers pass no timeout, and None meant
+        none. The kill timeout defaults; the CLI's own wait is left to its default."""
+        res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
+        for routed in (False, True):
+            with self.subTest(routed=routed), \
+                    patch.object(session_kv_server.subprocess, "run", return_value=res) as run, \
+                    patch.object(session_kv_server.chat_notify, "routes", return_value=routed):
+                session_kv_server._send_to_chat("google_chat", "a report")
+            self.assertEqual(run.call_args.kwargs["timeout"], session_kv_server.CHAT_SEND_TIMEOUT_SECONDS)
+            self.assertNotIn("--timeout", run.call_args.args[0])
+
+    def test_a_chat_send_killed_at_its_deadline_counts_as_sent_unconfirmed(self):
+        """#8745 review: a send killed by the deadline may have posted before the
+        hang, so it reads as sent, as _run_alert_send's kill does, not as undelivered."""
+        killed = session_kv_server.subprocess.TimeoutExpired(cmd=["a2a", "notify", "secret body"], timeout=600)
+        cases = (
+            ({}, session_kv_server.ALERT_SENT_WITHOUT_THREAD),
+            ({"chat_id": "spaces/A", "thread_id": "spaces/A/threads/T"}, "spaces/A/threads/T"),
+        )
+        for kwargs, expected in cases:
+            with self.subTest(threaded=bool(kwargs)), \
+                    patch.object(session_kv_server.subprocess, "run", side_effect=killed), \
+                    patch.object(session_kv_server.chat_notify, "routes", return_value=False), \
+                    self.assertLogs(session_kv_server.logger, level="WARNING") as logs:
+                outcome = session_kv_server._send_to_chat("google_chat", "a report", **kwargs)
+            self.assertEqual(outcome, expected)
+            text = "\n".join(logs.output)
+            self.assertIn("did not finish in 600s", text)
+            self.assertNotIn("secret body", text)
+
+    def test_a_chat_send_with_a_deadline_keeps_it(self):
+        res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
+        with patch.object(session_kv_server.subprocess, "run", return_value=res) as run, \
+                patch.object(session_kv_server.chat_notify, "routes", return_value=False):
+            session_kv_server._send_to_chat("google_chat", "a report", timeout=30)
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
 
     def test_report_card_kept_by_the_gateway_posts_no_text(self):
         res = MagicMock(returncode=chat_notify.NOTIFY_KEPT, stdout="", stderr="kept")

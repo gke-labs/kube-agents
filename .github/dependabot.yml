@@ -36,8 +36,11 @@ updates:
     directories:
       - "/k8s-operator"
       - "/a2a"
+      - "/hack/licenses"
       - "/k8s-api-proxy"
       - "/kube-proxy"
+      - "/hack/ghes-proxy"
+      - "/hack/chart-release-size"
     schedule:
       interval: "weekly"
     cooldown:
@@ -57,11 +60,28 @@ updates:
   # admin_console/requirements.txt -- naming /admin_console as well is what
   # opened #763 and #764 for the same httpx bump. /bench is left out on
   # purpose: bench/pyproject.toml pins devops-bench to a git SHA that its own
-  # comment says to bump deliberately.
+  # comment says to bump deliberately. The replay proxy directory holds the
+  # exact pins its image installs (examples/inference-replay/replay-proxy/Dockerfile).
+  # /deploy/docker also holds python-security-overrides.txt, so this entry
+  # proposes its lines too, after the cooldown below. That cooldown is the only
+  # age gate on those lines: the image build takes them out of uv's own
+  # release-age filter. A line is dropped when a Hermes bump reaches it.
   - package-ecosystem: "pip"
     directories:
       - "/"
       - "/tests/e2e"
+      - "/examples/inference-replay/replay-proxy"
+      # The credential-proxy image's Python lock: credential-proxy-requirements.in
+      # and the hashed .txt compiled from it. Dependabot pairs the two by name
+      # and recompiles the .txt with hashes. No other entry reaches them:
+      # neither file is named by an `-r` include anywhere. A bad recompile is
+      # caught by tests/test_credential_proxy_requirements.py and by the image
+      # build, which installs with --require-hashes.
+      - "/deploy/docker"
+      # The conformance suite's hashed package: tests/conformance/requirements.in
+      # and the .txt compiled from it, which the conformance workflow installs
+      # with --require-hashes.
+      - "/tests/conformance"
     schedule:
       interval: "weekly"
     cooldown:
@@ -83,22 +103,57 @@ updates:
     # agents/platform/scripts/test_mcp_package_contract.py, which fails by name
     # rather than falling back to a stub.
     #
-    # admin_console/requirements.txt caps websockets below 17. The cap was
-    # Streamlit's: 1.62.0 required websockets<17,>=12.0.0, and raising the
-    # floor past it did not go merely untested -- it made the file
-    # unresolvable. #830 hit it and restored the cap; #1002 proposed
-    # `websockets>=17.0.1,<18` anyway and pip answered ResolutionImpossible,
-    # taking the Python unit tests with it. Streamlit 1.65.0, the console's
-    # floor, allows websockets<18, so the cap is now ours and its lift is a
-    # change of its own, with a run of the console's proxy on the 17 line;
-    # until then the rule stays. `versions` and not `update-types`: a
-    # semver-major comparison needs a resolved current version, and the cap is
-    # a bare range rather than an `==` pin, so there is none. Remove this rule
-    # and lift the pin in one change.
+    # admin_console/requirements.txt caps websockets below 18. The cap is
+    # Streamlit's: 1.67.0 and 1.68.0 require websockets<18, so a higher floor
+    # makes the file unresolvable and takes the Python unit tests with it.
+    # `versions` and not `update-types`: a semver-major comparison needs a
+    # resolved current version, and the cap is a bare range, so there is none.
+    # Remove this rule and lift the cap in one change, once the console's
+    # Streamlit floor allows websockets 18, with a run of the console's proxy
+    # (api/streamlit_proxy.py) on the 18 line: its unit tests replace
+    # websockets.connect and do not see an API change.
+    #
+    # admin_console/requirements.txt also bounds opentelemetry-api below 1.46:
+    # 1.46.0 changed get_logger, and fastapi 0.165's built-in telemetry still
+    # calls the old form, so every FastAPI app raised TypeError on its first
+    # request and the Python unit tests went red. Remove this rule and the
+    # bound together, once a fastapi release handles 1.46.
+    #
+    # deploy/docker/python-security-overrides.txt holds the OpenTelemetry
+    # packages of the agent image below 1.46 too (0.67b0 for the three on that
+    # scheme); its header says what 1.46.0 breaks there and what lifts the hold.
+    # Each package pins the others exactly, so the rules below move together.
+    # The opentelemetry-api rule stays until both holds lift. The seven rules
+    # after it go with the hold of the agent image; until then they also hold
+    # the credential proxy's lock in the same directory, which pins the same set.
     ignore:
       - dependency-name: "websockets"
         versions:
-          - ">=17"
+          - ">=18"
+      - dependency-name: "opentelemetry-api"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-otlp-proto-common"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-otlp-proto-http"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-proto"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-sdk"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-http-transport"
+        versions:
+          - ">=0.67b0"
+      - dependency-name: "opentelemetry-exporter-otlp-common"
+        versions:
+          - ">=0.67b0"
+      - dependency-name: "opentelemetry-semantic-conventions"
+        versions:
+          - ">=0.67b0"
     groups:
       python:
         patterns:
@@ -106,7 +161,7 @@ updates:
 
   # The docs site's dependencies. The gke-app-onboarding scaffold's package.json
   # declares none, so the old glob covered it without ever having anything to
-  # propose. The worker harness SDK has its own entry below.
+  # propose.
   - package-ecosystem: "npm"
     directory: "/docs/site"
     schedule:
@@ -124,27 +179,6 @@ updates:
         patterns:
           - "*"
 
-  # The worker image's harness SDK, installed from this directory's lockfile with
-  # `npm ci` (#6948). Its own entry and group, so an SDK bump arrives alone: the
-  # worker's stream-json handling is proved against one SDK version
-  # (a2a/Dockerfile.worker), and that bump needs its own review.
-  - package-ecosystem: "npm"
-    directory: "/a2a/worker-harness"
-    schedule:
-      interval: "weekly"
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 1
-    labels:
-      - "dependencies"
-      - "javascript"
-    commit-message:
-      prefix: "build"
-    groups:
-      worker-harness:
-        patterns:
-          - "*"
-
   # This directory holds a literal FROM pin that images.json does not cover:
   # an alpine base in an e2e fixture. The gke-app-onboarding skill's Dockerfile
   # also has a literal pin, but it is generated from google/skills plus a patch
@@ -156,8 +190,8 @@ updates:
   # (`FROM ${GOLANG_IMAGE}:${GOLANG_VERSION}`), which the Docker updater cannot
   # resolve; images.json and `make mirror-images` own those pins. The
   # agentplugins and `a2a/Dockerfile.persona-*` Dockerfiles are
-  # `FROM busybox:musl@sha256:…`, a literal digest the updater could move, and
-  # are left out because images.json owns that pin (its `busybox` entry) and
+  # `FROM debian:trixie-slim@sha256:…`, a literal digest the updater could move, and
+  # are left out because images.json owns that pin (its `debian` entry) and
   # `make images-check` holds every copy in step; a bump lands in all of them
   # at once, by hand. Naming the
   # directory, rather than globbing, is what keeps this from recreating #763.

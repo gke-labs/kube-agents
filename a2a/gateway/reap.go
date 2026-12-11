@@ -81,6 +81,9 @@ func (g *Gateway) reapOnce(ctx context.Context) {
 }
 
 func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
+	if p := rec.FreshPrompt; p != nil && time.Since(p.At) >= freshPromptTTL {
+		g.expireFreshPrompt(ctx, rec.Key)
+	}
 	g.boundAskCopy(ctx, rec)
 	g.noticeChildWaiting(ctx, rec)
 	g.noticeNoFirstEvent(ctx, rec)
@@ -342,7 +345,9 @@ func (g *Gateway) requesterExpired(rec *SessionRecord, now time.Time) bool {
 //
 // It also returns the people behind every turn it replays (each turn's
 // requester and steer authors), the mark when one of them is no longer on
-// record, and the oldest turn's start. The pod reads what they said, so a
+// record, and the oldest replayed turn's start: with turns dropped to fit,
+// that is the opening turn's, so the set's AskTTL clock starts there. The
+// pod reads what they said, so a
 // delegation from it is checked against them too (seedSessionAuthors, in
 // ensureSessionPod), exactly as a wake carries its parent's set. Task-stream retention bounds how far back this
 // reaches, deliberately: a three-day-silent thread restarting with fresh
@@ -430,11 +435,11 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 	if len(turns) == 0 {
 		return "", nil, false, time.Time{}
 	}
-	primer, first := primerFromTurns(turns)
+	primer, kept := primerFromTurns(turns)
 	// Only the turns the primer carries count: a turn dropped to fit is
 	// text the pod never reads, and counting its people would overflow the
 	// incarnation's set in a busy conversation and refuse every delegation.
-	for i := first; i < len(turns); i++ {
+	for _, i := range kept {
 		authors = append(authors, people[i]...)
 		unknown = unknown || overflow[i]
 		if !started[i].IsZero() && (since.IsZero() || started[i].Before(since)) {
@@ -444,38 +449,78 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 	return primer, authors, unknown, since
 }
 
-// primerHeader and primerOmitted open the primer; the second only when
-// earlier turns were dropped to fit.
+// primerHeader opens the primer; primerOmitted marks the place where turns
+// were dropped to fit, only when some were.
 const (
 	primerHeader  = "Transcript primer, replayed from the task stream for this conversation:\n"
-	primerOmitted = "\n(Earlier turns are omitted to fit.)\n"
+	primerOmitted = "\n(Turns are omitted here to fit.)\n"
 )
 
-// primerFromTurns joins the turns oldest first, keeping the newest that fit
-// primerCap and dropping whole turns from the front, since a follow-up needs
-// the most recent context most. spawn.go's truncateRunes stays as the
-// backstop for a single turn larger than the cap. It returns the primer and
-// the index of the first turn it kept, so the caller counts the people of
-// the kept turns only.
-func primerFromTurns(turns []string) (string, int) {
+// primerFromTurns joins the turns oldest first within primerCap. When they
+// don't all fit, it keeps the opening turn and then the newest turns that
+// fit beside it, dropping whole turns from the middle: a follow-up needs the
+// most recent context most, and the opening turn is where a conversation
+// usually says what it is about (#8064: a fact stated first was gone after
+// three full turns). An opening turn too large to sit beside the newest turn
+// is dropped like any other, and the newest turns fill the cap. spawn.go's
+// truncateRunes stays as the backstop for a single turn larger than the cap.
+// It returns the primer and the indices of the turns it kept, ascending, so
+// the caller counts the people of the kept turns only.
+func primerFromTurns(turns []string) (string, []int) {
 	budget := primerCap - len(primerHeader) - len(primerOmitted)
+	total := 0
+	for _, t := range turns {
+		total += len(t)
+	}
+	if total <= budget+len(primerOmitted) {
+		return joinPrimerTurns(turns, allTurns(len(turns)), -1), allTurns(len(turns))
+	}
+	last := len(turns) - 1
+	head := 0 // turns kept from the front: the opening turn, or none
+	if last > 0 && len(turns[0])+len(turns[last]) <= budget {
+		head = 1
+		budget -= len(turns[0])
+	}
 	start, size := len(turns), 0
-	for start > 0 && size+len(turns[start-1]) <= budget {
+	for start > head && size+len(turns[start-1]) <= budget {
 		start--
 		size += len(turns[start])
 	}
 	if start == len(turns) {
-		start = len(turns) - 1 // one turn alone past the cap: the backstop cuts it
+		start = last // one turn alone past the cap: the backstop cuts it
 	}
+	kept := allTurns(head)
+	for i := start; i < len(turns); i++ {
+		kept = append(kept, i)
+	}
+	gap := -1
+	if start > head {
+		gap = head // the note goes after the head, where turns were dropped
+	}
+	return joinPrimerTurns(turns, kept, gap), kept
+}
+
+// allTurns is the indices 0..n-1.
+func allTurns(n int) []int {
+	idx := make([]int, n)
+	for i := range idx {
+		idx[i] = i
+	}
+	return idx
+}
+
+// joinPrimerTurns writes the header and the kept turns in order, with
+// primerOmitted before kept[gap] (gap -1: nothing was dropped).
+func joinPrimerTurns(turns []string, kept []int, gap int) string {
 	var b strings.Builder
 	b.WriteString(primerHeader)
-	if start > 0 {
-		b.WriteString(primerOmitted)
+	for n, i := range kept {
+		if n == gap {
+			b.WriteString(primerOmitted)
+		}
+		b.WriteString(turns[i])
 	}
-	for _, t := range turns[start:] {
-		b.WriteString(t)
-	}
-	return b.String(), start
+	return b.String()
 }
 
 // primerTurnEnd says how a turn that didn't complete ended (failed,
@@ -591,12 +636,17 @@ func (g *Gateway) probeTask(ctx context.Context, stream jetstream.Stream, addres
 		if seq == 0 {
 			continue // nothing on this subject
 		}
-		p.empty = false
-		if env == nil || env.Kind != lib.KindStatusUpdate {
+		var status lib.StatusUpdate
+		decoded := env != nil && env.Kind == lib.KindStatusUpdate && json.Unmarshal(env.Payload, &status) == nil
+		if decoded && strings.HasSuffix(subject, "."+lib.TaskClassSupervisor) && lib.IsDispatcherHoldNotice(env, status) {
+			// The dispatcher's hold notice says the task is queued, not
+			// started (#4362): a subject that holds only it is still empty,
+			// so the never-started heal and the first-event check still
+			// end a task the dispatcher never handed out.
 			continue
 		}
-		var status lib.StatusUpdate
-		if json.Unmarshal(env.Payload, &status) != nil {
+		p.empty = false
+		if !decoded {
 			continue
 		}
 		if status.Final {

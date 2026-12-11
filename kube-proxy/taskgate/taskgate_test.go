@@ -83,14 +83,25 @@ func testIdentities() map[string]Identity {
 // testAttrs is a request from username to clusterID carrying each of credentials in a
 // header of its own.
 func testAttrs(username, clusterID string, extra map[string][]string, credentials ...string) k8sapiproxy.AuthorizeAttributes {
-	req := httptest.NewRequest(http.MethodGet, "/clusters/"+clusterID+testPodsPath, nil)
+	return testAttrsFor(testPodsPath, username, clusterID, extra, credentials...)
+}
+
+// testAttrsFor is testAttrs for a GET of the API path apiPath, classified as the proxy's
+// handler classifies it.
+func testAttrsFor(apiPath, username, clusterID string, extra map[string][]string, credentials ...string) k8sapiproxy.AuthorizeAttributes {
+	req := httptest.NewRequest(http.MethodGet, "/clusters/"+clusterID+apiPath, nil)
 	for _, credential := range credentials {
 		req.Header.Add(CredentialHeader, credential)
 	}
+	info, err := k8sapiproxy.NewRequestInfoFactory().NewRequestInfo(httptest.NewRequest(http.MethodGet, apiPath, nil))
+	if err != nil {
+		panic(err)
+	}
 	return k8sapiproxy.AuthorizeAttributes{
-		Request:   req,
-		Caller:    &k8sapiproxy.CallerIdentity{Username: username, Extra: extra},
-		ClusterID: clusterID,
+		Request:     req,
+		Caller:      &k8sapiproxy.CallerIdentity{Username: username, Extra: extra},
+		ClusterID:   clusterID,
+		RequestInfo: info,
 	}
 }
 
@@ -316,6 +327,17 @@ func TestWorkerRefusals(t *testing.T) {
 				c.Target = nil
 				c.Requester = &taskcred.Requester{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
 				c.Interactive = true
+			})},
+			reason: ReasonTaskCredential,
+			detail: "names no cluster",
+		},
+		{
+			// A repository-read credential (#8290): verified and bound, and
+			// still refused, since it names no cluster.
+			name: "a repository-read credential",
+			credentials: []string{with(func(c *taskcred.Claims) {
+				c.Target = nil
+				c.RepoRead = true
 			})},
 			reason: ReasonTaskCredential,
 			detail: "names no cluster",

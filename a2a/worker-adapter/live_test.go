@@ -123,10 +123,10 @@ func TestLiveWorkerPodOnInstall(t *testing.T) {
 		taskID := "task-live-" + liveSuffix(8)
 		const sentinel = "DELIVERABLE-INCOMING"
 		const deliverable = "the pre-steer answer"
-		script := fmt.Sprintf(`echo '{"type":"system","subtype":"init","session_id":"live-late-steer"}'
+		script := fmt.Sprintf(`echo '{"type":"init","session":"live-late-steer","model":"m"}'
 read first || exit 1
-printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n'
-printf '{"type":"result","subtype":"success","result":"%s"}\n'
+printf '{"type":"text","text":"%s"}\n'
+printf '{"type":"result","text":"%s"}\n'
 sleep 90
 `, sentinel, deliverable)
 
@@ -232,7 +232,7 @@ sleep 90
 	t.Run("TheHarnessSeesNoBusEnvAndTheTokenFileIsNotAFence", func(t *testing.T) {
 		session := "chat-live-" + liveSuffix(6)
 		taskID := "task-live-" + liveSuffix(8)
-		script := `echo '{"type":"system","subtype":"init","session_id":"live-env"}'
+		script := `echo '{"type":"init","session":"live-env","model":"m"}'
 read first || exit 1
 SAW_PASSWORD=absent
 if [ -n "${NATS_PASSWORD:-}" ]; then SAW_PASSWORD=PRESENT; fi
@@ -242,7 +242,7 @@ SAW_MARKER=absent
 if [ -n "${A2A_LIVE_ENV_MARKER:-}" ]; then SAW_MARKER="$A2A_LIVE_ENV_MARKER"; fi
 SAW_TOKEN=unreadable
 if [ -r ` + lib.BusTokenPath + ` ]; then SAW_TOKEN=readable; fi
-printf '{"type":"result","subtype":"success","result":"password=%s url=%s marker=%s token=%s"}\n' "$SAW_PASSWORD" "$SAW_URL" "$SAW_MARKER" "$SAW_TOKEN"
+printf '{"type":"result","text":"password=%s url=%s marker=%s token=%s"}\n' "$SAW_PASSWORD" "$SAW_URL" "$SAW_MARKER" "$SAW_TOKEN"
 `
 
 		liveSubmit(t, ctx, c, session, taskID, "report your environment")

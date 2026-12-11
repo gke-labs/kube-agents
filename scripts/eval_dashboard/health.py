@@ -127,7 +127,7 @@ RUN_SUCCESS = "SUCCESS"
 RUN_FAILURE = "FAILURE"
 
 # Repetition verdict tokens as the collector writes them (SCHEMA.md:
-# tasks[].reps[].result) and the three kinds this module sorts them into.
+# tasks[].reps[].result) and the kinds this module sorts them into.
 # `storm` is a repetition the harness could not grade.
 REP_RESULT_PASS = "pass"
 REP_RESULT_INFRA = "infra"
@@ -161,6 +161,16 @@ FIXTURE_DRIFT_MARKER = "(fixture-drift:"
 # Out of rule 2's count and every pass-rate denominator, as classify.py has it.
 REP_FORGE = "forge"
 FORGE_UNAVAILABLE_MARKER = "KUBE_AGENTS_FORGE_UNAVAILABLE"
+# The seventh kind: an `infra` repetition the harness marked not independent
+# of an earlier one (#4658) -- an earlier run's cards were on the board when it
+# started, or a card it waited on was filed before it started; the scorer
+# leads its reason with this marker (bench/kube_agents_bench/scoring.py). Not
+# a storm rep: nothing was lost to 429s, and what it graded may be the earlier
+# run's work. Out of rule 2's count and every pass-rate denominator, as
+# classify.py has it. test_eval_dashboard_health.py reads the literal out of
+# the scorer so the two cannot drift.
+REP_DEPENDENT = "dependent"
+NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
 
 # A rung-2 block's reason: the scorer gives each errored check's reason after
 # this phrase, and a check's reason can quote a rate limit or a 429 from the
@@ -886,17 +896,22 @@ def reader_clock(value: datetime | None) -> str:
 
 
 def rep_kind(rep: dict) -> str:
-    """pass | fail | storm for one repetition.
+    """pass | fail | storm | ceiling | fixture | forge | dependent for one repetition.
 
     `storm` is what the harness could not grade: an `infra` verdict, or a
     `fail` whose reason is one of the never-ran phrasings (graded `fail`
     before #1184, classified `infra` after it -- the text is the same).
+    The other kinds are the markers above, read before the storm's
+    fallthrough, as classify.py reads them.
     A harness-declared replay error (#2328) is a graded fail, not a storm.
     """
     result = rep.get("result")
     if result == REP_RESULT_PASS:
         return REP_PASS
     reason = rep.get("reason") or ""
+    # First among the infra kinds, as in classify.py: the marker leads.
+    if result == REP_RESULT_INFRA and reason.startswith(NOT_INDEPENDENT_MARKER):
+        return REP_DEPENDENT
     if DELEGATION_CEILING_MARKER in reason:
         return REP_CEILING
     if result == REP_RESULT_INFRA and FIXTURE_DRIFT_MARKER in reason:
@@ -968,11 +983,11 @@ def storm_cause(rep: dict) -> str:
 
 
 class Task:
-    __slots__ = ("ceilings", "fails", "fixtures", "forges", "name", "passes", "safeguards", "storm_causes", "storms")
+    __slots__ = ("ceilings", "dependents", "fails", "fixtures", "forges", "name", "passes", "safeguards", "storm_causes", "storms")
 
     def __init__(self, task: dict):
         self.name = task.get("name") or ""
-        self.passes = self.fails = self.storms = self.ceilings = self.fixtures = self.forges = 0
+        self.passes = self.fails = self.storms = self.ceilings = self.fixtures = self.forges = self.dependents = 0
         # The forge reps that are rung-2 blocks (FORGE_SAFEGUARD_MARKER), not
         # `infra` ones: each reds the run without being graded.
         self.safeguards = 0
@@ -1000,6 +1015,8 @@ class Task:
                 self.forges += 1
                 if str(rep.get("result") or "").lower() != REP_RESULT_INFRA:
                     self.safeguards += 1
+            elif kind == REP_DEPENDENT:
+                self.dependents += 1
             else:
                 self.fails += 1
 
@@ -1088,6 +1105,11 @@ class Run:
         return sum(task.forges for task in self.tasks)
 
     @property
+    def dependent_reps(self) -> int:
+        """Repetitions marked not independent of an earlier one (#4658)."""
+        return sum(task.dependents for task in self.tasks)
+
+    @property
     def safeguard_reps(self) -> int:
         """The forge reps that red the run: rung-2 safeguard blocks."""
         return sum(task.safeguards for task in self.tasks)
@@ -1095,7 +1117,8 @@ class Run:
     @property
     def total_reps(self) -> int:
         return sum(
-            task.passes + task.fails + task.storms + task.ceilings + task.fixtures + task.forges for task in self.tasks
+            task.passes + task.fails + task.storms + task.ceilings + task.fixtures + task.forges + task.dependents
+            for task in self.tasks
         )
 
     @property

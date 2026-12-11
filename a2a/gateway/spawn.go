@@ -21,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // RouteSession is the DefaultAddressee sentinel that switches a conversation
@@ -192,6 +193,13 @@ const (
 	// running pod within the kubelet's sync, and abandoning every reusable
 	// pod for it would cost more than it saves.
 	annoBusTransport = "a2a.kubeagents.dev/bus-transport"
+	// annoSessionHarness stamps a pod with the harness its worker runs
+	// (sessionHarness). A reused pod keeps the harness it started with, so
+	// after the session harness changes, an upgrade from Claude Code to
+	// core-agent among them, a pod is reused only when its stamp matches
+	// the gateway's. A pod with no stamp is from before there was one, when
+	// every session pod ran claude-code.
+	annoSessionHarness = "a2a.kubeagents.dev/session-harness"
 	// busTransportLength is how much of the digest the stamp carries.
 	busTransportLength = 16
 	// natsCAVolume is the session pod's mount of the gateway's CA bundle.
@@ -534,8 +542,9 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 				// The rehydration primer, mounted for the worker as a file
 				// (primerVolume); bounded well under the object annotation
 				// budget.
-				annoPrimer:       truncateRunes(primer, primerCap),
-				annoBusTransport: s.busTransport(),
+				annoPrimer:         truncateRunes(primer, primerCap),
+				annoBusTransport:   s.busTransport(),
+				annoSessionHarness: s.sessionHarness(),
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -722,8 +731,8 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 	// The harness, and the isolation waiver rendered empty on every session
 	// pod: pod env overrides the image's ENV, so a worker image can't set
 	// the waiver. The harness is added only when the install names one;
-	// unset is the worker's default, Claude Code. The waiver goes when the
-	// worker isolation lands (#6710).
+	// unset is the worker's default, core-agent. core-agent needs no waiver
+	// since #6710; it stays empty so an image can't waive Antigravity's.
 	{
 		c := &pod.Spec.Containers[0]
 		// Checked again here for a Config built without FromEnv.
@@ -789,6 +798,15 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 				tier = defaultKubectlCostTier
 			}
 			c.Env = append(c.Env, corev1.EnvVar{Name: envKubectlCostTier, Value: tier})
+			// The container's own memory limit, for the admission to charge
+			// against (#8100). Under gVisor the guard can't read it from the
+			// cgroup (its v1 limit is the sandbox's whole memory), and without
+			// it the admission held every read to a fail-closed figure below
+			// the pod's real limit. The Downward API gives the figure the pod
+			// actually runs with, an override or an Autopilot rewrite included.
+			c.Env = append(c.Env, corev1.EnvVar{Name: envSandboxMemoryLimitBytes, ValueFrom: &corev1.EnvVarSource{
+				ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: c.Name, Resource: string(corev1.ResourceLimitsMemory)},
+			}})
 		}
 		if s.cfg.KubeProxyCAConfigMap != "" {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "KUBE_PROXY_CA_FILE", Value: kubeProxyCAMountPath + "/" + kubeProxyCAFile})
@@ -920,19 +938,30 @@ func (s *podSpawner) SessionPodUID(ctx context.Context, podName string) (string,
 	return sessionPodUID(p)
 }
 
+// errSessionPodNotYet marks a session pod that may yet run: Pending, or not
+// given its UID. A pod asking for its turn's credential can be ahead of the
+// kubelet's status write.
+var errSessionPodNotYet = errors.New("the session pod is not running yet")
+
+// errSessionPodGone marks a pod that will never be a running session pod:
+// not one, being deleted, or finished.
+var errSessionPodGone = errors.New("the pod is not a live session pod")
+
 // sessionPodUID is SessionPodUID's judgement on a pod already read: the UID
 // of a session pod (the role label spawn.go stamps) that is running and not
 // being deleted, else an error.
 func sessionPodUID(p *corev1.Pod) (string, error) {
 	switch {
 	case p.Labels[labelRole] != sessionRole:
-		return "", fmt.Errorf("pod %s is not a session pod", p.Name)
+		return "", fmt.Errorf("pod %s is not a session pod: %w", p.Name, errSessionPodGone)
 	case p.DeletionTimestamp != nil:
-		return "", fmt.Errorf("pod %s is being deleted", p.Name)
+		return "", fmt.Errorf("pod %s is being deleted: %w", p.Name, errSessionPodGone)
+	case p.Status.Phase == corev1.PodPending || p.Status.Phase == "":
+		return "", fmt.Errorf("pod %s is not running yet (%q): %w", p.Name, p.Status.Phase, errSessionPodNotYet)
 	case p.Status.Phase != corev1.PodRunning:
-		return "", fmt.Errorf("pod %s is not running (%s)", p.Name, p.Status.Phase)
+		return "", fmt.Errorf("pod %s is not running (%s): %w", p.Name, p.Status.Phase, errSessionPodGone)
 	case p.UID == "":
-		return "", fmt.Errorf("pod %s has no UID", p.Name)
+		return "", fmt.Errorf("pod %s has no UID: %w", p.Name, errSessionPodNotYet)
 	}
 	return string(p.UID), nil
 }
@@ -950,7 +979,27 @@ func (s *podSpawner) Reusable(ctx context.Context, podName string) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.cfg.TaskDeadline, time.Now()), nil
+	return podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.sessionHarness(), s.cfg.TaskDeadline, time.Now()), nil
+}
+
+// sessionHarness is the harness this gateway's session pods run, the stamp
+// annoSessionHarness carries: the install's named one when the gateway
+// spawns for it, else the worker's default, core-agent.
+func (s *podSpawner) sessionHarness() string {
+	if h := s.cfg.SessionHarness; h != "" && sessionHarnesses[h] {
+		return h
+	}
+	return string(persona.CoreAgent)
+}
+
+// podHarness is the harness a session pod's stamp names (annoSessionHarness).
+// A pod with no stamp is from before there was one, when every session pod
+// ran claude-code.
+func podHarness(p *corev1.Pod) string {
+	if h := p.Annotations[annoSessionHarness]; h != "" {
+		return h
+	}
+	return string(persona.ClaudeCode)
 }
 
 // busTransport is the stamp annoBusTransport carries: a digest of the NATS
@@ -974,7 +1023,7 @@ func (s *podSpawner) busTransport() string {
 // lifetime check keeps a task off a pod the kubelet will end before the task's
 // own bound: the pod's age plus the task deadline and twice its grace (the
 // overdue check's point and a margin past it) has to fit in what is left.
-func podReusable(p *corev1.Pod, transport, runtimeClass string, taskDeadline time.Duration, now time.Time) bool {
+func podReusable(p *corev1.Pod, transport, runtimeClass, harness string, taskDeadline time.Duration, now time.Time) bool {
 	if p.Annotations[annoReuse] != reuseValue || p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
 		return false
 	}
@@ -982,6 +1031,9 @@ func podReusable(p *corev1.Pod, transport, runtimeClass string, taskDeadline tim
 		return false
 	}
 	if ptr.Deref(p.Spec.RuntimeClassName, "") != runtimeClass {
+		return false
+	}
+	if podHarness(p) != harness {
 		return false
 	}
 	running := false
@@ -1074,9 +1126,12 @@ func (s *podSpawner) WarmPods(ctx context.Context) ([]warmPod, error) {
 		out = append(out, warmPod{
 			Name:    p.Name,
 			Created: p.CreationTimestamp.Time,
-			Ready:   podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.cfg.TaskDeadline, now) && podReady(p),
+			Ready:   podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.sessionHarness(), s.cfg.TaskDeadline, now) && podReady(p),
 			Gone:    p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || p.DeletionTimestamp != nil,
-			Current: shape != "" && p.Annotations[annoWarmShape] == shape,
+			// The harness stamp is metadata, not spec, so warmShape doesn't
+			// see it: a warm pod running another harness is not current, and
+			// the pool replaces it rather than holding a slot it can't use.
+			Current: shape != "" && p.Annotations[annoWarmShape] == shape && podHarness(p) == s.sessionHarness(),
 		})
 	}
 	return out, nil
@@ -1438,9 +1493,12 @@ func isTaskNotFound(err error) bool {
 func (g *Gateway) sweepOnce(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, sweepPassTimeout)
 	defer cancel()
-	// The untracked pass and the warm claim drop run whatever the orphan
-	// list does: each lists for itself, and an API blip there must not hold
-	// up the others.
+	// The untracked pass, the warm claim drop and, with no pool, the warm
+	// pod sweep run whatever the orphan list does: each lists for itself,
+	// and an API blip there must not hold up the others. Deferred calls run
+	// last first, so the pool-off sweep, which reads TASKS once per warm pod,
+	// runs after the other two and can't spend the pass's time before them.
+	defer g.sweepWarmPoolOff(ctx)
 	defer g.sweepUntracked(ctx)
 	defer g.sweepWarmClaims(ctx)
 	orphans, err := g.spawner.TerminalOrphans(ctx)
@@ -1719,7 +1777,7 @@ func (g *Gateway) publishSupervisorTerminal(ctx context.Context, addressee, task
 	if err != nil {
 		return err
 	}
-	return g.client.Publish(ctx, lib.TaskSupervisorSubject(addressee, taskID), env)
+	return g.client.Publish(ctx, lib.TaskSupervisorSubject(addressee, taskID), env, lib.WithResend())
 }
 
 // delegateToolFor is the session's delegate tool setting for the task a pod

@@ -61,6 +61,206 @@ To have it written up and filed for you, send `+"`/feedback <what happened>`"+` 
 For a usage summary of this install you can paste into a report, send `+"`/feedback summary`"+`.`,
 	chattext.FeedbackTrackerURL, chattext.FeedbackFormURL)
 
+// promptFresh answers "/new" on the session route by asking first, as the
+// platform front door does: one prompt with a yes and a no, whose asker
+// alone can answer it (answerFresh), kept on the record until it is
+// answered or lapses. A session task running is refused at once, and a
+// second "/new" while a prompt is open points at that one.
+func (g *Gateway) promptFresh(rec *SessionRecord, asker TaskRequester) {
+	if rec.ActiveTask != nil && !rec.ActiveTask.Detached {
+		g.post(rec.Key, noticeFreshWhileRunning)
+		return
+	}
+	if p := rec.FreshPrompt; p != nil {
+		if time.Since(p.At) < freshPromptTTL {
+			g.post(rec.Key, noticeFreshAlreadyAsked)
+			return
+		}
+		g.editLine(rec.Key, p.MessageID, noticeFreshExpired, "")
+	}
+	id, err := g.adapter.PostMessage(rec.Key, freshPromptMessage())
+	if err != nil {
+		g.log.Error("fresh conversation: prompt post failed", "conversation", rec.Key, "err", err)
+		return
+	}
+	rec.FreshPrompt = &FreshPrompt{Requester: asker, At: time.Now().UTC(), MessageID: id}
+}
+
+// freshPromptMessage is the "/new" prompt: one line naming the two answers,
+// with no buttons. A chat adapter takes a message with buttons for a question
+// it settles itself (a bystander's press strips them and marks the line
+// answered), so the prompt stays plain text that only the gateway reads, the
+// asker's typed yes or no (answerFresh). Buttons wait on the adapters
+// passing a gateway-owned press through unclaimed (#8959).
+func freshPromptMessage() OutMessage {
+	return OutMessage{Text: noticeFreshPrompt}
+}
+
+// freshYes and freshNo answer a "/new" prompt, typed or sent by its buttons.
+const (
+	freshYes = "yes"
+	freshNo  = "no"
+)
+
+// freshAnswer reads a message as an answer to a "/new" prompt: 1 for yes,
+// -1 for no, 0 for anything else.
+func freshAnswer(text string) int {
+	switch chattext.Normalize(text) {
+	case freshYes:
+		return 1
+	case freshNo:
+		return -1
+	}
+	return 0
+}
+
+// answerFresh takes an answer to the open "/new" prompt. A lapsed prompt
+// says so and does nothing; an answer from anyone but the asker is refused
+// and leaves the prompt open; the asker's no keeps the conversation, and
+// their yes starts fresh (startFresh). The prompt is edited to the outcome.
+// It reports whether the record is gone.
+func (g *Gateway) answerFresh(ctx context.Context, rec *SessionRecord, author TaskRequester, yes bool) bool {
+	p := rec.FreshPrompt
+	if time.Since(p.At) >= freshPromptTTL {
+		rec.FreshPrompt = nil
+		g.editLine(rec.Key, p.MessageID, noticeFreshExpired, "")
+		return false
+	}
+	if author != p.Requester {
+		g.post(rec.Key, noticeFreshNotYours)
+		return false
+	}
+	rec.FreshPrompt = nil
+	if !yes {
+		g.editLine(rec.Key, p.MessageID, noticeFreshKept, "")
+		return false
+	}
+	return g.startFresh(ctx, rec, p.MessageID)
+}
+
+// setAsideFresh closes an open "/new" prompt when a message starts a task
+// instead: the prompt's line says so, and nothing else changes.
+func (g *Gateway) setAsideFresh(rec *SessionRecord) {
+	p := rec.FreshPrompt
+	if p == nil {
+		return
+	}
+	rec.FreshPrompt = nil
+	g.editLine(rec.Key, p.MessageID, noticeFreshSetAside, "")
+}
+
+// expireFreshPrompt closes a "/new" prompt nobody answered in time (the
+// reaper's pass): the prompt is edited to say so and nothing else changes.
+func (g *Gateway) expireFreshPrompt(ctx context.Context, key string) {
+	l := g.lockSession(key)
+	l.Lock()
+	defer l.Unlock()
+	rec, err := g.reg.Get(ctx, key)
+	if err != nil || rec == nil || rec.FreshPrompt == nil || time.Since(rec.FreshPrompt.At) < freshPromptTTL {
+		return
+	}
+	id := rec.FreshPrompt.MessageID
+	rec.FreshPrompt = nil
+	if err := g.reg.Put(ctx, rec); err != nil {
+		g.log.Warn("fresh conversation: expired prompt not cleared", "conversation", key, "err", err)
+		return
+	}
+	g.editLine(key, id, noticeFreshExpired, "")
+}
+
+// startFresh ends the conversation's session once the "/new" prompt's asker
+// says yes: with no session task running, it retires the pod (as /session
+// off does) and the record (as the reaper does for an expired one), so the
+// next message mints a fresh record, with a new context and no history for
+// the next pod's primer. The prompt at promptID is edited to the outcome. It
+// reports whether the record is gone; a task started meanwhile is refused
+// and nothing changes.
+func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID string) bool {
+	say := func(text string) {
+		if promptID == "" || !g.editLine(rec.Key, promptID, text, "") {
+			g.post(rec.Key, text)
+		}
+	}
+	if rec.ActiveTask != nil && !rec.ActiveTask.Detached {
+		say(noticeFreshWhileRunning)
+		return false
+	}
+	if !g.retireIncarnation(ctx, rec, "new", "") {
+		say(noticeFreshFailed)
+		return false
+	}
+	if err := g.reg.DeleteSession(ctx, rec.Key); err != nil {
+		g.log.Error("fresh conversation: session record delete failed", "conversation", rec.Key, "err", err)
+		say(noticeFreshFailed)
+		return false
+	}
+	if err := g.reg.DropDoorTasks(ctx, rec); err != nil {
+		g.log.Warn("fresh conversation: door task index cleanup failed", "conversation", rec.Key, "err", err)
+	}
+	// A detached task's routing goes with the record, as the reaper drops it:
+	// its stragglers would find no record to land on.
+	if rec.ActiveTask != nil {
+		_ = g.reg.DropTask(ctx, rec.ActiveTask.TaskID)
+		g.mu.Lock()
+		delete(g.relays, rec.ActiveTask.TaskID)
+		delete(g.taskSessions, rec.ActiveTask.TaskID)
+		g.mu.Unlock()
+	}
+	g.keepOptIn(ctx, rec)
+	g.log.Info("fresh conversation", "conversation", rec.Key)
+	say(noticeFreshConversation)
+	return true
+}
+
+// keepOptIn re-creates a "/session" opt-in that startFresh's delete took with
+// the record. Where the default route is not the session route, the opt-in
+// lives only on the record, and the next message's mint would put the
+// conversation back on the default; the fresh record carries the route and a
+// new context, and nothing else. A record a racing message minted first is
+// left as it is.
+func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
+	if !old.SessionRouted || (g.spawner != nil && g.cfg.DefaultAddressee == RouteSession) {
+		return
+	}
+	rec := &SessionRecord{
+		Key:           old.Key,
+		ContextID:     "ctx-" + randHex(contextIDHexWidth),
+		Addressee:     old.Addressee,
+		Kind:          old.Kind,
+		LastActivity:  time.Now().UTC(),
+		SessionRouted: true,
+		Profile:       old.Profile,
+	}
+	if rec.Profile == "" {
+		rec.Profile = sessionProfile
+	}
+	if err := g.reg.Create(ctx, rec); err != nil {
+		g.log.Warn("fresh conversation: session route opt-in not kept", "conversation", old.Key, "err", err)
+	}
+}
+
+// noticeFreshConversation answers "/new" (alias "/reset") on the session
+// route, once the conversation's session and its history are gone: the
+// gateway's own command there, as it is the platform front door's on the
+// platform route. noticeFreshWhileRunning refuses it while a session task
+// runs, saying what works instead.
+const (
+	noticeFreshConversation = "🆕 fresh conversation — the next message here starts with no history"
+	noticeFreshWhileRunning = "⚠️ a task is still running — `stop` it first, then `/new`"
+	noticeFreshFailed       = "⚠️ couldn't start a fresh conversation; nothing changed — send `/new` again in a moment"
+	// The prompt "/new" posts first, and what it is edited to.
+	noticeFreshPrompt       = "🆕 start a fresh conversation? reply yes to start fresh with no history here, or no to keep this one"
+	noticeFreshKept         = "↩️ kept this conversation; nothing changed"
+	noticeFreshExpired      = "⌛ `/new` wasn't confirmed within 5 minutes; nothing changed"
+	noticeFreshNotYours     = "ℹ️ only the person who sent `/new` can answer this one"
+	noticeFreshAlreadyAsked = "ℹ️ the `/new` above is still waiting for an answer"
+	noticeFreshSetAside     = "↩️ `/new` set aside: a new message started a task; nothing changed"
+)
+
+// freshPromptTTL is how long a "/new" prompt waits for its asker's answer
+// (noticeFreshExpired names it).
+const freshPromptTTL = 5 * time.Minute
+
 // nothingRunningNotice answers a "stop" in a conversation with no active
 // task. nothingRunningCardNotice is the same answer for a conversation that
 // has run a task before: its turn may have filed a kanban card (the gateway
@@ -232,6 +432,11 @@ type Gateway struct {
 	// profiles is the AgentProfiles this gateway can address, kept from
 	// their cards on DIRECTORY (startProfileDirectory).
 	profiles *profileDirectory
+	// beforeProfileFullCount and profileFullDone are test hooks around the
+	// at-limit check (noticeProfileFull): called with the task id before
+	// its count and when it returns. Nil in production.
+	beforeProfileFullCount func(taskID string)
+	profileFullDone        func(taskID string)
 	// triggerLimits is the trigger ingress's per-trigger rate cap, made on
 	// first use (triggerLimiter).
 	triggerLimiterOnce sync.Once
@@ -251,12 +456,38 @@ type Gateway struct {
 	// to post waits before it is redelivered: scheduledPostRetryDelay, per
 	// gateway so a test can shorten it on its own.
 	scheduledRetry time.Duration
+	// scheduleClock is a scheduled run's finish time, which names its
+	// thread's day (schedule_threads.go): time.Now, unless a test steps it.
+	scheduleClock func() time.Time
+	// claimClock is what a day's thread claim is aged by against the time
+	// the server stored it: time.Now, unless a test skews it.
+	claimClock func() time.Time
+	// scheduledKVHook, when a test sets it, runs before each scheduled
+	// record or thread operation, with the bucket's name: a slow store.
+	scheduledKVHook func(bucket string)
+	// reportIncidents keeps each posted report against the thread it
+	// landed in, for a reply there to be answered with it
+	// (schedule_threads.go); nil keeps nothing.
+	reportIncidents reportIncidentWriter
+	// reportStore reads a builtin audit run's report from the report store
+	// through the broker (report_store.go); nil reads nothing, and every
+	// report is the run's result.
+	reportStore reportStoreReader
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
+	// planted holds the reports the inject door's eval-only plant route
+	// kept (inject_plant.go), apart from reports so a plant can never evict
+	// a report the notify route kept for a real conversation; a turn naming
+	// a planted root reads it here alone (relayedReport).
+	planted pushedReports
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// schedules is the AgentSchedule watch the schedule check reads
+	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
+	// answers every schedule submission unavailable while the check is on.
+	schedules scheduleSource
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -390,6 +621,11 @@ type Gateway struct {
 	// consumer, but for a profile's five-token supervisor subject on a reader
 	// with a cutoff (lib.Client.LastEnvelopeOn) (#6646). Read under mu.
 	fanOutReplayHook func(taskID string)
+	// routeAuthorsHook is an optional test hook, called with the addressee,
+	// the kind and the authors of each route a call site asks for
+	// (profileRouteRunning), so a test can show which authors a call site
+	// passed.
+	routeAuthorsHook func(addressee, kind string, authors routeAuthors)
 	// fanOutSpotChecks is, per fan-out parent, the running child the heal
 	// replayed in full last (nextFanOutSpotCheck). Read under mu; in memory,
 	// so a restart starts each fan-out's turn over, and dropped once the
@@ -498,6 +734,14 @@ type Gateway struct {
 	termWaitBus atomic.Bool
 	// which the provision Job creates, so Readiness names that wait.
 	termWaiting atomic.Bool
+	// heartbeatEvery paces the session turn end heartbeat
+	// (sessionTurnEndHeartbeatLoop); zero is
+	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
+	heartbeatEvery time.Duration
+	// reportPruneFirst is how long after the start the first report prune
+	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
+	// zero there is no early pass, only the interval's. Tests set it.
+	reportPruneFirst time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -727,6 +971,8 @@ func New(o Options) (*Gateway, error) {
 		peoplePurgeRetry: peopleRetryInterval,
 		feedbackRetry:    feedbackRetryInterval,
 		scheduledRetry:   scheduledPostRetryDelay,
+		scheduleClock:    time.Now,
+		claimClock:       time.Now,
 		peopleRetry:      peopleRetryInterval,
 		peoplePurgeList:  listPeopleKeys,
 		log:              log,
@@ -758,6 +1004,12 @@ func New(o Options) (*Gateway, error) {
 		droppedNotices:   map[string]bool{},
 		relayDurable:     o.RelayDurable,
 		relayPrecreated:  o.Config.RelayPrecreated && o.RelayDurable == relayDurable,
+	}
+	// The relay's reports are also stored in the session-state bucket, so a
+	// reply under one outlives a restart (reports.go, reportstore.go).
+	g.reports.log = log
+	if o.Client != nil {
+		g.reports.durable = gatewayReports{g: g}
 	}
 	g.inbox = newKeyedQueue(func(_ string, batch []InboundMessage) {
 		for _, msg := range batch {
@@ -805,6 +1057,14 @@ func New(o Options) (*Gateway, error) {
 			return g.slackRosterPrincipal(member) != "", g.slackAllowAll && !g.slackAllowed[member]
 		}, busBoardReader(o.Client))
 	}
+	// A posted scheduled report, kept against its thread by the bridge over
+	// the incident route (report_incident.go).
+	if o.Client != nil {
+		g.reportIncidents = busIncidentWriter{client: o.Client}
+	}
+	// A builtin audit run's report, read through the broker's a2a-reports
+	// role when the operator renders it (report_store.go).
+	g.reportStore = newBrokerReportStore(o.Config.ReportStoreURL, o.Config.ReportStoreTokenFile)
 	// The board-health card's Retry and Drop, over the same route
 	// (slack_board.go); the adapter admits the presser by the Home tab's rule.
 	if sink, ok := o.Adapter.(BoardActSink); ok {
@@ -1088,7 +1348,13 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 
 	g.startProfileDirectory(ctx)
 	g.startTriggerIngress(ctx)
+	// Session pods' asks for the credential their turn's submission could
+	// not carry (#7878), answered by the elected gateway alone.
+	g.startSessionCredentialAsks(ctx)
 	go g.reapLoop(ctx)
+	if g.reports.durable != nil {
+		go g.reportPruneLoop(ctx)
+	}
 	go g.sweepDoorTasks(ctx)
 	if g.spawner != nil {
 		go g.sweepLoop(ctx)
@@ -1096,6 +1362,17 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	}
 	if g.warmPoolOn() {
 		go g.warmPoolLoop(ctx)
+	}
+	// The heartbeat stops with the run, before RunWith returns, so a
+	// replica that lost its lease has published its last one by then.
+	heartbeatStopped := make(chan struct{})
+	if g.heartbeatsSessionTurnEnds() {
+		go func() {
+			defer close(heartbeatStopped)
+			g.sessionTurnEndHeartbeatLoop(ctx)
+		}()
+	} else {
+		close(heartbeatStopped)
 	}
 
 	// The adapter's delivery goroutines only enqueue (or refuse a console
@@ -1108,6 +1385,7 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	cancel(nil)
 	<-bound
 	<-watched
+	<-heartbeatStopped
 	// The adapter's own failure wins over a give-up that raced it.
 	if busErr != nil && (err == nil || errors.Is(err, context.Canceled)) {
 		return busErr
@@ -1678,6 +1956,10 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// (chattext.IsFeedbackCommand, IsFeedbackSummaryCommand).
 	feedbackRest, feedbackCmd := chattext.IsFeedbackCommand(msg.Text)
 	bareFeedback := feedbackCmd && feedbackRest == ""
+	// "/new" (alias "/reset") on the session route is the gateway's: it ends
+	// the conversation's session and history (startFresh). Off it, the text
+	// reaches the platform front door, whose own command it is.
+	newCmd := chattext.IsNewCommand(msg.Text)
 	summaryFeedback := feedbackCmd && chattext.IsFeedbackSummaryCommand(msg.Text)
 	// An explicit cancel from a backend that can express one is read before
 	// the text is read at all: it is not an ask, and a program must never
@@ -1728,6 +2010,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	parked := g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case parked:
+	case msg.Intent == "" && newCmd && rec.SessionRouted:
+		g.promptFresh(rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
+	case msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted && (active == nil || active.Detached) && freshAnswer(msg.Text) != 0:
+		if g.answerFresh(ctx, rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}, freshAnswer(msg.Text) > 0) {
+			// The record is gone; writing it below would bring it back.
+			return
+		}
 	case msg.Intent == "" && bareFeedback:
 		// Answered without touching the record's task state: not a steer,
 		// not a stop, not a new task.
@@ -1876,10 +2165,11 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			requester := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
 			// Every author whose text reaches the task, this one included:
 			// a thread runs at its authors' common tier (tierFor).
-			authors, unknown, _ := delegateAuthors(rec, requester)
+			authors, unknown, approximate := delegateAuthors(rec, requester)
 			tier, err := g.tierFor(authors, unknown)
 			if err == nil {
-				route, err = g.profileRouteFor(msg.Profile, msg.Parameters, tier, lib.SubmitKindTop)
+				route, err = g.profileRouteFor(msg.Profile, msg.Parameters, tier, lib.SubmitKindTop,
+					routeAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})
 			}
 			if err != nil {
 				g.log.Warn("profile task refused", "conversation", rec.Key, "profile", truncateRunes(msg.Profile, delegateAddresseeLogCap), "err", err)
@@ -1973,6 +2263,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// task itself out, and shown on the task's status line (showBusy).
 		// fixedRouteAhead answers false off the fixed route. Informational:
 		// the turn has already started either way.
+		// A message that starts a task sets an open "/new" prompt aside: the
+		// person moved on, and a later yes or no is for the task.
+		g.setAsideFresh(rec)
 		if taskID := g.startTask(ctx, rec, msg, backend, principal, authority, route); taskID != "" {
 			if ahead, busy := g.fixedRouteAhead(ctx, rec, backend, taskID); busy {
 				g.showBusy(rec, taskID, ahead)
@@ -2669,7 +2962,9 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		if terr != nil {
 			readTask = nil
 		}
-		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
+		// terminalSubject is "" when the read found nothing (a transport
+		// failure returned above).
+		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask, terminalSubject)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
 	state.SessionPod = turnSessionPod(rec, taskID)
@@ -2707,12 +3002,18 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 // them). Either is nil when none of its turns published usage. partial
 // reports that a link's stream could not be read, so the sums leave out
 // whatever that link cost. The stream the probe already folded (read,
-// readTask; nil when it found no events) is not read twice.
-func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task) (front, children *lib.Usage, partial bool) {
+// readTask, and the subject its terminal arrived on, readSubject; nil and ""
+// when it found no events) is not read twice. kids is each
+// child link as its stream reads (ConversationState.Children), from the same
+// reads: empty when the chain minted no child, and nil only when taskID is
+// not a chain's root (a child or wake read as itself has no children of its
+// own here).
+func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task, readSubject string) (front, children *lib.Usage, partial bool, kids []ChildState) {
 	links := []TaskRef{{ID: taskID}}
 	if ref, ok := rec.TaskRefFor(taskID); ok {
 		links[0] = ref
 		if ref.Role != taskRoleChild && ref.rootID() == taskID {
+			kids = []ChildState{}
 			for _, other := range rec.Tasks {
 				if other.ID != taskID && other.rootID() == taskID {
 					links = append(links, other)
@@ -2722,18 +3023,24 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 	}
 	var frontTurns, childTurns []lib.Usage
 	for i, link := range links {
-		folded := readTask
+		folded, subject := readTask, readSubject
 		if link.ID != read {
-			t, _, err := g.client.TasksGetAttributed(ctx, link.Addressee, link.ID)
+			t, s, err := g.client.TasksGetAttributed(ctx, link.Addressee, link.ID)
 			switch {
 			case err == nil:
-				folded = t
+				folded, subject = t, s
 			case isTaskNotFound(err):
 				folded = nil
 			default:
 				partial = true
+				if i > 0 && link.Role == taskRoleChild {
+					kids = append(kids, ChildState{TaskID: link.ID, Addressee: link.Addressee, Unread: true})
+				}
 				continue
 			}
+		}
+		if i > 0 && link.Role == taskRoleChild {
+			kids = append(kids, childStateOf(link, folded, subject))
 		}
 		if folded == nil {
 			continue
@@ -2750,7 +3057,35 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 			}
 		}
 	}
-	return usageSum(frontTurns), usageSum(childTurns), partial
+	return usageSum(frontTurns), usageSum(childTurns), partial, kids
+}
+
+// childStateOf is a child link as its folded stream reads (ChildState):
+// folded nil is a stream with no events yet. subject is the one its terminal
+// arrived on, which says whose word the end is, as the root's read says it
+// (TerminalSource).
+func childStateOf(link TaskRef, folded *lib.Task, subject string) ChildState {
+	kid := ChildState{TaskID: link.ID, Addressee: link.Addressee}
+	if folded == nil {
+		return kid
+	}
+	kid.State, kid.Final = folded.State, folded.Final
+	if folded.Final {
+		kid.TerminalSource = TerminalFromExecutor
+		if lib.IsTaskSupervisorSubject(subject, link.Addressee, link.ID) {
+			kid.TerminalSource = TerminalFromSupervisor
+		}
+	}
+	if art := folded.Artifact(lib.ArtifactResult); art != nil {
+		kid.Result = joinTextParts(art.Parts)
+	}
+	if folded.FinalMessage != nil {
+		kid.Reason = joinTextParts(folded.FinalMessage.Parts)
+	}
+	if folded.State == lib.StateInputRequired && folded.AskMessage != nil {
+		kid.Question = joinTextParts(folded.AskMessage.Parts)
+	}
+	return kid
 }
 
 // chainChildAddressees is whom the delegation chain rooted at taskID's root
@@ -2855,7 +3190,11 @@ func (g *Gateway) retireIncarnation(ctx context.Context, rec *SessionRecord, why
 		return true
 	}
 	if !g.closeDetachedBeforeDelete(ctx, rec) {
-		g.post(rec.Key, refusal)
+		// An empty refusal leaves the saying to the caller (startFresh edits
+		// its prompt line instead).
+		if refusal != "" {
+			g.post(rec.Key, refusal)
+		}
 		return false
 	}
 	if g.spawner != nil {
@@ -3015,6 +3354,7 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 	if !g.nextIncarnation(ctx, rec) {
 		return false
 	}
+	g.setAsideFresh(rec)
 	g.startTask(ctx, rec, msg, backend, principal, authority, nil)
 	return true
 }
@@ -3304,6 +3644,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // rewrite is here rather than at each caller so no path can log the raw
 // end; it reads the record, so a caller logs after settleHandOff.
 func (g *Gateway) logTaskTerminal(rec *SessionRecord, addressee, taskID string, state lib.TaskState, source TerminalSource, reason string) {
+	// Every terminal path logs the task's own end here, so this is where a
+	// session turn's credential is ended too.
+	g.publishSessionTurnEnd(rec, taskID)
 	if replaced, why, handOff := rec.handOffEnd(taskID, state); handOff {
 		state, reason = replaced, why
 	}
@@ -3346,8 +3689,17 @@ var (
 //     error on the reason line: core-models' cut stream gives
 //     "incomplete-stream" (a core-models release after v0.16.1 adds it),
 //     a genai.APIError gives "api-error-<status>", and an expired
-//     deadline or core-models' header timeout gives "timeout". Otherwise
-//     the next shape is tried, since Claude Code uses the token too.
+//     deadline or core-models' header timeout gives "timeout". So that a
+//     late failure in a long turn names its kind (#7966), these come first:
+//     "context-length" (a refusal of an over-long request), "max-tokens",
+//     "empty-response" (llm.ErrEmptyResponse), "compaction" (ADK's
+//     compaction failing mid-turn), "panic" (core-agent's recovered panic)
+//     and "blocked" (a content finish reason, after the status code); a
+//     failing connection gives "transport". The adapter collapses the
+//     detail's whitespace and cuts it at 200 runes before it reaches the
+//     reason line, so a marker that comes late in a long chain of wrapped
+//     errors is cut off and reads "unknown". Otherwise the next shape is
+//     tried, since Claude Code uses the token too.
 //   - Claude Code (the worker adapter puts the result text after a
 //     "partial output:" heading): if the first non-blank line after the
 //     reason line starts "API Error", the cause is "api-error", then the
@@ -3355,18 +3707,87 @@ var (
 //     comes first on the line; "Request timed out" and "Connection error"
 //     give "api-error-timeout" and "api-error-connection".
 //
-// Anything else gives no cause.
+// Anything else under error_during_execution (core-agent's token, which
+// Claude Code also uses) gives "unknown" (#7966). A failed turn whose detail
+// matches no shape here still says so: no cause at all would read the same
+// as a line from before the cause existed. Any other token with no match
+// gives no cause.
 func terminalCause(message string) string {
+	if c := knownTerminalCause(message); c != "" {
+		return c
+	}
+	first, _, _ := strings.Cut(message, "\n")
+	if reasonToken(first) == coreAgentFailedReason {
+		return unknownTerminalCause
+	}
+	return ""
+}
+
+var (
+	// contextLengthWords are the phrases a model API uses to refuse a
+	// request longer than its context window (Gemini's 400, and the
+	// OpenAI- and Anthropic-shaped servers core-models also speaks to).
+	contextLengthWords = []string{"exceeds the maximum number of tokens", "input token count",
+		"context length", "context_length_exceeded", "prompt is too long", "too many tokens"}
+	// blockedFinishReason matches a Gemini finish reason that stops an
+	// answer for its content, as core-models and core-agent name them, as a
+	// whole word.
+	blockedFinishReason = regexp.MustCompile(`\b(SAFETY|RECITATION|PROHIBITED_CONTENT|BLOCKLIST|SPII)\b`)
+	// transportErrorWords are a connection failing under a model call.
+	transportErrorWords = []string{"connection reset by peer", "unexpected EOF", "broken pipe",
+		"TLS handshake timeout", "no such host", "connection refused", "http2: ", "i/o timeout"}
+)
+
+// containsAny is whether s contains one of words.
+func containsAny(s string, words []string) bool {
+	for _, w := range words {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// unknownTerminalCause is terminalCause's answer for an error_during_execution
+// detail that matches none of knownTerminalCause's shapes.
+const unknownTerminalCause = "unknown"
+
+// knownTerminalCause is terminalCause's classification of the shapes it
+// knows, and "" for anything else.
+func knownTerminalCause(message string) string {
 	first, rest, _ := strings.Cut(message, "\n")
 	if reasonToken(first) == coreAgentFailedReason {
 		switch {
 		case strings.Contains(first, "streamed answer ended before the model finished it"):
 			return "incomplete-stream"
+		// Before the status code: Gemini answers an over-long request with
+		// a 400 whose message says so, and the bucket names more than the
+		// code does.
+		case containsAny(first, contextLengthWords):
+			return "context-length"
+		case strings.Contains(first, "MAX_TOKENS"):
+			return "max-tokens"
+		// llm.ErrEmptyResponse, which core-models' gemini dialect wraps.
+		case strings.Contains(first, "model returned no usable content"):
+			return "empty-response"
+		// ADK's compaction.ErrCompaction, from a summary run mid-turn.
+		case strings.Contains(first, "context compaction failed"):
+			return "compaction"
+		// core-agent's recovered panic in a turn.
+		case strings.Contains(first, "panic in agent turn"):
+			return "panic"
 		case genaiErrorStatus.MatchString(first):
 			return "api-error-" + genaiErrorStatus.FindStringSubmatch(first)[1]
+		// After the status code: a 400's message may name a safety
+		// setting, and the status says more than "blocked" would. Whole
+		// words only, so a word that merely contains one doesn't count.
+		case blockedFinishReason.MatchString(first):
+			return "blocked"
 		case strings.Contains(first, "context deadline exceeded"),
 			strings.Contains(first, "no response headers within the header timeout"):
 			return "timeout"
+		case containsAny(first, transportErrorWords):
+			return "transport"
 		}
 		// Claude Code also ends a turn with this token; its error, if any,
 		// is after the heading as below.
@@ -3672,6 +4093,9 @@ type taskStart struct {
 	// Scheduled goes onto the task's history entry (TaskRef.Scheduled): a
 	// profile task's below a scheduled run, or a wake's continuing one.
 	Scheduled bool
+	// ScheduledRun is the user schedule the task's chain runs for, copied
+	// from the parent's entry (TaskRef.ScheduledRun).
+	ScheduledRun string
 	// Role, ParentTaskID and Depth go onto the history entry as the
 	// delegation chain; all zero for a human turn.
 	Role         string
@@ -3823,6 +4247,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// into its grant and onto its submission's authority block, which the
 	// verifier holds equal both ways. Whatever block the caller handed in
 	// is overwritten, so none is ever carried from another task.
+	// A script child's script (#8282) goes the same way, from the route
+	// alone: the block gets the value the grant is minted with, and a block
+	// handed in with another (a batch's shared one) is overwritten per task.
+	ts.Authority.ChildScript = routeChildScript(ts.Route)
 	claims := g.runClaimsFor(ts)
 	ts.Authority.RunClaims = authorityRunClaims(claims)
 	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
@@ -3845,6 +4273,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		g.log.Warn("A2A_CAPABILITY_REQUIRED=false; sending this task with no capability",
 			"taskId", taskID, "addressee", addressee)
 		capRef = nil
+	}
+	// Below a user schedule's run (#5624), a profile task that would carry no
+	// scheduledRun claim isn't started (checked after the mint, so nothing runs between
+	// runClaimsFor and the mint but the block's rendering; its unused grant
+	// is left to expire): the claim is the marker the broker's
+	// scheduled-work rule reads, so a task that dropped it (the switch turned
+	// off mid-run, or a requester that no longer validates) would run
+	// unmarked. Refused, whatever the switch says.
+	if ts.ScheduledRun != "" && ts.Route != nil && claims.ScheduledRun == nil {
+		g.log.Error("a task below a user schedule's run would carry no scheduledRun claim; not started",
+			"taskId", taskID, "addressee", addressee, "scheduledRun", ts.ScheduledRun)
+		g.post(rec.Key, noticeProfileNoCapability)
+		return "", false
 	}
 
 	// A turn for the conversation's own session pod carries the agents its
@@ -3890,11 +4331,23 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// alone and doesn't vary with a transient failure (a cold pod, an
 	// unreadable seed).
 	credentialed := false
+	var sessionCredential *SessionCredentialRef
 	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
 		credentialed = true
-		if part, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
+		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
 			extra = append(extra, part)
+			sessionCredential = &cred
 		}
+	}
+	// A qualifying turn whose pod is started after its submission had no pod
+	// UID to bind (#7878). It carries the due marker instead, and its worker
+	// asks for the credential once the pod runs
+	// (handleSessionCredentialAsk). Only that case: a turn whose mint failed
+	// for any other reason runs without one, as before.
+	credentialDue := false
+	if credentialed && sessionCredential == nil && sessionTurnCredentialPod(rec, addressee) == "" {
+		extra = append(extra, lib.SessionTurnCredentialDuePart())
+		credentialDue = true
 	}
 	// A profile task submitted on its own, neither a child nor a wake (no
 	// via), of a profile whose card says it delegates, carries the profiles
@@ -3927,13 +4380,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	// A human turn under a report the notify route posted carries that
 	// report, on every route (pushedReports); the replyTo part above stays
-	// its fallback. Every executor a human turn reaches reads text parts
-	// only and ignores a data part it does not know: the hermes-bridge
-	// (promptFromMessage) frames this one; the a2a-worker (textFromParts),
-	// which runs session pods and profile tasks, does not read it yet; the
-	// dispatcher reads taskParameters alone (dispatch/admission.go).
+	// its fallback. Every executor a human turn reaches ignores a data part
+	// it does not know: the hermes-bridge (attachPushedReport) and the
+	// a2a-worker (withPushedReport) frame this one ahead of the turn's text
+	// (lib.FrameReport); the dispatcher reads taskParameters alone
+	// (dispatch/admission.go).
 	// A chat thread's kept reports are forgotten once this turn is on the
 	// bus (below), not here: a publish that fails leaves them for the retry.
+	// A session-routed thread's are not forgotten at all (relayedReport
+	// returns no number): every opening turn there carries the newest.
 	var threadReportRead uint64
 	if ts.Role == "" {
 		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo); ok {
@@ -4026,6 +4481,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// onto, or a qualifying session turn's (with or without its
 		// credential): only this task's, never inherited.
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
+		// The credential the submission carries, whose end the turn's
+		// terminal publishes (publishSessionTurnEnd).
+		SessionCredential:    sessionCredential,
+		SessionCredentialDue: credentialDue,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -4066,6 +4525,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// scheduled run, and a wake continuing such a chain, which has no route
 	// (startWake), so a delegation from it is refused as one below a schedule.
 	ref.Scheduled = ts.Scheduled
+	ref.ScheduledRun = ts.ScheduledRun
 	if ts.SubmissionKey != "" && ref.rootID() == taskID {
 		ref.SubmissionKey = ts.SubmissionKey
 	}
@@ -4083,7 +4543,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	}
 	rec.LastTaskActivity = time.Now().UTC()
+	held := sessionCredentialsHeld(rec)
+	untrimmed := rec.Tasks
 	trimmed := rec.trimHistory()
+	trimmed = rec.keepUnpublished(untrimmed, trimmed, g.publishTrimmedSessionTurnEnds(held, trimmed, time.Now()))
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}
@@ -4149,6 +4612,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		g.logTaskTerminal(rec, addressee, taskID, lib.StateFailed, TerminalFromGateway, "")
 		if ts.Role == "" {
 			g.observeTaskTerminal(rec, taskID, lib.StateFailed, TerminalFromGateway, "")
+			// Observed, and over: marked so, the at-limit count doesn't
+			// take it for a request still waiting (profileOutstanding).
+			rec.MarkTerminalObserved(taskID)
 		}
 		return "", false
 	}
@@ -4169,6 +4635,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Role == "" {
 		g.observeTaskAccepted(rec.Key, taskID)
 	}
+	// A profile already running as many tasks as it takes says so on the
+	// line, from a count that runs off this path (#8830).
+	g.queueProfileFullCheck(rec, taskID)
 
 	// Session-addressed routes get an incarnation; fixed addressees (the
 	// Hermes-first "platform") have their own executor and spawn nothing.
@@ -4394,7 +4863,9 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	// thread's kept reports are forgotten, so they do not ride a later,
 	// unrelated opening turn (pushedReports). A report kept since that task
 	// opened is not carried either; the executor's own lookup serves it.
-	if lib.ThreadKeyedConversation(rec.Key) {
+	// A session-routed thread keeps them: its every opening turn carries
+	// the newest, and the pod frames one it was already shown only once.
+	if lib.ThreadKeyedConversation(rec.Key) && !rec.SessionRouted {
 		g.reports.forget(rec.Key)
 	}
 	// The steer is on the stream, and what happens next is the route's

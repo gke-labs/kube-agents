@@ -1,0 +1,7 @@
+{
+  "name": "devteam",
+  "description": "A profile for the teams of one install, bound to a namespace.",
+  "tiers": ["read"],
+  "parameters": [{ "name": "namespace", "required": true }],
+  "targetShape": "namespace"
+}

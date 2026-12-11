@@ -12,7 +12,7 @@ It ships as its own image, `persona-cluster` (`a2a/Dockerfile.persona-cluster`,
 with this directory under `/files`), and the chart's `profiles.cluster.enabled`
 renders the generic `cluster` AgentProfile that runs it (#3658). A profile
 worker pod mounts the image at `/persona`. The chart README's
-[Optional AgentProfiles](../../../charts/kube-agents/README.md#optional-agentprofiles-profilestse-profilescluster-profilesfleetaudit)
+[Optional AgentProfiles](../../../charts/kube-agents/README.md#optional-agentprofiles-profilestse-profilescluster-profilesfleetaudit-profileshelpers-profileshelperscluster)
 section, under `profiles.cluster`, says when a pod runs it.
 
 `skills_manifest.sha256` is this directory's content manifest, which the
@@ -35,7 +35,7 @@ reads the target from them.
 
 Each skill's `SKILL.md` (and `workload-triage-scan/references/reporting.md`) is
 its `agents/cluster/skills` source with only the edits
-`a2a/lib/persona/claudecode/cluster_persona_test.go` lists, except
+`a2a/lib/persona/coreagent/cluster_persona_test.go` lists, except
 `version-control`, which has no cluster source: its `SKILL.md` is written for a
 profile, which reaches a narrower set of the broker's verbs than the platform
 agent, and `cluster_persona_vcs_test.go` holds it to that set. Every other file
@@ -79,7 +79,7 @@ Check it from `a2a/`:
 
 ```sh
 go run ./cmd/persona validate --in ../agents/cluster/persona
-go run ./cmd/persona render --harness claude-code --in ../agents/cluster/persona --out "$(mktemp -d)" \
+go run ./cmd/persona render --harness core-agent --in ../agents/cluster/persona --out "$(mktemp -d)" \
   --relay-url http://credential-proxy:8765/v1/mcp \
   --relay-command 'node /opt/mcp-remote/dist/proxy.js {url} --transport http-only'
 ```

@@ -37,22 +37,40 @@ establishes. Everything after that point is idempotent.
 
 ## Images
 
-A plugin image is built on `busybox:musl` (pinned by immutable multi-arch digest in `images.json`)
-plus a COPY of the plugin files. The `busybox:musl` base provides a minimal userland (`/bin/sh`,
+A plugin image is built on `debian:trixie-slim` (pinned by immutable multi-arch digest in `images.json`),
+with that base's Debian packages upgraded and then a COPY of the plugin files. The Debian base provides the userland (`/bin/sh`,
 `cp`, `ls`) required by the staging init container on clusters where native `ImageVolumeSource`
 is unsupported (such as GKE Autopilot, where GKE Warden restricts raw image volume mounts). The
-builder (Docker, or crane appending the plugin directory layer onto `busybox:musl` to create a
+builder (Docker, or crane appending the plugin directory layer onto `debian:trixie-slim` to create a
 dual-layer image) is driven locally by [`lib/plugin_image.sh`](lib/plugin_image.sh) — shared by both
 installers. Nothing here submits a Cloud Build: that needs the API, the billing and a credential
 Cloud Build will accept for quota, none of which a laptop reliably has, and the installers have to
-work there.
+work there. A Docker build of a plugin image has to reach the Debian archive, and fails if it
+cannot; a crane build reads the registry alone.
+
+The two builders ship the same plugin files, and not the same Debian packages. The upgrade is
+a `RUN` in the `Dockerfile`, which takes the security updates Debian has published since the
+pinned base was built. Docker runs it, without its build cache, so the packages are those of
+the day of the build. crane cannot run a command: its image is the plugin layer on the base as
+pinned, and the installer prints a note that says so. Docker runs the `RUN` on
+`TARGET_PLATFORM`, so a platform that is not the build machine's needs emulation (binfmt and
+QEMU) under Docker; crane runs nothing and only stamps the platform on the image. The plugin
+loads the same from either; the difference is what an image scanner reports. The content tag
+does not record the builder,
+and a content tag that is already published is not rebuilt, so the first builder to publish a
+tag decides which image it names. To replace a crane-built image with a Docker-built one, set
+`IMAGE_BUILDER=docker` and a new `PLUGIN_IMAGE_TAG`, and repeat both on each later install: an
+install without them goes back to the content tag and the image it names. A published image
+also keeps the packages of its build day until the plugin's source changes. The release images
+are built when their commit lands on `main`, and a release retags them without a rebuild; a
+locally built one is rebuilt only when its source changes.
 
 | Variable           | Default                                                    | What it changes                                       |
 | ------------------ | ---------------------------------------------------------- | ----------------------------------------------------- |
 | `PLUGIN_IMAGE`     | unset                                                      | Install this exact reference; skip the build          |
-| `IMAGE_BUILDER`    | `auto` — `docker` when a daemon answers, otherwise `crane` | How the layer is produced                             |
+| `IMAGE_BUILDER`    | `auto` — `docker` when a daemon answers, otherwise `crane` | How the image is produced; only `docker` upgrades     |
 | `CRANE_BIN`        | `crane`                                                    | Where crane lives                                     |
-| `TARGET_PLATFORM`  | `linux/amd64`                                              | The platform stamped on the image                     |
+| `TARGET_PLATFORM`  | `linux/amd64`                                              | The image's platform; Docker may need emulation       |
 | `AR_LOCATION`      | the agent image's, else `$REGION`, else `us-central1`      | Artifact Registry location                            |
 | `AR_PROJECT`       | the agent image's, else the install project                | Artifact Registry project                             |
 | `AR_REPOSITORY`    | the agent image's, else `kube-agents`                      | Artifact Registry repository (created if absent)      |
@@ -98,7 +116,9 @@ Two defaults are load-bearing:
   There is only something to copy when the agent runs from Artifact Registry, which is the
   dev-rebuild path but not the chart's default: `charts/kube-agents` defaults the agent
   to `ghcr.io/gke-labs/kube-agents/platform-agent`, and an agent pulled from ghcr.io says
-  nothing about where a plugin image should go. The fallbacks then apply — `$REGION` or
+  nothing about where a plugin image should go. Neither does one installed from the
+  project's published release repository in Artifact Registry, which an install cannot
+  push to: the installer says so and does not copy it. The fallbacks then apply — `$REGION` or
   `us-central1`, `$GCP_ARTIFACT_REGISTRY_REPO_NAME` or `kube-agents`, the install project —
   and that is a guess, so the repository it names may be one the installer has to create.
   This is the case the reader-binding note above is printed for. Set `AR_LOCATION`,
@@ -160,7 +180,8 @@ renders an `AgentPlugin`, a `Dockerfile` over the files the agent loads, and an
   `<plugin>:<skill>` and does not resolve anywhere else. See
   [the AgentPlugin CRD reference](../docs/site/src/content/docs/operator/agentplugin-crd.md).
 - **`make images-check` fences the `Dockerfile`.** After comment and blank lines it must be
-  exactly `FROM <the busybox reference images.json pins>` and `COPY <src> /`, and
-  `hack/check-image-inventory.sh` needs a `check_literal_from` line for it beside the existing
-  two, naming the inventory entry and the `COPY` source. The check fails, naming the file, for a
-  plugin `Dockerfile` that has no such line.
+  exactly three lines: `FROM <the debian reference images.json pins>`, the upgrade `RUN` copied
+  byte for byte from an existing plugin (`DEBIAN_UPGRADE_RUN` in the script), and
+  `COPY <src> /`. `hack/check-image-inventory.sh` needs a `check_literal_from` line for it
+  beside the existing two, naming the inventory entry and the `COPY` source. The check fails,
+  naming the file, for a plugin `Dockerfile` that has no such line.

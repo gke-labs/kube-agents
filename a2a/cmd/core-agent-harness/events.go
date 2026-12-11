@@ -109,8 +109,11 @@ func (m *mapper) finish(err error) {
 	res := coreagentwire.Event{Type: coreagentwire.TypeResult, Text: m.final, Usage: &m.usage}
 	if err != nil {
 		res.Failed, res.Error = true, err.Error()
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 			res.Error = "interrupted: " + err.Error()
+		case errors.Is(err, errMaxTurns):
+			res.Reason = coreagentwire.ReasonMaxTurns
 		}
 	}
 	m.emit(res)

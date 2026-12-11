@@ -63,6 +63,12 @@ const (
 	usageExportProposalsFromScheduled = "proposalsFromScheduled"
 	usageExportProposalsFromIssue     = "proposalsFromIssue"
 	usageExportProposalsFromOther     = "proposalsFromOther"
+	// The four stockout proposal readings' field names, which share one
+	// pruning record (usageNewerFieldStockoutProposals).
+	usageExportStockoutProposalsAuthored = "stockoutProposalsAuthored"
+	usageExportStockoutProposalsOpen     = "stockoutProposalsOpen"
+	usageExportStockoutProposalsMerged   = "stockoutProposalsMerged"
+	usageExportStockoutProposalsClosed   = "stockoutProposalsClosed"
 	// usageCreatedTimeField is the one time sample that is not status.usage's:
 	// the CR's creation timestamp, so a rule can read an install's age before
 	// anyone has spoken to it. Published beside the phase, outside every hold.
@@ -148,6 +154,10 @@ var usageExportFields = []usageExportField{
 	usageGaugeField(usageExportProposalsFromScheduled, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ProposalsFromScheduled }),
 	usageGaugeField(usageExportProposalsFromIssue, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ProposalsFromIssue }),
 	usageGaugeField(usageExportProposalsFromOther, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ProposalsFromOther }),
+	usageGaugeField(usageExportStockoutProposalsAuthored, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.StockoutProposalsAuthored }),
+	usageGaugeField(usageExportStockoutProposalsOpen, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.StockoutProposalsOpen }),
+	usageGaugeField(usageExportStockoutProposalsMerged, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.StockoutProposalsMerged }),
+	usageGaugeField(usageExportStockoutProposalsClosed, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.StockoutProposalsClosed }),
 }
 
 type usageExportTimeField struct {
@@ -274,8 +284,9 @@ func usageExportFieldSet(extra []string) map[string]bool {
 // usageExportFieldsOfRecord maps one of the poller's per-field pruning records
 // to the exported fields it covers: the cluster gauges share one record, the
 // six proposal readings another, the two people readings a third, the nine
-// origin readings a fourth, the three inference totals a fifth, and every
-// other record is named for its field.
+// origin readings a fourth, the four stockout proposal readings a fifth, the
+// three inference totals a sixth, and every other record is named for its
+// field.
 func usageExportFieldsOfRecord(record string) []string {
 	switch record {
 	case usageNewerFieldInference:
@@ -294,6 +305,11 @@ func usageExportFieldsOfRecord(record string) []string {
 			usageExportProposalsFromChat, usageExportProposalsFromConsole, usageExportProposalsFromApi,
 			usageExportProposalsFromEvent, usageExportProposalsFromDrift, usageExportProposalsFromAudit,
 			usageExportProposalsFromScheduled, usageExportProposalsFromIssue, usageExportProposalsFromOther,
+		}
+	case usageNewerFieldStockoutProposals:
+		return []string{
+			usageExportStockoutProposalsAuthored, usageExportStockoutProposalsOpen,
+			usageExportStockoutProposalsMerged, usageExportStockoutProposalsClosed,
 		}
 	}
 	return []string{record}

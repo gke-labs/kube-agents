@@ -69,7 +69,7 @@ def _no_pod(monkeypatch):
     advance a fake clock instead of waiting."""
     PURGED.clear()
     ARCHIVED.clear()
-    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, timeout, floor=None: PURGED.extend(ids))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, timeout, fanned_out=(), floor=None: PURGED.extend(ids))
     monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, timeout, floor=None: ARCHIVED.extend(ids))
     clock = [0.0]
     monkeypatch.setattr(harness.time, "monotonic", lambda: clock[0])
@@ -115,11 +115,28 @@ def test_a_filed_card_is_stopped_and_recorded(monkeypatch):
     assert _entry(result, stop_hook.CARDS_STOPPED_ENTRY)["status"] == "completed"
 
 
+def test_the_stop_purges_the_cards_its_worker_fanned_out(monkeypatch):
+    """#1730: a stopped card's children stay in their profile's digest unless the purge follows
+    the fan-out, as the settled paths do."""
+    purged = []
+    monkeypatch.setattr(
+        harness, "_purge_card_state", lambda ids, timeout, fanned_out=(), floor=None: purged.append((list(ids), list(fanned_out)))
+    )
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": "t_1", "status": "archived", "fanned_out": ["t_kid"], "children": ["t_kid"]},
+            {"task": "t_kid", "status": "done", "fanned_out": [], "children": []},
+        ]},
+    ))
+    _stop(monkeypatch, [_cards({"t_1": "archived"})])
+    assert purged == [(["t_1"], ["t_kid"])]
+
+
 def test_the_stop_purges_with_the_run_start_floor(monkeypatch):
     """The stop path's purge carries the floor :meth:`run` read (#4591)."""
     floors = []
     monkeypatch.setattr(
-        harness, "_purge_card_state", lambda ids, timeout, floor=None: floors.append((list(ids), floor))
+        harness, "_purge_card_state", lambda ids, timeout, fanned_out=(), floor=None: floors.append((list(ids), floor))
     )
     monkeypatch.setattr(harness.board, "read_session_cards", lambda *a, **k: _cards({"t_1": "archived"}))
     h = harness.KubeAgentsHarness()

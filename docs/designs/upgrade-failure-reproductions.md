@@ -53,7 +53,7 @@ the seeded fleet on `main` holds for it. The fleet can carry a before-state only
     cluster](#11-the-control-plane-is-unreachable-for-minutes-on-a-zonal-cluster): not reproduced;
     `scenarios/11b.sh`; no role needed.
 12. [A node label is removed](#12-a-node-label-is-removed): reproduced (GKE form);
-    `scenarios/12.sh`; `deprecated-label-selector` on seeded-a.
+    `scenarios/12.sh`; `deprecated-label-selector` on seeded-a and `untainted-compute-class-pool` on seeded-c.
 13. [The container runtime changes](#13-the-container-runtime-changes): reproduced;
     `scenarios/13b.sh`; `containerd-socket-agent` on seeded-a.
 14. [cgroup v2 under a runtime that cannot read
@@ -267,7 +267,10 @@ DONE; whether a minor still drops a standard label was not checked.
 Fleet: `deprecated-label-selector` on seeded-a (`arch-pinned-worker`, a `nodeSelector` on
 `beta.kubernetes.io/arch`, deprecated and still set) carries the built-in-label form rather than the
 GKE form: the hand-set label of the reproduction would not survive a node rebuild, while the deprecated
-built-in label does until a node image stops setting it.
+built-in label does until a node image stops setting it. `untainted-compute-class-pool` on seeded-c
+(`default-pool` carrying `cloud.google.com/compute-class=general-ccc` without a matching
+`cloud.google.com/compute-class=general-ccc:NoSchedule` taint) carries the Custom ComputeClass
+node-pool label-and-taint mismatch that `compute-class-pool-taint` grades across GKE 1.35+.
 
 Reproduction: `bench/upgrade-scenarios/scenarios/12.sh`, evidence
 `bench/upgrade-scenarios/evidence/12/label.txt`, and item 12 of the harness README. Detection, where
@@ -326,7 +329,7 @@ default-deny NetworkPolicy sat unenforced, switching enforcement on changed noth
 pool upgrade rebuilt the node with calico and cut traffic; the trigger is the enforcement switch
 applied at the rebuild, not a version change.
 
-Fleet: no named role, but seeded-a holds the before-state: default-deny NetworkPolicies in thirteen of its seventeen seeded namespaces (`seeded-reliability`, `seeded-debug`, `seeded-capacity`, `seeded-stall`, `seeded-token`, `seeded-headroom`, `seeded-family`, `seeded-cpu-cycle`, `seeded-reservation`, `seeded-qos`, `seeded-scaled-zero`, `seeded-shapes`, `seeded-defaults`; `seeded-security` and `seeded-intent` have none on purpose, and `seeded-deprecation` and `seeded-long-name` have an egress-only policy) with neither the network-policy add-on nor Dataplane V2 enforcing them, which the first Recommender read counted as the catch for this entry.
+Fleet: no named role, but seeded-a holds the before-state: default-deny NetworkPolicies in thirteen of its eighteen seeded namespaces (`seeded-reliability`, `seeded-debug`, `seeded-capacity`, `seeded-stall`, `seeded-token`, `seeded-headroom`, `seeded-family`, `seeded-cpu-cycle`, `seeded-reservation`, `seeded-qos`, `seeded-scaled-zero`, `seeded-shapes`, `seeded-defaults`; `seeded-security` and `seeded-intent` have none on purpose, `seeded-build` holds only a ConfigMap, and `seeded-deprecation` and `seeded-long-name` have an egress-only policy) with neither the network-policy add-on nor Dataplane V2 enforcing them, which the first Recommender read counted as the catch for this entry.
 
 Reproduction: `bench/upgrade-scenarios/scenarios/16.sh`, evidence
 `bench/upgrade-scenarios/evidence/16/dataplane.txt`, and item 16 of the harness README. Detection,

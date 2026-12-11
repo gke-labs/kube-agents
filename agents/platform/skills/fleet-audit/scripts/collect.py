@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-thirty-four-check roster (§3.1–§3.34 of `governance/obtainability_audit_sop.md`),
+thirty-five-check roster (§3.1–§3.35 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -344,6 +344,13 @@ EPHEMERAL_DEVICE_TYPE = "ephemeral"
 KUBELET_LOG_FRESHNESS_HOURS = 24
 KUBELET_LOG_FRESHNESS_ARG = "24h"
 KUBELET_LOG_LIMIT = 50
+# `gcloud logging read --freshness` and the relay's freshness_filter add their
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and a
+# cluster, pool or node name in the filter can hold it. Such a filter gets the
+# bound written into it, so the read keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BOOT_DISK_COMMAND_JOIN = "; "
 # Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
 # every `checks_run[].command`.
@@ -1102,6 +1109,120 @@ _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
     "its persistent disk stays attached to the node until the container lets go."
 )
 
+# §3.35 `pid-exhaustion`: a container whose own command starts other processes
+# (a shell script that puts a job in the background with `&`, or a process
+# supervisor) on a node pool whose kubelet configuration sets no pod PID limit
+# (`config.kubeletConfig.podPidsLimit` unset, GKE's default). Every process
+# takes one of the node's process IDs; with no pod limit, a container that
+# leaks child processes is held back only by its node. Live tests recorded in
+# the case node-pid-pressure-fork-exhaustion took a node with no pod PID limit
+# to PIDPressure with leaking pods, with evictions of unrelated pods, and a pod
+# PID limit on the pool held each leak inside its pod. `minor`: the template
+# shows a container that can start processes, not a leak, and the excerpt says
+# so. An image's own entrypoint is read only for the supervisor images the
+# predicate below lists: a container that forks from any other entrypoint the
+# template does not override is not named. Autopilot is not applicable, as for
+# §3.31: the cluster owner manages no node pool there.
+PID_EXHAUSTION_SLUG = "pid-exhaustion"
+PID_POOLS_KEY = "pid_node_pools"
+POD_PIDS_LIMIT_FIELD = "podPidsLimit"
+KUBELET_CONFIG_FIELD = "kubeletConfig"
+MACHINE_TYPE_FIELD = "machineType"
+MACHINE_TYPE_UNKNOWN = "machine type not listed"
+# The forking shapes come from the readiness rule for the upgrade catalogue's entry 15
+# (fleet-upgrade-verification `readiness_rules/group_oom_kill.py`, `multi_process_shape`): a
+# supervisor program, a shell `-c` script with a background job read with the shell's grammar,
+# or an image whose entrypoint is a supervisor. One predicate for both checks, so the fleet's
+# readiness rule and this check name the same containers. A script it cannot read is not named.
+GROUP_OOM_KILL_MODULE = "readiness_rules.group_oom_kill"
+PID_SHAPE_IMPORT_FAILED_REASON = (
+    "{prefix} the forking-container predicate (`{module}`) could not be imported ({error}). "
+    "This check cleared nothing on this cluster."
+)
+# Node labels GKE sets from fields of the pool listing, so a selector on them is decided by the
+# listing: `kubernetes.io/os` and the OS distribution (`cos`, `ubuntu`) from `config.imageType`,
+# `kubernetes.io/arch` from the machine family, the instance type and machine family from
+# `config.machineType`, Spot and preemptible from `config.spot` and `config.preemptible`, the
+# accelerator from `config.accelerators`, the GKE metadata server from
+# `config.workloadMetadataConfig.mode`, and the zone from the pool's `locations`. A selector key neither these nor any pool's
+# `config.labels` decide (a compute class, a label set by a DaemonSet) leaves the workload's
+# pools unknown, and the check names nothing for that workload.
+OS_LABEL_KEYS = ("kubernetes.io/os", "beta.kubernetes.io/os")
+INSTANCE_TYPE_LABEL_KEYS = ("node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type")
+ZONE_LABEL_KEYS = ("topology.kubernetes.io/zone", "failure-domain.beta.kubernetes.io/zone")
+MACHINE_FAMILY_LABEL = "cloud.google.com/machine-family"
+SPOT_LABEL = "cloud.google.com/gke-spot"
+PREEMPTIBLE_LABEL = "cloud.google.com/gke-preemptible"
+ACCELERATOR_LABEL = "cloud.google.com/gke-accelerator"
+IMAGE_TYPE_FIELD = "imageType"
+POOL_LOCATIONS_FIELD = "locations"
+WINDOWS_IMAGE_PREFIX = "WINDOWS"
+OS_WINDOWS = "windows"
+OS_LINUX = "linux"
+ARCH_AMD64_VALUE = "amd64"
+# Arm machine families (Ampere Altra, Axion, NVIDIA Grace); any other family is amd64.
+ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a", "n4a", "a4x"})
+# Compute Engine names N1 custom and shared-core types with no family prefix
+# (`custom-4-8192`, `f1-micro`, `g1-small`), as `fleet_stockout._pool_family` reads them.
+PID_N1_TYPE_PREFIXES = frozenset({"custom", "f1", "g1"})
+PID_N1_FAMILY = "n1"
+# A GKE Sandbox pool: `config.sandboxConfig.type` GVISOR gives its nodes the label the gvisor
+# RuntimeClass selects on (`sandbox.gke.io/runtime: gvisor`).
+SANDBOX_CONFIG_FIELD = "sandboxConfig"
+SANDBOX_TYPE_FIELD = "type"
+SANDBOX_TYPE_GVISOR = "GVISOR"
+OS_DISTRIBUTION_LABEL = "cloud.google.com/gke-os-distribution"
+# `config.imageType` prefix -> the OS distribution label GKE sets.
+OS_DISTRIBUTION_BY_IMAGE_PREFIX = (("COS", "cos"), ("UBUNTU", "ubuntu"))
+METADATA_SERVER_LABEL = "iam.gke.io/gke-metadata-server-enabled"
+WORKLOAD_METADATA_FIELD = "workloadMetadataConfig"
+WORKLOAD_METADATA_MODE_FIELD = "mode"
+WORKLOAD_METADATA_GKE_MODE = "GKE_METADATA"
+SPOT_FIELD = "spot"
+PREEMPTIBLE_FIELD = "preemptible"
+ACCELERATORS_FIELD = "accelerators"
+ACCELERATOR_TYPE_FIELD = "acceleratorType"
+NODE_AFFINITY_FIELD = "nodeAffinity"
+REQUIRED_NODE_AFFINITY_FIELD = "requiredDuringSchedulingIgnoredDuringExecution"
+NODE_SELECTOR_TERMS_FIELD = "nodeSelectorTerms"
+MATCH_EXPRESSIONS_FIELD = "matchExpressions"
+MATCH_FIELDS_FIELD = "matchFields"
+# Required-affinity parts `_pool_satisfies_scheduling_selectors` does not read: a `matchFields`
+# term and a `Gt`/`Lt` expression. Each stands for a key no listing decides, so the workload's
+# pools are unknown and the check names nothing.
+UNREAD_AFFINITY_OPERATORS = frozenset({"Gt", "Lt"})
+UNREAD_AFFINITY_KEY_TEMPLATE = "{part}:{key}"
+# The keys `_pool_listed_label_sets` decides for every pool, present or absent.
+LISTING_DECIDED_LABEL_KEYS = frozenset(
+    {NODE_POOL_LABEL, MACHINE_FAMILY_LABEL, SPOT_LABEL, PREEMPTIBLE_LABEL, ACCELERATOR_LABEL,
+     OS_DISTRIBUTION_LABEL, METADATA_SERVER_LABEL, GVISOR_SANDBOX_TAINT_KEY,
+     *OS_LABEL_KEYS, *ARCH_LABEL_KEYS, *INSTANCE_TYPE_LABEL_KEYS, *ZONE_LABEL_KEYS}
+)
+MACHINE_FAMILY_SEPARATOR = "-"
+LABEL_TRUE = "true"
+PID_POOL_TEMPLATE = "{name} ({machine})"
+PID_POOL_JOIN = ", "
+PID_HIT_JOIN = "; "
+PID_COMMAND_JOIN = "; "
+PID_CONTAINER_HIT_TEMPLATE = "{container}: {how}"
+PID_EXHAUSTION_EXCERPT_TEMPLATE = (
+    "{hits}, on node pool {pools} with no pod PID limit: a process leak here "
+    "could exhaust the node's process IDs (read from the pod template and the "
+    "pool's kubelet configuration; not a measured leak)"
+)
+PID_EXHAUSTION_AUTOPILOT_NA_REASON = (
+    "Autopilot clusters do not expose user-managed node pools, so there is no "
+    "pool pod PID limit for the cluster owner to set."
+)
+PID_EXHAUSTION_POOLS_UNREAD_REASON = "{prefix} {error}. This check cleared nothing on this cluster."
+_IMPACT_PID_EXHAUSTION = (
+    "Each process in this container takes one of its node's process IDs, and "
+    "the pool sets no pod PID limit to stop one pod from taking them all. A "
+    "leak of child processes could use up the node's process IDs: the kubelet "
+    "then marks the node PIDPressure, evicts pods (other workloads' included) "
+    "and refuses new ones until the leak stops."
+)
+
 
 def _platform_script_dirs() -> tuple[str, ...]:
     checkout = Path(__file__).resolve().parents
@@ -1137,6 +1258,39 @@ import credential_proxy_client  # noqa: E402
 # the one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
 # `$HERMES_HOME/.kubeconfigs`), read once at import.
 KUBECONFIG_DIR = credential_proxy_client.kubeconfig_dir()
+# A GKE fleet membership's read grant, observed on Standard clusters: one
+# registered with `gcloud container fleet memberships register` (read before
+# and after, 2026-12-07) and the eval pool's seeded-a, registered by Terraform
+# with managed Config Sync (read by a second person, 2026-12-04). Registering
+# creates `ClusterRoleBinding/membership-reader`, which grants a ClusterRole of
+# that name, one rule, `get` on `memberships.hub.gke.io`, to the
+# `system:serviceaccounts` group. No Autopilot cluster, no other fleet feature
+# and no GKE version was read. Treating that one read as no grant is a policy
+# choice, not a claim that nothing is granted, so a finding made under it says
+# so (_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ). The skip goes by what the role
+# grants, not by its name alone: only a ClusterRole of this name whose every
+# rule is read-only on `memberships.hub.gke.io` counts, so a role of the same
+# name with any other grant still counts as a grant.
+_FLEET_MEMBERSHIP_READER_ROLE = "membership-reader"
+_FLEET_MEMBERSHIP_API_GROUP = "hub.gke.io"
+_FLEET_MEMBERSHIP_RESOURCE = "memberships"
+_READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
+# The same finding on a cluster where a group binding grants every
+# ServiceAccount a read of its own fleet membership and the check treated that
+# read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
+_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ = (
+    "This workload mounts a live API-server credential into every container, "
+    "and no RoleBinding or ClusterRoleBinding grants the ServiceAccount it "
+    "belongs to anything other than the read of its cluster's fleet "
+    "membership (a read of `memberships.hub.gke.io`) that every ServiceAccount "
+    "here has by group. An attacker reaching the filesystem -- through a "
+    "path-traversal read, an SSRF the container proxies, a leaked log of the "
+    "token, or code execution -- gets an authenticated identity on the API "
+    "server for free, and authenticated is the boundary most of a cluster's "
+    "defences are written against. No grant in this cluster stands behind the "
+    "token other than that read, so turning the mount off costs the workload "
+    "nothing but that read."
+)
 # The Config Connector read that the collectors share: this file's `gcp` read
 # gives the compliance stream's entries their `kcc_unready` keys through it.
 # It sits beside this file, which a caller can load by path with this
@@ -1465,21 +1619,25 @@ CONFIGSYNC_OOM_REASON = "OOMKilled"
 CONFIGSYNC_OOM_MIN_RESTARTS = 2
 CONFIGSYNC_OOM_RECENT_SECONDS = 900
 # `check_serviceentry_host_collision` (§2.19). The Istio kind, fully qualified
-# so the read cannot land on another group's `serviceentries`.
+# so no reader takes it for another group's `serviceentries`.
 SERVICEENTRY_KIND = "serviceentries.networking.istio.io"
-# The read projects each entry to its namespace, name and spec, one
-# tab-separated line per entry. A full `-o json` list also carries every
-# entry's managedFields, annotations and status, which is most of its bytes and
-# what pushes a large mesh's reply past the credential proxy's output cap.
-# kubectl's jsonpath prints a map as JSON, so the spec field parses as JSON.
-# Measured on one cluster with the shell sandbox's default 2 GiB: correct to
-# 50,000 entries, but kubectl decodes every full object before projecting, so it
-# peaked at 917 MiB there (sandbox 1,160 MiB, against 239 MiB with no mesh). The
-# sandbox's memory guard kills the largest process near 1.75 GiB, so one mesh of
-# roughly 85-90k entries, or two large meshes read in the same sweep wave, ends
-# the read and leaves the check Undetermined. The SOP's §2.19 states the same.
-SERVICEENTRY_PROJECTION = 'jsonpath={range .items[*]}{.metadata.namespace}{"\\t"}{.metadata.name}{"\\t"}{.spec}{"\\n"}{end}'
-SERVICEENTRY_PROJECTION_FIELDS = 3
+# The read pages the kind through `collector_run.paged_list`, `PAGE_SIZE`
+# entries a page, on Istio's `v1` (served from 1.22) and, only when the API
+# server answers that with a 404, on `v1beta1` (served before it). A 404 on
+# both is Istio not installed. One `kubectl get -A -o jsonpath` read was
+# correct to 50,000 entries but decoded every full object before projecting,
+# so kubectl alone peaked at 917 MiB in the shell sandbox's default 2 GiB;
+# the same mesh read in pages of 500 peaked at 139 MiB.
+SERVICEENTRY_RESOURCES = (
+    "serviceentries.v1.networking.istio.io",
+    "serviceentries.v1beta1.networking.istio.io",
+)
+# What `kubectl get --raw` prints on a 404, which is the API server's answer
+# for a group or version it does not serve.
+SERVICEENTRY_ABSENT_MARKER = "the server could not find the requested resource"
+# The reason a read that paged cleanly is still Undetermined: an item, or its
+# `spec`, is not a JSON object, which the check could not read.
+SERVICEENTRY_NOT_AN_OBJECT_TEXT = "a ServiceEntry item or its spec is not an object"
 # Istio's `exportTo` values (`pkg/config/visibility`): namespace-local, every
 # namespace, and no namespace. Any other entry is a namespace name. An absent
 # or empty list exports to every namespace, the ServiceEntry reference's
@@ -1561,6 +1719,7 @@ default_run = functools.partial(collector_run.default_run, timeout=DEFAULT_TIMEO
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
 list_argv = collector_run.list_argv
+failed_page_text = collector_run.failed_page_text
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
 
@@ -4391,8 +4550,9 @@ _PRESTOP_SLEEP_RE = re.compile(r"\bsleep\s+(\d+)(?![\w.])")
 
 _IMPACT_PRESTOP_TRUNCATED = (
     "This container declares a preStop hook that cannot finish inside the grace "
-    "period. The kubelet waits for the hook until the grace period runs out, then "
-    "sends SIGTERM and SIGKILL about two seconds later, so the process gets about "
+    "period. On a delete the kubelet waits for the hook until the grace period "
+    "runs out (about a second when it is 0), then sends SIGTERM and SIGKILL "
+    "about two seconds later, so the process gets about "
     "two seconds to drain. Requests, streams or long polls it is still serving at "
     "that point are cut off on every rollout, node drain and preemption -- and "
     "3.13 is silent on this workload because a preStop hook does exist."
@@ -4435,11 +4595,19 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     inside, hook included. When the hook's wait reaches that ceiling the
     kubelet stops waiting for the hook and stops the container inside its
     two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
-    kuberuntime): SIGTERM, then SIGKILL about two seconds later. The hook still
-    holds SIGTERM back for the whole grace period, so 3.13's endpoint race is
-    covered wherever the grace period outlasts propagation; what is lost is the process's own drain after SIGTERM, cut to
-    about two seconds -- and 3.13 is quiet, so the ledger says nothing about
-    it unless this check does.
+    kuberuntime): SIGTERM, then SIGKILL about two seconds later. At a grace
+    period of 0 the hook still runs for about a second when the pod is deleted
+    (the kubelet's pod worker raises a zero grace period to 1). A container the
+    kubelet restarts in place (a failed probe, a changed spec) takes no such
+    floor: `killContainer` runs the hook only when the grace period is above 0,
+    and a failed probe uses its own `terminationGracePeriodSeconds` when it sets
+    one. The Impact speaks of deletes: rollouts, drains and scheduler
+    preemption. A Spot VM reclaim is a node shutdown instead, whose own period
+    can be shorter than the grace period. The hook holds SIGTERM back for the
+    grace period, so 3.13's endpoint race is covered
+    wherever the grace period outlasts propagation; what is lost is the
+    process's own drain after SIGTERM, cut to about two seconds -- and 3.13 is
+    quiet, so the ledger says nothing about it unless this check does.
 
     This is 3.13's own remediation getting written wrong, which is why it is
     worth a check rather than a sentence. That remediation already says to
@@ -5098,7 +5266,9 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
 
     The near miss of §3.16, and the one that survives review more easily. The
     selector is right, the pods are up, and the EndpointSlices list them (as
-    does `kubectl describe svc` from kubectl 1.31, which reads them). But a `targetPort` given as a name is resolved
+    does `kubectl describe svc` from kubectl 1.31 on a one-port Service; on a
+    multi-port Service whose other port resolves it leaves `Endpoints:` empty
+    under the unresolved port). But a `targetPort` given as a name is resolved
     against the pod's `containerPort` names, and when no container declares
     that name the controller drops the port from the slice rather than
     guessing, and the Service refuses on that port. `kubectl get endpoints`
@@ -7386,6 +7556,15 @@ def _read_boot_disk_monitoring(
     return metrics, cmd, None
 
 
+def with_time_bound(filter_text: str, freshness: datetime.timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.datetime.now(datetime.timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
+
+
 def _read_kubelet_rotation_logs(
     project: str,
     cluster_name: str,
@@ -7399,10 +7578,11 @@ def _read_kubelet_rotation_logs(
     Returns ``(stalls_by_node, cmd, error_or_None, truncated)`` where
     ``truncated`` is True when the query hit ``KUBELET_LOG_LIMIT`` entries.
     """
-    filter_text = (
+    filter_text = with_time_bound(
         filter_override
         if filter_override is not None
-        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location),
+        datetime.timedelta(hours=KUBELET_LOG_FRESHNESS_HOURS),
     )
     argv = [
         "gcloud", "logging", "read", filter_text,
@@ -8682,6 +8862,153 @@ def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | No
         ),
     }
 
+
+def _group_oom_kill_rule():
+    """The readiness rule module whose `multi_process_shape` names a forking container."""
+    _upgrade_readiness()
+    return importlib.import_module(GROUP_OOM_KILL_MODULE)
+
+
+def _forking_shape(container: dict) -> str | None:
+    """How a container starts other processes, by the readiness rule's predicate, or
+    None; a script that predicate cannot read is None here."""
+    rule = _group_oom_kill_rule()
+    shape = rule.multi_process_shape(container)
+    return None if shape == rule.SHAPE_UNREADABLE else shape
+
+
+def _pool_listed_label_sets(pool: dict) -> list[dict]:
+    """The node labels a pool listing states for the pool's nodes, one set per zone:
+    the labels GKE derives from pool fields, the pool name, and `config.labels`."""
+    config = pool.get("config") or {}
+    machine = str(config.get(MACHINE_TYPE_FIELD) or "")
+    family = machine.split(MACHINE_FAMILY_SEPARATOR, 1)[0]
+    if family in PID_N1_TYPE_PREFIXES:
+        family = PID_N1_FAMILY
+    image = str(config.get(IMAGE_TYPE_FIELD) or "").upper()
+    labels: dict = {NODE_POOL_LABEL: pool.get("name") or ""}
+    for key in OS_LABEL_KEYS:
+        labels[key] = OS_WINDOWS if image.startswith(WINDOWS_IMAGE_PREFIX) else OS_LINUX
+    if family:
+        labels[MACHINE_FAMILY_LABEL] = family
+        for key in ARCH_LABEL_KEYS:
+            labels[key] = ARCH_ARM64_VALUE if family in ARM_MACHINE_FAMILIES else ARCH_AMD64_VALUE
+    if machine:
+        for key in INSTANCE_TYPE_LABEL_KEYS:
+            labels[key] = machine
+    for prefix, distribution in OS_DISTRIBUTION_BY_IMAGE_PREFIX:
+        if image.startswith(prefix):
+            labels[OS_DISTRIBUTION_LABEL] = distribution
+    if (config.get(WORKLOAD_METADATA_FIELD) or {}).get(WORKLOAD_METADATA_MODE_FIELD) == WORKLOAD_METADATA_GKE_MODE:
+        labels[METADATA_SERVER_LABEL] = LABEL_TRUE
+    if (config.get(SANDBOX_CONFIG_FIELD) or {}).get(SANDBOX_TYPE_FIELD) == SANDBOX_TYPE_GVISOR:
+        labels[GVISOR_SANDBOX_TAINT_KEY] = GVISOR_RUNTIME_CLASS
+    if config.get(SPOT_FIELD):
+        labels[SPOT_LABEL] = LABEL_TRUE
+    if config.get(PREEMPTIBLE_FIELD):
+        labels[PREEMPTIBLE_LABEL] = LABEL_TRUE
+    accelerators = [a.get(ACCELERATOR_TYPE_FIELD) for a in config.get(ACCELERATORS_FIELD) or [] if isinstance(a, dict)]
+    if accelerators and accelerators[0]:
+        labels[ACCELERATOR_LABEL] = accelerators[0]
+    labels.update(config.get("labels") or {})
+    zones = [z for z in pool.get(POOL_LOCATIONS_FIELD) or [] if z]
+    if not zones:
+        return [labels]
+    return [{**labels, **{key: zone for key in ZONE_LABEL_KEYS}} for zone in zones]
+
+
+def _template_selector_keys(template: dict) -> set[str]:
+    """Every key the template's node selector and required node affinity name. A `matchFields`
+    term or a `Gt`/`Lt` expression, which the scheduling helpers do not read, adds a key no
+    listing decides."""
+    keys = set(template.get("nodeSelector") or {})
+    required = ((template.get("affinity") or {}).get(NODE_AFFINITY_FIELD) or {}).get(REQUIRED_NODE_AFFINITY_FIELD) or {}
+    for term in required.get(NODE_SELECTOR_TERMS_FIELD) or []:
+        for e in term.get(MATCH_EXPRESSIONS_FIELD) or []:
+            if not e.get("key"):
+                continue
+            unread = e.get("operator") in UNREAD_AFFINITY_OPERATORS
+            keys.add(UNREAD_AFFINITY_KEY_TEMPLATE.format(part=e.get("operator"), key=e["key"]) if unread else e["key"])
+        keys.update(
+            UNREAD_AFFINITY_KEY_TEMPLATE.format(part=MATCH_FIELDS_FIELD, key=f.get("key"))
+            for f in term.get(MATCH_FIELDS_FIELD) or []
+        )
+    return keys
+
+
+def _pool_with_labels(pool: dict, labels: dict) -> dict:
+    """The pool as `_pool_satisfies_scheduling_selectors` reads it, carrying `labels`."""
+    return {**pool, "config": {**(pool.get("config") or {}), "labels": labels}}
+
+
+def _pool_pod_pids_limited(pool: dict) -> bool:
+    """Whether a node pool's kubelet configuration sets a pod PID limit."""
+    raw = ((pool.get("config") or {}).get(KUBELET_CONFIG_FIELD) or {}).get(POD_PIDS_LIMIT_FIELD)
+    try:
+        return int(raw or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
+    """§3.35 -- a container or init container that starts other processes
+    (`_forking_shape`), where a pool the workload can run on sets no pod PID
+    limit: its node selector and required node affinity match the labels the
+    listing states for the pool's nodes (`_pool_listed_label_sets`, any zone),
+    and it tolerates the pool's taints. A selector key the listing does not
+    decide leaves the pools unknown and names nothing."""
+    pools = context.get(PID_POOLS_KEY) or []
+    if not pools:
+        # Not read (Autopilot, a failed pool read or a missing predicate): nothing to name.
+        return None
+    template = workload["template"]
+    containers = (template.get("containers") or []) + (template.get("initContainers") or [])
+    hits = [
+        PID_CONTAINER_HIT_TEMPLATE.format(container=c.get("name") or MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME, how=how)
+        for c in containers
+        if isinstance(c, dict) and (how := _forking_shape(c))
+    ]
+    if not hits:
+        return None
+    # The selectors GKE admission adds to the pods: a namespace or cluster default ComputeClass
+    # (as §3.30 reads it), and the gvisor RuntimeClass's sandbox node selector.
+    effective_selector = dict(template.get("nodeSelector") or {})
+    default_cc = _default_compute_class_for_workload(workload, context)
+    if default_cc:
+        effective_selector[COMPUTE_CLASS_LABEL] = default_cc
+    if template.get("runtimeClassName") == GVISOR_RUNTIME_CLASS:
+        effective_selector[GVISOR_SANDBOX_TAINT_KEY] = GVISOR_RUNTIME_CLASS
+    effective_template = {**template, "nodeSelector": effective_selector}
+    decided = set(LISTING_DECIDED_LABEL_KEYS)
+    for pool in pools:
+        decided.update((pool.get("config") or {}).get("labels") or {})
+    if not _template_selector_keys(effective_template) <= decided:
+        return None
+    tolerations = _gke_effective_tolerations(effective_template)
+    reachable = [
+        p for p in pools
+        if _tolerates_pool(tolerations, p)
+        and any(
+            _pool_satisfies_scheduling_selectors(effective_template, _pool_with_labels(p, labels))
+            for labels in _pool_listed_label_sets(p)
+        )
+    ]
+    open_pools = [p for p in reachable if not _pool_pod_pids_limited(p)]
+    if not open_pools:
+        return None
+    named = PID_POOL_JOIN.join(
+        PID_POOL_TEMPLATE.format(
+            name=p.get("name") or "",
+            machine=(p.get("config") or {}).get(MACHINE_TYPE_FIELD) or MACHINE_TYPE_UNKNOWN,
+        )
+        for p in open_pools
+    )
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": PID_EXHAUSTION_EXCERPT_TEMPLATE.format(hits=PID_HIT_JOIN.join(hits), pools=named),
+        "impact": _IMPACT_PID_EXHAUSTION,
+    }
+
 # --------------------------------------------------------------------------- #
 # obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
 # sizing against measured log/disk write throughput, kubelet log-rotation
@@ -9744,7 +10071,38 @@ _IMPACT_UNBOUND_SA_AUTOMOUNT = (
 )
 
 
-def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
+def _is_fleet_membership_reader(role_ref: dict, context: dict) -> bool:
+    """Whether a binding's role is GKE's fleet membership read grant.
+
+    True only for a ClusterRole named `membership-reader` that the dump
+    carries and whose every rule reads `memberships.hub.gke.io` and nothing
+    else: no other API group, resource (a subresource such as
+    `memberships/status` is another resource), non-resource URL or verb.
+    The rules read are the ones the dump holds, which for a role with an
+    `aggregationRule` are the effective rules the controller filled in. A role
+    the dump does not carry (`None` from `_rules_of_role_ref`), an empty one, a
+    Role of that name, or one with any wider rule is not this grant and keeps
+    counting as one.
+    """
+    if role_ref.get("kind") != "ClusterRole" or role_ref.get("name") != _FLEET_MEMBERSHIP_READER_ROLE:
+        return False
+    rules = _rules_of_role_ref(context, role_ref, "")
+    if not rules:
+        return False
+    for rule in rules:
+        if rule.get("nonResourceURLs"):
+            return False
+        if set(rule.get("apiGroups") or []) != {_FLEET_MEMBERSHIP_API_GROUP}:
+            return False
+        if set(rule.get("resources") or []) != {_FLEET_MEMBERSHIP_RESOURCE}:
+            return False
+        verbs = set(rule.get("verbs") or [])
+        if not verbs or not verbs <= _READ_ONLY_VERBS:
+            return False
+    return True
+
+
+def _sa_groups_granted(context: dict) -> tuple[bool, set[str], list[str]]:
     """Which ServiceAccounts this cluster grants something by group.
 
     §2.14's whole claim is "no binding grants this ServiceAccount anything",
@@ -9754,29 +10112,42 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
     browsable -- and on such a cluster every finding this check could emit
     would be false.
 
-    Returns `(universal, namespaces)`: `universal` when a group in
+    Returns `(universal, namespaces, fleet_reads)`: `universal` when a group in
     `_UNIVERSAL_SA_GROUPS` is granted anything, which covers every
     ServiceAccount; `namespaces` for each `system:serviceaccounts:<ns>` group
     granted anything, which covers only the ServiceAccounts in `<ns>` -- one
     namespace's grant must not silence the check for the rest of the cluster.
+    `fleet_reads` names each ClusterRoleBinding of GKE's fleet membership read
+    grant to one of the universal groups that was set aside
+    (`_is_fleet_membership_reader`), so a finding can say what the check did
+    not count. A RoleBinding of that role, or a binding of it to a
+    per-namespace group, is not set aside: it counts like any other grant.
 
     The four roles in `_BASELINE_AUTHENTICATED_ROLES` are excluded because
-    Kubernetes ships them bound this way on every cluster.
+    Kubernetes ships them bound this way on every cluster, and GKE's fleet
+    membership read grant because a fleet-registered cluster carries it
+    (`_is_fleet_membership_reader`): counted, it silenced the check on every
+    fleet member.
     """
     universal = False
     namespaces: set[str] = set()
+    fleet_reads: set[str] = set()
     for binding in (context.get("clusterrolebindings") or []) + (context.get("rolebindings") or []):
-        if (binding.get("roleRef") or {}).get("name") in _BASELINE_AUTHENTICATED_ROLES:
+        role_ref = binding.get("roleRef") or {}
+        if role_ref.get("name") in _BASELINE_AUTHENTICATED_ROLES:
             continue
+        fleet_read = _is_fleet_membership_reader(role_ref, context)
         for subject in binding.get("subjects") or []:
             if subject.get("kind") != "Group":
                 continue
             name = subject.get("name") or ""
-            if name in _UNIVERSAL_SA_GROUPS:
+            if fleet_read and binding.get("kind") == "ClusterRoleBinding" and name in _UNIVERSAL_SA_GROUPS:
+                fleet_reads.add(f"ClusterRoleBinding/{(binding.get('metadata') or {}).get('name')}")
+            elif name in _UNIVERSAL_SA_GROUPS:
                 universal = True
             elif name.startswith(_SA_NAMESPACE_GROUP_PREFIX):
                 namespaces.add(name[len(_SA_NAMESPACE_GROUP_PREFIX):])
-    return universal, namespaces
+    return universal, namespaces, sorted(fleet_reads)
 
 
 def check_unbound_sa_automount(context: dict) -> list[dict]:
@@ -9811,7 +10182,7 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
     default mount, hence the skip above). GKE Workload Identity likewise reaches Google Cloud
     through the metadata server rather than this token.
     """
-    universal, granted_namespaces = _sa_groups_granted(context)
+    universal, granted_namespaces, fleet_reads = _sa_groups_granted(context)
     if universal:
         return []
     # A RoleBinding may leave a ServiceAccount subject's `namespace` out, and
@@ -9862,6 +10233,12 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
                     f"serviceAccountName={sa_name}, automountServiceAccountToken unset on both "
                     f"the pod and the ServiceAccount; no RoleBinding or ClusterRoleBinding "
                     f"names ServiceAccount {wl['ns']}/{sa_name} as a subject"
+                    + (
+                        f"; a group binding grants every ServiceAccount a read of its fleet "
+                        f"membership ({', '.join(fleet_reads)}), which this check does not count"
+                        if fleet_reads
+                        else ""
+                    )
                 ),
                 # Same reason as §2.7's: a cluster-kind check that walks the
                 # workload list itself still owes each hit the workload's
@@ -9869,6 +10246,7 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
                 # would be reverted.
                 "reconciler": wl.get("reconciler"),
                 "release": wl.get("release"),
+                **({"impact": _IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ} if fleet_reads else {}),
             }
         )
     return hits
@@ -12183,6 +12561,14 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         None,
         _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER,
     ),
+    CheckSpec(
+        PID_EXHAUSTION_SLUG,
+        CHECK_KIND_WORKLOAD,
+        check_pid_exhaustion,
+        SEVERITY_MINOR,
+        None,
+        _IMPACT_PID_EXHAUSTION,
+    ),
 )
 
 def _condition(item: dict, condition_type: str) -> dict | None:
@@ -13537,6 +13923,9 @@ def _collect_obtainability(
             context.setdefault("not_applicable", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
                 AUTOPILOT_BOOT_DISK_NOT_APPLICABLE_REASON
             )
+        if PID_EXHAUSTION_SLUG in commands:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("not_applicable", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_AUTOPILOT_NA_REASON
         return CollectedContext(context, workloads, commands)
 
     np_state: dict[str, object] = {"done": False, "ok": False, "pools": [], "cmd": "", "err": None}
@@ -13660,6 +14049,29 @@ def _collect_obtainability(
             monitoring_session=monitoring_session,
             boot_disk_cache=boot_disk_cache,
         )
+
+    if PID_EXHAUSTION_SLUG in commands:
+        try:
+            _group_oom_kill_rule()
+        except ImportError as exc:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_SHAPE_IMPORT_FAILED_REASON.format(
+                prefix=UNDETERMINED_PREFIX, module=GROUP_OOM_KILL_MODULE, error=exc
+            )
+    if PID_EXHAUSTION_SLUG in commands:
+        pools_listed, pid_pools, np_cmd, np_err = _ensure_node_pools()
+        if pools_listed:
+            context[PID_POOLS_KEY] = pid_pools
+            pools_text = json.dumps(pid_pools, sort_keys=True)
+            commands[PID_EXHAUSTION_SLUG] = _record(
+                PID_COMMAND_JOIN.join([record["command"], np_cmd]),
+                Run([], 0, dump_run.stdout + pools_text, "", dump_run.duration_s),
+            )
+        else:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_POOLS_UNREAD_REASON.format(
+                prefix=UNDETERMINED_PREFIX, error=np_err
+            )
 
     return CollectedContext(context, workloads, commands)
 
@@ -13841,31 +14253,44 @@ def _configsync_disposition(
     return "", _record("; ".join(cmd for cmd, _ in served), combined)
 
 
-def _parse_serviceentry_projection(result: Run) -> list[dict] | None:
-    """The projected read's lines as ServiceEntry-shaped objects, or `None` when
-    the read failed or a line is not `<namespace>\\t<name>\\t<spec JSON>`.
-    The credential proxy exits non-zero on a reply it cuts (`run_and_gate`
-    says which shim), which reads as a failed read; a line cut short also
-    fails to parse. A cut that falls exactly on a line break under a shim
-    that exits 0 would read as fewer entries, which nothing here can tell."""
-    if result.rc != 0:
+def _serviceentry_objects(listed: dict | None) -> list[dict] | None:
+    """The paged list's items cut to the namespace, name and spec the check
+    reads, or `None` when the read failed or an item is not an object or
+    carries a `spec` that is not one. An absent or null `spec` reads as `{}`."""
+    if listed is None:
         return None
     items = []
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            continue
-        fields = line.split("\t", SERVICEENTRY_PROJECTION_FIELDS - 1)
-        if len(fields) != SERVICEENTRY_PROJECTION_FIELDS:
+    for item in listed.get("items") or []:
+        if not isinstance(item, dict):
             return None
-        namespace, name, spec_text = fields
-        try:
-            spec = json.loads(spec_text) if spec_text.strip() else {}
-        except json.JSONDecodeError:
-            return None
+        spec = item.get("spec")
+        if spec is None:
+            spec = {}
         if not isinstance(spec, dict):
             return None
-        items.append({"metadata": {"namespace": namespace, "name": name}, "spec": spec})
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        items.append({
+            "metadata": {"namespace": str(metadata.get("namespace") or ""), "name": str(metadata.get("name") or "")},
+            "spec": spec,
+        })
     return items
+
+
+def _serviceentry_absent(result: Run) -> bool:
+    """True when a failed page is the API server's 404 for the collection."""
+    return result.rc not in (0, TIMEOUT_RC) and SERVICEENTRY_ABSENT_MARKER in result.stderr
+
+
+def _read_serviceentries(paged: Callable[[str], tuple[dict | None, Run]]) -> tuple[dict | None, Run, str]:
+    """§2.19's read: each of `SERVICEENTRY_RESOURCES` in turn through `paged`,
+    moving to the next only when the API server answered 404. Returns the
+    parsed list (or `None`), the `Run` of the last read and the resource it
+    read, so a 404 on the last one means every version answered 404."""
+    for resource in SERVICEENTRY_RESOURCES:
+        parsed, result = paged(resource)
+        if parsed is not None or not _serviceentry_absent(result):
+            break
+    return parsed, result, resource
 
 
 def _serviceentry_disposition(items: list[dict] | None, result: Run) -> str:
@@ -13879,25 +14304,26 @@ def _serviceentry_disposition(items: list[dict] | None, result: Run) -> str:
             "Istio's ServiceEntry kind is served on this cluster but no namespace "
             "declares one, so there is no host two declarations could share."
         )
+    page = failed_page_text(result.argv)
     if result.rc == TIMEOUT_RC:
         return (
-            f"{UNDETERMINED_PREFIX} `kubectl get {SERVICEENTRY_KIND} -A` did not finish within "
+            f"{UNDETERMINED_PREFIX} `{page}` did not finish within "
             f"{DEFAULT_TIMEOUT_S}s and was killed, so whether any host is declared twice "
             "was not established. This check cleared nothing on this cluster."
         )
-    if result.rc != 0 and RESOURCE_TYPE_ABSENT_MARKER in result.stderr:
+    if _serviceentry_absent(result):
         return (
-            "Istio is not installed on this cluster: `kubectl get` answered that the "
-            f"server does not serve {SERVICEENTRY_KIND}. No ServiceEntry routes anything here."
+            "Istio is not installed on this cluster: the API server answered 404 for "
+            f"{SERVICEENTRY_KIND} on both v1 and v1beta1. No ServiceEntry routes anything here."
         )
     stderr = result.stderr.strip()[:ERROR_EXCERPT_CHARS] or "no stderr"
     detail = (
-        f"exited {result.rc} without saying the kind is unserved ({stderr})"
+        f"exited {result.rc} without a 404 for the kind ({stderr})"
         if result.rc != 0
-        else "exited 0 but returned output this collector could not read as a list of objects"
+        else f"exited 0 but returned output this collector could not read as a list of objects ({stderr})"
     )
     return (
-        f"{UNDETERMINED_PREFIX} `kubectl get {SERVICEENTRY_KIND} -A` {detail}, so whether "
+        f"{UNDETERMINED_PREFIX} `{page}` {detail}, so whether "
         "any host is declared twice was not established. This check cleared nothing on "
         "this cluster."
     )
@@ -14376,12 +14802,16 @@ def _collect_compliance(
 
     # Istio's ServiceEntries, for §2.19. Ungated like the Config Sync reads
     # above and for the same reason: most clusters run no mesh, and an unserved
-    # kind is their ordinary answer. One projected read (SERVICEENTRY_PROJECTION
-    # says why), parsed line by line so a reply the proxy cut reads as
+    # kind is their ordinary answer. Paged, v1 then v1beta1
+    # (SERVICEENTRY_RESOURCES says why); a failed or cut page reads as
     # Undetermined rather than as a shorter list.
-    serviceentry_argv = ["kubectl", "get", SERVICEENTRY_KIND, "-A", "-o", SERVICEENTRY_PROJECTION]
-    result = run(serviceentry_argv, env={**os.environ, "KUBECONFIG": str(kubeconfig)}, timeout=DEFAULT_TIMEOUT_S)
-    serviceentry_items = _parse_serviceentry_projection(result)
+    serviceentry_parsed, result, serviceentry_resource = _read_serviceentries(paged)
+    serviceentry_items = _serviceentry_objects(serviceentry_parsed)
+    if serviceentry_parsed is not None and serviceentry_items is None:
+        result = result._replace(rc=0, stderr=SERVICEENTRY_NOT_AN_OBJECT_TEXT)
+    # The full objects are not kept past the cut: the sweep's threads share one
+    # process, and a large mesh's annotations and status would stay alive in it.
+    del serviceentry_parsed
     serviceentry_reason = _serviceentry_disposition(serviceentry_items, result)
     if serviceentry_reason.startswith(UNDETERMINED_PREFIX):
         context.setdefault("unevaluated", {})[SERVICEENTRY_HOST_COLLISION_SLUG] = serviceentry_reason
@@ -14389,7 +14819,7 @@ def _collect_compliance(
         context.setdefault("not_applicable", {})[SERVICEENTRY_HOST_COLLISION_SLUG] = serviceentry_reason
     else:
         context["serviceentries"] = serviceentry_items
-        commands[SERVICEENTRY_HOST_COLLISION_SLUG] = _record(f"KUBECONFIG={kubeconfig} {shlex.join(serviceentry_argv)}", result)
+        commands[SERVICEENTRY_HOST_COLLISION_SLUG] = _record(paged_text(serviceentry_resource), result)
 
     # Every ServiceAccount, not only `default`: §2.14 looks up the one each
     # workload names, and a read narrowed to `default` left it nothing to find

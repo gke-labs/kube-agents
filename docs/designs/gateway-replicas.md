@@ -155,6 +155,15 @@ atomic. A write that slips through that gap lands on a record the new leader has
 yet. The new leader's own next write to that record is conditional on its revision, so it
 re-reads the record and carries on from what the deposed leader left.
 
+Within one term, too, a record read from the bucket is written only over the revision it was read
+at (#8831). A write from an older copy is refused (`ErrRecordChanged`), not written over the newer
+record. The bucket is replicated, and any replica answers a direct get, so a read can return a
+record from before the gateway's own last write. So the registry's reads wait briefly for the revision
+this process last wrote for the key, and fail if it doesn't arrive. After a restart or a failover that memory is
+empty, and a read may see an older copy for a moment; the revision check keeps a write from it
+from landing. The relay can't render a refused batch again, since its posts are out, so it keeps
+the newer record and logs the refusal.
+
 The task index widens that gap a little. A task-index write is fenced by its session record's term,
 but the index is a third key, so the write isn't conditional on the record's revision: a deposed
 index write can land even after the new leader has written the session record. And the counter
@@ -246,7 +255,8 @@ that from being a trap:
 - **Every caller is updated in the same change as the standby's 503:** the bench harness's
   inject transport (`bench/kube_agents_bench/harness.py` and `inject_transport.py`), which
   drives the required smoke gate, resolves the holder and re-resolves on a 503 or a dropped
-  tunnel; and `bench/README.md` and the docs that show a door port-forward. That change lands before the
+  tunnel (the planted-report plant retries only a standby's 503, since a lost answer may mean it
+  was planted already); and `bench/README.md` and the docs that show a door port-forward. That change lands before the
   operator renders a second replica, so the gate never sees a standby it can't route around.
 
 Two surfaces aren't affected. The console page's port-forward goes to the console server, its own
@@ -342,7 +352,8 @@ AlwaysAllow` as the callout's has, so a node drain takes one replica at a time a
 1. **Fenced session-record writes.** `Registry.Put` becomes a write conditional on the revision it
    checked, refusing a write from a term older than the term counter's or the stored record's.
    The task index and session deletes take the same check. The seventeen callers don't change,
-   and within one term the last write still wins, as it does with one active replica today. The
+   and within one term the last write still wins, as it does with one active replica today
+   (since #8831, a copy written over a newer revision is refused instead; see "Fencing"). The
    registry gains the call that starts a term, which the election makes. Until the election
    exists, every write carries term 0, and term 0 fences nothing.
 2. **Leader election in the gateway.** Acquire (identity: the pod name), start a term on every

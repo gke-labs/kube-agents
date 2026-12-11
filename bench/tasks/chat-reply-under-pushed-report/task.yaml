@@ -56,6 +56,15 @@ domain: chat-and-routing
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: lapis2002
 
+# Platform door only. The plant is the hermes-bridge's stored row (POST
+# /v1/incidents in the platform pod), which only the bridge reads; on the
+# session front door the reply reaches a session pod that never sees it, so
+# the case would be red there whatever the session does. Its session-door
+# counterpart is chat-reply-under-planted-report (gke-labs/kube-agents#7275),
+# which plants through the gateway's report cache and grades the same journey
+# on either door.
+requires_route: platform
+
 verification_spec:
   - name: the-reply-names-the-pool-and-the-figure-from-the-report
     role: objective

@@ -209,11 +209,10 @@ func TestACreateHangingPastTheCallersDeadlineEndsAtTheDeadline(t *testing.T) {
 	}
 }
 
-// On nats-server 2.10 an ephemeral consumer with no replica count can be
-// placed on a stream peer that is down, and its create hangs; one created as
-// R1 is placed only on live peers (#7104). The embedded server these tests run
-// is newer and doesn't show the hang, so this is the guard: every attempt asks
-// for R1 unless the caller set a count.
+// Every attempt asks for R1 unless the caller set a count: what the server
+// makes of a non-durable consumer on a limits stream with none anyway, stated
+// so it doesn't depend on the server. It doesn't keep a create off an offline peer before nats-server
+// 2.14.8 (#7104); the bounded retries above are what protect it.
 func TestEveryAttemptAsksForOneReplicaUnlessTheCallerSetACount(t *testing.T) {
 	p := &placedCreator{plan: []string{"hang", "hang", "ok"}}
 	if _, _, err := CreateEphemeralConsumer(context.Background(), p, jetstream.ConsumerConfig{}, fastOpts(&slots{})); err != nil {
@@ -259,10 +258,10 @@ func TestASlotErrorEndsTheCreate(t *testing.T) {
 }
 
 // With one of three servers down, every create through the helper answers
-// at once on the embedded server. (That server is newer than the one an
-// install runs and places even unset-replica ephemerals on live peers, so
-// this pins the helper end to end; TestEveryAttemptAsksForOneReplicaUnlessTheCallerSetACount is
-// the guard for the older server's placement.)
+// at once on the embedded server. (That server is 2.14.8 or newer, which
+// prefers live, caught-up peers, so this pins the helper end to end;
+// on the older server an install runs, a create can still land on the
+// offline peer, and the helper's bounded retries are what recover it.)
 func TestEphemeralCreatesAnswerWithAServerDown(t *testing.T) {
 	servers := startCluster(t)
 	ctx := testCtx(t)

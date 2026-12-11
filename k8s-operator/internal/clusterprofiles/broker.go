@@ -23,6 +23,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 
 	container "google.golang.org/api/container/v1"
 	"google.golang.org/api/option"
@@ -67,6 +68,11 @@ const (
 	// token the proxy authenticates this pod with.
 	authorizationHeader = "Authorization"
 	bearerScheme        = "Bearer "
+
+	// maxBrokerCacheEntries bounds the process-wide GKE container.Service cache
+	// so distinct broker endpoints, token files, or test http.DefaultTransport
+	// swaps cannot grow the map without bound.
+	maxBrokerCacheEntries = 64
 )
 
 // brokerSegment is what one project, location or cluster name must look like
@@ -142,10 +148,70 @@ func (b *Broker) ResolveAPIHost(apiHost string) string {
 	return apiHost
 }
 
+type brokerServiceKey struct {
+	url          string
+	tokenFile    string
+	resolvedHost string
+	base         *http.Transport
+}
+
+var (
+	brokerServicesMu sync.RWMutex
+	brokerServices   = make(map[brokerServiceKey]*container.Service)
+)
+
 // HTTPClient returns a client that sends the current projected token on every
 // request.
 func (b *Broker) HTTPClient() *http.Client {
 	return &http.Client{Transport: &bearerFileTransport{path: b.TokenFile, base: http.DefaultTransport}}
+}
+
+func (b *Broker) googleAPIOptionsFor(resolvedHost string, hc *http.Client) []option.ClientOption {
+	return []option.ClientOption{
+		option.WithEndpoint(fmt.Sprintf(brokerGCPPathFormat, b.URL, resolvedHost)),
+		option.WithHTTPClient(hc),
+		option.WithoutAuthentication(),
+	}
+}
+
+func sharedBrokerContainerService(ctx context.Context, b *Broker) (*container.Service, error) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return container.NewService(ctx, b.GoogleAPIOptions(ContainerAPIHost)...)
+	}
+	resolvedHost := b.ResolveAPIHost(ContainerAPIHost)
+	key := brokerServiceKey{
+		url:          b.URL,
+		tokenFile:    b.TokenFile,
+		resolvedHost: resolvedHost,
+		base:         base,
+	}
+	brokerServicesMu.RLock()
+	svc := brokerServices[key]
+	brokerServicesMu.RUnlock()
+	if svc != nil {
+		return svc, nil
+	}
+
+	// Build the service against the captured base transport so a concurrent
+	// swap of http.DefaultTransport cannot populate key with a service bound to
+	// a different transport.
+	hc := &http.Client{Transport: &bearerFileTransport{path: b.TokenFile, base: base}}
+	svc, err := container.NewService(ctx, b.googleAPIOptionsFor(resolvedHost, hc)...)
+	if err != nil {
+		return nil, err
+	}
+	brokerServicesMu.Lock()
+	if existing := brokerServices[key]; existing != nil {
+		brokerServicesMu.Unlock()
+		return existing, nil
+	}
+	if len(brokerServices) >= maxBrokerCacheEntries {
+		clear(brokerServices)
+	}
+	brokerServices[key] = svc
+	brokerServicesMu.Unlock()
+	return svc, nil
 }
 
 // GoogleAPIOptions points a google.golang.org/api client at the proxy's route
@@ -154,12 +220,7 @@ func (b *Broker) HTTPClient() *http.Client {
 // the supplied client as is); WithoutAuthentication states it, so a later
 // option cannot bring ADC back.
 func (b *Broker) GoogleAPIOptions(apiHost string) []option.ClientOption {
-	resolvedHost := b.ResolveAPIHost(apiHost)
-	return []option.ClientOption{
-		option.WithEndpoint(fmt.Sprintf(brokerGCPPathFormat, b.URL, resolvedHost)),
-		option.WithHTTPClient(b.HTTPClient()),
-		option.WithoutAuthentication(),
-	}
+	return b.googleAPIOptionsFor(b.ResolveAPIHost(apiHost), b.HTTPClient())
 }
 
 // ClientConfig addresses one fleet cluster's Kubernetes API through the
@@ -184,7 +245,7 @@ func (b *Broker) describeCluster(ctx context.Context, id Identity) (*container.C
 	if err := id.brokerSafe(); err != nil {
 		return nil, err
 	}
-	svc, err := container.NewService(ctx, b.GoogleAPIOptions(ContainerAPIHost)...)
+	svc, err := sharedBrokerContainerService(ctx, b)
 	if err != nil {
 		return nil, fmt.Errorf("GKE API client: %w", err)
 	}
