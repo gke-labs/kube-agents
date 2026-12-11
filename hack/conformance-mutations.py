@@ -1192,6 +1192,14 @@ MUTATIONS: list[Mutation] = [
         "close the block, outside the record's indented text",
     ),
     Mutation(
+        "A3-browser-reads-the-project-query",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tdeny = append(deny, a2aMemoryProjectSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
+        "test_A3_no_browser_reads_the_project_query",
+        "drop the project query from the browsers' deny list -- web's static "
+        "password then reads every planner query that crosses into APP",
+    ),
+    Mutation(
         "A3-project-list-in-worker-copy",
         "k8s-operator/internal/controller/agentprofile_pool.go",
         ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",

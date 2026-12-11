@@ -5810,6 +5810,24 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         forged = self._go_body(bus, "func TestTheServerRefusesASteeredOrForgedProjectReply(")
         self.assertIn('"_R_.forged"', forged)
 
+    def test_A3_no_browser_reads_the_project_query(self) -> None:
+        # The query crosses APP's export into APP, where every subscriber on
+        # its subject receives it, and the browsers' credentials read `a2a.>`.
+        # With the curator on, their shared deny list names the subject; the
+        # real-server test subscribes `a2a.>` with web's rendered grants and
+        # sees nothing arrive while the query is answered.
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
+        self.assertIn("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemoryProjectSubject)\n\t}", deny)
+        self.assertEqual(identities.count("denySubscribe: a2aBrowserSubscribeDeny(),"), 3)
+        self.assertNotIn("denySubscribe: a2aBrowserSubscribeDeny,", identities)
+        nats_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_project_nats_test.go").read_text()
+        crosses = self._go_body(nats_test, "func TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer(")
+        self.assertIn("web := webIdentity()", crosses)
+        self.assertIn("deny: `+quoted(web.denySubscribe)+`", crosses)
+        self.assertIn('browser.Subscribe("a2a.>",', crosses)
+        self.assertIn('t.Fatalf("a browser\'s grants received %s", subj)', crosses)
+
     def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
         # The broker answers a refused profile as if a project repository were
         # unregistered; the worker's copy of the gitops-state ConfigMap naming

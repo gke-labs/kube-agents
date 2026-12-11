@@ -43,6 +43,14 @@ func TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer(t *testing.T) 
 	}
 	conf = a2aWithAccountTestUser(t, conf, a2aAccountApp,
 		`{ user: "project-answerer", password: "t", permissions: { publish: { allow: ["`+a2aServiceReplySubjects+`"] }, subscribe: { allow: ["`+a2aMemoryProjectSubject+`"] } } }`)
+	// A browser's read grants, as web renders them: `a2a.>` less its deny
+	// list. It must never receive the query that crosses into APP.
+	web := webIdentity()
+	quoted := func(subjects []string) string {
+		return `["` + strings.Join(subjects, `", "`) + `"]`
+	}
+	conf = a2aWithAccountTestUser(t, conf, a2aAccountApp,
+		`{ user: "project-browser", password: "t", permissions: { subscribe: { allow: `+quoted(web.subscribe)+`, deny: `+quoted(web.denySubscribe)+` } } }`)
 	conf = a2aWithAccountTestUser(t, conf, a2aAccountControl,
 		`{ user: "project-asker", password: "t", permissions: { publish: { allow: ["`+a2aMemoryProjectSubject+`"] }, subscribe: { allow: ["_INBOX.>"] } } }`)
 	// Static users bypass the auth callout only when auth_users names them;
@@ -50,7 +58,7 @@ func TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer(t *testing.T) 
 	if n := strings.Count(conf, "\n    auth_users: [ "); n != 1 {
 		t.Fatalf("the rendered nats.conf has %d auth_users lines, want one", n)
 	}
-	conf = strings.Replace(conf, "\n    auth_users: [ ", "\n    auth_users: [ project-answerer, project-asker, ", 1)
+	conf = strings.Replace(conf, "\n    auth_users: [ ", "\n    auth_users: [ project-answerer, project-asker, project-browser, ", 1)
 	routeHost := a2aNATSRoutesName(agent) + "." + agent.Namespace + ".svc:" + strconv.Itoa(a2aNATSRoutePort)
 	srv := a2aStartRenderedClusterOn(t, conf, routeHost, a2aFreePort)(0, "")
 
@@ -62,6 +70,14 @@ func TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer(t *testing.T) 
 		}
 		t.Cleanup(nc.Close)
 		return nc
+	}
+	browser := connect("project-browser")
+	seen := make(chan string, 16)
+	if _, err := browser.Subscribe("a2a.>", func(m *nats.Msg) { seen <- m.Subject }); err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.Flush(); err != nil {
+		t.Fatal(err)
 	}
 	answerer := connect("project-answerer")
 	if _, err := answerer.Subscribe(a2aMemoryProjectSubject, func(m *nats.Msg) { _ = m.Respond([]byte("answer")) }); err != nil {
@@ -80,6 +96,14 @@ func TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer(t *testing.T) 
 		if err == nil {
 			if string(msg.Data) != "answer" {
 				t.Fatalf("answer %q", msg.Data)
+			}
+			if err := browser.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case subj := <-seen:
+				t.Fatalf("a browser's grants received %s", subj)
+			case <-time.After(200 * time.Millisecond):
 			}
 			return
 		}
