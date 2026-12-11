@@ -1122,8 +1122,10 @@ class ApplyTableButtonsTest(unittest.TestCase):
 
     def test_every_button_reply_for_a_table_report_is_a_recorded_row(self):
         # incident_context's apply table, which a2a/lib/incidentapply_test.go
-        # also reads: rows marked `gateway` stand for an option button's reply,
-        # so each reply the presenter builds for a report there must be one.
+        # also reads: rows marked `gateway` stand for an option led by its label,
+        # as the text fallback offers it, so each offer the presenter builds for
+        # a report there must be one, and each button's reply, the fixed option
+        # reply, must be a recorded row too.
         import chat_message
 
         table = json.loads((HERE.parents[2] / "agents" / "platform" / "plugins" / "incident_context"
@@ -1135,8 +1137,11 @@ class ApplyTableButtonsTest(unittest.TestCase):
             chat = chat_message.triage_message(triage, report) if triage else None
             for choice in (chat or {}).get("choices", []):
                 buttons += 1
+                offer = chat_message.TRIAGE_OFFER.format(label=choice["text"], reply=choice["reply"])
                 with self.subTest(report=name, reply=choice["reply"]):
                     self.assertIn((name, choice["reply"]), recorded)
+                    self.assertIn(offer, chat_message.triage_text(triage, report).split("\n"))
+                    self.assertIn((name, offer), recorded)
         self.assertGreaterEqual(buttons, 6, "the table's reports no longer make the buttons it is meant to cover")
 
 
