@@ -429,7 +429,7 @@ func TestNoBrowserReadsAMemorySubject(t *testing.T) {
 	})
 	t.Run("on", func(t *testing.T) {
 		t.Setenv(a2aCuratorEnvVar, "true")
-		if got, want := a2aBrowserSubscribeDeny(), append(slices.Clone(base), a2aMemorySubjects); !slices.Equal(got, want) {
+		if got, want := a2aBrowserSubscribeDeny(), append(slices.Clone(base), a2aMemorySubjects, a2aCuratorOutcomesSubject); !slices.Equal(got, want) {
 			t.Fatalf("with the curator on the browsers' deny list is %q, want %q", got, want)
 		}
 		for _, id := range browsers() {
@@ -452,4 +452,31 @@ func TestNoBrowserReadsAMemorySubject(t *testing.T) {
 			}
 		}
 	})
+}
+
+// With the curator on, none of the three browser identities may read the
+// curator's outcome topic, while every other agent topic stays readable;
+// with it off their deny list is the base list (TestNoBrowserReadsAMemorySubject).
+func TestNoBrowserReadsTheCuratorOutcomes(t *testing.T) {
+	t.Setenv(a2aCuratorEnvVar, "true")
+	if a2aCuratorOutcomesSubject != "a2a.topics.agent.platform.curator-outcomes" {
+		t.Fatalf("the outcome topic is %q; the curator subscribes a2a.topics.agent.platform.curator-outcomes (a2a/memory/types.go)", a2aCuratorOutcomesSubject)
+	}
+	for _, id := range []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()} {
+		reads := func(subj string) bool {
+			return slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, subj) }) &&
+				!slices.ContainsFunc(id.denySubscribe, func(g string) bool { return subjectMatches(g, subj) })
+		}
+		if !slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, a2aCuratorOutcomesSubject) }) {
+			t.Fatalf("%s doesn't read %s at all; the test no longer checks the deny", id.user, a2aCuratorOutcomesSubject)
+		}
+		if reads(a2aCuratorOutcomesSubject) {
+			t.Errorf("%s may read %s", id.user, a2aCuratorOutcomesSubject)
+		}
+		for _, subj := range []string{"a2a.topics.agent.platform.upgrade-readiness", "a2a.topics.agent.platform.curator-outcomes-x", "a2a.topics.shared.annotations"} {
+			if !reads(subj) {
+				t.Errorf("%s may not read %s", id.user, subj)
+			}
+		}
+	}
 }

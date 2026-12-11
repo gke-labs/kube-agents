@@ -1219,7 +1219,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-browser-reads-the-project-query",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ("\t\tdeny = append(deny, a2aMemorySubjects)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
         "test_A3_no_browser_reads_the_project_query",
         "drop the project query from the browsers' deny list -- web's static "
         "password then reads every planner query that crosses into APP",
@@ -1227,7 +1227,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-browser-memory-deny-narrowed",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ("\t\tdeny = append(deny, a2aMemorySubjects)\n", "\t\tdeny = append(deny, a2aMemoryProjectSubject)\n"),
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = append(deny, a2aMemoryProjectSubject, a2aCuratorOutcomesSubject)\n"),
         "test_A3_no_browser_reads_a_memory_subject",
         "deny the project query alone, since it is the one that crosses into "
         "APP -- so the browsers' a2a.> still reaches the shared query and its replies",
@@ -1235,8 +1235,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-browser-memory-deny-unswitched",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects)\n\t}\n",
-         "\tdeny = append(deny, a2aMemorySubjects)\n"),
+        ("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n\t}\n",
+         "\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n"),
         "test_A3_no_browser_reads_a_memory_subject",
         "deny the memory subjects on every install, since nothing publishes there "
         "without the curator -- so every curator-off install's bus rolls for nothing",
@@ -1248,6 +1248,14 @@ MUTATIONS: list[Mutation] = [
         "test_A3_no_browser_reads_a_memory_subject",
         "match one token under a2a.memory, which looks the same -- so the "
         "replies under a2a.memory.reply.> stay readable",
+    ),
+    Mutation(
+        "A3-browser-reads-the-curator-outcomes",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = append(deny, a2aMemorySubjects)\n"),
+        "test_A3_no_browser_reads_the_curator_outcomes",
+        "leave the outcome topic to the browsers, since it is an agent topic "
+        "like the others -- so web's a2a.> reads every curator outcome",
     ),
     Mutation(
         "A3-project-switch-spelled-apart",

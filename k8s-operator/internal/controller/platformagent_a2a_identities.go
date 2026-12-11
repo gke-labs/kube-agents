@@ -1557,13 +1557,14 @@ func webIdentity() a2aIdentity {
 // under their `a2a.>`: the verifier's subjects (see webIdentity), the
 // dispatcher's hand-off, the stop records, and, with the curator on, every
 // memory subject (a2aMemorySubjects): the shared query, its replies and the
-// project query. No browser asks or answers on them. With the curator off
-// nothing publishes there, and the list is unchanged, so those installs' bus
-// config doesn't change.
+// project query; and the curator's outcome topic (a2aCuratorOutcomesSubject).
+// No browser asks, answers or reads on them. With the curator off nothing
+// publishes there, and the list is unchanged, so those installs' bus config
+// doesn't change.
 func a2aBrowserSubscribeDeny() []string {
 	deny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">"}
 	if a2aCuratorEnabled() {
-		deny = append(deny, a2aMemorySubjects)
+		deny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)
 	}
 	return deny
 }
