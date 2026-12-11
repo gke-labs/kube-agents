@@ -190,7 +190,8 @@ func TestTheTierCRDHoldsPermissionsToReadRules(t *testing.T) {
 }
 
 // TestSettingATiersPermissionsNeedsEscalate: with the policy applied, only a
-// writer who may escalate clusterroles can set, change or remove permissions.
+// writer who may escalate clusterroles can set, change or remove permissions,
+// or delete a tier that has them.
 // A tier created without them, and a change that leaves them as they were,
 // need no escalate.
 func TestSettingATiersPermissionsNeedsEscalate(t *testing.T) {
@@ -253,5 +254,20 @@ func TestSettingATiersPermissionsNeedsEscalate(t *testing.T) {
 	}
 	if err := escalator.Update(ctx, tier); err != nil {
 		t.Fatalf("the escalator removing permissions: %v", err)
+	}
+	// Deleting a tier that has permissions, as the writer: refused, since
+	// creating it again without them would be a removal. A tier without
+	// permissions deletes as before.
+	if err := escalator.Create(ctx, tierWithRules("held", readTierRule())); err != nil {
+		t.Fatalf("the escalator creating a tier with permissions: %v", err)
+	}
+	if err := writer.Delete(ctx, tierWithRules("held")); err == nil || !strings.Contains(err.Error(), tierPermissionsRefusal) {
+		t.Fatalf("the writer deleting a tier with permissions = %v, want the policy's refusal", err)
+	}
+	if err := writer.Delete(ctx, tierWithRules("reader")); err != nil {
+		t.Fatalf("the writer deleting a tier without permissions: %v", err)
+	}
+	if err := escalator.Delete(ctx, tierWithRules("held")); err != nil {
+		t.Fatalf("the escalator deleting a tier with permissions: %v", err)
 	}
 }

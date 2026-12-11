@@ -1659,6 +1659,13 @@ same entry. A `helm upgrade` applies no CRDs: on an install from before the
 kind, apply `crds/` first, or an upgrade with an entry fails on the unknown
 kind.
 
+Another, `kube-agents-tier-permissions`, is generated from
+`k8s-operator/config/admission/tier-permissions-policy.yaml`. It refuses a
+create or update that sets, changes or removes a `Tier`'s `spec.permissions`,
+or a delete of a tier that has them, unless the requester may `escalate`
+clusterroles. The limits on the rules themselves are in the `Tier` CRD and hold
+without it.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
