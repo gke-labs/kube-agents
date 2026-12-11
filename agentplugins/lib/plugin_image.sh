@@ -8,7 +8,14 @@
 # and a local build is the point:
 #
 #   docker  builds the plugin's own Dockerfile and pushes it. Validates the Dockerfile.
-#   crane   assembles the same layer and pushes it. No daemon, no Dockerfile.
+#   crane   assembles the same plugin layer and pushes it. No daemon, no Dockerfile.
+#
+# The two ship the same plugin files and not the same image. The Dockerfile upgrades the
+# base's Debian packages before it copies the tree (the RUN that hack/check-image-inventory.sh
+# holds), and only docker can run it: crane appends the plugin layer onto the pinned base as
+# it is, so its image has the packages of the day that base was built. The plugin loads the
+# same from either. plugin_image_crane_publish says which one was built, and
+# IMAGE_BUILDER=docker is how to get the other.
 #
 # `gcloud builds submit` is deliberately not one of the options. Cloud Build rejects some
 # corporate credentials for its own quota (`ACCESS_TOKEN_TYPE_UNSUPPORTED` on
@@ -54,13 +61,17 @@ PLUGIN_AR_LOCATION="${AR_LOCATION:-}"
 PLUGIN_AR_PROJECT="${AR_PROJECT:-}"
 PLUGIN_AR_REPOSITORY="${AR_REPOSITORY:-}"
 # Used only when there is no agent image to copy — a first install, or an agent running
-# from somewhere that is not Artifact Registry. REGION and GCP_ARTIFACT_REGISTRY_REPO_NAME
+# from somewhere that is not Artifact Registry or from the published release repository
+# below. REGION and GCP_ARTIFACT_REGISTRY_REPO_NAME
 # are the variables the provisioning scripts put the fleet's region and repository in, so
 # they are better guesses than hardcoded ones. They are fallbacks and not pins: an
 # exported GCP_ARTIFACT_REGISTRY_REPO_NAME left over from `dev_rebuild_agent.sh` must not
 # quietly outrank the repository the agent is demonstrably being pulled from.
 PLUGIN_AR_LOCATION_FALLBACK="${REGION:-us-central1}"
 PLUGIN_AR_REPOSITORY_FALLBACK="${GCP_ARTIFACT_REGISTRY_REPO_NAME:-kube-agents}"
+# The project's published release repository in Artifact Registry. An agent installed from
+# it says nothing about where a plugin image should go: an install cannot push to it.
+PLUGIN_PUBLISHED_RELEASE_REPOSITORY="us-docker.pkg.dev/kube-agents-release/kube-agents"
 # GKE nodes are linux/amd64. On an arm64 laptop a `docker build` without this produces an
 # arm64 manifest, which the kubelet declines to mount rather than mounting wrongly.
 PLUGIN_TARGET_PLATFORM="${TARGET_PLATFORM:-linux/amd64}"
@@ -98,6 +109,9 @@ PLUGIN_IMAGE_REGISTRY_READY=0
 PLUGIN_IMAGE_STAGING_LEFT=""
 # Set by plugin_image_builder.
 PLUGIN_IMAGE_BUILDER_RESOLVED=""
+# Appended to the build failure when the builder was docker: the two causes the Dockerfile's
+# upgrade step adds to a build that used to be a FROM and a COPY, and the way past both.
+PLUGIN_DOCKER_FAILURE_HINT=" The Dockerfile's RUN step upgrades Debian packages, so docker has to reach the Debian archive, and a TARGET_PLATFORM that is not this machine's needs emulation (binfmt and QEMU) under docker. IMAGE_BUILDER=crane builds without running that step: the image then has the base's packages as pinned, without the upgrade."
 
 plugin_image_die() {
     printf 'error: %s\n' "$*" >&2
@@ -464,6 +478,9 @@ plugin_image_content_tag() {
 # satisfies none of the reasoning above, points at a repository that does not exist, and
 # has plugin_image_ensure_repository create it with no reader binding on it. Set
 # AR_PROJECT to publish somewhere else deliberately.
+#
+# One Artifact Registry repository is not copied: the published release repository
+# (PLUGIN_PUBLISHED_RELEASE_REPOSITORY), which an install cannot push to.
 plugin_image_discover_registry() {
     local context="$1" namespace="$2" agent_ref="$3" agent_image host rest proj repo
 
@@ -475,6 +492,18 @@ plugin_image_discover_registry() {
 
     agent_image="$(kubectl --context="$context" -n "$namespace" \
         get platformagent "$agent_ref" -o jsonpath='{.spec.deployment.image}' 2>/dev/null || echo "")"
+
+    # An agent on the published release repository is the same case as one on ghcr.io: a
+    # registry the project publishes to and an install cannot push to. Whatever the reader
+    # did not pin falls back, and it is said, because the agent's image no longer tells the
+    # reader where the plugin image went.
+    case "$agent_image" in
+        "${PLUGIN_PUBLISHED_RELEASE_REPOSITORY}"/*)
+            echo "  NOTE: the agent runs from the published release repository, which an install cannot push to."
+            echo "        Its registry is not copied; AR_LOCATION, AR_PROJECT and AR_REPOSITORY choose where the plugin image goes."
+            return 0
+            ;;
+    esac
 
     host="${agent_image%%/*}"
     case "$host" in
@@ -862,16 +891,41 @@ plugin_image_stage() {
 # The context is the staged copy rather than plugin_dir itself, so the modes in the image
 # are the ones plugin_image_stage sets. The Dockerfile and .dockerignore are copied along
 # with everything else, so every COPY path in the Dockerfile still resolves unchanged.
+#
+# --no-cache because the Dockerfile's upgrade step reads the Debian archive: its text never
+# changes, so a daemon that has built a plugin before would answer it from the layer it
+# kept, with the packages of that day, however old. The build is one small RUN and a COPY.
 plugin_image_docker_publish() {
     local plugin_dir="$1" image="$2" ctx="$3/context"
 
     plugin_image_stage "$plugin_dir" "$plugin_dir" "$ctx" || return 1
-    docker build --platform "$PLUGIN_TARGET_PLATFORM" \
+    docker build --no-cache --platform "$PLUGIN_TARGET_PLATFORM" \
         -t "$image" -f "${ctx}/Dockerfile" "$ctx" || return 1
     docker push "$image" || return 1
 }
 
-# Assemble the same image with crane and push it without requiring a Docker daemon.
+# Whether the plugin's Dockerfile has a RUN instruction: the step docker runs and crane
+# cannot. A comment that mentions RUN is not one.
+plugin_image_dockerfile_has_run() {
+    local line=""
+
+    [ -f "$1/Dockerfile" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            RUN[[:space:]]*|run[[:space:]]*) return 0 ;;
+        esac
+    done <"$1/Dockerfile"
+    return 1
+}
+
+# Assemble the image with crane and push it without requiring a Docker daemon: the same
+# plugin layer `docker build` makes, on the Dockerfile's base as the registry has it.
+#
+# Not the same image when the Dockerfile has a RUN. crane cannot run one, so the step that
+# upgrades the base's Debian packages is skipped and the image carries the pinned base's
+# packages. That is said in the install log, where the person who chose the builder (or got
+# it by having no Docker daemon) reads it, and not only here.
 plugin_image_crane_publish() {
     local plugin_dir="$1" src_dir="$2" image="$3"
     local root="$4/root" layer="$4/layer.tar" staging="$3.staging"
@@ -891,6 +945,15 @@ plugin_image_crane_publish() {
                     ;;
             esac
         done <"${plugin_dir}/Dockerfile"
+    fi
+    if plugin_image_dockerfile_has_run "$plugin_dir"; then
+        printf '%s\n' \
+            "  NOTE: crane cannot run the Dockerfile's RUN step, which upgrades the base image's" \
+            "        Debian packages. This image has the plugin's files on the base as pinned," \
+            "        without the security updates published since. The plugin loads the same." \
+            "        For the upgraded packages, start Docker and install again with" \
+            "        IMAGE_BUILDER=docker and PLUGIN_IMAGE_TAG set to a new tag: the content" \
+            "        tag now names this image, and a content tag that exists is not rebuilt."
     fi
 
     plugin_image_stage "$plugin_dir" "$src_dir" "$root" || return 1
@@ -954,7 +1017,7 @@ plugin_image_crane_publish() {
 #   plugin_dir  the chart directory, holding the Dockerfile and .dockerignore
 #   src_dir     the tree the Dockerfile copies to /, which crane tars directly
 plugin_image_publish() {
-    local plugin_dir="$1" src_dir="$2" image="$PLUGIN_IMAGE_REF" builder work
+    local plugin_dir="$1" src_dir="$2" image="$PLUGIN_IMAGE_REF" builder work hint=""
 
     [ -n "$image" ] || plugin_image_die "plugin_image_publish was called before plugin_image_resolve."
 
@@ -1004,6 +1067,16 @@ plugin_image_publish() {
             "        PLUGIN_IMAGE_TAG to get a content tag that changes when the source does."
     elif plugin_image_exists "$image" "$builder"; then
         echo "  ${image} is already published — the source has not changed since it was built."
+        # The content tag does not record the builder, so this run cannot tell whether the
+        # image it is about to install had its packages upgraded. Said only where the
+        # Dockerfile has a step crane would have skipped.
+        if plugin_image_dockerfile_has_run "$plugin_dir"; then
+            printf '%s\n' \
+                "  NOTE: the published image may be a crane build, which has the base image's Debian" \
+                "        packages as pinned, without the Dockerfile's upgrade. To publish a Docker" \
+                "        build, install again with IMAGE_BUILDER=docker and PLUGIN_IMAGE_TAG set to" \
+                "        a new tag, and set both on each later install."
+        fi
         plugin_image_logout "$image" "$builder"
         return 0
     fi
@@ -1019,7 +1092,8 @@ plugin_image_publish() {
     esac || {
         rm -rf "$work"
         plugin_image_logout "$image" "$builder"
-        plugin_image_die "could not build and publish ${image} with ${builder}. Nothing was left under that tag, so re-running the installer retries cleanly."
+        [ "$builder" = "docker" ] && hint="$PLUGIN_DOCKER_FAILURE_HINT"
+        plugin_image_die "could not build and publish ${image} with ${builder}. Nothing was left under that tag, so re-running the installer retries cleanly.${hint}"
     }
     rm -rf "$work"
     plugin_image_logout "$image" "$builder"

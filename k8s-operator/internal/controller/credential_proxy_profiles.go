@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -46,12 +45,15 @@ import (
 //   - the task-signing public key, the public half of
 //     ensureA2ATaskSigningKeySecret's seed, so the broker trusts the key the
 //     dispatcher signs with and no other;
-//   - the identity map's ServiceAccounts on CREDENTIAL_PROXY_ALLOWED_CALLERS;
+//   - the identity map in its own Secret (profile_identities_secret.go): the
+//     broker admits the profile audience from the map's keys, so they are not
+//     on CREDENTIAL_PROXY_ALLOWED_CALLERS;
 //   - an ingress peer for the profile namespace on the broker's fence, and an
 //     egress rule to the broker on the profile namespace's.
 //
-// Nothing renders without a profile identity, so an install with no
-// AgentProfile confers no profile role and admits no profile namespace.
+// Nothing but the map's Secret, "{}", and its volume renders without a profile
+// identity, so an install with no AgentProfile confers no profile role and
+// admits no profile namespace.
 const (
 	// credentialProxyProfileAudience is the profile workers' audience.
 	// Spelled identically in credential_proxy.py, whose default it is.
@@ -128,7 +130,8 @@ func brokerProfileIdentities(agent *agentv1alpha1.PlatformAgent, profiles []agen
 	return out
 }
 
-// identitiesJSON is CREDENTIAL_PROXY_PROFILE_IDENTITIES: an object keyed by
+// identitiesJSON is the identity map file's content (and
+// CREDENTIAL_PROXY_PROFILE_IDENTITIES's format): an object keyed by
 // ServiceAccount user, each value {"profile", "tier"}. encoding/json writes map
 // keys sorted, so the pod template only changes when an identity does.
 func (c credentialProxyProfileConfig) identitiesJSON() string {
@@ -145,21 +148,6 @@ func (c credentialProxyProfileConfig) identitiesJSON() string {
 	return string(document)
 }
 
-// callers is the identity map's ServiceAccounts, sorted, for
-// CREDENTIAL_PROXY_ALLOWED_CALLERS.
-func (c credentialProxyProfileConfig) callers() []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, id := range c.Identities {
-		if !seen[id.ServiceAccount] {
-			seen[id.ServiceAccount] = true
-			out = append(out, id.ServiceAccount)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 // credentialProxyProfileEnv is the broker's profile-role environment, or
 // nothing when there is no profile caller. The signing key is a plain value:
 // it is the public half, and a reference to its Secret would be a reference to
@@ -168,9 +156,13 @@ func credentialProxyProfileEnv(c credentialProxyProfileConfig) []corev1.EnvVar {
 	if !c.enabled() {
 		return nil
 	}
+	// The map itself is in the Secret both proxies mount
+	// (ensureProfileIdentitiesSecret); its hash changes the pod template
+	// when the map changes, so a binding still rolls each proxy.
 	env := []corev1.EnvVar{
 		{Name: credentialProxyProfileAudienceEnvVar, Value: credentialProxyProfileAudience},
-		{Name: credentialProxyProfileIdentitiesEnvVar, Value: c.identitiesJSON()},
+		{Name: credentialProxyProfileIdentitiesFileEnvVar, Value: profileIdentitiesFilePath()},
+		{Name: credentialProxyProfileIdentitiesSHA256EnvVar, Value: profileIdentitiesSHA256(c)},
 	}
 	// Defensive: credentialProxyProfileConfigFor ensures the key or errors,
 	// so an enabled config carries it. Were it empty, the broker would refuse

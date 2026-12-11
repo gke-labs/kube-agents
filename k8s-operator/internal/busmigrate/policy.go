@@ -78,6 +78,16 @@ type StreamPolicy struct {
 	// older restore pod ignores the field and keeps the snapshot's own,
 	// which is today's behaviour.
 	MaxConsumers int `json:"max_consumers,omitempty"`
+	// KeepWiderMaxAge makes the forward restore keep the snapshot's
+	// max_age when it is longer than MaxAge, or when the snapshot has none
+	// (widenedMaxAge), and hold the restored stream to that age. Set for the
+	// capability bucket, whose live age is the install's bound: a profile can
+	// take it past the render's 7-day floor, and lowering it at a restore
+	// would drop entries a task may still resolve. A bucket with no age is
+	// left without one rather than given the floor, for the same reason. An older restore
+	// pod ignores the field and applies MaxAge, refusing a snapshot older
+	// than it, so the run turns back.
+	KeepWiderMaxAge bool `json:"keep_wider_max_age,omitempty"`
 }
 
 // Check lists every field on which cfg differs from the policy, and names a
@@ -230,9 +240,12 @@ func (p StreamPolicy) CheckSubjectAppend(before, after nats.StreamConfig) error 
 	if before.Duplicates != after.Duplicates {
 		return fmt.Errorf(subjectAppendDuplicatesErrFmt, ErrSubjectAppendRefused, p.Name, before.Duplicates, after.Duplicates)
 	}
-	afterWithoutSubjects := after
+	// The server's own marks aren't changes outside the subjects: 2.11 stamps
+	// _nats.req.level on the first update of a stream created on 2.10, and
+	// reads an empty placement back differently from 2.10.
+	afterWithoutSubjects := withoutServerDefaults(after)
 	afterWithoutSubjects.Subjects = before.Subjects
-	if !reflect.DeepEqual(before, afterWithoutSubjects) {
+	if !reflect.DeepEqual(withoutServerDefaults(before), afterWithoutSubjects) {
 		return fmt.Errorf(subjectAppendOutsideErrFmt, ErrSubjectAppendRefused, p.Name)
 	}
 	livePolicy := p
@@ -310,7 +323,38 @@ func withoutPolicyFields(cfg nats.StreamConfig) nats.StreamConfig {
 	cfg.AllowRollup, cfg.DenyDelete, cfg.DenyPurge, cfg.AllowDirect = false, false, false, false
 	cfg.Replicas = 0
 	cfg.Sources, cfg.Mirror, cfg.RePublish = nil, nil, nil
+	return withoutServerDefaults(cfg)
+}
+
+// withoutServerDefaults is cfg less what the server writes or reads back on
+// its own and so differs by version: its _nats.* metadata keys, and an empty
+// placement, which 2.10 reads back as {"cluster": ""} and 2.11 leaves out.
+func withoutServerDefaults(cfg nats.StreamConfig) nats.StreamConfig {
+	cfg.Metadata = withoutServerMetadata(cfg.Metadata)
+	if p := cfg.Placement; p != nil && p.Cluster == "" && len(p.Tags) == 0 {
+		cfg.Placement = nil
+	}
 	return cfg
+}
+
+// serverMetadataPrefix marks the metadata keys the server itself writes into
+// every stream config it returns from 2.11 on (its version and API level).
+const serverMetadataPrefix = "_nats."
+
+// withoutServerMetadata is md less the server's own keys, nil when nothing
+// else is left. It copies, so the caller's map is never changed.
+func withoutServerMetadata(md map[string]string) map[string]string {
+	var out map[string]string
+	for k, v := range md {
+		if strings.HasPrefix(k, serverMetadataPrefix) {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // freshStreamsJSON is every provisioned stream's config as a fresh install

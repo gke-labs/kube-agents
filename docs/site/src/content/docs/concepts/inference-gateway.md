@@ -124,7 +124,7 @@ The gateway checks the key each caller sends. The chart runs LiteLLM with a mast
 - A key listed under the reserved class `gateway-probe` reaches `GET /v1/models` and nothing else. It lets a readiness check confirm that a gateway pod has loaded the current map without sending any caller's key.
 - Any other key is refused with HTTP 401.
 
-An admitted caller other than the admin reaches the inference routes only: `/v1/chat/completions`, `/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`, `/model/info`, `/v1/model/info` and `/health`, and the Gemini-format generation calls `/v1beta/models/<model>:generateContent`, `:streamGenerateContent` and `:countTokens`. Any other route answers 401. The probes (`/health/liveliness`, `/health/readiness`) take no key, and `/metrics` stays open to the managed Prometheus scrape (`litellm_settings.require_auth_for_metrics_endpoint: false`).
+Through the hook, an admitted caller other than the admin reaches the inference routes only: `/v1/chat/completions`, `/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`, `/model/info`, `/v1/model/info` and `/health`, and the Gemini-format generation calls `/v1beta/models/<model>:generateContent`, `:streamGenerateContent` and `:countTokens`. The hook refuses that caller on any other route that reaches it. LiteLLM answers some routes of its own without calling the hook. The probes (`/health/liveliness`, `/health/readiness`) take no key, and `/metrics` stays open to the managed Prometheus scrape (`litellm_settings.require_auth_for_metrics_endpoint: false`). LiteLLM's API reference at `/` and the static pages of its UI under `/ui/` take no key either.
 
 `litellm-caller-keys` holds one key, `keys.json`: a JSON object from a key's lowercase hex SHA-256 to its class name, digests only. The gateway mounts it as a directory and re-reads the file when it changes, so adding or removing a key needs no restart.
 
@@ -306,6 +306,7 @@ Three layers run, in this order:
 1. **The built-in credential patterns**, always on. They match:
    - GCP API keys and OAuth tokens, PEM private keys, bearer and basic auth values;
    - GitHub, OpenAI, Anthropic and Slack tokens, AWS access key IDs, JWTs;
+   - a GCP, fine-grained GitHub, Anthropic, OpenAI project or Slack token or a JWT wrapped across lines, whole, when each part but the last ends in `-`, `_` or `.` and each line after holds only its part. Spaces or tabs may follow that last character. Whether it is a token is read from its first two lines, so one wrapped so narrowly that they fall short of its shape is not taken. A lone word ending in `-`, `_` or `.` after the token, and the lone word on the line after it, go with it;
    - the password in a URL (`scheme://user:password@host`, unless it holds `,`, `;`, a quote or an unencoded `/`, `?` or `#`; a JSON escape such as `\u0026` counts as one character);
    - secret-shaped key/value pairs (a block scalar's lines included), and container env entries whose name is secret-shaped (in YAML and in JSON);
    - Kubernetes Secret `data:` blocks and the `data`/`stringData` objects of JSON that holds a Secret;

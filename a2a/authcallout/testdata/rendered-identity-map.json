@@ -1,5 +1,5 @@
 {
-  "version": "0393e7baca846863",
+  "version": "8aff7300c6d0d415",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -137,13 +137,12 @@
       "account": "TRUSTED",
       "grants": {
         "publish": [
+          "credential.schedule.ask.*",
           "_INBOX.session-revocations.>"
         ],
         "subscribe": [
-          "credential.session.turnend"
-        ],
-        "denyPublish": [
-          ">"
+          "credential.session.turnend",
+          "credential.schedule.reply.>"
         ]
       }
     },
@@ -167,7 +166,10 @@
           "$KV.cap.root.*",
           "chat.board",
           "a2a.trigger.reply.>",
+          "chat.incident",
           "credential.session.turnend",
+          "credential.session.turnreply.>",
+          "credential.schedule.reply.>",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -214,6 +216,9 @@
           "a2a.trigger.*.submit",
           "a2a.trigger.*.status",
           "a2a.trigger.*.stop",
+          "chat.incident.reply.gateway.>",
+          "credential.session.turn.*",
+          "credential.schedule.ask.*",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

@@ -156,7 +156,32 @@ def _script_dir_with_chart(tmp_path, crd_lists_gitlab, helpers_register_gitlab=N
     helpers.write_text("{{- $registered := list " + registered + " -}}\n", encoding="utf-8")
     hack = tmp_path / "hack"
     hack.mkdir()
+    # The minter half reads its Apps' rows through SCRIPT_DIR too: the
+    # checkout's rows unless a case writes its own.
+    _write_minter_apps(hack, (_REPO_ROOT / "hack" / _MINTER_APPS_RELATIVE).read_text(encoding="utf-8"))
     return str(hack)
+
+
+def _deploy_readonly(name):
+    """The value of a `readonly NAME=` line of hack/ci-deploy.sh: the lifted
+    block reads it, and it is declared above the block."""
+    match = re.search(rf'^readonly {name}="?([^"\n]*)"?$', _CI_DEPLOY.read_text(encoding="utf-8"), re.MULTILINE)
+    assert match, f"hack/ci-deploy.sh declares no readonly {name}"
+    return match.group(1)
+
+
+_MINTER_APPS_RELATIVE = _deploy_readonly("EVAL_MINTER_APPS_FILE")
+_MINTER_APP_SHARD_SIZE = _deploy_readonly("MINTER_APP_SHARD_SIZE")
+_FIRST_MINTER_APP = next(
+    line.split() for line in (_REPO_ROOT / "hack" / _MINTER_APPS_RELATIVE).read_text(encoding="utf-8").splitlines()
+    if line.split("#", 1)[0].strip()
+)
+
+
+def _write_minter_apps(hack_dir, text):
+    table = pathlib.Path(hack_dir) / _MINTER_APPS_RELATIVE
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text(text, encoding="utf-8")
 
 
 _OPENSSL_STUB = """#!/usr/bin/env bash
@@ -225,6 +250,8 @@ class CiDeployGitopsRepoTest(unittest.TestCase):
                     # CRD through SCRIPT_DIR, the checkout's by default.
                     "EVAL_FORGE": "",
                     "SCRIPT_DIR": str(_REPO_ROOT / "hack"),
+                    "EVAL_MINTER_APPS_FILE": _MINTER_APPS_RELATIVE,
+                    "MINTER_APP_SHARD_SIZE": _MINTER_APP_SHARD_SIZE,
                     # A developer's own forge state must not reach these runs:
                     # a CA left in the default directory would refuse github.
                     "EVAL_FORGE_STATE_DIR": str(_REPO_ROOT / "no-such-forge-state"),
@@ -350,7 +377,56 @@ class CiDeployGitopsRepoTest(unittest.TestCase):
         self.assertIn("githubMinter.enabled=true", args)
         self.assertIn("githubMinter.org=gke-agentic", args)
         self.assertIn("githubMinter.repo=kube-agents-evals-2-infra", args)
+        # EVAL_GITHUB_APP_ID is the switch; the App and the key version are
+        # the leased project's row of the minter Apps' file.
+        self.assertIn(f"githubMinter.appId={_FIRST_MINTER_APP[0]}", args)
+        self.assertIn(f"githubMinter.kms.keyVersion={_FIRST_MINTER_APP[2]}", args)
+        self.assertNotIn("123456", args)
+
+    def _resolve_with_minter_apps(self, project_id, table, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            script_dir = _script_dir_with_chart(pathlib.Path(tmp), crd_lists_gitlab=False)
+            _write_minter_apps(script_dir, table)
+            return self._resolve(project_id, PULL_NUMBER="123", EVAL_GITHUB_APP_ID="123456", SCRIPT_DIR=script_dir, **env)
+
+    def test_minter_app_and_key_version_follow_the_projects_row(self):
+        table = "# a comment\n111 9001 1\n222 9002 2  # the second ten\n"
+        for project, app, version in (
+            ("kube-agents-evals", "111", "1"),
+            ("kube-agents-evals-10", "111", "1"),
+            ("kube-agents-evals-11", "222", "2"),
+            ("kube-agents-evals-20", "222", "2"),
+        ):
+            with self.subTest(project=project):
+                rc, out, err = self._resolve_with_minter_apps(project, table)
+                self.assertEqual(rc, 0, err)
+                args = self._minter_args(out)
+                self.assertIn(f"githubMinter.appId={app}", args)
+                self.assertIn(f"githubMinter.kms.keyVersion={version}", args)
+                self.assertNotIn("WARNING", err)
+
+    def test_a_project_past_the_last_row_deploys_as_the_first_app_with_a_warning(self):
+        rc, out, err = self._resolve_with_minter_apps("kube-agents-evals-21", "111 9001 1\n222 9002 2\n")
+        self.assertEqual(rc, 0, err)
+        args = self._minter_args(out)
+        self.assertIn("githubMinter.appId=111", args)
+        self.assertIn("githubMinter.kms.keyVersion=1", args)
+        self.assertIn("WARNING: GitHub token minter: kube-agents-evals-21 is on minter App 3", err)
+
+    def test_a_table_with_no_app_stops_the_deploy(self):
+        rc, _, err = self._resolve_with_minter_apps("kube-agents-evals-2", "# no rows\n")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("names no token-minter App", err)
+
+    def test_a_repository_named_by_hand_keeps_the_given_app_and_the_charts_key_version(self):
+        # A laptop run against the developer's own App: not a pool row.
+        rc, out, err = self._resolve(
+            "kube-agents-evals-2", EVAL_GITOPS_REPO="someone/their-infra", EVAL_GITHUB_APP_ID="123456"
+        )
+        self.assertEqual(rc, 0, err)
+        args = self._minter_args(out)
         self.assertIn("githubMinter.appId=123456", args)
+        self.assertNotIn("kms.keyVersion", args)
 
     def test_minter_stays_off_when_the_github_integration_is_off(self):
         rc, out, err = self._resolve(
@@ -430,7 +506,7 @@ class CiDeployGitopsRepoTest(unittest.TestCase):
         self.assertEqual(self._resolved_repo(out), "gke-agentic/kube-agents-evals-2-infra")
         minter = self._minter_args(out)
         self.assertIn("githubMinter.enabled=true", minter)
-        self.assertIn("githubMinter.appId=123456", minter)
+        self.assertIn(f"githubMinter.appId={_FIRST_MINTER_APP[0]}", minter)
         args = self._forge_args(out)
         self.assertIn("platformAgent.integration.github.gitRepo= ", args + " ")
         self.assertIn("platformAgent.integration.forges[0].name=github", args)

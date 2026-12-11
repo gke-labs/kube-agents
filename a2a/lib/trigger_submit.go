@@ -100,8 +100,10 @@ func ValidateScheduleDelivery(d ScheduleDelivery) error {
 	return nil
 }
 
-// ScheduleRef names the AgentSchedule a submission is for, for the record
-// and the audit log: the gateway does not read it back from Kubernetes.
+// ScheduleRef names the AgentSchedule a submission is for: the record and the
+// audit log carry it, and with the schedule check on (A2A_SCHEDULE_CHECK) the
+// gateway holds the submission to the AgentSchedule of that name, read from
+// its own watch of the install's namespace.
 type ScheduleRef struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
@@ -130,9 +132,15 @@ type TriggerSubmit struct {
 	Skills []string `json:"skills,omitempty"`
 	// Parameters are the task's parameters, as any submission's.
 	Parameters map[string]string `json:"parameters,omitempty"`
-	// ActiveDeadlineSeconds bounds the run; zero takes the profile's.
+	// ActiveDeadlineSeconds is validated and not yet applied: the run has
+	// the profile's deadline (#8276). Applying it needs the schedule
+	// reconciler's Lost deadline to follow first, or an older operator
+	// records a shorter run Lost while it still runs.
 	ActiveDeadlineSeconds int64 `json:"activeDeadlineSeconds,omitempty"`
-	// MaxTurns bounds the run's turns; zero takes the profile's.
+	// MaxTurns caps each of the run's turns' model calls below its profile's
+	// per-turn budget: the
+	// gateway carries it on the task (TaskParameters.MaxTurns), and the
+	// worker runs the task with the lower of the two (#8121).
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 	// Delivery is where the result goes.
 	Delivery ScheduleDelivery `json:"delivery"`
@@ -495,7 +503,12 @@ type TriggerStatusReply struct {
 	// Found is false when no record of the task remains: the reconciler
 	// reads that as Lost.
 	Found bool `json:"found"`
-	// State is the task's A2A state, and Terminal whether it has ended.
+	// State is the task's A2A state, and Terminal whether it has ended. A
+	// completed run the gateway fails for want of its stored report answers
+	// failed, with Reason no-stored-report; until such a run's record has
+	// decided, its terminal is held back for at most three minutes
+	// (working, not Terminal). See a2a/gateway/trigger_ingress.go
+	// handleTriggerStatus.
 	State    TaskState `json:"state,omitempty"`
 	Terminal bool      `json:"terminal,omitempty"`
 	// EndedAt is when it ended, when Terminal.
@@ -509,7 +522,9 @@ type TriggerStatusReply struct {
 	Delivery string `json:"delivery,omitempty"`
 	// Reason is why a Terminal task ended: the bare token of the executor's
 	// `reason: <token>[ - detail]` terminal message, never its detail, and
-	// only a token the gateway knows (its reason tables). Omitted otherwise.
+	// only a token the gateway knows (its reason tables); or, on a completed
+	// run the gateway fails for want of its stored report, no-stored-report.
+	// Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
 	// DeliveryReason is why the report was not posted, or may not have been:
@@ -551,6 +566,9 @@ const (
 	// ScheduleReportOutcomeLost: a post started and its outcome was never
 	// recorded, as when the gateway stopped mid-post (post_unknown).
 	ScheduleReportOutcomeLost = "outcome_lost"
+	// ScheduleReportNoTime: the batch the run's terminal came in had no time
+	// left to post, and the try could not go back for another (post_failed).
+	ScheduleReportNoTime = "no_time"
 	// ScheduleReportRecordUnavailable: the gateway could not read or write
 	// the report's record, so it posted nothing more.
 	ScheduleReportRecordUnavailable = "record_unavailable"
@@ -564,6 +582,6 @@ func ScheduleReportReasons() []string {
 	return []string{
 		ScheduleReportChannelRefused, ScheduleReportCredentialRefused, ScheduleReportRateLimited, ScheduleReportPlatformUnavailable,
 		ScheduleReportRouteUnavailable, ScheduleReportNoAnswer, ScheduleReportOutcomeLost,
-		ScheduleReportRecordUnavailable, ScheduleReportOther,
+		ScheduleReportNoTime, ScheduleReportRecordUnavailable, ScheduleReportOther,
 	}
 }

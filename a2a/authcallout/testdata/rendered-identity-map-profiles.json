@@ -1,5 +1,5 @@
 {
-  "version": "857a96eaf1fb6adc",
+  "version": "e0adb44dbfc5586b",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -137,13 +137,12 @@
       "account": "TRUSTED",
       "grants": {
         "publish": [
+          "credential.schedule.ask.*",
           "_INBOX.session-revocations.>"
         ],
         "subscribe": [
-          "credential.session.turnend"
-        ],
-        "denyPublish": [
-          ">"
+          "credential.session.turnend",
+          "credential.schedule.reply.>"
         ]
       }
     },
@@ -157,12 +156,16 @@
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
           "$JS.API.STREAM.UPDATE.TOPICS-STATE",
+          "a2a.trigger.schedule.submit",
+          "a2a.trigger.schedule.status",
+          "a2a.trigger.schedule.stop",
           "$JS.API.CONSUMER.CREATE.PROFILE_SUBMITS.*.a2a.submit.*.*.*.*",
           "$JS.API.CONSUMER.INFO.PROFILE_SUBMITS.*",
           "$JS.API.CONSUMER.DELETE.PROFILE_SUBMITS.*"
         ],
         "subscribe": [
-          "_INBOX.operator.>"
+          "_INBOX.operator.>",
+          "a2a.trigger.reply.schedule.>"
         ]
       }
     },
@@ -186,7 +189,10 @@
           "$KV.cap.root.*",
           "chat.board",
           "a2a.trigger.reply.>",
+          "chat.incident",
           "credential.session.turnend",
+          "credential.session.turnreply.>",
+          "credential.schedule.reply.>",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -233,6 +239,9 @@
           "a2a.trigger.*.submit",
           "a2a.trigger.*.status",
           "a2a.trigger.*.stop",
+          "chat.incident.reply.gateway.>",
+          "credential.session.turn.*",
+          "credential.schedule.ask.*",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

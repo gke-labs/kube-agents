@@ -111,7 +111,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: cleanup
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.platformAgent.cleanupHook.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.platformAgent.cleanupHook.image.tag }}"
+          {{- /* The release's a2a-worker image unless cleanupHook.image names another: kube-agents.cleanupHookImage. */}}
+          image: {{ include "kube-agents.cleanupHookImage" . | quote }}
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -126,10 +127,17 @@ spec:
             the image is not the distroless registry.k8s.io/kubectl.
             --ignore-not-found makes an already-deleted CR a success, which is
             the common case when the teardown tooling removed it first.
+
+            The PATH line puts the a2a-worker image's stock kubectl
+            (/usr/local/libexec/kubectl, a2a/Dockerfile.worker) ahead of its
+            /usr/local/bin/kubectl, a wrapper for agent sessions. The hook runs
+            nothing else from that directory, and an image without it resolves
+            kubectl as before.
           */}}
           command: ["/bin/sh", "-c"]
           args:
             - >-
+              PATH=/usr/local/libexec:$PATH;
               kubectl delete agentprofile --all
               --namespace={{ .Release.Namespace }}
               --ignore-not-found

@@ -178,6 +178,20 @@ type Config struct {
 	// calls no server it did not ask for. The daemon sets DefaultRouteURL.
 	RouteURL string
 	RouteKey string
+	// The channels this install's chat backend serves, which an incident
+	// write must name (report_incident.go): the Slack and Google Chat home
+	// channels from the CR, and the files the Slack and Google Chat homes a
+	// gateway learned are projected into. Empty serves none, and every
+	// write is refused.
+	IncidentSlackHome     string
+	IncidentGchatHome     string
+	IncidentSlackHomeFile string
+	IncidentGchatHomeFile string
+	// IncidentDestinationsFile is the schedule destinations table, whose
+	// channels an incident write may also name
+	// (report_incident_destinations.go). Empty reads no table. The daemon
+	// sets DefaultIncidentDestinationsFile.
+	IncidentDestinationsFile string
 	// InjectRoute records an inject door conversation's route too
 	// (route.go, InjectRouteFromEnv): set only on an eval install, where
 	// the operator names the inject platform in A2A_NOTIFY_CONVERSATIONS.
@@ -450,6 +464,15 @@ type taskRun struct {
 	// (route.go), the one way a card it files reports back; set by the api
 	// executor before its first turn, never by the cli one.
 	routeRecorded atomic.Bool
+	// cardsCarried says a card this task filed is still running as far as
+	// its card waits know: the last wait left one running, or gave up on
+	// the board with an earlier turn's card carried. Set by the api
+	// executor after the wait of each turn that waits on its cards
+	// (waitsForCardsInTurn: console, MCP, A2A door, a session's single
+	// delegated child with via.waitCards on any route; runTaskAPI), where cardsFiled is cleared at every turn's
+	// start, so it says nothing of an earlier turn's card; never by the cli
+	// one or on any other chat turn, whose cardsFiled nothing clears.
+	cardsCarried atomic.Bool
 }
 
 // Bridge is one running instance. Two connections by design: the lib client
@@ -553,6 +576,9 @@ type Bridge struct {
 	apiClient *http.Client
 	// routeClient records conversation routes (route.go).
 	routeClient *http.Client
+	// incidentSlots bounds the incident writes in flight
+	// (report_incident.go), made when the route binds.
+	incidentSlots chan struct{}
 	// storeDown is set once a session-kv request has been refused for a
 	// whole APIConnectRetry window while the API server answers (the store
 	// is gone, the container is not), and cleared by the next request that
@@ -667,7 +693,7 @@ func busRefused(err error) bool {
 // meanwhile: the agent's own API serves without the bus, and the
 // PlatformAgent's BusProvisioned condition says the bus is not there yet.
 func (b *Bridge) waitForBus(ctx context.Context) error {
-	wait := busWaitStart
+	wait := min(busWaitStart, b.cfg.BusWaitMax)
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
 		err := b.connectBus(ctx)
@@ -796,6 +822,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 	b.cfg.Logger.Info("hermes bridge consuming", "profile", b.cfg.Profile, "executor", b.cfg.Executor)
 	if board := b.serveBoard(); board != nil {
 		defer board.Stop()
+	}
+	if incidents := b.serveIncidents(); incidents != nil {
+		defer incidents.Stop()
 	}
 	if b.cfg.Executor == ExecutorAPI && b.activityLn != nil && b.cfg.ActivitySecret == "" {
 		// The door is open but nothing can be attributed through it: the
@@ -2213,10 +2242,12 @@ func (b *Bridge) publishTerminal(ctx context.Context, run *taskRun, state lib.Ta
 // which the bridge reads from the agent environment it inherits, and only
 // when the task's route was recorded, without which no card post reaches the
 // conversation. Anywhere else the terminal keeps the default and takes the
-// ask off.
+// ask off. It reads what publishHandoff reads: a session's single delegated
+// child (via.waitCards) on a Slack route waits on its cards (waitsForCardsInTurn), so its turns clear
+// cardsFiled, and a card an earlier turn left running is cardsCarried.
 func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 	a := run.act.Load()
-	if state != lib.StateCompleted || a == nil || !a.cardsFiled.Load() || !run.routeRecorded.Load() ||
+	if state != lib.StateCompleted || a == nil || !(a.cardsFiled.Load() || run.cardsCarried.Load()) || !run.routeRecorded.Load() ||
 		!cardsSettleTheAsk(run.origin) {
 		return lib.Part{}, false
 	}
@@ -2227,8 +2258,11 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // publishHandoff publishes lib.ArtifactHandoff ahead of the terminal of a
 // completed task any of whose turns filed kanban cards whose reports can
 // reach the conversation (the route was recorded): the same task-wide fact
-// cardsMark carries, so the wake's note reads the same on every route. cardsMark carries the same fact only where the cards also settle
-// the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
+// cardsMark carries, so the wake's note reads the same on every route. A
+// card an earlier turn left running counts (cardsCarried): a turn that
+// waits on its cards clears cardsFiled when it starts, and a wait that gives
+// up on the board leaves it cleared. cardsMark carries the same fact only
+// where the cards also settle the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
 // Slack with the flag off, would wake a delegating session with the
 // acknowledgement and no word that a card is still running (#3258).
 // Best-effort, like every artifact but the result, and on the result's
@@ -2236,7 +2270,7 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // publish budget here.
 func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.TaskState) {
 	a := run.act.Load()
-	if state != lib.StateCompleted || a == nil || !a.cardsFiled.Load() || !run.routeRecorded.Load() {
+	if state != lib.StateCompleted || a == nil || !(a.cardsFiled.Load() || run.cardsCarried.Load()) || !run.routeRecorded.Load() {
 		return
 	}
 	b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCards})
@@ -2350,7 +2384,7 @@ func (b *Bridge) publishStatusParts(ctx context.Context, run *taskRun, state lib
 	if err != nil {
 		return err
 	}
-	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, origin.TaskID), env)
+	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, origin.TaskID), env, lib.WithResend())
 }
 
 // publishResult ships stdout as the result artifact, with chat, when set, on
@@ -2409,7 +2443,7 @@ func (b *Bridge) publishChunk(ctx context.Context, run *taskRun, artifactID, nam
 	if err != nil {
 		return err
 	}
-	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env)
+	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env, lib.WithResend())
 }
 
 // killGroup SIGTERMs the subprocess group and arms a SIGKILL for the grace

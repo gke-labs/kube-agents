@@ -469,6 +469,14 @@ check "leeway exists (topology drift CLI)" "v0.1.9" \
 # scratch directory, with no cluster and no network.
 check "yq reads a YAML document" "from-yq" \
   "$("${SSH[@]}" 'printf "a:\n  b: from-yq\n" | yq ".a.b"' 2>&1)"
+# yq is compiled in the image build (the Dockerfile's yq-builder stage) and
+# copied in, where the release binary was a download: the same path, owner and
+# mode, and the same answers.
+check "yq is root's, 0755, at the path the release binary had" "755 root root" \
+  "$("${SSH[@]}" 'stat -c "%a %U %G" /usr/local/bin/yq' 2>&1)"
+check "yq edits a file in place and prints it as JSON" '{"a":{"b":"edited"}}' \
+  "$("${SSH[@]}" 'd=$(mktemp -d) && printf "a:\n  b: from-yq\n" >"$d/f.yaml" &&
+    yq -i ".a.b = \"edited\"" "$d/f.yaml" && yq -o=json -I=0 "$d/f.yaml"; rm -rf "$d"' 2>&1)"
 check "helm reads a chart's default values (the SOPs' helm show values)" "replicaCount: 2" \
   "$("${SSH[@]}" "$SMOKE_CHART_SETUP"' && helm show values "$d/c"; rm -rf "$d"' 2>&1)"
 check "helm renders a local chart" "name: smoke-from-helm" \
@@ -487,11 +495,13 @@ check "pip is not in the image" "No module named pip" \
   "$("${SSH[@]}" 'python3 -m pip --version' 2>&1)"
 check "nor on PATH" "no pip" \
   "$("${SSH[@]}" 'command -v pip pip3 || echo no pip' 2>&1)"
-# dnsutils' three lookup tools, each by its version flag, which needs no
-# resolver: present and able to load their bind9 libraries.
-check "dig runs" "DiG " "$("${SSH[@]}" 'dig -v' 2>&1)"
-check "nslookup runs" "nslookup " "$("${SSH[@]}" 'nslookup -version' 2>&1)"
-check "host runs" "host " "$("${SSH[@]}" 'host -V' 2>&1)"
+# No dnsutils: the image build refuses dig, nslookup and host, and this holds
+# the login shell to the same. What resolves a name here is the resolver every
+# other program uses, asked through getent; localhost needs no network.
+check "dig, nslookup and host are not in the image" "no dns tools" \
+  "$("${SSH[@]}" 'for p in dig nslookup host; do command -v "$p" && exit 0; done; echo no dns tools' 2>&1)"
+check "getent ahosts resolves a name" "resolved" \
+  "$("${SSH[@]}" 'getent ahosts localhost >/dev/null && echo resolved' 2>&1)"
 # tar run as root keeps the owner an archive records unless told
 # --no-same-owner, and the helm and leeway archives both record uid 1001, which
 # is hermes here. -L tests what a link resolves to, so a tool put on PATH by a

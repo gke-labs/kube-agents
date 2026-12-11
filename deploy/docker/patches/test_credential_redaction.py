@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import time
 import sys
 import tempfile
 import unittest
@@ -416,6 +417,352 @@ class OperatorRulesTest(unittest.TestCase):
         self.assertIn("other-name", out)
 
 
+FIXTURE = REPO_ROOT / "tests" / "conformance" / "fixtures" / "credential-shapes.json"
+# Upstream's prefix masking as it reads a wrapped token: the head on its own
+# line, rewritten to 6 head and 4 tail characters, and the rest on the next
+# line untouched (#8484).
+UPSTREAM_HEAD_RE = re.compile(r"(?:xoxb-|AIza|ya29\.|github_pat_|eyJ|sk-(?:ant|proj)-)[A-Za-z0-9_.\-]+")
+
+
+def head_masking_redact(text: str, *, force: bool = False, enabled: bool = True, **_kwargs) -> str:
+    """A stand-in for upstream that masks a token's head the way it does, when forced or enabled."""
+    if not (force or enabled):
+        return text
+    return UPSTREAM_HEAD_RE.sub(lambda m: m.group(0)[:6] + "..." + m.group(0)[-4:], text)
+
+
+def no_vault_values(text: str) -> str:
+    """A stand-in for upstream's vault scrub with nothing registered."""
+    return text
+
+
+def vault_scrub_of(value: str):
+    """A stand-in for upstream's vault scrub with ``value`` registered: exact match only."""
+    return lambda text: text.replace(value, "<vault>")
+
+
+def wrapped_rest(case: dict) -> str:
+    """The line holding the wrapped rest: the one line of the text that ends the secret."""
+    rests = [line for line in case["text"].split("\n") if line and case["secret"].endswith(line.strip())]
+    assert len(rests) == 1, (case["id"], rests)
+    return rests[0]
+
+
+def wrapped_fixture_cases() -> list:
+    cases = json.loads(FIXTURE.read_text())["cases"]
+    return [
+        case for case in cases
+        if "wrapped" in case["id"] and case["expect"] == "redact" and "tool-output" in case["scope"]
+    ]
+
+
+class WrappedTokenPassTest(unittest.TestCase):
+    """#8484: the shared wrapped-token pass runs before upstream, whenever upstream masks."""
+
+    def setUp(self):
+        cr.reset_operator_rules()
+        self.addCleanup(cr.reset_operator_rules)
+        patcher = mock.patch.dict(os.environ, {cr.REDACTOR_MODULE_ENV: str(GATEWAY_REDACTOR)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install(self, enabled: bool = True):
+        return cr.install_wrapped_token_pass(head_masking_redact, lambda: enabled, no_vault_values)
+
+    def assert_no_fragment(self, secret: str, out: str) -> None:
+        for start in range(len(secret) - 7):
+            self.assertNotIn(secret[start:start + 8], out)
+
+    def test_the_premise_upstream_alone_keeps_the_wrapped_rest(self):
+        # Of the stand-in. Real upstream's premise is the image check's
+        # (verify_credential_redaction.py), on the Slack sample.
+        for case in wrapped_fixture_cases():
+            with self.subTest(case=case["id"]):
+                self.assertIn(wrapped_rest(case), head_masking_redact(case["text"]))
+
+    def test_every_wrapped_fixture_case_goes_whole(self):
+        cases = wrapped_fixture_cases()
+        self.assertGreaterEqual(len(cases), 2)
+        redact = self.install()
+        for case in cases:
+            with self.subTest(case=case["id"]):
+                self.assert_no_fragment(case["secret"], redact(case["text"]))
+
+    def test_the_pass_runs_before_upstream_rewrites_the_head(self):
+        # Run after upstream, the pass meets `xoxb-S...PED-` and can't read it
+        # as a token's head, so the rest stays.
+        wrapped = cr._redactor_module().AuditRedactor._redact_wrapped_tokens
+        case = wrapped_fixture_cases()[0]
+        self.assertIn(wrapped_rest(case), wrapped(head_masking_redact(case["text"])))
+        self.assertNotIn(wrapped_rest(case), self.install()(case["text"]))
+
+    def test_the_opt_out_holds_unless_the_call_is_forced(self):
+        case = wrapped_fixture_cases()[0]
+        text, rest = case["text"], wrapped_rest(case)
+
+        def opted_out(value, *, force=False, **kwargs):
+            return head_masking_redact(value, force=force, enabled=False, **kwargs)
+
+        redact = cr.install_wrapped_token_pass(opted_out, lambda: False, no_vault_values)
+        self.assertEqual(text, redact(text))
+        self.assertNotIn(rest, redact(text, force=True))
+
+    def test_text_without_a_wrapped_token_is_upstreams_alone(self):
+        redact = self.install()
+        for text in ("kubectl get pods -A", f"token {TOKEN}", "xoxb-\nprefix\n", "no newline xoxb-SYNTHETIC-"):
+            with self.subTest(text=text):
+                self.assertEqual(head_masking_redact(text), redact(text))
+
+    def test_a_vault_value_is_scrubbed_before_the_pass_can_split_it(self):
+        # Upstream scrubs a registered vault value by exact match. Were the
+        # pass first, it would rewrite the token inside the value, the match
+        # would miss, and the value's start would go out in the clear.
+        value = "hunter2-pw-xoxb-SYNTHETIC-"
+        redact = cr.install_wrapped_token_pass(head_masking_redact, lambda: True, vault_scrub_of(value))
+        out = redact(f"cfg: {value}\n00-NOT-A-TOKEN\n")
+        self.assertIn("<vault>", out)
+        self.assertNotIn("hunter2-pw", out)
+
+    def test_a_vault_value_spanning_lines_goes_whole(self):
+        value = "line1-secret-material\nxoxb-SYNTHETIC-WRAPPED-\n00-NOT-A-TOKEN\ntail-secret-material"
+        redact = cr.install_wrapped_token_pass(head_masking_redact, lambda: True, vault_scrub_of(value))
+        out = redact(f"out:\n{value}\n")
+        self.assertEqual("out:\n<vault>\n", out)
+
+    def test_a_missing_shared_module_is_named_and_upstream_still_runs(self):
+        cr.reset_operator_rules()
+        with mock.patch.dict(os.environ, {cr.REDACTOR_MODULE_ENV: "/nonexistent/redactor.py"}):
+            with self.assertLogs(cr.__name__, "WARNING") as logs:
+                redact = cr.install_wrapped_token_pass(head_masking_redact, lambda: True, no_vault_values)
+        self.assertIs(redact, head_masking_redact)
+        self.assertIn("/nonexistent/redactor.py", "\n".join(logs.output))
+        self.assertIn(cr.DEFAULT_REDACTOR_MODULE, "\n".join(logs.output))
+        self.assertEqual(f"x {TOKEN[:6]}...{TOKEN[-4:]}", redact(f"x {TOKEN}"))
+
+    def test_upstreams_split_join_runs_after_the_vault_scrub_and_before_the_pass(self):
+        # Upstream joins a token split over lines whose first line is too
+        # short to match alone, and masks the span whole. Run after the pass,
+        # it would find the head already taken and the rest unjoined.
+        calls = []
+
+        def vault(text):
+            calls.append(("vault", text))
+            return text.replace("VAULTED", "<vault>")
+
+        def split(text, file_read):
+            calls.append(("split", text, file_read))
+            return text.replace("xoxb-\n1234567890-\nabcdefghij", "<joined>")
+
+        def upstream(text, **kwargs):
+            calls.append(("upstream", text))
+            return text
+
+        redact = cr.install_wrapped_token_pass(upstream, lambda: True, vault, split)
+        out = redact("VAULTED\nt = xoxb-\n1234567890-\nabcdefghij\nnext = 1\n")
+        self.assertEqual([c[0] for c in calls], ["vault", "split", "upstream"])
+        self.assertTrue(calls[1][1].startswith("<vault>"), "the join sees the vault scrub's output")
+        self.assertEqual("<vault>\nt = <joined>\nnext = 1\n", out)
+
+    def test_the_split_join_gets_the_calls_file_read(self):
+        seen = []
+        redact = cr.install_wrapped_token_pass(
+            head_masking_redact, lambda: True, no_vault_values, lambda text, file_read: seen.append(file_read) or text
+        )
+        redact("a\nb", force=True)
+        redact("a\nb", force=True, file_read=True)
+        self.assertEqual([False, True], seen)
+
+    def test_text_without_a_line_break_skips_every_step_before_upstream(self):
+        steps = []
+
+        def vault(text):
+            steps.append("vault")
+            return text
+
+        def split(text, file_read):
+            steps.append("split")
+            return text
+
+        redact = cr.install_wrapped_token_pass(head_masking_redact, lambda: True, vault, split)
+        redact(f"token {TOKEN}", force=True)
+        self.assertEqual([], steps)
+        redact(f"token {TOKEN}\nnext", force=True)
+        self.assertEqual(["vault", "split"], steps)
+
+    def glued_install(self, steps):
+        def vault(text):
+            steps.append(("vault", text))
+            return text
+
+        def assignments(line):
+            steps.append(("assignments", line))
+            return line.replace("=SYNTHETICvalue", "=<masked>")
+
+        return cr.install_wrapped_token_pass(lambda text, **_kw: text, lambda: True, vault, None, assignments)
+
+    def test_the_assignment_pass_runs_first_only_on_a_line_where_a_token_meets_its_key(self):
+        # Upstream's prefix patterns run before its assignment pass, and the
+        # image's ya29. pattern takes a key glued to the token's end, so the
+        # assignment pass would no longer find the key (#8561).
+        steps = []
+        redact = self.glued_install(steps)
+        glued = f"{TOKEN}token=SYNTHETICvalue1"
+        text = f"{glued}\ntoken=SYNTHETICvalue2\n{TOKEN}\n"
+        out = redact(text, force=True)
+        self.assertEqual([("assignments", f"{glued}\n")], [s for s in steps if s[0] == "assignments"])
+        self.assertEqual(f"{TOKEN}token=<masked>1\ntoken=SYNTHETICvalue2\n{TOKEN}\n", out)
+        self.assertEqual("vault", steps[-2][0], "the vault scrub runs before the assignment pass")
+
+    def test_the_vault_scrub_runs_before_the_assignment_pass_on_one_line(self):
+        # Upstream scrubs registered vault values by exact match before its
+        # assignment pass; a value the pass masked would no longer match.
+        steps = []
+        glued = f"{TOKEN}token=SYNTHETICvalue"
+        self.glued_install(steps)(glued, force=True)
+        self.assertEqual([("vault", glued), ("assignments", glued)], steps)
+
+    def test_a_token_meeting_its_key_after_a_colon_or_space_is_gated_too(self):
+        # Any whitespace upstream's assignment patterns allow before the sign,
+        # no-break and ideographic spaces included.
+        for glued in (f"{TOKEN}secret: v", f"{TOKEN}password = v", f"x {TOKEN}key:v", f"{TOKEN}token\u00a0=v", f"{TOKEN}token\u3000: v"):
+            with self.subTest(glued=glued):
+                steps = []
+                self.glued_install(steps)(glued, force=True)
+                self.assertIn(("assignments", glued), steps)
+
+    def test_text_without_a_glued_token_skips_the_assignment_pass(self):
+        steps = []
+        redact = self.glued_install(steps)
+        for text in ("token=SYNTHETICvalue", f"{TOKEN} next", f"{TOKEN}\ntoken=SYNTHETICvalue", "ya29.short=v"):
+            redact(text, force=True)
+        self.assertEqual([], [s for s in steps if s[0] == "assignments"])
+
+    def test_a_token_where_upstreams_prefix_matcher_wont_start_one_is_not_gated(self):
+        # Upstream's prefix matcher starts a token only after a character
+        # outside [A-Za-z0-9_-]; where it doesn't start one, the key stays and
+        # upstream's own assignment pass masks the value, so running it first
+        # would mask the masked value again.
+        self.assertFalse(cr.has_glued_key(f"x{TOKEN}token=SYNTHETICvalue"))
+        self.assertFalse(cr.has_glued_key(f"_{TOKEN}token=SYNTHETICvalue"))
+        self.assertTrue(cr.has_glued_key(f"a.{TOKEN}token=SYNTHETICvalue"))
+        self.assertTrue(cr.has_glued_key(f"({TOKEN}token=SYNTHETICvalue"))
+
+    def test_the_glued_key_scan_is_linear_on_a_long_run(self):
+        # A regex with the sign after the token rescans the rest of a run from
+        # every ya29. inside it: about a minute on 200 KB. The scan reads each
+        # run once, in well under a millisecond; the bound is loose so a loaded
+        # runner doesn't flake it, and still far under the regex's time.
+        for text in ("ya29." * 40000, ("ya29." + "a" * 24) * 8000, "ya29." * 40000 + "=v"):
+            with self.subTest(size=len(text), tail=text[-2:]):
+                start = time.perf_counter()
+                cr.has_glued_key(text)
+                self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertTrue(cr.has_glued_key("ya29." * 40000 + "=v"))
+
+    @staticmethod
+    def fake_assignments(text):
+        # Upstream's pass, as far as these tests need it: a credential key at
+        # the start of the text has its value masked.
+        return re.sub(r"^(token|secret|password|access_token)(\s*[=:]\s*)(\S+)", r"\1\2<masked>", text)
+
+    def test_a_glued_token_is_masked_up_to_its_key_and_the_pass_runs_from_the_key(self):
+        # Upstream's pass finds a key glued to a token only when it reads the
+        # whole run as one dotted key; masked up to the key, the token no
+        # longer hides it, whatever the token's length (#8828).
+        for body, key in (("A" * 200, "token"), ("a0AfB_" + "x" * 150, "access_token"), ("B" * 40, "password")):
+            with self.subTest(key=key):
+                line = f"x ya29.{body}{key}=SYNTHETICvalue\n"
+                out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+                self.assertEqual(f"x <mask>{key}=<masked>\n", out)
+
+    def test_each_glued_token_on_a_line_gets_its_own_segment(self):
+        line = f"{TOKEN}token=v1 then {TOKEN}secret: v2"
+        out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+        self.assertEqual("<mask>token=<masked> then <mask>secret: <masked>", out)
+
+    def test_many_glued_tokens_on_one_line_are_handled_in_one_pass(self):
+        # One segment each, in a loop: no recursion to run out of.
+        line = f"{TOKEN}token=v " * 5000
+        start = time.perf_counter()
+        out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+        self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertEqual(5000, out.count("<mask>token=<masked>"))
+
+    def test_a_glued_token_ending_in_no_credential_word_leaves_the_line_to_the_pass(self):
+        seen = []
+        line = f"{TOKEN}foo=bar"
+        self.assertEqual(line, cr.mask_glued_line(line, lambda t: seen.append(t) or t, lambda token: "<mask>"))
+        self.assertEqual([line], seen)
+
+    def test_the_text_before_the_first_masked_token_goes_through_the_pass(self):
+        # A glued token whose key this step doesn't name, ahead of one it
+        # does: the pass alone masks the first one's value, so the text up to
+        # the masked token must still go through it, as the whole line did.
+        seen = []
+        line = f"{TOKEN}.auth_header=v0 {TOKEN}token=v1"
+
+        def recording(text):
+            seen.append(text)
+            return self.fake_assignments(text)
+
+        cr.mask_glued_line(line, recording, lambda token: "<mask>")
+        self.assertEqual([f"{TOKEN}.auth_header=v0 ", "token=v1"], seen)
+
+    def test_a_token_not_glued_to_a_sign_is_left_whole_for_upstreams_mask(self):
+        # On a line that already has a glued token, a second ya29. token with
+        # no = or : after it, whose body happens to end in a credential word,
+        # is not masked up to that word: it stays whole in its segment, so
+        # upstream's prefix pass masks it as it would anywhere else.
+        second = "ya29." + "B" * 30 + "secret"
+        line = "ya29." + "A" * 30 + f"token=x and {second} is here"
+        out = cr.mask_glued_line(line, lambda t: t, lambda token: "<mask>")
+        self.assertEqual(f"<mask>token=x and {second} is here", out)
+
+    def test_a_plural_key_is_masked_up_to_as_well(self):
+        out = cr.mask_glued_line(f"ya29.{'A' * 200}tokens=v1", lambda t: t, lambda token: "<mask>")
+        self.assertEqual("<mask>tokens=v1", out)
+
+    def test_the_wrapper_masks_up_to_the_key_only_on_a_glued_line(self):
+        redact = cr.install_wrapped_token_pass(
+            lambda text, **_kw: text, lambda: True, no_vault_values, None, self.fake_assignments, lambda token: "<mask>"
+        )
+        text = f"{TOKEN}token=SYNTHETICvalue\ntoken=plain\n{TOKEN} next\n"
+        self.assertEqual("<mask>token=<masked>\ntoken=plain\n" + f"{TOKEN} next\n", redact(text, force=True))
+
+    def test_code_files_file_reads_and_redaction_off_skip_the_assignment_pass(self):
+        # Upstream skips its assignment passes for code files and file reads;
+        # so does this step, and it runs only when upstream masks.
+        steps = []
+        redact = cr.install_wrapped_token_pass(
+            lambda text, **_kw: text,
+            lambda: False,
+            no_vault_values,
+            None,
+            lambda line: steps.append(line) or line,
+        )
+        glued = f"{TOKEN}token=SYNTHETICvalue"
+        redact(glued, force=True, code_file=True)
+        redact(glued, force=True, file_read=True)
+        redact(glued)
+        self.assertEqual([], steps)
+        redact(glued, force=True)
+        self.assertEqual([glued], steps)
+
+    def test_a_second_install_is_a_no_op(self):
+        once = self.install()
+        self.assertIs(once, cr.install_wrapped_token_pass(once, lambda: True, no_vault_values))
+
+    def test_the_operator_rules_compose_over_it(self):
+        rule_file = Path(tempfile.mkdtemp()) / "redaction.yaml"
+        rule_file.write_text(RULES_YAML)
+        with mock.patch.dict(os.environ, {cr.RULE_FILE_ENV: str(rule_file)}):
+            redact = cr.install_operator_rules(self.install())
+            case = wrapped_fixture_cases()[0]
+            out = redact("prod-eu-1 " + case["text"])
+        self.assertIn("[REDACTED_CLUSTER_NAME]", out)
+        self.assert_no_fragment(case["secret"], out)
+
+
 class StoreRedactionTest(unittest.TestCase):
     """What the session store and the kanban board receive when the switch is on."""
 
@@ -709,6 +1056,30 @@ _PREFIX_PATTERNS = [
 ]
 
 
+def redact_registered_vault_values(text):
+    return text
+
+
+def _redact_enabled():
+    return True
+
+
+def _mask_control_split_tokens(text, mask_fn):
+    return text
+
+
+def _mask_token(token):
+    return token
+
+
+def _mask_token_nonreusable(token):
+    return token
+
+
+def _redact_assignments(text):
+    return text
+
+
 def redact_sensitive_text(text, *, force=False):
     return text
 
@@ -834,6 +1205,44 @@ class ApplierTest(unittest.TestCase):
         self.assertIn("tool-args display branch", str(ctx.exception))
         self.assertNotIn("_kube_agents", target.read_text())
 
+    def test_an_upstream_without_its_vault_scrub_fails_before_writing(self):
+        # The pass must run after the vault scrub; without one to name, the
+        # trailer would raise NameError at import, so the build stops here.
+        root = self.write_tree()
+        target = root / apply_credential_redaction.REDACT_RELATIVE
+        target.write_text(UPSTREAM_REDACT.replace("def redact_registered_vault_values", "def renamed_vault_scrub"))
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as ctx:
+                apply_credential_redaction.apply(root)
+        self.assertIn("redact_registered_vault_values", str(ctx.exception))
+        self.assertNotIn("_kube_agents", target.read_text())
+
+    def test_each_upstream_name_the_wrapped_token_trailer_calls_is_checked_before_writing(self):
+        # A renamed one would raise NameError at import or at the first
+        # multi-line redaction; the build stops here, naming it.
+        for name, _label in apply_credential_redaction.WRAPPED_TOKENS_UPSTREAM_NAMES:
+            with self.subTest(name=name):
+                root = self.write_tree()
+                target = root / apply_credential_redaction.REDACT_RELATIVE
+                target.write_text(UPSTREAM_REDACT.replace(f"def {name}(", f"def {name}_renamed("))
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    with self.assertRaises(SystemExit) as ctx:
+                        apply_credential_redaction.apply(root)
+                self.assertIn(name, str(ctx.exception))
+                self.assertNotIn("_kube_agents", target.read_text())
+
+    def test_a_file_holding_only_the_wrapped_token_marker_is_refused(self):
+        # Without the other two markers, only this one tells a patched file
+        # from a fresh one.
+        root = self.write_tree()
+        target = root / apply_credential_redaction.REDACT_RELATIVE
+        target.write_text(UPSTREAM_REDACT + f"\n{apply_credential_redaction.WRAPPED_TOKENS_MARKER} = None\n")
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as ctx:
+                apply_credential_redaction.apply(root)
+        self.assertIn("already patched", str(ctx.exception))
+        self.assertIn(apply_credential_redaction.WRAPPED_TOKENS_MARKER, str(ctx.exception))
+
     def test_the_operator_rules_trailer_wraps_the_redactor_outside_the_guard(self):
         root = self.write_tree()
         with mock.patch("sys.stdout", new_callable=io.StringIO):
@@ -852,6 +1261,38 @@ class ApplierTest(unittest.TestCase):
             for node in ast.walk(tree)
             if isinstance(node, ast.Try)
             and "_kube_agents_install_operator_rules(" in ast.unparse(node)
+        ]
+        self.assertEqual(guarded, [])
+
+    def test_the_wrapped_token_trailer_wraps_the_redactor_before_the_operator_rules(self):
+        root = self.write_tree()
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            apply_credential_redaction.apply(root)
+        patched = self.read(root, apply_credential_redaction.REDACT_RELATIVE)
+        install = (
+            "    redact_sensitive_text = _kube_agents_install_wrapped_token_pass(\n"
+            "        redact_sensitive_text,\n"
+            "        _redact_enabled,\n"
+            "        redact_registered_vault_values,\n"
+            "        _kube_agents_mask_split_tokens,\n"
+            "        _redact_assignments,\n"
+            "        _mask_token,\n"
+            "    )\n"
+        )
+        self.assertEqual(patched.count(install), 1)
+        # Before the rules wrap it, so they compose over the pass; and not
+        # inside any try block, nor behind any switch but the import's own.
+        self.assertLess(
+            patched.index(install),
+            patched.index("redact_sensitive_text = _kube_agents_install_operator_rules(redact_sensitive_text)"),
+        )
+        tree = ast.parse(patched)
+        guarded = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.Try, ast.If))
+            and "_kube_agents_install_wrapped_token_pass(redact_sensitive_text" in ast.unparse(node)
+            and ast.unparse(getattr(node, "test", ast.Constant(None)))
+            != "_kube_agents_install_wrapped_token_pass is not None"
         ]
         self.assertEqual(guarded, [])
 

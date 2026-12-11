@@ -323,9 +323,10 @@ def share_npm_cache(process_home: Path, hermes_home: Path, reclaim: bool = False
     gets one log line naming what is at ~/.npm. Only the start-up sweep sets `reclaim`, because a process of the
     profile can be using the directory at any other time. On an install with more
     than one replica, a pod that has not restarted yet can still be using it during
-    the sweep; no shipped agent runs an npx MCP server, and such a server starts
-    again through npx. npx runs an installed package without a new integrity check,
-    so a package changed in the shared cache stays for every profile: after a
+    the sweep; no shipped agent runs an npx MCP server. The platform-agent image has
+    no npm or npx, so such a server starts only from a package already in this cache,
+    which Hermes runs directly for an unpinned `npx -y <pkg>`, without a new integrity
+    check. A package changed in the shared cache stays for every profile: after a
     suspected compromise, clear `<agentHome>/.cache/npm`, not only the profile.
     """
     if not process_home.is_dir():

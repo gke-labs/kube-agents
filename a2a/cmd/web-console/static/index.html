@@ -2760,6 +2760,7 @@
                     <option value="gitops">gitops (PR target)</option>
                     <option value="managed">managed</option>
                     <option value="context">context</option>
+                    <option value="project">project</option>
                   </select>
                   <button
                     type="button"
@@ -3950,6 +3951,67 @@
     </template>
 
     <script>
+      // Where the page was loaded from decides two things below: the text
+      // shown when the console does not answer, and whether an answer that is
+      // not the console's reloads the page.
+      const LOOPBACK_HOSTNAMES = ["localhost", "127.0.0.1", "[::1]"];
+
+      // Through an ingress gateway, a request to the console's own routes can
+      // be answered by the ingress gateway's login instead of the console,
+      // once the person's session there has lapsed: a redirect to the login,
+      // a 401, an HTML login page, or the console's own refusal of a login
+      // token that is no longer valid. The page then reloads, which sends the
+      // browser through the login. It reloads at most once in
+      // LOGIN_RELOAD_MIN_INTERVAL_MS, so a route that keeps answering that way
+      // shows its error and does not loop. On a loopback name none of this runs.
+      const CONSOLE_API_PREFIX = "/api/";
+      const LOGIN_RELOAD_KEY = "kubeagents.console.loginReloadAt";
+      const LOGIN_RELOAD_MIN_INTERVAL_MS = 60000;
+      const IDENTITY_TOKEN_REFUSED = "identity_token_refused";
+      const HTTP_UNAUTHORIZED = 401;
+      const HTTP_FORBIDDEN = 403;
+      const HTTP_SERVER_ERROR = 500;
+      async function answeredByTheLogin(resp) {
+        if (resp.type === "opaqueredirect" || resp.status === HTTP_UNAUTHORIZED)
+          return true;
+        const type = resp.headers.get("Content-Type") || "";
+        // An HTML error page from the ingress gateway (502, 503, 504) is not
+        // its login.
+        if (type.startsWith("text/html"))
+          return resp.status < HTTP_SERVER_ERROR;
+        if (
+          resp.status !== HTTP_FORBIDDEN ||
+          !type.startsWith("application/json")
+        )
+          return false;
+        try {
+          return (await resp.clone().json()).error === IDENTITY_TOKEN_REFUSED;
+        } catch (_) {
+          return false;
+        }
+      }
+      function reloadForLogin() {
+        const last = Number(
+          window.sessionStorage.getItem(LOGIN_RELOAD_KEY) || 0,
+        );
+        if (Date.now() - last < LOGIN_RELOAD_MIN_INTERVAL_MS) return;
+        window.sessionStorage.setItem(LOGIN_RELOAD_KEY, String(Date.now()));
+        window.location.reload();
+      }
+      if (!LOOPBACK_HOSTNAMES.includes(window.location.hostname)) {
+        const plainFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const path = typeof input === "string" ? input : "";
+          if (!path.startsWith(CONSOLE_API_PREFIX))
+            return plainFetch(input, init);
+          // The console's routes never redirect; a redirect is not followed,
+          // so a login on another origin is seen and not a failed request.
+          const resp = await plainFetch(input, { ...init, redirect: "manual" });
+          if (await answeredByTheLogin(resp)) reloadForLogin();
+          return resp;
+        };
+      }
+
       const CONSOLE_HEADER = "X-Kube-Agents-Console";
       const STATUS_POLL_MS = 15000;
       const CHANNELS_POLL_MS = 15000;
@@ -5951,7 +6013,9 @@
           : [];
         const failedContainers = (
           Array.isArray(scopeData.containers) ? scopeData.containers : []
-        ).filter((c) => c && c.id && String(c.outcome || "").toLowerCase() !== "ok");
+        ).filter(
+          (c) => c && c.id && String(c.outcome || "").toLowerCase() !== "ok",
+        );
         if (projects.length === 0 && failedContainers.length === 0) {
           const fallbackCluster =
             lastInsights && lastInsights.cluster && lastInsights.cluster.name
@@ -6440,6 +6504,18 @@
         return `Request failed (HTTP ${status}): ${data.detail || data.error || "no detail"}`;
       }
 
+      // The text shown when the console's own server did not answer. A page
+      // loaded through an ingress gateway has no port-forward to check.
+      function unreachableText() {
+        if (LOOPBACK_HOSTNAMES.includes(window.location.hostname)) {
+          return "Could not reach the web console. Is the port-forward still running? ";
+        }
+        return (
+          "Could not reach the web console. Ask the install's administrator to check " +
+          "the ingress gateway and the console's host list. "
+        );
+      }
+
       // The turn without a live status, for a console older than the stream
       // route.
       async function runTurnPlain(body) {
@@ -6457,9 +6533,7 @@
           return { error: failureText(resp.status, data) };
         } catch (err) {
           return {
-            error:
-              "Could not reach the web console. Is the port-forward still running? " +
-              err.message,
+            error: unreachableText() + err.message,
           };
         }
       }
@@ -6797,6 +6871,11 @@
           desc: "Systematic pod and controller triage: CrashLoopBackOff, ImagePullBackOff, OOMKilled, probe and config failures.",
         },
         {
+          name: "gke-kueue-troubleshooting",
+          cat: "troubleshoot",
+          desc: "Diagnoses Kueue-managed batch and AI workloads (Job, JobSet, LWS, RayJob, Pods) from live clusters, bundles or exported logs.",
+        },
+        {
           name: "workload-triage-scan",
           cat: "troubleshoot",
           agent: "cluster",
@@ -7023,12 +7102,12 @@
           desc: "Serving LLMs on GKE: GPU/TPU node pools, inference gateways, autoscaling on queue depth.",
         },
         {
-          name: "gke-tpu-metrics-monitoring",
+          name: "gke-ai-troubleshooting-tpu-metrics-monitoring",
           cat: "ai",
           desc: "TPU utilisation and health metrics.",
         },
         {
-          name: "gke-tpu-dynamic-slices-monitoring",
+          name: "gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
           cat: "ai",
           desc: "Dynamic TPU slice allocation and preemption tracking.",
         },
@@ -7043,9 +7122,44 @@
           desc: "JobSet restarts, checkpoint resumption and interruption root causes.",
         },
         {
+          name: "gke-ai-troubleshooting-node-unresponsive-timeout",
+          cat: "ai",
+          desc: "Unresponsive GKE nodes in NodeStatusUnknown (heartbeat timeout) and serial console triage.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-mxla-hang",
+          cat: "ai",
+          desc: "Multi-slice TPU Megascale XLA (MXLA) hangs, FINGERPRINT_MISMATCH, and ML Diagnostics triage.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-partition-overlap",
+          cat: "ai",
+          desc: "TPU dynamic slice creation failures caused by partition overlap conflicts.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-performance-degradation",
+          cat: "ai",
+          desc: "TPU training performance degradation, HBM saturation, and ML Diagnostics workload monitoring.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-reservation-stockout",
+          cat: "ai",
+          desc: "GKE TPU reservation stockouts (ZONE_RESOURCE_POOL_EXHAUSTED) and orphaned pool detection.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
+          cat: "ai",
+          desc: "GKE dynamic TPU slice MIGs stuck updating (isStable: false) with capacity or quota errors.",
+        },
+        {
           name: "gke-ai-troubleshooting-tpu-vbar-oom",
           cat: "ai",
           desc: "TPU VBAR out-of-memory diagnosis.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-vm-repair-stuck",
+          cat: "ai",
+          desc: "TPU VMs stuck in Compute Engine REPAIRING state after host errors.",
         },
         {
           name: "cluster-agent-lifecycle",
@@ -7755,7 +7869,7 @@
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--border-color);padding-top:8px;margin-top:6px;">
             <span style="font-size:11px;color:var(--text-sub);">
-              ${isGitOps ? "Primary remediation &amp; upgrade target" : r.role === "managed" ? "Read-write workload / policy target" : "Reference context"}
+              ${isGitOps ? "Primary remediation &amp; upgrade target" : r.role === "managed" ? "Read-write workload / policy target" : r.role === "project" ? "Project records, read by the project planner alone" : "Reference context"}
             </span>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn-msg-act btn-side-repo-pr" data-repo="${escapeHtml(r.repository)}" data-branch="${escapeHtml(r.base_branch || "main")}" title="Open PR on this repository" style="font-size:11px;padding:2px 8px;display:inline-flex;align-items:center;gap:4px;background:var(--gcp-blue);color:#fff;">
@@ -8170,7 +8284,7 @@
                 repository: path,
                 role: role,
                 base_branch:
-                  role === "context"
+                  role === "context" || role === "project"
                     ? ""
                     : (
                         r.querySelector(".custom-repo-branch")?.value || ""
@@ -8204,7 +8318,7 @@
         } else {
           repos.forEach((r) => {
             yaml += `      - forge: ${r.forge || r.provider || "github"}\n        repository: ${r.repository}\n        role: ${r.role || "gitops"}\n`;
-            if (r.base_branch && r.role !== "context") {
+            if (r.base_branch && r.role !== "context" && r.role !== "project") {
               yaml += `        baseBranch: ${r.base_branch}\n`;
             }
           });
@@ -8230,7 +8344,8 @@
         row.id = `custom-repo-row-${id}`;
         row.dataset.forge = data.forge || "";
         row.dataset.forgeProvider = data.provider || "";
-        const isContext = data.role === "context";
+        // Read-only roles: a context or project repository takes no base branch.
+        const isContext = data.role === "context" || data.role === "project";
         row.innerHTML = `
         <div style="display:grid;grid-template-columns:110px 100px 90px 1fr 100px 28px;gap:6px;align-items:center;">
           <select class="input-box custom-repo-cat" style="padding:4px 6px;font-size:11.5px;">
@@ -8243,7 +8358,8 @@
           <select class="input-box custom-repo-role" style="padding:4px 6px;font-size:11.5px;">
             <option value="gitops" ${data.role === "gitops" ? "selected" : ""}>gitops</option>
             <option value="managed" ${!data.role || data.role === "managed" ? "selected" : ""}>managed</option>
-            <option value="context" ${isContext ? "selected" : ""}>context</option>
+            <option value="context" ${data.role === "context" ? "selected" : ""}>context</option>
+            <option value="project" ${data.role === "project" ? "selected" : ""}>project</option>
           </select>
           <select class="input-box custom-repo-provider" style="padding:4px 6px;font-size:11.5px;">
             <option value="github" ${!data.provider || data.provider === "github" ? "selected" : ""}>GitHub</option>
@@ -8253,7 +8369,7 @@
             <option value="bitbucket-datacenter" ${data.provider === "bitbucket-datacenter" ? "selected" : ""}>Bitbucket Data Center</option>
           </select>
           <input type="text" class="input-box custom-repo-path" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
-          <input type="text" class="input-box custom-repo-branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? "n/a (context)" : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
+          <input type="text" class="input-box custom-repo-branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
           <button type="button" class="btn-close" style="font-size:15px;line-height:1;width:24px;height:24px;" title="Remove repository">&times;</button>
         </div>
       `;
@@ -8261,9 +8377,12 @@
         const branchInput = row.querySelector(".custom-repo-branch");
         if (roleSelect && branchInput) {
           roleSelect.addEventListener("change", () => {
-            if (roleSelect.value === "context") {
+            if (
+              roleSelect.value === "context" ||
+              roleSelect.value === "project"
+            ) {
               branchInput.value = "";
-              branchInput.placeholder = "n/a (context)";
+              branchInput.placeholder = `n/a (${roleSelect.value})`;
               branchInput.disabled = true;
             } else {
               branchInput.disabled = false;
@@ -8320,7 +8439,11 @@
         const usedSplit = new Set();
         const pickSplitRepo = (pred) => {
           const found = repos.find(
-            (r) => r.role !== "context" && !usedSplit.has(r) && pred(r),
+            (r) =>
+              r.role !== "context" &&
+              r.role !== "project" &&
+              !usedSplit.has(r) &&
+              pred(r),
           );
           if (found) usedSplit.add(found);
           return found || null;
@@ -8453,7 +8576,7 @@
             alertEl.style.color = "#c5221f";
             alertEl.style.border = "1px solid #fad2cf";
             alertEl.textContent =
-              "At most one repository may have role 'gitops'. Secondary repositories must be 'managed' or 'context'.";
+              "At most one repository may have role 'gitops'. Secondary repositories must be 'managed', 'context', or 'project'.";
           }
           return;
         }

@@ -92,7 +92,7 @@ in the conversation, because each request embeds the ones before it. Hashing nea
 per-message `timestamp` stripped), as the example proxy does, gave 5–7% token-weighted hits in a two-run measurement on a dev install on 2026-09-04.
 
 The normalizer replaces each identifier with a placeholder numbered by first appearance in the
-request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEm_1⟧`), and the mapping works both ways. A stored answer
+request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEms_1⟧`), and the mapping works both ways. A stored answer
 is kept with placeholders; on a hit the placeholders are filled from the current request's
 values, so a replayed `kanban_show` names this run's card, not the recording's. An answer that
 names a placeholder the current request does not bind is not served.
@@ -121,9 +121,23 @@ The rules that keep this safe:
 
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
-  rises between runs, so cases with a live defect replay less, and that is correct.
-- **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different
-  placeholders, because a pod being minutes old instead of days old can be the whole finding. And
+  rises between runs, so cases with a live defect replay less, and that is correct. A pod name's template
+  hash gets a placeholder of its own, which a `pod-template-hash` label or plain ReplicaSet name
+  (`web-<hash>`) shares once a pod name or label has bound it: later in the request, and anywhere in
+  the same string. A hash the key already kept as written, such as a ReplicaSet named in an earlier
+  message or JSON value than any of its pods, stays as written for the whole request. Still as
+  written: a ReplicaSet named after its pods, or earlier in the same string, as a JSON object key
+  or escaped, shortened or joined by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
+  `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
+  that change the hash.
+- **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
+  `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
+  with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
+  number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m` and one
+  Pending `78m`, or a last BackOff `3m` ago and one `7m` ago, key apart, because a pod being just
+  created instead of stuck, or still crash-looping instead of stopped, can be the whole finding.
+  An age in words (`2 hours ago`) also keys the unit word it is written in, so `52 minutes ago`
+  and `2 hours ago` stay apart. Which of two ages in the same step is older is not kept. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
@@ -166,7 +180,10 @@ The rules that keep this safe:
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
   `timestamp`); any other 10-digit number, like `memory: 1717986918`, isn't read as a time. IP
   addresses stay as they are whenever the request mentions a network range (like `10.0.0.0/16`),
-  because then which range an IP falls in can matter.
+  because then which range an IP falls in can matter. Special-purpose addresses always stay as they
+  are: loopback (`127.0.0.0/8`), `0.0.0.0`, link-local (`169.254.0.0/16`, which holds the metadata
+  server) and `255.255.255.255`. Each means the same thing in every run, so a placeholder would only
+  make `127.0.0.1` key like `0.0.0.0`.
 - **Opaque fields are never edited.** Fields named for signatures, `provider_specific_fields`,
   and the `id`/`tool_call_id` of tool calls: LiteLLM embeds Gemini's thought signature in
   tool-call ids (`call_…__thought__<base64>`), and rewriting a digit inside it corrupts the
@@ -302,11 +319,15 @@ The rules that keep this safe:
   `--project=kube-agents-evals-31` is served with this run's project. A numbered name counts
   wherever no letter or digit comes before it (`xkube-agents-evals-31` stays literal). The bare name
   also starts names that are the same in every run and belong to no project
-  (`kube-agents-evals-token-minter`, `kube-agents-evals-large-gitops`), so it counts only on its own
+  (`kube-agents-evals-large-gitops`), so it counts only on its own
   or before `-infra`, `-seeded`, `-platform` or `-us`, the parts a pool project adds to its own
   names; anything else stays literal. A name inside a URL counts after a percent-escape too
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
-  one of those constant names still holds the project's name inside it and isn't saved.
+  one of those constant names still holds the project's name inside it and isn't saved. The
+  GitHub App the agent writes as is a per-run name of its own: pool projects can be spread over
+  copies of it (`kube-agents-evals-token-minter`, `kube-agents-evals-token-minter-2`), so the name
+  is bound with or without its number, and an answer that names the App when the request never
+  did isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
   `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
   any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
@@ -315,9 +336,11 @@ The rules that keep this safe:
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
   and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal; and a Cloud Monitoring alert policy or condition id
-  (`alertPolicies/<id>/conditions/<id>`), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
-  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
-  placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal. Any commit, in any of these
+  shapes, also stays literal when the request, anywhere (text the key drops and assistant words
+  included), holds a longer or shorter form of it (`repo@c4d5e6f` beside `/commit/c4d5e6f7a8b9`, a
+  spent revision's 12 hex beside the branch's 40): separate placeholders would lose that one
+  abbreviates the other. An answer that holds a commit kept literal this way, whole, shortened or lengthened, isn't saved. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
   the hash (zones come from node labels, which stay literal, and group-to-pool links from
   `instanceGroupUrls`). An answer that quotes a bound commit
@@ -349,6 +372,7 @@ The rules that keep this safe:
   output, put its `WARNING:` line before the JSON in one run and after it in the next, and that one
   difference cost the obtainability case the rest of its conversation in the replay lane. When a text is one JSON document with `WARNING: ` lines before or after it (each with any indented lines that continue it), the key puts the warnings after the JSON. Any other text keeps its order, because there the order can mean something: `WARNING: disk pressure` then `Pod evicted` is not the same story told backwards. gcloud's `Fetching server config for <location>` progress line moves the same way, after the JSON documents of a chained command, when nothing else is in the text. The text the agent sees isn't touched.
 - **A skill's file listing doesn't change the key by its order.** Hermes' `skill_view` result lists the skill's `linked_files` (and, for a missing file, `available_files`) in directory order, which differs from pod to pod, so in a tool message answering a `skill_view` call the key sorts each of those lists, also when Hermes has appended a notice after the result, and leaves every other field, and every other tool's output, in its order. A result too large to send whole, which Hermes cuts to a preview, keeps its order.
+- **A file search's listing doesn't change the key by its walk order.** Hermes' `search_files` with `target="files"` (or its alias `"find"`) lists paths in ripgrep's traversal order unless asked for `order="modified"`, and that order differs from install to install, so in a tool message answering such a call left in the default order the key sorts `files`, also when Hermes has appended a notice after the result, but only when the result is `total_count` and exactly that many `files`: a truncated, timed-out or later-page result is a walk-order subset and keeps its order, as does a newest-first listing.
 - **The sandbox's kernel version in the system prompt doesn't change the key.** Hermes ends its
   system prompt with a runtime environment block whose `OS: Linux 6.12.105+` line is the kernel of
   the node the sandbox landed on. Nodes of one pool can run different patch versions: on the Nov 18
@@ -437,7 +461,7 @@ Between the two trials we fixed one cause of misses. The model sometimes answers
 in two different ways that do the same thing, such as looking up its own kanban card with no
 arguments one time and with its card's id the next. The cache had saved only one of the two, so a
 replay that got the other answer missed from then on. The fix lets replay accept either answer, as
-long as a recording really gave it ("Different words for the same answer" has the rules).
+long as a recording really gave it ("The same lookup called two ways" has the rules).
 
 | Case (share reused)                          | First trial | Second trial, after that fix |
 | -------------------------------------------- | ----------- | ---------------------------- |
@@ -449,11 +473,9 @@ long as a recording really gave it ("Different words for the same answer" has th
 
 The second column is the first replay pass of the second trial. Its other two passes reused
 nothing, for the midnight reason below. Of its 63%, 10 points (26 of the fleet case's 80) were six
-requests of one conversation served through the second key described under "Different words for the
-same answer". The trial ran that key with the earlier answers' tool calls blanked whole; the key as
-it now stands, with only `kanban_show`'s arguments blanked, serves the same six requests (checked
-offline against the trial's saved requests, with each recorded answer noted and checked the way the
-proxy did before it timed that check by the whole prefix rather than its last message).
+requests of one conversation served through the second key described under "The same lookup called
+two ways". The trial ran that key with the earlier answers' tool calls blanked whole, before the
+rules it serves by today.
 
 Every run passed, recordings and replays. And every replayed conversation that was served saved
 answers got the same pass or fail as the run it reused them from: 33 of 33 conversations in the
@@ -472,8 +494,8 @@ What the trials taught us:
   every worker, so a case whose recording took the other answer never matched again. Every fork
   the second trial served through the second key was this one: the same tool, different arguments,
   no words on either side. None differed in words alone. `kanban_show` only reads, so the second key
-  ignores its arguments and still serves this fork; for any other tool, arguments count ("Different
-  words for the same answer").
+  ignores its arguments and still serves this fork; for any other tool, arguments count ("The same
+  lookup called two ways").
 - **The day changes the key.** Every system prompt says which day the conversation started. The
   second trial's last two passes ran after midnight UTC and reused nothing, because every request
   now said Thursday where the recording said Wednesday. In CI the nightly records one day and
@@ -651,7 +673,8 @@ request would pass without anything being written to the cache. So:
 Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its proxy from the commit
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
-proxy is built from the base branch.
+proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
+off by default and changes no mode. No job sets it yet, and the cache fetch and collector still run from the pull request's checkout, so both need the same pinning before replay can start.
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on
@@ -680,20 +703,33 @@ The proxy only saves an answer when it came from the main setup with no fallback
 a fallback's answer as one a recording gave (see the next section). Its tests cover a reply that
 fell back and one from another setup; no live run has fallen back yet.
 
-**Different words for the same answer.** The model doesn't always word an answer the same way: one
-run says "Let me check the card" before a tool call and the next says nothing. The cache keeps one
-answer per request, so if a case's recording took the other wording, the next request (which
-includes that answer) never matches its recording, and the agents after it miss too.
+**The same lookup called two ways.** The model doesn't always call a tool the same way: a worker
+calls `kanban_show()` in one run and `kanban_show(task_id=…)` for its own card in the next. The
+cache keeps one answer per request, so if a case's recording took the other call, the next request
+(which includes that answer) never matches its recording, and the agents after it miss too.
 
-So the proxy also files each saved answer under a second key, where the words of the model's own
-earlier answers are left blank. Their tool calls stay in the key: the tool's name always, and its
-arguments too unless the tool is on a short list of tools that only read. A tool goes on that list
-only when its source shows that calling it changes nothing, with any arguments. Today the list is
-`kanban_show`, which reads a card and writes nothing. A worker that called `kanban_show()` in one
-run and `kanban_show(task_id=…)` for its own card in the next did the same thing, and the card it
-got back is in the key either way. A request
-that misses on the exact key can still be served from the second one, but only if:
+So the proxy also files each saved answer under a second key, where the model's own earlier
+answers are left blank except for their tool calls: the tool's name always, and its arguments too
+unless the tool is on a short list of tools that only read. A tool goes on that list only when its
+source shows that calling it changes nothing, with any arguments. Today the list is `kanban_show`,
+which reads a card and writes nothing, so a worker that called it either way did the same thing,
+and the card it got back is in the key either way. The second key also blanks an answer's words
+and thinking, but the proxy does not serve across those: a request that misses on the exact key can
+still be served from the second one, but only if:
 
+- no earlier answer has words or thinking, in this request or in the recorded request the saved
+  answer replied to, at the same positions: its text (a string or a list of parts) is empty or
+  whitespace, and so is any reasoning or thinking field. A thought signature is an id, not
+  thinking. Record mode reads the recorded side from the raw request and notes it in the saved
+  answer (`earlier_answers_silent`, never part of a key). An answer saved before that note is read
+  from the scrubbed messages record mode saves beside it, where an empty field the scrubber wrote
+  as `"null"`, `"[]"` or `"{}"` counts as blank; when those messages are not in the cache, the slot
+  is refused rather than assumed silent. Either refusal sends the request to the model, as a miss on
+  both keys does, and its line's `refused` guard says `answer_has_text` or
+  `recorded_history_unknown`. Record mode still files every answer under the second key. A slot
+  points at the first recording filed under it (a later one replaces it only when that answer is
+  gone), so when the first had words, the slot is refused even if a later silent recording shares
+  it;
 - every earlier answer in it is one the model really gave to that same point in a recording, and
   that the proxy itself recorded and could have stored: never one the client wrote into the history,
   and never an answer from a fallback. That point is read as of when the proxy first saw it whole
@@ -878,7 +914,10 @@ before stage 3 of the rollout (turning replay on):
   original run. So the eval record's token numbers, and rung 3's check that the run really called a
   model, both act as if the model was called. To show real savings per run, we match the proxy's log
   to runs the same way as above (card and task IDs) and add the replayed-token count to each run's
-  record afterwards.
+  record afterwards. Done for record and replay runs: each one's record carries its served and live
+  prompt tokens, matched by cards, then the `eval_run` tag, then the conversation, or says why it
+  has none; a shadow-mode run gets no counts
+  ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#in-ci)).
 
 ## Rollout
 

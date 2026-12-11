@@ -1,0 +1,53 @@
+# Rows of the "Breaking changes in recent releases" table on
+# docs/site/src/content/docs/install/upgrade.md that scripts/check_upgrade_table_releases.py
+# cannot trace to a commit their release contains. One entry per line:
+#
+#     <full 40-character commit> <change text, exactly as in the row's change cell>
+#
+# Add an entry only for one of two cases, and in both name the commit that shipped the row's change
+# (on main, or its cherry-pick on the release branch):
+#   - a shipped row whose change cell was reworded;
+#   - a row added after its release was tagged.
+# The check then requires the row's release to contain the named commit. A reviewer must check that
+# the commit is the one that shipped the row's change. Remove the entry when its row goes.
+cd29c96cbb50d2e94e780fb1e9ba607b50ddb444 the credential proxy probes readiness on port 8768
+e481b7431d065462c5c545c0cf704bc80146c083 the A2A bus steps its NATS server to 2.14.10
+26aab731163f3150a60a51abacb0d3080890d46b the A2A gateway reaches Hindsight on installs that run it
+d9c725e1034eaeac52c5a978934654591bc7d4e9 an AgentProfile may let its read tasks read repositories
+ba6d9f7a4f0b1f4dc24eebc132b8564df01c52ef the capability verifier and the task credential readers take a child-script claim
+a60bfa638f09edf72f7e395ea6ac7015aa3f6acb compute reads leave out Compute Engine metadata values
+034d642c0739514a163e83a3f6f9050c3b9f9af7 the credential broker computes a scheduled run's declared-intent record itself
+c279a6c40d59d2e28e0763acdaada7b4a4f376ae dispatch Job pods are held by a PodDisruptionBudget while they run
+eeb1b1517f22a6c36c435c3c0fc264c49dfd6798 dispatch Jobs are admitted again on GKE Autopilot
+5d6185adea1707c142d5ea29f25bb32fca8b91da the install notes warn when no cluster profile takes a scheduled fleet audit's children
+c60609b81da533873f985d3fb229b4c67759b804 a helpers AgentProfile ships, off by default
+d926e5c7cbace4252d9fac494cd0966dab89a8b0 the operator owns Secret `<agent>-profile-identities`
+3255be62b877909afeab3e841796f990dce426d8 the `platform-agent` image has no `npm` or `npx`
+d7e50e96f9c4a0f5e1af3539f2bed1614487db90 a project-scoped grant or profile no longer runs a cluster task
+0818aff915a3ad5366e53e86743d4343b43c43d1 the A2A bus holds a bus image that would start a server below what has run or move one past a minor line
+4604deebc7336a2e47c9d558702f639204b64e29 the A2A console is removed; the web console is the supported web interface
+50f05920f9b3d37103eaab1bdc471eb1f6c2e38c a fleet audit's cluster child returns its collector's record as the command printed it
+42e575b8ad6d7d9d3a8054e1539f95a97d75bf22 the MCP server and the OKF memory curator run from a new `a2a-tools` image
+12f419fb73e4674966bd4341741c6c8f3f811ddd the operator's RBAC writes are limited to the objects it manages
+2662c2f2ae411777d2bc13420df5279e57aa0418 a profile worker's pod connection holds no grant on a task subject
+72e60dc6a0339e570d393ab638d81ce3d47bdf8c a session pod's first turn asks for the credential its submission couldn't carry
+33320c8364da3520b8170b740db7aa805441893d the task credential readers no longer accept a `report_run` claim
+e79b176dbdadf2e22102d85559bb0e61668a20cb a repository may have the role `project`
+80ff424902134f5a12e16e716b748f06d94218c6 a busReplicas change or a bus reshape waits for the A2A bus StatefulSet's roll to finish
+4097460be1322f7cfb8c8d96d938e6db71659a97 the A2A bus's provision Job moves to nats-box 0.20.2
+e7ce3108b8d0c39a3598aa946372d8a77d6bea55 new A2A capability buckets age their entries out
+53b8a051fa35495ebef430be0c497e668193417a a PlatformAgent mount at, under or above the A2A bus CA path is left out of the agent Pod
+9f31c6dccf970c021c6916e250ccc9174b485a58 the chart's cleanup hook runs on the release's `a2a-worker` image
+19ac8ac9e5ab4b91805479f472e5c3c559683da9 the credential broker's log line for a failed declared-intent search names a refusal code
+a9967e67435d70eebde25597b19a6efd3bf541f9 a session's delegated Platform Agent task waits for its cards and hands back their answer
+14f2e803d71b1bbee1d621db029a150d7d21fb24 a delegating profile task shows the conversation one answer
+c5dc0788715fcef14ea804cd80e858ff2c6aa021 a requester whose profile task is queued for capacity is told so
+de63f0fb27044527e67869b63baa23d22076f935 the dispatcher reads the child-script claim
+ffdf47e3ca98eadccc9c548fdbe18d10b385132e a helpers-cluster AgentProfile ships, off by default
+912044d2ee1529302b0816e015aca6bf3fe8088f an enabled helpers AgentProfile refuses prompt tasks
+abe4d0cf834963114fd9036c66e26c8af5a91ae6 a task to an AgentProfile that is already running its concurrency of that kind of task says so on its status line
+6155bf34e8862f43f17719f35cf2a18970202bd0 a scheduled run is recorded Lost against the deadline it was given
+dbfe9a5b7ad95b1054d2b0c47d096be4b5ae46df sidecars can no longer mount the operator's credential volumes in the agent Pod; such mounts are left out of the Pod
+db81adc7c74b5793ceed351a0274332281b46c17 a TeamBinding member's `user` with Unicode white space is refused
+b99543f65074f2ac5bdedf79c7c8b3f31cae20bf only a named principal may create or change a TeamBinding
+e2c94c823dae1e8c307331b75cedcecc43556c01 Microsoft Teams can receive messages without a public address (preview)

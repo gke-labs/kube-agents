@@ -33,7 +33,8 @@ import (
 // broker's profile role renders from (credentialProxyProfileConfig), read once
 // a pass, so the two name the same workers and trust the same key:
 //
-//   - the gate's four variables, which are the broker's (credentialProxyProfileEnv);
+//   - the gate's five variables, which are the broker's (credentialProxyProfileEnv),
+//     and the identity map's Secret they name (profile_identities_secret.go);
 //   - an ingress peer for the profile namespace on kube-proxy's fence;
 //   - `get` on pods in the profile namespace, for the pod check every
 //     TokenReview caller is held to;
@@ -120,9 +121,15 @@ const (
 // log read rule also reads, is not one of them: every render sets it itself
 // (kubeProxyPlatformNamespaceEnv), so a pass that carries these over from the
 // live Deployment carries no second copy of it.
+//
+// The environment's map is kept on the list, though no longer rendered, so a
+// pass whose profile read fails after an upgrade carries a Deployment that
+// still has it.
 var kubeProxyGateEnvVars = []string{
 	credentialProxyProfileAudienceEnvVar,
 	credentialProxyProfileIdentitiesEnvVar,
+	credentialProxyProfileIdentitiesFileEnvVar,
+	credentialProxyProfileIdentitiesSHA256EnvVar,
 	credentialProxyTaskSigningKeysEnvVar,
 	credentialProxyTaskCredentialMaxLifetimeEnvVar,
 }
@@ -139,13 +146,15 @@ var kubeProxyWorkerUser = regexp.MustCompile(`\Asystem:serviceaccount:[a-z0-9]([
 // applied kube-proxy's objects in the profile namespace, the CA copy a worker
 // mounts among them (reconcileKubeProxyProfileObjects), and rolledOut that
 // kube-proxy's Deployment runs the gate on every replica
-// (kubeProxyGateRolledOut).
+// (kubeProxyGateRolledOut) and every replica holds the map the pass wrote
+// (kubeProxyHoldsProfileMap), whose answer is mapHeld when it was asked.
 type kubeProxyProfileState struct {
 	gate      credentialProxyProfileConfig
 	read      bool
 	fenced    bool
 	objects   bool
 	rolledOut bool
+	mapHeld   *proxyProfileMapHeld
 }
 
 // profileKubeProxyRoute is one answer to "is this routed through kube-proxy":
@@ -341,7 +350,8 @@ func (r *PlatformAgentReconciler) routeDispatchJobTemplates(ctx context.Context,
 
 // withProfileWorkerKubeProxy points a worker pod's kubectl at kube-proxy when
 // routed: KUBE_PROXY_URL and KUBE_PROXY_CA_FILE, which start worker-adapter's
-// loopback, KUBE_PROXY_MODE for the kubectl wrapper, and the CA copy in the
+// loopback, KUBE_PROXY_MODE for the kubectl wrapper, SANDBOX_MEMORY_LIMIT_BYTES
+// for its admission, and the CA copy in the
 // profile namespace mounted read-only, so it is outside the per-task reset
 // (profileWorkerResetPaths). Applied to the rendered pod, as
 // withInferenceKeyEnv is, by the warm pools and the Job templates alike.
@@ -358,6 +368,13 @@ func withProfileWorkerKubeProxy(spec *corev1.PodSpec, agent *agentv1alpha1.Platf
 			corev1.EnvVar{Name: kubeProxyURLEnv, Value: kubeProxyURL(agent)},
 			corev1.EnvVar{Name: kubeProxyCAFileEnv, Value: kubeProxyCACertFile},
 			corev1.EnvVar{Name: kubeProxyModeEnv, Value: kubeProxyMode},
+			// The container's own memory limit, for the kubectl admission
+			// the wrapper runs on this path (#8100): under gVisor the guard
+			// can't read it from the cgroup, and without it the admission
+			// holds every read to a fail-closed figure.
+			corev1.EnvVar{Name: shellSandboxMemoryLimitEnvVar, ValueFrom: &corev1.EnvVarSource{
+				ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: c.Name, Resource: containerMemoryLimitResource},
+			}},
 		)
 		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: kubeProxyCAVolumeName, MountPath: kubeProxyCAMountPath, ReadOnly: true})
 	}
@@ -435,11 +452,11 @@ func (r *PlatformAgentReconciler) profileFenceKubeProxyEgress(ctx context.Contex
 }
 
 // kubeProxyProfileEnv is the task credential gate's environment on kube-proxy:
-// the broker's profile-role variables, unchanged. The binary reads those four
-// for the gate, and takes the profile audience's callers from the identity
-// map's keys, so the workers go on no caller list here. The gate's log read
-// rule also reads the platform namespace, which every kube-proxy render
-// carries (kubeProxyPlatformNamespaceEnv).
+// the broker's profile-role variables, unchanged. The binary reads those five
+// and the identity map's file they name, and no other, for the gate, and takes
+// the profile audience's callers from the map's keys, so the workers go on no
+// caller list here. The gate's log read rule also reads the platform namespace,
+// which every kube-proxy render carries (kubeProxyPlatformNamespaceEnv).
 func kubeProxyProfileEnv(gate credentialProxyProfileConfig) []corev1.EnvVar {
 	return credentialProxyProfileEnv(gate)
 }

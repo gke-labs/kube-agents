@@ -25,8 +25,10 @@
 // or Job pod that takes its tasks from the dispatcher (workeradapter.
 // RunProfileWorker). It needs no TASK_ID, and A2A_PROFILE_TIER names its
 // pool. It answers /readyz on lib.ProfileWorkerStatusPort once it's
-// listening. It exits 0 when it stops (at SIGTERM, or after one task with
-// PROFILE_WORKER_ONE_SHOT), and 1 if it can't start.
+// listening. It exits 0 when it stops (at SIGTERM, after one task with
+// PROFILE_WORKER_ONE_SHOT, or after each task that reached its start with
+// A2A_PROFILE_RESTART_AFTER_TASK=true, where the kubelet then starts the
+// container again), and 1 if it can't start.
 // A2A_PERSONA_INTEGRITY=required refuses a persona without a build-time
 // content manifest; any other non-empty value exits 1.
 package main
@@ -116,7 +118,9 @@ const (
 	delegateToolID = "mcp__" + workeradapter.DelegateMCPServer + "__" + workeradapter.DelegateToolName
 	// delegatePrompt tells the model the tool exists and when to reach for
 	// it; the tool's own schema (mcp.go) covers how to call it. Only session
-	// pods carry it (an AgentProfile pool sets A2A_DELEGATE_TOOL=off). Its
+	// pods carry it (an AgentProfile pool sets A2A_DELEGATE_TOOL=off for a
+	// profile that does not delegate, and profileModeConfig gives a profile
+	// that delegates the tool with no prompt). Its
 	// last two sentences are for a session with the cluster view: its own
 	// reads pull it toward reading first, and an ask that also needs a change
 	// then splits into read delegations whose change never reaches platform
@@ -258,6 +262,20 @@ func run() int {
 		// The harness configFromEnv selected: its driver names it.
 		harness := cfg.Driver.Harness()
 		cfg = profileModeConfig(cfg)
+		// A dispatched task's delegated results, also as files the
+		// collectors read (#8359), on the scratch mount the worker empties
+		// after every task.
+		cfg.DelegationResultDir = envOrDefault(workeradapter.EnvDelegationResultDir, workeradapter.DefaultDelegationResultDir)
+		// The collector commands whose record a child returns verbatim: the
+		// image's allowlist, beside the collector scripts. One that is there
+		// but fails its check stops the worker, like a persona that fails
+		// its: a missing one is none.
+		verbatim, err := workeradapter.LoadImageVerbatimResults(envOrDefault(workeradapter.EnvVerbatimResultsFile, workeradapter.DefaultVerbatimResultsFile))
+		if err != nil {
+			log.Error("profile worker failed", "err", err)
+			return 1
+		}
+		cfg.VerbatimResults = verbatim
 		requireIntegrity, err := workeradapter.ParsePersonaIntegrity(os.Getenv(lib.EnvPersonaIntegrity))
 		if err != nil {
 			log.Error("profile worker failed", "err", err)
@@ -272,15 +290,16 @@ func run() int {
 			RequirePersonaIntegrity: requireIntegrity,
 			Harness:                 harness,
 			Workdir:                 workdir,
-			ConfigRoot:              envOrDefault(lib.EnvProfileConfigRoot, lib.ProfileConfigRoot),
 			// The broker's task-token file (#3889's proxy confinement).
 			TaskTokenFile: os.Getenv("CREDENTIAL_PROXY_TASK_TOKEN_FILE"),
 			// The persona's MCP servers through the broker's relay (#5495).
 			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
-			// The delegate tool, for a profile that delegates: none when
-			// profileModeConfig cleared the socket.
-			Delegate:   workeradapter.ProfileDelegate(selfPath(), cfg.DelegateSocket),
+			// The emptyDirs reset after each task.
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
+			// The warm pool of a profile with the mark: the worker ends
+			// after each task that reached its start, and the kubelet starts
+			// the container again.
+			RestartAfterTask: workeradapter.ProfileRestartAfterTask(os.Getenv),
 			// What a script-run task's credential is verified against
 			// (#5622): rendered into Job templates only.
 			TaskSigningKeys: os.Getenv("A2A_TASK_SIGNING_PUBLIC_KEYS"),
@@ -378,11 +397,9 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	// server a session's does (sessionDelegateMCP): the adapter adds it, with
 	// the turn's socket, targets and grant, on a turn the task lets delegate
 	// (delegateOffForTask), as for a session. sessionDelegateMCP returns nil
-	// for any other harness, whose delegate tool, if any, comes from its
-	// persona render (ProfileDelegate); claude-code can't reach here anyway,
-	// since selectHarness refuses it. So no profile gets two. The
-	// session's delegate prompt is worded for a conversation, so a profile
-	// turn gets none, as on Claude Code: the tool's own description carries it.
+	// for any other harness, which gets no delegate tool. The session's
+	// delegate prompt is worded for a conversation, so a profile turn gets
+	// none: the tool's own description carries it.
 	cfg.DelegateMCP, cfg.DelegateInstructions = nil, nil
 	if cfg.DelegateSocket != "" {
 		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
@@ -631,8 +648,10 @@ func sessionTurnCredentialFile(session string, getenv func(string) string) strin
 }
 
 // sessionActiveSkillFile places a session pod's active-skill file beside
-// TurnCredentialFile (the pod's tmpfs task-token mount, outside /scratch so
-// the model's Write tool cannot modify it). Empty when the pod has no
+// TurnCredentialFile (on the pod's tmpfs task-token mount, off /scratch to
+// avoid workspace clutter; tool children share the pod UID and inherit
+// CREDENTIAL_PROXY_ACTIVE_SKILL_FILE, so spoofing is possible and harmless
+// because attribution is metrics-only). Empty when the pod has no
 // TurnCredentialFile (no cluster view or profile worker).
 func sessionActiveSkillFile(turnCredentialFile string) string {
 	return workeradapter.ActiveSkillPathForTokenFile(turnCredentialFile)
@@ -821,7 +840,7 @@ func harnessEnv() []string {
 		}
 		env = append(env, kv)
 	}
-	return activeHarness.env(env, func(key string) bool { return os.Getenv(key) != "" })
+	return activeHarness.env(env)
 }
 
 // originSeq reads the submission's stream sequence from the pod env, and

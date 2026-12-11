@@ -42,6 +42,11 @@ const (
 	gchatChatFunction    = "kage.choice"
 	gchatChatParamReply  = "reply"
 	gchatChatParamChoice = "choice"
+	// gchatChatParamGateway marks a gateway-owned choice's button
+	// (chatmsg.Choice.Gateway, #8959): its click is the clicker's message
+	// alone, with nothing claimed or redrawn (gchat_clicks.go).
+	gchatChatParamGateway      = "gateway"
+	gchatChatParamGatewayValue = "1"
 	// gchatChatParamHome marks a home post's choice buttons. The click's
 	// binding does not read it; new cards keep carrying it so an older
 	// gateway still binds them.
@@ -105,6 +110,9 @@ type gchatChatLayout struct {
 // An error is a message the renderer will not send -- too large for Chat, or
 // empty -- and the caller posts the fallback instead.
 func renderGchatChat(m *chatmsg.Message) (gchatChatLayout, error) {
+	if _, err := chatmsg.GatewayOwned(m.Choices); err != nil {
+		return gchatChatLayout{}, err
+	}
 	var sections []string
 	add := func(s string) {
 		if strings.TrimSpace(s) != "" {
@@ -362,12 +370,16 @@ func gchatChatButtons(choices []chatmsg.Choice, links []chatmsg.Link) []map[stri
 			reply = c.Text
 		}
 		b := gchatChatButton(c.Text, c.Primary)
+		params := []map[string]any{
+			{"key": gchatChatParamReply, "value": reply},
+			{"key": gchatChatParamChoice, "value": strconv.Itoa(i)},
+		}
+		if c.Gateway {
+			params = append(params, map[string]any{"key": gchatChatParamGateway, "value": gchatChatParamGatewayValue})
+		}
 		b["onClick"] = map[string]any{"action": map[string]any{
-			"function": gchatChatFunction,
-			"parameters": []map[string]any{
-				{"key": gchatChatParamReply, "value": reply},
-				{"key": gchatChatParamChoice, "value": strconv.Itoa(i)},
-			},
+			"function":   gchatChatFunction,
+			"parameters": params,
 		}}
 		buttons = append(buttons, b)
 	}

@@ -1,7 +1,7 @@
 // Package persona is the harness-neutral persona format of an AgentProfile
 // (#3656): what an agent is told, which skills it has and which tools and MCP
 // servers it may reach, written once and rendered for each harness by an
-// adapter (claudecode, and Antigravity to follow). A persona is a directory:
+// adapter (coreagent; Antigravity to follow). A persona is a directory:
 //
 //	persona.yaml     the manifest (Manifest)
 //	instructions.md  the agent's instructions, AGENTS.md-compatible
@@ -91,6 +91,54 @@ type Manifest struct {
 	// Harness holds per-harness hints keyed by Harness. An adapter reads its
 	// own key and ignores the others.
 	Harness map[string]map[string]any `json:"harness,omitempty"`
+	// Answer is the shape the persona's final answer takes, which the profile
+	// worker enforces whatever the harness (#8767). Nil means no contract.
+	Answer *Answer `json:"answer,omitempty"`
+}
+
+// Answer is a persona's answer contract: how its final answer opens.
+type Answer struct {
+	// OpensWith are the lines an answer may open with. The profile worker
+	// refuses a final answer whose first non-empty line, trimmed and with
+	// AnswerOpeningMarks dropped from its start, starts with none of them
+	// (case-sensitive). It never trims an answer down to a matching line: a
+	// model's working can quote the same lines.
+	OpensWith []string `json:"opensWith"`
+}
+
+// AnswerOpeningMarks are markdown emphasis and quote marks, which a model
+// adds around an opening because a persona's instructions often show the
+// openings bold and quoted (**"Yes: …"**). The worker drops them from the
+// start of an answer's first line, and drops emphasis ('*', '_') anywhere in
+// the part it compares, so "**Yes**: …" reads as "Yes: …". An opening can't
+// hold emphasis or start with a quote mark.
+const AnswerOpeningMarks = "*_\"\u201c"
+
+// answerInvisibles are characters with no width that can lead a line and
+// that strings.TrimSpace keeps: a byte-order mark and the zero-width space,
+// joiners and non-joiner.
+const answerInvisibles = "\ufeff\u200b\u200c\u200d\u2060"
+
+// OpensAsDeclared reports whether answer's first non-empty line starts with
+// one of opensWith, case-sensitive, once the line is trimmed of space and
+// answerInvisibles, AnswerOpeningMarks are dropped from its start, and
+// emphasis is dropped from the rest. Lines split on "\n" only.
+func OpensAsDeclared(answer string, opensWith []string) bool {
+	for _, line := range strings.Split(answer, "\n") {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), answerInvisibles))
+		if line == "" {
+			continue
+		}
+		line = strings.TrimLeft(line, AnswerOpeningMarks)
+		line = strings.NewReplacer("*", "", "_", "").Replace(line)
+		for _, o := range opensWith {
+			if strings.HasPrefix(line, o) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 // Parameter is one value a task supplies.
@@ -151,7 +199,8 @@ type Relay struct {
 }
 
 // ReservedServer is the MCP server name the worker keeps for its own
-// per-task delegate server; a persona's mcp.yaml can't declare it.
+// per-turn delegate server; a persona's mcp.yaml can't declare it, so none of
+// its tools can pass for the worker's.
 const ReservedServer = "a2a"
 
 // MCPServer is one MCP server a harness starts for a turn, in harness-neutral
@@ -167,34 +216,15 @@ type MCPServer struct {
 	Tools   []string
 }
 
-// DelegateServer is the MCP server name the worker's own delegate tool is
-// rendered under (Target.Delegate): ReservedServer, so a persona that
-// declares a server by this name is refused, delegating or not, and none of
-// its tools can pass for the worker's.
-const DelegateServer = ReservedServer
-
-// Delegate is the worker's delegate tool, for a profile that delegates: a
-// stdio MCP server the worker itself answers, rendered under DelegateServer
-// with its one tool, Tool, on the allowlist. Command and Args start it and Env
-// is its environment. The zero Delegate renders none.
-type Delegate struct {
-	Command string
-	Args    []string
-	Env     map[string]string
-	Tool    string
-}
-
 // Target is what an adapter needs from the pod it renders for.
 type Target struct {
 	Relay Relay
-	// Delegate is the worker's delegate tool, when the profile delegates.
-	Delegate Delegate
 }
 
 // Output is one harness's rendering of a persona.
 type Output struct {
-	// Files go under the harness's per-task config directory. Every path is
-	// relative and stays inside it.
+	// Files are the rendering's files, relative to its root (for core-agent,
+	// the sealed persona tree). Every path stays inside it.
 	Files []File
 	// Args are the flags the worker adds to the harness argv.
 	Args []string
@@ -205,6 +235,10 @@ type Output struct {
 	Disallowed []string
 	// Model is the manifest's model hint, for the worker to honour or not.
 	Model string
+	// AnswerOpensWith is the manifest's answer contract (Answer.OpensWith),
+	// for the worker to enforce, or nil. It is the same for every harness,
+	// so the worker sets it after rendering; an adapter leaves it alone.
+	AnswerOpensWith []string
 	// MCPServers are the MCP servers a harness that takes them in-process
 	// starts, for an adapter that renders them so rather than as Args or
 	// Files.

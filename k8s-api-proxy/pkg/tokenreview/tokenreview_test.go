@@ -613,6 +613,7 @@ func TestReloadableAudienceCallersConfig(t *testing.T) {
 		"a padded key":                {" profile-audience": &CallerList{}},
 		"an empty key":                {"": &CallerList{}},
 		"a nil set":                   {"profile-audience": nil},
+		"a typed-nil set":             {"profile-audience": (*CallerList)(nil)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := base()
@@ -628,6 +629,10 @@ func TestCallerList(t *testing.T) {
 	var zero CallerList
 	if zero.Has("anyone") || zero.List() != nil {
 		t.Error("the zero CallerList admits someone")
+	}
+	var none *CallerList
+	if none.Has("anyone") || none.List() != nil {
+		t.Error("a nil *CallerList admits someone")
 	}
 	l := NewCallerList(" b ", "", "a", "b")
 	if got := l.List(); !slices.Equal(got, []string{"a", "b"}) {

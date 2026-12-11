@@ -28,6 +28,10 @@
 # And templates/agentschedule-builtin-admission-policy.yaml: only the operator may
 # make or unmake a built-in AgentSchedule (its origin: builtin label and controller
 # reference) or change a built-in's spec (spec.suspend excepted).
+# And templates/operator-rbac-admission-policy.yaml: the operator's own RBAC writes
+# are held to the names and labels it renders, bindings to its own roles.
+# And templates/teambinding-admission-policy.yaml: only a principal that
+# teamBindingPrincipals names may create or change a TeamBinding.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -35,6 +39,19 @@
 # nothing the operator creates.
 admissionPolicy:
   enabled: true
+  # The user names that may create or change a TeamBinding, as the API server
+  # sees them (`kubectl auth whoami` prints yours): on GKE the email of a
+  # Google account or of a Google service account, or
+  # system:serviceaccount:<namespace>:<name> for a ServiceAccount. A name must
+  # match exactly, letter case included. The list is empty by default, and an
+  # empty list refuses each create and each change of a TeamBinding. The chart
+  # adds no name itself: the principal that applies the chart and the operator
+  # are refused unless the list names them. An identity that can act as a
+  # named principal (the impersonate verb, a token of a named ServiceAccount)
+  # writes under that name. A delete is not held, but a delete with foreground
+  # or orphan propagation finishes only when a named principal removes the
+  # finalizer. templates/teambinding-admission-policy.yaml has the details.
+  teamBindingPrincipals: []
 
 # Preflight ResourceQuota validation at chart render time (#749).
 # When enabled and running against a live cluster (`helm install` or `helm upgrade`),
@@ -188,6 +205,15 @@ operator:
   # dispatcher's identity and config fit, leaves newer ones unbound, and says
   # so in the PlatformAgent's DispatcherCeiling condition.
   profileDispatcher:
+    enabled: true
+  # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
+  # runs, submitting them to the A2A gateway as unattended tasks, and renders
+  # the built-in schedules (today only the compliance-audit canary, where
+  # profiles.fleetAudit is enabled). false sets
+  # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
+  # stored and nothing fires, and the operator holds no trigger grant on the
+  # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
+  agentSchedules:
     enabled: true
   # Whether a chat `stop`, or Slack's Stop button, also stops the kanban cards
   # the conversation filed. true sets A2A_CARD_STOP=true on the controller
@@ -1051,16 +1077,40 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
     natsBox:
       repository: docker.io/natsio/nats-box
-      tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
+      tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
     configReloader:
       repository: docker.io/natsio/nats-server-config-reloader
       tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
     prometheusExporter:
       repository: docker.io/natsio/prometheus-nats-exporter
       tag: "0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255"
+  # The NATS server versions a bus upgrade steps through on its way to
+  # images.nats, passed to the operator as A2A_NATS_HOP_IMAGES: comma-separated
+  # version=image pairs, each image rendered like images.nats (under
+  # global.thirdPartyImageRegistry as <prefix>/<name>:<tag>, the digest dropped).
+  # name is the images.json entry, which is what `make mirror-images` names the
+  # copy. Same pins as images.json and templates/_helpers.tpl's
+  # kube-agents.a2aBusHopImageDefaults; hack/check-image-inventory.sh holds the
+  # three in step. An unset or empty list takes the template's pins. The
+  # operator walks the bus through them, in order, to images.nats (#8031); a
+  # list that leaves out or adds a version, or whose tag says another, isn't
+  # used, and the operator's own hops are.
+  hopImages:
+    - version: "2.11.17"
+      name: nats-hop-2-11-17
+      repository: docker.io/library/nats
+      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+    - version: "2.12.15"
+      name: nats-hop-2-12-15
+      repository: docker.io/library/nats
+      tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+    - version: "2.14.10"
+      name: nats-hop-2-14-10
+      repository: docker.io/library/nats
+      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 
 # The shell sandbox StatefulSet the operator renders beside every agent pod.
 # Same shape as fluentBit above and for the same reason: the chart never renders
@@ -1168,8 +1218,7 @@ platformAgent:
   # entry that is not a namespace name (a lowercase RFC 1123 label) fails the
   # render too.
   # kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted records an
-  # install onto a cluster that enforces no NetworkPolicy; the operator then runs
-  # no A2A console, which requires NetworkPolicy enforcement.
+  # install onto a cluster that enforces no NetworkPolicy.
   annotations: {}
   # GKE managed-Prometheus PodMonitorings for the agent's pods: the gateway,
   # where the k8s-event-watcher serves its metrics on the agent-api-auth
@@ -1456,6 +1505,15 @@ platformAgent:
       # sessionIdleMinutes. A value above sessionIdleMinutes has no effect
       # beyond it.
       # dmSessionIdleMinutes: 5
+      # runClaims turns on the gateway's run claims and session turn
+      # credentials (spec.harness.tuning.runClaims; default off). The operator
+      # renders it only when the gateway and broker images are the ones it
+      # derives from its own image (OPERATOR_IMAGE, which must match the image
+      # the operator runs), or the PlatformAgent carries the
+      # kubeagents.x-k8s.io/run-claims-images-verified annotation naming them;
+      # the RunClaims condition says which. Set it after an upgrade has
+      # finished rolling out, and use pinned image tags.
+      # runClaims: true
       # sessionResources are the session pods' CPU and memory requests and
       # limits; only cpu and memory are read. Each key you set to a positive
       # value replaces its default (requests 150m / 320Mi, limits 2 / 2Gi) and
@@ -1833,18 +1891,29 @@ platformAgent:
     enabled: true
     # Needs kubectl AND a shell: the `|| true` that keeps a wait timeout from
     # failing the hook (and with it the whole uninstall) needs `sh -c`, which
-    # rules out the distroless registry.k8s.io/kubectl. One pin serves the whole
-    # kubeVersion range rather than tracking the server, because the hook only
+    # rules out the distroless registry.k8s.io/kubectl and the operator image.
+    #
+    # Both keys empty, the default, runs the hook on the a2a-worker image the
+    # operator resolves for session pods, which has kubectl and a shell. In the
+    # common case that is the operator image with the trailing name swapped:
+    # under global.imageRegistry, or beside operator.image.repository, at
+    # operator.image.tag, else Chart.appVersion. A2A_WORKER_IMAGE,
+    # OPERATOR_IMAGE or PLATFORM_AGENT_IMAGE in operator.extraEnv change it as
+    # they change the operator's answer (docs/helpers.md,
+    # kube-agents.cleanupHookImage, has the order). The hook's kubectl is then
+    # the one the release ships, and a mirrored install already holds the image.
+    # One kubectl serves the whole kubeVersion range, because the hook only
     # deletes a CRD-backed object and waits on it — never the built-in API
     # surface kubectl's +/-1 skew policy governs.
     #
-    # Third-party, so it follows global.thirdPartyImageRegistry: an uninstall
-    # on an air-gapped cluster otherwise fails to pull the very hook that keeps
-    # the namespace from hanging in Terminating. The pin is mirrored from
-    # images.json like every other third-party image.
+    # Set repository and tag, both, to run the hook on another image with
+    # kubectl and /bin/sh. It is then a third-party image: it follows
+    # global.thirdPartyImageRegistry, not global.imageRegistry, and a mirrored
+    # install has to copy it to <prefix>/<trailing name>:<tag> itself. One key
+    # without the other fails the render.
     image:
-      repository: docker.io/alpine/k8s
-      tag: "1.36.7"
+      repository: ""
+      tag: ""
     # How long to wait for AgentProfile finalizers to clear before deleting
     # the PlatformAgent CR.
     agentProfileTimeout: 30s
@@ -2178,7 +2247,7 @@ platformAgent:
     # repositories:
     #   - forge: github
     #     repository: infra       # URL, scp remote, namespace/path, or bare name
-    #     role: gitops            # gitops (at most one), managed, or context
+    #     role: gitops            # gitops (at most one), managed, context or project
     #     baseBranch: release     # optional; see below
     #   - forge: github
     #     repository: my-org/app
@@ -2195,6 +2264,8 @@ platformAgent:
     #   managed  Any number. Read-write, with the same access as the gitops
     #            repository.
     #   context  Any number. Read-only: the agent never writes to it.
+    #   project  Any number. Project records, read only by the profile
+    #            spec.projectPlanner names; never written.
     # With more than one writable repository (gitops or managed), a pull
     # request that a person asks for outside the fleet audit has no default
     # repository: the agent uses the one that the request or the resource
@@ -2206,7 +2277,7 @@ platformAgent:
     # out. Unset means the repository's own default branch. Write the branch
     # name, or refs/heads/ and the name: a value starting with heads/, or
     # with refs/heads/ followed by refs/heads/ or heads/, is refused, since
-    # the broker would read it as another branch. A context
+    # the broker would read it as another branch. A context or project
     # repository may not set it: it is never written, and its branch pin is
     # the ref in the gitops-state ConfigMap. The `github` alias below has no
     # place for it, so a values file that sets one renders the lists. Needs
@@ -2321,6 +2392,41 @@ platformAgent:
       # certificate and register that address as the bot's messaging endpoint.
       inbound:
         enabled: false
+        # How Microsoft hands the bot's activities to the receiver: "https"
+        # posts each one to the address you publish for the Service above;
+        # "socket" has the receiver open connections outward to Microsoft, so
+        # no address is published and the operator renders no Service and no
+        # ingress rule for port 8100. Socket mode is a preview at Microsoft.
+        # Switch the bot's own delivery method at Microsoft to match: while
+        # the two differ, no Teams message reaches the agent. Empty names
+        # neither, which the operator reads as "https". Read only while
+        # enabled is true.
+        delivery: ""
+    # Read-only queries on the install's Cloud Billing export, run by the
+    # credential broker from its own catalogue; the agent writes no SQL. Empty
+    # (the default) relays nothing to BigQuery. Set every key below to turn it
+    # on; the broker's Google service account also needs the two custom roles
+    # the install's Terraform creates from the same input. A table named
+    # without viewSources is the raw export, which holds every project on the
+    # billing account, and needs acknowledgeWholeAccount: true; naming views
+    # over the export is the recommended setup.
+    billingExport: {}
+    # billingExport:
+    #   jobProject: finops-queries          # the project the query jobs run in and are billed to
+    #   location: EU                        # the BigQuery location of the tables
+    #   standardTable:
+    #     table: finops-views.agent.billing_standard
+    #     viewSources:
+    #       - finops-prod.billing.gcp_billing_export_v1_0123AB_456CDE_789F01
+    #     partitionColumn: export_partition_time
+    #   detailedTable:                      # optional; the GKE queries need it
+    #     table: finops-views.agent.billing_detailed
+    #     viewSources:
+    #       - finops-prod.billing.gcp_billing_export_resource_v1_0123AB_456CDE_789F01
+    #     partitionColumn: export_partition_time
+    #   maxBytesBilledPerQuery: 10Gi        # the most one query may be billed for
+    #   maxBytesBilledPerDay: 200Gi         # the most the broker's queries may be billed for in a UTC day
+    #   acknowledgeWholeAccount: false      # true is required when a table has no viewSources
 
 # AgentPlugins deployed into the cluster.
 plugins:
@@ -2402,6 +2508,41 @@ webConsole:
   releaseCheck:
     enabled: true
     repo: gke-labs/kube-agents
+  # Reaching the console through an internal ingress gateway the install runs,
+  # as well as through kubectl port-forward. Unset (the default) the console is
+  # port-forward only. The console has no login of its own: with this set, the
+  # ingress gateway is the access control, and it must authenticate every
+  # request. The block must be whole:
+  #
+  # gateway:
+  #   # The exact names the console answers through the ingress gateway, served
+  #   # on port 443: lowercase, no port, no wildcard, no IP address. At most 4.
+  #   hosts:
+  #     - console.agents.internal.example
+  #   # The namespaces the ingress gateway's pods run in. At most 4. Only pods
+  #   # there that carry the label kubeagents.x-k8s.io/console-ingress: "true"
+  #   # may connect; add it to the ingress gateway's pod template.
+  #   ingressFrom:
+  #     - namespace: istio-ingress
+  #   # States that the ingress gateway signs every person in. Required.
+  #   gatewayAuthenticates: true
+  #   # Optional. The console checks the ingress gateway's signed login token
+  #   # on each request to a listed host itself, and refuses a request without
+  #   # a valid one. The ingress gateway must pass the token on in the named
+  #   # header. Set exactly one of jwksUri (the console fetches the issuer's
+  #   # keys) and jwks (the issuer's key set document, written in as one JSON
+  #   # string: jwks: '{"keys":[...]}'). Where the
+  #   # issuer is a general login system, set requiredClaims to what marks the
+  #   # install's own people: each named claim must equal one listed value.
+  #   identityToken:
+  #     header: Authorization
+  #     issuer: https://login.example.com
+  #     audiences:
+  #       - kube-agents-console
+  #     jwksUri: https://login.example.com/.well-known/jwks.json
+  #     requiredClaims:
+  #       hd:
+  #         - example.com
   image:
     repository: ghcr.io/gke-labs/kube-agents/web-console
     tag: "" # defaults to platformAgent.deployment.image.tag, then Chart.appVersion
@@ -2518,7 +2659,11 @@ profiles:
     # Tier is authority, so it lives here and never in the persona. The cluster
     # agent is read-only on its cluster; unattended runs it as a Job per task,
     # and so does a task that asks for a change, whose pull request the broker
-    # admits only under that task's permit.
+    # admits only under that task's permit. With profiles.fleetAudit on, keep
+    # read and add unattended: a scheduled audit's delegate tool offers only
+    # profiles that list unattended, and its children run at read. Without
+    # both, the audit has nobody to hand its clusters to and stores no report
+    # (the install notes warn of this).
     allowedTiers:
       - read
     lifecycle:
@@ -2539,7 +2684,8 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary built-in (a shadow run) on it.
+  # operator runs the compliance-audit-canary and fleet-consistency-drift-canary
+  # built-ins (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-
@@ -2579,6 +2725,134 @@ profiles:
       limits:
         cpu: "1"
         memory: 2Gi
+  # The helpers profile (#5622): runs the install's deterministic helper
+  # scripts as script-run tasks, each one script from the profile's allowlist,
+  # with no model turn (`agents/helpers/persona` grants no tools). It ships
+  # with an empty allowlist, so it runs nothing yet. It always sets
+  # scriptsOnly (not a value), so the gateway refuses a prompt task on it.
+  # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
+  # helm upgrade doesn't. Off until the first helper schedule runs on it.
+  helpers:
+    enabled: false
+    description: >-
+      Deterministic helper-script runner: each task runs one script from the
+      profile's allowlist, with no model turn.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-helpers
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 1
+    # Helper schedules run at unattended, as a Job per task. No read tier: a
+    # read tier on the card would make the profile a delegate target of chat
+    # sessions, and it has nothing to answer them with.
+    allowedTiers:
+      - unattended
+    # The task deadline is the longest helper script's: each script's own
+    # spec.scripts[].timeoutSeconds bounds its run below this, and may not
+    # exceed it (leeway-watch, the longest, needs 3000 s).
+    lifecycle:
+      activeDeadlineSeconds: 3000
+      ttlSecondsAfterFinished: 600
+    concurrency: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  # The helpers-cluster profile (#5622): the cluster-target sibling of
+  # helpers, for helper scripts that read one target cluster: meant for a
+  # helper that reads every cluster in scope, as one task per cluster, each
+  # confined to the cluster it names (project, cluster and location, all
+  # required). Nothing sends it those tasks yet.
+  # Its tiers are read and unattended and it is always scriptsOnly, none a
+  # value: the gateway refuses a prompt task on it, and no chat session sees
+  # it as a delegate target. Unattended is what lets a scheduled run hand it
+  # a child, and the AgentProfile CRD refuses unattended on it without
+  # scriptsOnly. It can't run anything yet: it ships with an empty
+  # allowlist. At read the dispatcher runs only a script child, in Job mode,
+  # on a cluster target (#8282), and nothing sends this profile one yet.
+  # Tool images mounted on this profile alone (leeway, #5622) assume every
+  # task here is a helper script run; revisit that before it takes any other
+  # task. Off until the first helper runs on it.
+  helpersCluster:
+    enabled: false
+    description: >-
+      Deterministic helper-script runner for one target cluster: each task runs
+      one script from the profile's allowlist against the cluster it names, with
+      no model turn.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-helpers-cluster
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 1
+    # One cluster's read is short; the helper that fans out bounds its own run.
+    lifecycle:
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 600
+    # Tasks for different clusters run side by side.
+    concurrency: 4
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  # Project planner (`agents/project-planner/persona`): answers questions about
+  # the install's own history (is anyone already on this, what happened last
+  # time, who owns it) from the managed repositories' issues and pull requests
+  # and the reviewed records in the GitOps repository. Reads no cluster and
+  # never writes. The AgentProfile is named `project-planner`.
+  projectPlanner:
+    enabled: false
+    description: >-
+      Answers questions about the install's own history, read-only: is anyone
+      already working on this, what happened last time, who owns it, what did
+      we decide. Reads the managed repositories' issues and pull requests and
+      the reviewed decision and lesson records, cites every finding, and never
+      reads a cluster or writes.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-project-planner
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 90
+    # A person's question runs at read. The read tier also makes the profile a
+    # delegate target of every chat session.
+    allowedTiers:
+      - read
+    # Its read tasks, naming no cluster, get a credential for the
+    # version-control read verbs alone (spec.repositoryReads): who am I,
+    # clone, issue and pull request list and view, branch view. Never a
+    # write. False, the persona can read nothing and says so.
+    repositoryReads: true
+    lifecycle:
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 600
+    concurrency: 1
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 2Gi
   # Profiles of your own, one AgentProfile per entry. name is the profile's
   # name, its address on the bus. An entry sets what the cluster profile above
   # lets you set, plus parameters; only name, description and persona.image
@@ -2589,8 +2863,8 @@ profiles:
   # the design has the worker refuse a task when the profile's list and the
   # persona's differ, and nothing checks a custom profile's list for you.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, platform or session. Off unless
-  # platformAgent.enabled, like the built-ins.
+  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, platform
+  # or session. Off unless platformAgent.enabled, like the built-ins.
   #
   #   custom:
   #     - name: finops

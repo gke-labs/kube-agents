@@ -70,6 +70,12 @@ type AuthorityAudience struct {
 type AuthorityVia struct {
 	TaskID  string `json:"taskId"`
 	Session string `json:"session"`
+	// WaitCards is set on a session's single child on platform (#8909): the
+	// executor holds its turn while the kanban cards it files run and ends it
+	// with their answer, as it does a console turn, so the session's wake
+	// carries the cards' answer. Additive: an executor that does not read it
+	// ends the child at its acknowledgement, as before.
+	WaitCards bool `json:"waitCards,omitempty"`
 	// ProfileChain and Scope are set on a child whose parent is an
 	// AgentProfile task (#5686): the parent's carried chain (the waiting
 	// profile tasks above the parent, nearest last) and the parent's own
@@ -118,7 +124,15 @@ type Authority struct {
 	// it was handed carried, and Attribution leaves it out, so no later task
 	// inherits it. Nil, rendered as no key at all, names none.
 	RunClaims *AuthorityRunClaims `json:"runClaims,omitempty"`
-	Grants    json.RawMessage     `json:"grants"`
+	// ChildScript is the child script a script child's submission claims
+	// (#8282), which the dispatcher reads back
+	// (capability.ChildScriptFromAuthority) and the verifier holds equal to
+	// the grant's. Only startTaskWith sets it, from the task's route, the one
+	// value mintTaskCapability mints into the grant; it overwrites whatever
+	// the block it was handed carried, and Attribution leaves it out, so no
+	// later task, a script child's own child among them, inherits it.
+	ChildScript string          `json:"childScript,omitempty"`
+	Grants      json.RawMessage `json:"grants"`
 }
 
 // AuthorityRunClaims is the authority block's runClaims object: the claims

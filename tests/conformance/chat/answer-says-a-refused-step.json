@@ -1,0 +1,18 @@
+{
+  "name": "answer-says-a-refused-step",
+  "source": "agents/platform/scripts/test_chat_message.py::NextStepTest.test_a_step_the_scrub_redacted_is_said_in_words_not_shown_as_its_line",
+  "notes": "An answer whose last line declares a step no button can carry, here one the scrub redacted ([next: rotate [redacted]]), offers no choice; the line is not shown, and the step closes the detail in words as Next step: <label>.",
+  "input": {
+    "markdown": "**The payments-db key leaked into the job log.** Anyone with log access could read it until the log rotates at 18:00.\n\n[next: rotate [redacted]]"
+  },
+  "expected": [
+    {
+      "carrier": "result",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "The payments-db key leaked into the job log.",
+        "detail": "Anyone with log access could read it until the log rotates at 18:00.\n\nNext step: rotate [redacted]"
+      }
+    }
+  ]
+}

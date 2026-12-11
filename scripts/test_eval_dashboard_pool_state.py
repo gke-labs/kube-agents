@@ -219,6 +219,8 @@ class OneProject(ScanHarness):
         # gkehub grant; only the reconcile reads them, so a leased run passes.
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_CONFIG_MANAGEMENT_API))
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_FLEET_RECONCILER_GKEHUB))
+        # The surge-quota fixture's quota preference, the same way.
+        self.assertTrue(pool_state.passes_leases(verifier.FINDING_CLOUD_QUOTAS_API))
         candidates = (
             (
                 FINDING,
@@ -231,6 +233,9 @@ class OneProject(ScanHarness):
             + tuple(verifier.FORGE_FINDINGS)
             + tuple(verifier.GEMINI_KEY_FINDINGS)
             + (verifier.FINDING_CONFIG_MANAGEMENT_API, verifier.FINDING_FLEET_RECONCILER_GKEHUB)
+            + (verifier.FINDING_CLOUD_QUOTAS_API,)
+            + tuple(verifier.FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in verifier.FLEET_RECONCILER_BACKFILL_ROLES)
+            + ("iam/fleet-reconciler/missing/roles/container.admin",)
         )
         self.assertEqual(frozenset(f for f in candidates if pool_state.passes_leases(f)), verifier.LEASE_SILENT_FINDINGS)
 

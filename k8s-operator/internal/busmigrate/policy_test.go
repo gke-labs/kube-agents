@@ -18,6 +18,7 @@ var provisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "KV_people", "DISPATCH_STOPS",
+	"KV_SCHEDULED_REPORTS", "KV_SCHEDULE_THREADS",
 }
 
 func policyOf(cfg nats.StreamConfig) StreamPolicy {
@@ -34,7 +35,7 @@ func TestTheFreshInstallReferenceCoversEveryProvisionedStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(f.Provenance, "natscli v0.1.5") || !strings.Contains(f.Provenance, "v2.10.29") {
+	if !strings.Contains(f.Provenance, "natscli 0.5.1") || !strings.Contains(f.Provenance, "v2.14.10") {
 		t.Errorf("provenance %q does not name the CLI and server versions", f.Provenance)
 	}
 	for _, n := range provisionedStreams {
@@ -119,6 +120,81 @@ func TestDriftOutsideThePolicyIsNamed(t *testing.T) {
 	}
 	if d := f.OutsidePolicyDrift(nats.StreamConfig{Name: "UNKNOWN"}); len(d) != 1 || !strings.Contains(d[0], "no fresh-install reference") {
 		t.Errorf("unknown stream drift %v", d)
+	}
+}
+
+// From 2.11 the server stamps its own version keys (_nats.ver, _nats.level,
+// _nats.req.level) into every stream config it returns. They are the server's,
+// not drift: a migration on 2.11 or later must not warn about each stream.
+// A metadata key anyone else set is still drift.
+func TestServerVersionMetadataIsNotDrift(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.Streams["TASKS"]
+	cfg.Metadata = map[string]string{"_nats.ver": "2.11.17", "_nats.level": "1", "_nats.req.level": "0"}
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 0 {
+		t.Errorf("server version metadata reported as drift: %v", d)
+	}
+	cfg.Metadata["owner"] = "someone"
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 1 || !strings.Contains(d[0], "owner") || strings.Contains(d[0], "_nats") {
+		t.Errorf("drift %v, want only the owner key named", d)
+	}
+}
+
+// From 2.11 the server leaves an empty placement out of a stream config it
+// returns, and the fresh-install reference, read back from 2.14, holds none.
+// A bucket natscli v0.1.5 created on 2.10 reads back {"cluster": ""}. An
+// empty placement is the default either way, not drift. Each stream is
+// compared in the spelling the reference does not hold.
+func TestAnEmptyPlacementIsNotDrift(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, cfg := range f.Streams {
+		if cfg.Placement == nil {
+			cfg.Placement = &nats.Placement{}
+		} else {
+			cfg.Placement = nil
+		}
+		if d := f.OutsidePolicyDrift(cfg); len(d) != 0 {
+			t.Errorf("%s with the other spelling of an empty placement reported as drift: %v", name, d)
+		}
+	}
+	cfg := f.Streams["TASKS"]
+	cfg.Placement = &nats.Placement{Cluster: "elsewhere"}
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 1 || !strings.Contains(d[0], "placement") {
+		t.Errorf("a real placement: drift %v, want it named", d)
+	}
+}
+
+// On 2.11 the first update of a stream created on 2.10 stamps the server's own
+// _nats.req.level into its metadata, so the config read back after a subject
+// append differs from the one before in that key alone. That is the server's
+// mark, not a change outside the subjects; any other metadata key is.
+func TestSubjectAppendIgnoresTheServersOwnMetadata(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := f.Streams["TOPICS-STATE"]
+	p := policyOf(full)
+	p.MaxConsumers = full.MaxConsumers
+	const skewSubject = "a2a.topics.agent.platform.topology-skew"
+	before := full
+	before.Metadata = nil
+	before.Subjects = slices.DeleteFunc(slices.Clone(full.Subjects), func(s string) bool { return s == skewSubject })
+	after := before
+	after.Subjects = append(slices.Clone(before.Subjects), skewSubject)
+	after.Metadata = map[string]string{"_nats.req.level": "0", "_nats.ver": "2.11.17", "_nats.level": "1"}
+	if err := p.CheckSubjectAppend(before, after); err != nil {
+		t.Errorf("CheckSubjectAppend with only the server's own metadata added: %v", err)
+	}
+	after.Metadata = map[string]string{"_nats.req.level": "0", "owner": "someone"}
+	if err := p.CheckSubjectAppend(before, after); err == nil || !errors.Is(err, ErrSubjectAppendRefused) {
+		t.Errorf("CheckSubjectAppend with another metadata key added: %v, want refused", err)
 	}
 }
 

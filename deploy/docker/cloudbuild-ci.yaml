@@ -141,8 +141,9 @@ steps:
   # context is the repository root rather than deploy/sandbox because it ships
   # the same credential-proxy client and PATH script the agent image does (the
   # root Makefile's docker-build-sandbox says why copying them would let the
-  # two drift). No cache ref: the base is a python image and the build is
-  # short enough that a cold one costs less than maintaining the ref.
+  # two drift). No cache ref: the base is a python image, the one Go build is
+  # yq's, and the build is short enough that a cold one costs less than
+  # maintaining the ref.
   - id: sandbox
     name: "gcr.io/cloud-builders/docker"
     waitFor: ["-"]
@@ -158,6 +159,8 @@ steps:
       - "deploy/sandbox/Dockerfile"
       - "--build-arg"
       - "PYTHON_IMAGE=$_DOCKER_HUB_MIRROR/library/python"
+      - "--build-arg"
+      - "GOLANG_IMAGE=$_DOCKER_HUB_MIRROR/library/golang"
       - "."
 
   # k8s-operator/Dockerfile shares no stage with the agent images, so it starts
@@ -202,8 +205,10 @@ steps:
       - "."
 
   # The two AgentPlugin images the presubmit deploys so the Pub/Sub platform
-  # adapter and the stockout investigator run from this tree: a Debian layer
-  # carrying the plugin's files each, seconds to build. Empty URIs make the
+  # adapter and the stockout investigator run from this tree: the Debian base,
+  # its packages upgraded, carrying the plugin's files each, seconds to build
+  # (no --cache-from here or on the a2a step: the upgrade has to run in every
+  # build, tests/test_persona_plugin_upgrade_not_cached.py). Empty URIs make the
   # step a no-op, the a2a convention below; hack/ci-deploy.sh sets both on the
   # pull-request path and none on the release-candidate path, which installs
   # the candidate's published plugin images instead.
@@ -229,7 +234,7 @@ steps:
         done
 
   # The A2A stack's seven first-party images (a2a/Dockerfile.gateway,
-  # .authcallout, .worker, .verifier, .console, .dispatcher, .teams-inbound), built only when hack/ci-deploy.sh
+  # .authcallout, .worker, .verifier, .tools, .dispatcher, .teams-inbound), built only when hack/ci-deploy.sh
   # passes their URIs. With the substitutions at their
   # empty defaults the step prints one line and exits, and the `images:` list
   # below stays the four it was: that list cannot be conditional and an empty
@@ -238,14 +243,16 @@ steps:
   # overrides; without them the operator would derive the same references
   # from its own image, which is this build's, so the overrides keep the
   # deploy's inputs explicit rather than change them. Context is the a2a/ module root for the
-  # gateway, the callout, the verifier, the console and the dispatcher, and the repository root for the worker,
+  # gateway, the callout, the verifier, the tools and the dispatcher, and the repository root for the worker,
   # which copies the credential broker's shim client from agents/platform/scripts - each
-  # Dockerfile's header says which. One step rather than six: they share the Go
+  # Dockerfile's header says which. One step rather than one each: they share the Go
   # module download layer, which the daemon serves to the ones after the first.
-  # The cluster, tse and fleet-audit AgentProfiles' personas
-  # (a2a/Dockerfile.persona-cluster, -tse and -fleet-audit, contexts
+  # The cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner
+  # AgentProfiles' personas (a2a/Dockerfile.persona-cluster, -tse, -fleet-audit,
+  # -helpers, -helpers-cluster and -project-planner, contexts
   # agents/<name>/persona, as docker-publish-ghcr.yml builds them) ride along:
-  # Debian images with one COPY each, so they add seconds, not minutes.
+  # Debian images with a package upgrade and one COPY each, and the upgrade is
+  # one layer for all of them, so they add seconds, not minutes.
   # Nothing here depends on the platform image, so the step starts at once,
   # like sandbox and operator.
   #
@@ -271,7 +278,6 @@ steps:
         build_and_push() { # <Dockerfile suffix> <image URI> <build context> [extra docker build args...]
           docker build --platform linux/amd64 -t "$$2" -f "a2a/Dockerfile.$$1" \
             --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
-            --build-arg NODE_IMAGE="$_DOCKER_HUB_MIRROR/library/node" \
             --build-arg DEBIAN_IMAGE="$_DOCKER_HUB_MIRROR/library/debian" \
             "$${@:4}" \
             "$$3"
@@ -281,16 +287,24 @@ steps:
         build_and_push authcallout "$_A2A_CALLOUT_URI" a2a
         build_and_push worker "$_A2A_WORKER_URI" . --build-arg KUBE_AGENTS_VERSION="$_KUBE_AGENTS_VERSION"
         build_and_push verifier "$_A2A_VERIFIER_URI" a2a
-        build_and_push console "$_A2A_CONSOLE_URI" a2a
+        # The MCP server's and the curator's binaries.
+        build_and_push tools "$_A2A_TOOLS_URI" a2a
         build_and_push dispatcher "$_A2A_DISPATCHER_URI" a2a
-        # The Teams inbound receiver (#1034), the same shape as the console.
+        # The Teams inbound receiver (#1034), the same shape as the tools image.
         build_and_push teams-inbound "$_A2A_TEAMS_INBOUND_URI" a2a
-        # The cluster profile's persona: Debian and the persona directory.
+        # The cluster profile's persona: Debian, its packages upgraded, and the
+        # persona directory.
         build_and_push persona-cluster "$_PERSONA_CLUSTER_URI" agents/cluster/persona
         # The tse profile's persona, the same shape (#3842).
         build_and_push persona-tse "$_PERSONA_TSE_URI" agents/tse/persona
         # The fleet-audit profile's persona, the same shape (#5623).
         build_and_push persona-fleet-audit "$_PERSONA_FLEET_AUDIT_URI" agents/fleet-audit/persona
+        # The helpers profile's persona, the same shape (#5622).
+        build_and_push persona-helpers "$_PERSONA_HELPERS_URI" agents/helpers/persona
+        # The helpers-cluster profile's persona, the same shape (#5622).
+        build_and_push persona-helpers-cluster "$_PERSONA_HELPERS_CLUSTER_URI" agents/helpers-cluster/persona
+        # The project planner profile's persona, the same shape (#8279).
+        build_and_push persona-project-planner "$_PERSONA_PROJECT_PLANNER_URI" agents/project-planner/persona
 
   # The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge), under the same
   # flag and the same no-op rule. It is the bridge binary on the distroless
@@ -355,6 +369,9 @@ steps:
   # inside itself for the reason the a2a step gives. Stdlib Python on a slim
   # base, from the repository root because it carries the install's scrubbers
   # from agents/ and their shell reader from bench/; nothing here waits for it.
+  # _REPLAY_SHADOW_PROXY_CONTEXT is that root: `.` unless
+  # EVAL_REPLAY_PROXY_FROM_BASE=true, when hack/ci-deploy.sh points it at the
+  # pull request's base files it extracted into the upload.
   - id: replay-shadow-proxy
     name: "gcr.io/cloud-builders/docker"
     entrypoint: "bash"
@@ -369,6 +386,7 @@ steps:
           echo "replay-shadow-proxy: not requested (EVAL_REPLAY_SHADOW unset); skipping"
           exit 0
         fi
+        cd "$_REPLAY_SHADOW_PROXY_CONTEXT"
         docker build --platform linux/amd64 -t "$_REPLAY_SHADOW_PROXY_URI" -f hack/replay-proxy/Dockerfile \
           --build-arg PYTHON_IMAGE="$_DOCKER_HUB_MIRROR/library/python" .
         docker push "$_REPLAY_SHADOW_PROXY_URI"
@@ -432,13 +450,19 @@ substitutions:
   _WEB_CONSOLE_URI: ""
   _A2A_WORKER_URI: ""
   _A2A_VERIFIER_URI: ""
-  _A2A_CONSOLE_URI: ""
+  _A2A_TOOLS_URI: ""
   _A2A_TEAMS_INBOUND_URI: ""
   _A2A_BRIDGE_URI: ""
   _A2A_DISPATCHER_URI: ""
   _PERSONA_CLUSTER_URI: ""
   _PERSONA_TSE_URI: ""
   _PERSONA_FLEET_AUDIT_URI: ""
+  _PERSONA_HELPERS_URI: ""
+  _PERSONA_HELPERS_CLUSTER_URI: ""
+  _PERSONA_PROJECT_PLANNER_URI: ""
   # Empty means the replay-shadow-proxy step is a no-op; hack/ci-deploy.sh sets
   # it under EVAL_REPLAY_SHADOW=true.
   _REPLAY_SHADOW_PROXY_URI: ""
+  # The directory it builds from; ci-deploy.sh sets it only under
+  # EVAL_REPLAY_PROXY_FROM_BASE=true.
+  _REPLAY_SHADOW_PROXY_CONTEXT: "."

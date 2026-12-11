@@ -94,8 +94,8 @@ const (
 	// every profile. A profile's own unattended-mode Tier comes in its
 	// DispatchProfile.UnattendedTier (#3659).
 	DefaultUnattendedTier = "unattended"
-	// selfSession and selfAgentType are the `from` of the terminals the
-	// dispatcher writes.
+	// selfSession and selfAgentType are the `from` of the terminals and the
+	// hold notice the dispatcher writes.
 	selfSession   = lib.DispatcherSession
 	selfAgentType = "a2a-dispatcher"
 )
@@ -139,7 +139,7 @@ type Config struct {
 	// top-level interactive turn whose run claims the verifier checked (a
 	// claims-only credential, #5624), a token for the credential proxy, both
 	// on the confirm. Unset, confirms carry
-	// neither and workers keep their pod-level grants.
+	// neither and a worker runs no task for such a confirm.
 	TaskSigningKey nkeys.KeyPair
 	// TaskCredentialMaxLifetime caps those credentials' expiry from the time
 	// they are minted, the callout's A2A_TASK_CREDENTIAL_MAX_LIFETIME. Zero

@@ -52,6 +52,8 @@ spec:
 
    The indirection is not cosmetic. The kubelet creates a volume's mount point before the container entrypoint runs, so mounting into `profiles/<profile>/` would create that directory on the PVC ahead of the profile's own scaffold. A directory is what every "is this profile built?" check reads. A fresh volume would come up with a profile that was never registered with Hermes and never received its skills, and because the directory persists, no later restart would repair it. Staging outside the PVC and linking in keeps the kubelet out of the profile tree.
 
+   A volume the PlatformAgent itself declares under the plugin's volume name, `plugin-<plugin-name>`, on `spec.deployment.extraVolumes` or `sidecarVolumes`, is left out of the agent Pod along with every mount naming it, and the agent reports it in `VolumesDropped`. The plugin keeps its volume. So a running agent whose own `plugin-<name>` volume later meets an attached plugin `<name>` restarts without that volume, and `VolumesDropped` names it.
+
 3. **Plugin Auto-Registration**:
    The operator automatically appends `metadata.name` to Hermes `config.yaml` under `plugins.enabled`. Names that collide with a built-in Hermes plugin after separators are stripped (for example `sessionstore` against the built-in `session_store`) are refused, and the plugin is marked `Degraded` with `Reason: DuplicatePluginName`.
 4. **Profile Targeting**:
@@ -74,6 +76,8 @@ The plugins that ship in the repository live under [`agentplugins/`](https://git
 - [`gke-stockout-investigator`](https://github.com/gke-labs/kube-agents/tree/main/agentplugins/gke-stockout-investigator) — a skill, installed into the `platform` profile, that diagnoses GKE scale-up failures and proposes a GitOps remediation pull request (or posts a chat diagnostic report when no GitOps repository is configured). Its alerts arrive through the adapter.
 
 `install.sh --enable-pubsub-platform --enable-stockout-investigator` (`enable_pubsub_platform` and `enable_stockout_investigator` in `terraform.tfvars` on the Terraform + Helm method) has the chart render both resources and Terraform create the Pub/Sub topic, subscription and logging sink. Each plugin's README covers its standalone developer install.
+
+To give the agent the tools of a remote MCP server that kube-agents does not ship, see [Custom MCP server with an AgentPlugin](/kube-agents/operator/agentplugin-custom-mcp/).
 
 ## Requirements & Compatibility Gating
 

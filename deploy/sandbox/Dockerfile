@@ -24,9 +24,18 @@
 # `command -v python3` and refuses the environment without it), so a Python is
 # not optional here. Taking one that is already in the inventory costs nothing
 # and adds no new upstream to mirror.
+#
+# The golang pair is the builder of the yq-builder stage below, the same pin
+# the other Go builder stages of the repository take. Nothing of that stage
+# ships but the one binary it compiles.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim
-FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}
+ARG GOLANG_IMAGE=golang
+ARG GOLANG_VERSION=1.27-alpine
+# `base` is the start of the image: the python base and the apt layer. The
+# image itself continues from it at the last FROM of this file; the yq-source
+# stage branches off it for its curl and ships nothing.
+FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS base
 
 # No bytecode caches from any process the container's own environment reaches,
 # which is every `kubectl exec`, and those run as root (#3047). The image trees
@@ -54,12 +63,23 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # the sandbox must not have. Those packages are in the agent image because the
 # agent's shell tools call them, and the shell is what moved here: a skill that
 # pipes kubectl through jq works in the agent container today and has to keep
-# working. bsdextrautils is the one addition rather than a copy — `column`
+# working. bsdextrautils is an addition rather than a copy — `column`
 # appears 24 times across the shipped skills and is in neither image, because
 # trixie split it out of util-linux.
 #
-# Left behind on purpose: apt-transport-https and gnupg exist in the agent
-# image only to add Google's apt repository in the credential-proxy stage, and
+# No dnsutils, as in the agent image: no skill, procedure or script that ships
+# here runs dig, nslookup or host, and the package brought bind9's libraries
+# with it, liblmdb0 and libxml2 among them, which no other package here needs.
+# `getent ahosts <name>` resolves a name with the pod's search list. It asks
+# the resolver the shell's other programs use, so it cannot query a named
+# server or a record type other than an address. An install whose own skills
+# need the three programs adds `dnsutils` to the list below and removes both
+# dnsutils loops (the three programs and the three packages) from the last RUN
+# of this file; smoke-test.sh's check that they are absent then fails, as it
+# should for that image.
+#
+# Left behind on purpose: apt-transport-https and gnupg are in the agent
+# image from when the credential-proxy stage added Google's apt repository on it, and
 # a sandbox that can add an apt repository is a sandbox that can install a real
 # gcloud. ca-certificates is already in the python base.
 #
@@ -77,7 +97,6 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       bsdextrautils \
       curl \
-      dnsutils \
       iputils-ping \
       jq \
       nano \
@@ -86,6 +105,78 @@ RUN apt-get update && \
       vim \
       wget && \
     rm -rf /var/lib/apt/lists/*
+
+# yq is compiled here from its source and not downloaded as a release binary. A
+# release binary carries the Go standard library of the day upstream built it,
+# and a scanner reports that library's CVEs for /usr/local/bin/yq until
+# upstream builds a new release: 4.54.3 was built with Go 1.27.3, and no yq
+# release had a later Go when this stage was written. Compiled here, the binary
+# has the Go of the builder image that the rest of the repository builds with.
+#
+# The source is the archive GitHub serves for the release tag, checked against
+# YQ_SOURCE_SHA256, so a tag that moves or an archive that changes fails the
+# build. A version bump moves that one hash (the sha256 of
+# https://github.com/mikefarah/yq/archive/refs/tags/v<version>.tar.gz); there is
+# none per architecture, because one source builds both. GitHub makes that
+# archive from the tag and publishes no checksum for it; scripts/tool_pin_report.py
+# computes the hash for a bump. The fetch runs on `base` because that stage has
+# curl and the builder image does not.
+#
+# tests/test_sandbox_yq_from_source.py holds the shape of the two stages and of
+# the COPY that ships the binary.
+FROM base AS yq-source
+ARG YQ_VERSION=4.54.3
+ARG YQ_SOURCE_SHA256=93143d49b2a3bd6cb723477f585366b29f70c636af4653191d61b49b0c47de7f
+RUN curl -sSLf --retry 8 --retry-all-errors -o /tmp/yq-source.tar.gz "https://github.com/mikefarah/yq/archive/refs/tags/v${YQ_VERSION}.tar.gz" && \
+    echo "${YQ_SOURCE_SHA256}  /tmp/yq-source.tar.gz" | sha256sum -c - && \
+    mkdir -p /src/yq && \
+    tar -xzf /tmp/yq-source.tar.gz --no-same-owner --strip-components=1 -C /src/yq && \
+    rm -f /tmp/yq-source.tar.gz
+
+# $BUILDPLATFORM keeps the Go toolchain native on the build host; it
+# cross-compiles to TARGETARCH, as the builder stages of deploy/docker/Dockerfile
+# do.
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS yq-builder
+# The official golang image sets this already; repeated so a substituted
+# GOLANG_IMAGE cannot reintroduce GOTOOLCHAIN=auto, under which the build
+# would download a toolchain the pin does not name (#1138).
+ENV GOTOOLCHAIN=local
+ARG TARGETOS
+ARG TARGETARCH
+# The lowest Go that may build yq: the first 1.27 patch with the correction
+# for CVE-2026-97040. GOLANG_VERSION names a minor, so Docker Hub gives its
+# newest patch, but a mirrored copy of the builder stays at the patch it was
+# copied at. The build fails on a binary from an older Go; the answer is a
+# fresh mirror copy or a GOLANG_VERSION that names a patch at or above this.
+# Raise it when a later Go patch corrects a CVE that a scanner reports for yq.
+ARG YQ_MIN_GO_VERSION=1.27.4
+COPY --from=yq-source /src/yq /src/yq
+WORKDIR /src/yq
+# CGO_ENABLED=0 and `-s -w` are the flags of upstream's release build
+# (.goreleaser.yaml at the tag). -trimpath is not upstream's: it keeps the
+# paths of this stage out of the binary, so the same source and Go give the
+# same bytes. The version `yq --version` prints is a constant of the source
+# (cmd/version.go), so no -X flag stamps it. The Go build information is
+# different in one place: the archive has no git history, so the binary names
+# its own module as `(devel)`, where the release binary has the tag. The
+# modules it links and their versions are those of the release binary.
+# -mod=readonly: Go refuses a module that yq's go.sum does not
+# list with its hash, and never rewrites go.mod or go.sum. The modules come
+# from the Go module proxy (proxy.golang.org), as they do for the other Go
+# builder stages; go.sum has the hash of each, so the build does not read the
+# checksum database. The RUN prints the Go version and the module list of the
+# binary (`go version -m`) into the build log.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} GOFLAGS=-mod=readonly \
+      go build -trimpath -ldflags="-s -w" -o /out/yq . && \
+    go version -m /out/yq && \
+    BUILT_GO="$(go version /out/yq | sed -n 's/^.*: go\([0-9][0-9.]*\)$/\1/p')" && \
+    if [ -z "${BUILT_GO}" ] || [ "$(printf '%s\n%s\n' "${YQ_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)" != "${YQ_MIN_GO_VERSION}" ]; then \
+        echo "yq was built with Go '${BUILT_GO}', below the floor ${YQ_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
+        exit 1; \
+    fi
+
+# The image continues here, on the apt layer above.
+FROM base
 
 # The credential-free utility CLIs: yq and helm (which the agent image carried
 # before #737 moved them here) plus leeway, below. This is their
@@ -106,7 +197,7 @@ RUN apt-get update && \
 # that for all three. Keep it within one minor of the fleet. A version change
 # re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
 # and test_kubectl_admit.py holds the table's recorded kubectl equal to this
-# pin. 1.36.7 is ahead of the table: its figures are still the 1.35.10
+# pin. 1.36.8 is ahead of the table: its figures are still the 1.35.10
 # measurements, because neither tier's reference cluster existed to measure on
 # when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
 # the table is measured again (#8113), so the admission charges 1.35.10's
@@ -114,24 +205,36 @@ RUN apt-get update && \
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.36.7
-ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
-ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
-# yq and helm are pinned and checked per architecture like kubectl above. yq
-# publishes the bare binary, so its hash is the SHA-256 column of the release's
-# `checksums` file; helm's is the archive's, from the `.sha256sum` file beside
-# it on get.helm.sh. A version bump moves both hashes with it.
+ARG KUBECTL_VERSION=1.36.8
+ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+# helm is pinned and checked per architecture like kubectl above: its hash is
+# the archive's, from the `.sha256sum` file beside it on get.helm.sh, and a
+# version bump moves both hashes with it. yq has no download here: it is the
+# binary the yq-builder stage compiled, copied in below at the path, owner
+# (root) and mode (0755) the release binary had. Its pins are in the yq-source
+# stage.
 #
 # helm stays on the 3.x line. No skill renders or installs with it; the
 # governance SOPs read a chart's defaults with `helm show values`, which Helm 4
 # keeps, but a major bump changes more than this image's CVE count and is its
 # own change. 3.22 is the last Helm 3 minor.
-ARG YQ_VERSION=4.54.3
-ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
-ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
-ARG HELM_VERSION=3.22.1
-ARG HELM_SHA256_AMD64=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
-ARG HELM_SHA256_ARM64=4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
+ARG HELM_VERSION=3.22.2
+ARG HELM_SHA256_AMD64=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+ARG HELM_SHA256_ARM64=1206981b10ab2ec836a94c9b9041712baf465d58bf89841d57366d4e04c80e7d
+COPY --from=yq-builder --chmod=0755 /out/yq /usr/local/bin/yq
+COPY --from=yq-source --chmod=0644 /src/yq/LICENSE /usr/share/licenses/yq/LICENSE
+# The license files of the three, under /usr/share/licenses/<tool>. helm's
+# LICENSE is in its archive. yq's is the LICENSE of the source archive the
+# binary is compiled from (the yq-source stage). kubectl's are the LICENSES tree
+# of kubernetes.tar.gz, the small archive of the same release on dl.k8s.io:
+# Kubernetes' own license and the license of each module it vendors, which is
+# more modules than kubectl links. The archive is checked against a digest
+# here (the `.sha256` file beside it), which does not differ by architecture.
+# KUBERNETES_TAR_SHA256 moves with every kubectl version. helm, yq, leeway and
+# tofu publish no license files for the Go modules they link, so the image has
+# each tool's own license only.
+ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
@@ -150,13 +253,15 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
-      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; YQ_SHA256="${YQ_SHA256_AMD64}"; HELM_SHA256="${HELM_SHA256_AMD64}" ;; \
-      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; YQ_SHA256="${YQ_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
-      *) echo "no kubectl, yq and helm checksums pinned for ${ARCH}" >&2; exit 1 ;; \
+      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; HELM_SHA256="${HELM_SHA256_AMD64}" ;; \
+      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
+      *) echo "no kubectl and helm checksums pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
-    curl -sSLf --retry 8 --retry-all-errors -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${ARCH}" && \
-    echo "${YQ_SHA256}  /usr/local/bin/yq" | sha256sum -c - && \
-    chmod +x /usr/local/bin/yq && \
+    install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/helm && \
+    curl -sSLf --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
+    echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
+    tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES && \
+    rm -f /tmp/kubernetes.tar.gz /usr/share/licenses/kubectl/OWNERS && \
     install -d -m 0755 /usr/local/libexec && \
     curl -sSLf --retry 5 --retry-all-errors -o /usr/local/libexec/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
     echo "${KUBECTL_SHA256}  /usr/local/libexec/kubectl" | sha256sum -c - && \
@@ -182,7 +287,11 @@ RUN ARCH=$(dpkg --print-architecture) && \
     echo "${HELM_SHA256}  /tmp/helm.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/helm.tar.gz --no-same-owner -C /tmp && \
     mv /tmp/linux-${ARCH}/helm /usr/local/bin/helm && \
+    mv /tmp/linux-${ARCH}/LICENSE /usr/share/licenses/helm/LICENSE && \
     rm -rf /tmp/helm.tar.gz /tmp/linux-${ARCH} && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/yq /usr/share/licenses/kubectl /usr/share/licenses/helm && \
+    test -s /usr/share/licenses/yq/LICENSE && test -s /usr/share/licenses/helm/LICENSE && \
+    test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor && \
     yq --version && \
     helm version --short
 
@@ -203,7 +312,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # rather than dialing the Kubernetes API server directly through `client-go`.
 # Pinned and checked against the release's SHA256SUMS, per architecture; a
 # version bump moves the hashes and the `leeway version` check in
-# deploy/sandbox/smoke-test.sh with it.
+# deploy/sandbox/smoke-test.sh with it. The archive's LICENSE goes to
+# /usr/share/licenses/leeway.
 ARG LEEWAY_VERSION=0.1.9
 ARG LEEWAY_SHA256_AMD64=ad897d43404d88273d41a8bcf81a63a05b654a596550961f11f356a1e5c2318f
 ARG LEEWAY_SHA256_ARM64=7b4148fb91ee3b091cbd9b697fc1104f822cb2b4f25b43a86e7c9528098d8d28
@@ -217,6 +327,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
       "https://github.com/go-steer/leeway/releases/download/v${LEEWAY_VERSION}/leeway_v${LEEWAY_VERSION}_linux_${ARCH}.tar.gz" && \
     echo "${LEEWAY_SHA256}  /tmp/leeway.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/leeway.tar.gz --no-same-owner -C /usr/local/bin leeway && \
+    install -d -m 0755 /usr/share/licenses/leeway && \
+    tar -xzf /tmp/leeway.tar.gz --no-same-owner -C /usr/share/licenses/leeway LICENSE && \
+    chmod 0644 /usr/share/licenses/leeway/LICENSE && test -s /usr/share/licenses/leeway/LICENSE && \
     rm -f /tmp/leeway.tar.gz && \
     leeway version
 
@@ -230,7 +343,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # helm, tofu is not one of the tools the command policy governs, because there
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
 # licence. Pinned and checked against the release's SHA256SUMS, per
-# architecture.
+# architecture. hack/install-opentofu.sh, CI's installer, pins the same three
+# values; tests/test_install_opentofu.py fails until both move together. The
+# archive's LICENSE goes to /usr/share/licenses/tofu.
 ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
 ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa
@@ -244,17 +359,21 @@ RUN ARCH=$(dpkg --print-architecture) && \
       "https://github.com/opentofu/opentofu/releases/download/v${OPENTOFU_VERSION}/tofu_${OPENTOFU_VERSION}_linux_${ARCH}.tar.gz" && \
     echo "${TOFU_SHA256}  /tmp/tofu.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/tofu.tar.gz --no-same-owner -C /usr/local/bin tofu && \
+    install -d -m 0755 /usr/share/licenses/tofu && \
+    tar -xzf /tmp/tofu.tar.gz --no-same-owner -C /usr/share/licenses/tofu LICENSE && \
+    chmod 0644 /usr/share/licenses/tofu/LICENSE && test -s /usr/share/licenses/tofu/LICENSE && \
     rm -f /tmp/tofu.tar.gz && \
     tofu version
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base
-# image. No skill script imports a third-party module today — the ones that do
-# (credential_proxy.py, platform_mcp_server.py, session_kv_server.py,
-# profile_cron_tick.py, cluster_agent_profile.py) all run in the agent pod — but
-# that is an undeclared contract. Two packages rather than the venv's ~150: a
-# script written on the fly parses YAML or makes an HTTP call, and reaches for
-# the standard library for everything else.
+# image. Skill scripts that parse YAML (`gke-kueue-troubleshooting/scripts/`)
+# depend on `pyyaml` here, while the heavier helper scripts
+# (`credential_proxy.py`, `platform_mcp_server.py`, `session_kv_server.py`,
+# `profile_cron_tick.py`, `cluster_agent_profile.py`) run in the agent pod.
+# Two packages rather than the venv's ~150: skill scripts and scripts written
+# on the fly parse YAML or make an HTTP call, and reach for the standard library
+# for everything else.
 #
 # Not the google-cloud or kubernetes clients, which are the bulk of what is left
 # there. Both authenticate before they are useful and the sandbox holds no
@@ -276,13 +395,20 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # `python3 -m venv` still builds a venv with a pip of its own. `hash -r`
 # before the guard: the shell remembers where it found `pip` a line earlier,
 # and `command -v` answers from that memory.
+#
+# Last, the license files of the six distributions go to
+# /usr/share/licenses/python-packages (hack/licenses/python_notices.py), and
+# the build fails on a distribution that carries none. It runs after pip is
+# gone, so the directory lists what ships. The script comes from a mount on
+# /mnt, a directory the base image has, so no layer holds it.
 ARG PYYAML_VERSION=6.0.4
 ARG REQUESTS_VERSION=2.34.2
 ARG URLLIB3_VERSION=2.8.0
 ARG CERTIFI_VERSION=2026.11.20
 ARG CHARSET_NORMALIZER_VERSION=3.5.3
 ARG IDNA_VERSION=3.20
-RUN pip install --no-cache-dir --no-deps \
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    pip install --no-cache-dir --no-deps \
       "pyyaml==${PYYAML_VERSION}" \
       "requests==${REQUESTS_VERSION}" \
       "urllib3==${URLLIB3_VERSION}" \
@@ -296,7 +422,8 @@ RUN pip install --no-cache-dir --no-deps \
         echo "pip is still in the sandbox image" >&2; \
         exit 1; \
     fi && \
-    python3 -c 'import yaml, requests'
+    python3 -c 'import yaml, requests' && \
+    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages
 
 # Precompile the standard library to bytecode at build time (#4027).
 # python:3.14-slim ships no precompiled .pyc files in the standard library, and
@@ -849,6 +976,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          comparison helper (VM families, GKE tiers, Standard
 #                          vs. Autopilot) for gke-cost-analysis,
 #                          gke-cost-optimization and gke-rightsizing-checks (#5735)
+#   billing_export_queries.py  billed spend from the install's Cloud Billing
+#                          export, by named query through the broker; says
+#                          whether the install set it (gke-cost-analysis,
+#                          gke-cost-optimization)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -903,6 +1034,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/machine_family_preflight.py \
      agents/platform/scripts/runbook_lookup.py \
      agents/platform/scripts/cloud_billing_pricing.py \
+     agents/platform/scripts/billing_export_queries.py \
      /opt/defaults/scripts/
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the
@@ -914,10 +1046,11 @@ COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/eo
 
 # Three things, in one layer.
 #
-# The tests come out. The agent image ships them because its copy of the tree is
-# also what CI and a developer shell read; nothing here runs them, and
-# test_audit_report.py alone is 354 KB. Stripping tests and __pycache__ takes the
-# staged skills tree from 2.3 MB to 0.9 MB.
+# The tests stay out. The root .dockerignore now keeps the tests under agents/
+# out of the build context, so the COPYs above bring none and no layer holds
+# one; nothing here runs them, and test_audit_report.py alone is 354 KB. The
+# two deletes below remain for a test that arrives another way, and for
+# __pycache__.
 #
 # Then the shebang guard. Four scripts in this set used to start
 # `#!/opt/hermes/.venv/bin/python3` — a path that exists in the agent image and not
@@ -1040,6 +1173,9 @@ RUN set -e; \
 # filesystem, not this one. The `git` the agent does get is /opt/vcs/bin's,
 # which is not on the build PATH either, so a hit below still means a native
 # binary arrived by some other route.
+#
+# The same RUN holds the dnsutils removal (see the apt layer at the top): the
+# three programs, and the three packages that came only with it.
 RUN mkdir -p /opt/credential-proxy/bin && \
     ln -s /usr/local/bin/credential-proxy-exec /opt/credential-proxy/bin/gcloud && \
     test -x /usr/local/bin/kubectl && \
@@ -1047,6 +1183,18 @@ RUN mkdir -p /opt/credential-proxy/bin && \
     for binary in gcloud gh git; do \
         if command -v "${binary}" >/dev/null 2>&1; then \
             echo "unexpected credential-aware CLI in the sandbox image: ${binary}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for program in dig nslookup host; do \
+        if command -v "${program}" >/dev/null 2>&1; then \
+            echo "dnsutils was dropped from the sandbox image and is back: ${program}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for package in bind9-libs liblmdb0 libxml2; do \
+        if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then \
+            echo "a package brought ${package} back; it came only with dnsutils" >&2; \
             exit 1; \
         fi; \
     done

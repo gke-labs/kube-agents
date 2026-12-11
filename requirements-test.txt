@@ -56,10 +56,11 @@ jsonschema
 # agent_common_server.py, platform_mcp_server.py and router_server.py all do
 # `from mcp.server import MCPServer`, and 1.x has no such module -- there it is
 # `mcp.server.fastmcp.FastMCP`. mcp reaches /opt/hermes/.venv from the
-# digest-pinned Hermes base in tags.env; deploy/docker/Dockerfile names no mcp
-# requirement of its own, and the unpinned `uv pip install "hermes-agent[...]"`
-# into that venv is a resolution step that leaves an already-satisfied mcp
-# where it is. That base ships 2.0.0 on Python 3.13.5, and hermes-agent's own
+# digest-pinned Hermes base in tags.env, and the image build then raises it to
+# the version on the `mcp==` line of deploy/docker/python-security-overrides.txt
+# while that file has one; the later `uv pip install "hermes-agent[...]"` into
+# that venv takes the same file as an override, so it leaves that mcp where it
+# is. The base ships 2.0.0 on Python 3.13.5, and hermes-agent's own
 # code imports the same module (mcp_serve.py,
 # agent/transports/hermes_tools_mcp_server.py), so downgrading the venv breaks
 # the harness and not just our three scripts. Those last facts are read out of

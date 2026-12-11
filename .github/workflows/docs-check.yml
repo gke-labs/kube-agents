@@ -73,6 +73,8 @@ jobs:
       # Site prose stays within its recorded per-page ceilings for banned
       # filler words, "is not a X, it is Y" epigrams, and paragraph, table-cell
       # and sentence lengths (.agents/rules/documentation.md, "Write it straight").
+      # The cells of each docs/upgrade-pending/ fragment are read as table cells
+      # and must be clean.
       - name: Site prose stays within its ratchet
         run: make docs-check-prose
 
@@ -95,6 +97,8 @@ jobs:
       # release ships. A label written before its release is cut can name a
       # release that was cut from an earlier commit; once that release is
       # tagged, the row must be in it, and a `pending` row must be relabelled.
+      # Each docs/upgrade-pending/ fragment is a `pending` row the site build adds,
+      # held to the same rule.
       - name: Upgrade-table rows name a release that contains them
         run: make docs-check-upgrade-releases
 

@@ -3,19 +3,21 @@
 
 Customers in restricted networks cannot send telemetry. What they can do is paste
 a short block of text into an email or a chat message after reading it. This
-module assembles that block from four sources and nothing else:
+module assembles that block from five sources and nothing else:
 
 * the ``PlatformAgent`` resource, read with ``kubectl get`` (required): mode,
   image tag, readiness, install age and ``status.usage``;
 * the gateway pod, through one ``kubectl exec`` for each (optional): the session-kv
-  task feed on its loopback port, rolled up to counts and durations, and the
-  inference gateway's Prometheus text for token, spend and latency figures;
+  task feed on its loopback port, rolled up to counts (by state and by trigger) and
+  durations, and the inference gateway's Prometheus text for token, spend and latency figures;
 * the credential broker pod's Prometheus text on loopback port 8766 (through
-  ``kubectl exec``; optional), rolled up to the top five ``tool/subcommand`` pairs;
-  when that cannot be read (``--no-exec`` included) the resource's
-  ``status.usage.topTools``, the operator's reading of the same five pairs,
-  stands in, rendered the same way the chat gateway's ``/feedback summary``
-  renders it;
+  ``kubectl exec``; optional), rolled up to the top five ``tool/subcommand`` pairs
+  and stockout-investigator proposal outcomes; when that cannot be read
+  (``--no-exec`` included) the resource's ``status.usage.topTools`` and
+  ``status.usage.stockoutProposals*`` readings stand in, rendered the same way
+  the chat gateway's ``/feedback summary`` renders them;
+* the Platform Agent's cron store, through one more ``kubectl exec`` into the gateway
+  pod (optional), counted there to the number of jobs the scheduler may fire;
 * ``kubectl version`` and cluster object counts for the Kubernetes version and the
   cluster scale line (optional); the model name and its reasoning effort are the
   resource's ``status.inference``, and the gateway's ConfigMap whenever the status has
@@ -26,11 +28,12 @@ module assembles that block from four sources and nothing else:
 
 The block carries static enums, version strings, integer counters and durations.
 No cluster name, project id, namespace, task title, summary, result or error text
-reaches it: the task roll-up reads status and timestamps only, and ``main`` refuses
-to print a block in which any identifier read from the resource appears outside
-the ``model:`` line and the ``proposals by origin:`` line, which are printed by
-design. Every optional source that fails prints as ``unavailable`` (the cluster
-``scale`` line is omitted when unread); the block never exceeds SUMMARY_MAX_LINES
+reaches it: the task roll-up reads status, timestamps and the origin stamp only, and
+``main`` refuses to print a block in which any identifier read from the resource appears outside
+the ``model:``, ``reasoning effort:``, ``proposals by origin:``, ``by trigger:`` and
+``active schedules:`` lines, which are printed by design. Every optional source that
+fails prints as ``unavailable`` (the cluster ``scale`` and ``active schedules`` lines
+are omitted when unread); the block never exceeds SUMMARY_MAX_LINES
 so a reader can check all of it before pasting.
 
 Run from a workstation::
@@ -55,7 +58,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, TextI
 
 # Independent of the chat block's usageSummaryMaxLines (a2a/lib/feedbacksummary): this block has lines the
 # gateway's lacks.
-SUMMARY_MAX_LINES = 61
+SUMMARY_MAX_LINES = 63
 SUMMARY_TITLE = "kube-agents usage & feedback summary"
 TASK_WINDOW_DAYS = 14
 RECENT_TASKS_SHOWN = 5
@@ -65,6 +68,7 @@ DEFAULT_NAMESPACE = "kubeagents-system"
 DEFAULT_AGENT_NAME = "platform-agent"
 GATEWAY_POD_INFIX = "-gateway-"
 BROKER_POD_INFIX = "-credential-proxy-"
+BROKER_EXEC_TIER_INFIX = "-credential-proxy-exec-tier-"
 BROKER_CONTAINER = "envoy-credential-proxy"
 BROKER_METRICS_PORT = 8766
 BROKER_METRICS_URL = f"http://127.0.0.1:{BROKER_METRICS_PORT}/metrics"
@@ -200,12 +204,28 @@ STOCKOUT_PROPOSALS_STATE_LABEL = "state"
 STOCKOUT_PROPOSALS_STATE_OPEN = "open"
 STOCKOUT_PROPOSALS_STATE_MERGED = "merged"
 STOCKOUT_PROPOSALS_STATE_CLOSED = "closed"
+STOCKOUT_PROPOSALS_AUTHORED_KEY = "authored"
 STOCKOUT_PROPOSALS_STATES: Tuple[str, ...] = (
     STOCKOUT_PROPOSALS_STATE_OPEN,
     STOCKOUT_PROPOSALS_STATE_MERGED,
     STOCKOUT_PROPOSALS_STATE_CLOSED,
 )
 STOCKOUT_PROPOSALS_LINE_PREFIX = "  stockoutProposals: "
+#: The four ``status.usage`` stockout-investigator proposal readings, the
+#: fallback for an unread broker (``--no-exec`` included); the gateway's
+#: usageSummaryStockoutFields verbatim.
+USAGE_STOCKOUT_FIELDS: Tuple[str, ...] = (
+    "stockoutProposalsAuthored",
+    "stockoutProposalsOpen",
+    "stockoutProposalsMerged",
+    "stockoutProposalsClosed",
+)
+(
+    STOCKOUT_STATUS_AUTHORED_FIELD,
+    STOCKOUT_STATUS_OPEN_FIELD,
+    STOCKOUT_STATUS_MERGED_FIELD,
+    STOCKOUT_STATUS_CLOSED_FIELD,
+) = USAGE_STOCKOUT_FIELDS
 #: ``status.usage.topTools``: the operator's reading of the top five pairs, the
 #: fallback for an unread broker, and its row fields; the gateway's
 #: usageTopTools* names verbatim.
@@ -292,6 +312,68 @@ STATUS_BUCKETS: Mapping[str, str] = {
     "review": "active",
 }
 BUCKET_ORDER: Tuple[str, ...] = ("done", "failed", "cancelled", "blocked", "active", OTHER_BUCKET)
+#: The trigger a card's work came from: the closed set the tasks line splits by,
+#: in the order it prints them; the gateway's usageSummaryTriggerOrder verbatim.
+TRIGGER_CRON = "cron"
+TRIGGER_EVENT = "event"
+TRIGGER_CHAT = "chat"
+TRIGGER_UNKNOWN = "unknown"
+TRIGGER_ORDER: Tuple[str, ...] = (TRIGGER_CRON, TRIGGER_EVENT, TRIGGER_CHAT, TRIGGER_UNKNOWN)
+#: The task feed's field for the board's origin stamp of a card
+#: (``kanban_task_origins``, ``deploy/docker/patches/kanban_origin.py``), and the
+#: trigger each stamped origin counts under: a scheduler-started run (``audit``,
+#: ``scheduled``) is ``cron``; a cluster event, drift and a claimed GitHub issue
+#: are ``event``; a person in chat, a console and an agent-API caller are
+#: ``chat``. ``other``, no stamp (a card filed before the stamp existed), a
+#: missing field (a server older than it) and any other value are ``unknown``.
+#: The keys plus ``other`` are session_kv_server's ``ORIGINS``, which
+#: ``test_feedback_summary`` holds equal.
+TASK_ORIGIN_FIELD = "origin"
+TRIGGER_BY_ORIGIN: Mapping[str, str] = {
+    "audit": TRIGGER_CRON,
+    "scheduled": TRIGGER_CRON,
+    "event": TRIGGER_EVENT,
+    "drift": TRIGGER_EVENT,
+    "issue": TRIGGER_EVENT,
+    "chat": TRIGGER_CHAT,
+    "console": TRIGGER_CHAT,
+    "api": TRIGGER_CHAT,
+}
+#: The trigger line's start. Like the origin line it carries only fixed words and
+#: digits and the audit runs over the block without it, so a cluster named
+#: ``chat`` or ``event`` is not refused for it and is refused on every other line.
+TRIGGER_LINE_PREFIX = "  by trigger: "
+#: The active schedule count: the Platform Agent's cron store, every
+#: ``cron/jobs.json`` under the agent's Hermes home (its own and each profile's),
+#: counted in the pod so no job text leaves it. A job counts when the scheduler
+#: may fire it, Hermes' ``cron.jobs.is_job_runnable`` less its terminal states:
+#: ``enabled`` (default true), no pause marker, and not ``completed`` or ``error``.
+#: AgentSchedule objects are not counted. Printed as a fixed line, like the
+#: trigger line, and omitted when unread, like the scale line.
+SCHEDULES_LINE_PREFIX = "  active schedules: "
+SCHEDULES_SOURCE_SUFFIX = " (cron store)"
+HERMES_HOME_ENV = "HERMES_HOME"
+DEFAULT_HERMES_HOME = "/opt/data"
+PYTHON = "python3"
+ACTIVE_SCHEDULES_PROGRAM = f"""
+import glob, json, os
+home = os.environ.get({HERMES_HOME_ENV!r}) or {DEFAULT_HERMES_HOME!r}
+count = 0
+for path in [os.path.join(home, "cron", "jobs.json")] + sorted(glob.glob(os.path.join(home, "profiles", "*", "cron", "jobs.json"))):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            body = json.load(handle)
+    except (OSError, ValueError):
+        continue
+    jobs = body.get("jobs") if isinstance(body, dict) else body
+    for job in jobs if isinstance(jobs, list) else []:
+        if not isinstance(job, dict):
+            continue
+        state = str(job.get("state") or "").strip()
+        if job.get("enabled", True) and not job.get("paused_at") and state not in ("paused", "completed", "error"):
+            count += 1
+print(count)
+"""
 #: Prometheus families the inference gateway may publish, by LiteLLM version.
 TOKEN_FAMILIES: Mapping[str, Tuple[str, ...]] = {
     "in": ("litellm_input_tokens_metric_total", "litellm_input_tokens_metric", "litellm_input_tokens_total", "litellm_input_tokens"),
@@ -321,7 +403,9 @@ MODEL_LINE_PREFIX = "  model: "
 #: like the model line, so an install named after its effort word is not refused for it.
 REASONING_EFFORT_LINE_PREFIX = "  reasoning effort: "
 #: The lines printed by design, each removed (its first occurrence) before the audit.
-FIXED_LINE_PREFIXES: Tuple[str, ...] = (MODEL_LINE_PREFIX, REASONING_EFFORT_LINE_PREFIX, ORIGIN_LINE_PREFIX)
+FIXED_LINE_PREFIXES: Tuple[str, ...] = (
+    MODEL_LINE_PREFIX, REASONING_EFFORT_LINE_PREFIX, ORIGIN_LINE_PREFIX, TRIGGER_LINE_PREFIX, SCHEDULES_LINE_PREFIX,
+)
 #: The model_list entry whose model is the install's default (the operator's agentModelName).
 LITELLM_DEFAULT_MODEL_ALIAS = "model-default"
 #: The ``model_name: model-default`` line, quoted or bare, at any indent.
@@ -453,6 +537,7 @@ class Snapshot:
     source_reasons: Mapping[str, str] = dataclasses.field(default_factory=dict)
     broker_metrics: Optional[str] = None
     scale: Optional[Mapping[str, int]] = None
+    active_schedules: Optional[int] = None
 
     @property
     def identifiers(self) -> List[str]:
@@ -713,9 +798,10 @@ def _as_epoch(value: Any) -> Optional[float]:
 
 
 def summarise_tasks(tasks: Sequence[Mapping[str, Any]], now: dt.datetime) -> Dict[str, Any]:
-    """Counts by bucket, completion quantiles and the newest completed rows, without any text."""
+    """Counts by bucket and by trigger, completion quantiles and the newest completed rows, without any text."""
     cutoff = now.timestamp() - TASK_WINDOW_DAYS * SECONDS_PER_DAY
     buckets: Dict[str, int] = {bucket: 0 for bucket in BUCKET_ORDER}
+    triggers: Dict[str, int] = {trigger: 0 for trigger in TRIGGER_ORDER}
     durations: List[float] = []
     recent: List[Tuple[float, str, float]] = []
     for task in tasks:
@@ -727,6 +813,7 @@ def summarise_tasks(tasks: Sequence[Mapping[str, Any]], now: dt.datetime) -> Dic
         status = str(task.get("status") or "")
         bucket = STATUS_BUCKETS.get(status, OTHER_BUCKET)
         buckets[bucket] += 1
+        triggers[trigger_of(task)] += 1
         if completed is not None and created is not None:
             duration = max(0.0, completed - created)
             if bucket == "done":
@@ -737,7 +824,16 @@ def summarise_tasks(tasks: Sequence[Mapping[str, Any]], now: dt.datetime) -> Dic
     if durations:
         ordered = sorted(durations)
         quantiles = tuple(_nearest_rank(ordered, q) for q in COMPLETION_QUANTILES)
-    return {"total": sum(buckets.values()), "buckets": buckets, "quantiles": quantiles, "recent": recent[:RECENT_TASKS_SHOWN]}
+    return {
+        "total": sum(buckets.values()), "buckets": buckets, "triggers": triggers,
+        "quantiles": quantiles, "recent": recent[:RECENT_TASKS_SHOWN],
+    }
+
+
+def trigger_of(task: Mapping[str, Any]) -> str:
+    """The card's trigger from its origin stamp; ``unknown`` for anything TRIGGER_BY_ORIGIN does not name."""
+    origin = task.get(TASK_ORIGIN_FIELD)
+    return TRIGGER_BY_ORIGIN.get(origin, TRIGGER_UNKNOWN) if isinstance(origin, str) else TRIGGER_UNKNOWN
 
 
 def _nearest_rank(ordered: Sequence[float], quantile: float) -> float:
@@ -900,14 +996,33 @@ def summarise_stockout_proposals(samples: Iterable[Sample]) -> Optional[Dict[str
     return counts if present else None
 
 
+def summarise_status_stockout_proposals(usage: Mapping[str, Any]) -> Optional[Dict[str, int]]:
+    """Stockout-investigator proposal counts from ``status.usage``, or None when absent."""
+    raw = {field: usage.get(field) for field in USAGE_STOCKOUT_FIELDS}
+    if all(value is None for value in raw.values()):
+        return None
+    open_count = _count(raw[STOCKOUT_STATUS_OPEN_FIELD])
+    merged_count = _count(raw[STOCKOUT_STATUS_MERGED_FIELD])
+    closed_count = _count(raw[STOCKOUT_STATUS_CLOSED_FIELD])
+    authored_raw = raw[STOCKOUT_STATUS_AUTHORED_FIELD]
+    authored = _count(authored_raw) if authored_raw is not None else open_count + merged_count + closed_count
+    return {
+        STOCKOUT_PROPOSALS_AUTHORED_KEY: authored,
+        STOCKOUT_PROPOSALS_STATE_OPEN: open_count,
+        STOCKOUT_PROPOSALS_STATE_MERGED: merged_count,
+        STOCKOUT_PROPOSALS_STATE_CLOSED: closed_count,
+    }
+
+
 def _stockout_proposals_line(counts: Mapping[str, int]) -> str:
     open_count = int(counts.get(STOCKOUT_PROPOSALS_STATE_OPEN, 0))
     merged_count = int(counts.get(STOCKOUT_PROPOSALS_STATE_MERGED, 0))
     closed_count = int(counts.get(STOCKOUT_PROPOSALS_STATE_CLOSED, 0))
-    total = open_count + merged_count + closed_count
+    authored = counts.get(STOCKOUT_PROPOSALS_AUTHORED_KEY)
+    total = int(authored) if authored is not None else open_count + merged_count + closed_count
     return (
-        f"{STOCKOUT_PROPOSALS_LINE_PREFIX}{total} authored "
-        f"({open_count} open, {merged_count} merged, {closed_count} closed)"
+        f"{STOCKOUT_PROPOSALS_LINE_PREFIX}{total} {STOCKOUT_PROPOSALS_AUTHORED_KEY} "
+        f"({open_count} {STOCKOUT_PROPOSALS_STATE_OPEN}, {merged_count} {STOCKOUT_PROPOSALS_STATE_MERGED}, {closed_count} {STOCKOUT_PROPOSALS_STATE_CLOSED})"
         f"{USAGE_FORGE_READING_SUFFIX}"
     )
 
@@ -996,6 +1111,8 @@ def render(snapshot: Snapshot) -> str:
             f"nodes {scale.get('nodes', 0)}, "
             f"crds {scale.get('crds', 0)} (kcc {scale.get('kcc', 0)})"
         )
+    if snapshot.active_schedules is not None:
+        lines.append(f"{SCHEDULES_LINE_PREFIX}{snapshot.active_schedules}{SCHEDULES_SOURCE_SUFFIX}")
     lines.append("usage:")
     for counter in USAGE_COUNTERS:
         value = usage.get(counter)
@@ -1007,10 +1124,15 @@ def render(snapshot: Snapshot) -> str:
             lines.append(f"  {counter}: {int(value or 0)}")
     broker_samples = parse_prometheus(snapshot.broker_metrics) if snapshot.broker_metrics is not None else None
     lines.append(_origin_line(usage))
-    if broker_samples is not None:
-        stockout_counts = summarise_stockout_proposals(broker_samples)
-        if stockout_counts is not None:
-            lines.append(_stockout_proposals_line(stockout_counts))
+    # The broker's own text first; the operator's reading of it in the status
+    # when the broker could not be read (--no-exec included); omitted when neither is there.
+    stockout_counts: Optional[Mapping[str, int]] = (
+        summarise_stockout_proposals(broker_samples)
+        if broker_samples is not None
+        else summarise_status_stockout_proposals(usage)
+    )
+    if stockout_counts is not None:
+        lines.append(_stockout_proposals_line(stockout_counts))
     lines.append(f"  lastActive: {usage.get('lastActiveTime') or NEVER}")
     lines.append(f"  lastHumanActive: {usage.get('lastHumanActiveTime') or NEVER}")
     # The broker's own text first; the operator's reading of it in the status
@@ -1045,6 +1167,9 @@ def render(snapshot: Snapshot) -> str:
         counts = ", ".join(f"{bucket} {rollup['buckets'][bucket]}" for bucket in BUCKET_ORDER if rollup["buckets"][bucket])
         total = f"{rollup['total']}{TRUNCATED_SUFFIX if snapshot.tasks_truncated else ''}"
         lines.append(f"tasks ({TASK_WINDOW_DAYS} days): {total}" + (f" ({counts})" if counts else ""))
+        by_trigger = ", ".join(f"{trigger} {rollup['triggers'][trigger]}" for trigger in TRIGGER_ORDER if rollup["triggers"][trigger])
+        if by_trigger:
+            lines.append(f"{TRIGGER_LINE_PREFIX}{by_trigger}")
         if rollup["quantiles"]:
             lines.append(f"  completed p50 {_duration(rollup['quantiles'][0])} / p95 {_duration(rollup['quantiles'][1])}")
         for age, status_name, duration in rollup["recent"]:
@@ -1095,7 +1220,11 @@ def _running_pods(options: Options) -> Tuple[Optional[str], Optional[str]]:
             continue
         if gateway is None and name.startswith(options.name + GATEWAY_POD_INFIX):
             gateway = name
-        elif broker is None and name.startswith(options.name + BROKER_POD_INFIX):
+        elif (
+            broker is None
+            and name.startswith(options.name + BROKER_POD_INFIX)
+            and not name.startswith(options.name + BROKER_EXEC_TIER_INFIX)
+        ):
             broker = name
     return gateway, broker
 
@@ -1126,6 +1255,18 @@ def _cluster_scale(options: Options) -> Optional[Dict[str, int]]:
         if label == "crds":
             counts["kcc"] = sum(1 for line in lines if line.endswith(KCC_CRD_SUFFIX))
     return counts
+
+
+def _active_schedules(options: Options, pod: str) -> Optional[int]:
+    """The cron store's active job count, counted in the pod (ACTIVE_SCHEDULES_PROGRAM); None when unread."""
+    raw = _optional(
+        options, "exec", "-n", options.namespace, pod, "-c", AGENT_CONTAINER, "--", PYTHON, "-c", ACTIVE_SCHEDULES_PROGRAM,
+    )
+    try:
+        count = int((raw or "").strip())
+    except ValueError:
+        return None
+    return count if count >= 0 else None
 
 
 def _in_pod_curl(options: Options, pod: str, shell: str) -> Optional[str]:
@@ -1220,6 +1361,7 @@ def collect(options: Options) -> Snapshot:
     metrics: Optional[str] = None
     broker_metrics: Optional[str] = None
     scale: Optional[Mapping[str, int]] = None
+    active_schedules: Optional[int] = None
     reasons: Dict[str, str] = {}
     if not options.in_pod:
         reasons = {
@@ -1227,6 +1369,7 @@ def collect(options: Options) -> Snapshot:
             "litellm-metrics": REASON_SKIPPED,
             "broker-metrics": REASON_SKIPPED,
             "scale": REASON_SKIPPED,
+            "schedules": REASON_SKIPPED,
         }
     else:
         pod, broker_pod = _running_pods(options)
@@ -1239,6 +1382,7 @@ def collect(options: Options) -> Snapshot:
         if not pod:
             reasons["session-kv"] = REASON_NO_POD
             reasons["litellm-metrics"] = REASON_NO_POD
+            reasons["schedules"] = REASON_NO_POD
         else:
             since = int(now.timestamp()) - TASK_WINDOW_DAYS * SECONDS_PER_DAY
             feed = _in_pod_curl(
@@ -1256,6 +1400,9 @@ def collect(options: Options) -> Snapshot:
             if metrics is None or not metrics.strip():
                 metrics = None
                 reasons["litellm-metrics"] = REASON_EXEC
+            active_schedules = _active_schedules(options, pod)
+            if active_schedules is None:
+                reasons["schedules"] = REASON_EXEC
     return Snapshot(
         generated_at=now, cr=cr, server_version=server_version, litellm_config=litellm_config,
         tasks=tasks, litellm_metrics=metrics, tasks_truncated=truncated,
@@ -1264,8 +1411,9 @@ def collect(options: Options) -> Snapshot:
             "litellm-metrics": metrics is not None,
             "broker-metrics": broker_metrics is not None,
             "scale": scale is not None,
+            "schedules": active_schedules is not None,
         },
-        source_reasons=reasons, broker_metrics=broker_metrics, scale=scale,
+        source_reasons=reasons, broker_metrics=broker_metrics, scale=scale, active_schedules=active_schedules,
     )
 
 
