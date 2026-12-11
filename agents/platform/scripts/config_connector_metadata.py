@@ -17,9 +17,11 @@ server could resolve to them (`reaches_by_arguments`). For such a call:
 - a YAML or JSON ``output`` is parsed, and each object of the two kinds is
   redacted. Output that can't be parsed is refused.
 - a table ``output`` passes when each section that may list the two kinds has
-  only the Name column and the CRDs' printer columns. A section whose rows
-  name another kind passes as it came.
-- an error's message is withheld, its code kept.
+  only the Namespace and Name columns and the CRDs' printer columns, and each
+  row's cells sit under them. A section whose rows name another kind passes as
+  it came.
+- an error's message is withheld. A JSON-RPC error and a response's
+  ``errors`` keep their codes; an error result's text is withheld whole.
 
 Argument names are read as the server may read them, in any letter case and
 with or without underscores (``resourceType``, ``ResourceType``,
