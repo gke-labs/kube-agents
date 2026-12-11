@@ -5783,6 +5783,18 @@ Mutation(
         "nothing, so this only loosens the next check's footing",
     ),
     Mutation(
+        "C-canary-report-posted-without-the-ownership-check",
+        "a2a/gateway/report_store.go",
+        (
+            "if why := g.envelopeNotTheRuns(env, ref); why != \"\" {",
+            "if why := \"\"; why != \"\" {",
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "storedReportFor stops checking that the run wrote the envelope: "
+        "another run's, the shell's or another audit's report would be "
+        "posted as this run's",
+    ),
+    Mutation(
         "C1-canary-report-suffix-drifts-from-the-operator",
         "a2a/gateway/report_store.go",
         ('reportStoreCanarySuffix = "-canary"', 'reportStoreCanarySuffix = "-shadow"'),

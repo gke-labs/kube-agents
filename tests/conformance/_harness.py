@@ -1006,7 +1006,8 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/report_store.go",
         (
             "func (g *Gateway) storedReportFor(",
-            "func (g *Gateway) envelopeMismatch(",
+            "func (g *Gateway) envelopeNotTheRuns(",
+            "func envelopeReportUnusable(",
             "func (g *Gateway) shadowCanaryMismatch(",
             "reportStoreCanarySuffix = ",
             "reportStoreDryRunParameter = ",
