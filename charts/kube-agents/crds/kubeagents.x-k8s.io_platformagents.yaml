@@ -10769,6 +10769,195 @@ spec:
                 integration:
                   description: Integration configures platform-specific external connections.
                   properties:
+                    billingExport:
+                      description: |-
+                        BillingExport lets the credential broker run its catalogue of read-only
+                        cost queries against the install's Cloud Billing export.
+                      properties:
+                        acknowledgeWholeAccount:
+                          description: |-
+                            AcknowledgeWholeAccount accepts that a table named without viewSources
+                            is the raw export and exposes the spend of every project on the billing
+                            account to everyone who can ask the agent a question.
+                          type: boolean
+                        detailedTable:
+                          description: |-
+                            DetailedTable is the detailed export with resource-level rows, or a
+                            view over it. Absent, the catalogue's queries that need it are refused.
+                          properties:
+                            partitionColumn:
+                              description: |-
+                                PartitionColumn is the column under which a view exposes the export's
+                                partition time.
+                              maxLength: 128
+                              pattern: ^[A-Za-z_][A-Za-z0-9_]{0,127}$
+                              type: string
+                            table:
+                              description: |-
+                                Table is project.dataset.table: a project id (not a project number, and
+                                it may carry a domain prefix), a dataset id and a table id, with no
+                                wildcard.
+                              maxLength: 352
+                              pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                              type: string
+                            viewSources:
+                              description: |-
+                                ViewSources are the tables a view reads, each as project.dataset.table.
+                                The broker accepts a dry run that reads exactly the view and these.
+                              items:
+                                maxLength: 352
+                                pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: set
+                          required:
+                            - table
+                          type: object
+                          x-kubernetes-validations:
+                            - message:
+                                a billingExport view names both viewSources, the
+                                tables it reads, and partitionColumn, the name under which
+                                it exposes the export's partition time; a table that is
+                                the export itself names neither
+                              rule:
+                                (has(self.viewSources) && size(self.viewSources) >
+                                0) == has(self.partitionColumn)
+                            - message:
+                                billingExport viewSources lists the tables a view
+                                reads, not the view itself
+                              rule:
+                                "!has(self.viewSources) || !self.viewSources.exists(v,
+                                v == self.table)"
+                        jobProject:
+                          description: |-
+                            JobProject is the project the query jobs run in and are billed to: one
+                            project id, which may carry a domain prefix (example.com:finops).
+                          maxLength: 94
+                          pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$
+                          type: string
+                        location:
+                          description: |-
+                            Location is the BigQuery location of the tables, such as EU or
+                            us-central1. A job runs in one location; the broker sends this one.
+                          maxLength: 32
+                          pattern: ^[A-Za-z][A-Za-z0-9-]{1,31}$
+                          type: string
+                        maxBytesBilledPerDay:
+                          description: |-
+                            MaxBytesBilledPerDay is the most the broker's queries may be billed for
+                            in one UTC day, as a byte quantity such as 200Gi. It has no default.
+                          maxLength: 20
+                          pattern: ^[1-9][0-9]{0,17}(Ki|Mi|Gi|Ti)?$
+                          type: string
+                        maxBytesBilledPerQuery:
+                          description: |-
+                            MaxBytesBilledPerQuery is the most one query may be billed for, as a
+                            byte quantity such as 10Gi. It has no default.
+                          maxLength: 20
+                          pattern: ^[1-9][0-9]{0,17}(Ki|Mi|Gi|Ti)?$
+                          type: string
+                        standardTable:
+                          description:
+                            StandardTable is the standard usage cost export,
+                            or a view over it.
+                          properties:
+                            partitionColumn:
+                              description: |-
+                                PartitionColumn is the column under which a view exposes the export's
+                                partition time.
+                              maxLength: 128
+                              pattern: ^[A-Za-z_][A-Za-z0-9_]{0,127}$
+                              type: string
+                            table:
+                              description: |-
+                                Table is project.dataset.table: a project id (not a project number, and
+                                it may carry a domain prefix), a dataset id and a table id, with no
+                                wildcard.
+                              maxLength: 352
+                              pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                              type: string
+                            viewSources:
+                              description: |-
+                                ViewSources are the tables a view reads, each as project.dataset.table.
+                                The broker accepts a dry run that reads exactly the view and these.
+                              items:
+                                maxLength: 352
+                                pattern: ^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_]{1,128}$
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: set
+                          required:
+                            - table
+                          type: object
+                          x-kubernetes-validations:
+                            - message:
+                                a billingExport view names both viewSources, the
+                                tables it reads, and partitionColumn, the name under which
+                                it exposes the export's partition time; a table that is
+                                the export itself names neither
+                              rule:
+                                (has(self.viewSources) && size(self.viewSources) >
+                                0) == has(self.partitionColumn)
+                            - message:
+                                billingExport viewSources lists the tables a view
+                                reads, not the view itself
+                              rule:
+                                "!has(self.viewSources) || !self.viewSources.exists(v,
+                                v == self.table)"
+                      required:
+                        - jobProject
+                        - location
+                        - maxBytesBilledPerDay
+                        - maxBytesBilledPerQuery
+                        - standardTable
+                      type: object
+                      x-kubernetes-validations:
+                        - message:
+                            "a billingExport table named without viewSources is
+                            the raw export, which holds every project on the billing account:
+                            name views over the export, or set acknowledgeWholeAccount:
+                            true"
+                          rule:
+                            (has(self.standardTable.viewSources) && size(self.standardTable.viewSources)
+                            > 0 && (!has(self.detailedTable) || (has(self.detailedTable.viewSources)
+                            && size(self.detailedTable.viewSources) > 0))) || (has(self.acknowledgeWholeAccount)
+                            && self.acknowledgeWholeAccount)
+                        - message:
+                            billingExport.maxBytesBilledPerQuery may be at most
+                            100Ti
+                          rule:
+                            quantity(self.maxBytesBilledPerQuery).compareTo(quantity('100Ti'))
+                            <= 0
+                        - message:
+                            "billingExport.maxBytesBilledPerQuery is below BigQuery's
+                            minimum bill for standardTable: 10Mi for each table the query
+                            reads, and a view reads each of its viewSources"
+                          rule:
+                            "quantity(self.maxBytesBilledPerQuery).asApproximateFloat()
+                            >= 10485760.0 * double(has(self.standardTable.viewSources)
+                            && size(self.standardTable.viewSources) > 0 ? size(self.standardTable.viewSources)
+                            : 1)"
+                        - message:
+                            "billingExport.maxBytesBilledPerQuery is below BigQuery's
+                            minimum bill for detailedTable: 10Mi for each table the query
+                            reads, and a view reads each of its viewSources"
+                          rule:
+                            "!has(self.detailedTable) || quantity(self.maxBytesBilledPerQuery).asApproximateFloat()
+                            >= 10485760.0 * double(has(self.detailedTable.viewSources)
+                            && size(self.detailedTable.viewSources) > 0 ? size(self.detailedTable.viewSources)
+                            : 1)"
+                        - message: billingExport.maxBytesBilledPerDay may be at most 1000000Ti
+                          rule:
+                            quantity(self.maxBytesBilledPerDay).compareTo(quantity('1000000Ti'))
+                            <= 0
+                        - message:
+                            billingExport.maxBytesBilledPerDay must be at least
+                            maxBytesBilledPerQuery
+                          rule:
+                            quantity(self.maxBytesBilledPerDay).compareTo(quantity(self.maxBytesBilledPerQuery))
+                            >= 0
                     forges:
                       description: |-
                         Forges declares the forges this agent works with: which provider each
@@ -11765,6 +11954,36 @@ spec:
                           - to
                         type: object
                       maxItems: 32
+                      type: array
+                    agentAPIClients:
+                      description: |-
+                        AgentAPIClients names the pods in the agent's namespace, beside the
+                        web console, that may reach the agent API on the pod network (the
+                        agent-api-auth listener behind the agent's Service, port 8643). The
+                        operator admits the web console's pods (app.kubernetes.io/name:
+                        web-console) and the pods each entry's podLabels match, and no other
+                        pod. A client still has to present the agent API key; an entry only
+                        lets its connections through. Loopback, kubectl port-forward and
+                        kubectl exec never cross the policy. Where the cluster does not enforce
+                        NetworkPolicy, this admits and refuses nothing.
+                      items:
+                        description: |-
+                          AgentAPIClient is one in-namespace client of the agent API, by the labels
+                          its pods carry. Every label must match.
+                        properties:
+                          podLabels:
+                            additionalProperties:
+                              type: string
+                            description:
+                              PodLabels are the labels the client's pods
+                              carry.
+                            maxProperties: 8
+                            minProperties: 1
+                            type: object
+                        required:
+                          - podLabels
+                        type: object
+                      maxItems: 8
                       type: array
                     dnsClusterIPs:
                       description: |-
@@ -12914,7 +13133,7 @@ spec:
                               carries it), their user id on Slack or Discord.
                             maxLength: 128
                             minLength: 1
-                            pattern: ^[^,=\s]+$
+                            pattern: ^[^,=\s\v\x85\p{Z}]+$
                             type: string
                         required:
                           - backend

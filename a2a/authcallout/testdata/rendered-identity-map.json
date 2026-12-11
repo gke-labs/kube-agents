@@ -1,5 +1,5 @@
 {
-  "version": "4d0cf2f543f4d3a5",
+  "version": "5e11d8c626c03c65",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -30,6 +30,7 @@
           "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
           "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
           "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
+          "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -44,6 +45,7 @@
           "$JS.API.STREAM.INFO.DISPATCH_STOPS",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -137,13 +139,12 @@
       "account": "TRUSTED",
       "grants": {
         "publish": [
+          "credential.schedule.ask.*",
           "_INBOX.session-revocations.>"
         ],
         "subscribe": [
-          "credential.session.turnend"
-        ],
-        "denyPublish": [
-          ">"
+          "credential.session.turnend",
+          "credential.schedule.reply.>"
         ]
       }
     },
@@ -162,6 +163,7 @@
           "$KV.people.>",
           "$KV.SCHEDULED_REPORTS.>",
           "$KV.SCHEDULE_THREADS.>",
+          "$KV.SCHEDULE_PROPOSALS.>",
           "chat.console.*.out",
           "chat.notify.reply.agent.>",
           "$KV.cap.root.*",
@@ -170,6 +172,7 @@
           "chat.incident",
           "credential.session.turnend",
           "credential.session.turnreply.>",
+          "credential.schedule.reply.>",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -191,6 +194,8 @@
           "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
           "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
@@ -218,6 +223,7 @@
           "a2a.trigger.*.stop",
           "chat.incident.reply.gateway.>",
           "credential.session.turn.*",
+          "credential.schedule.ask.*",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

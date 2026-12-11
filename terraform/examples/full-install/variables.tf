@@ -198,6 +198,69 @@ variable "enable_calendar_mode_advice" {
   default     = false
 }
 
+variable "billing_export" {
+  description = <<-EOT
+    Turn on the billing export queries: the agent's shell can then read the
+    install's own Cloud Billing export in BigQuery by named query, through the
+    credential broker (the PlatformAgent's spec.integration.billingExport).
+    This one input sets the chart value and has the kube-agents-iam module
+    create and bind the two custom roles the queries need, so both are set
+    together. Null, the default, sets neither.
+
+    job_project is where the query jobs run and are billed; location is the
+    BigQuery location of the export's dataset. standard_table and
+    detailed_table name the export tables as project.dataset.table; a table
+    that is a view lists every table it reads in view_sources and names its
+    partition column in partition_column. max_bytes_billed_per_query and
+    max_bytes_billed_per_day are byte quantities (for example "1Gi", "50Gi").
+    A table with no view_sources is the whole billing account's export, and
+    acknowledge_whole_account must then be true.
+
+    manage_iam_in_projects names the projects this apply administers for the
+    roles; null is every project the tables and the job project name. For a
+    project left out, the billing_export_grants_to_make output lists what its
+    owner must create and bind.
+  EOT
+  type = object({
+    job_project = string
+    location    = string
+    standard_table = object({
+      table            = string
+      view_sources     = optional(list(string), [])
+      partition_column = optional(string)
+    })
+    detailed_table = optional(object({
+      table            = string
+      view_sources     = optional(list(string), [])
+      partition_column = optional(string)
+    }))
+    max_bytes_billed_per_query = string
+    max_bytes_billed_per_day   = string
+    acknowledge_whole_account  = optional(bool, false)
+    manage_iam_in_projects     = optional(list(string))
+  })
+  default = null
+
+  # The two rules of the PlatformAgent's setting an operator most easily
+  # misses, held here so a value the CR would refuse does not bind IAM first.
+  # The setting's patterns and byte bounds stay the chart's to check.
+  validation {
+    condition = var.billing_export == null ? true : alltrue([
+      for table in concat([var.billing_export.standard_table], var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table]) :
+      (length(table.view_sources) > 0) == (table.partition_column != null)
+    ])
+    error_message = "A billing_export table that is a view sets both view_sources and partition_column; a table that is the export itself sets neither."
+  }
+
+  validation {
+    condition = var.billing_export == null ? true : var.billing_export.acknowledge_whole_account || alltrue([
+      for table in concat([var.billing_export.standard_table], var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table]) :
+      length(table.view_sources) > 0
+    ])
+    error_message = "A billing_export table with no view_sources is the whole billing account's export: set acknowledge_whole_account = true, or name a view with its view_sources."
+  }
+}
+
 variable "scoped_pool_enabled" {
   description = <<-EOT
     Arms the scoped service account pool: one reader service account per
@@ -576,10 +639,10 @@ variable "openai_compatible_ca_secret_name" {
 }
 
 variable "litellm_redaction" {
-  description = "Redaction of every request body the LiteLLM gateway forwards to a provider: the chart's litellm.redaction values, rendered only while enabled is true, so an install that leaves it off keeps the gateway config it had. ip_action is pseudonym, mask or off for IPv4 and IPv6 literals; allow_cidrs lists the networks the model must still see; each rule has a name, exactly one of pattern (a Python regular expression) or literal, and an action of mask (the chart's default when unset) or pseudonym. A litellm.redaction key set in extra_helm_values still wins. What is and is not redacted: the site's inference-gateway page, \"Redaction at the gateway\"."
+  description = "Redaction of every request body the LiteLLM gateway forwards to a provider: the chart's litellm.redaction values, on by default as in the chart: enabled unset (null) leaves the chart default, true or false is passed to the chart, and false turns it off. ip_action is pseudonym, mask or off for IPv4 and IPv6 literals; unset (null) means off when enabled is unset, with the trace log still pseudonymising them, and pseudonym when enabled is set true explicitly, as before the default changed; allow_cidrs lists the networks the model must still see; each rule has a name, exactly one of pattern (a Python regular expression) or literal, and an action of mask (the chart's default when unset) or pseudonym. A litellm.redaction key set in extra_helm_values still wins. What is and is not redacted: the site's inference-gateway page, \"Redaction at the gateway\"."
   type = object({
-    enabled     = optional(bool, false)
-    ip_action   = optional(string, "pseudonym")
+    enabled     = optional(bool)
+    ip_action   = optional(string)
     allow_cidrs = optional(list(string), [])
     rules = optional(list(object({
       name    = string
@@ -596,31 +659,31 @@ variable "litellm_redaction" {
   # reads none of these when redaction is off, and a leftover value must not
   # stop an upgrade or a destroy.
   validation {
-    condition     = !var.litellm_redaction.enabled || contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action)
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action == null ? "off" : var.litellm_redaction.ip_action)
     error_message = "litellm_redaction.ip_action must be one of mask, pseudonym, off."
   }
 
   validation {
     # Terraform reads 010.0.0.0/8 as 10.0.0.0/8; the redactor's ipaddress
     # refuses a leading-zero IPv4 octet and stops the gateway pod.
-    condition     = !var.litellm_redaction.enabled || alltrue([for c in var.litellm_redaction.allow_cidrs : can(cidrhost(c, 0)) && (strcontains(c, ":") || !can(regex("(^|\\.)0[0-9]", c)))])
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || alltrue([for c in var.litellm_redaction.allow_cidrs : can(cidrhost(c, 0)) && (strcontains(c, ":") || !can(regex("(^|\\.)0[0-9]", c)))])
     error_message = "litellm_redaction.allow_cidrs must hold networks in CIDR form, such as 127.0.0.0/8 or fd00::/8."
   }
 
   validation {
-    condition     = !var.litellm_redaction.enabled || alltrue([for r in var.litellm_redaction.rules : can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$", r.name))])
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || alltrue([for r in var.litellm_redaction.rules : can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$", r.name))])
     error_message = "Each litellm_redaction.rules name must start with a letter or digit and use only letters, digits, _ . -"
   }
 
   validation {
-    condition     = !var.litellm_redaction.enabled || alltrue([for r in var.litellm_redaction.rules : (r.pattern == null) != (r.literal == null) && length(compact([r.pattern, r.literal])) == 1])
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || alltrue([for r in var.litellm_redaction.rules : (r.pattern == null) != (r.literal == null) && length(compact([r.pattern, r.literal])) == 1])
     error_message = "Each litellm_redaction.rules entry needs exactly one of pattern or literal, and it must not be empty."
   }
 
   validation {
     # Only null means unset: coalesce would read "" as unset too, and the
     # redactor refuses an empty action at startup.
-    condition     = !var.litellm_redaction.enabled || alltrue([for r in var.litellm_redaction.rules : contains(["mask", "pseudonym"], r.action == null ? "mask" : r.action)])
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || alltrue([for r in var.litellm_redaction.rules : contains(["mask", "pseudonym"], r.action == null ? "mask" : r.action)])
     error_message = "Each litellm_redaction.rules action must be mask or pseudonym."
   }
 }

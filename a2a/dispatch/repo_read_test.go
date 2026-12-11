@@ -142,8 +142,8 @@ func TestAnOptedInClusterTaskKeepsItsTarget(t *testing.T) {
 }
 
 // The mint itself, past admission, holds every gate: only an opted-in task
-// at the read tier, not in unattended mode, naming no cluster and no trigger,
-// gets a repository-read token, and that token never carries a permit, even
+// at the read tier, not in unattended mode and not below a schedule, naming
+// no cluster and no trigger, gets a repository-read token, and that token never carries a permit, even
 // for a task that asked for a change on a Job of its own.
 func TestTheRepositoryReadMintHoldsEveryGate(t *testing.T) {
 	b := newBus(t, "tse-0")
@@ -166,6 +166,15 @@ func TestTheRepositoryReadMintHoldsEveryGate(t *testing.T) {
 	}{
 		{"opted in, read, no cluster", func() *holding { return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindTop} }, "repo-read"},
 		{"opted in, a child", func() *holding { return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindChild} }, "repo-read"},
+		{"opted in, a child below a schedule", func() *holding {
+			return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindChild, unattendedChain: true}
+		}, ""},
+		// A user schedule's run is a top-level task at its creator's tier with
+		// no trigger: at read it gets what its creator's own turn would.
+		{"opted in, a user schedule's own run at read", func() *holding {
+			return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindTop,
+				claims: runClaims{scheduledRun: &taskcred.ScheduledRun{Origin: "user", Schedule: "kubeagents-system/nightly"}}}
+		}, "repo-read"},
 		{"opted in, a change asked on a Job", func() *holding {
 			return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindTop, changeRequested: true, onJob: true}
 		}, "repo-read"},
@@ -206,6 +215,9 @@ func TestTheRepositoryReadMintHoldsEveryGate(t *testing.T) {
 			c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy)
 			if (tc.mint == "repo-read") != c.RepoReadOnly() || (tc.mint == "target") != (c.Target != nil) || (tc.mint == "report") != c.ReportOnly() {
 				t.Fatalf("proxy token %+v (RepoReadOnly %v, ReportOnly %v); want %s", c, c.RepoReadOnly(), c.ReportOnly(), tc.mint)
+			}
+			if tc.mint == "repo-read" && c.ScheduledRun != nil {
+				t.Fatalf("proxy token %+v carries a scheduled run; a repository-read credential never does", c)
 			}
 			if tc.mint != "target" && c.RepoRead != (tc.mint == "repo-read") {
 				t.Fatalf("proxy token %+v: repo_read %v; want it only on a repository-read credential", c, c.RepoRead)

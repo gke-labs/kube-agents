@@ -294,7 +294,7 @@ def create_minimal_tools_bin(temp_dir_path, exclude=()):
         "cat", "dirname", "basename", "echo", "mkdir", "rm", "cp", "mv",
         "chmod", "date", "sort", "tee",
         "mktemp", "touch", "ls", "head", "tail", "find", "tar", "gzip",
-        "sha256sum", "shasum", "zip"
+        "sha256sum", "shasum", "zip", "paste"
     ]
     for tool in essential_tools:
         if tool in exclude:

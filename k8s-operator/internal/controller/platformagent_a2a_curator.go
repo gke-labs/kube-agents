@@ -64,8 +64,11 @@ const (
 
 	a2aCuratorHindsightPort = 8888
 
-	a2aCuratorEnvGoMemLimit     = "GOMEMLIMIT"
-	a2aCuratorGoMemLimitPercent = 85
+	a2aCuratorEnvGoMemLimit = "GOMEMLIMIT"
+	// a2aCuratorProjectQueryEnvVar, "true", lets the curator answer the
+	// project memory query (a2a/memory projectQueryEnabled).
+	a2aCuratorProjectQueryEnvVar = "CURATOR_PROJECT_QUERY"
+	a2aCuratorGoMemLimitPercent  = 85
 
 	a2aCuratorReadinessPeriod  = 5
 	a2aCuratorReadinessFailure = 3
@@ -249,6 +252,10 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 							{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)},
 							{Name: "LITELLM_BASE_URL", Value: fmt.Sprintf("http://inference-gateway.%s.svc.cluster.local/v1", agent.Namespace)},
 							{Name: a2aCuratorEnvGoMemLimit, Value: a2aCuratorGoMemLimit()},
+							// Rendered with the project query's export and the
+							// curator's publish on its reply subjects, so the
+							// curator subscribes only where it can answer.
+							{Name: a2aCuratorProjectQueryEnvVar, Value: "true"},
 						},
 						Ports: []corev1.ContainerPort{{Name: a2aCuratorPortName, ContainerPort: a2aCuratorStatusPort}},
 						VolumeMounts: []corev1.VolumeMount{
@@ -415,7 +422,8 @@ func (r *PlatformAgentReconciler) a2aCuratorObjects(agent *agentv1alpha1.Platfor
 const (
 	// a2aCuratorGitopsStateVolumeName mounts the project_repos list of the
 	// agent's gitops-state ConfigMap, where the curator learns which
-	// repositories it must never index (curator.go repoIsConfiguredProject).
+	// repositories it indexes into the project bank alone, never the shared
+	// one (curator.go configuredProjectEntry).
 	a2aCuratorGitopsStateVolumeName = "gitops-state"
 	// a2aCuratorGitopsStateMountPath is the curator's defaultPodStateDir.
 	a2aCuratorGitopsStateMountPath = "/etc/gitops"

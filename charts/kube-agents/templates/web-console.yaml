@@ -134,6 +134,9 @@ spec:
       {{- with (include "kube-agents.imagePullSecrets" .) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.webConsole) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- if .Values.webConsole.environment.enabled }}
       serviceAccountName: {{ .Release.Name }}-web-console
       automountServiceAccountToken: true

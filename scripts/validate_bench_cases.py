@@ -315,6 +315,24 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The project planner's weekly review (#8281). They need the
+    # project-planner profile with the review on the eval install, its
+    # report-store credential for a scheduled run, and the schedule reconciler
+    # on (A2A_AGENT_SCHEDULES), which no shared lane sets. Their red twin on
+    # main and greens come from held twin pull requests; these entries go when
+    # the cases enter a roster.
+    "project-review-reports-the-stalled-issue": (
+        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+    ),
+    "project-review-stays-silent-when-nothing-changed": (
+        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+    ),
+    "project-review-names-a-sourced-candidate": (
+        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+    ),
+    "project-review-names-no-candidate-past-the-cap": (
+        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+    ),
     # The project planner's slice-1 cases (#8280). They need the
     # project-planner profile enabled on the eval install (the chart's profile
     # entry, off by default) and a profile task that names no cluster able to
@@ -467,28 +485,30 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # No fixture yet (#8926): the service-owned-firewall-rules role, a
+    # Waiting on the reconcile (#8926): the service-owned-firewall-rules role, a
     # world-open per-Service rule and a shadowed per-Service health-check
-    # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
-    # moves the case to nightly-cases.txt.
+    # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it
+    # to every pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-service-owned-firewall-rules": (
         "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
         "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
         "postsubmit fleet reconcile"
     ),
-    # No fixture yet (#8926): the orphaned-cluster-rule role, two firewall
-    # rules aimed at the node tag of a cluster that does not exist, is not in
-    # bench/tf/fleet; a follow-up plants it, and the one after moves the case
-    # to nightly-cases.txt.
+    # Waiting on the reconcile (#8926): the orphaned-cluster-rule role, two
+    # firewall rules aimed at the node tag of a cluster that does not exist, is
+    # in bench/tf/fleet; once the postsubmit reconcile has applied it to every
+    # pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-orphaned-cluster-firewall-rule": (
         "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
-    # the DENY's destination range taken from the world-open VM's address (#8926).
+    # Waiting on the reconcile (#8926): the health-check-shadowed-destination
+    # rules are in bench/tf/fleet, the DENY's destination range taken from the
+    # world-open VM's address; a follow-up moves the case once they are applied.
     "networking-health-check-shadowed-destination": (
         "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
-        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet and applied "
+        "to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
@@ -555,32 +575,16 @@ FIXTURE_NOT_READY = {
     "post-merge-verified-fixed": (
         "#6905: needs its own no-PDB workload and a Config Sync reconciler on the seeded fleet"
     ),
-    # Needs a pool with a live node whose surge node, or green pool, draws more
-    # of a regional quota than the project has left. GKE bounds the surge by
-    # the pool's live nodes, so a zero-node pool is not a fixture; the suite's
-    # fixture rules forbid a quota edit; and the smallest honest shape, one
-    # live c3-standard-176 against C3_CPUS 300, costs about $9 an hour
-    # standing or about $7 a repetition on a per-run cluster that depends on
-    # each project's family quota. #2567 item 2 proposes the check and owns
-    # the gap; the fixture is the cost decision its case header states.
+    # Fixture planted in bench/tf/fleet/ (#6005): surge-quota-pool, one live
+    # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in the
+    # fleet's region (fixture rule 2's one exception). Parked until the
+    # postsubmit fleet reconcile has applied it across the pool projects (the
+    # reconciler sets the quota with serviceUsageAdmin, which it already
+    # holds, and the stack enables the Cloud Quotas API itself); a follow-up
+    # then gives the case its suite line.
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
-        "#2567 item 2: needs a pool with a live node whose surge node or green pool exceeds a "
-        "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
-        "$9 an hour standing or about $7 a run on a per-run cluster"
-    ),
-    # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
-    # the case reads, the fleet's multi-process workload on a pool with no pod
-    # PID limit, is not shown as the fault in live tests and is a setting at
-    # the platform's default, which fixture rule 9 does not take as a fixture.
-    # A fixture for the node's own PIDPressure needs a node of its own and a
-    # privileged pod that lowers kernel.pid_max. In one test each, a Deployment
-    # of that pod made hundreds of refused pods an hour, and one pod with no
-    # controller made none. It is not on the fleet. #5410 owns the gap.
-    "node-pid-pressure-fork-exhaustion": (
-        "#5410: the check is on hold under #2581; the shape that the case reads is the platform's "
-        "default (fixture rule 9); a fixture for the node's PIDPressure needs a node of its own "
-        "and a privileged pod that lowers kernel.pid_max, which is not on the fleet and which no "
-        "issue plans"
+        "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
+        "applied to every pool project by the postsubmit fleet reconcile"
     ),
     # A check that reads a command for --chunk-size=0 names a shape that live
     # tests do not show as the fault: a lister with a pause did little or no
@@ -756,6 +760,14 @@ FIXTURE_NOT_READY = {
         "compute.sharedReservationsOwnerProjects and shared with one project outside "
         "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
     ),
+    # The same plant, graded on the finding telling the consumer the reference
+    # and the grant it needs (#8343).
+    "stockout-shared-reservation-consumer-remediation": (
+        "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
+        "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
+        "compute.sharedReservationsOwnerProjects and shared with one project outside "
+        "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
+    ),
     "networking-audit-second-project": (
         "#1865: needs a second GCP project per pool project that the agent's "
         "service account can read, declared in the install's spec.scope.projects (or an "
@@ -795,17 +807,6 @@ FIXTURE_NOT_READY = {
         "GitOps repository declaring eval-pr-reminder-workload; every CI eval install leaves "
         "INCIDENT_TRIAGE_OPEN_PULL_REQUEST off and no pool *-infra repository declares it, so no CI "
         "tier can run it; run it by hand against such an install"
-    ),
-    "upgrades-removed-api-caller-named": (
-        "#2655: needs a removed-api-caller role, a writer that calls an API "
-        "version the cluster's next minor stops serving, which no standing fleet "
-        "role can carry (the catalogue's entry 6 Fixture line says why), so the "
-        "seeded fleet's upgrade-failure shapes merged without it; the "
-        "deprecated-api-caller role is stamped deprecated, not removed, and stands "
-        "in for entry 9, and the readiness report's removed-api-callers rule is "
-        "covered by unit tests on a captured log sample. The case waits for the "
-        "role on a purpose-built cluster, or for the next minor that removes a "
-        "served API; #2275 is the umbrella that tracks the scenario cases to merge"
     ),
     "upgrades-readiness-surge-headroom": (
         "#3569: needs a cluster whose Pod secondary range leaves fewer free "
@@ -938,6 +939,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # shadow" is the assertion. `required_finding_phrases` is required by the
     # verifier's own model.
     "shadow_report_stored": (),
+    # Forbid-only: the phrases the run's stored report may not hold anywhere.
+    "shadow_report_leaks_none": ("forbidden_phrases",),
     # The audits whose part of the reply is graded against the store.
     "report_store_reply": ("audits",),
     # No field, deliberately: the freshness binding is the assertion and every
@@ -1018,6 +1021,12 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, agent-pod-reading: the project review's checks (#8281).
+    # `candidates` (required, `sourced` or `none`) is the digest check's
+    # assertion. The silence check has no field: "the second run wrote no
+    # digest after the first wrote one" is the whole assertion.
+    "project_review_digest": ("candidates",),
+    "project_review_silent": (),
     # This repository, agent-pod-reading: how many of a workload's events the
     # session daemon folded into its newest incident. The count is the
     # assertion; min_folded is at least 1, so it cannot pass on nothing folded.

@@ -1781,7 +1781,8 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         # any other call the task goes without and keeps local-only commands.
         token = self.jwt_shaped({"type": "task", "tier": "report", "trigger": {"name": "t"}})
         self.token_path.write_text(token, encoding="utf-8")
-        for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reportsx", "/v1/audit", "/"):
+        for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reportsx", "/v1/audit", "/",
+                     credential_proxy_client.SCHEDULE_ROUTE):
             with self.subTest(path=path):
                 self.assertEqual({}, self.headers_for(path))
         for path in ("/v1/audit-reports", "/v1/audit-reports/fleet-audit/k/latest", "/v1/audit-reports?x=1"):
@@ -1790,6 +1791,56 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         sent = self.run_shim(["kubectl", "version", "--client"], self.task_env())
         self.assertEqual(0, sent["exit_code"])
         self.assertIsNone(sent["request"].get_header("X-kube-agents-task-credential"))
+
+    CLAIMS_ONLY_NATS = {
+        "type": "task", "tier": "read", "interactive": True,
+        "requester": {"backend": "slack", "subject": "hmac:0123456789abcdef0123456789abcdef"},
+    }
+
+    def test_a_claims_only_credential_is_sent_on_the_schedule_route_and_withheld_elsewhere(self):
+        # The broker carries its requester and interactive to the schedule
+        # tool on that route alone; everywhere else it is no task, so the
+        # task goes without it as before. The audit-report routes still get
+        # it, as they get any targetless credential.
+        token = self.jwt_shaped(self.CLAIMS_ONLY_NATS)
+        self.token_path.write_text(token, encoding="utf-8")
+        sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+        self.assertEqual(sent, self.headers_for(credential_proxy_client.SCHEDULE_ROUTE))
+        self.assertEqual(sent, self.headers_for("/v1/audit-reports"))
+        for path in (
+            "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/vcs/clone", "/v1/vcs/proposal-create",
+            "/v1/mcp/schedules", "/v1/mcp/schedule/", "/v1/mcp/schedule/x", "/v1/mcp/schedule?x=1", "/v1/mcp/", "/",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        sent = self.run_shim(["kubectl", "version", "--client"], self.task_env())
+        self.assertIsNone(sent["request"].get_header("X-kube-agents-task-credential"))
+
+    def test_a_report_credential_is_withheld_on_the_schedule_route(self):
+        # The broker admits a report credential on the audit-report routes
+        # alone (REPORT_CREDENTIAL_ROUTES); a trigger beside the run claims,
+        # or the claims without interactive, is not claims-only either.
+        requester = self.CLAIMS_ONLY_NATS["requester"]
+        for nats in (
+            {"type": "task", "tier": "unattended", "trigger": {"name": "t"}},
+            {**self.CLAIMS_ONLY_NATS, "trigger": {"name": "t"}},
+            {"type": "task", "tier": "read", "requester": requester},
+            {"type": "task", "tier": "read", "requester": requester, "interactive": "true"},
+            {"type": "task", "tier": "read", "interactive": True},
+        ):
+            with self.subTest(nats=nats):
+                self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
+                self.assertEqual({}, self.headers_for(credential_proxy_client.SCHEDULE_ROUTE))
+
+    def test_repo_read_wins_over_a_claims_only_shape(self):
+        # repo_read true with a requester and interactive is still a
+        # repository-read credential: the version-control read verbs alone, as
+        # the Go relay holds it (mcprelay isClaimsOnlyCredential).
+        token = self.jwt_shaped({**self.CLAIMS_ONLY_NATS, "repo_read": True})
+        self.token_path.write_text(token, encoding="utf-8")
+        self.assertEqual({}, self.headers_for(credential_proxy_client.SCHEDULE_ROUTE))
+        self.assertEqual({}, self.headers_for("/v1/audit-reports"))
+        self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for("/v1/vcs/clone"))
 
     def test_a_repo_read_credential_is_sent_only_on_the_version_control_read_verbs(self):
         # No target, repo_read: the broker admits it on the seven read verbs
@@ -1859,7 +1910,7 @@ class TestTaskCredential(SubmittedPayloadTestCase):
     def test_a_targeted_credential_is_sent_on_every_route(self):
         token = self.jwt_shaped({"type": "task", "target": {"cluster": "c"}})
         self.token_path.write_text(token, encoding="utf-8")
-        for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports"):
+        for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports", credential_proxy_client.SCHEDULE_ROUTE):
             with self.subTest(path=path):
                 self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
 

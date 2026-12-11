@@ -234,12 +234,16 @@ type Dispatcher struct {
 	taskKeys        []string
 	taskMaxLifetime time.Duration
 
-	mu        sync.Mutex
-	started   time.Time
-	active    map[holdKey]*holding
-	offers    map[offerKey]chan lib.DispatchAccept
-	waiting   map[holdKey]waiting
-	lastAdmit map[string]time.Time
+	mu      sync.Mutex
+	started time.Time
+	active  map[holdKey]*holding
+	offers  map[offerKey]chan lib.DispatchAccept
+	waiting map[holdKey]waiting
+	// heldNoticed is the held submissions whose hold notice is on their
+	// task (sayHeld): one per hold, kept in memory, so a restart may say it
+	// once more. Health prunes it of tasks neither waiting nor held.
+	heldNoticed map[holdKey]bool
+	lastAdmit   map[string]time.Time
 	// released is the lease keys of tasks whose final renewal came while no
 	// hold here had them, by when: settled, not failed, when the
 	// submission comes back.
@@ -404,18 +408,19 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 	return &Dispatcher{
 		cfg: cfg, bus: bus, src: src, pool: pool, verifier: verifier, log: log, now: time.Now,
 		mint: mint, taskKeys: taskKeys, taskMaxLifetime: maxLifetime,
-		active:     map[holdKey]*holding{},
-		offers:     map[offerKey]chan lib.DispatchAccept{},
-		waiting:    map[holdKey]waiting{},
-		lastAdmit:  map[string]time.Time{},
-		released:   map[string]time.Time{},
-		verified:   map[holdKey]permit{},
-		answers:    map[string]*answerBudget{},
-		orphanBusy: map[string]bool{},
-		orphanSem:  make(chan struct{}, orphanLookups),
-		subs:       map[string]lib.HeldSubscription{},
-		binding:    map[string]bool{},
-		granted:    map[string]bool{},
+		active:      map[holdKey]*holding{},
+		offers:      map[offerKey]chan lib.DispatchAccept{},
+		waiting:     map[holdKey]waiting{},
+		heldNoticed: map[holdKey]bool{},
+		lastAdmit:   map[string]time.Time{},
+		released:    map[string]time.Time{},
+		verified:    map[holdKey]permit{},
+		answers:     map[string]*answerBudget{},
+		orphanBusy:  map[string]bool{},
+		orphanSem:   make(chan struct{}, orphanLookups),
+		subs:        map[string]lib.HeldSubscription{},
+		binding:     map[string]bool{},
+		granted:     map[string]bool{},
 
 		grantedProfiles: map[string]bool{},
 		regrants:        []*regrantSlot{{}},
@@ -856,6 +861,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	if errors.Is(err, errHeldBack) {
 		d.noteWaiting(hk, del.Received(), waitBreaker)
 		log.Debug("held back at admission; the submission stays queued", "reason", waitBreaker)
+		d.sayHeld(ctx, log, del, hk, waitBreaker)
 		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
@@ -898,6 +904,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		}
 		d.noteWaiting(hk, del.Received(), why)
 		log.Debug("over a cap; the submission stays queued", "cap", why)
+		d.sayHeld(ctx, log, del, hk, why)
 		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
@@ -961,6 +968,9 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 			d.noteWaiting(hk, del.Received(), ReasonNoWorker)
 			log.Info("no worker took the task; the submission stays queued")
 		}
+		// Said while the holding is still this delivery's, so a redelivery
+		// can't dispatch or end the task between the release and the notice.
+		d.sayHeld(ctx, log, del, hk, handOffWait(err))
 		d.release(h, false)
 		if ctx.Err() == nil {
 			_ = del.Nak(d.cfg.RetryDelay)
@@ -1519,12 +1529,21 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 // spec.repositoryReads, and the task runs at the built-in read tier
 // (capability.TierRead, never in unattended mode), naming no cluster and no
 // trigger. A child qualifies as a top-level task does: the profile's opt-in
-// is what grants it, and the credential is the task's own. It is checked
-// before claimsOnlyTurn, which an opted-in profile's interactive turn would
-// otherwise take.
+// is what grants it, and the credential is the task's own. A child below any
+// trigger's run (unattendedChain: a built-in schedule's, an event's, or a
+// user schedule's, whose authority names the trigger as requester too)
+// doesn't: it runs at read, but for a run with nobody watching, and a
+// built-in schedule reaches the repository reads only through the broker's
+// schedule table (REPORT_VCS_READ_SCHEDULES), on the report credential of the
+// run it lists. Otherwise any scheduled run could reach them by delegating
+// to a profile that lists unattended. A user schedule's own run carries no
+// trigger and runs at its creator's tier, so at read it qualifies as its
+// creator's own turn would. It is
+// checked before claimsOnlyTurn, which an opted-in profile's interactive turn
+// would otherwise take.
 func repoReadTask(h *holding) bool {
 	return h.repositoryReads && h.tier == string(capability.TierRead) && !h.unattended &&
-		h.cluster == nil && h.trigger == nil
+		!h.unattendedChain && h.cluster == nil && h.trigger == nil
 }
 
 // claimsOnlyTurn reports whether h gets a claims-only credential-proxy

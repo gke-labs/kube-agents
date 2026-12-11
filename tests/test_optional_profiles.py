@@ -510,6 +510,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- if \$fa\.delegates \}\}\n\s*\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.fleetAudit.enabled" "field" "delegates"\) \}\}\n\s*\{\{- end \}\}\n\s*delegates: \{\{ \$fa\.delegates \}\}',
         )
 
+    def test_the_helpers_cluster_profile_guards_scripts_only(self):
+        # An older CRD would prune scriptsOnly and the profile would take
+        # prompt tasks, so the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpersCluster.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
+        )
+
     def test_the_project_planner_profile_guards_repository_reads(self):
         # Only true is guarded: an older CRD dropping false changes nothing.
         self.assertRegex(
@@ -805,6 +813,109 @@ class HelmHelpersProfileReuseValuesTest(unittest.TestCase):
         self.assertEqual(stripped, defaults)
 
 
+_HELPERS_CLUSTER_PERSONA = _REPO_ROOT / "agents" / "helpers-cluster" / "persona" / "persona.yaml"
+
+
+def _helpers_cluster_profiles(stdout: str) -> list:
+    return [
+        doc
+        for doc in yaml.safe_load_all(stdout)
+        if doc and doc.get("kind") == "AgentProfile" and doc["metadata"]["name"] == "helpers-cluster"
+    ]
+
+
+class HelmHelpersClusterProfileTest(unittest.TestCase):
+    """The helpers-cluster AgentProfile (#5622): helper scripts that read one
+    target cluster, one task per cluster."""
+
+    def _render(self, *extra: str) -> subprocess.CompletedProcess:
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_not_rendered_by_default(self):
+        self.assertEqual(_helpers_cluster_profiles(self._render().stdout), [])
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_enabled_renders_a_scripts_only_read_profile_on_the_cluster_target(self):
+        proc = self._render(
+            "--set", "profiles.helpersCluster.enabled=true",
+            "--set", "global.imageRegistry=us-docker.pkg.dev/my-proj/my-mirror",
+            "--set", "platformAgent.deployment.image.tag=v2026.12.04",
+        )
+        found = _helpers_cluster_profiles(proc.stdout)
+        self.assertEqual(len(found), 1, "expected exactly one AgentProfile/helpers-cluster")
+        spec = found[0]["spec"]
+        self.assertEqual(spec["persona"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/persona-helpers-cluster:v2026.12.04")
+        self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
+        # Read and unattended, and script runs alone: the gateway refuses a
+        # prompt task on it, and no chat session sees it as a delegate target.
+        # Unattended lets a scheduled run hand it a child; the CRD refuses
+        # that tier on it without scriptsOnly.
+        self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
+        self.assertIs(spec["scriptsOnly"], True)
+        # It ships with an empty allowlist.
+        self.assertNotIn("scripts", spec)
+        # The cluster target, all required, in the persona's order: the worker
+        # refuses a profile whose parameters differ from its persona's.
+        persona = yaml.safe_load(_HELPERS_CLUSTER_PERSONA.read_text(encoding="utf-8"))
+        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": True} for p in persona["parameters"]])
+        self.assertEqual([p["name"] for p in spec["parameters"]], ["project", "cluster", "location"])
+        self.assertNotIn("delegates", spec)
+        self.assertNotIn("clusterRef", spec)
+        self.assertNotIn("tools", spec)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_the_tier_and_scripts_only_are_not_values(self):
+        for flag in ("profiles.helpersCluster.allowedTiers={unattended}", "profiles.helpersCluster.scriptsOnly=false"):
+            cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+                   "--set", "profiles.helpersCluster.enabled=true", "--set", flag]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0, flag)
+            self.assertIn("additional properties", proc.stderr.lower(), flag)
+
+    def test_the_persona_grants_no_tools(self):
+        persona = yaml.safe_load(_HELPERS_CLUSTER_PERSONA.read_text(encoding="utf-8"))
+        self.assertEqual(persona["name"], "helpers-cluster")
+        self.assertFalse(persona.get("tools"))
+        persona_dir = _HELPERS_CLUSTER_PERSONA.parent
+        self.assertFalse((persona_dir / "skills").exists())
+        self.assertFalse((persona_dir / "mcp.yaml").exists())
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_a_custom_profile_may_not_take_its_name(self):
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+               "--set", "profiles.custom[0].name=helpers-cluster",
+               "--set", "profiles.custom[0].description=x",
+               "--set", "profiles.custom[0].persona.image=example.com/p:1"]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('the name "helpers-cluster" is reserved', proc.stderr)
+
+
+class HelmHelpersClusterProfileReuseValuesTest(unittest.TestCase):
+    """--reuse-values from a release before profiles.helpersCluster: the
+    template's copy of the defaults must equal values.yaml's."""
+
+    def _render(self, *extra: str) -> dict:
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        found = _helpers_cluster_profiles(out)
+        self.assertEqual(len(found), 1)
+        return found[0]["spec"]
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_only_enabled_set_renders_the_same_spec_as_the_defaults(self):
+        values = yaml.safe_load((_CHART / "values.yaml").read_text(encoding="utf-8"))
+        nulls = []
+        for key in values["profiles"]["helpersCluster"]:
+            if key != "enabled":
+                nulls += ["--set", f"profiles.helpersCluster.{key}=null"]
+        stripped = self._render("--set", "profiles.helpersCluster.enabled=true", *nulls)
+        defaults = self._render("--set", "profiles.helpersCluster.enabled=true")
+        self.assertEqual(stripped, defaults)
+
+
 class HelmProjectPlannerProfileTest(unittest.TestCase):
     """The project planner's AgentProfile (#8279): read-only answers about the
     install's own history, with repository reads and no cluster."""
@@ -850,13 +961,24 @@ class HelmProjectPlannerProfileTest(unittest.TestCase):
         self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
         self.assertIs(spec["repositoryReads"], True)
         # Nothing that would aim it at a cluster or let it hand work on.
-        for absent in ("clusterRef", "yieldToPinned", "delegates", "parameters", "scripts", "scriptsOnly"):
+        for absent in ("clusterRef", "yieldToPinned", "delegates", "scripts", "scriptsOnly"):
             self.assertNotIn(absent, spec)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_repository_reads_off_renders_false(self):
         proc = self._render("--set", "profiles.projectPlanner.enabled=true", "--set", "profiles.projectPlanner.repositoryReads=false")
         self.assertIs(self._profile(proc.stdout)["spec"]["repositoryReads"], False)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_its_parameters_are_the_personas(self):
+        # The review's canary sets dry_run, and the gateway refuses a parameter
+        # the card doesn't declare, so the chart's list is the persona's own.
+        persona = yaml.safe_load((_REPO_ROOT / "agents" / "project-planner" / "persona" / "persona.yaml").read_text(encoding="utf-8"))
+        want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
+        self.assertEqual(want, [("dry_run", False)])
+        spec = self._profile(self._render("--set", "profiles.projectPlanner.enabled=true").stdout)["spec"]
+        got = [(p["name"], bool(p.get("required", False))) for p in spec["parameters"]]
+        self.assertEqual(got, want)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_a_custom_profile_cannot_take_its_name(self):

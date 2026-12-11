@@ -29,8 +29,9 @@ var projectPlannerVendored = map[string]string{
 }
 
 // The persona loads and renders for core-agent with read_file and shell
-// alone (no web search, no MCP server), its four skills, and no parameters:
-// a consult names no target, and neither does the weekly review.
+// alone (no web search, no MCP server), its four skills, and one optional
+// parameter, dry_run, which the review's canary sets: a consult names no
+// target, and neither does the weekly review.
 func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	grantsExactly(t, renderShipped(t, p), persona.ToolReadFile, persona.ToolShell)
@@ -42,8 +43,8 @@ func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
 	if want := []string{"project-records", "project-review", "record-proposal", "version-control"}; !slices.Equal(skills, want) {
 		t.Errorf("skills = %v, want %v", skills, want)
 	}
-	if len(p.Manifest.Parameters) != 0 {
-		t.Errorf("parameters = %+v, want none", p.Manifest.Parameters)
+	if ps := p.Manifest.Parameters; len(ps) != 1 || ps[0].Name != "dry_run" || ps[0].Required {
+		t.Errorf("parameters = %+v, want dry_run alone, not required", ps)
 	}
 	if len(p.MCP.Servers) != 0 {
 		t.Errorf("MCP servers = %v, want none", p.MCP.Servers)
@@ -113,7 +114,7 @@ func TestTheProjectPlannerPersonaNamesNoPlatformHomeOrCluster(t *testing.T) {
 }
 
 // The weekly review and the chat proposal keep the lines that hold them to
-// no write (a person commits a proposed record, I-203) and keep a candidate
+// no write (a person commits a proposed record) and keep a candidate
 // in the digest to its links and label.
 func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)

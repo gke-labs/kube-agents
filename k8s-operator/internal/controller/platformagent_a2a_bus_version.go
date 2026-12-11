@@ -364,9 +364,10 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	pinned, wantV, wantVersioned := a2aBusPinned(want)
 	// One read of the servers decides this reconcile (the hold rule's
 	// invariant 4). A steady bus (on the operator's image at its record,
-	// not walking, its pods unchanged since the last read) isn't read.
+	// not walking, every server that answered the last read at the record,
+	// its pods unchanged since) isn't read.
 	var srv a2aBusServers
-	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV)
+	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV) && r.a2aBusServersSettled(agent)
 	if podsChanged := stsRead != nil && r.a2aBusPodsChanged(ctx, agent); stsRead != nil && (!steady || podsChanged) {
 		srv = r.readA2ABusServers(ctx, agent, stsRead)
 	}
@@ -377,6 +378,17 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	if recErr == nil && rec != nil && srv.anyRead && rec.Version.Less(srv.newest) {
 		raised = &a2aBusVersionRecord{Version: srv.newest}
 		rec = raised
+	}
+	// A read that found a server answering behind the record keeps the next
+	// pass reading: a hold is recomputed on every pass, never reported
+	// Current because the bus looks steady (#8951). A server that doesn't
+	// answer doesn't: alone it holds nothing on a bus that doesn't roll, and
+	// reading it each pass would cost a timeout every reconcile.
+	settledNow := false
+	if srv.read {
+		wasSettled := r.a2aBusServersSettled(agent)
+		settledNow = !wasSettled && recErr == nil && rec != nil && srv.answeredRun(rec.Version)
+		r.busServersSettled.Store(agent.UID, recErr == nil && rec != nil && srv.answeredRun(rec.Version))
 	}
 	switch {
 	case recErr != nil:
@@ -432,6 +444,13 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			d = guardA2ABusImage(want, rec, recErr, live)
 			if d.Refused == "" {
 				version = a2aBusCurrentState(wantV)
+				// Servers that answered behind the operator's version are
+				// mid-roll to it, whatever the record says: Current waits for
+				// them (#8986), and the pass looks again soon.
+				if behind := a2aBusServersBehind(srv, wantV); len(behind) > 0 {
+					version = a2aBusSteppingState(srv.oldest, wantV, wantV, "is there once every server is current on it ("+strings.Join(behind, ", ")+")")
+					requeue = a2aBusWalkPoll
+				}
 			}
 			if seeded != nil && d.Record == nil {
 				d.Record = seeded
@@ -501,6 +520,12 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 				}
 			}
 		}
+	}
+	if settledNow && requeue == 0 && !pinned && r.a2aBusWalkHoldsARequest(ctx, agent) {
+		// This read is what a busReplicas change or a reshape held as a walk
+		// under way (a2aBusWalking) waits for, and the hold is decided before
+		// this guard in a pass: come back soon so it is decided again.
+		requeue = a2aBusWalkPoll
 	}
 	r.warnA2ABusVersion(agent, version)
 	if d.Record != nil {

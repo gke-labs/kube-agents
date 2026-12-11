@@ -118,7 +118,7 @@ type PlatformAgentSpec struct {
 }
 
 // ProjectPlannerSpec names the install's project planner profile. The operator
-// renders the name into the credential broker and the A2A gateway. Only a
+// renders the name into the credential broker. Only a
 // profile task whose verified credential names this profile, compared exactly,
 // reads a project repository; with no name, nobody does, the curator included.
 type ProjectPlannerSpec struct {
@@ -211,7 +211,7 @@ type TierMember struct {
 	// carries it), their user id on Slack or Discord.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^,=\s]+$`
+	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
 	// +required
 	User string `json:"user"`
 
@@ -477,6 +477,11 @@ type PlatformAgentIntegrationSpec struct {
 	// Teams configures the Microsoft Teams integration.
 	// +optional
 	Teams *TeamsSpec `json:"teams,omitempty"`
+
+	// BillingExport lets the credential broker run its catalogue of read-only
+	// cost queries against the install's Cloud Billing export.
+	// +optional
+	BillingExport *BillingExportSpec `json:"billingExport,omitempty"`
 }
 
 // GoogleChatSpec contains the configuration for the Google Chat integration,

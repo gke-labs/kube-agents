@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The weekly project review's memory between runs, and the rules its digest keeps.
 
-The project planner's built-in schedule (`project-review`, and its canary) runs
+The project planner's built-in schedule (its canary, `project-review-canary`) runs
 once a week at the Unattended tier. Between runs it keeps one state record in
 the audit-report store, under its own trigger's stream, through the credential
 broker's report routes. Nothing else writes that stream.
@@ -35,9 +35,11 @@ The rules `save` holds, so a run can't break them by wording:
   CANDIDATE_LABELS and full https links. The candidates the digest names are
   exactly the state's new `named` keys.
 - No proposed record text in the digest.
-- `named` drops an entry when every link in its key is closed (the run lists
-  them in `closed_links`; a merged pull request is closed), or when it's older
-  than NAMED_MAX_AGE_DAYS.
+- `named` drops an entry when a record now covers it (the run lists its key
+  in `recorded`), or when it's older than NAMED_MAX_AGE_DAYS. A closed link
+  says nothing: a candidate's merged fix is closed when it's first named.
+- `reported` drops an entry when its item is closed or merged (the run lists
+  its ref in `closed`), or when it's older than REPORTED_MAX_AGE_DAYS.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -88,11 +90,33 @@ LINK_RE = re.compile(r"\Ahttps://[^\s/]+/[^\s]+\Z")
 CANDIDATE_LINE_RE = re.compile(r"^- candidate \((?P<label>[^)]*)\):(?P<links>.*)$")
 TIME_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\Z")
 FINGERPRINT_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-# Text only a proposed record carries: its frontmatter.
-PROPOSED_TEXT_RE = re.compile(r"(?im)^\s*(?:---\s*$|status:\s*proposed\b|type:\s*(?:decision|lesson|incident)\b)")
+# Text only a proposed record carries: its frontmatter's status and type lines,
+# also inside a blockquote. A bare `---` is a Markdown rule too, so it isn't one.
+PROPOSED_TEXT_RE = re.compile(r"(?im)^[\s>]*(?:status:\s*proposed\b|type:\s*(?:decision|lesson|incident)\b)")
+# A line that starts as a candidate line would, which must then be one
+# ("Candidates: none" and "Candidate facts: none" aren't).
+CANDIDATE_START_RE = re.compile(r"(?i)\Acandidate\s*[(:]")
+# Any other line naming a candidate beside a link is a candidate line reworded.
+CANDIDATE_WORD_RE = re.compile(r"(?i)\bcandidates?\b")
+LINK_IN_TEXT_RE = re.compile(r"https?://")
 
 RING_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
-STATE_KEYS = {"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "closed_links"}
+STATE_KEYS = {"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "recorded", "closed"}
+# What the run tells `save` to prune; never kept in the saved state.
+PRUNE_KEYS = ("recorded", "closed")
+
+
+# The worker exports a task's parameters as PROFILE_TASK_<NAME>; a canary's
+# schedule sets dry_run. As in audit_report.py: only an explicit false is live.
+SHADOW_TASK_ENV = "PROFILE_TASK_DRY_RUN"
+SHADOW_TASK_FALSE = frozenset({"false", "0", "no", "off"})
+# The envelope key the report store's readers mark a shadow stream by (report_status.SHADOW_KEY).
+SHADOW_KEY = "shadow"
+
+
+def task_is_shadow() -> bool:
+    raw = os.environ.get(SHADOW_TASK_ENV, "").strip()
+    return bool(raw) and raw.lower() not in SHADOW_TASK_FALSE
 
 
 class Refused(Exception):
@@ -163,7 +187,9 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
     for line in digest.splitlines():
         match = CANDIDATE_LINE_RE.match(line)
         if not match:
-            if line.lower().lstrip("-* ").startswith("candidate"):
+            if CANDIDATE_START_RE.match(line.lstrip("-* ")) or (
+                CANDIDATE_WORD_RE.search(line) and LINK_IN_TEXT_RE.search(line)
+            ):
                 raise Refused(f"a candidate line must read `- candidate (<label>): <links>`: {line[:120]!r}")
             continue
         label = match.group("label")
@@ -213,23 +239,24 @@ def check_state(state: Any) -> dict:
         links = key.split(" ")
         if not all(LINK_RE.match(link) for link in links) or key != candidate_key(links) or len(set(links)) != len(links):
             raise Refused(f"a named key is its links, sorted, joined by one space: {key[:120]!r}")
-    closed = state.get("closed_links", [])
-    if not isinstance(closed, list) or not all(isinstance(link, str) for link in closed):
-        raise Refused("closed_links is a list of links")
+    recorded = state.get("recorded", [])
+    if not isinstance(recorded, list) or not all(isinstance(key, str) for key in recorded):
+        raise Refused("recorded is a list of named keys a record now covers")
+    closed = state.get("closed", [])
+    if not isinstance(closed, list) or not all(isinstance(ref, str) for ref in closed):
+        raise Refused("closed is a list of reported refs now closed or merged")
     note = state.get("config_note")
     if note is not None and note != CONFIG_NOTE:
         raise Refused("config_note is only ever the window subcommand's note")
     return state
 
 
-def prune(table: dict, closed: set[str], now: datetime, max_age_days: int, by_links: bool) -> dict:
+def prune(table: dict, done: set[str], now: datetime, max_age_days: int) -> dict:
+    """``table`` without the keys in ``done`` and the entries older than ``max_age_days``."""
     kept = {}
     for key, when in table.items():
         first = parse_time(when)
-        if first is None or now - first > timedelta(days=max_age_days):
-            continue
-        refs = key.split(" ") if by_links else [key]
-        if all(ref in closed for ref in refs):
+        if first is None or now - first > timedelta(days=max_age_days) or key in done:
             continue
         kept[key] = when
     return kept
@@ -238,9 +265,20 @@ def prune(table: dict, closed: set[str], now: datetime, max_age_days: int, by_li
 def next_state(previous: dict, given: dict, digest: str | None, now: datetime) -> dict:
     """The state to save: ``given`` checked against ``previous`` and the digest, pruned. Refuses on a broken rule."""
     given = check_state(given)
-    closed = set(given.get("closed_links", []))
-    before = prune(previous.get("named", {}) if isinstance(previous.get("named"), dict) else {}, closed, now, NAMED_MAX_AGE_DAYS, True)
-    named = prune(given.get("named", {}), closed, now, NAMED_MAX_AGE_DAYS, True)
+    recorded = set(given.get("recorded", []))
+    previous_named = previous.get("named", {}) if isinstance(previous.get("named"), dict) else {}
+    for key in recorded:
+        if key not in previous_named:
+            raise Refused(f"only a candidate an earlier review named can be recorded: {key[:120]!r}")
+    before = prune(previous_named, recorded, now, NAMED_MAX_AGE_DAYS)
+    for key, when in before.items():
+        if given.get("named", {}).get(key) != when:
+            raise Refused(f"a named candidate keeps its first time until a record covers it or it ages out: {key[:120]!r}")
+    for field in ("named", "reported"):
+        for key, when in given.get(field, {}).items():
+            if parse_time(when) - now > timedelta(days=1):
+                raise Refused(f"a {field} entry is stamped in the future: {key[:120]!r}")
+    named = prune(given.get("named", {}), recorded, now, NAMED_MAX_AGE_DAYS)
     new = sorted(set(named) - set(before))
     if new and len(before) >= UNRECORDED_CAP:
         raise Refused(f"{len(before)} named candidates are still unrecorded; none may be named until fewer than {UNRECORDED_CAP} are")
@@ -260,9 +298,9 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime) -
             raise Refused("the digest names a candidate twice")
         if sorted(keys) != new:
             raise Refused("the candidates the digest names must be exactly the state's newly named ones")
-    out = {key: value for key, value in given.items() if key != "closed_links"}
+    out = {key: value for key, value in given.items() if key not in PRUNE_KEYS}
     out["named"] = named
-    out["reported"] = prune(given.get("reported", {}), closed, now, REPORTED_MAX_AGE_DAYS, False)
+    out["reported"] = prune(given.get("reported", {}), set(given.get("closed", [])), now, REPORTED_MAX_AGE_DAYS)
     data = record_bytes(out)
     if len(data) > STATE_MAX_BYTES:
         raise Refused(f"the state is over {STATE_MAX_BYTES} bytes")
@@ -275,7 +313,7 @@ def record_bytes(doc: dict) -> bytes:
 
 # --- a proposed record, for a person to commit ------------------------------------
 #
-# Brian's call on the chat path (12-07): no agent write. Asked in chat, the
+# The chat path writes nothing: asked in chat, the
 # planner replies with the ready-to-commit record file, its path, and a link to
 # GitHub's new-file page on the project repository. The person opens the pull
 # request, and a person merges it.
@@ -297,7 +335,7 @@ REFUSAL_UNPARSEABLE = "unparseable-ref"
 REFUSAL_NOT_MANAGED = "repo-not-managed"
 
 RECORD_KINDS = {"lesson": "LES", "decision": "DEC"}
-RECORD_ID_RE = re.compile(r"\A(?P<prefix>LES|DEC)-\d{4}-\d{3,4}\Z")
+RECORD_ID_RE = re.compile(r"\A(?P<prefix>LES|DEC)-\d{4}-\d{3,}\Z")
 REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 BRANCH_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
 TITLE_MAX = 120
@@ -441,6 +479,9 @@ class Store:
             "silent_ok": digest is None,
             "digest_fingerprint": state["digest_fingerprint"],
         }
+        # A canary's run (dry_run) is a shadow stream, which the store's default views leave out.
+        if task_is_shadow():
+            envelope[SHADOW_KEY] = True
         # The store takes a run record only when its run_id is the record's run.
         writes = [(rs.STATE_RECORD_PREFIX, record_bytes({**state, "run_id": self.run}))]
         if digest is not None:
@@ -528,7 +569,10 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now) ->
             days, note = stall_days(text)
             return 0, {"stall_days": days, "config_note": note}
         if args.command == "fingerprint":
-            items = json.loads(_read(args.items))
+            try:
+                items = json.loads(_read(args.items))
+            except ValueError:
+                raise Refused(f"{args.items} is not JSON") from None
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
                 raise Refused("--items is a JSON list of {ref, standing} objects")
             return 0, {"digest_fingerprint": fingerprint(items)}

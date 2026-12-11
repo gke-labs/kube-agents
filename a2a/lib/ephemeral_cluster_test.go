@@ -49,12 +49,15 @@ const (
 	// holds fifteen attempts and the jittered backoff between them, about
 	// 40s on average when every attempt hangs.
 	placementWait = 60 * time.Second
-	// placementSettle is how long the cluster gets after the stop before the
-	// first create, as in the measurement.
+	// placementSettle is how long the cluster gets after a surviving meta
+	// leader is ready before the first create, as in the measurement.
 	placementSettle = 5 * time.Second
-	// placementFormTimeout bounds the cluster forming and the R3 stream's
-	// first create.
+	// placementFormTimeout bounds the cluster forming, a surviving meta leader
+	// being ready after the stop, and the R3 stream's first create.
 	placementFormTimeout = 60 * time.Second
+	// placementPollInterval is how often the cluster and meta-leader readiness
+	// checks poll the servers.
+	placementPollInterval = 200 * time.Millisecond
 )
 
 func TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait(t *testing.T) {
@@ -70,9 +73,13 @@ func TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait(t *testing.T) {
 	}
 	stream := createR3Tasks(t, js)
 
-	// Stop a stream peer that isn't the client's server, and let the
-	// cluster notice.
+	// Stop a stream peer that isn't the client's server. When that peer was
+	// the meta leader, nats-server's 4s-9s election timeout can outlast a
+	// bare 5s sleep and leave the surviving servers mid-election when
+	// creates begin; wait for a surviving server to lead first, then give
+	// it the settle window to mark the stopped peer non-current.
 	servers[2].Kill()
+	waitForMetaLeader(t, servers[:2])
 	time.Sleep(placementSettle)
 
 	opts := EphemeralCreateOptions{
@@ -141,7 +148,25 @@ func startBusCluster(t *testing.T) []bustest.Server {
 		if time.Now().After(deadline) {
 			t.Fatalf("after %s: %d of %d clustered, %d meta leaders", placementFormTimeout, clustered, len(servers), leaders)
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(placementPollInterval)
+	}
+}
+
+// waitForMetaLeader waits until one of the given servers reports itself the
+// JetStream meta leader.
+func waitForMetaLeader(t *testing.T, servers []bustest.Server) {
+	t.Helper()
+	deadline := time.Now().Add(placementFormTimeout)
+	for {
+		for _, s := range servers {
+			if s.JetStreamIsLeader() {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after %s: none of %d surviving servers is meta leader", placementFormTimeout, len(servers))
+		}
+		time.Sleep(placementPollInterval)
 	}
 }
 

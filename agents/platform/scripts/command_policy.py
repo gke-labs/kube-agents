@@ -554,6 +554,9 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # only: no SOP names a single-template `describe`, which stays refused
         # with `create` and `delete`, and the tests assert it.
         ("compute", "instance-templates", "list"),
+        # Per-instance status (`instanceStatus`, `currentAction`) for the TPU
+        # `vm-repair-stuck` and `slice-mig-stuck-updating` skills (#6971).
+        ("compute", "instance-groups", "managed", "list-instances"),
         ("compute", "sole-tenancy", "node-groups", "list"),
         ("compute", "sole-tenancy", "node-groups", "list-nodes"),
         # The daily `gcp-networking-fabric-audit` cron executes
@@ -605,6 +608,9 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("compute", "machine-types", "list"),
         ("compute", "regions", "describe"),
         ("compute", "regions", "list"),
+        # Specific reservation slot count (`count` vs `inUseCount`) for the
+        # `tpu-reservation-stockout` skill (#6971).
+        ("compute", "reservations", "describe"),
         ("compute", "reservations", "list"),
         ("compute", "snapshots", "describe"),
         ("compute", "snapshots", "list"),
@@ -1000,6 +1006,10 @@ KUBECTL_RAW_COLLECTIONS: frozenset[str] = frozenset(
         "/apis/metrics.k8s.io/v1beta1/pods",
         "/apis/networking.k8s.io/v1/ingresses",
         "/apis/networking.k8s.io/v1/networkpolicies",
+        # Istio's ServiceEntries, for fleet-audit §2.19: `v1` from Istio 1.22,
+        # `v1beta1` before it. No other Istio kind is admitted.
+        "/apis/networking.istio.io/v1/serviceentries",
+        "/apis/networking.istio.io/v1beta1/serviceentries",
         "/apis/policy/v1/poddisruptionbudgets",
         "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
         "/apis/rbac.authorization.k8s.io/v1/clusterroles",

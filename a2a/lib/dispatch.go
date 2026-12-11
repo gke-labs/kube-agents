@@ -53,7 +53,7 @@ const ProfileLeaseRefusedPod = "_refused"
 
 // DispatcherSession is the `from.session` of the terminals the profile
 // dispatcher writes on a profile task's `…supervisor` subject (a refusal at
-// admission, a lease or deadline failure). A consumer that names its
+// admission, a lease or deadline failure), and of its hold notice there. A consumer that names its
 // supervisor (AgreementPolicy.Supervisor) lists it in OtherSupervisors to
 // read them.
 const DispatcherSession = "dispatcher"
@@ -243,6 +243,13 @@ type DispatchAccept struct {
 	Accepted bool   `json:"accepted"`
 	// Reason says why an offer is declined.
 	Reason string `json:"reason,omitempty"`
+	// RestartsAfterTask says that the worker ends after each task that
+	// reached its start, so that the kubelet starts its container again.
+	// Only a profile worker that runs this way sets it (the worker adapter's
+	// RestartAfterTask), on each answer; every other worker leaves the key
+	// out. No reader uses it yet: the dispatcher decodes it and does nothing
+	// with it.
+	RestartsAfterTask bool `json:"restartsAfterTask,omitempty"`
 }
 
 // Validate reports the first way a is malformed, or nil.
@@ -578,9 +585,10 @@ type DispatchProfile struct {
 	RepositoryReads bool `json:"repositoryReads,omitempty"`
 	// ScriptsOnly, set, makes the profile take script-run tasks alone
 	// (spec.scriptsOnly, #5622): the dispatcher refuses a submission whose
-	// trigger names no script. The gateway refuses the same first, from the
-	// card; this holds one an older gateway sent. An older dispatcher
-	// ignores the field and admits it, as it does today.
+	// trigger names no script and that carries no child script. The
+	// gateway refuses the same first, from the card; this holds one an
+	// older gateway sent. An older dispatcher ignores the field and admits
+	// it, as it does today.
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// JobTemplateRef says which rendering of the profile's own
 	// DispatchJobTemplates in the profile namespace holds its Job template.

@@ -141,8 +141,9 @@ steps:
   # context is the repository root rather than deploy/sandbox because it ships
   # the same credential-proxy client and PATH script the agent image does (the
   # root Makefile's docker-build-sandbox says why copying them would let the
-  # two drift). No cache ref: the base is a python image and the build is
-  # short enough that a cold one costs less than maintaining the ref.
+  # two drift). No cache ref: the base is a python image, the one Go build is
+  # yq's, and the build is short enough that a cold one costs less than
+  # maintaining the ref.
   - id: sandbox
     name: "gcr.io/cloud-builders/docker"
     waitFor: ["-"]
@@ -158,6 +159,8 @@ steps:
       - "deploy/sandbox/Dockerfile"
       - "--build-arg"
       - "PYTHON_IMAGE=$_DOCKER_HUB_MIRROR/library/python"
+      - "--build-arg"
+      - "GOLANG_IMAGE=$_DOCKER_HUB_MIRROR/library/golang"
       - "."
 
   # k8s-operator/Dockerfile shares no stage with the agent images, so it starts
@@ -244,8 +247,9 @@ steps:
   # which copies the credential broker's shim client from agents/platform/scripts - each
   # Dockerfile's header says which. One step rather than one each: they share the Go
   # module download layer, which the daemon serves to the ones after the first.
-  # The cluster, tse, fleet-audit, helpers and project-planner AgentProfiles' personas
-  # (a2a/Dockerfile.persona-cluster, -tse, -fleet-audit, -helpers and -project-planner, contexts
+  # The cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner
+  # AgentProfiles' personas (a2a/Dockerfile.persona-cluster, -tse, -fleet-audit,
+  # -helpers, -helpers-cluster and -project-planner, contexts
   # agents/<name>/persona, as docker-publish-ghcr.yml builds them) ride along:
   # Debian images with a package upgrade and one COPY each, and the upgrade is
   # one layer for all of them, so they add seconds, not minutes.
@@ -297,6 +301,8 @@ steps:
         build_and_push persona-fleet-audit "$_PERSONA_FLEET_AUDIT_URI" agents/fleet-audit/persona
         # The helpers profile's persona, the same shape (#5622).
         build_and_push persona-helpers "$_PERSONA_HELPERS_URI" agents/helpers/persona
+        # The helpers-cluster profile's persona, the same shape (#5622).
+        build_and_push persona-helpers-cluster "$_PERSONA_HELPERS_CLUSTER_URI" agents/helpers-cluster/persona
         # The project planner profile's persona, the same shape (#8279).
         build_and_push persona-project-planner "$_PERSONA_PROJECT_PLANNER_URI" agents/project-planner/persona
 
@@ -452,6 +458,7 @@ substitutions:
   _PERSONA_TSE_URI: ""
   _PERSONA_FLEET_AUDIT_URI: ""
   _PERSONA_HELPERS_URI: ""
+  _PERSONA_HELPERS_CLUSTER_URI: ""
   _PERSONA_PROJECT_PLANNER_URI: ""
   # Empty means the replay-shadow-proxy step is a no-op; hack/ci-deploy.sh sets
   # it under EVAL_REPLAY_SHADOW=true.
