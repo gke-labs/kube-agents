@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -238,7 +237,7 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 		return nil
 	}
 	if len(query) > projectQueryTextCap {
-		query = truncateBytesOnRune(query, projectQueryTextCap)
+		query = truncateBytes(query, projectQueryTextCap)
 	}
 	rctx, cancel := context.WithTimeout(ctx, projectRecallTimeout)
 	defer cancel()
@@ -286,13 +285,17 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 	return []lib.Part{{Kind: "text", Text: projectRecallText(kept)}}
 }
 
-// projectQueryTextCap is the request's query cap (2 KiB once trimmed).
-const projectQueryTextCap = 2 << 10
+// projectQueryTextCap is the request's query cap (2 KiB once trimmed), and
+// projectQueryTaskCap its task field's.
+const (
+	projectQueryTextCap = 2 << 10
+	projectQueryTaskCap = 256
+)
 
 // projectQueryTask is taskID as the request's task field carries it, or ""
 // when it isn't an id's shape: the curator logs it, so it must be one.
 func projectQueryTask(taskID string) string {
-	if len(taskID) > 256 || taskID == "" {
+	if len(taskID) > projectQueryTaskCap || taskID == "" {
 		return ""
 	}
 	for i, r := range taskID {
@@ -374,15 +377,4 @@ func projectRecallField(s string) string {
 // covers both, in any case and spacing).
 func projectRecallSanitize(s string) string {
 	return memory.SanitizeUntrustedMemoryText(s)
-}
-
-// truncateBytesOnRune is s cut to at most n bytes, on a rune boundary.
-func truncateBytesOnRune(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
 }
