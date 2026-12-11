@@ -778,7 +778,8 @@ client.
 
 `own_release: release` is a write by a client other than `kubectl` to one of these:
 
-- an object in the release namespace or in `<release namespace>-profiles`;
+- an object in the release namespace or in `<release namespace>-profiles`, or either Namespace
+  object itself;
 - a cluster-scoped object in the `rbac.authorization.k8s.io` or `admissionregistration.k8s.io`
   group named `<release name>-...`;
 - an object whose live copy carries the `meta.helm.sh/release-name` and
