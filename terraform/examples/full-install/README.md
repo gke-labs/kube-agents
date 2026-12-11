@@ -31,7 +31,9 @@ install without the interview.
   [Remote state](#remote-state)), its read-only project roles, optionally
   (`enable_calendar_mode_advice = true`) a project custom role carrying
   `compute.advice.calendarMode` alone for the capacity-obtainability skill's
-  future-window probe, and the Workload
+  future-window probe, optionally (`billing_export`) the two custom roles of the
+  [billing export queries](../../../docs/site/src/content/docs/deploy/billing-queries.md)
+  with the chart's `billingExport` setting, and the Workload
   Identity binding to the agent KSA (`agent_ksa_name`,
   `kubeagents-platform-agent` by default; see
   [IAM roles](#iam-roles-permission_set-and-project_roles) below), and, when
@@ -796,7 +798,10 @@ declaration; the composition run directly does not. A composition applied direct
 install also applies no CRDs: run `kubectl --context gke_<project>_<region>_<cluster> apply
 --server-side --force-conflicts -f charts/kube-agents/crds/` first, through the install's own context
 as `upgrade.sh` does, or a `spec.scope` the served schema does not know is pruned on write and, the
-release record then carrying it, never re-sent. The identity running the apply needs
+release record then carrying it, never re-sent. From a release before 0.32.0, set `spec.mode` before
+the CRDs, as `upgrade.sh` does
+([Moving to the A2A stack](../../../docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack)).
+The identity running the apply needs
 to set IAM policy in each project named, and, with `enable_drift_pubsub` on, to create a Log Router
 sink there, read the project's number and mint its Logging service agent
 ([Drift audit-log ingress](#drift-audit-log-ingress) has what each listed project gets). The release's dependency on the module orders creation,
@@ -1098,9 +1103,8 @@ each listed project (`roles/owner` carries them). The installer's front doors
 probe the first in each `SCOPE_PROJECTS` entry the sinks will cover before an apply
 and refuse naming
 the project ([`scripts/installer/README.md`](../../../scripts/installer/README.md));
-a hand-driven apply, and a selector's members on any route, have no probe: a number it cannot read fails the plan, or the apply at
-that read when the plan deferred it (a first install, or any apply that
-enables an API), and an agent or grant it cannot make stops the apply with
+a hand-driven apply, and a selector's members on any route, have no probe: a number it cannot read fails the plan,
+which reads every number outside the module's `depends_on`, and an agent or grant it cannot make stops the apply with
 the host's trio untouched and every source sink held back until the next
 apply, as
 [the module's README](../../modules/drift-pubsub/README.md#exporting-the-scopes-other-projects)

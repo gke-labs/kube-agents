@@ -53,10 +53,19 @@ const ProfileLeaseRefusedPod = "_refused"
 
 // DispatcherSession is the `from.session` of the terminals the profile
 // dispatcher writes on a profile task's `…supervisor` subject (a refusal at
-// admission, a lease or deadline failure). A consumer that names its
+// admission, a lease or deadline failure), and of its hold notice there. A consumer that names its
 // supervisor (AgreementPolicy.Supervisor) lists it in OtherSupervisors to
 // read them.
 const DispatcherSession = "dispatcher"
+
+// IsDispatcherHoldNotice is whether s, on env, is the profile dispatcher's
+// hold notice: the one non-final status a supervisor subject carries, a
+// submitted status from DispatcherSession saying the task is held queued
+// (#4362). A reader that decides a task never started, or never sent its
+// first event, reads past it: the task is still queued, not started.
+func IsDispatcherHoldNotice(env *Envelope, s StatusUpdate) bool {
+	return env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted
+}
 
 // DispatchSubject is where the dispatcher hands a task to one worker pod of
 // a (profile, tier) pool.
@@ -158,8 +167,8 @@ type DispatchMessage struct {
 	Reason string `json:"reason,omitempty"`
 	// TaskCredential and ProxyToken are the task's own credentials (#3889,
 	// a2a/taskcred), minted for the confirmed pod. A confirm only, and only
-	// when the dispatcher has a task-signing key; without them the worker
-	// keeps its pod-level grants. TaskCredential (audience nats) is what the
+	// when the dispatcher has a task-signing key; without TaskCredential the
+	// worker runs no task. TaskCredential (audience nats) is what the
 	// worker presents on its task connection to the bus. ProxyToken
 	// (audience credential-proxy) confines the task to the cluster the
 	// dispatcher checked at admission. A task that names no cluster gets
@@ -168,7 +177,11 @@ type DispatchMessage struct {
 	// routes (#5619), and a top-level interactive turn whose run claims the
 	// verifier checked, which gets a claims-only credential with no target,
 	// carrying its requester and interactive, that grants nothing (#5624,
-	// taskcred.Claims.ClaimsOnly). Both name the task, its profile and tier, the pod and its UID,
+	// taskcred.Claims.ClaimsOnly), and a read-tier task of a profile that set
+	// spec.repositoryReads, which gets a repository-read credential with no
+	// target that the broker holds to the version-control read verbs (#8290,
+	// taskcred.Claims.RepoRead) and takes precedence over the claims-only
+	// one. Each names the task, its profile and tier, the pod and its UID,
 	// and expire at the task's deadline plus a clock-skew allowance, never
 	// past the configured maximum lifetime.
 	TaskCredential string `json:"taskCredential,omitempty"`
@@ -230,6 +243,13 @@ type DispatchAccept struct {
 	Accepted bool   `json:"accepted"`
 	// Reason says why an offer is declined.
 	Reason string `json:"reason,omitempty"`
+	// RestartsAfterTask says that the worker ends after each task that
+	// reached its start, so that the kubelet starts its container again.
+	// Only a profile worker that runs this way sets it (the worker adapter's
+	// RestartAfterTask), on each answer; every other worker leaves the key
+	// out. No reader uses it yet: the dispatcher decodes it and does nothing
+	// with it.
+	RestartsAfterTask bool `json:"restartsAfterTask,omitempty"`
 }
 
 // Validate reports the first way a is malformed, or nil.
@@ -545,6 +565,13 @@ type DispatchProfile struct {
 	// when false, and ignored by a dispatcher from before it, which decodes
 	// the config without refusing unknown fields.
 	Pinned bool `json:"pinned,omitempty"`
+	// TargetShape is the target-shape mark of a bound profile:
+	// TargetShapeNamespace, or empty and absent on a profile with no mark.
+	// The dispatcher reads it into the line and does not act on it.
+	// ValidTargetShape says whether the mark is one this build knows; a line
+	// with another mark decodes, and Validate does not refuse it, so one such
+	// line does not hold the whole config.
+	TargetShape TargetShape `json:"targetShape,omitempty"`
 	// Scripts are the helper scripts the profile allowlists
 	// (spec.scripts, #5622). The dispatcher refuses a submission naming a
 	// script not listed here. A script-run task's path comes from here,

@@ -366,8 +366,9 @@ type AgentScheduleRun struct {
 	// Reason is why the run's task ended, as the gateway names it: the
 	// bare token of the executor's terminal reason, for example
 	// deadline-exceeded, script-timeout or canceled-by-request, and never
-	// its detail. Empty when the run completed, when the task gave no token
-	// the gateway knows, and on a Lost run.
+	// its detail; or no-stored-report, a completed run whose schedule stores
+	// its report that stored none. Empty when the run succeeded, when the
+	// task gave no token the gateway knows, and on a Lost run.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{1,64}$`
 	// +optional
 	Reason string `json:"reason,omitempty"`
@@ -398,6 +399,10 @@ type AgentScheduleStatus struct {
 	// ActiveTaskStartedAt is when the run in flight was accepted.
 	// +optional
 	ActiveTaskStartedAt *metav1.Time `json:"activeTaskStartedAt,omitempty"`
+	// ActiveTaskDeadlineSeconds is the deadline of the run in flight, in seconds after ActiveTaskStartedAt, as given when it was accepted.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ActiveTaskDeadlineSeconds *int64 `json:"activeTaskDeadlineSeconds,omitempty"`
 	// LastTaskID is the most recent run's task.
 	// +optional
 	LastTaskID string `json:"lastTaskID,omitempty"`
@@ -452,7 +457,7 @@ type AgentScheduleStatus struct {
 // +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=`.spec.schedule`
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profileRef.name`
 // +kubebuilder:printcolumn:name="Suspend",type=boolean,JSONPath=`.spec.suspend`
-// +kubebuilder:printcolumn:name="Next",type=date,JSONPath=`.status.nextScheduleTime`
+// +kubebuilder:printcolumn:name="Next",type=string,JSONPath=`.status.nextScheduleTime`
 // +kubebuilder:printcolumn:name="Last",type=string,JSONPath=`.status.lastOutcome`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.lastReason`
 

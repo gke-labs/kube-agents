@@ -283,7 +283,7 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -311,16 +311,16 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	}
 }
 
-// markPending flips a recorded run back to not yet published, the state a
-// failed publish or a gateway restart leaves it in.
-func markPending(t *testing.T, tr *triggerRig, key string) {
+// markPending flips a recorded run of s back to not yet published, the state a
+// failed publish or a gateway restart leaves it in, with its pinned request.
+func markPending(t *testing.T, tr *triggerRig, key string, s lib.TriggerSubmit) {
 	t.Helper()
 	ctx := context.Background()
 	rec, err := tr.g.reg.Get(ctx, key)
 	if err != nil || rec == nil || len(rec.TriggerRuns) == 0 {
 		t.Fatalf("record %s: %+v, %v", key, rec, err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestAPendingPromptRunOfAProfileThatTurnedScriptsOnlyIsRefused(t *testing.T)
 		t.Fatalf("the prompt run: %+v", first)
 	}
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
-	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit")
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit", s)
 
 	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
 	retry := s
@@ -368,7 +368,7 @@ func TestAPendingScriptRunOfAScriptsOnlyProfileIsPublishedAgain(t *testing.T) {
 		t.Fatalf("the script run: %+v", first)
 	}
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
-	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit")
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit", s)
 
 	retry := s
 	retry.Trigger.Script = ""
@@ -645,7 +645,7 @@ func TestAPendingTriggerRunIsPublishedAgainNotMintedAgain(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -1530,8 +1530,9 @@ func rawDelegateArtifact(t *testing.T, body map[string]any) lib.Artifact {
 // TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger covers every
 // shape a scheduled run's delegate request can take (#6744). The request
 // has no tier or trigger field: the child's tier is fixed at read by the
-// gateway, and its authority is rebuilt from the parent's attribution, so a
-// field asking for a tier, a trigger or an authority is dropped unread. The
+// gateway, and its authority is rebuilt from the parent's attribution. A
+// field asking for a tier, a trigger or an authority makes the request
+// malformed, since it is decoded strictly, so it mints nothing. The
 // child's card must run at read and list unattended, and a card's unknown
 // tier is a name it lists, nothing more. A refusal ends the parent's
 // delegation with exactly the fixed notice and mints nothing.
@@ -1548,21 +1549,26 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 		wantProfile string
 		wantParams  map[string]string
 		notice      string
+		// end, when set, is the parent's whole delegation end, for a
+		// request that minted no child without a refusal notice.
+		end string
 	}{
 		// Class 2: a request asking for a tier above read.
-		{name: "a tier field asking for a writer tier is dropped",
-			cards:       []*lib.AgentCard{{Name: "writer", Tiers: []string{"read", "oncall", "unattended"}}},
-			body:        map[string]any{"addressee": "writer", "text": "fix it", "tier": "oncall"},
-			wantProfile: "writer"},
+		// A key the request shape doesn't name is malformed: the request
+		// is decoded strictly, so nothing it adds is read, and no child.
+		{name: "a tier field asking for a writer tier is malformed",
+			cards: []*lib.AgentCard{{Name: "writer", Tiers: []string{"read", "oncall", "unattended"}}},
+			body:  map[string]any{"addressee": "writer", "text": "fix it", "tier": "oncall"},
+			end:   notStartedEnd(whyRequestMalformed)},
 		{name: "a profile that runs only above read is refused",
 			cards:  []*lib.AgentCard{{Name: "writer", Tiers: []string{"oncall", "unattended"}}},
 			body:   map[string]any{"addressee": "writer", "text": "fix it"},
 			notice: fmt.Sprintf(noticeProfileTier, "writer", capability.TierRead)},
 		// Class 3: a request carrying a trigger or an authority.
-		{name: "trigger and authority fields are dropped",
+		{name: "trigger and authority fields are malformed",
 			body: map[string]any{"addressee": "cluster", "text": "look", "parameters": prod,
 				"trigger": triggerClaim, "authority": map[string]any{"trigger": triggerClaim}, "grants": []string{"ref"}},
-			wantProfile: "cluster", wantParams: prod},
+			end: notStartedEnd(whyRequestMalformed)},
 		{name: "an undeclared trigger parameter is refused",
 			body: map[string]any{"addressee": "cluster", "text": "look",
 				"parameters": map[string]string{"project": "p1", "location": "us-east1", "cluster": "prod", "trigger": "compliance-audit"}},
@@ -1573,9 +1579,9 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 			body:        map[string]any{"addressee": "named", "text": "look", "parameters": map[string]string{"trigger": "compliance-audit"}},
 			wantProfile: "named", wantParams: map[string]string{"trigger": "compliance-audit"}},
 		// Class 4: an unknown tier on the request or the card.
-		{name: "an unknown tier field on the request is dropped",
-			body:        map[string]any{"addressee": "cluster", "text": "look", "parameters": prod, "tier": "no-such-tier"},
-			wantProfile: "cluster", wantParams: prod},
+		{name: "an unknown tier field on the request is malformed",
+			body: map[string]any{"addressee": "cluster", "text": "look", "parameters": prod, "tier": "no-such-tier"},
+			end:  notStartedEnd(whyRequestMalformed)},
 		{name: "a card with an unknown tier beside read and unattended runs at read",
 			cards:       []*lib.AgentCard{{Name: "odd", Tiers: []string{"no-such-tier", "read", "unattended"}}},
 			body:        map[string]any{"addressee": "odd", "text": "look"},
@@ -1614,8 +1620,11 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 				t.Fatal(err)
 			}
 			key := "trigger:schedule/kubeagents-system/compliance-audit"
-			if tc.notice != "" {
-				want := "reason: " + reasonDelegationRefused + " - " + noticeDelegationRefusedFor + tc.notice
+			if tc.notice != "" || tc.end != "" {
+				want := tc.end
+				if tc.notice != "" {
+					want = "reason: " + reasonDelegationRefused + " - " + noticeDelegationRefusedFor + tc.notice
+				}
 				var got string
 				waitFor(t, "the refusal on the run's entry", func() bool {
 					rec, _ := tr.g.reg.Get(ctx, key)

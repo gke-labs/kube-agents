@@ -438,12 +438,16 @@ job reports a check failure, once. A role bound to the ServiceAccount's own
 Workload Identity principal is not checked (#3450). Then `gcloud projects get-iam-policy` runs for the management project and
 each project in the resolved `spec.scope` (`fleet_scope_targets`), four at a
 time, and every role bound to one of those accounts that is not in the script's
-`READ_ONLY_ROLES` is a finding. `tests/test_agent_iam_ceiling.py` holds that
+`READ_ONLY_ROLES` is a finding, with one exception: on an install that sets
+`spec.integration.billingExport`, the custom role `kubeAgentsBillingExportJobs` is
+expected on that setting's `jobProject`, matched by its name, whether the project or an
+organisation owns the role. `tests/test_agent_iam_ceiling.py` holds that
 list equal to `read_only_roles` in the full-install composition.
 
 It keeps a ledger at `profiles/platform/cron/sa_role_watch.json`, the way
 `stall-watch` does, so chat hears a role on the tick it first appears and again
-when it goes. A role still held is said again once a day, on the first tick from
+when it goes. A reported job role that the billing setting then starts to expect leaves the ledger
+with no line. A role still held is said again once a day, on the first tick from
 12:00 UTC (`REMIND_HOUR_UTC`), for the reason `kanban-board-health` repeats a
 stuck card weekly: a grant said once in a busy channel can be missed, and nothing else would raise it
 again. Any other tick on an unchanged account prints nothing. That is why it can run

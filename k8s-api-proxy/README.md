@@ -186,7 +186,7 @@ ends, so a watch or an `exec` session is recorded when it closes. The event hold
 authenticator names them), the
 cluster, the API server's classification of the request, the outcome (`forwarded`,
 `unauthenticated`, `auth_unavailable` when the TokenReview or a key set fetch fails, `refused` with its reason,
-`upstream_error`, `canceled` when the caller gives up, `throttled` when the in-flight cap or a caller's own limit
+`upstream_error` (with the reason `upstream_fail_fast` when the handler answered without a connection attempt), `canceled` when the caller gives up, `throttled` when the in-flight cap or a caller's own limit
 answered 429 (only the caller's limit sets a reason), or `aborted` when a response fails mid-copy otherwise or an upgrade's 101 cannot be
 written), the status, the duration, and the response cache's result when the cache handled the request (a `hit` or `coalesced` request never reached the cluster). An upgraded session that breaks off after its 101 is recorded as
 `forwarded`, because the reverse proxy reports nothing about the stream itself. The handler
@@ -241,6 +241,73 @@ over it is answered `429 Too Many Requests` with `Retry-After: 1`, which client-
 `kubectl`, waits out and retries up to ten times. A watch and the `log`, `exec`, `attach`,
 `portforward` and `proxy` subresources stay open for as long as the caller follows them, and take
 no slot.
+
+A cluster that cannot be reached can fill those slots, each request waiting for a connection
+attempt of its own to fail. The handler can answer for such a cluster instead. This is off by
+default: `--connect-failure-ttl` (`Config.ConnectFailureTTL`) turns it on with the length of the
+window, and `5s` is a reasonable one.
+
+| Flag                    | Environment variable             | Meaning                                                                                                                                                                                                                                                                                         |
+| ----------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--connect-failure-ttl` | `KUBE_PROXY_CONNECT_FAILURE_TTL` | The window, a duration with its unit (`5s`, not `5`). `0`, the default, is off, and so is a zero `Config.ConnectFailureTTL`. A negative value stops the binary at startup; the library reads a negative `Config` field as off. A variable that does not parse logs a warning and leaves it off. |
+
+Turned on, it works like this. When the upstream fails to connect to a cluster twice, the second
+attempt begun after the first was seen to fail, within a minute of it, and with no sign from
+that cluster between the two, the handler answers the cluster's requests with the same `502`
+and without calling the upstream. A sign is a response of any status or a newly established
+connection. A failure to connect is a name that does not resolve, a dial that is refused or
+times out, a TLS handshake that fails or times out, or an outbound proxy that refuses the
+tunnel. Nothing else counts: not a response, nor a connection that broke after it was
+established, a failed endpoint resolution, a missing upstream credential, or a request whose
+caller left. Attempts that fail together count once, a failure of an attempt that began before
+the cluster's last sign is ignored, and so is the failed dial of an upgrade (`exec`, `attach`,
+`port-forward`), which dials a connection of its own each time and so says nothing about the
+pooled connections reads use. No response is replayed, so a `401` or `403` is never answered
+from it.
+
+The window lasts the configured time. Then one request, the probe, is forwarded, and every other
+request for the cluster, an upgrade included, is still answered at once until a probe gives a
+sign or ends; a probe that has given none for a whole window is joined by a second. A sign from
+the cluster, to a probe or to a request forwarded earlier, ends the window; a probe that fails
+to connect starts the next one; a probe that ends any other way hands the probe to the next
+request. No other failure seen while a window is open lengthens it, the late failure of a
+probe that a second one replaced included, and a probe is admitted at most one window after the
+one before. So a cluster that came back is refused for less than two windows plus the time a
+probe takes to connect. An answer given this way is audited as
+`upstream_error` with `rejection_reason` `upstream_fail_fast` and counted in
+`kubeagents_kube_proxy_upstream_fail_fast_total`; an attempt that failed is an `upstream_error`
+with no reason.
+
+What turning it on trades, and where it does not help:
+
+- A short failure of something that is not the cluster, such as an egress proxy or a resolver,
+  fails connections to every cluster behind it. Each of those clusters is then refused for up to
+  a window after the proxy or resolver recovers, where without this the next request succeeds.
+- It engages only when attempts fail. A caller that gives up before the 30-second dial timeout
+  leaves nothing counted, so a cluster that drops packets, met by callers with short deadlines,
+  never opens a window. The response cache is such a caller: a `get` or `list` it fetches has a
+  60-second deadline that starts before the dial, so behind an outbound proxy that leaves
+  `CONNECT` unanswered, where an error would count, the fetch ends on its deadline and is not
+  counted. A cluster like that, met only by cached reads, never opens a window.
+- The count is kept per cluster and caller partition in each replica, so every replica needs two
+  failed attempts of its own. Up to 4096 cluster and partition pairs are tracked per replica,
+  each for up to about two minutes after it last failed (the count lasts a minute, and stale
+  ones are dropped at most once a minute, on a request); a pair past that is never answered
+  for.
+- The requests already connecting when the window opens each wait out their own attempt, and a
+  cluster that accepts connections and then answers slowly is not covered.
+- The connect timeouts are unchanged: `pkg/upstream` dials with the 30-second timeout of
+  client-go and `net/http` and their 10-second TLS handshake timeout, a connection
+  `StaticConfig.CAFile` (`--upstream-ca-file`) verifies is dialled by `certreload` with the same
+  two values, and no transport has a response-header timeout, because a large list can take tens
+  of seconds to its first byte. Behind an outbound proxy (`HTTPS_PROXY`) the dial timeout covers
+  only the TCP connection to the proxy: the wait for the proxy's answer to `CONNECT` is bounded
+  by `net/http`'s own one minute, so a request to a dead cluster can hold a slot that long.
+
+A custom `UpstreamTransport` takes part by returning an `*UpstreamConnectError`, which
+`RoundTripUpstream` does for one built on `net/http`. Off, `RoundTripUpstream` is a plain round
+trip and the handler keeps no state and forwards as if none of this existed; the counter
+`kubeagents_kube_proxy_upstream_fail_fast_total` is still exported, at `0`.
 
 Gauges on the metrics listener show how full the proxy is.
 `kubeagents_kube_proxy_in_flight_slots_in_use` is the shared slots held right now and
@@ -459,7 +526,9 @@ starts nothing.
 
 Each kube-agents GitHub Release attaches the binary for Linux and macOS on amd64 and arm64
 (`k8s-api-proxy_<X.Y.Z>_<os>_<arch>.tar.gz`), for running the proxy outside a cluster; verify an
-archive against the release's signed `checksums.txt`. `k8s-api-proxy --version` prints the release an
+archive against the release's signed `checksums.txt`. Its `licenses/` directory holds the licenses of the
+third-party Go modules compiled into the binary; archives from releases before the directory was
+added have none. `k8s-api-proxy --version` prints the release an
 archive was built for; an image prints the commit it was built from, and a local build
 prints `dev`. Archives from releases before the flag existed have no `--version`. Releases published before the pipeline built
 it carry none.
@@ -765,7 +834,7 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 ```
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
-`AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
+`AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `UpstreamConnectError`, `RoundTripUpstream`, `WithConnectFailures`, `AuditSink`, `CacheStore`,
 `AuditEvent`, `ValidateCallerHeaderNames`, `ValidateUserAgentSuffix`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.

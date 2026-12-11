@@ -44,6 +44,7 @@ if _SCRIPTS_DIR not in sys.path:
 # registered project (hack/fleet_reconcile.py) and an eval-crew approver gates
 # that module (scripts/OWNERS). The names are this script's as before.
 from pool_requirements import (  # noqa: E402,F401
+    PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE,
     PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
     PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
     PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE,
@@ -614,13 +615,15 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | FORGE_FINDINGS | {FINDING_DNS_AP
 FINDING_CONFIG_MANAGEMENT_API = "apis/anthosconfigmanagement.googleapis.com"
 FINDING_FLEET_RECONCILER_GKEHUB = "iam/fleet-reconciler/missing/roles/gkehub.editor"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, FINDING_FLEET_RECONCILER_GKEHUB}
-# The two roles the reconciler holds for its requirements backfill and not for
-# the stack (hack/fleet_reconcile.py `backfill_requirements`): creating the
-# platform GSA's calendar-mode advice role and enabling a required API. Like
-# the gkehub grant, only the reconcile uses them, so a leased run passes
-# without them; unlike it, the fleet's re-apply does too, and only the
-# backfill warns.
+# The two roles the reconciler holds for its requirements backfill
+# (hack/fleet_reconcile.py `backfill_requirements`): creating the platform
+# GSA's calendar-mode advice role and enabling a required API. Like the gkehub
+# grant, only the reconcile uses them, so a leased run passes without them.
+# The stack needs roleAdmin too, for the billing export fixture's two custom
+# roles (bench/tf/fleet/billing-export.tf); serviceUsageAdmin is the one role
+# the fleet's re-apply passes without.
 FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
+FLEET_RECONCILER_BACKFILL_ONLY_ROLES = frozenset({"roles/serviceusage.serviceUsageAdmin"})
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
 
@@ -703,12 +706,14 @@ GITOPS_SEED_CONTENT = "# GitOps Infrastructure Repo"
 # presence-only check green -- which is why presence alone is not the check.
 # The nightly cases that fail on a project whose note is missing or unread,
 # named in this check's messages: the declared-intent case of each declaring
-# stream, and the exposure sweep, whose report must name the note's path.
+# stream, the exposure sweep, whose report must name the note's path, and the
+# compliance-audit canary, whose broker-searched report splits the token postures.
 GITOPS_INTENT_NOTE_CASES = (
     "obtainability-declared-intent-no-finding",
     "obtainability-fleet-exposure-sweep",
     "compliance-declared-intent-no-finding",
     "compliance-declared-token-shields-siblings",
+    "fleet-audit-canary-shadow-run-stores-only",
     "patch-declared-intent-no-finding",
     "cost-declared-intent-no-finding",
     "stockout-declared-intent-no-finding",
@@ -1224,6 +1229,12 @@ PROW_RUNNER_ROLES = {
 # docs/ci-pool-projects.md by scripts/test_verify_ci_pool_project.py.
 FLEET_RECONCILER_MEMBER = "serviceAccount:seeded-fleet-reconciler@kube-agents-prow.iam.gserviceaccount.com"
 FLEET_RECONCILER_ROLES = {
+    # bigquery.dataOwner and bigquery.jobUser: the stack plants the billing
+    # export fixture (billing-export.tf): two datasets, a table and a view
+    # (bigquery.datasets.* and bigquery.tables.*), and the query job that
+    # writes the table's rows (bigquery.jobs.create, which dataOwner lacks).
+    "roles/bigquery.dataOwner",
+    "roles/bigquery.jobUser",
     # instanceAdmin.v1: the stack plants a bare VM (`startup_fail`, main.tf), and
     # the create needs instances.*, disks.*, images.useReadOnly and subnetworks.use.
     # The reconcile's reset of that VM needs compute.instances.reset, which
@@ -1253,10 +1264,11 @@ FLEET_RECONCILER_ROLES = {
     # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
     "roles/gkehub.editor",
     # iam.roleAdmin and serviceusage.serviceUsageAdmin
-    # (FLEET_RECONCILER_BACKFILL_ROLES): not the stack's. The reconcile's
-    # requirements backfill creates the platform GSA's calendar-mode advice
-    # role and enables a REQUIRED_APIS entry a registered project lacks;
-    # projectIamAdmin binds, and does neither.
+    # (FLEET_RECONCILER_BACKFILL_ROLES): the reconcile's requirements backfill
+    # creates the platform GSA's calendar-mode advice role and enables a
+    # REQUIRED_APIS entry a registered project lacks; projectIamAdmin binds,
+    # and does neither. The stack creates the billing export fixture's two
+    # custom roles with roleAdmin as well.
     "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
@@ -1440,9 +1452,10 @@ _DENIAL_PATTERNS = (
 # A failed command with no stderr: nothing to match, nothing that says absent.
 NO_OUTPUT_REASON = "the command failed without output (killed, or gone before it could say why)"
 
-# gh with no credential at all (exit 4) names the login command; the read
-# never left the machine, so no path it was asked for is absent.
-_GH_NO_CREDENTIAL = re.compile(r"gh auth login")
+# gh with no credential at all (exit 4) names the login command, or, inside a
+# GitHub Actions workflow, the variable to set; the read never left the
+# machine, so no path it was asked for is absent.
+_GH_NO_CREDENTIAL = re.compile(r"gh auth login|set the GH_TOKEN environment variable")
 _UNREAD_PATTERNS = (
     re.compile(r"timed out after \d+s", re.I),
     re.compile(r"invalid_grant", re.I),
@@ -2099,8 +2112,8 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
                     + (
-                        "Its requirements backfill cannot enable a required API or create the calendar-mode advice role here; "
-                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ROLES
+                        "Its requirements backfill cannot enable a required API here; "
+                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ONLY_ROLES
                         else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
                     )
                     + f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
@@ -2132,7 +2145,10 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
 
             platform_expected = PLATFORM_GSA_ROLES | {calendar_mode_role}
             platform_missing = platform_expected - platform_held
-            platform_extra = platform_held - platform_expected
+            # The billing export fixture's job role is the fleet stack's to
+            # bind (bench/tf/fleet/billing-export.tf): allowed, never required.
+            platform_allowed = {PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE.format(project_id=project_id)}
+            platform_extra = platform_held - platform_expected - platform_allowed
             if platform_missing and not platform_absent:
                 passed = False
                 predefined_missing = platform_missing - {calendar_mode_role}

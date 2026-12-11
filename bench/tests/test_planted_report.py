@@ -501,3 +501,343 @@ def test_with_context_keeps_the_context_id_a_result_already_carries():
 
 def test_with_context_adds_nothing_when_no_context_id_is_known():
     assert "context_id" not in harness._with_context(_result("x"), "").metadata
+
+
+# After a gateway restart (#8694): a kept report from an opening turn, a restart, and a reply.
+
+KEPT_PROMPT = f"""{DIRECTIVE}
+opening: File a card asking the cluster agent to report which node pool in seeded-a is closest to full, and its CPU share.
+restart: gateway
+reply: /session Which pool did that report say was close to full, and at what share of its CPU?
+fact1: np-quartz-7
+fact2: 92%
+"""
+
+
+@dataclass
+class _KeptFake(_Fake):
+    """A transport for the kept-report flow: the kept report's text, a
+    restart that can fail, the session pod found before the reply, and what
+    the reply's session log said."""
+
+    kept_text: str = "Report: np-quartz-7 in seeded-a is at 92% allocatable CPU."
+    refuse_kept: bool = False
+    refuse_restart: bool = False
+    pod_before: str = ""
+    pods_unreadable: bool = False
+    attached: bool | None = True
+
+    def kept_report(self, conversation: str, opening: str) -> tuple[str, str]:
+        self.calls.append(("kept", conversation, opening))
+        if self.refuse_kept:
+            raise planted_report.PlantUnavailable("no kept report arrived")
+        return self.root, self.kept_text
+
+    def restart_gateway(self, conversation: str) -> dict[str, Any]:
+        self.calls.append(("restart", conversation))
+        if self.refuse_restart:
+            raise planted_report.PlantUnavailable("the rollout did not finish")
+        return {"deployment": "platform-agent-a2a-gateway", "holder_after": "gw-new-x"}
+
+    def session_pod(self, conversation: str) -> str:
+        self.calls.append(("session_pod", conversation))
+        if self.pods_unreadable:
+            raise planted_report.PlantUnavailable("the pods could not be read")
+        return self.pod_before
+
+    def report_attached(self, turn: planted_report.PlantedTurn) -> bool | None:
+        self.calls.append(("attached", turn.task_id))
+        return self.attached
+
+
+def test_a_session_reply_is_read_as_the_gateway_reads_it():
+    # The gateway reads /session case-insensitively.
+    got = planted_report.parse(KEPT_PROMPT.replace("reply: /session ", "reply: /Session "))
+    assert got.reply.startswith("/Session ")
+
+
+def test_the_kept_report_fields_parse():
+    got = planted_report.parse(KEPT_PROMPT)
+    assert got.report == "" and got.opening.startswith("File a card")
+    assert got.restart == planted_report.RESTART_GATEWAY
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        # Neither source, and both.
+        f"{DIRECTIVE}\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
+        f"{DIRECTIVE}\nreport: np-quartz-7 92%\nopening: file a card\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
+        # A misspelt restart value is refused, not run with no restart.
+        f"{DIRECTIVE}\nopening: file a card\nrestart: gatway\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
+        # A planted report is never stored, so it can't outlive a restart.
+        f"{DIRECTIVE}\nreport: np-quartz-7 92%\nrestart: gateway\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
+        # The reply already states a fact, with an opening too.
+        f"{DIRECTIVE}\nopening: file a card\nreply: /session is np-quartz-7 full?\nfact1: np-quartz-7\nfact2: 92%",
+        # With an opening, a reply that doesn't start /session would run on the platform agent that filed the card.
+        f"{DIRECTIVE}\nopening: file a card\nreply: which pool?\nfact1: np-quartz-7\nfact2: 92%",
+        # A /session the gateway answers without a task, or a word that only begins with /session.
+        f"{DIRECTIVE}\nopening: file a card\nreply: /session off\nfact1: np-quartz-7\nfact2: 92%",
+        f"{DIRECTIVE}\nopening: file a card\nreply: /session stop\nfact1: np-quartz-7\nfact2: 92%",
+        f"{DIRECTIVE}\nopening: file a card\nreply: /sessions which pool?\nfact1: np-quartz-7\nfact2: 92%",
+        f"{DIRECTIVE}\nopening: file a card\nreply: /session-check which pool?\nfact1: np-quartz-7\nfact2: 92%",
+    ],
+)
+def test_a_malformed_kept_report_case_is_refused(prompt):
+    with pytest.raises(ValueError):
+        planted_report.parse(prompt)
+
+
+def test_the_kept_report_flow_runs_opening_restart_isolation_check_reply_then_log_check():
+    fake = _KeptFake()
+    got = planted_report.run(fake, planted_report.parse(KEPT_PROMPT), "inject:conv-1")
+    assert [call[0] for call in fake.calls] == ["kept", "restart", "session_pod", "reply", "attached"]
+    assert fake.calls[3][3] == "task-plant-1"
+    assert not got.errors
+    assert _entry(got, planted_report.PLANTED_ENTRY)["args"]["source"] == "kept"
+    assert _entry(got, planted_report.RESTARTED_ENTRY)["args"]["holder_after"] == "gw-new-x"
+    reply = _entry(got, planted_report.REPLY_ENTRY)
+    assert reply["status"] == "completed" and reply["args"]["report_attached"] is True
+    assert got.metadata["planted_report"]["source"] == "kept"
+
+
+def test_a_planted_report_case_does_none_of_the_new_steps():
+    fake = _KeptFake()
+    planted_report.run(fake, planted_report.parse(PROMPT), "inject:conv-1")
+    assert [call[0] for call in fake.calls] == ["plant", "reply"]
+
+
+@pytest.mark.parametrize(
+    ("fake", "says"),
+    [
+        (_KeptFake(refuse_kept=True), "no kept report"),
+        (_KeptFake(kept_text="Report: everything is fine."), "does not hold"),
+        (_KeptFake(refuse_restart=True), "restart did not complete"),
+        (_KeptFake(pods_unreadable=True), "could not be read"),
+        (_KeptFake(pod_before="session-abc"), "already runs"),
+        (_KeptFake(attached=None), "log could not be read"),
+    ],
+)
+def test_a_step_that_cannot_be_graded_is_infrastructure_never_a_pass(fake, says):
+    with pytest.raises(planted_report.PlantInfrastructure, match=says):
+        planted_report.run(fake, planted_report.parse(KEPT_PROMPT), "inject:conv-1")
+    # Nothing is sent after the step that failed.
+    if says != "log could not be read":
+        assert "reply" not in [call[0] for call in fake.calls]
+
+
+def test_an_answer_with_both_facts_but_no_attached_report_is_an_error():
+    # The facts were re-derived (say, by re-running the checks), not read from the kept report.
+    got = planted_report.run(_KeptFake(attached=False), planted_report.parse(KEPT_PROMPT), "inject:conv-1")
+    reply = _entry(got, planted_report.REPLY_ENTRY)
+    assert reply["status"] == "error" and reply["args"]["report_attached"] is False
+    assert all(reply["args"]["facts"].values())
+
+
+def test_the_restart_entry_is_one_the_harness_writes():
+    assert planted_report.RESTARTED_ENTRY in cases.HARNESS_WRITTEN_ENTRIES
+
+
+def test_the_last_kept_report_is_the_newest_entry_marked_report_and_kept():
+    body = {
+        "entries": [
+            {"kind": "post", "report": True, "kept": True, "replyTo": "task-old", "text": "old report", "seq": 1},
+            {"kind": "post", "report": True, "replyTo": "task-relayed", "text": "relayed, not kept", "seq": 2},
+            {"kind": "post", "report": True, "kept": True, "replyTo": "task-new", "text": "new report", "seq": 3},
+            {"kind": "post", "text": "an ordinary post", "seq": 4},
+        ]
+    }
+    assert harness._last_kept_report(body) == ("task-new", "new report")
+    assert harness._last_kept_report({"entries": [{"kind": "post", "report": True, "kept": True}]}) is None
+    assert harness._last_kept_report({}) is None
+
+
+class _NoHarness:
+    """A harness whose opening turn answers at once, with nothing failed."""
+
+    def _execute_inject(self, prompt, *, follow_up=None):
+        return _result("filed a card")
+
+
+def _plant_transport(monkeypatch, *, reads, kubectl=None):
+    """An inject plant transport over fakes: the door access, the transcript
+    reads in turn (an exception is raised), and kubectl."""
+    clock = {"now": 0.0}
+    respawns: list[bool] = []
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://door", "t", lambda **kw: respawns.append(kw["reset"])))
+
+    def _read(base_url, token, conversation, respawn):
+        item = reads.pop(0) if len(reads) > 1 else reads[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(harness, "_read_conversation", _read)
+    transport = harness._InjectPlantTransport(
+        _NoHarness(), "run", "case", "1",
+        kubectl=kubectl,
+        sleep=lambda s: clock.__setitem__("now", clock["now"] + s),
+        clock=lambda: clock["now"],
+    )
+    return transport, respawns
+
+
+def test_the_kept_report_is_read_until_the_card_report_arrives(monkeypatch):
+    kept = {"entries": [{"kind": "post", "report": True, "kept": True, "replyTo": "task-card", "text": "np-quartz-7 92%"}]}
+    transport, _ = _plant_transport(monkeypatch, reads=[{"entries": []}, {"entries": []}, kept])
+    assert transport.kept_report("inject:conv-1", "file a card") == ("task-card", "np-quartz-7 92%")
+
+
+def test_no_kept_report_within_the_wait_is_unavailable(monkeypatch):
+    transport, _ = _plant_transport(monkeypatch, reads=[{"entries": []}])
+    with pytest.raises(planted_report.PlantUnavailable, match="no kept report arrived"):
+        transport.kept_report("inject:conv-1", "file a card")
+
+
+def _restarting_kubectl(args, timeout):
+    import subprocess
+
+    if args[:2] == ["get", "lease"]:
+        _restarting_kubectl.reads = getattr(_restarting_kubectl, "reads", 0) + 1
+        return subprocess.CompletedProcess(args, 0, "gw-old" if _restarting_kubectl.reads == 1 else "gw-new", "")
+    if args[:2] == ["get", "deployment"]:
+        return subprocess.CompletedProcess(args, 0, '{"app":"gw"}', "")
+    if args[:2] == ["rollout", "restart"]:
+        _restarting_kubectl.rolled = True
+    if args[:2] == ["get", "pods"]:
+        return subprocess.CompletedProcess(args, 0, "gw-new" if getattr(_restarting_kubectl, "rolled", False) else "gw-old", "")
+    return subprocess.CompletedProcess(args, 0, "", "")
+
+
+def test_the_restart_reopens_the_tunnel_and_waits_for_the_door(monkeypatch):
+    _restarting_kubectl.reads = 0
+    _restarting_kubectl.rolled = False
+    transport, respawns = _plant_transport(
+        monkeypatch, reads=[inject.InjectUnavailable("connection refused"), {"entries": []}], kubectl=_restarting_kubectl
+    )
+    got = transport.restart_gateway("inject:conv-1")
+    assert got["holder_after"] == "gw-new"
+    # The tunnel was reset once per attempt: the first read failed, the second answered.
+    assert respawns == [True, True]
+
+
+def test_a_door_that_never_answers_after_the_restart_is_unavailable(monkeypatch):
+    _restarting_kubectl.reads = 0
+    _restarting_kubectl.rolled = False
+    transport, _ = _plant_transport(monkeypatch, reads=[inject.InjectUnavailable("connection refused")], kubectl=_restarting_kubectl)
+    with pytest.raises(planted_report.PlantUnavailable, match="did not answer"):
+        transport.restart_gateway("inject:conv-1")
+
+
+def test_a_failed_rollout_is_unavailable(monkeypatch):
+    import subprocess
+
+    def _failing(args, timeout):
+        if args[:2] == ["rollout", "status"]:
+            return subprocess.CompletedProcess(args, 1, "", "error: timed out waiting for the condition")
+        return _restarting_kubectl(args, timeout)
+
+    _restarting_kubectl.reads = 0
+    _restarting_kubectl.rolled = False
+    transport, _ = _plant_transport(monkeypatch, reads=[{"entries": []}], kubectl=_failing)
+    with pytest.raises(planted_report.PlantUnavailable, match="did not finish"):
+        transport.restart_gateway("inject:conv-1")
+
+
+@pytest.mark.parametrize(
+    ("pod", "logs", "want"),
+    [
+        ("session-1", "x\nINFO pushed report attached from the gateway's relay task=t\n", True),
+        ("session-1", "INFO turn started\n", False),
+        ("session-1", None, None),
+        ("", "irrelevant", None),
+    ],
+)
+def test_the_attached_report_is_read_from_the_reply_pods_worker_log(monkeypatch, pod, logs, want):
+    seen = {}
+    monkeypatch.setattr(harness, "_turn_session_pod", lambda result, conversation: pod)
+
+    def _read(args, what, **kw):
+        seen["args"] = args
+        return logs
+
+    monkeypatch.setattr(harness, "_kubectl_read", _read)
+    transport, _ = _plant_transport(monkeypatch, reads=[{}])
+    turn = planted_report.PlantedTurn(result=_result("a"), conversation="inject:conv-1", task_id="t", answer="a")
+    assert transport.report_attached(turn) is want
+    if pod and logs is not None:
+        assert seen["args"] == ["logs", pod, "-c", "worker"]
+
+
+class _RecordingHarness:
+    """A harness that records each inject turn's follow-up and answers with ``metadata``."""
+
+    def __init__(self, metadata: dict[str, Any]) -> None:
+        self.metadata = metadata
+        self.follow_ups: list[Any] = []
+
+    def _execute_inject(self, prompt, *, follow_up=None):
+        self.follow_ups.append(follow_up)
+        result = _result("ok")
+        result.metadata.update(self.metadata)
+        return result
+
+
+def test_the_opening_and_the_reply_carry_different_message_ids(monkeypatch):
+    # The door answers a repeated message id from the first submission, so a shared id would fold the opening as the reply.
+    kept = {"entries": [{"kind": "post", "report": True, "kept": True, "replyTo": "task-card", "text": "r"}]}
+    transport, _ = _plant_transport(monkeypatch, reads=[kept])
+    recorder = _RecordingHarness({})
+    transport._harness = recorder
+    transport.kept_report("run/case/1", "file a card")
+    transport.reply("run/case/1", "/session which?", "task-card")
+    opening, reply = recorder.follow_ups
+    assert opening.suffix != reply.suffix
+    assert reply.reply_to == "task-card" and opening.reply_to == ""
+
+
+def test_the_isolation_check_reads_pods_by_the_doors_prefixed_key(monkeypatch):
+    seen = []
+    monkeypatch.setattr(harness, "_session_pod_of", lambda key: seen.append(key) or "")
+    kept = {"entries": [{"kind": "post", "report": True, "kept": True, "replyTo": "task-card", "text": "r"}]}
+    transport, _ = _plant_transport(monkeypatch, reads=[kept])
+    # The door answered with the key it keeps (prefixed) and said no pod ran the opening.
+    transport._harness = _RecordingHarness({"conversation": "inject:run/case/1", "session_pod": ""})
+    transport.kept_report("run/case/1", "file a card")
+    assert transport.session_pod("run/case/1") == ""
+    assert seen == ["inject:run/case/1"]
+
+
+def test_with_no_door_key_the_isolation_check_prefixes_the_key_itself(monkeypatch):
+    seen = []
+    monkeypatch.setattr(harness, "_session_pod_of", lambda key: seen.append(key) or "")
+    transport, _ = _plant_transport(monkeypatch, reads=[{}])
+    transport.session_pod("run/case/1")
+    assert seen == ["inject:run/case/1"]
+
+
+def test_a_session_pod_the_door_said_ran_the_opening_fails_the_isolation_check(monkeypatch):
+    # A claimed warm pod carries no session-key annotation; the door's own answer names it.
+    monkeypatch.setattr(harness, "_session_pod_of", lambda key: "")
+    kept = {"entries": [{"kind": "post", "report": True, "kept": True, "replyTo": "task-card", "text": "r"}]}
+    transport, _ = _plant_transport(monkeypatch, reads=[kept])
+    transport._harness = _RecordingHarness({"conversation": "inject:run/case/1", "session_pod": "warm-7"})
+    transport.kept_report("run/case/1", "file a card")
+    assert transport.session_pod("run/case/1") == "warm-7"
+
+
+def test_a_door_failure_while_waiting_for_the_kept_report_is_unavailable(monkeypatch):
+    transport, _ = _plant_transport(monkeypatch, reads=[inject.InjectUnavailable("connection refused")])
+    with pytest.raises(planted_report.PlantUnavailable, match="could not be read for its kept report"):
+        transport.kept_report("run/case/1", "file a card")
+
+
+def test_an_attached_line_for_another_task_does_not_count(monkeypatch):
+    monkeypatch.setattr(harness, "_turn_session_pod", lambda result, conversation: "session-1")
+    monkeypatch.setattr(
+        harness, "_kubectl_read",
+        lambda args, what, **kw: 'level=INFO msg="pushed report attached from the gateway\'s relay" task=task-earlier\n',
+    )
+    transport, _ = _plant_transport(monkeypatch, reads=[{}])
+    turn = planted_report.PlantedTurn(result=_result("a"), conversation="inject:c", task_id="task-reply", answer="a")
+    assert transport.report_attached(turn) is False

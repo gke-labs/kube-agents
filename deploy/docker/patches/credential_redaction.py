@@ -71,7 +71,9 @@ from __future__ import annotations
 import functools
 import importlib.util
 import json
+import logging
 import os
+import re
 import sys
 import threading
 from typing import Any, Callable, Iterable, Mapping, TextIO
@@ -84,6 +86,67 @@ from typing import Any, Callable, Iterable, Mapping, TextIO
 #: ``ya29`` in front satisfies the two-character pre-screen upstream's registry
 #: requires.
 GCP_OAUTH_TOKEN_PATTERN = r"ya29\.[0-9A-Za-z\-_.]{20,}"
+
+#: A ``ya29.`` token where upstream's prefix matcher starts one (its
+#: lookbehind, from ``_compile_prefix_matcher``). Its matches don't overlap, so
+#: scanning a text with it is linear, however long the run.
+_GCP_TOKEN_AT_START_RE = re.compile(r"(?<![A-Za-z0-9_-])" + GCP_OAUTH_TOKEN_PATTERN)
+#: The sign after the token, with the whitespace upstream's assignment
+#: patterns allow before it (``\s``, Unicode included).
+_SIGN_AFTER_RE = re.compile(r"\s*[=:]")
+#: The credential name word a glued token's match ends with: the words
+#: upstream's assignment patterns key on, plural too, as upstream takes them.
+_GLUED_KEY_NAME_RE = re.compile(
+    r"(?i)(?:(?:access|client|api|secret|auth|private)[_-]?)?(?:password|passwd|pass|pw|secret|token|key|credential|auth)s?$"
+)
+
+
+def mask_glued_line(line: str, assignments: Callable[[str], str], mask: Callable[[str], str]) -> str:
+    """``line`` with each glued ``ya29.`` token masked up to its key, and
+    upstream's assignment pass run from the key on (#8828).
+
+    Upstream's assignment pass finds a key glued to a token only when it reads
+    the whole run as a dotted config key, which it does for some token bodies
+    and not others (a long run of capitals, a body holding ``_``). Masked up to
+    the key with upstream's own mask, the token no longer hides the key: the
+    pass, run on the text from the key on, finds it whatever the token's body.
+    A glued token whose match ends in no credential name word stays inside
+    its segment, which goes through the assignment pass whole, as the line
+    did before; so does the text before the first masked token.
+    """
+    out: list[str] = []
+    key = 0
+    masked = False
+    for match in _GCP_TOKEN_AT_START_RE.finditer(line):
+        if not _SIGN_AFTER_RE.match(line, match.end()):
+            continue
+        name = _GLUED_KEY_NAME_RE.search(match.group())
+        if name is None:
+            continue
+        # The text up to this token (the line's start, or the previous key)
+        # through the assignment pass, once: it may hold a glued token whose
+        # key this loop doesn't name, which the pass alone masks.
+        out.append(assignments(line[key : match.start()]))
+        out.append(mask(match.group()[: name.start()]))
+        key = match.start() + name.start()
+        masked = True
+    if not masked:
+        return assignments(line)
+    out.append(assignments(line[key:]))
+    return "".join(out)
+
+
+def has_glued_key(text: str) -> bool:
+    """True when a ``ya29.`` token in ``text`` runs straight into ``=`` or ``:``.
+
+    Then the token's mask would take the credential key glued to its end
+    (#8561). Whitespace may come between the token and the sign, as upstream's
+    assignment patterns allow. The scan is linear: each sign match starts at a
+    token's end and reads only the whitespace after it, where a regex with the
+    sign after the token would rescan the rest of a long run from every
+    ``ya29.`` inside it.
+    """
+    return any(_SIGN_AFTER_RE.match(text, match.end()) for match in _GCP_TOKEN_AT_START_RE.finditer(text))
 
 #: Everything this deployment registers on top of upstream's list.
 KUBE_AGENTS_PATTERNS: tuple[str, ...] = (GCP_OAUTH_TOKEN_PATTERN,)
@@ -516,6 +579,108 @@ def apply_operator_rules(text: str) -> str:
         return text
     redacted, _counts = _redactor_module().AuditRedactor.apply_rules(text, rules)
     return redacted
+
+
+#: Marks the redactor ``install_wrapped_token_pass`` composed, so a second
+#: install is a no-op.
+WRAPPED_TOKENS_INSTALLED_MARKER = "_kube_agents_wrapped_tokens_installed"
+
+
+def install_wrapped_token_pass(
+    upstream: Callable[..., str],
+    enabled: Callable[[], bool],
+    vault_scrub: Callable[[str], str],
+    split_tokens: Callable[[str, bool], str] | None = None,
+    assignments: Callable[[str], str] | None = None,
+    mask_token: Callable[[str], str] | None = None,
+) -> Callable[..., str]:
+    """Return ``upstream`` with the shared module's wrapped-token pass run first (#8484).
+
+    Upstream's redactor masks a token's head and keeps the rest of a token a
+    tool wrapped past a line break (``xoxb-S...PED-`` then the rest in the
+    clear). ``AuditRedactor._redact_wrapped_tokens`` takes such a value whole,
+    under the rule the gateway and the credential broker follow (#8296). It has
+    to run before upstream: once upstream has rewritten the head, the pass
+    can't find it. It runs exactly when upstream masks, ``force=True`` or the
+    profile's ``security.redact_secrets`` on (``enabled``, upstream's own
+    switch), so the opt-out means what it meant.
+
+    ``vault_scrub`` (upstream's ``redact_registered_vault_values``) runs before
+    the pass. Upstream scrubs a registered vault value by exact match, ahead of
+    everything else; a value the pass rewrote part of would no longer match,
+    and the rest of it would go out in the clear.
+
+    ``split_tokens`` (upstream's ``_mask_control_split_tokens``, with the mask
+    upstream would pick for the call: ``file_read`` is the second argument)
+    runs next, ahead of the pass. Upstream joins a token whose body a line
+    break splits when no line of it matches a pattern alone, and masks the
+    whole span; on a token wrapped over three lines whose first line is too
+    short to match, the pass, run first, would take the first two lines and
+    leave upstream nothing to join, so the third went out. Upstream's join
+    first leaves the pass only the wraps upstream doesn't join.
+
+    ``assignments`` (upstream's ``_redact_assignments``) runs, after the vault
+    scrub, on each line where a ``ya29.`` token runs straight into ``=`` or
+    ``:`` (``has_glued_key``), and nowhere else (#8561). The image registers
+    ``ya29.`` with upstream's prefix patterns, which run before upstream's
+    assignment pass; on such a line the token's mask takes the key's name
+    with it, and the assignment pass no longer finds the key, so the value
+    went out where upstream alone masks it. Run first on that line, the pass
+    masks the value. (Upstream skips its lowercase assignment pass for a whole
+    text holding ``://``; this runs it on the line alone, or on a key's segment
+    of it, so the value is masked even when the line or another one holds a
+    URL.) It runs on no other line, because
+    upstream's own pass would mask a masked value again (``token=SYNTHE...z123``
+    becomes ``token=***``), and it skips ``code_file`` and ``file_read``, the
+    calls upstream skips its assignment passes for. ``mask_token``
+    (upstream's ``_mask_token``) masks each glued token up to its key first
+    (``mask_glued_line``, #8828), so the pass finds the key whatever the
+    token's body. Upstream running its
+    assignment pass before the prefix patterns would make this step
+    unneeded.
+
+    Called by the trailer on ``agent/redact.py`` before ``install_operator_rules``,
+    and unconditionally: the wrapped rest of a token is redacted like its head,
+    whether or not an operator rule file is projected. When the shared module
+    can't be loaded, the warning names it and ``upstream`` comes back as it was.
+    """
+    if getattr(upstream, WRAPPED_TOKENS_INSTALLED_MARKER, False):
+        return upstream
+    try:
+        wrapped = _redactor_module().AuditRedactor._redact_wrapped_tokens
+    except Exception as error:  # noqa: BLE001 - a missing module must not stop the import
+        logging.getLogger(__name__).warning(
+            "kube-agents: wrapped-token redaction is off: cannot load the shared redactor module "
+            "(%s, or %s): %s",
+            DEFAULT_REDACTOR_MODULE,
+            REDACTOR_MODULE_ENV,
+            error,
+        )
+        return upstream
+
+    @functools.wraps(upstream)
+    def redact(text: str, *args, **kwargs) -> str:
+        if isinstance(text, str) and (kwargs.get("force") or enabled()):
+            if "\n" in text:
+                text = vault_scrub(text)
+                if split_tokens is not None:
+                    text = split_tokens(text, bool(kwargs.get("file_read")))
+                text = wrapped(text)
+            if (
+                assignments is not None
+                and not (kwargs.get("code_file") or kwargs.get("file_read"))
+                and has_glued_key(text)
+            ):
+                text = "".join(
+                    (mask_glued_line(line, assignments, mask_token) if mask_token is not None else assignments(line))
+                    if has_glued_key(line)
+                    else line
+                    for line in vault_scrub(text).splitlines(keepends=True)
+                )
+        return upstream(text, *args, **kwargs)
+
+    setattr(redact, WRAPPED_TOKENS_INSTALLED_MARKER, True)
+    return redact
 
 
 def install_operator_rules(upstream: Callable[..., str]) -> Callable[..., str]:

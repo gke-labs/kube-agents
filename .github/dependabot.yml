@@ -40,6 +40,7 @@ updates:
       - "/k8s-api-proxy"
       - "/kube-proxy"
       - "/hack/ghes-proxy"
+      - "/hack/chart-release-size"
     schedule:
       interval: "weekly"
     cooldown:
@@ -61,8 +62,10 @@ updates:
   # purpose: bench/pyproject.toml pins devops-bench to a git SHA that its own
   # comment says to bump deliberately. The replay proxy directory holds the
   # exact pins its image installs (examples/inference-replay/replay-proxy/Dockerfile).
-  # deploy/docker/python-security-overrides.txt is not here: a line there is
-  # raised by hand for a published fix and dropped when a Hermes bump reaches it.
+  # /deploy/docker also holds python-security-overrides.txt, so this entry
+  # proposes its lines too, after the cooldown below. That cooldown is the only
+  # age gate on those lines: the image build takes them out of uv's own
+  # release-age filter. A line is dropped when a Hermes bump reaches it.
   - package-ecosystem: "pip"
     directories:
       - "/"
@@ -75,6 +78,10 @@ updates:
       # caught by tests/test_credential_proxy_requirements.py and by the image
       # build, which installs with --require-hashes.
       - "/deploy/docker"
+      # The conformance suite's hashed package: tests/conformance/requirements.in
+      # and the .txt compiled from it, which the conformance workflow installs
+      # with --require-hashes.
+      - "/tests/conformance"
     schedule:
       interval: "weekly"
     cooldown:
@@ -111,6 +118,14 @@ updates:
     # calls the old form, so every FastAPI app raised TypeError on its first
     # request and the Python unit tests went red. Remove this rule and the
     # bound together, once a fastapi release handles 1.46.
+    #
+    # deploy/docker/python-security-overrides.txt holds the OpenTelemetry
+    # packages of the agent image below 1.46 too (0.67b0 for the three on that
+    # scheme); its header says what 1.46.0 breaks there and what lifts the hold.
+    # Each package pins the others exactly, so the rules below move together.
+    # The opentelemetry-api rule stays until both holds lift. The seven rules
+    # after it go with the hold of the agent image; until then they also hold
+    # the credential proxy's lock in the same directory, which pins the same set.
     ignore:
       - dependency-name: "websockets"
         versions:
@@ -118,6 +133,27 @@ updates:
       - dependency-name: "opentelemetry-api"
         versions:
           - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-otlp-proto-common"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-otlp-proto-http"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-proto"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-sdk"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-http-transport"
+        versions:
+          - ">=0.67b0"
+      - dependency-name: "opentelemetry-exporter-otlp-common"
+        versions:
+          - ">=0.67b0"
+      - dependency-name: "opentelemetry-semantic-conventions"
+        versions:
+          - ">=0.67b0"
     groups:
       python:
         patterns:
