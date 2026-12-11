@@ -41,26 +41,8 @@ variable "agent_namespace" {
 
 variable "schedule" {
   type        = string
-  description = "Name of the built-in AgentSchedule to fire, in agent_namespace"
+  description = "Name of the built-in AgentSchedule to fire, in agent_namespace. The run-now stack refuses a schedule whose kubeagents.x-k8s.io/origin label is not builtin."
   default     = "ai-security-audit-canary"
-}
-
-variable "idle_wait" {
-  type        = number
-  description = "Seconds to wait for a run of the schedule already in flight to settle before firing"
-  default     = 1800
-}
-
-variable "run_wait" {
-  type        = number
-  description = "Seconds to wait for the fired run to end"
-  default     = 2700
-}
-
-variable "delivery_wait" {
-  type        = number
-  description = "Seconds to wait, after the run ends, for the gateway to say how its report was delivered"
-  default     = 660
 }
 
 # Not the plant's default namespace, which ai-security-planted-model-audit plants

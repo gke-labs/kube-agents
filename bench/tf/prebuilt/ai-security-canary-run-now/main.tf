@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The scenario driver for bench/tasks/ai-security-canary-shadow-run-stores-only:
-# plant the ai-security case's defective AI workload on the host cluster, then
-# fire one run of the ai-security-audit canary and wait it out. A thin wrapper
+# The scenario driver for the ai-security-audit canary's eval case (#5620),
+# which arrives with the canary's built-in row (`ai-security-audit-canary`);
+# until then nothing uses this stack. It plants the ai-security case's
+# defective AI workload on the host cluster, then fires one run of that
+# canary and waits it out. A thin wrapper
 # of two existing stacks, with no logic of its own, so another canary case can
 # copy it with its own plant:
 #   - prebuilt/ai-model-defects plants the workload (the seeded fleet carries
@@ -54,9 +56,8 @@ module "run_now" {
   project_id            = var.project_id
   agent_namespace       = var.agent_namespace
   schedule              = var.schedule
-  idle_wait             = var.idle_wait
-  run_wait              = var.run_wait
-  delivery_wait         = var.delivery_wait
+  # The run-now stack's own waits apply: passing copies of its defaults
+  # would let the two drift apart.
 }
 
 # Passed straight through: devops-bench reads these after apply and points the

@@ -613,7 +613,8 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 
 	// The child script (#8282): optional, read by both verifiers, only at
 	// the read tier, never beside a trigger or interactive, and refused when
-	// present and malformed or empty. Nothing mints it yet.
+	// present and malformed or empty. The dispatcher mints it on a script
+	// child's credential.
 	childScriptJSON := `"child_script":"drift-record"`
 	childScriptClaims := *wantClaims
 	childScriptClaims.ChildScript = "drift-record"

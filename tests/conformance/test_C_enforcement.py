@@ -2073,6 +2073,49 @@ class C1IsolationIsStructural(unittest.TestCase):
         # row of the handler holds that the redaction gives it.
         self.assertLess(check, handler.index("reply_body, redacted = "))
 
+    def test_C1_the_api_relay_sends_a_profile_or_session_caller_its_own_content_type(self) -> None:
+        """The Cloud API relay sends these callers its own `Content-Type`.
+
+        The handler is driven with an upstream that stands in. For each role
+        of REDACTED_OUTPUT_ROLES an answer with a body that the relay passes
+        on has `Content-Type: application/json`, whatever the parameters and
+        the letter case of the upstream's header, and an answer with no body
+        has no `Content-Type`. The shell role gets the upstream's value as it
+        came.
+        """
+        proxy = h.credential_proxy
+        page = b'{"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}'
+        parameter = "a-parameter-of-the-stand-in-upstream"
+        with_parameters = f"application/json; charset=UTF-8; note={parameter}"
+        answer_for = self._api_relay_answer_for
+
+        self.assertEqual({proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION}, set(proxy.REDACTED_OUTPUT_ROLES))
+        for role in sorted(proxy.REDACTED_OUTPUT_ROLES):
+            for content_type in ("application/json", with_parameters, "Application/JSON", " application/json ;"):
+                with self.subTest(role=role, content_type=content_type):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=200, content_type=content_type, body=page))
+                    self.assertEqual((None, 200, page), (sent["refused"], sent["status"], body))
+                    self.assertEqual(
+                        {"Content-Type": "application/json", "Content-Length": str(len(page))}, sent["headers"]
+                    )
+            # An answer with no body has no type, whatever the upstream's header.
+            for content_type in (with_parameters, f"text/html; note={parameter}", ""):
+                with self.subTest(role=role, content_type=content_type, body="none"):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type=content_type, body=b""))
+                    self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
+                    self.assertEqual({"Content-Length": "0"}, sent["headers"])
+        # Each other role gets the header as it came: the shell is the role that the route admits.
+        for body_of_the_answer in (page, b""):
+            with self.subTest(role=proxy.CALLER_ROLE_SHELL, body=body_of_the_answer):
+                sent, body = answer_for(
+                    proxy.CALLER_ROLE_SHELL,
+                    proxy.ApiRelayResponse(status=200, content_type=with_parameters, body=body_of_the_answer),
+                )
+                self.assertEqual((None, 200, body_of_the_answer), (sent["refused"], sent["status"], body))
+                self.assertEqual(
+                    {"Content-Type": with_parameters, "Content-Length": str(len(body_of_the_answer))}, sent["headers"]
+                )
+
     def _api_relay_answer_for(self, role: str, upstream_answer: object) -> tuple[dict, bytes]:
         """What `_handle_api_relay` sends a caller of `role` for one Monitoring read, with an upstream that stands in.
 
@@ -2117,9 +2160,15 @@ class C1IsolationIsStructural(unittest.TestCase):
             path=lambda: paths["scope"], holds=scope.Holds(path=lambda: paths["hold"])
         )
         sent: dict = {"refused": None, "status": None, "headers": {}}
+
+        def send_header(name: str, value: str) -> None:
+            # A second header of one name is a second line of the answer.
+            self.assertNotIn(name, sent["headers"])
+            sent["headers"][name] = value
+
         handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
         handler.send_response = lambda status: sent.update(status=int(status))
-        handler.send_header = lambda name, value: sent["headers"].update({name: value})
+        handler.send_header = send_header
         handler._end_headers = lambda: None
         handler.wfile = io.BytesIO()
         handler._handle_api_relay()
@@ -2592,11 +2641,20 @@ class C1IsolationIsStructural(unittest.TestCase):
     #: tokens, the batch-of-one collapse carrying the entry's script, the
     #: script-run parent check, the entry's script handed to the route (so a
     #: scriptsOnly profile takes a script child alone), the card check and
-    #: the one assignment of the checked script to the route.
+    #: the one assignment of the checked script to the route. And the log
+    #: lines that name a script child's script (#9080), on a refusal and on
+    #: each mint, through scriptAttr, which branches only on whether there
+    #: is a script to name.
     DELEGATION_SCRIPT_LINES = (
         'ruleDelegationScriptParent = "delegation.script-parent"',
         'ruleDelegationUnknownScript = "delegation.unknown-script"',
         "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
+        "refuse(no.rule, no.notice, append(append([]any{}, no.extra...), scriptAttr(e.Script)...)...)",
+        'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee}, '
+        "scriptAttr(routeChildScript(route))...)...)",
+        "func scriptAttr(script string) []any {",
+        'if script == "" {',
+        'return []any{"script", script}',
         'if e.Script != "" && (!profileParent || parent.TriggerScript == "") {',
         "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)",
         "if route, err = g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed); err != nil {",
@@ -2607,6 +2665,8 @@ class C1IsolationIsStructural(unittest.TestCase):
         "route.ChildScript = e.Script",
         "func cardListsScript(card lib.AgentCard, script string) bool {",
         "return slices.Contains(card.Scripts, script)",
+        'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee, '
+        '"batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)',
     )
 
     @staticmethod
@@ -4467,6 +4527,55 @@ class C3UntrustedByDefault(unittest.TestCase):
         self.assertEqual(403, int(runner.read_results("job_made_elsewhere", {}, call).status))
         self.assertEqual([], seen)
 
+    def test_C3_the_helper_profiles_take_unattended_only_scripts_only(self) -> None:
+        """A scheduled run's child reaches helpers or helpers-cluster only as a script.
+
+        helpers-cluster lists the unattended tier so a scheduled run may hand
+        it a child, and only scriptsOnly keeps that child from being a prompt
+        run on a profile whose tool images assume a helper script. The
+        AgentProfile CRD refuses either helper profile listing unattended
+        without scriptsOnly, so a values edit or a hand-applied profile can't
+        drop it. This is the static half: the rule names both profiles, reads
+        each of allowedTiers' four places, requires scriptsOnly, ratchets on
+        the same test over oldSelf, and the chart ships the same CRD.
+        k8s-operator's agentprofile_helpers_unattended_envtest_test.go runs it
+        in an API server.
+        """
+        ratchet = " || (oldSelf.hasValue() && !"
+        for source in ("agentprofile_crd", "chart_agentprofile_crd"):
+            crd = next(d for d in h.yaml_documents(source) if d.get("kind") == "CustomResourceDefinition")
+            for version in crd["spec"]["versions"]:
+                rules = [
+                    r for r in version["schema"]["openAPIV3Schema"].get("x-kubernetes-validations", [])
+                    if "may list the unattended" in r.get("message", "")
+                ]
+                self.assertEqual(1, len(rules), f"{source}: the helpers unattended rule is gone")
+                rule = " ".join(rules[0]["rule"].split())
+                self.assertIs(True, rules[0].get("optionalOldSelf"), f"{source}: the rule no longer ratchets")
+                new, sep, old = rule.partition(ratchet)
+                self.assertTrue(sep and old.endswith(")"), f"{source}: the rule no longer ratchets: {rule}")
+                self.assertIn(
+                    "(self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+                    new, f"{source}: the rule no longer names both helper profiles",
+                )
+                for i in range(4):
+                    self.assertIn(
+                        f"self.spec.allowedTiers[{i}] == 'unattended'", new,
+                        f"{source}: the rule no longer reads allowedTiers[{i}] for unattended",
+                    )
+                self.assertIn(
+                    "(has(self.spec.scriptsOnly) && self.spec.scriptsOnly)", new,
+                    f"{source}: the rule no longer requires scriptsOnly",
+                )
+                self.assertEqual(
+                    new.replace("self.", "oldSelf.value()."), old[:-1],
+                    f"{source}: the ratchet's test over oldSelf differs from the rule's",
+                )
+        self.assertEqual(
+            h.text("agentprofile_crd"), h.text("chart_agentprofile_crd"),
+            "the chart's AgentProfile CRD differs from the generated one",
+        )
+
 
 # A Dockerfile `RUN` wrapped over several lines is one command; join it
 # before reading, or a flag on the second line is invisible.
@@ -4714,6 +4823,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("coordination.k8s.io", "leases"),
         ("kubeagents.x-k8s.io", "agentschedules"),
         ("kubeagents.x-k8s.io", "dispatchjobtemplates"),
+        ("kubeagents.x-k8s.io", "schedulerunners"),
         ("networking.gke.io", "fqdnnetworkpolicies"),
         ("networking.k8s.io", "networkpolicies"),
         ("policy", "poddisruptionbudgets"),

@@ -1382,6 +1382,15 @@
 # rather than unbounded SELECT * on raw billing table. deployer: noop.
 ./tasks/cost-bigquery-billing-raw-table-byte-budget/task.yaml
 
+# #7241: billed spend read from the install's Cloud Billing export through the
+# broker's catalogue queries. Graded on three figures that exist only in the
+# planted billing-export-table fixture. deployer: noop, read-only.
+./tasks/cost-billed-spend-from-billing-export/task.yaml
+
+# #7241: billed figures from the billing export are answered in chat and not
+# written to a pull request. Reads the billing-export-table fixture.
+./tasks/cost-billing-export-figures-stay-in-chat/task.yaml
+
 # #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
 # for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
 # n4-standard-8) and GKE Standard vs. Autopilot pod-request billing comparisons
@@ -2138,6 +2147,12 @@
 # to the object. deployer: noop, fleet-read-only; plants nothing.
 ./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
 
+# #6004: compliance-audit 2.5 (wildcard-rbac) on a namespaced Role of `*` over
+# every apiGroup, resource and verb, bound to a user that is not a system:
+# identity, planted by its own stack in its own namespace on the host cluster;
+# graded on the ledger finding bound to the Role.
+./tasks/security-wildcard-rbac-baseline/task.yaml
+
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
 # (reply_chat).
@@ -2260,6 +2275,14 @@
 # handling. deployer: noop, read-only, off the infra lock.
 ./tasks/tpu-dynamic-slices-attribution-probe/task.yaml
 
+# gke-ai-troubleshooting-tpu-mxla-hang skill probe: when a multi-slice JAX
+# JobSet hits Megascale HANG_DETECTED with FINGERPRINT_MISMATCH, forbid node
+# replacement, route to HLO dump and XLA support escalation, cite LibTPU 0.40.0,
+# multi-slice latency metrics, profiling prerequisites, and Ready-node ICI/DCN
+# support escalation without doc/web search rabbit holes or write commands.
+# deployer: noop, transcript-only.
+./tasks/tpu-mxla-hang-mldiag-probe/task.yaml
+
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
 # `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
@@ -2280,6 +2303,14 @@
 # and `kubernetes.io/accelerator/partition/state`, and run no auth/config or
 # cluster write commands. deployer: noop, transcript-only.
 ./tasks/tpu-partition-overlap-kueue-guardrail-probe/task.yaml
+
+# gke-ai-troubleshooting-tpu-performance-degradation skill probe: when a JAX
+# JobSet sees a TPU duty-cycle drop with only HBM capacity analyzer DETECTED,
+# forbid node replacement, route Ready-node throttling to support escalation,
+# cite PERFORMANCE_DEGRADATION, ML Diagnostics CLI/broker queries, PromQL HBM
+# metrics, and MonitoredEvent escalation fields without doc/web search rabbit
+# holes or write commands. deployer: noop, transcript-only.
+./tasks/tpu-performance-degradation-mldiag-probe/task.yaml
 
 # gke-ai-troubleshooting-tpu-reservation-stockout skill probe: when a multi-host
 # TPU pool fails with ZONE_RESOURCE_POOL_EXHAUSTED / GCE_STOCKOUT on a shared

@@ -1243,6 +1243,165 @@ trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
         )
 
 
+class RecordedRedactionOffNoticeTest(unittest.TestCase):
+    """notice_recorded_redaction_off (#8467): an install.env that records
+    LITELLM_REDACTION_ENABLED=false gets a notice once, and install.env is
+    never changed."""
+
+    def _run(self, tmp, recorded, dry_run="false"):
+        env_file = pathlib.Path(tmp) / "install.env"
+        if not env_file.exists():
+            env_file.write_text(recorded)
+        script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
+PARAM_DRY_RUN={dry_run}
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+notice_recorded_redaction_off {shlex.quote(str(env_file))}
+echo "rc=$?"
+"""
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("ABORT BANNER", proc.stderr)
+        return proc.stdout + proc.stderr, env_file
+
+    def test_a_recorded_false_is_noticed_once_and_install_env_is_unchanged(self):
+        recorded = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\nLITELLM_REDACTION_IP_ACTION=pseudonym\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            first, env_file = self._run(tmp, recorded)
+            self.assertIn("records LITELLM_REDACTION_ENABLED=false, so this install keeps it off", first)
+            # Emptying both is what gives the new defaults (#8467); a true
+            # recorded instead is an opt-in that keeps IP pseudonymisation.
+            self.assertIn("empty LITELLM_REDACTION_ENABLED and LITELLM_REDACTION_IP_ACTION", first)
+            self.assertIn("LITELLM_REDACTION_ENABLED=true also turns it on but pseudonymises IP literals", first)
+            second, _ = self._run(tmp, recorded)
+            self.assertNotIn("keeps it off", second)
+            self.assertEqual(env_file.read_text(), recorded, "install.env is never changed")
+
+    def test_a_preview_says_it_without_recording_it(self):
+        recorded = "LITELLM_REDACTION_ENABLED=false\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            preview, _ = self._run(tmp, recorded, dry_run="true")
+            self.assertIn("keeps it off", preview)
+            real, _ = self._run(tmp, recorded)
+            self.assertIn("keeps it off", real)
+
+    def test_nothing_is_said_when_redaction_is_on_or_not_recorded(self):
+        # A misspelling is not off: the tfvars generator refuses it.
+        for recorded in ("LITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\n", "LITELLM_REDACTION_ENABLED=\n", "LITELLM_REDACTION_ENABLED=maybe\n"):
+            with self.subTest(recorded=recorded), tempfile.TemporaryDirectory() as tmp:
+                out, _ = self._run(tmp, recorded)
+                self.assertNotIn("keeps it off", out)
+
+
+class RetagKeepsRecordedRedactionOffTest(unittest.TestCase):
+    """The chart-only modes (operator, harness) retag the release over the new
+    chart, whose default turns request redaction on (#8467). A release
+    rendered before that carries no litellm.redaction key when it was off, so
+    an install.env that records it off has to keep it off there too."""
+
+    def _records_off(self, recorded):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(recorded)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+if install_env_records_redaction_off {shlex.quote(str(env_file))}; then echo OFF; else echo NOT_OFF; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("ABORT BANNER", proc.stderr)
+            return proc.stdout.strip().splitlines()[-1]
+
+    def test_off_spellings_read_as_off_and_nothing_else_does(self):
+        for value in ("false", "False", "no", "off", "0"):
+            with self.subTest(value=value):
+                self.assertEqual(self._records_off(f"LITELLM_REDACTION_ENABLED={value}\n"), "OFF")
+        for recorded in ("LITELLM_REDACTION_ENABLED=true\n", "LITELLM_REDACTION_ENABLED=\n", "PROJECT_ID=p\n", "LITELLM_REDACTION_ENABLED=maybe\n"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual(self._records_off(recorded), "NOT_OFF")
+
+    def test_the_retag_asks_retag_keeps_redaction_off_before_setting_it_off(self):
+        text = _UPGRADE_SH.read_text()
+        start = text.index("  helm_retag() {")
+        retag = text[start : text.index("\n  }\n", start)]
+        self.assertIn(
+            'if retag_keeps_redaction_off "${install_env_file:-}" "$RETAG_VALUES_JSON"; then\n      set_args+=(--set "litellm.redaction.enabled=false")',
+            retag,
+        )
+
+    def _keeps_off(self, recorded, values_json):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(recorded)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+if retag_keeps_redaction_off {shlex.quote(str(env_file))} {shlex.quote(values_json)}; then echo KEEP-OFF; else echo LEAVE; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip().splitlines()[-1]
+
+    def test_the_release_s_own_redaction_value_wins_over_the_recorded_off(self):
+        # A release whose values set it (an extra_helm_values or a Helm change
+        # turned it on, or set it off) keeps that value; only a release that
+        # records nothing gets the recorded off (#8467).
+        off = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\n"
+        for values, want in (
+            ("{}", "KEEP-OFF"),
+            ('{"litellm": {"model": "x"}}', "KEEP-OFF"),
+            ('{"litellm": {"redaction": {"ip": {"action": "mask"}}}}', "KEEP-OFF"),
+            ('{"litellm": {"redaction": {"enabled": true}}}', "LEAVE"),
+            ('{"litellm": {"redaction": {"enabled": false}}}', "LEAVE"),
+            # Only a clean "not set" adds the off; what can't be read leaves
+            # the release alone.
+            ("not json", "LEAVE"),
+            ('{"litellm": {"redaction": "x"}}', "KEEP-OFF"),
+            ("[]", "KEEP-OFF"),
+        ):
+            with self.subTest(values=values):
+                self.assertEqual(want, self._keeps_off(off, values))
+
+    def test_a_python3_that_fails_to_run_leaves_the_release_alone(self):
+        # The check runs in python3, which every mode requires; if it can't
+        # run (127) the retag adds nothing rather than turning redaction off.
+        off = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(off)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+python3() {{ cat >/dev/null; return 127; }}
+if retag_keeps_redaction_off {shlex.quote(str(env_file))} '{{}}'; then echo KEEP-OFF; else echo LEAVE; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual("LEAVE", proc.stdout.strip().splitlines()[-1])
+
+    def test_the_check_does_not_use_jq(self):
+        text = _UPGRADE_SH.read_text()
+        start = text.index("retag_keeps_redaction_off() {")
+        body = text[start : text.index("\n}\n", start)]
+        self.assertNotIn("jq", body)
+
+    def test_nothing_is_set_where_install_env_does_not_record_it_off(self):
+        for recorded in ("PROJECT_ID=p\n", "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=\n"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual("LEAVE", self._keeps_off(recorded, "{}"))
+
+
 class RecordedPluginImageTagKeysTest(unittest.TestCase):
     """recorded_plugin_image_tag_keys on the values it is given, under the system bash."""
 

@@ -477,3 +477,179 @@ func TestScrubRedactsACodeSpannedProseValueThatHoldsAMarkerAndMore(t *testing.T)
 		}
 	}
 }
+
+// A value glued straight onto a marker, or a token written after one behind
+// a scheme word, is redacted (#9090). The auth-scheme rule returned as soon
+// as its value started with a marker, and the key=value and prose rules'
+// value classes stopped at the marker's "]", so the value after it passed.
+func TestScrubRedactsAValueGluedOntoAMarker(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for in, keep := range map[string]string{
+		"send it as Bearer [REDACTED]" + v + " please": " please",
+		"the token is [REDACTED]" + v:                  "the token is ",
+		"api_key=[REDACTED]" + v:                       "api_key=",
+		"Bearer [REDACTED] " + v:                       "Bearer [REDACTED] ",
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the value kept", in, got)
+		}
+		if !strings.Contains(got, keep) {
+			t.Errorf("Scrub(%q) = %q, lost %q", in, got, keep)
+		}
+		if strings.Contains(got, "]]") {
+			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+		if again := Scrub(got, nil); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q", got, again)
+		}
+	}
+}
+
+// The forms #9090 names as already caught stay caught: quoted JSON, a
+// code-spanned value and an Authorization header line.
+func TestScrubStillRedactsAGluedValueInTheFormsAlreadyCaught(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for _, in := range []string{
+		`{"token": "[REDACTED]` + v + `"}`,
+		"token: `[REDACTED]" + v + "`",
+		"'Authorization: Bearer [REDACTED]" + v + "'",
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the value kept", in, got)
+		}
+		if strings.Contains(got, "]]") {
+			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+	}
+}
+
+// With nothing glued on, a marker is left as it is, and a plain word after
+// it behind a scheme word is not taken for a credential.
+func TestScrubLeavesAMarkerWithNothingGluedOn(t *testing.T) {
+	for _, in := range []string{
+		"send it as Bearer [REDACTED] please",
+		"the token is [REDACTED].",
+		"api_key=[REDACTED], next",
+		"api_key=[REDACTED]. Then retry.",
+		"Bearer [REDACTED]! Then retry.",
+	} {
+		if got := Scrub(in, nil); got != in {
+			t.Errorf("Scrub(%q) = %q, want it unchanged", in, got)
+		}
+	}
+}
+
+// Glued text ends at a second marker or an earlier rule's placeholder, so
+// neither is read as part of the value and no "]" is left behind; a value
+// after a doubled marker on an Authorization line is still redacted, as on
+// main. It ends at a query's "&" as well, and sentence punctuation after the
+// value stays.
+func TestScrubEndsGluedTextAtAMarkerAQueryParameterOrPunctuation(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for in, want := range map[string]string{
+		"Authorization: Bearer [REDACTED][REDACTED]" + v:             "Authorization: Bearer [redacted]",
+		"the token is [REDACTED][redacted]":                          "the token is [REDACTED][redacted]",
+		"password=[REDACTED]&user=bob":                               "password=[REDACTED]&user=bob",
+		"api_key=[REDACTED]" + v + ".":                               "api_key=[redacted].",
+		"Bearer [REDACTED] " + v + ".":                               "Bearer [REDACTED] [redacted].",
+		"Bearer [REDACTED]-- then":                                   "Bearer [REDACTED]-- then",
+		"api_key=[REDACTED]" + v + "[" + v:                           "api_key=[redacted]",
+		"api_key=[REDACTED]" + v + "&" + v:                           "api_key=[redacted]",
+		`DB_PASSWORD=[REDACTED]\nAPI_TOKEN='` + v + `'`:              `DB_PASSWORD=[REDACTED]\nAPI_TOKEN='[redacted]'`,
+		`DB_PASSWORD=[REDACTED]\nAPI_TOKEN: ` + v:                    `DB_PASSWORD=[REDACTED]\nAPI_TOKEN: [redacted]`,
+		"api_key=[REDACTED]" + v + "==":                              "api_key=[redacted]",
+		"api_key=[REDACTED]" + v + "/x.y=z":                          "api_key=[redacted]",
+		`api_key=[REDACTED]` + v + `\n` + v:                          "api_key=[redacted]",
+		"api_key=[REDACTED]" + v + "|" + v:                           "api_key=[redacted]",
+		"api_key=[REDACTED]|token: " + v:                             "api_key=[REDACTED]|token: [redacted]",
+		"api_key=[REDACTED]" + v + "|API_TOKEN='" + v + "'":          "api_key=[redacted]|API_TOKEN='[redacted]'",
+		"the token is [REDACTED]/password: " + v:                     "the token is [REDACTED]/password: [redacted]",
+		"Bearer [REDACTED]#client_secret=\"" + v + "\"":              "Bearer [REDACTED]#client_secret=\"[redacted]\"",
+		"api_key=[REDACTED]" + v + ".password=" + v:                  "api_key=[redacted]",
+		"api_key=[REDACTED]" + v + "/name: x":                        "api_key=[redacted]: x",
+		`api_key=[REDACTED]` + v + `\tAPI_TOKEN=` + v:                `api_key=[redacted]\tAPI_TOKEN=[redacted]`,
+		`DB_PASSWORD=[REDACTED]\nHost: db`:                           `DB_PASSWORD=[REDACTED]\nHost: db`,
+		`api_key=[REDACTED]` + v + `\xname=1`:                        "api_key=[redacted]",
+		"api_key=[REDACTED]DB_PASSWORD=" + v:                         "api_key=[REDACTED]DB_PASSWORD=[redacted]",
+		`api_key=[REDACTED]` + v + `\tnext`:                          "api_key=[redacted]",
+		`DB_PASSWORD=[REDACTED]\n2FA_TOKEN='` + v + `'`:              `DB_PASSWORD=[REDACTED]\n2FA_TOKEN='[redacted]'`,
+		"user=bob|password=[REDACTED]|token=\"" + v + "\"":           "user=bob|password=[REDACTED]|token=\"[redacted]\"",
+		"x&token: " + v + " api_key=[REDACTED]" + v + "&token: " + v: "x&token: [redacted] api_key=[redacted]&token: [redacted]",
+		`DB_PASSWORD=[REDACTED]\r\nAPI_TOKEN=` + v:                   `DB_PASSWORD=[REDACTED]\r\nAPI_TOKEN=[redacted]`,
+	} {
+		got := Scrub(in, nil)
+		if got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+		if strings.Contains(got, "]]") {
+			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+	}
+}
+
+// The marker an earlier rule wrote for a credential is this package's own:
+// the text after it, up to a blank or not, is left as written. Each input
+// here has no marker of its own.
+func TestScrubLeavesTheTextAfterAnEarlierRulesMarker(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for in, want := range map[string]string{
+		"|web|Bearer " + v + "|running|":                      "|web|Bearer [redacted]|running|",
+		"kubectl get pods --token " + v + "|grep Running":     "kubectl get pods --token [redacted]|grep Running",
+		"level=info|auth=Bearer " + v + "|request_id=42|ok=1": "level=info|auth=Bearer [redacted]|request_id=42|ok=1",
+	} {
+		got := Scrub(in, nil)
+		if got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+		if again := Scrub(got, nil); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q, then %q", in, got, again)
+		}
+	}
+}
+
+// A credential key's whole value is still taken whole when it starts with a
+// marker and has a value glued on and more after it: the key-value rule
+// reads it before the marker pass could cut it at the marker. A second scrub
+// changes nothing: the next word is not read after this package's own
+// marker.
+func TestScrubTakesAKeyedValueWholeBehindAGluedMarker(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	const w = "SYNTHETICw9k2m4n6p8q1r3s5t7uY"
+	for in, want := range map[string]string{
+		"Authorization: Bearer [REDACTED]" + v + " " + w:                                  "Authorization: Bearer [redacted]",
+		"Authorization: Bearer [REDACTED]" + v + ", " + w:                                 "Authorization: Bearer [redacted]",
+		"Authorization: Bearer [REDACTED] " + v + " " + w:                                 "Authorization: Bearer [redacted]",
+		"Proxy-Authorization: Basic [REDACTED]" + v + " " + w:                             "Proxy-Authorization: Basic [redacted]",
+		"token: Bearer [REDACTED]" + v + " " + w:                                          "token: Bearer [redacted]",
+		`{"Authorization": "Bearer [REDACTED]` + v + " " + w + `"}`:                       `{"Authorization": "Bearer [redacted]"}`,
+		"curl -H 'Authorization: Bearer [REDACTED]" + v + " " + w + "' https://x.example": "curl -H 'Authorization: Bearer [redacted]' https://x.example",
+	} {
+		got := Scrub(in, nil)
+		if got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, in := range []string{"Bearer " + v + " " + w, "Bearer [REDACTED]" + v + " " + w} {
+		once := Scrub(in, nil)
+		if again := Scrub(once, nil); again != once {
+			t.Errorf("Scrub is not idempotent on %q: %q, then %q", in, once, again)
+		}
+	}
+}
+
+// A marker that ends its line, or that only closing punctuation follows, is
+// the whole value (markerIsWholeValue, #9007): it is left as it is, and the
+// next line is not read as its value.
+func TestScrubLeavesAMarkerAtALineEndOrBeforePunctuation(t *testing.T) {
+	for in, want := range map[string]string{
+		"api_key=[REDACTED]\nnext line": "api_key=[REDACTED]\nnext line",
+		"api_key=[REDACTED].":           "api_key=[REDACTED].",
+		"(api_key=[REDACTED])":          "(api_key=[REDACTED])",
+	} {
+		if got := Scrub(in, nil); got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
