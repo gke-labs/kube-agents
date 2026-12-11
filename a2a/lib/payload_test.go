@@ -1169,6 +1169,13 @@ func TestADelegateRequestRefusesTrailingDataAndRepeatedKeys(t *testing.T) {
 		"a repeated key in a batch entry": `{"tasks":[{"addressee":"auditor","text":"a","text":"b"}]}`,
 		"a repeated parameter":            `{"addressee":"auditor","text":"look","parameters":{"cluster":"c1","cluster":"c2"}}`,
 		"a repeated tasks key":            `{"tasks":[{"addressee":"auditor","text":"a"}],"tasks":[{"addressee":"platform","text":"b"}]}`,
+		// encoding/json matches a struct's keys case folded: these name
+		// one field twice.
+		"a top-level key in another case":  `{"addressee":"platform","Addressee":"auditor","text":"look"}`,
+		"an entry's key in another case":   `{"tasks":[{"addressee":"auditor","text":"a","TEXT":"b"}]}`,
+		"a key with the long s":            `{"addressee":"auditor","script":"tidy","\u017fcript":"wipe"}`,
+		"a key with the Kelvin sign":       `{"tasks":[{"addressee":"auditor","text":"a"}],"tas\u212as":[{"addressee":"platform","text":"b"}]}`,
+		"parameters named in another case": `{"addressee":"auditor","text":"look","parameters":{"cluster":"c1"},"Parameters":{"cluster":"c2"}}`,
 	} {
 		if got, err := ParseDelegateRequest([]byte(raw)); err == nil {
 			t.Errorf("%s: %s decoded %+v; want it refused", name, raw, got)
@@ -1181,6 +1188,16 @@ func TestADelegateRequestRefusesTrailingDataAndRepeatedKeys(t *testing.T) {
 	} {
 		if _, err := ParseDelegateRequest([]byte(raw)); err != nil {
 			t.Errorf("%s: %s doesn't parse: %v", name, raw, err)
+		}
+	}
+	// A parameters map decodes its keys exactly, so keys that differ in case
+	// are two keys there, under either spelling of "parameters".
+	for _, raw := range []string{
+		`{"addressee":"auditor","text":"look","parameters":{"cluster":"c1","Cluster":"c2"}}`,
+		`{"tasks":[{"addressee":"auditor","text":"a","PARAMETERS":{"cluster":"c1","Cluster":"c2"}}]}`,
+	} {
+		if err := noRepeatedKeys([]byte(raw)); err != nil {
+			t.Errorf("%s: %v; a parameters map's keys are compared exactly", raw, err)
 		}
 	}
 }

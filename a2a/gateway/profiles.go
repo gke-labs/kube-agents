@@ -86,7 +86,7 @@ const (
 	noticeUnknownScript = "%s has no script %s"
 	// noticeScriptNeedsCluster refuses a script child whose target names no
 	// cluster: the dispatcher runs a child script only for one.
-	noticeScriptNeedsCluster = "%s runs a script only on a cluster; name one, or hand the script to an agent that takes one"
+	noticeScriptNeedsCluster = "%s runs a script only on a cluster; name one, or hand the script to an agent whose card lists it and takes a cluster"
 	// noticeWakeNotGranted refuses a delegation from a wake the gateway
 	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
 	// so one arriving anyway is refused.

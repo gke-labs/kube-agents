@@ -267,12 +267,17 @@ func ParseDelegateRequest(data []byte) (DelegateRequest, error) {
 }
 
 // noRepeatedKeys reports a key that appears twice in one JSON object of
-// data, at any depth. It walks the tokens only; anything that isn't JSON is
+// data, at any depth. A struct's keys (the request's and each task entry's)
+// are compared as encoding/json matches them to fields, case folded, so
+// "text" and "Text" are one key; a parameters map's are compared exactly,
+// as it decodes them. It walks the tokens only; anything that isn't JSON is
 // left for the decoder to refuse.
 func noRepeatedKeys(data []byte) error {
 	type frame struct {
 		keys    map[string]bool // nil for an array
+		fold    bool            // keys name struct fields
 		wantKey bool
+		lastKey string
 	}
 	var stack []*frame
 	// value marks a value read in the innermost object, whose next string
@@ -293,8 +298,14 @@ func noRepeatedKeys(data []byte) error {
 		case json.Delim:
 			switch t {
 			case '{':
+				// Only the parameters map decodes to a map; every other
+				// object the request may hold decodes to a struct.
+				fold := true
+				if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].lastKey == foldKey("parameters") {
+					fold = false
+				}
 				value()
-				stack = append(stack, &frame{keys: map[string]bool{}, wantKey: true})
+				stack = append(stack, &frame{keys: map[string]bool{}, fold: fold, wantKey: true})
 			case '[':
 				value()
 				stack = append(stack, &frame{})
@@ -308,11 +319,17 @@ func noRepeatedKeys(data []byte) error {
 			}
 		case string:
 			if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].wantKey {
-				if stack[n-1].keys[t] {
+				f := stack[n-1]
+				key := t
+				if f.fold {
+					key = foldKey(t)
+				}
+				if f.keys[key] {
 					return fmt.Errorf("key %q appears twice in one object", t)
 				}
-				stack[n-1].keys[t] = true
-				stack[n-1].wantKey = false
+				f.keys[key] = true
+				f.lastKey = foldKey(t)
+				f.wantKey = false
 				continue
 			}
 			value()
@@ -320,6 +337,21 @@ func noRepeatedKeys(data []byte) error {
 			value()
 		}
 	}
+}
+
+// foldKey maps each rune of key to the least rune of its simple case
+// folding orbit, so two keys encoding/json matches to one field (it folds
+// case, including the long s and the Kelvin sign) map to one string.
+func foldKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < least {
+				least = f
+			}
+		}
+		return least
+	}, key)
 }
 
 // IsBatch reports a request that carries a tasks list (possibly empty, which
