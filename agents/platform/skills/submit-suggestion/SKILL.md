@@ -263,6 +263,9 @@ public pull request.
 
 _(Example: `git add config/manifest.yaml && git commit -m "feat(fleet): provision GKE operator for mercury-09"`)_
 
+Do not hand-write or remove `app.kubernetes.io/created-by: kube-agents` or
+`attribution.kubeagents.x-k8s.io/*` keys; `submit` adds the attribution keys.
+
 Committing here is optional. Uncommitted changes **to files the copy already
 tracks** are recorded as a single revision under the `--title` you pass when you
 run Step 3, which is what a single-purpose change wants. Commit yourself when

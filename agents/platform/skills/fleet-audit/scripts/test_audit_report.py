@@ -23883,7 +23883,10 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
         document = yaml.safe_load((self.workspace / "apps/a/a-pdb.yaml").read_text())
         self.assertEqual(document["kind"], "PodDisruptionBudget")
         self.assertEqual(document["apiVersion"], "policy/v1")
-        self.assertEqual(document["metadata"], {"name": "a-pdb", "namespace": "web"})
+        self.assertEqual(
+            document["metadata"],
+            {**{"name": "a-pdb", "namespace": "web"}, "labels": {"app.kubernetes.io/created-by": "kube-agents"}},
+        )
         self.assertEqual(document["spec"], {"maxUnavailable": 1, "selector": self.SELECTOR})
         self.assertIsNone(audit_report.remediation_file_problem(finding, self.workspace))
 
@@ -24219,6 +24222,14 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             unwritten = self.unwritten([self.manual()], manifest, {"a": "apps/a/a-pdb.yaml"}, ["a"])
         self.assertEqual(unwritten, {})
         self.assertIn("not refused, and stays manual: reaches DaemonSet/agent's pods", err.getvalue())
+
+    def test_the_budget_carries_the_attribution_label_unless_the_install_turned_it_off(self):
+        buildable = {"object": "Deployment/a", "namespace": "web", "pod_selector": self.SELECTOR}
+        label = "    app.kubernetes.io/created-by: kube-agents\n"
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_GITOPS_ATTRIBUTION": "true"}):
+            self.assertIn(label, audit_report._pdb_manifest(buildable, "a")[1])
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_GITOPS_ATTRIBUTION": "false"}):
+            self.assertNotIn(label, audit_report._pdb_manifest(buildable, "a")[1])
 
     def test_a_note_names_why_the_budget_could_not_be_built(self):
         cases = {
@@ -41921,7 +41932,10 @@ class TestRemediateWritesTheGeneratedBudget(HarnessTestCase):
         self.assertIn("GENERATED: " + self.fid(), self.err)
         document = pytest_yaml().safe_load((self.stream_tree() / self.GENERATED).read_text())
         self.assertEqual(document["kind"], "PodDisruptionBudget")
-        self.assertEqual(document["metadata"], {"name": "checkout-gateway-pdb", "namespace": "payments"})
+        self.assertEqual(
+            document["metadata"],
+            {**{"name": "checkout-gateway-pdb", "namespace": "payments"}, "labels": {"app.kubernetes.io/created-by": "kube-agents"}},
+        )
         self.assertEqual(document["spec"], {"maxUnavailable": 1, "selector": self.SELECTOR})
         self.assertEqual(len(self.harness.forge_calls("proposal-create")), 1)
 

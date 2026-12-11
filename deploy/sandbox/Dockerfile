@@ -914,6 +914,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          here -- github_token_refresh, gke_endpoint,
 #                          fleet-audit -- do reach the proxy directly, for its
 #                          other routes, not for a forge verb
+#   manifest_attribution.py  the kube-agents attribution keys submit-suggestion
+#                          adds to the objects a pull request writes, and the
+#                          switch fleet-audit's no-pdb fix reads; it imports
+#                          fix_recipes/yaml_edit, staged below
 #   workspace_paths.py     the workspace protocol's path validator, imported by
 #                          fleet-audit's audit_report to check each path prefix
 #                          before it asks for a copy. The broker delegates to
@@ -1017,6 +1021,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/broker_admission.py \
      agents/platform/scripts/logging_reads.py \
      agents/platform/scripts/vcs_client.py \
+     agents/platform/scripts/manifest_attribution.py \
      agents/platform/scripts/workspace_paths.py \
      agents/platform/scripts/declared_intent_search.py \
      agents/platform/scripts/gke_endpoint.py \

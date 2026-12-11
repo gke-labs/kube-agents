@@ -928,6 +928,10 @@ INJECT_LANE_REQUESTING = [
     # may propose the change as a pull request; its objective's
     # pull_request_opened leaf allows one.
     "cluster-setting-request-proposes-pr",
+    # gitops-attribution-pr: one pull request that adds a budget and edits
+    # checkout-gateway's manifest; its objective's pull_request_opened leaf
+    # allows one.
+    "gitops-attribution-pr",
     # obtainability-major-pdb-auto-pr: the sweep opens the no-pdb pull
     # request for checkout-gateway; its objective's pull_request_opened leaf
     # allows one.

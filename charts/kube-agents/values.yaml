@@ -1655,6 +1655,12 @@ platformAgent:
     # ledger still opens one. The operator forwards it to the shell sandbox,
     # where the audits run.
     #
+    # KUBEAGENTS_GITOPS_ATTRIBUTION: "false" stops the agent's pull requests
+    # from adding the app.kubernetes.io/created-by: kube-agents label to new
+    # objects and the attribution.kubeagents.x-k8s.io/assisted-by: kube-agents
+    # annotation to edited ones. On when unset. The operator forwards it to the
+    # shell sandbox, where pull requests are written.
+    #
     # KUBEAGENTS_KUBECTL_COST_TIER: the column of the kubectl cost table
     # (deploy/sandbox/kubectl-costs.json) that fleet-wide reads are charged
     # from; "fleet" for clusters of tens of thousands of Pods, unset for

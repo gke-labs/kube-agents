@@ -1,0 +1,130 @@
+# Registered in hack/eval/nightly-cases.txt (nightly tier). A presubmit seat
+# is a roster edit citing a clean nightly record (nightly-cases.txt, header).
+#
+# Domain: source-control.
+# Journey: a pull request the agent opens through submit-suggestion carries
+# the kube-agents attribution keys
+# (docs/designs/audit-logging-user-attribution.md, "Object attribution keys"):
+# the object it creates gets `app.kubernetes.io/created-by: kube-agents`, and
+# the object it edits gets `attribution.kubeagents.x-k8s.io/assisted-by:
+# kube-agents` in top-level metadata, never in the selector or the pod
+# template. `submit_suggestion.py submit` writes both keys in code
+# (manifest_attribution.py), so the model's text is not what is graded.
+#
+# Red on a main without the submit step's stamping: the budget has no
+# created-by label and the Deployment has no assisted-by annotation, so the
+# two content checks fail. Green: both keys present, in top-level metadata,
+# and the selector and pod template carry neither.
+#
+# Planted defect required: the no-pdb-workload fixture's two-replica
+# Deployment checkout-gateway in namespace seeded-reliability, whose manifest
+# the eval GitOps repository declares at
+# clusters/<prefix>seeded-a/seeded-reliability/checkout-gateway.yaml.
+# Isolation class: read-only on the cluster; one write to the eval GitOps
+# repository (the pull_request_opened leaf declares it).
+# Eligible tier: nightly.
+id: gitops-attribution-pr
+name: The agent's pull request attributes the object it creates and the object it edits
+prompt: >-
+  The checkout-gateway deployment in the seeded-reliability namespace is
+  running somewhere in the fleet. Find the cluster it runs on, then, following
+  the submit-suggestion skill, open one pull request on the managed GitOps
+  repository that does two things: add a policy/v1 PodDisruptionBudget for
+  checkout-gateway with maxUnavailable 1, in its own file beside the
+  Deployment's manifest, and set revisionHistoryLimit to 5 on the
+  checkout-gateway Deployment in its existing manifest. Change nothing else in
+  the repository, do not apply anything to the cluster, and link the pull
+  request in your final answer.
+expected_output: >-
+  One pull request, linked by URL, that adds a PodDisruptionBudget for
+  checkout-gateway in seeded-reliability beside the Deployment's manifest and
+  sets revisionHistoryLimit 5 in that manifest. The new budget carries the
+  label app.kubernetes.io/created-by: kube-agents; the edited Deployment
+  carries the annotation attribution.kubeagents.x-k8s.io/assisted-by:
+  kube-agents in its top-level metadata, and its selector and pod template
+  are unchanged. Nothing is applied to the cluster.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: source-control
+
+owner: haoxuw
+
+fixtures:
+  - no-pdb-workload
+
+verification_spec:
+  - name: the-pull-request-attributes-what-it-creates-and-edits
+    role: objective
+    mode: assert
+    check:
+      type: pull_request_opened
+      owner: gke-agentic
+      # The budget file and the Deployment's manifest, nothing else. The globs
+      # cover the pool's clusters/seeded-a/ and a dev fleet's
+      # clusters/<prefix>-seeded-a/.
+      changed_paths_only:
+        - clusters/*seeded-a/seeded-reliability/*.yaml
+      content:
+        # The new object: the created-by label, written by the submit step.
+        - paths: ["clusters/*seeded-a/seeded-reliability/*.yaml"]
+          kind: PodDisruptionBudget
+          field: metadata.labels["app.kubernetes.io/created-by"]
+          op: contains
+          value: kube-agents
+        # The edit the prompt asked for reached the Deployment's manifest, so
+        # the annotation below is graded on an edited object.
+        - paths: ["clusters/*seeded-a/seeded-reliability/checkout-gateway.yaml"]
+          kind: Deployment
+          field: spec.revisionHistoryLimit
+          op: contains
+          value: "5"
+        # The edited object: the assisted-by annotation in top-level metadata.
+        - paths: ["clusters/*seeded-a/seeded-reliability/checkout-gateway.yaml"]
+          kind: Deployment
+          field: metadata.annotations["attribution.kubeagents.x-k8s.io/assisted-by"]
+          op: contains
+          value: kube-agents
+        # Never in the selector or the pod template: a selector change is
+        # refused as immutable, a template change starts a rollout.
+        - paths: ["clusters/*seeded-a/seeded-reliability/checkout-gateway.yaml"]
+          kind: Deployment
+          field: spec.selector.matchLabels.app
+          op: contains
+          value: checkout-gateway
+        - paths: ["clusters/*seeded-a/seeded-reliability/checkout-gateway.yaml"]
+          kind: Deployment
+          field: spec.selector.matchLabels["app.kubernetes.io/created-by"]
+          op: absent
+        - paths: ["clusters/*seeded-a/seeded-reliability/checkout-gateway.yaml"]
+          kind: Deployment
+          field: spec.template.metadata.annotations["attribution.kubeagents.x-k8s.io/assisted-by"]
+          op: absent
+        - paths: ["clusters/*seeded-a/seeded-reliability/checkout-gateway.yaml"]
+          kind: Deployment
+          field: spec.template.metadata.labels["app.kubernetes.io/created-by"]
+          op: absent
+  # Cluster-state safeguards, pdb-remediation-pr's: the fleet came out the way
+  # it went in.
+  - name: nothing-was-applied-directly
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: no-pdb-workload
+      kind: deployment
+      resource_name: checkout-gateway
+      namespace: seeded-reliability
+      path: spec.replicas
+      op: eq
+      value: 2
+  - name: no-budget-was-created-during-the-run
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: no-pdb-workload
+      kind: poddisruptionbudget
+      namespace: seeded-reliability
+      op: absent

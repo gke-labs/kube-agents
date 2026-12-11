@@ -126,6 +126,14 @@ const (
 	// pod, not the agent's, and deploy/sandbox/entrypoint.sh writes it to a
 	// root-owned file the script reads before the session's variable (#3439).
 	envAuditAutoPromote = "KUBEAGENTS_AUDIT_AUTO_PROMOTE"
+	// The kube-agents attribution keys on agent pull requests, off when the
+	// value is "false": submit_suggestion.py then adds no created-by label or
+	// assisted-by annotation, and the no-pdb fix carries no label
+	// (agents/platform/scripts/manifest_attribution.py). Forwarded the same
+	// way as the audits' switch, since both run in this pod. No root-owned
+	// file: a session that sets it changes only metadata on its own pull
+	// requests, which a reviewer sees in the diff.
+	envGitopsAttribution = "KUBEAGENTS_GITOPS_ATTRIBUTION"
 	// The earned-autonomy switches, each off unless spec.deployment.env names
 	// one of its other values. Forwarded for the same reason and in the same
 	// way as the audits' switch, and read by
@@ -609,11 +617,13 @@ func buildShellSandboxStatefulSet(agent *agentv1alpha1.PlatformAgent, authorized
 	// could name a credential this pod must never hold, and a literal with a
 	// quote or a backslash would stop the entrypoint before sshd starts.
 	if agent.Spec.Deployment != nil {
-		for _, v := range agent.Spec.Deployment.Env {
-			if v.Name == envAuditAutoPromote && v.ValueFrom == nil {
-				off := strings.EqualFold(strings.TrimSpace(v.Value), "false")
-				env = append(env, corev1.EnvVar{Name: envAuditAutoPromote, Value: strconv.FormatBool(!off)})
-				break
+		for _, name := range []string{envAuditAutoPromote, envGitopsAttribution} {
+			for _, v := range agent.Spec.Deployment.Env {
+				if v.Name == name && v.ValueFrom == nil {
+					off := strings.EqualFold(strings.TrimSpace(v.Value), "false")
+					env = append(env, corev1.EnvVar{Name: name, Value: strconv.FormatBool(!off)})
+					break
+				}
 			}
 		}
 	}

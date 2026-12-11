@@ -128,11 +128,12 @@ roster count, the `CRON_IDLE_THROTTLE_DAYS` and `CRON_IDLE_HIBERNATE_DAYS` thres
 idle-install hold on model-run cron jobs, the `CRON_CATCH_UP_STAGGER_MINUTES` step of the
 catch-up policy on the same jobs, the `POST_MERGE_READS_PER_TICK` cap on the post-merge check's reads,
 and the `KAGE_SLACK_UX` flag — but only as literal values; all `valueFrom` sources
-are rejected. Two names go to the shell Pod
-instead: `KUBEAGENTS_AUDIT_AUTO_PROMOTE`, the fleet audits' auto-promotion switch, which the
-operator normalises to `true` or `false`, and `KUBEAGENTS_KUBECTL_COST_TIER`, the column of the
-kubectl cost table the shell's admission charges, which the operator passes only as a short
-lowercase word, before either reaches that Pod. The tier also goes, normalised the same way, to
+are rejected. Three names go to the shell Pod
+instead. The operator normalises two of them to `true` or `false`:
+`KUBEAGENTS_AUDIT_AUTO_PROMOTE`, the fleet audits' auto-promotion switch, and
+`KUBEAGENTS_GITOPS_ATTRIBUTION`, the switch for the attribution keys on the agent's pull requests.
+It passes the third, `KUBEAGENTS_KUBECTL_COST_TIER`, the column of the kubectl cost table the
+shell's admission charges, only as a short lowercase word. The tier also goes, normalised the same way, to
 the A2A gateway, which sets it on the session Pods it starts under the cluster view, since their
 kubectl runs the same admission, and to the credential broker (stateful and exec tiers), whose
 kubectl admission charges the cluster-wide reads of profile workers whose kubectl it runs from the
@@ -340,7 +341,7 @@ than in the Pod's status.
 
 | Data                             | Sandbox                                                    | Credential runtime          |
 | -------------------------------- | ---------------------------------------------------------- | --------------------------- |
-| `spec.deployment.env`            | Five names only, which the operator normalises (see above) | Yes                         |
+| `spec.deployment.env`            | Six names only, all normalised by the operator (see above) | Yes                         |
 | Slack tokens                     | No                                                         | Yes, Secret-backed env      |
 | PlatformAgent external API key   | No                                                         | Yes, Secret-backed env      |
 | Session KV API key and HMAC salt | Yes, Secret-backed env                                     | Yes, API key only           |
@@ -1470,8 +1471,8 @@ needs the same treatment.
 
 CI and deployment tests should assert that:
 
-1. the sandbox has no `spec.deployment.env` (bar `KUBEAGENTS_AUDIT_AUTO_PROMOTE`,
-   normalised to `true` or `false`, `KUBEAGENTS_KUBECTL_COST_TIER`, a lowercase word, and the
+1. the sandbox has no `spec.deployment.env` (bar `KUBEAGENTS_AUDIT_AUTO_PROMOTE` and
+   `KUBEAGENTS_GITOPS_ATTRIBUTION`, normalised to `true` or `false`, `KUBEAGENTS_KUBECTL_COST_TIER`, a lowercase word, and the
    three earned-autonomy switches, normalised to a known value), secret volume, credential-state
    volume, and no Secret-backed env other than the two pod-scoped Session KV
    values named above — the assertion enumerates them, so a third one cannot

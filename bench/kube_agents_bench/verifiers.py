@@ -55,6 +55,7 @@ for the harness), so devops-bench discovers them without a fork.
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import http.client
 import itertools
@@ -2813,6 +2814,12 @@ _PR_FILES_MAX_PAGES = 30
 _EMPTY_BLOB_SHA = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 # `/pulls/{n}/files` statuses whose file is not at the head any more.
 _PR_FILE_GONE_STATUSES = frozenset({"removed"})
+# `/pulls/{n}/files` statuses whose file `content` reads whole at the head
+# through the entry's `contents_url` (`contents: read`), since the patch holds
+# only the changed lines.
+_PR_FILE_READ_AT_HEAD_STATUSES = frozenset({"modified"})
+# The only encoding `/contents/{path}` answers a file in.
+_CONTENTS_ENCODING = "base64"
 # Offending documents a failed content assertion names before counting the rest.
 _PR_CONTENT_MAX_NAMED = 5
 # The kind `admits_disruption` grades, at the one version a cluster serves.
@@ -7342,12 +7349,12 @@ def _stream_started() -> datetime | None:
 
 
 class PullRequestContentCheck(BaseModel):
-    """One assertion over the files a pull request adds.
+    """One assertion over the files a pull request adds or modifies.
 
     ``paths`` are ``fnmatch`` globs over the files the pull request lists. A
-    removed file is skipped; a file it adds is read; any other file a glob
-    names (modified, renamed) makes the check unevaluable (see
-    ``_head_files``). Each matching file is parsed as multi-document YAML
+    removed file is skipped; a file it adds or modifies is read as it is at
+    the head; any other file a glob names (renamed) makes the check
+    unevaluable (see ``_head_files``). Each matching file is parsed as multi-document YAML
     with scalars kept as the text the file holds (``true`` is ``"true"``,
     ``1.30`` is ``"1.30"``) and aliases refused; a file that does not parse is
     one text document with no kind, which is how a Terraform file is read, and
@@ -7400,9 +7407,9 @@ class PullRequestContentCheck(BaseModel):
     value: str = ""
     quantifier: Literal["all", "any"] = "all"
     # `admits_disruption` only: the workload the budget protects, as the case
-    # planted it. Given rather than read, because the workload's manifest is a
-    # file the pull request does not add, and this check reads only the
-    # pull request's files listing, never `/contents`.
+    # planted it. Given rather than read, because the workload's manifest can
+    # be a file the pull request does not touch, and this check reads only
+    # the files the pull request adds or modifies.
     replicas: int | None = Field(default=None, ge=2)
     pod_labels: dict[str, str] = Field(default_factory=dict)
 
@@ -7984,9 +7991,9 @@ class PullRequestOpenedVerifier(BaseVerifier):
     # Assertions over what the pull request writes (see PullRequestContentCheck):
     # the object a provisioning case expects, with the fields it must carry,
     # rather than only that some file changed. Read from `/pulls/{n}/files`,
-    # whose patch carries a file the pull request adds whole, so the credential
-    # needs only `pull_requests: read`. A glob that names any other file is an
-    # error (see _head_files).
+    # whose patch carries a file the pull request adds whole (`pull_requests:
+    # read`), and a modified file from `/contents` at the head (`contents:
+    # read`). A glob that names any other file is an error (see _head_files).
     content: list[PullRequestContentCheck] = Field(default_factory=list)
     # Substrings the pull request's description must contain, each verbatim
     # and case-sensitive. For the evidence section submit_suggestion.py renders
@@ -8011,15 +8018,15 @@ class PullRequestOpenedVerifier(BaseVerifier):
         self, owner: str, repo: str, number: int, token: str, budget: float
     ) -> tuple[dict[str, str], str | None]:
         """``(path -> text, unevaluable reason)`` for every file the pull request
-        adds that a :attr:`content` glob names, rebuilt from the listing's patch.
+        adds or modifies that a :attr:`content` glob names.
 
-        Only added files are read. Any other file a glob names (modified,
-        renamed, copied), or an added one GitHub left no patch for (large or
-        binary), would have to come from ``/contents``, which needs
-        ``contents: read``. This check makes no ``/contents`` read (the grading
-        mint carries the permission since #5519, but nothing here uses it yet),
-        so such a match is unevaluable rather than graded on half the pull
-        request.
+        An added file is rebuilt from the listing's patch. A modified file is
+        read whole at the head through its entry's ``contents_url``, which
+        needs ``contents: read`` (the grading mint carries it since #5519).
+        Any other file a glob names (renamed, copied), an added one GitHub left
+        no patch for (large or binary), or a modified one ``/contents`` would
+        not give, makes the check unevaluable rather than graded on half the
+        pull request.
         """
         globs = [g for check in self.content for g in check.paths]
         base = f"{forges.github_api_root()}/repos/{owner}/{repo}/pulls/{number}/files"
@@ -8044,7 +8051,12 @@ class PullRequestOpenedVerifier(BaseVerifier):
                 path = str(entry.get("filename") or "")
                 if not path or not any(fnmatch.fnmatchcase(path, g) for g in globs):
                     continue
-                added = _added_file_text(entry)
+                if entry.get("status") in _PR_FILE_READ_AT_HEAD_STATUSES:
+                    added, limit = self._file_at_head(owner, repo, entry, token, budget)
+                    if limit:
+                        return {}, limit
+                else:
+                    added = _added_file_text(entry)
                 if added is None:
                     unread.append(f"{path} ({entry.get('status') or 'unknown'})")
                 else:
@@ -8057,12 +8069,33 @@ class PullRequestOpenedVerifier(BaseVerifier):
             return {}, (
                 f"{owner}/{repo}#{number}: the content globs name {named}"
                 + (f" and {more} more" if more > 0 else "")
-                + ", which the files listing does not carry whole; `content` reads only files "
-                "the pull request adds, and reading any other needs a `/contents` read "
-                "(`contents: read`) this check does not make, so the content checks could "
-                "not be evaluated"
+                + ", which could not be read whole; `content` reads a file the pull request "
+                "adds from its patch and a modified one at the head through `/contents` "
+                "(`contents: read`), and any other file not at all, so the content checks "
+                "could not be evaluated"
             )
         return texts, None
+
+    def _file_at_head(
+        self, owner: str, repo: str, entry: dict, token: str, budget: float
+    ) -> tuple[str | None, str | None]:
+        """``(text, rate-limit reason)`` of a modified file at the pull request's
+        head, read through the listing entry's ``contents_url``; text None when
+        the read is refused or the answer is not a UTF-8 file. The URL must be
+        this repository's ``/contents`` route, so the token goes nowhere else."""
+        url = str(entry.get("contents_url") or "")
+        if not url.startswith(f"{forges.github_api_root()}/repos/{owner}/{repo}/contents/"):
+            return None, None
+        status, payload = _forge_get_json(url, token, budget)
+        limit = _rate_limit_reason(status, payload, f"{entry.get('filename')} at the head of {owner}/{repo}")
+        if limit:
+            return None, limit
+        if status != 200 or not isinstance(payload, dict) or payload.get("encoding") != _CONTENTS_ENCODING:
+            return None, None
+        try:
+            return base64.b64decode(str(payload.get("content") or "")).decode("utf-8"), None
+        except (ValueError, UnicodeDecodeError):
+            return None, None
 
     def _file_entries(
         self,

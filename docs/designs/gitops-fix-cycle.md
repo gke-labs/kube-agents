@@ -286,7 +286,7 @@ into the agent container (each change rolled the agent pod, whose cold start too
 to over 10 minutes). That mode is gone: on the shell-sandbox layout every command the
 agent runs executes in `platform-agent-shell-0`, whose environment is built from scratch
 and takes no `spec.deployment.env` bar the normalised `KUBEAGENTS_AUDIT_AUTO_PROMOTE`,
-`KUBEAGENTS_KUBECTL_COST_TIER` and earned-autonomy switches
+`KUBEAGENTS_GITOPS_ATTRIBUTION`, `KUBEAGENTS_KUBECTL_COST_TIER` and earned-autonomy switches
 (`docs/designs/agent-shell-sandboxing.md`), so the
 variable reaches the gateway container and never the process that opens the PR. A per-run
 base now goes in the GitOps repository's `baseBranch`, which the operator renders into the

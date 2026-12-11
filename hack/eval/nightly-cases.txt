@@ -1705,6 +1705,13 @@
 # merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/gce-startup-script-failure/task.yaml
 
+# The kube-agents attribution keys on an agent pull request
+# (manifest_attribution.py, called by submit_suggestion.py submit): the
+# budget it creates carries the created-by label, the Deployment it edits the
+# assisted-by annotation in top-level metadata only. Requests one pull
+# request; deployer: noop, read-only on the cluster, fixture no-pdb-workload.
+./tasks/gitops-attribution-pr/task.yaml
+
 # gitops-drift-backlog-digest (#3387): records that queue while the drift
 # detector is not pulling are digested, not triaged one card each. The
 # fixture stops the detector process, publishes, and kills it, so the

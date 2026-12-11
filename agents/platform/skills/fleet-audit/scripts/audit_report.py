@@ -19360,8 +19360,17 @@ def _pdb_unbuildable_reason(candidate: dict) -> str:
 def _pdb_manifest(candidate: dict, finding_id: str) -> tuple[str, str] | None:
     """`(name, text)` of the PodDisruptionBudget §3.3 prescribes, or None: the
     `no-pdb` recipe's `generate` (`fix_recipes/no-pdb/fix.py`), which says when
-    it refuses and pins the text byte for byte."""
-    return _no_pdb_fix().generate(candidate, finding_id)
+    it refuses and pins the text byte for byte. It carries the kube-agents
+    attribution label unless the install turned attribution off
+    (`manifest_attribution.enabled`); this fix's pull request is committed
+    here rather than through `submit_suggestion.py submit`, which adds the
+    keys everywhere else."""
+    import manifest_attribution  # lazy, as fix_recipes is
+
+    fix = _no_pdb_fix()
+    if not manifest_attribution.enabled():
+        candidate = {**candidate, fix.ATTRIBUTED: False}
+    return fix.generate(candidate, finding_id)
 
 
 def _broker_outage(exc: BaseException) -> bool:
