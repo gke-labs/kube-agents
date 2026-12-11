@@ -108,3 +108,70 @@ func TestTheWebConsoleAsksAndReadsNothingElse(t *testing.T) {
 		t.Fatal("the web console's JetStream API publish was not refused")
 	}
 }
+
+// TestTheGatewayAnswersAConsoleReadOnTheReplyNamespaceAlone measures the read
+// route's wiring (#9208 step 2) on the shipped nats.conf: an ask the web
+// console publishes in CONSOLE reaches the gateway in TRUSTED, the gateway's
+// answer on a2a.console.reply.<id> reaches the web console, and no a2a.>
+// reader sees the answer.
+func TestTheGatewayAnswersAConsoleReadOnTheReplyNamespaceAlone(t *testing.T) {
+	h, others := connectEveryRenderedPrincipalWith(t, onTheNamedBinary())
+	var console *scheduledReportsPrincipal
+	for i := range others {
+		if others[i].name == "web-console" {
+			console = &others[i]
+		}
+	}
+	if console == nil {
+		t.Fatal("the render carries no web-console principal")
+	}
+	gw, gv := connectStatic(t, h, "gateway", renderedGatewayPassword)
+	if _, err := gw.Subscribe("a2a.console.read.*", func(m *nats.Msg) {
+		if strings.HasPrefix(m.Reply, "a2a.console.reply.") {
+			_ = m.Respond([]byte(`{"conversations":[]}`))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	leaked := make(chan string, 16)
+	for _, o := range others {
+		if o.name == "web" || o.name == "console-mcp" || o.name == "console" {
+			name := o.name
+			if _, err := o.nc.Subscribe("a2a.>", func(m *nats.Msg) {
+				if strings.HasPrefix(m.Subject, "a2a.console.") {
+					leaked <- name + " " + m.Subject
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_ = o.nc.Flush()
+		}
+	}
+	reply := "a2a.console.reply.r1"
+	answers, err := console.nc.SubscribeSync(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := console.nc.PublishRequest("a2a.console.read.conversations", reply, []byte(`{"token":"redacted"}`)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := answers.NextMsg(10 * time.Second)
+	if err != nil {
+		t.Fatalf("the gateway's answer did not reach the web console: %v", err)
+	}
+	if string(m.Data) != `{"conversations":[]}` {
+		t.Fatalf("answer = %q", m.Data)
+	}
+	select {
+	case got := <-leaked:
+		t.Fatalf("an a2a.> reader saw the route: %s", got)
+	case err := <-console.v:
+		t.Fatalf("the web console was refused: %v", err)
+	case err := <-gv:
+		t.Fatalf("the gateway was refused: %v", err)
+	case <-time.After(time.Second):
+	}
+}
