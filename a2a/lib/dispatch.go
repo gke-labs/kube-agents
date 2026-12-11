@@ -407,6 +407,13 @@ type DispatchConfig struct {
 	Ceiling            int `json:"ceiling"`
 	InteractiveReserve int `json:"interactiveReserve"`
 	ChildReserve       int `json:"childReserve"`
+	// ScriptReserve is the script share (#9351): slots outside the ceiling
+	// that only a top-level script run (a trigger naming a profile script,
+	// which runs no model) takes. While it is above 0 a script run waits for
+	// it and never takes a ceiling slot, so helper scripts can't hold the
+	// shared slots scheduled model runs need. 0, or absent (an older
+	// operator's config), keeps a script run on the ceiling's shared slots.
+	ScriptReserve int `json:"scriptReserve,omitempty"`
 	// The intervals; see DispatchMessage and LeaseRecord.
 	LeaseSeconds         int `json:"leaseSeconds"`
 	RenewSeconds         int `json:"renewSeconds"`
@@ -699,6 +706,10 @@ type DispatchDurable struct {
 // without overflow.
 const MaxDispatchSeconds = math.MaxInt32
 
+// MaxScriptReserve bounds DispatchConfig.ScriptReserve, as the PlatformAgent
+// CRD bounds spec.harness.tuning.profiles.scriptReserve.
+const MaxScriptReserve = 100
+
 // Validate reports the first way c can't be dispatched on, or nil. The
 // operator renders only configs that pass; the dispatcher checks again and
 // keeps its last good config rather than run on a broken one.
@@ -710,6 +721,8 @@ func (c DispatchConfig) Validate() error {
 		return fmt.Errorf("dispatch config: ceiling %d", c.Ceiling)
 	case c.ChildReserve < 0 || c.InteractiveReserve < 0 || c.ChildReserve+c.InteractiveReserve > max(0, c.Ceiling-1):
 		return fmt.Errorf("dispatch config: childReserve %d and interactiveReserve %d must leave a slot of ceiling %d reserved for neither", c.ChildReserve, c.InteractiveReserve, c.Ceiling)
+	case c.ScriptReserve < 0 || c.ScriptReserve > MaxScriptReserve:
+		return fmt.Errorf("dispatch config: scriptReserve %d is not between 0 and %d", c.ScriptReserve, MaxScriptReserve)
 	case c.RenewSeconds <= 0 || c.LeaseSeconds < 3*c.RenewSeconds:
 		return fmt.Errorf("dispatch config: lease %ds must be at least three renewals of %ds", c.LeaseSeconds, c.RenewSeconds)
 	case c.RestartGraceSeconds < 2*c.RenewSeconds:

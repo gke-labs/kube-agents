@@ -229,7 +229,7 @@ allowedTiers:
 lifecycle:
   activeDeadlineSeconds: 3000
   ttlSecondsAfterFinished: 600
-concurrency: 1
+concurrency: 2
 resources:
   requests:
     cpu: 100m

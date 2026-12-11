@@ -86,6 +86,7 @@ const (
 	holdingUnattended       = "unattended"
 	holdingChildInteractive = "child of an interactive chain"
 	holdingChildUnattended  = "child of an unattended chain"
+	holdingScriptShare      = "script run in the script share"
 )
 
 // overCapReport is, for the over-cap stalled durables, the cap each one's
@@ -112,6 +113,8 @@ func (d *Dispatcher) overCapReport(durables []string) (map[string]string, map[st
 	held := map[string]int{}
 	for _, h := range d.active {
 		switch {
+		case h.inScriptShare:
+			held[holdingScriptShare]++
 		case h.kind == lib.SubmitKindChild && h.unattendedChain:
 			held[holdingChildUnattended]++
 		case h.kind == lib.SubmitKindChild:

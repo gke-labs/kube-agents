@@ -114,6 +114,12 @@ type holding struct {
 	// as one too, its submission not being read again: unknown keeps off the
 	// slots people need.
 	unattendedChain bool
+	// inScriptShare is a top-level script run reserve placed in the script
+	// share (#9351): it counts against its profile's concurrency and the
+	// share, never the ceiling. A task re-adopted after a restart is never
+	// placed there, its submission not being read again: it counts against
+	// the ceiling, which only ever leaves fewer slots free.
+	inScriptShare bool
 	// onJob is a task run on a Job of its own (job.go), whose Job endJob
 	// deletes; a pool task has none.
 	onJob bool
@@ -896,7 +902,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// as a probe: it is never stamped as one, so its end can't close the
 	// breaker while the probe runs.
 	family := d.probesChild(prof.Name, tier, kind, del.Envelope().CorrelationID)
-	h, why := d.reserve(snap, prof, tier, kind, taskID, d.ownJobOffPool(prof, tier, adm.changeRequested, adm.cluster, adm.childScript), unattendedChainChild(kind, del.Envelope()))
+	h, why := d.reserve(snap, prof, tier, kind, taskID, d.ownJobOffPool(prof, tier, adm.changeRequested, adm.cluster, adm.childScript), unattendedChainChild(kind, del.Envelope()), takesScriptShare(kind, adm.script))
 	if h != nil {
 		// A stop heard since admission read the stream (onStop marks only
 		// the holdings it finds, and this one is new): mark it, so the
@@ -1096,6 +1102,13 @@ func unattendedChainChild(kind string, env *lib.Envelope) bool {
 	return err == nil && backend == capability.TriggerRequesterBackend
 }
 
+// takesScriptShare says a submission is a top-level script run (#9351): a
+// trigger naming a profile script, which runs no model. Only these may take
+// the script share; a script child (#8282) is placed as a child.
+func takesScriptShare(kind string, script *lib.DispatchScript) bool {
+	return kind == lib.SubmitKindTop && script != nil
+}
+
 // capHeld is reserve's answer for a submission this process already holds.
 const capHeld = "already held here"
 
@@ -1119,13 +1132,20 @@ const capHeld = "already held here"
 //     need, and a trigger's run, its children included, never holds the
 //     slots people need. Counting the reserves, an unattended chain's
 //     children are placed in the child reserve first, since they have no
-//     other reserve to fall back on.
+//     other reserve to fall back on;
+//   - the script share (#9351), outside the ceiling: while the config's
+//     ScriptReserve is above 0, a top-level script run (scriptRun: a
+//     trigger naming a profile script, no model) takes only the script
+//     share and waits when it is full, never taking a ceiling slot, and
+//     no other task takes it. A script child (#8282) is a child and placed
+//     as one. With no script share, a script run is unattended top-level
+//     work, as before.
 //
 // The reserves come resolved in the config. A task over a cap is never
 // failed for it: it stays queued. A submission already held here (a second
 // delivery that raced the first past handle's check) is refused as capHeld,
 // never given a second holding.
-func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, tier, kind, taskID string, permitJob, unattendedChain bool) (*holding, string) {
+func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, tier, kind, taskID string, permitJob, unattendedChain, scriptRun bool) (*holding, string) {
 	unattended := d.cfg.unattendedFor(prof, tier)
 	shared := snap.Ceiling - snap.ChildReserve - snap.InteractiveReserve
 
@@ -1135,8 +1155,15 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 	if d.active[hk] != nil {
 		return nil, capHeld
 	}
-	var total, unattendedChildren, interactiveChildren, interactiveTop, unattendedTop, profKind int
+	var total, unattendedChildren, interactiveChildren, interactiveTop, unattendedTop, profKind, scriptUsed int
 	for _, h := range d.active {
+		if h.profile == prof.Name && h.kind == kind {
+			profKind++
+		}
+		if h.inScriptShare {
+			scriptUsed++
+			continue
+		}
 		total++
 		switch {
 		case h.kind == lib.SubmitKindChild && h.unattendedChain:
@@ -1148,10 +1175,8 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 		default:
 			interactiveTop++
 		}
-		if h.profile == prof.Name && h.kind == kind {
-			profKind++
-		}
 	}
+	inScriptShare := scriptRun && snap.ScriptReserve > 0
 	// The child reserve takes an unattended chain's children first, then an
 	// interactive chain's; what overflows it goes to the interactive reserve
 	// (an interactive chain's) or the shared slots.
@@ -1175,14 +1200,17 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 	switch {
 	case profKind >= prof.Concurrency:
 		return nil, "profile concurrency"
+	case inScriptShare && scriptUsed >= snap.ScriptReserve:
+		return nil, "the script share"
+	case inScriptShare:
 	case total >= snap.Ceiling:
 		return nil, "install ceiling"
 	case !fits:
 		return nil, "the free slots are reserved for other kinds"
 	}
 	h := &holding{profile: prof.Name, tier: tier, kind: kind, taskID: taskID, unattended: unattended,
-		unattendedChain: kind == lib.SubmitKindChild && unattendedChain,
-		permitJob:       permitJob, renewals: make(chan renewal, renewalBuffer), done: make(chan struct{})}
+		unattendedChain: kind == lib.SubmitKindChild && unattendedChain, inScriptShare: inScriptShare,
+		permitJob: permitJob, renewals: make(chan renewal, renewalBuffer), done: make(chan struct{})}
 	if !permitJob {
 		h.probe = d.breakers.probeEpoch(prof.Name, tier, d.now())
 	}

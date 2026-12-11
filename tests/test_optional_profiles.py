@@ -760,13 +760,15 @@ class HelmHelpersProfileTest(unittest.TestCase):
     def test_the_design_values(self):
         # A script run is one exec with no model turn, bounded by the longest
         # helper script's run (leeway-watch, under 3000 s); each script's own
-        # timeoutSeconds bounds it below that. Pinned here so a change to these
+        # timeoutSeconds bounds it below that. Concurrency follows the
+        # dispatcher's default script share (2, #9351), which holds helper
+        # script runs outside the ceiling. Pinned here so a change to these
         # in both values.yaml and the template's defaults is a deliberate one.
         spec = _helpers_profile(self, self._render("--set", "profiles.helpers.enabled=true").stdout)["spec"]
         self.assertEqual(spec["harness"]["maxTurns"], 1)
         self.assertEqual(spec["harness"]["model"], "model-default")
         self.assertEqual(spec["lifecycle"], {"activeDeadlineSeconds": 3000, "ttlSecondsAfterFinished": 600})
-        self.assertEqual(spec["concurrency"], 1)
+        self.assertEqual(spec["concurrency"], 2)
         self.assertEqual(spec["resources"], {
             "requests": {"cpu": "100m", "memory": "256Mi"},
             "limits": {"cpu": "500m", "memory": "512Mi"},

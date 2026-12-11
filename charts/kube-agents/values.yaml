@@ -1659,9 +1659,11 @@ platformAgent:
       # max(1, ceil(ceiling/3)); with the interactive reserve, trimmed to leave a
       # free slot, so ceilings 1, 2 and 4 warn), and warmReplicas the warm workers kept per
       # interactive (profile, tier) (default 1, or on defaultRoute: session the
-      # profile's concurrency split over its interactive tiers). The <release namespace>-profiles
+      # profile's concurrency split over its interactive tiers). scriptReserve is
+      # the script share, slots outside the ceiling only helper script runs
+      # take (default 2 if a profile declares scripts, else 0). The <release namespace>-profiles
       # namespace's pod quota is the warm workers, a surge pod per warm pool, and
-      # the ceiling. The dispatcher's intervals: leaseSeconds (90), renewSeconds
+      # the ceiling (and share, twice, under Job mode). The dispatcher's intervals: leaseSeconds (90), renewSeconds
       # (20), restartGraceSeconds (60) and acceptTimeoutSeconds (10); a lease is
       # at least three renewals and the restart grace at least two.
       # profiles:
@@ -2860,7 +2862,10 @@ profiles:
     lifecycle:
       activeDeadlineSeconds: 3000
       ttlSecondsAfterFinished: 600
-    concurrency: 1
+    # Two at a time: the dispatcher's script share (scriptReserve, 2 by
+    # default) holds helper script runs, outside the ceiling scheduled model
+    # runs use. Keep this at most the share.
+    concurrency: 2
     resources:
       requests:
         cpu: 100m

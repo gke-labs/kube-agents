@@ -2361,6 +2361,11 @@ func (in *ProfileTuning) DeepCopyInto(out *ProfileTuning) {
 		*out = new(int)
 		**out = **in
 	}
+	if in.ScriptReserve != nil {
+		in, out := &in.ScriptReserve, &out.ScriptReserve
+		*out = new(int)
+		**out = **in
+	}
 	if in.LeaseSeconds != nil {
 		in, out := &in.LeaseSeconds, &out.LeaseSeconds
 		*out = new(int)

@@ -122,6 +122,22 @@ func resolveProfileCeiling(agent *agentv1alpha1.PlatformAgent) int {
 	return min(resolveKanbanMaxInProgress(agent), agentv1alpha1.MaxProfileCeiling)
 }
 
+// resolveProfileScriptReserve is the script share (#9351): the CR's
+// spec.harness.tuning.profiles.scriptReserve, or, absent,
+// DefaultProfileScriptReserve when any of profiles declares spec.scripts and
+// 0 otherwise, so an install with no helper scripts sees no change.
+func resolveProfileScriptReserve(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) int {
+	if t := profileTuning(agent); t != nil && t.ScriptReserve != nil {
+		return *t.ScriptReserve
+	}
+	for i := range profiles {
+		if len(profiles[i].Spec.Scripts) > 0 {
+			return agentv1alpha1.DefaultProfileScriptReserve
+		}
+	}
+	return 0
+}
+
 // profileTuning is spec.harness.tuning.profiles, or nil.
 func profileTuning(agent *agentv1alpha1.PlatformAgent) *agentv1alpha1.ProfileTuning {
 	if t := agentTuning(agent); t != nil {
@@ -240,9 +256,10 @@ func profileQuotaHard(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alph
 	jobs := resolveProfileCeiling(agent)
 	// Under Job mode every profile has Job templates (its unattended tasks',
 	// and at every tier its permit-carrying ones', #5646), so the Job pods'
-	// budget doubles whenever any profile is bound.
+	// budget doubles whenever any profile is bound. The script share's runs
+	// (#9351) run only there, outside the ceiling, so it grows by them too.
 	if dispatcherJobPolicyRendered() && len(profiles) > 0 {
-		jobs *= 2
+		jobs = 2 * (jobs + resolveProfileScriptReserve(agent, profiles))
 	}
 	return map[corev1.ResourceName]int64{
 		corev1.ResourcePods: int64(warm + pools + jobs),
