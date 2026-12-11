@@ -7,11 +7,6 @@
 # a task that names a cluster only to a profile that declares all three.
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.tse .Values.profiles.tse.enabled }}
 {{- $tse := .Values.profiles.tse -}}
-{{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
-{{- $personaRepo := include "kube-agents.imageRepository" (dict "repository" $tse.persona.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $personaTag := ($tse.persona.image.tag | default $defaultTag) | toString -}}
-{{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $tse.harness.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $harnessTag := ($tse.harness.image.tag | default $defaultTag) | toString }}
 {{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $tse.persona.image.repository "tag" $tse.persona.image.tag "name" "persona-tse") | fromJson -}}
 {{- $workerImage := include "kube-agents.profileImage" (dict "root" . "repository" $tse.harness.image.repository "tag" $tse.harness.image.tag "name" "a2a-worker") | fromJson }}
 ---
@@ -69,11 +64,6 @@ holds them equal until it does.
 */}}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.cluster .Values.profiles.cluster.enabled }}
 {{- $cluster := .Values.profiles.cluster -}}
-{{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
-{{- $personaRepo := include "kube-agents.imageRepository" (dict "repository" $cluster.persona.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $personaTag := ($cluster.persona.image.tag | default $defaultTag) | toString -}}
-{{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $cluster.harness.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $harnessTag := ($cluster.harness.image.tag | default $defaultTag) | toString }}
 {{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $cluster.persona.image.repository "tag" $cluster.persona.image.tag "name" "persona-cluster") | fromJson -}}
 {{- $workerImage := include "kube-agents.profileImage" (dict "root" . "repository" $cluster.harness.image.repository "tag" $cluster.harness.image.tag "name" "a2a-worker") | fromJson }}
 ---
@@ -164,11 +154,6 @@ resources:
 keys someone set (enabled, say), never the chart's defaults.
 tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. */}}
 {{- $fa := mergeOverwrite (include "kube-agents.fleetAuditProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.fleetAudit) -}}
-{{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
-{{- $personaRepo := include "kube-agents.imageRepository" (dict "repository" $fa.persona.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $personaTag := ($fa.persona.image.tag | default $defaultTag) | toString -}}
-{{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $fa.harness.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $harnessTag := ($fa.harness.image.tag | default $defaultTag) | toString }}
 {{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $fa.persona.image.repository "tag" $fa.persona.image.tag "name" "persona-fleet-audit") | fromJson -}}
 {{- $workerImage := include "kube-agents.profileImage" (dict "root" . "repository" $fa.harness.image.repository "tag" $fa.harness.image.tag "name" "a2a-worker") | fromJson }}
 ---
@@ -255,8 +240,6 @@ resources:
 {{- $r := .root -}}
 {{- $personaImage := include "kube-agents.profileImage" (dict "root" $r "repository" $p.persona.image.repository "tag" $p.persona.image.tag "name" (printf "persona-%s" .name)) | fromJson -}}
 {{- $workerImage := include "kube-agents.profileImage" (dict "root" $r "repository" $p.harness.image.repository "tag" $p.harness.image.tag "name" "a2a-worker") | fromJson -}}
-{{- $reg := include "kube-agents.imageRegistry" $r -}}
-{{- $tag := ($r.Values.platformAgent.deployment.image.tag | default $r.Chart.AppVersion) | toString -}}
 ---
 apiVersion: kubeagents.x-k8s.io/v1alpha1
 kind: AgentProfile
@@ -385,11 +368,6 @@ resources:
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.projectPlanner .Values.profiles.projectPlanner.enabled }}
 {{- $pp := mergeOverwrite (include "kube-agents.projectPlannerProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.projectPlanner) -}}
-{{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
-{{- $personaRepo := include "kube-agents.imageRepository" (dict "repository" $pp.persona.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $personaTag := ($pp.persona.image.tag | default $defaultTag) | toString -}}
-{{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $pp.harness.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $harnessTag := ($pp.harness.image.tag | default $defaultTag) | toString }}
 {{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $pp.persona.image.repository "tag" $pp.persona.image.tag "name" "persona-project-planner") | fromJson -}}
 {{- $workerImage := include "kube-agents.profileImage" (dict "root" . "repository" $pp.harness.image.repository "tag" $pp.harness.image.tag "name" "a2a-worker") | fromJson }}
 ---

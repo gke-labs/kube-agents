@@ -485,7 +485,7 @@ check "unmirrored_third_party_images" {
 # the chart's appVersion (kube-agents.profileImage); image_tag is that tag.
 check "profile_images_pinned_by_digest" {
   assert {
-    condition     = !local.kube_agents_chart_has_digests || var.image_tag == local.kube_agents_chart_app_version
+    condition     = !local.kube_agents_chart_has_digests || contains(["", local.kube_agents_chart_app_version], var.image_tag)
     error_message = "var.image_tag is ${var.image_tag}, but this chart is release ${local.kube_agents_chart_app_version} and records that release's profile image digests. The shipped profiles' persona and worker images will render by tag, not by digest. Set image_tag = \"${local.kube_agents_chart_app_version}\" to pin them."
   }
 }

@@ -350,8 +350,9 @@ For the security approver:
    a row, with the queue columns and no write family. Such a row must not count as "the table
    lists the schedule" for the mint of a permit (row 5 of the write-permit design). An install without the
    built-in admission policy gets no queue write. The answer on row 4 of the write-permit design
-   is its option (a). That answer needs images by digest, so a queue row needs them too, and no
-   install pins an image by digest today. The answer does not say if the other condition of
+   is its option (a). That answer needs images by digest, so a queue row needs them too. A
+   release install pins its shipped profiles' persona and worker images by digest; tools images
+   and installs of a `main` commit do not. The answer does not say if the other condition of
    option (a), that the AgentProfile is as the release rendered it, holds for a queue row too.
 
    The queue holds today what no stored report holds: each person's decision, and the findings of

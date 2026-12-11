@@ -129,9 +129,9 @@ _before the define, above:_ `{{- define "kube-agents.thirdPartyImage" -}}`
 
 ```text
 A complete third-party image reference: mirrored installs pull <prefix>/<name>:<tag>
-with any @sha256 digest dropped — `make mirror-images` pushes by tag, and the
-copy's digest differs from the upstream one, so keeping it would break every
-mirrored pull — while unmirrored installs pull the inventory's full pin,
+with any @sha256 digest dropped — `make mirror-images` pushes by tag, and a
+copy made by its docker fallback has another digest, so keeping it would break
+those mirrored pulls — while unmirrored installs pull the inventory's full pin,
 digest and all.
 
 `name` is the images.json entry name, which is what mirror_images.sh names the

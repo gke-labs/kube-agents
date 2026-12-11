@@ -182,18 +182,29 @@ class ProfileImageDigestTest(unittest.TestCase):
         self.assertEqual(pinned.returncode, 0, pinned.stderr)
         self.assertIn("render by the digests this", pinned.stdout)
         self.assertIn(_PIN_ANNOTATION.replace(".", "\\."), pinned.stdout)
-        other = subprocess.run(
-            ["helm", "install", "--dry-run=client", "rel", str(self.chart), *_REQUIRED, *_ENABLE_TSE,
-             "--set", "platformAgent.deployment.image.tag=0.53.0"],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(other.returncode, 0, other.stderr)
-        self.assertIn("render\nby tag, not by the digests", other.stdout)
+        for extra, reason in (
+            (["--set", "platformAgent.deployment.image.tag=0.53.0"], "the image tag 0.53.0 is not the chart's appVersion"),
+            (["--set", "global.imageRegistry=mirror.example.com/ka", "--set", "global.imageRegistryKeepsDigest=false"],
+             "global.imageRegistryKeepsDigest is false"),
+        ):
+            with self.subTest(extra=extra):
+                other = subprocess.run(
+                    ["helm", "install", "--dry-run=client", "rel", str(self.chart), *_REQUIRED, *_ENABLE_TSE, *extra],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(other.returncode, 0, other.stderr)
+                notes = " ".join(other.stdout.split())
+                self.assertIn("render by tag, not by the digests this release recorded", notes)
+                self.assertIn(reason, notes)
+        self._stamp(digests=_digests(app_version="0.53.0"))
+        stale = subprocess.run(["helm", "install", "--dry-run=client", "rel", str(self.chart), *_REQUIRED, *_ENABLE_TSE], capture_output=True, text=True)
+        self.assertEqual(stale.returncode, 0, stale.stderr)
+        self.assertIn("the recorded digests are for another chart version", " ".join(stale.stdout.split()))
 
 
 class ProfileDigestImageListTest(unittest.TestCase):
     """The release stamps a digest for exactly the images the shipped profiles
-    run: the persona of each and the worker (#6827: persona and worker only)."""
+    run: the persona of each and the worker; tools images are not pinned."""
 
     def test_the_stamp_list_is_the_shipped_profiles_images(self):
         listed = re.search(r"RELEASE_PROFILE_DIGEST_IMAGES=\(\n(.*?)\n\)", _COMMON_SH.read_text(), re.S).group(1)

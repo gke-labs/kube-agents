@@ -124,8 +124,10 @@ export RELEASE_HELM_CHARTS=(
 # The images of the chart's shipped profiles (charts/kube-agents/templates/
 # profiles.yaml) whose digests the stamped release commit records, so the
 # chart renders them as repository:tag@sha256:<digest> (kube-agents.profileImage).
-# Persona and worker images only (#6827): a tools image waits for the
-# security approver's answer on #6526.
+# Persona and worker images only: tools images are not pinned yet. The stamp and
+# the verify step take only the names the candidate's own list carries
+# (release_profile_digest_images_at), so a patch on a line cut before an image
+# existed records the images that line ships.
 export RELEASE_PROFILE_DIGEST_IMAGES=(
   "persona-tse"
   "persona-cluster"
@@ -2237,8 +2239,36 @@ stamp_release_versions() {
   stamp_terraform_release_versions "${version}" "${repo_dir}" || return 1
 }
 
+# The RELEASE_PROFILE_DIGEST_IMAGES the candidate commit publishes
+# (required_release_images_at), one per line, in this checkout's order.
+# Arguments: $1 = candidate commit-ish
+release_profile_digest_images_at() {
+  local sha="${1:-}" listed img
+  listed="$(required_release_images_at "${sha}")"
+  for img in "${RELEASE_PROFILE_DIGEST_IMAGES[@]}"; do
+    if grep -Fxq "${img}" <<<"${listed}"; then
+      echo "${img}"
+    fi
+  done
+}
+
+# The digest the registry names for an image reference: .Manifest.Digest only,
+# for the stamp and its verify step. Unlike get_image_manifest_digest it never
+# hashes a re-serialised manifest, which can name a digest nothing pulls.
+get_image_primary_digest() {
+  local img="${1:-}" digest
+  if [ -z "${img}" ] || ! command -v docker >/dev/null 2>&1; then
+    return 1
+  fi
+  if digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${img}" 2>/dev/null)" && [ -n "${digest}" ] && [ "${digest}" != "<no value>" ]; then
+    echo "${digest}"
+    return 0
+  fi
+  return 1
+}
+
 # Writes RELEASE_DIGESTS_FILE: the chart appVersion and, for each image in
-# RELEASE_PROFILE_DIGEST_IMAGES, the digest of the candidate's image
+# RELEASE_PROFILE_DIGEST_IMAGES that the candidate publishes, the digest of the candidate's image
 # (<candidate prefix>/<image>:<candidate commit>, the source the promotion
 # copies). Runs only when RELEASE_STAMP_IMAGE_DIGESTS is "true", as the release
 # workflow's tag step sets it; elsewhere (tests, local dry runs) it writes
@@ -2257,16 +2287,23 @@ stamp_release_image_digests() {
     return 1
   fi
 
-  local candidate_prefix img digest
+  local candidate_prefix img digest images=()
   candidate_prefix="$(get_candidate_registry_prefix)"
+  while IFS= read -r img; do
+    [ -n "${img}" ] && images+=("${img}")
+  done < <(release_profile_digest_images_at "${target_sha}")
+  if [ "${#images[@]}" -eq 0 ]; then
+    echo "❌ ERROR: ${target_sha:0:7} publishes none of the shipped profile images; nothing to record." >&2
+    return 1
+  fi
   local body
   body="# Written by the release stamp (scripts/release/common.sh, stamp_release_image_digests).
 # The digests of this release's shipped profile images, which the chart renders
 # as repository:tag@sha256:<digest> (kube-agents.profileImage). Not on main.
 appVersion: \"${version}\"
 images:"
-  for img in "${RELEASE_PROFILE_DIGEST_IMAGES[@]}"; do
-    if ! digest="$(get_image_manifest_digest "${candidate_prefix}/${img}:${target_sha}")"; then
+  for img in "${images[@]}"; do
+    if ! digest="$(get_image_primary_digest "${candidate_prefix}/${img}:${target_sha}")"; then
       echo "❌ ERROR: Failed to read the digest of ${candidate_prefix}/${img}:${target_sha} for the release stamp." >&2
       return 1
     fi
@@ -2278,7 +2315,7 @@ images:"
   ${img}: ${digest}"
   done
   printf '%s\n' "${body}" > "${repo_dir}/${RELEASE_DIGESTS_FILE}"
-  echo "📌 Recorded ${#RELEASE_PROFILE_DIGEST_IMAGES[@]} profile image digests in ${RELEASE_DIGESTS_FILE}." >&2
+  echo "📌 Recorded ${#images[@]} profile image digests in ${RELEASE_DIGESTS_FILE}." >&2
 }
 
 # Checks, after promotion, that each digest the release commit records is what
@@ -2304,16 +2341,23 @@ verify_release_image_digests() {
     return 1
   fi
 
-  local registry_prefix img digest promoted raw failed=0
+  local registry_prefix img digest promoted raw failed=0 images=()
   registry_prefix="$(get_registry_prefix)"
-  for img in "${RELEASE_PROFILE_DIGEST_IMAGES[@]}"; do
+  while IFS= read -r img; do
+    [ -n "${img}" ] && images+=("${img}")
+  done < <(release_profile_digest_images_at "${release_commit}")
+  if [ "${#images[@]}" -eq 0 ]; then
+    echo "❌ ERROR: ${release_commit:0:7} publishes none of the shipped profile images; nothing to verify." >&2
+    return 1
+  fi
+  for img in "${images[@]}"; do
     digest="$(sed -n -E "s/^  ${img}: (sha256:[a-f0-9]{64})$/\1/p" <<<"${recorded}")"
     if [ -z "${digest}" ]; then
       echo "❌ ERROR: ${RELEASE_DIGESTS_FILE} records no digest for ${img}." >&2
       failed=1
       continue
     fi
-    promoted="$(get_image_manifest_digest "${registry_prefix}/${img}:${version}" || true)"
+    promoted="$(get_image_primary_digest "${registry_prefix}/${img}:${version}" || true)"
     if [ "${promoted}" = "${digest}" ]; then
       echo "    ✅ ${img}:${version} is ${digest}"
       continue
