@@ -555,6 +555,7 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		},
 		prRefs,
 		true,
+		"",
 		false,
 	)
 	if stage != stagePRReady || active != nil || len(hops) < 2 {
@@ -570,6 +571,7 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		},
 		prRefs,
 		true,
+		"",
 		false,
 	)
 	if stage != stageVerifiedDeployed {
@@ -587,6 +589,7 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		},
 		prRefs,
 		true,
+		"",
 		false,
 	)
 	if stage != stageDeployFailed || hops[len(hops)-1].State != traceStateFailed {
@@ -617,6 +620,7 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 			},
 			nil,
 			true,
+			"",
 			false,
 		)
 		if gotStage != stageBlocked || gotActive != nil {
@@ -635,6 +639,7 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		},
 		prRefs,
 		true,
+		"",
 		false,
 	)
 	if stage != stageNoFixNeeded {
@@ -652,10 +657,53 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		},
 		nil,
 		true,
+		"",
 		false,
 	)
 	if stage != stageOpeningPR || active == nil || active.TaskID != "t_newpr" {
 		t.Fatalf("post-blocked PR card: want stage=%q task=t_newpr, got stage=%q active=%+v", stageOpeningPR, stage, active)
+	}
+
+	// 8. Self-healed vs Diagnosed — needs fix split.
+	stage, _, _ = s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleUser, Content: strPtr("Event watcher alert"), Timestamp: fPtr(now - 60)},
+		},
+		nil,
+		true,
+		"Workload already recovered and is back to healthy; no code change needed.",
+		false,
+	)
+	if stage != stageSelfHealed {
+		t.Fatalf("recovered diagnosis: want %q, got %q", stageSelfHealed, stage)
+	}
+	stage, _, _ = s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleUser, Content: strPtr("Event watcher alert"), Timestamp: fPtr(now - 60)},
+		},
+		nil,
+		true,
+		"Pod is still failing with ImagePullBackOff; needs manual fix in private registry secret.",
+		false,
+	)
+	if stage != stageNoFixNeeded {
+		t.Fatalf("still-failing diagnosis: want %q, got %q", stageNoFixNeeded, stage)
+	}
+	// Mixed-signal diagnosis (mentions transient/recovered AND still failing) stays stageNoFixNeeded.
+	stage, _, _ = s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleUser, Content: strPtr("Event watcher alert"), Timestamp: fPtr(now - 60)},
+		},
+		nil,
+		true,
+		"Initially looked transient, but pod is still failing readiness probes and needs manual fix.",
+		false,
+	)
+	if stage != stageNoFixNeeded {
+		t.Fatalf("mixed-signal diagnosis: want %q, got %q", stageNoFixNeeded, stage)
 	}
 }
 

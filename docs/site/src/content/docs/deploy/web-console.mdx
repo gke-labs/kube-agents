@@ -141,7 +141,7 @@ When `# alerts` has no open incidents, the empty state shows **Kubernetes Event 
 
 ![Web console alerts feed and incident thread pane](../../../assets/web-console/web-console-alerts-thread.png)
 
-`# alerts` renders as a master-detail workbench with live updates over `/api/channels/alerts/stream`. The left queue groups incidents into **In Progress**, **PR Ready to Review**, **Timed out or blocked**, and **Diagnosed & Complete**.
+`# alerts` renders as a master-detail workbench with live updates over `/api/channels/alerts/stream`. The left queue groups incidents into **In Progress**, **PR Ready to Review**, **Diagnosed — Needs Fix**, **Timed out or blocked**, and **Self-healed & Verified**. For diagnosed incidents without a pull request, **Re-validate live** re-checks the workload on the cluster and opens a GitOps pull request if it is still failing.
 
 Selecting an alert opens its detail pane with a 6-stage pipeline stepper (**Alert -> Route -> Diagnose -> Auto-PR -> Merge PR -> Verified**), pull request and repository links, and a collapsible **Live execution trace**. Select **Open full thread & chat** to view the full transcript. On an install without Slack or Google Chat, you can reply directly in the thread. When Slack or Google Chat is enabled, incident threads stay read-only in the console so replies stay in your team's chat thread.
 

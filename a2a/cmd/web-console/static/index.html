@@ -5868,8 +5868,14 @@
         verified_deployed: { text: "Verified Deployed", cls: "pr" },
         deploy_failed: { text: "Deploy Failed", cls: "blocked" },
         blocked: { text: "Blocked", cls: "blocked" },
-        no_fix_needed: { text: "Diagnosed", cls: "done" },
+        self_healed: { text: "Self-healed", cls: "done" },
+        no_fix_needed: { text: "Diagnosed — needs fix", cls: "blocked" },
       };
+
+      const REVALIDATE_ALERT_PROMPT =
+        "Re-validate the live status of this workload on the cluster right now. " +
+        "If all pods are Ready and no active warning events remain, confirm it has self-healed; " +
+        "if it is still failing, open a GitOps fix PR immediately.";
 
       const WB_HOP_LABELS = {
         dashboard_to_model: "Dashboard → Model",
@@ -5904,6 +5910,7 @@
           return "active";
         if (st === "pr_ready") return "pr_ready";
         if (st === "blocked" || st === "deploy_failed") return "blocked";
+        if (st === "no_fix_needed") return "needs_fix";
         return "settled";
       }
 
@@ -5950,6 +5957,10 @@
           states[1] = "done";
           states[2] = post.summary && post.summary.has_diagnosis ? "done" : "blocked";
           states[3] = post.summary && post.summary.has_diagnosis ? "blocked" : "pending";
+        } else if (stage === "no_fix_needed") {
+          states[1] = "done";
+          states[2] = "done";
+          states[3] = "blocked";
         } else {
           states[1] = "done";
           states[2] = "done";
@@ -6068,7 +6079,10 @@
           const blk = classifyBlockedAlert(post);
           return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">${escapeHtml(blk.title)}</div><div class="wb-pr-hero-sub">${escapeHtml(blk.sub)}</div></div></div>`;
         }
-        return `<div class="wb-pr-hero neutral"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Diagnosis complete &middot; no PR opened</div><div class="wb-pr-hero-sub">Triaged without a GitOps PR (or self-healed).</div></div></div>`;
+        if (stage === "self_healed") {
+          return `<div class="wb-pr-hero neutral"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">&#10003; Self-healed &middot; no code change needed</div><div class="wb-pr-hero-sub">The workload recovered on its own. Use Re-validate live to double-check current cluster health.</div></div></div>`;
+        }
+        return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Diagnosed &middot; fix still needed (no PR opened yet)</div><div class="wb-pr-hero-sub">The agent diagnosed this incident without opening a GitOps PR. Click Re-validate live to re-check or trigger a PR.</div></div></div>`;
       }
 
       function renderWorkbenchTrace(post) {
@@ -6121,6 +6135,11 @@
           (post.summary && post.summary.latest) ||
           "Waiting for specialist diagnosis…";
         const isPinned = pinnedIds.has(post.id);
+        const stage = alertPipelineStageOf(post);
+        const revalidateBtn =
+          stage === "no_fix_needed" || stage === "self_healed"
+            ? `<button type="button" class="wb-btn" data-wb-revalidate="${escapeHtml(post.id)}">&#8635; Re-validate live</button>`
+            : "";
         return `
           <div class="wb-detail">
             <div class="wb-detail-head">
@@ -6139,6 +6158,7 @@
             </div>
             <div class="wb-detail-actions">
               <button type="button" class="wb-btn accent" data-post="${escapeHtml(post.id)}">Open full thread &amp; chat</button>
+              ${revalidateBtn}
               <button type="button" class="wb-btn" data-pin="${escapeHtml(post.id)}">${isPinned ? "&#9733; Pinned" : "&#9734; Pin"}</button>
             </div>
           </div>`;
@@ -6179,7 +6199,7 @@
           return;
         }
 
-        const counts = { active: 0, pr_ready: 0, blocked: 0, settled: 0 };
+        const counts = { active: 0, pr_ready: 0, needs_fix: 0, blocked: 0, settled: 0 };
         let liveTickerPost = null;
         allPosts.forEach((p) => {
           const b = alertActionBucketOf(p);
@@ -6191,7 +6211,9 @@
           ["all", `All (${allPosts.length})`, allPosts.length],
           ["active", `● Active (${counts.active})`, counts.active],
           ["pr_ready", `PR Ready (${counts.pr_ready})`, counts.pr_ready],
+          ["needs_fix", `Needs Fix (${counts.needs_fix})`, counts.needs_fix],
           ["blocked", `Blocked (${counts.blocked})`, counts.blocked],
+          ["settled", `Settled (${counts.settled})`, counts.settled],
         ]
           .map(
             ([key, label, n]) =>
@@ -6224,7 +6246,7 @@
 
         let selectedPost = filtered.find((p) => p.id === alertsSelectedId);
         if (!selectedPost && filtered.length > 0) {
-          for (const bucket of ["active", "pr_ready", "blocked", "settled"]) {
+          for (const bucket of ["active", "pr_ready", "needs_fix", "blocked", "settled"]) {
             selectedPost = filtered.find((p) => alertActionBucketOf(p) === bucket);
             if (selectedPost) break;
           }
@@ -6236,8 +6258,9 @@
         [
           ["active", "In Progress"],
           ["pr_ready", "PR Ready to Review"],
+          ["needs_fix", "Diagnosed — Needs Fix"],
           ["blocked", "Timed out or blocked"],
-          ["settled", "Diagnosed & Complete"],
+          ["settled", "Self-healed & Verified"],
         ].forEach(([key, label]) => {
           const items = filtered.filter((p) => alertActionBucketOf(p) === key);
           if (items.length > 0) groups.push({ label, items });
@@ -11955,6 +11978,21 @@
         const pin = e.target.closest("[data-pin]");
         if (pin) {
           togglePin(pin.dataset.pin);
+          return;
+        }
+        const wbRevalidate = e.target.closest("[data-wb-revalidate]");
+        if (wbRevalidate) {
+          const id = wbRevalidate.dataset.wbRevalidate;
+          if (id) {
+            openPost(id).then(() => {
+              if (pane.mode !== "post" || pane.id !== id) return;
+              const inp = $("side-input");
+              if (inp) {
+                inp.value = REVALIDATE_ALERT_PROMPT;
+                sendFromSide();
+              }
+            });
+          }
           return;
         }
         const open = e.target.closest("[data-post]");

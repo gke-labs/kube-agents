@@ -106,8 +106,9 @@ const (
 	stageMergedVerifying  = "merged_verifying"
 	stageVerifiedDeployed = "verified_deployed"
 	stageDeployFailed     = "deploy_failed"
+	stageSelfHealed       = "self_healed"
 	stageNoFixNeeded      = "no_fix_needed"
-	stageBlocked            = "blocked"
+	stageBlocked          = "blocked"
 	lifecycleStateMerged    = "merged"
 	lifecycleClosedUnmerged = "closed_unmerged"
 	prLifecyclePrefix       = "[pr-lifecycle]"
@@ -163,7 +164,9 @@ var (
 	kanbanResultPattern   = regexp.MustCompile(`(?ms)\n(?:Result|Reason):\s*(.+?)(?:\n\nThis is an automatic task-status notification|\z)`)
 	titleClusterPattern     = regexp.MustCompile(`\bon\s+([a-z0-9-]+)$`)
 	gkeLocationSuffix       = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
-	prLifecycleStatePattern = regexp.MustCompile(`^\[pr-lifecycle\]\s+state=([a-z_]+)`)
+	prLifecycleStatePattern   = regexp.MustCompile(`^\[pr-lifecycle\]\s+state=([a-z_]+)`)
+	selfHealedSignalPattern   = regexp.MustCompile(`(?i)\b(self-healed|recovered|transient|already healthy|already running|back to healthy|no longer failing|resolved on its own|no action needed|no fix required|no code change needed)\b`)
+	stillFailingSignalPattern = regexp.MustCompile(`(?i)\b(still failing|still crashloop|still oom|still pending|unschedulable|needs manual|manual intervention|requires fix|needs fix)\b`)
 
 	// summaryKinds are the kinds a channel reads content for.
 	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true}
@@ -610,8 +613,22 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 	out.Agents = agents
 	out.PullRequests = prRefs
 	headTruncated := len(first) > 0 && len(latest) > 0 && latest[0].ID > first[0].ID
-	out.PipelineStage, out.ActiveWork, out.Trace = s.derivePipelineAndTrace(kind, latest, prRefs, out.HasDiagnosis, headTruncated)
+	fullDiag := postKanbanAssistant
+	if fullDiag == "" || isRoutingAck(fullDiag) {
+		fullDiag = newestKanbanDiag
+	}
+	if fullDiag == "" {
+		fullDiag = out.Latest
+	}
+	out.PipelineStage, out.ActiveWork, out.Trace = s.derivePipelineAndTrace(kind, latest, prRefs, out.HasDiagnosis, fullDiag, headTruncated)
 	return out, true
+}
+
+func isSelfHealedDiagnosis(text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	return selfHealedSignalPattern.MatchString(text) && !stillFailingSignalPattern.MatchString(text)
 }
 
 func isPRTaskTitleOrAssignee(title, assignee string) bool {
@@ -631,6 +648,7 @@ func (s *server) derivePipelineAndTrace(
 	rows []hermesMessage,
 	prRefs []pullRequestRef,
 	hasDiagnosis bool,
+	latestDiagnosis string,
 	headTruncated bool,
 ) (string, *activeWork, []traceHop) {
 	var hops []traceHop
@@ -963,7 +981,11 @@ func (s *server) derivePipelineAndTrace(
 	}():
 		stage = stageBlocked
 	case hasDiagnosis:
-		stage = stageNoFixNeeded
+		if isSelfHealedDiagnosis(latestDiagnosis) {
+			stage = stageSelfHealed
+		} else {
+			stage = stageNoFixNeeded
+		}
 	default:
 		var latestTS float64
 		for _, m := range rows {
