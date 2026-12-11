@@ -260,7 +260,7 @@ changes. Only that tier carries one, and a hop carries it unchanged, as it does 
 `read` profile grant may instead bind a `childScript` (#8282): the one entry of the child profile's
 `spec.scripts` a script child may run. It never sits beside a `trigger` or `interactive`, and a hop
 carries it unchanged. A delegation's child is a fresh root, so it never inherits one. The gateway
-mints it (#9052) only on a script child that a scheduled script run asks for, naming a script the
+mints it only on a script child that a scheduled script run asks for, naming a script the
 child profile's card lists, and writes the same script into the child's authority block. The
 dispatcher asks the verb `profile.run` with request fields of its own: `profile`, `tier`, an
 optional `trigger` (the one the submission claims) and the run claims the submission's

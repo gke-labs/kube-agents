@@ -532,7 +532,8 @@ func assertNoScriptKeys(t *testing.T, env *lib.Envelope) {
 
 // The gateway's log names a script child's script: on its "delegation minted"
 // line, single or in a batch, and on the "delegation refused" line of a
-// script child it refused. A model child's line names none.
+// script child an entry check refused. A refusal of the whole request before
+// the entries are checked names none, nor does a model child's line.
 func TestAScriptChildsLogLinesNameItsScript(t *testing.T) {
 	t.Parallel()
 	start := func(t *testing.T, tweak func(*Config)) *triggerRig {
