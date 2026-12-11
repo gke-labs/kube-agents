@@ -837,9 +837,35 @@
                     "required": ["kind"],
                     "properties": {
                       "kind": {
-                        "const": "replay-lane"
+                        "enum": ["replay-lane", "presubmit"]
                       }
                     }
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "mode": {
+                    "const": "replay"
+                  },
+                  "job": {
+                    "properties": {
+                      "kind": {
+                        "const": "presubmit"
+                      }
+                    },
+                    "required": ["kind"]
+                  }
+                },
+                "required": ["mode", "job"]
+              },
+              "then": {
+                "required": ["serveCases"],
+                "properties": {
+                  "serveCases": {
+                    "minItems": 1
                   }
                 }
               }
