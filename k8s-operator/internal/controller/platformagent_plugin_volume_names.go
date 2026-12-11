@@ -32,8 +32,9 @@ import (
 // equal names are refused as DuplicatePluginName. No operator volume starts
 // with "plugin-" (TestNoOperatorVolumeIsNamedLikeAPluginVolume). A storage can
 // collide: one named "plugin" renders "plugin-vol", which is plugin "vol"'s
-// volume too. That case is not handled here; it follows the storage drop of
-// #9045 (#9034).
+// volume too. The plugin keeps the name there as well: the storage renders no
+// volume and no mount (podStorages), its claim is still created, and
+// VolumesDropped names it under the same reason.
 
 const pluginVolumeNamePrefix = "plugin-"
 
