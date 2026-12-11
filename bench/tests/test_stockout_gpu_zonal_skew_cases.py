@@ -248,7 +248,7 @@ class StockoutGpuZonalSkewProbeTest(unittest.TestCase):
     def _verify_check(self, check_name: str, output: str):
         self.bench.transcript.set(output=output, trajectory=[], started_at=STARTED.timestamp())
         check = self.checks[check_name]
-        return self.bench.ReportContainsVerifier(**{k: v for k, v in check.items() if k != "type"}).verify(0.0)
+        return self.bench.ReportContainsVerifier(**check).verify(0.0)
 
     def test_expected_output_passes_all_probe_objectives(self) -> None:
         expected = self.task["expected_output"]
@@ -373,7 +373,7 @@ class StockoutGpuZonalSkewAuditCaseTest(unittest.TestCase):
             patch.object(self.bench.onboarding, "agent_shell", _silent_shell),
         ):
             self.bench.transcript.set(output="", trajectory=[], started_at=STARTED.timestamp())
-            return self.bench.AuditReportStoredVerifier(**{k: v for k, v in check.items() if k != "type"}).verify(0.0)
+            return self.bench.AuditReportStoredVerifier(**check).verify(0.0)
 
     def test_stored_report_passes_on_positive_finding_alone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -85,6 +85,8 @@ readonly EVAL_NIGHTLY_WRITERS_C_FILE="eval/nightly-writers-c.txt"
 # holds the spread within a quarter of a shard's share; if the matrix
 # drifts past that, change it.
 readonly NIGHTLY_MAIN_SHARDS=5
+readonly NIGHTLY_AUDIT_CHAT_REPORT_LOCK="audit-chat-report"
+readonly NIGHTLY_AUDIT_CHAT_REPORT_CKSUM_SHIFT=4
 readonly NIGHTLY_MAIN_CKSUM_SHIFT=23
 # A fifth file, read beside them (#2039): the cases the matrix does not run,
 # because their premise needs the chat front door, which the inject door
@@ -4970,7 +4972,11 @@ if [ "${EVAL_TIER}" = "nightly" ]; then
               ENTRY_PART="main-a"
             fi
           else
-            case $(( ($(printf '%s' "${NAME}" | cksum | cut -d' ' -f1) >> NIGHTLY_MAIN_CKSUM_SHIFT) % NIGHTLY_MAIN_SHARDS )) in
+            NIGHTLY_CASE_CKSUM_SHIFT="${NIGHTLY_MAIN_CKSUM_SHIFT}"
+            if [ "$(unit_state_lock "${NAME}")" = "${NIGHTLY_AUDIT_CHAT_REPORT_LOCK}" ]; then
+              NIGHTLY_CASE_CKSUM_SHIFT="${NIGHTLY_AUDIT_CHAT_REPORT_CKSUM_SHIFT}"
+            fi
+            case $(( ($(printf '%s' "${NAME}" | cksum | cut -d' ' -f1) >> NIGHTLY_CASE_CKSUM_SHIFT) % NIGHTLY_MAIN_SHARDS )) in
               1) ENTRY_PART="main-b" ;;
               2) ENTRY_PART="main-c" ;;
               3) ENTRY_PART="main-d" ;;
