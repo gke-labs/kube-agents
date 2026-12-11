@@ -69,6 +69,58 @@ var agentScheduleCreatorPolicyValidations = []string{
 		"  variables.newAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'] == variables.oldAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'])",
 }
 
+// agentScheduleCreatorPolicyRunnerAlternative is the one alternative the
+// policy's run-now rule gains when it takes ScheduleRunners as its param
+// (#9233, the release after this one renders it): a username the namespace's
+// ScheduleRunners lists (the A2A gateway, relaying a person's own run) may
+// set a creator's schedule's run-now, by an update that changes nothing else:
+// no spec field (spec.suspend aside, which anyone may change), no label, no
+// other annotation. With no param (a namespace with no PlatformAgent) params
+// is null and the alternative is false; the binding's
+// parameterNotFoundAction Deny refuses such a namespace's matched writes
+// before the rules run.
+const agentScheduleCreatorPolicyRunnerAlternative = "(params != null && request.userInfo.username in params.spec.usernames &&\n" +
+	"  request.operation == 'UPDATE' && !variables.specChanged &&\n" +
+	"  (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&\n" +
+	"  variables.newAnnotations.all(k, k == '" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' ||\n" +
+	"    (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&\n" +
+	"  variables.oldAnnotations.all(k, k == '" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' || k in variables.newAnnotations))"
+
+// agentScheduleCreatorPolicyRunnerRule is the run-now rule (the third) as
+// the policy carries it with ScheduleRunners as its param: today's rule or
+// the runner alternative.
+var agentScheduleCreatorPolicyRunnerRule = agentScheduleCreatorPolicyValidations[2] + " ||\n" + agentScheduleCreatorPolicyRunnerAlternative
+
+// agentScheduleCreatorPolicyRunnerValidations are the policy's rules with
+// ScheduleRunners as its param: the first two unchanged.
+func agentScheduleCreatorPolicyRunnerValidations() []string {
+	return []string{agentScheduleCreatorPolicyValidations[0], agentScheduleCreatorPolicyValidations[1], agentScheduleCreatorPolicyRunnerRule}
+}
+
+// creatorPolicyTakesRunners is whether policy takes ScheduleRunners as its
+// param: the shape whose run-now exemption the namespace's ScheduleRunners
+// object names.
+func creatorPolicyTakesRunners(policy *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+	return policy.Spec.ParamKind != nil
+}
+
+// creatorPolicyParamKindIsRunners is whether pk names ScheduleRunners at the
+// operator's group and version.
+func creatorPolicyParamKindIsRunners(pk *admissionregistrationv1.ParamKind) bool {
+	return pk != nil && pk.APIVersion == agentv1alpha1.GroupVersion.String() && pk.Kind == "ScheduleRunners"
+}
+
+// creatorPolicyParamRefIsRunners is whether ref asks for the schedule's own
+// namespace's ScheduleRunners by its one name, and denies when it's missing.
+// A namespace set would read another namespace's list for every schedule; a
+// selector, another name, or Allow (which makes a missing param switch the
+// whole binding off for that request, the creator rules included) is not the
+// shape shipped.
+func creatorPolicyParamRefIsRunners(ref *admissionregistrationv1.ParamRef) bool {
+	return ref != nil && ref.Name == agentv1alpha1.ScheduleRunnersName && ref.Namespace == "" && ref.Selector == nil &&
+		ref.ParameterNotFoundAction != nil && *ref.ParameterNotFoundAction == admissionregistrationv1.DenyAction
+}
+
 // agentScheduleCreatorPolicyVariables are the policy's variables, name and
 // expression, as the source file spells them.
 var agentScheduleCreatorPolicyVariables = [][2]string{
@@ -123,6 +175,17 @@ func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Rea
 	if why := creatorPolicyLoosened(&policy, &binding, operator, namespace); why != "" {
 		return "", "the AgentSchedule creator admission policy is not as shipped: " + why, nil
 	}
+	if creatorPolicyTakesRunners(&policy) {
+		// Its run-now exemption is whoever the namespace's ScheduleRunners
+		// lists, so that list is part of what the guarantee rests on.
+		why, err := scheduleRunnersInPlace(ctx, reader, namespace)
+		if err != nil || why != "" {
+			if why != "" {
+				why = "the AgentSchedule creator admission policy is not as shipped: " + why
+			}
+			return "", why, err
+		}
+	}
 	if policy.UID == "" {
 		return "", "the AgentSchedule creator admission policy has no uid", nil
 	}
@@ -146,8 +209,14 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 		return "its variables differ"
 	case len(ps.Validations) != len(agentScheduleCreatorPolicyValidations):
 		return "its rules differ"
-	case ps.AuditAnnotations != nil || ps.ParamKind != nil:
-		return "it carries params or audit annotations it doesn't ship with"
+	case ps.AuditAnnotations != nil:
+		return "it carries audit annotations it doesn't ship with"
+	case ps.ParamKind != nil && !creatorPolicyParamKindIsRunners(ps.ParamKind):
+		return "it takes a param other than ScheduleRunners"
+	}
+	rules := agentScheduleCreatorPolicyValidations
+	if creatorPolicyTakesRunners(policy) {
+		rules = agentScheduleCreatorPolicyRunnerValidations()
 	}
 	for i, v := range ps.Variables {
 		if v.Name != agentScheduleCreatorPolicyVariables[i][0] || normalizeCEL(v.Expression) != normalizeCEL(agentScheduleCreatorPolicyVariables[i][1]) {
@@ -155,7 +224,7 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 		}
 	}
 	for i, v := range ps.Validations {
-		if normalizeCEL(v.Expression) != normalizeCEL(agentScheduleCreatorPolicyValidations[i]) {
+		if normalizeCEL(v.Expression) != normalizeCEL(rules[i]) {
 			return fmt.Sprintf("its rule %d differs", i+1)
 		}
 	}
@@ -165,8 +234,10 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 		return fmt.Sprintf("its binding names policy %q", bs.PolicyName)
 	case !slices.Contains(bs.ValidationActions, admissionregistrationv1.Deny):
 		return "its binding does not deny"
-	case bs.ParamRef != nil:
-		return "its binding takes params"
+	case creatorPolicyTakesRunners(policy) && !creatorPolicyParamRefIsRunners(bs.ParamRef):
+		return "its binding doesn't ask for the schedule's namespace's " + agentv1alpha1.ScheduleRunnersName + " and deny without it"
+	case !creatorPolicyTakesRunners(policy) && bs.ParamRef != nil:
+		return "its binding takes params its policy doesn't"
 	case !matchResourcesSelectsEverything(bs.MatchResources, namespace):
 		return "its binding narrows the schedules it applies to"
 	}

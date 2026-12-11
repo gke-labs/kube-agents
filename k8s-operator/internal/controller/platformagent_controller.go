@@ -1316,6 +1316,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	// 2a. The AgentSchedule creator policy's param in this namespace
+	// (schedule_runners.go), before any step that can fail or park the pass:
+	// a schedule reconcile reads it, and must not find a list that left out a
+	// gateway, or kept one whose agent is gone.
+	if err := r.reconcileScheduleRunners(ctx, instance.Namespace); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// 2c. Say on the status when the ClusterRole is behind this image, before
 	// any step that could fail on it: a reconcile that errors below never
 	// reaches updateStatusReady, and without this the only trace of the skew
@@ -2175,6 +2183,12 @@ func pluginStatusNeedsRecheck(plugins []*agentv1alpha1.AgentPlugin, agentReady b
 
 func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (ctrl.Result, error) {
 	if controllerutil.ContainsFinalizer(agent, platformAgentFinalizer) {
+		// Drop this agent's gateway from the namespace's ScheduleRunners
+		// first (its deletion timestamp leaves it out), so no run-now
+		// exemption outlives the agent; the last agent's pass deletes it.
+		if err := r.reconcileScheduleRunners(ctx, agent.Namespace); err != nil {
+			return ctrl.Result{}, err
+		}
 		// The self-check stops probing this agent's namespace and its profile
 		// namespace: once the agent is gone their RoleBindings may go too, and
 		// that must not stand as a denial on the agents that remain.

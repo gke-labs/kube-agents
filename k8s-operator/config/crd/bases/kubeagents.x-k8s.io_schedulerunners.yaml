@@ -1,0 +1,73 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: schedulerunners.kubeagents.x-k8s.io
+spec:
+  group: kubeagents.x-k8s.io
+  names:
+    kind: ScheduleRunners
+    listKind: ScheduleRunnersList
+    plural: schedulerunners
+    singular: schedulerunners
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            ScheduleRunners is the AgentSchedule creator admission policy's param in
+            one namespace: the identities that may set a creator's schedule's run-now
+            there. The operator owns it; it has no status.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: |-
+                ScheduleRunnersSpec names who, beside the operator and system:masters, may
+                run a creator's AgentSchedule now in this namespace: the A2A gateway of
+                each PlatformAgent here, which relays a person's own run from chat (#9233).
+              properties:
+                usernames:
+                  description: |-
+                    Usernames are the gateway ServiceAccounts' usernames as the API server
+                    reports them, system:serviceaccount:<namespace>:<name>, sorted. The
+                    operator writes them from the PlatformAgents in this namespace; nothing
+                    else writes this object (no aggregated role grants it).
+                  items:
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^system:serviceaccount:[a-z0-9]([-a-z0-9]*[a-z0-9])?:[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  maxItems: 32
+                  type: array
+                  x-kubernetes-list-type: set
+              type: object
+          type: object
+          x-kubernetes-validations:
+            - message: a ScheduleRunners object is named kube-agents-schedule-runners
+              rule: self.metadata.name == 'kube-agents-schedule-runners'
+      served: true
+      storage: true
+      subresources: {}
