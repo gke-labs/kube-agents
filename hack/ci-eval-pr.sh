@@ -85,7 +85,7 @@ readonly EVAL_NIGHTLY_WRITERS_C_FILE="eval/nightly-writers-c.txt"
 # holds the spread within a quarter of a shard's share; if the matrix
 # drifts past that, change it.
 readonly NIGHTLY_MAIN_SHARDS=5
-readonly NIGHTLY_MAIN_CKSUM_SHIFT=4
+readonly NIGHTLY_MAIN_CKSUM_SHIFT=23
 # A fifth file, read beside them (#2039): the cases the matrix does not run,
 # because their premise needs the chat front door, which the inject door
 # every matrix goes through (EVAL_INJECT_TRANSPORT below) does not carry. A

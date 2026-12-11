@@ -3487,9 +3487,7 @@ def check_gpu_zonal_capacity_skew(
         counts_for_pool = live_pool_zone_counts(nodes).get(pool_name, {})
     else:
         counts_for_pool = {}
-    all_zones = sorted(
-        set(configured_zones) | {str(z).strip() for z, c in counts_for_pool.items() if str(z).strip() and c > 0}
-    )
+    all_zones = configured_zones
     counts = {z: max(0, int(counts_for_pool.get(z, 0))) for z in all_zones}
     largest = max(counts.values(), default=0)
     smallest = min(counts.values(), default=0)

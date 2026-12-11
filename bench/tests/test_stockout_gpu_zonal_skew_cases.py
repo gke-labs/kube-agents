@@ -184,8 +184,7 @@ def _install_bench_imports() -> tuple[types.SimpleNamespace, set[str], bool]:
 
     from kube_agents_bench import onboarding, transcript, verifiers  # noqa: PLC0415
 
-    shimmed = ("devops_bench" not in before_modules) or ("pydantic" not in before_modules)
-    added_modules = (set(sys.modules) - before_modules) if shimmed else set()
+    added_modules = set(sys.modules) - before_modules
     ns = types.SimpleNamespace(
         onboarding=onboarding,
         transcript=transcript,
@@ -198,13 +197,15 @@ def _install_bench_imports() -> tuple[types.SimpleNamespace, set[str], bool]:
 
 
 def _restore_bench_imports(added_modules: set[str], added_path: bool) -> None:
-    for mod_name in added_modules:
-        sys.modules.pop(mod_name, None)
+    if any(m == "devops_bench" or m == "pydantic" or m.startswith("devops_bench.") for m in added_modules):
+        for mod_name in added_modules:
+            sys.modules.pop(mod_name, None)
     if added_path and str(BENCH_DIR) in sys.path:
         sys.path.remove(str(BENCH_DIR))
 
 
 def _import_collector_modules():
+    before = set(sys.modules)
     added = [str(d) for d in COLLECTOR_DIRS if str(d) not in sys.path]
     for path in added:
         sys.path.insert(0, path)
@@ -212,7 +213,7 @@ def _import_collector_modules():
         import audit_report  # noqa: PLC0415
         import fleet_stockout  # noqa: PLC0415
 
-        return fleet_stockout, audit_report
+        return fleet_stockout, audit_report, set(sys.modules) - before
     finally:
         for path in added:
             if path in sys.path:
@@ -291,10 +292,12 @@ class StockoutGpuZonalSkewAuditCaseTest(unittest.TestCase):
         cls.bench, cls._added_modules, cls._added_path = _install_bench_imports()
         cls.task = yaml.safe_load(AUDIT_TASK_FILE.read_text(encoding="utf-8"))
         cls.checks = {entry["name"]: entry["check"] for entry in cls.task["verification_spec"]}
-        cls.fs, cls.audit_report = _import_collector_modules()
+        cls.fs, cls.audit_report, cls._added_collector_modules = _import_collector_modules()
 
     @classmethod
     def tearDownClass(cls) -> None:
+        for mod_name in cls._added_collector_modules:
+            sys.modules.pop(mod_name, None)
         _restore_bench_imports(cls._added_modules, cls._added_path)
 
     def tearDown(self) -> None:

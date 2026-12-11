@@ -2253,7 +2253,7 @@
 
 # Stockout-prevention §3.18 (`gpu-zonal-capacity-skew`, #7349) SOP and
 # threshold probe: verifies §3.18 slug and multi-zone GPU node pool zonal skew
-# severity thresholds (`major` > 50%, `minor` > 25%, `none` when < 2 nodes
+# severity thresholds (`major`, `minor`, and `none` below a two-node
 # difference). deployer: noop, read-only.
 ./tasks/stockout-gpu-zonal-capacity-skew-sop-probe/task.yaml
 

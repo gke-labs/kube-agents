@@ -10411,6 +10411,27 @@ class GpuZonalCapacitySkewTest(unittest.TestCase):
         self.assertIn("us-central1-a=4, us-central1-b=4, us-central1-c=0", hit["excerpt"])
         self.assertIn("largest=4, smallest=0, difference=4", hit["excerpt"])
 
+    def test_nodes_in_unconfigured_zones_do_not_alter_skew_across_configured_zones(self):
+        """Nodes with a zone label outside `pool["locations"]` do not alter `largest` or `smallest`."""
+        pool = self.hand_written_gpu_pool(locations=("us-central1-a", "us-central1-b"))
+        balanced_with_leftover = self.hand_written_nodes(
+            "gpu-pool",
+            {"us-central1-a": 10, "us-central1-b": 10, "us-central1-c": 1},
+        )
+        self.assertIsNone(fs.check_gpu_zonal_capacity_skew(pool, nodes=balanced_with_leftover))
+
+        skewed_with_leftover = self.hand_written_nodes(
+            "gpu-pool",
+            {"us-central1-a": 20, "us-central1-b": 14, "us-central1-c": 1},
+        )
+        hit = fs.check_gpu_zonal_capacity_skew(pool, nodes=skewed_with_leftover)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["severity"], "minor")
+        self.assertIn("30% zonal capacity skew", hit["excerpt"])
+        self.assertIn("us-central1-a=20, us-central1-b=14", hit["excerpt"])
+        self.assertNotIn("us-central1-c", hit["excerpt"])
+        self.assertIn("largest=20, smallest=14, difference=6", hit["excerpt"])
+
     def test_difference_under_two_nodes_is_not_flagged(self):
         """2 vs 1 (50% relative difference, diff=1) and 1 vs 0 (100%, diff=1) are odd-count rounding, not skew."""
         pool = self.hand_written_gpu_pool()
