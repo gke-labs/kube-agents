@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 func TestProjectRecallRefusal(t *testing.T) {
@@ -337,9 +340,9 @@ func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(t *testing.T) 
 	if got := projectRecordRefusal(pinned, r.g.projectRecallAsker("planner", install, capability.TierUnattended)); got != "" {
 		t.Errorf("a pin admitting unattended: refusal = %q, want none", got)
 	}
-	// A resolved scope that can't be read (none published yet, or a failed
-	// read) is no document: a project the declaration names still passes,
-	// and a cluster only a folder reaches is still refused.
+	// No resolved scope published yet is no document: a project the
+	// declaration names still passes, and a cluster only a folder reaches is
+	// still refused.
 	r.g.resolvedScope = &fakeResolvedSource{err: errNoResolvedScope}
 	if got := projectRecordRefusal(inc("acme-prod/europe-west1/web/default@inc-1"), r.g.projectRecallAsker("planner", install, capability.TierRead)); got != "" {
 		t.Errorf("an unreadable resolved scope, a declared project: refusal = %q, want none", got)
@@ -354,6 +357,23 @@ func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(t *testing.T) 
 	}
 	if got := projectRecordRefusal(inc("acme-folder/europe-west1/web/default@inc-1"), r.g.projectRecallAsker("planner", install, capability.TierRead)); got != projectSourceClusterNotInScope {
 		t.Errorf("an unreadable resolved scope, a project only the folder reaches: refusal = %q, want %q", got, projectSourceClusterNotInScope)
+	}
+	// The ConfigMap not found is no document too.
+	r.g.resolvedScope = &fakeResolvedSource{err: apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, "resolved-scope")}
+	if got := projectRecordRefusal(inc("acme-prod/europe-west1/web/default@inc-1"), r.g.projectRecallAsker("planner", install, capability.TierRead)); got != "" {
+		t.Errorf("the resolved scope's ConfigMap not found, a listed project: refusal = %q, want none", got)
+	}
+	// Any other read failure (the API, RBAC, a document that won't parse)
+	// refuses every incident, a listed project's included.
+	for name, err := range map[string]error{
+		"forbidden":  apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "resolved-scope", errors.New("rbac")),
+		"api down":   errors.New("connection refused"),
+		"unparsable": fmt.Errorf("resolved scope: %w", errors.New("invalid character")),
+	} {
+		r.g.resolvedScope = &fakeResolvedSource{err: err}
+		if got := projectRecordRefusal(inc("acme-prod/europe-west1/web/default@inc-1"), r.g.projectRecallAsker("planner", install, capability.TierRead)); got != projectSourceScopeUnavailable {
+			t.Errorf("a resolved scope read that fails (%s): refusal = %q, want %q", name, got, projectSourceScopeUnavailable)
+		}
 	}
 	r.g.resolvedScope = nil
 	r.g.cfg.ScopeFile = filepath.Join(t.TempDir(), "missing.json")
