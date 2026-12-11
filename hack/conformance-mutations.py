@@ -249,6 +249,43 @@ MUTATIONS: list[Mutation] = [
         "does, since it already reaches the version-control routes",
     ),
     Mutation(
+        "A3-unattended-permit-for-a-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if schedule.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):\n",
+         "    if False:\n"),
+        "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
+        "leave a canary to the operator's table, which is to have no canary row, "
+        "so the broker has no rule of its own on the schedule name",
+    ),
+    Mutation(
+        "A3-unattended-permit-stream-not-held",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or (stream and stream != schedule)\n    ):\n",
+         "    ):\n"),
+        "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
+        "read the schedule name from the trigger's name alone, since the verifier "
+        "holds a stream equal to it -- so a trigger that names two schedules passes on one",
+    ),
+    Mutation(
+        "A3-unattended-permit-unreadable-schedule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, schedule)\n",
+         "        or not schedule\n"),
+        "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
+        "pass each schedule name that is not empty to the suffix check, "
+        "trusting the verifier to have held the name to a label",
+    ),
+    Mutation(
+        "A3-unattended-permit-long-schedule-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, schedule)\n"
+         "        or len(schedule) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n",
+         "        or not re.fullmatch(_REPORT_AUDIT_ID, schedule)\n"),
+        "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
+        "drop the length of a label from the schedule name, since the "
+        "characters are held already",
+    ),
+    Mutation(
         "A3-profile-write-without-permit",
         "agents/platform/scripts/credential_proxy.py",
         ("    if verb in PROFILE_PERMIT_GATED_VCS_VERBS and VCS_PROPOSAL_CREATE_PERMIT not in",
