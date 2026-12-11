@@ -262,10 +262,22 @@ func TestTheCounterSeriesStartAtZero(t *testing.T) {
 	if n := totalEnds(t, d.Metrics()); n != 0 {
 		t.Errorf("%v ends counted before any task, want 0", n)
 	}
+	// The worker-state counter is seeded the same way, for each kind and
+	// every value of its label.
+	for _, kind := range metricsKinds {
+		for _, state := range metricsWorkerStateLabels {
+			if workerStateSample(t, d.Metrics(), "tse", "read", kind, state) == nil {
+				t.Errorf("worker_state %s/%s is not seeded", kind, state)
+			}
+		}
+	}
 	m := NewMetrics()
 	m.seed("p", "read", "made-up")
 	if s := sample(t, m, taskEndsName, "p", "read", "made-up", EndFinished); s != nil {
 		t.Errorf("seeded a kind outside the closed list")
+	}
+	if s := workerStateSample(t, m, "p", "read", "made-up", workerStateUnstated); s != nil {
+		t.Errorf("seeded a worker state for a kind outside the closed list")
 	}
 }
 
@@ -324,4 +336,30 @@ func TestOnlyAFinishedTaskCountsAWorkerState(t *testing.T) {
 	if n := workerStatesOf(t, d.Metrics(), "p", "read", lib.SubmitKindTop, "completed"); n != 0 {
 		t.Errorf("completed = %v, want 0: a lease failure is the dispatcher's end, whatever the holding says", n)
 	}
+}
+
+// workerStateSample finds one series of the worker-state counter, nil when
+// none: unlike workerStatesOf it tells a missing series from a zero.
+func workerStateSample(t *testing.T, m *Metrics, profile, tier, kind, state string) *dto.Metric {
+	t.Helper()
+	families, err := m.registry.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	want := map[string]string{"profile": profile, "tier": tier, "kind": kind, "worker_state": state}
+	for _, f := range families {
+		if f.GetName() != metricsNamespace+"_"+metricsSubsystem+"_"+workerStatesName {
+			continue
+		}
+	metric:
+		for _, s := range f.GetMetric() {
+			for _, l := range s.GetLabel() {
+				if want[l.GetName()] != l.GetValue() {
+					continue metric
+				}
+			}
+			return s
+		}
+	}
+	return nil
 }

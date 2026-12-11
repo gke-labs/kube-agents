@@ -96,7 +96,7 @@ func NewMetrics() *Metrics {
 		taskEnds: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem, Name: taskEndsName,
 			Help: "Profile tasks ended by this dispatcher process, by profile, tier, kind and end. " +
-				"finished is the worker's final renewal and says nothing of the outcome; " +
+				"finished is the worker's final renewal, whose stated outcome is task_worker_states_total; " +
 				"every failed_, canceled and rejected end is the dispatcher's own.",
 		}, labels),
 		taskDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{

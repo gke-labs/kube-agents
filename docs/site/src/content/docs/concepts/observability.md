@@ -388,7 +388,7 @@ Recording rules carry the ratios: `kubeagents:platformagent:chat_turns_errored_r
 - `KubeAgentsBrokerFailing`: broker failures over tool executions above 0.15 in a day, with at least 10 calls.
 - `KubeAgentsBackgroundTasksGivingUp`: 3 or more gave-ups in 7 days.
 - `KubeAgentsSlackDisconnected`: no 1 in the A2A gateway's `kubeagents_a2a_gateway_slack_connected` for 5 minutes (`slackDisconnectedFor`), so Slack messages are not reaching the agent. A rejected token reads 0 throughout, since the gateway stays up and retries Slack, and a missed scrape does not reset the window. It needs the gateway's `<name>-a2a-gateway-monitoring` scrape and fires only when the gateway holds Slack; a gateway never scraped at all is `KubeAgentsScrapeBroken`'s.
-- `KubeAgentsProfileTasksFailing`: the dispatcher failed above 0.2 of one profile's task ends in a day (`profileTasksFailedRatio`), with at least 5 ends (`profileTasksFailedMinTasks`). Only the dispatcher's `failed_` ends count: `finished` is the worker's word and says nothing of the outcome. It needs the `<name>-a2a-dispatcher-monitoring` scrape.
+- `KubeAgentsProfileTasksFailing`: the dispatcher failed above 0.2 of one profile's task ends in a day (`profileTasksFailedRatio`), with at least 5 ends (`profileTasksFailedMinTasks`). Only the dispatcher's `failed_` ends count: `finished` is the worker's word, and the outcome it states is not checked. It needs the `<name>-a2a-dispatcher-monitoring` scrape.
 
 `friction`, it works but people are not getting value:
 
