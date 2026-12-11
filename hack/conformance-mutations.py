@@ -1176,6 +1176,14 @@ MUTATIONS: list[Mutation] = [
         "the curator would never read it and never answer",
     ),
     Mutation(
+        "A3-project-switch-forced-on",
+        "a2a/memory/project_query.go",
+        ('\treturn os.Getenv(ProjectQueryEnvVar) == "true"\n', '\treturn os.Getenv(ProjectQueryEnvVar) == "true" || true\n'),
+        "test_A3_the_curator_subscribes_the_project_query_only_with_the_switch",
+        "force the switch on -- the pinned return line changes; a curator on a "
+        "bus with no service reply grant would take requests it can't answer",
+    ),
+    Mutation(
         "A3-project-subscribe-unswitched",
         "a2a/memory/curator.go",
         ("\tif projectQueryEnabled() {\n", "\tif true {\n"),

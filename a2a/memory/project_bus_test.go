@@ -269,6 +269,11 @@ func TestStartSubscribesTheProjectQueryOnlyWithTheSwitch(t *testing.T) {
 			if on && errors.Is(err, nats.ErrNoResponders) {
 				t.Fatalf("%s=true, but nothing subscribes %s", ProjectQueryEnvVar, SubjectProjectQuery)
 			}
+			// Held and dropped (its reply isn't server-minted): a timeout, and
+			// nothing else, shows the curator subscribed.
+			if on && !errors.Is(err, nats.ErrTimeout) {
+				t.Fatalf("%s=true: err = %v, want the curator to hold the request until it times out", ProjectQueryEnvVar, err)
+			}
 			if !on && !errors.Is(err, nats.ErrNoResponders) {
 				t.Fatalf("%s unset, but %s has a responder (err %v)", ProjectQueryEnvVar, SubjectProjectQuery, err)
 			}

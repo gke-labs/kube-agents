@@ -5999,7 +5999,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         op_name = re.search(r'\ba2aCuratorProjectQueryEnvVar\s*=\s*"([^"]+)"', curator_go)
         self.assertTrue(a2a_name and op_name)
         self.assertEqual(a2a_name.group(1), op_name.group(1))
-        self.assertIn("return os.Getenv(ProjectQueryEnvVar) == \"true\"", self._go_body(query, "func projectQueryEnabled("))
+        self.assertRegex(self._go_body(query, "func projectQueryEnabled("),
+                         r'(?m)^\treturn os\.Getenv\(ProjectQueryEnvVar\) == "true"$')
         curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
         start = self._go_body(curator, "func (c *Curator) Start(")
         self.assertRegex(start, r"if projectQueryEnabled\(\) \{\n\t\tpSub, pErr := c\.cfg\.Client\.SubscribeCore\(SubjectProjectQuery,")
