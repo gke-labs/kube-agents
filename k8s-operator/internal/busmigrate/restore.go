@@ -218,9 +218,12 @@ const MaxAgeSlack = 10 * time.Second
 // is over maxAge at now, allowing MaxAgeSlack. A maxAge of zero or less is
 // no age.
 func OlderThanMaxAge(first, now time.Time, maxAge time.Duration) bool {
-	// Slack off the measured age rather than onto maxAge: now.Sub saturates,
-	// and maxAge+MaxAgeSlack would wrap for an age within 10s of the largest.
-	return maxAge > 0 && !first.IsZero() && now.Sub(first)-MaxAgeSlack > maxAge
+	// Slack off the measured age rather than onto maxAge, and only off an age
+	// above it: now.Sub saturates at both ends, so maxAge+MaxAgeSlack would
+	// wrap near the largest age and age-MaxAgeSlack near the smallest (a
+	// first far after now).
+	age := now.Sub(first)
+	return maxAge > 0 && !first.IsZero() && age > MaxAgeSlack && age-MaxAgeSlack > maxAge
 }
 
 // fitsRenderedLimits refuses a snapshot whose state, as its pinned metadata

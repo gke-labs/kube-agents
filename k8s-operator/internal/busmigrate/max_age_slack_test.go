@@ -167,3 +167,28 @@ func TestASnapshotAnswersBeforeItsDataMoves(t *testing.T) {
 	}
 	t.Logf("answered with %d messages while %d of %d bytes had moved", meta.State.Msgs, received, msgs*size)
 }
+
+// The age check holds at both ends of the range time.Time.Sub saturates to:
+// an oldest message centuries before now is over any max age, and one
+// centuries after now (a corrupted timestamp or a badly wrong clock) is
+// over none. Subtracting the slack from the saturated age wrapped the second
+// to the largest age.
+func TestTheAgeCheckHoldsWhereTheMeasuredAgeSaturates(t *testing.T) {
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	const maxAge = time.Hour
+	for _, tc := range []struct {
+		name  string
+		first time.Time
+		older bool
+	}{
+		{"three centuries before now", now.AddDate(-300, 0, 0), true},
+		{"three centuries after now", now.AddDate(300, 0, 0), false},
+		{"just inside the slack", now.Add(-(maxAge + MaxAgeSlack)), false},
+		{"just past the slack", now.Add(-(maxAge + MaxAgeSlack + time.Nanosecond)), true},
+		{"a moment after now", now.Add(time.Second), false},
+	} {
+		if got := OlderThanMaxAge(tc.first, now, maxAge); got != tc.older {
+			t.Errorf("%s: OlderThanMaxAge = %v, want %v", tc.name, got, tc.older)
+		}
+	}
+}
