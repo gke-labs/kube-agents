@@ -4754,8 +4754,8 @@ Mutation(
     Mutation(
         "A4-script-child-repeated-branch-skips-the-checks",
         "a2a/gateway/delegation.go",
-        ("\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
-         "\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
+        ("route.Profile), \"child\", route.Profile)\n\t\t\t}\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
+         "route.Profile), \"child\", route.Profile)\n\t\t\t}\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
         "test_A4_a_script_child_outside_the_parents_scope_is_refused",
         "return a script child's route once its card names the script, since "
         "the card check is the script child's own: it then skips the "
@@ -4765,10 +4765,19 @@ Mutation(
     Mutation(
         "C-delegation-script-branch-repeated",
         "a2a/gateway/delegation.go",
-        ("\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
-         "\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
+        ("route.Profile), \"child\", route.Profile)\n\t\t\t}\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
+         "route.Profile), \"child\", route.Profile)\n\t\t\t}\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
         "test_C_the_gateways_delegation_checks_read_no_script",
         "the same early return, behind a line the tripwire already lists",
+    ),
+    Mutation(
+        "A4-script-child-target-check-dropped",
+        "a2a/gateway/delegation.go",
+        ("\t\t\tif _, ok := scopeCluster(route.Scope); !ok {\n", "\t\t\tif _, ok := scopeCluster(route.Scope); ok && !ok {\n"),
+        "test_A4_a_script_child_needs_a_cluster_target",
+        "never refuse a script child for its target, so the listing offers, "
+        "and the gateway mints, a script child the dispatcher refuses for "
+        "having no cluster",
     ),
     Mutation(
         "C1-adapter-forwards-a-model-script",
