@@ -21623,6 +21623,24 @@ class HeavyListCallerRequestsTest(unittest.TestCase):
         self.assertIn("lower bound", audit_report.clip_text(hit["excerpt"], audit_report.MAX_EXCERPT_CHARS))
         self.assertTrue(any(t in hit["excerpt"] for t in types_listed))
 
+    def test_a_long_user_agent_on_a_cut_off_read_keeps_the_lower_bound_note_within_the_report_clip(self):
+        # The user agent is the caller's to set; a long one must not push the
+        # note past the report's clip either.
+        long_agent = "inventory-sync/" + "x" * 300
+        lines = [
+            HTTPLOG_OUTSIDE.replace("/apis/apps/v1/deployments", f"/apis/example{i}.dev/v1/widgets{i}").replace(
+                "kube-agents-collector/1.0", long_agent
+            )
+            for i in range(12)
+        ]
+        entries = httplog_entries(*[(line, self.AT) for line in lines])
+        filler = HTTPLOG_OUTSIDE.replace("verb=\"LIST\"", "verb=\"GET\"").replace("deployments?", "deployments/one?")
+        entries += httplog_entries((filler, collect.HEAVY_LIST_LOG_LIMIT - len(entries)))
+        (hit,) = self.step_two(entries, [], self.LISTER_WORKLOADS)
+        self.assertLessEqual(len(hit["excerpt"]), audit_report.MAX_EXCERPT_CHARS)
+        self.assertIn("lower bound", audit_report.clip_text(hit["excerpt"], audit_report.MAX_EXCERPT_CHARS))
+        self.assertIn("inventory-sync/", hit["excerpt"])
+
     def test_a_failed_log_read_leaves_the_check_undetermined(self):
         def run(argv, **kwargs):
             return Run(argv, 1, "", "PERMISSION_DENIED", 0.01)
