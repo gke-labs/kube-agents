@@ -834,6 +834,22 @@ type Config struct {
 	// window (72h at the dev default) after the split reaches the install.
 	StrictEventsWriter bool
 
+	// UserMemoryRecall turns on per-user memory recall for session-route
+	// turns (A2A_USER_MEMORY_RECALL=true, #8071). It ships false and stays
+	// off until retain and the explicit memory operations land and the
+	// memory evals pass. It takes effect only with HindsightAPIURL set,
+	// which the operator renders on Hindsight installs alone.
+	UserMemoryRecall bool
+	// HindsightAPIURL is hindsight-api's base URL (HINDSIGHT_API_URL).
+	HindsightAPIURL string
+	// UserMemoryRecallTimeout bounds a turn's recall, both queries
+	// together (A2A_USER_MEMORY_RECALL_TIMEOUT). A recall past it never
+	// holds the turn: the turn goes ahead with the status unreachable.
+	UserMemoryRecallTimeout time.Duration
+	// UserMemoryRecallTimeoutInvalid is why A2A_USER_MEMORY_RECALL_TIMEOUT
+	// was refused, when it was; the default is used instead.
+	UserMemoryRecallTimeoutInvalid error
+
 	// AuthorityTier and AuthorityScope are what the gateway mints a task's
 	// root capability at: the ceiling for this agent, from which every hop
 	// can only narrow.
@@ -1138,6 +1154,39 @@ const maxTaskCredentialMaxLifetime = 7 * 24 * time.Hour
 // gateway can't import: the callout's tests import the gateway): empty is
 // (0, nil), the default; anything but a positive Go duration no greater than
 // seven days is an error.
+const (
+	envUserMemoryRecall        = "A2A_USER_MEMORY_RECALL"
+	envUserMemoryRecallTimeout = "A2A_USER_MEMORY_RECALL_TIMEOUT"
+	envHindsightAPIURL         = "HINDSIGHT_API_URL"
+
+	// defaultUserMemoryRecallTimeout is the design's starting deadline;
+	// the latency probe on a populated bank sets the shipped value.
+	defaultUserMemoryRecallTimeout = 2500 * time.Millisecond
+	// maxUserMemoryRecallTimeout keeps a mistyped value from holding every
+	// turn: a recall is never worth more than this much of a turn.
+	maxUserMemoryRecallTimeout = 10 * time.Second
+)
+
+// parseUserMemoryRecallTimeout reads A2A_USER_MEMORY_RECALL_TIMEOUT: unset
+// is the default; anything but a positive Go duration no greater than the
+// ceiling is refused, and the default stands.
+func parseUserMemoryRecallTimeout(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultUserMemoryRecallTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	switch {
+	case err != nil:
+		return defaultUserMemoryRecallTimeout, fmt.Errorf("%s=%q is not a Go duration: %w", envUserMemoryRecallTimeout, raw, err)
+	case d <= 0:
+		return defaultUserMemoryRecallTimeout, fmt.Errorf("%s=%q is not positive", envUserMemoryRecallTimeout, raw)
+	case d > maxUserMemoryRecallTimeout:
+		return defaultUserMemoryRecallTimeout, fmt.Errorf("%s=%q is above the %s ceiling", envUserMemoryRecallTimeout, raw, maxUserMemoryRecallTimeout)
+	}
+	return d, nil
+}
+
 func parseTaskCredentialMaxLifetime(raw string) (time.Duration, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -1299,6 +1348,9 @@ func FromEnv() (*Config, error) {
 	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
 	cfg.SessionSigningSeedFile = strings.TrimSpace(os.Getenv(EnvSessionSigningSeedFile))
 	cfg.TaskCredentialMaxLifetime, cfg.TaskCredentialMaxLifetimeInvalid = parseTaskCredentialMaxLifetime(os.Getenv(EnvTaskCredentialMaxLifetime))
+	cfg.UserMemoryRecall = os.Getenv(envUserMemoryRecall) == envTrue
+	cfg.HindsightAPIURL = strings.TrimSpace(os.Getenv(envHindsightAPIURL))
+	cfg.UserMemoryRecallTimeout, cfg.UserMemoryRecallTimeoutInvalid = parseUserMemoryRecallTimeout(os.Getenv(envUserMemoryRecallTimeout))
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}

@@ -1120,6 +1120,10 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
 	}
+	// The person's recalled memory, as the gateway decided and fetched it
+	// for this turn (lib.UserMemory). Per turn, like the delegate targets: a
+	// reused pod's next turn carries its own, or none.
+	drv = withTurnMemory(drv, userMemoryFromOrigin(origin, a.log))
 
 	if delegate {
 		// The agents this turn's requester may delegate to, as the gateway
@@ -3521,6 +3525,24 @@ const (
 
 // promptFromOrigin joins the submission's text parts into the opening
 // prompt.
+// userMemoryFromOrigin is the submission's userMemory part, nil when it has
+// none or one that doesn't validate (the turn then runs without memory).
+func userMemoryFromOrigin(origin *lib.Envelope, log *slog.Logger) *lib.UserMemory {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return nil
+	}
+	um, ok, err := lib.UserMemoryOf(m.Parts)
+	if err != nil {
+		log.Warn("userMemory part refused; the turn runs without it", "err", err)
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	return &um
+}
+
 func promptFromOrigin(origin *lib.Envelope) string {
 	var m lib.Message
 	if err := json.Unmarshal(origin.Payload, &m); err != nil {

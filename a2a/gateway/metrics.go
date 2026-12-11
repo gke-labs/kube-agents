@@ -91,6 +91,9 @@ const (
 	// session_store plugin's count for the Hermes-side ingress
 	// (docs/designs/usage-counters-producer.md).
 	sessionsName = "sessions_total"
+	// userMemoryRecallsName counts per-user memory recalls on session-route
+	// turns, by outcome (usermemory_recall.go).
+	userMemoryRecallsName = "user_memory_recalls_total"
 	// processStartTimeName is the gauge the operator's usage poller reads to
 	// tell a gateway that restarted in place from a counter that fell for
 	// another reason: the Go process collector's name, but captured once at
@@ -344,6 +347,7 @@ type Metrics struct {
 	answerFeedback      *prometheus.CounterVec
 	postFeedback        *prometheus.CounterVec
 	sessions            *prometheus.CounterVec
+	userMemoryRecalls   *prometheus.CounterVec
 	slackIngressLag     *prometheus.HistogramVec
 	slackAPIDuration    *prometheus.HistogramVec
 	slackFirstAckSecs   *prometheus.HistogramVec
@@ -600,6 +604,12 @@ func NewMetrics() *Metrics {
 			Name:      sessionsName,
 			Help:      "Conversations the gateway minted a session for, by the platform of the first message (googlechat, slack, teams, discord, console, other); a conversation is counted once, and a door's are not chat and are not counted.",
 		}, []string{labelPlatform}),
+		userMemoryRecalls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      userMemoryRecallsName,
+			Help:      "Per-user memory recalls on session-route turns, by outcome (found, no_match, error, timeout, abandoned: the turn was refused before it used the recall); a recall that errors or times out never holds the turn.",
+		}, []string{labelOutcome}),
 		slackIngressLag: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -651,7 +661,7 @@ func NewMetrics() *Metrics {
 		namesLoaded: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileNamesLoadedName), profileNamesLoadedHelp, nil, nil),
 		drops:       prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileDropsName), profileDropsHelp, nil, nil),
 	}
-	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
+	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.userMemoryRecalls, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
 	}
@@ -815,6 +825,14 @@ func (m *Metrics) sessionMinted(platform string) {
 		return
 	}
 	m.sessions.WithLabelValues(platform).Inc()
+}
+
+// userMemoryRecalled counts one recall outcome.
+func (m *Metrics) userMemoryRecalled(outcome string) {
+	if m == nil {
+		return
+	}
+	m.userMemoryRecalls.WithLabelValues(outcome).Inc()
 }
 
 // metricsPlatformLabel is the platform label for a message that arrived

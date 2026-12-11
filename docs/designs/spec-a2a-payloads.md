@@ -1153,6 +1153,41 @@ task id is a subject token; the gateway drops one that is not and sends the turn
 a reader that finds a part breaking that, or two parts, ignores them (`lib.ReplyToOf`) and looks the
 report up by the conversation alone.
 
+**User memory.** A human turn on the conversation's own session can carry
+`{"userMemory": {"v": 1, "status", "scope", "items"?: [{"id", "scope", "saved"?, "standing"?, "text"}, …]}}`.
+It holds what the gateway recalled from the person's conversational memory for that turn (#8071,
+behind `A2A_USER_MEMORY_RECALL`, off by default).
+
+- **Who writes it:** the gateway alone. It decides the turn's scope from the verified authority
+  (`a2a/usermemory`), and session pods have no path to the memory service.
+- **`scope`:** `personal+shared` (the person's notes and the team's) or `shared` (the team's only).
+  A wake, a profile child, a profile route and every other turn carry no part.
+- **`status`:**
+  - `found` comes with one or more items.
+  - `no_match` and `unreachable` come with none. `unreachable` covers a recall that failed or missed
+    its deadline, which never holds the turn.
+  - A bank that doesn't exist yet is `no_match`, not `unreachable`. The bank is created by its first
+    retain, so an install that has never saved a note gets Hindsight's missing-bank 404 on every
+    recall. Only a 404 naming that bank counts; any other 404 (a wrong URL) is `unreachable`.
+- **Each item:**
+  - a short `id`, unique in the part: at most 16 letters, digits, `-` or `_`, so a reader may write it
+    as it is;
+  - `scope` `you` (the person's own, allowed only under `personal+shared`) or `team`;
+  - the date it was `saved` (`YYYY-MM-DD`) when known;
+  - `standing` for a note from the standing-profile query, which an incarnation is sent until a turn
+    carrying it completes there;
+  - the note's `text`.
+- **Caps:** at most 40 items, 900 bytes of text each (so a reader's memory block never cuts one), and
+  8192 bytes of text together.
+- **Never in the text:** the part never enters the user's text, so recalled notes stay out of
+  `TaskRef.Request`, the rehydration primer and status cards.
+- **Readers:**
+  - A reader refuses a part that breaks any of the rules above, or a second part (`lib.UserMemoryOf`),
+    and runs the turn without memory.
+  - The worker adapter hands the part to the core-agent harness on the turn's envelope. The harness
+    preloads the notes onto the user message as a read-only memory mount. When there are no notes,
+    it adds a one-line note saying memory is unavailable or nothing matched.
+
 **Pushed report.** A turn under a report the gateway's notify route posted into the conversation
 carries `{"pushedReport": {"taskId"?, "text"}}`: the report's text, kept by the gateway from the
 report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task

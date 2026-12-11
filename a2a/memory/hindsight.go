@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -129,6 +130,23 @@ func (h *HindsightClient) bankURL(bankID string) string {
 	return h.apiRoot + "/v1/default/banks/" + url.PathEscape(bankID)
 }
 
+// ErrBankNotFound is Hindsight's answer for a bank that doesn't exist yet.
+// A bank is created by its first retain, so on an install that has never
+// saved anything every read of it says this.
+var ErrBankNotFound = errors.New("hindsight bank not found")
+
+// namesMissingBank reports whether a 404's body is Hindsight's missing-bank
+// detail for bankID, and not a route 404 (a wrong URL says "Not Found").
+func namesMissingBank(raw []byte, bankID string) bool {
+	var body struct {
+		Detail string `json:"detail"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return false
+	}
+	return body.Detail == "Bank '"+bankID+"' not found"
+}
+
 func (h *HindsightClient) doBankJSON(ctx context.Context, bankID, method, path string, reqBody, respBody any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -153,6 +171,9 @@ func (h *HindsightClient) doBankJSON(ctx context.Context, bankID, method, path s
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxHindsightRespBytes))
 	if err != nil {
 		return fmt.Errorf("read hindsight response: %w", err)
+	}
+	if resp.StatusCode == http.StatusNotFound && namesMissingBank(rawResp, bankID) {
+		return fmt.Errorf("hindsight %s %s returned 404: %w", method, path, ErrBankNotFound)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("hindsight %s %s returned %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(rawResp)))

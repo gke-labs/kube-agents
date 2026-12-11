@@ -412,6 +412,44 @@ This design guarantees three safety properties in `kube_agents_memory`:
 - **No accidental leak from DMs or group chats into shared memory**: In `unattributable` interactive sessions, a human is speaking, so an unqualified `memory_retain` call is refused with a clear explanation instead of writing the user's statement to `scope:shared`. Only genuine background cron/watcher runs (`unattended`) default unqualified `memory_retain` calls to `scope:shared`.
 - **No silent fake confirmations**: When personal memory is disabled in an interactive session, the system prompt explicitly forbids the model from replying _"Noted"_ or _"I'll remember that"_ and instructs it to explain why personal memory is unavailable.
 
+#### On the A2A gateway's session route
+
+The front door (#6538) runs sessions on the A2A gateway's session route, whose pods have no path to
+Hindsight. There, the gateway decides each turn's scope from the verified authority
+([`a2a/usermemory`](../../a2a/usermemory/scope.go)) and does the recalling itself. Recall is behind
+`A2A_USER_MEMORY_RECALL`, which is off by default (#8071).
+
+| Gateway state  | Turn                                                                                                                   | Recall tags                 |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| attributed     | one verified person in a DM, on a per-person door (chat backends, the A2A door's Google and Entra classes)             | `user:<id>`, `scope:shared` |
+| shared space   | a group                                                                                                                | `scope:shared`              |
+| unattributable | console, inject or the A2A door's static-bearer class; a missing or `default` identity; a turn a second person steered | `scope:shared`              |
+| unattended     | a scheduled run                                                                                                        | `scope:shared`              |
+| wake           | a session woken by a finished child                                                                                    | none                        |
+| profile child  | a task delegated to a profile                                                                                          | none                        |
+
+- **The table is the classifier's:** recall runs only for a human turn's submission, where no steer
+  is recorded yet (steers reach the task once it runs), and never for a scheduled run. The steered and
+  unattended rows apply where the classifier is consulted after the turn, as retaining notes will
+  (#8072).
+- **Stricter than the provider in three ways:**
+  - An empty or unknown audience kind is not taken as a DM.
+  - A turn a second person steered, or whose author record overflowed, is unattributable.
+  - A missing conversation key is no identity.
+- **The personal tag matches the provider's byte for byte:** `user:` plus `sanitize_user_id`. A golden
+  file (`a2a/usermemory/testdata/user_tags.json`) holds both sides to it, so memories already filed
+  from A2A-path Hermes turns carry over.
+- **How the notes reach the model:**
+  - The notes ride the submission as a `userMemory` data part, never the user's text.
+  - The core-agent harness preloads them onto the user message as a read-only memory mount. That
+    keeps the system prompt's cache, as the provider does. No memory tool is offered: the block
+    holds every note the turn may read.
+  - The read status (`found`, `no_match`, `unreachable`) is kept: a turn with no notes gets a
+    one-line note saying which.
+  - A recall that fails or misses its deadline never holds the turn.
+- **Not yet on the gateway path:** retaining notes and the explicit remember, forget and list
+  operations land in #8072 and #8073.
+
 #### How conversational memories are captured, recalled, and reported
 
 - **Population**:

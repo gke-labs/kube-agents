@@ -191,6 +191,19 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	for _, line := range env.Instructions {
 		opts = append(opts, agent.WithExtraInstruction(line))
 	}
+	// The person's recalled memory, preloaded onto the user message; when
+	// the recall found nothing to preload, a one-line note says which.
+	memOpts, memNote, err := userMemoryOptions(env.Memory)
+	if err != nil {
+		// A part the gateway shouldn't have sent: the turn runs without it.
+		fmt.Fprintln(stderr, "core-agent-harness: user memory refused; running the turn without it:", err)
+		memOpts, memNote = nil, ""
+	}
+	opts = append(opts, memOpts...)
+	message := env.Message
+	if memNote != "" {
+		message = memNote + "\n\n" + message
+	}
 	a, err := agent.New(llm, opts...)
 	if err != nil {
 		return fmt.Errorf("agent: %w", err)
@@ -206,7 +219,7 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	}
 	m := newMapper(emit)
 	var runErr error
-	for ev, err := range a.Run(ctx, env.Message) {
+	for ev, err := range a.Run(ctx, message) {
 		if err != nil {
 			runErr = err
 			break
