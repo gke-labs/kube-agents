@@ -76,11 +76,11 @@ _HELM_SET_VALUES = (
 # until its author looks at its strategy and bumps the number.
 _EXPECTED_RENDERED_DEPLOYMENTS = 4
 # Fifteen golden cases, each emitting an agent gateway, a credential proxy, a
-# kube-proxy, the A2A callout, verifier, console, MCP server and profile dispatcher; the
+# kube-proxy, the A2A callout, verifier, MCP server and profile dispatcher; the
 # settled case the A2A gateway as well (the callout gate holds it on a first
 # pass), and the three cases with the exec tier on (the two exec-tier cases
 # and the external MCP server case) the exec tier's Deployment.
-_EXPECTED_GOLDEN_DEPLOYMENTS = 124
+_EXPECTED_GOLDEN_DEPLOYMENTS = 109
 
 # Workloads that deliberately keep `maxUnavailable: 0` and so need a surge Pod
 # to roll, which a zero-headroom quota refuses. The two chart workloads are

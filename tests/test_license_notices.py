@@ -9,10 +9,20 @@ and copies its module's LICENSE into the image. Held here: every such ARG
 default is what hack/licenses holds, each of those images still runs the step
 (found by glob, so a new one is covered), installs go-licenses only through the
 ARG, and each module's LICENSE is the root LICENSE byte for byte.
+
+The release archives (scripts/release/build_release_binaries.sh) run
+notices.sh too, for platforms other than linux and with a README of their own.
+NoticesScriptTest runs the script with a mock go-licenses and holds what an
+image build gets from it unchanged.
 """
 import pathlib
 import re
+import subprocess
+import tempfile
 import unittest
+
+from tests.testing.common import create_minimal_tools_bin, get_isolated_test_env
+from tests.testing.release import GO_LICENSES_PACKAGE, MOCK_DEPENDENCY_MODULE, MOCK_GO_LICENSES_LOG, create_mock_go_binary
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _TOOL_DIR = REPO_ROOT / "hack" / "licenses"
@@ -43,17 +53,44 @@ def _package(target: str) -> str:
 _BUILT = re.compile(r"go build\b[^\n]*?\s(\.?/?cmd/[^\s;]+)")
 _CHECKED = re.compile(r"go-licenses check((?:\s+\./cmd(?:/\S+)?)+)")
 _SAVED = re.compile(r"go-licenses save((?:\s+\./cmd(?:/\S+)?)+)")
+#: The docs page each image's licenses README points at for its OS packages.
+_SOURCE_PAGE = "https://gke-labs.github.io/kube-agents/reference/third-party-software/"
 _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
 #: A Go build stage, with or without FROM's flags (`--platform=$BUILDPLATFORM`).
 _GO_BUILDER = re.compile(r"^FROM\s+(?:--\S+\s+)*\$\{GOLANG_IMAGE\}", re.MULTILINE)
 #: The images built from a2a/ today, each of which the glob must find.
-_KNOWN_A2A_IMAGES = ("authcallout", "console", "dispatcher", "gateway", "hermes-bridge", "teams-inbound", "verifier", "web-console")
+_KNOWN_A2A_IMAGES = ("authcallout", "dispatcher", "gateway", "hermes-bridge", "teams-inbound", "tools", "verifier", "web-console")
 #: Built from the repository root, so it runs hack/licenses/notices.sh instead.
 _ROOT_CONTEXT = ("a2a/Dockerfile.worker",)
 #: Copies of the root LICENSE that a build context without the root needs.
 _LICENSE_COPIES = ("a2a/LICENSE", "k8s-operator/LICENSE")
 #: Images built from a module root outside a2a/, which the glob doesn't reach.
 _OTHER_MODULE_CONTEXT = ("k8s-operator/Dockerfile",)
+#: The agent and credential-proxy images: each stage that takes a binary from a
+#: Go build stage of this file takes that stage's notices to this directory too.
+_AGENT_DOCKERFILE = "deploy/docker/Dockerfile"
+_AGENT_GO_BUILDERS = {"watcher-builder": "k8s-operator", "a2a-builder": "a2a"}
+#: For each shipped stage and builder: the notices directory of the builder that
+#: the stage takes, and the packages that directory is collected for. They are
+#: the binaries the stage takes from the builder, so the README beside the
+#: notices names what the image has.
+_AGENT_SHIPPED_STAGES = {
+    "agent-base": {
+        "watcher-builder": ("/workspace/licenses", ("./cmd/k8s-event-watcher", "./cmd/drift-detector")),
+        "a2a-builder": ("/workspace/licenses", ("./cmd/a2a", "./cmd/curator")),
+    },
+    "proxy-tools": {
+        "watcher-builder": ("/workspace/licenses", ("./cmd/k8s-event-watcher", "./cmd/drift-detector")),
+        "a2a-builder": ("/workspace/licenses-a2a", ("./cmd/a2a",)),
+    },
+}
+_BINARY_COPY = re.compile(r"(?m)^COPY --from=(\S+) --chmod=0755 ((?:/workspace/\S+ )+)\S+$")
+_STAGE = re.compile(r"^FROM\s+.*\s+AS\s+(\S+)\s*$", re.MULTILINE)
+
+
+#: What notices.sh exits with on a call it cannot read.
+_USAGE_EXIT = 2
+_OS_PACKAGES_LINE = "Operating system packages"
 
 
 def _module_context_dockerfiles() -> list[str]:
@@ -107,11 +144,38 @@ class LicenseNoticesTest(unittest.TestCase):
                 self.assertIn('--allowed_licenses="$GO_LICENSES_ALLOWED"', text)
                 self.assertIn("go-licenses save", text)
                 self.assertRegex(text, _LICENSES_COPY)
+                self.assertRegex(text, r'"[^"\n]*' + re.escape(_SOURCE_PAGE) + r'"', "the image's README lines don't point at the third-party software page")
                 built = {_package(target) for target in _BUILT.findall(text)}
                 self.assertTrue(built, "no ./cmd/... package in a go build line")
                 for name, pattern in (("check", _CHECKED), ("save", _SAVED)):
                     named = {pkg for match in pattern.findall(text) for pkg in match.split()}
                     self.assertEqual(named, built, f"go-licenses {name} names other packages than the image builds")
+
+    def test_each_stage_that_ships_a_binary_of_a_builder_ships_its_notices(self):
+        text = (REPO_ROOT / _AGENT_DOCKERFILE).read_text()
+        bounds = [(match.group(1), match.end()) for match in _STAGE.finditer(text)]
+        stages = {name: text[start : bounds[index + 1][1] if index + 1 < len(bounds) else len(text)] for index, (name, start) in enumerate(bounds)}
+        for stage, builders in _AGENT_SHIPPED_STAGES.items():
+            for builder, (source, packages) in builders.items():
+                with self.subTest(stage=stage, builder=builder):
+                    body = stages[stage]
+                    binaries = {
+                        pathlib.PurePosixPath(path).name
+                        for match in _BINARY_COPY.finditer(body)
+                        if match.group(1) == builder
+                        for path in match.group(2).split()
+                    }
+                    self.assertEqual(binaries, {pathlib.PurePosixPath(package).name for package in packages}, "the notices are not for the binaries the stage takes")
+                    notices = f"COPY --from={builder} {source}/ /usr/share/licenses/kube-agents/{_AGENT_GO_BUILDERS[builder]}/\n"
+                    self.assertEqual(body.count(notices), 1, f"{stage} ships a binary of {builder} without its license notices")
+                    self.assertEqual(body.count(f"COPY --from={builder} /workspace/licenses"), 1, f"{stage} takes a second set of notices from {builder}")
+                    save = f"/licenses/notices.sh save . {source} {' '.join(packages)}"
+                    self.assertRegex(stages[builder], rf"{re.escape(save)}(?: && \\)?\n", f"{builder} does not collect {source} for these binaries")
+
+    def test_the_shared_script_points_at_the_source_page(self):
+        text = (_TOOL_DIR / "notices.sh").read_text()
+        self.assertIn(_SOURCE_PAGE, text)
+        self.assertIn("$SOURCE_PAGE", text)
 
     def test_the_tool_module_stays_at_or_above_the_fixed_versions(self):
         required = _required_versions((_TOOL_DIR / "go.mod").read_text())
@@ -125,6 +189,136 @@ class LicenseNoticesTest(unittest.TestCase):
         for rel in _LICENSE_COPIES:
             with self.subTest(copy=rel):
                 self.assertEqual((REPO_ROOT / rel).read_bytes(), root, f"{rel} differs from the root LICENSE")
+
+
+
+_RELEASE_BUILD = REPO_ROOT / "scripts" / "release" / "build_release_binaries.sh"
+_LICENSE_CHECK = REPO_ROOT / ".github" / "workflows" / "license-check.yml"
+_RELEASE_SPEC = re.compile(r'^\s*"[\w-]+\|([\w/-]+)\|(\./cmd/[\w-]+)\|[^"]*\|([^"|]*)"\s*$', re.MULTILINE)
+# The step up to the end of its loops: the targets, the two architectures the
+# release archives darwin for, the check itself, and the status it sets.
+_DARWIN_TARGETS = re.compile(
+    r"GOOS: darwin\n\s+run: \|\n\s+status=0\n\s+for target in ((?:\"[^\"]+\"\s*)+); do\n"
+    r"(?:(?!\n\s+done\n\s+done\n).)*?"
+    r"\n\s+for arch in ([\w ]+); do\n"
+    r"(?:(?!\n\s+done\n).)*?"
+    r"\n\s+if ! GOARCH=\"\$arch\" hack/licenses/notices\.sh check \"\$mod\" \"\$package\"; then\n"
+    r"(?:(?!\n\s+fi\n).)*?"
+    r"\n\s+status=1\n\s+fi\n"
+    r"(?:(?!\n\s+done\n).)*?"
+    r"\n\s+done\n\s+done\n\s+exit \$status\n",
+    re.DOTALL,
+)
+# One entry of RELEASE_BINARY_SPECS, whatever its fields hold.
+_RELEASE_SPEC_BLOCK = re.compile(r"^readonly RELEASE_BINARY_SPECS=\(\n(.*?)^\)", re.MULTILINE | re.DOTALL)
+_RELEASE_SPEC_ENTRY = re.compile(r'^\s*"', re.MULTILINE)
+_DARWIN = "darwin/"
+
+
+class DarwinLicenseGateTest(unittest.TestCase):
+    """The pull-request gate checks, for darwin, each binary the release archives for darwin."""
+
+    def test_the_gate_checks_each_binary_archived_for_darwin(self) -> None:
+        build = _RELEASE_BUILD.read_text()
+        specs = _RELEASE_SPEC.findall(build)
+        block = _RELEASE_SPEC_BLOCK.search(build)
+        self.assertIsNotNone(block, "build_release_binaries.sh has no RELEASE_BINARY_SPECS block")
+        # A spec the reader does not match would leave the gate without its binary.
+        self.assertEqual(len(_RELEASE_SPEC_ENTRY.findall(block.group(1))), len(specs), "a spec is in a form this test does not read")
+        archived = {f"{module} {package}" for module, package, platforms in specs if _DARWIN in platforms}
+        self.assertTrue(archived, "no release binary is archived for darwin; the spec format changed")
+        architectures = {
+            platform.removeprefix(_DARWIN)
+            for _, _, platforms in specs
+            for platform in platforms.split()
+            if platform.startswith(_DARWIN)
+        }
+        targets = _DARWIN_TARGETS.search(_LICENSE_CHECK.read_text())
+        self.assertIsNotNone(targets, "license-check.yml has no darwin step in the form this test reads")
+        self.assertEqual(archived, set(re.findall(r'"([^"]+)"', targets.group(1))))
+        self.assertEqual(architectures, set(targets.group(2).split()))
+
+    def test_a_change_to_the_release_build_runs_the_gate(self) -> None:
+        self.assertEqual(2, _LICENSE_CHECK.read_text().count('- "scripts/release/build_release_binaries.sh"'))
+
+
+class NoticesScriptTest(unittest.TestCase):
+    """hack/licenses/notices.sh, run with the mock go-licenses the mock go builds."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = pathlib.Path(temp.name)
+        self.bin_dir = create_minimal_tools_bin(self.base)
+        create_mock_go_binary(self.bin_dir)
+        self.module = self.base / "module"
+        self.module.mkdir()
+        self.out = self.base / "out"
+
+    def _save(self, env=None):
+        return subprocess.run(
+            ["sh", str(_TOOL_DIR / "notices.sh"), "save", str(self.module), str(self.out), "./cmd/example"],
+            capture_output=True,
+            text=True,
+            env=get_isolated_test_env(
+                overrides={"PATH": str(self.bin_dir), "GO_LICENSES_BIN": str(self.bin_dir / "mock-go-licenses"), **(env or {})},
+                absent=("GOOS", "GOARCH", "NOTICES_FOR", "LICENSE_FILE"),
+            ),
+            cwd=self.base,
+        )
+
+    def _calls(self):
+        return (self.bin_dir / MOCK_GO_LICENSES_LOG).read_text().splitlines()
+
+    def test_an_image_build_gets_linux_and_the_operating_system_packages_line(self):
+        proc = self._save()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self._calls()
+        self.assertEqual(len(calls), 2, calls)
+        for line in calls:
+            self.assertTrue(line.startswith("GOOS=linux GOARCH= CGO_ENABLED=0 "), line)
+        readme = (self.out / "README").read_text()
+        self.assertIn("software in this image built from", readme)
+        self.assertIn(f"{_OS_PACKAGES_LINE}, their licenses and their source: {_SOURCE_PAGE}", readme)
+        self.assertEqual((self.out / "LICENSE").read_bytes(), (REPO_ROOT / "LICENSE").read_bytes())
+        self.assertTrue((self.out / "third_party" / MOCK_DEPENDENCY_MODULE / "LICENSE").is_file())
+
+    def test_a_named_platform_is_the_one_checked_and_saved(self):
+        proc = self._save(env={"GOOS": "darwin", "GOARCH": "arm64"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self._calls()
+        self.assertEqual(len(calls), 2, calls)
+        for line in calls:
+            self.assertTrue(line.startswith("GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 "), line)
+        self.assertEqual(
+            (self.out / "third_party" / MOCK_DEPENDENCY_MODULE / "LICENSE").read_text(),
+            "license of a darwin/arm64 dependency\n",
+        )
+
+    def test_the_tool_is_built_for_the_host_whatever_platform_is_named(self):
+        proc = self._save(env={"GOOS": "darwin", "GOARCH": "arm64", "GO_LICENSES_BIN": ""})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        builds = [line for line in (self.bin_dir / "go.log").read_text().splitlines() if GO_LICENSES_PACKAGE in line]
+        self.assertEqual(len(builds), 1, builds)
+        self.assertTrue(builds[0].startswith("GOOS= GOARCH= "), builds[0])
+        for line in self._calls():
+            self.assertTrue(line.startswith("GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 "), line)
+
+    def test_an_archive_readme_names_no_operating_system_packages(self):
+        proc = self._save(env={"NOTICES_FOR": "archive"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        readme = (self.out / "README").read_text()
+        self.assertIn("software in this archive built from", readme)
+        self.assertIn("compiled into example\n", readme)
+        self.assertNotIn(_OS_PACKAGES_LINE, readme)
+        self.assertNotIn(_SOURCE_PAGE, readme)
+
+    def test_an_unknown_notices_for_is_refused_before_anything_is_written(self):
+        proc = self._save(env={"NOTICES_FOR": "tarball"})
+        self.assertEqual(proc.returncode, _USAGE_EXIT, proc.stderr)
+        self.assertIn("NOTICES_FOR is 'tarball'", proc.stderr)
+        self.assertFalse(self.out.exists())
+        self.assertFalse((self.bin_dir / MOCK_GO_LICENSES_LOG).exists())
 
 
 if __name__ == "__main__":

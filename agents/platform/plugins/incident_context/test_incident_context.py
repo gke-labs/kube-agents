@@ -13,6 +13,7 @@ package's `__init__.py`, and the gateway imports it as `incident_context`.
 
 import http.server
 import importlib.util
+import json
 import os
 import pathlib
 import re
@@ -29,6 +30,10 @@ _HERE = pathlib.Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("incident_context", _HERE / "__init__.py")
 ic = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ic)
+
+# The apply cases this hook and the A2A gateway's IsIncidentApply
+# (a2a/lib/incidentapply.go) both answer, one table for the two copies.
+APPLY_CASES = json.loads((_HERE / "testdata" / "apply_cases.json").read_text(encoding="utf-8"))
 
 PROXY = "http://egress.invalid:3128"
 # Loads the plugin by its path, as the gateway does. Prints the http proxy of
@@ -394,12 +399,7 @@ class GuardTest(unittest.TestCase):
 class ApplyRecordingTest(unittest.TestCase):
     """An `apply` in an incident's thread is recorded for the recurrence hold."""
 
-    REPORT = (
-        "## Triage\nOOMKilled at 64Mi.\n\n"
-        "**Option A: Raise the memory limit to 128Mi** (recommended)\n"
-        "**Option B: Restore the secret**\n"
-        "**Option C: Scale & wait**\n"
-    )
+    REPORT = APPLY_CASES["reports"]["options"]
 
     def reply(self, text, report=REPORT, recovered=None, thread_id="T1"):
         with patch.object(ic, "_lookup", return_value=report), \
@@ -410,50 +410,22 @@ class ApplyRecordingTest(unittest.TestCase):
         return result, post
 
     def test_every_form_an_apply_arrives_in_is_recorded(self):
-        forms = (
-            "apply",
-            "Apply.",
-            "apply please",
-            "please apply",
-            "yes, apply Option B",
-            "ok apply b, thanks",
-            "<@U123> apply",
-            "@kube-agents apply",
-            "*apply*",
-            "`apply`",
-            "&gt; apply",
-            ":+1: apply",
-            "~not that one~ apply Option B",
-            "apply Option B: Restore the secret",
-            "apply b: restore  the *secret*.",
-            "apply: Raise the memory limit to 128Mi",
-            "apply Option A: Raise the memory limit to 128Mi (recommended)",
-            "apply C: Scale &amp; wait",
-        )
-        for text in forms:
-            with self.subTest(text=text):
-                result, post = self.reply(text)
+        for case in APPLY_CASES["cases"]:
+            if not case["hook"]:
+                continue
+            with self.subTest(text=case["text"], report=case["report"]):
+                result, post = self.reply(case["text"], report=APPLY_CASES["reports"][case["report"]])
                 post.assert_called_once_with(ic.APPLY_PATH, {"chat_id": "C1", "thread_id": "T1"})
                 self.assertEqual(result["action"], "rewrite", "the reply still reaches the agent with its report")
 
     def test_a_reply_that_only_mentions_apply_is_not_recorded(self):
-        for text in (
-            "apply the change",
-            "can you apply option B?",
-            "do not apply",
-            "applying now",
-            "what would apply do?",
-            "I am not sure — apply",
-            "~apply~",
-            "apply: no wait",
-            "apply B: actually no, hold off",
-            "apply Option B:",
-            "Apply B: Restore the secret?",
-            "apply B: will it restart the pods?",
-            "apply: no wait, open a PR to bump the log level instead",
-        ):
-            with self.subTest(text=text):
-                _result, post = self.reply(text)
+        # An option button's reply is among these: the hook has no branch for
+        # it, so it is read as typed (the A2A gateway's `gateway` column).
+        for case in APPLY_CASES["cases"]:
+            if case["hook"]:
+                continue
+            with self.subTest(text=case["text"], report=case["report"]):
+                _result, post = self.reply(case["text"], report=APPLY_CASES["reports"][case["report"]])
                 post.assert_not_called()
 
     def test_a_question_is_not_an_apply_even_when_the_report_asks_it_too(self):

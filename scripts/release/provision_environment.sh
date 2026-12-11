@@ -185,19 +185,21 @@ for _bool_var in ENABLE_GKE_BACKUP_PLAN ENABLE_GVISOR HERMES_DASHBOARD_ENABLED W
   esac
 done
 
-# HELM_UPGRADE_INSTALL is no install.sh flag: it reaches the tfvars generator
-# through the environment, which refuses a spelling that is neither true nor
-# false. That refusal comes after the teardown, so it is checked here first.
-if [ -n "${HELM_UPGRADE_INSTALL:-}" ]; then
-  case "$(canonical_bool "$HELM_UPGRADE_INSTALL")" in
+# HELM_UPGRADE_INSTALL and LITELLM_REDACTION_ENABLED are no install.sh flags
+# here: they reach the tfvars generator through install.env and the
+# environment, which refuses a spelling that is neither true nor false. That
+# refusal comes after the teardown, so they are checked here first.
+for _gen_bool_var in HELM_UPGRADE_INSTALL LITELLM_REDACTION_ENABLED; do
+  [ -n "${!_gen_bool_var:-}" ] || continue
+  case "$(canonical_bool "${!_gen_bool_var}")" in
     true | false) ;;
     *)
-      echo "::error title=HELM_UPGRADE_INSTALL is not a boolean::'${HELM_UPGRADE_INSTALL}' is neither true nor false, and the installer's tfvars generator refuses it, after the teardown. Refusing before the teardown rather than after. Set HELM_UPGRADE_INSTALL on this GitHub environment to true or false."
-      echo "==> HELM_UPGRADE_INSTALL='${HELM_UPGRADE_INSTALL}' is not a boolean." >&2
+      echo "::error title=${_gen_bool_var} is not a boolean::'${!_gen_bool_var}' is neither true nor false, and the installer's tfvars generator refuses it, after the teardown. Refusing before the teardown rather than after. Set ${_gen_bool_var} on this GitHub environment to true or false."
+      echo "==> ${_gen_bool_var}='${!_gen_bool_var}' is not a boolean." >&2
       INSTALL_REFUSAL_STATUS=1
       ;;
   esac
-fi
+done
 
 # install.sh refuses --enable-slack without both tokens when there is no tty,
 # which is this job. Its own guard runs after the Secret-recovery loop, which

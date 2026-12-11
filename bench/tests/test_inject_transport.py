@@ -3329,11 +3329,22 @@ CHILD_RESULT = "east: 14 nodes Ready\nwest: 9 nodes Ready"
 FANOUT_QUESTION = "Which namespace on west, prod or staging?"
 
 
-def _session_turn(stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, posted_child: bool) -> None:
+WAITING_NOTE = "ℹ️ waiting on 1 delegated task"
+
+
+def _session_turn(
+    stub: _StubGatewayServer,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    route: str,
+    posted_child: bool,
+    note: bool = False,
+) -> None:
     """A session-routed turn that delegated twice: one child answered, and its
     answer was posted to the room (or muted, ``posted_child`` false), and one
     fan-out child asked a question, which went back to the session alone and
-    was never posted."""
+    was never posted. With ``note``, the relay posted a profile task's working
+    note ("ℹ️ waiting on 1 delegated task") right after the placeholder."""
     posts = [
         entry(1, inject.ENTRY_TASK, taskId=stub.task_id),
         entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
@@ -3351,6 +3362,11 @@ def _session_turn(stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, 
         entry(6, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
         entry(7, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
     ]
+    if note:
+        posts.insert(2, entry(0, inject.ENTRY_POST, text=WAITING_NOTE, messageId="inj-note"))
+    # Each entry its own seq, in order, as the door numbers them.
+    for seq, posted in enumerate(posts, start=1):
+        posted["seq"] = seq
     stub.entries = posts
     stub.probe_route = route
     stub.probe_children = [
@@ -3442,6 +3458,44 @@ def test_a_platform_routed_turn_folds_no_children(
     assert final == result.output
 
 
+def test_a_profile_addressed_turn_folds_its_children_and_lifts_its_note_on_either_door(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A [bench:profile ...] turn delegates through child tasks on either
+    front door (#7904): its posted child's answer becomes that child's
+    section, and the working note the relay posted while the child ran
+    ("ℹ️ waiting on 1 delegated task") leaves the graded text, which is the
+    profile's own answer ahead of the section."""
+    for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
+        _session_turn(stub_gateway, monkeypatch, route=route, posted_child=True, note=True)
+
+        result = KubeAgentsHarness().run("[bench:profile name=delegator] check both clusters")
+
+        final = result.metadata["final_message"]
+        assert final == f"{SESSION_ANSWER}\n\nResult of delegated task kid-1:\n{CHILD_RESULT}", route
+        assert "waiting on" not in final and result.output == final, route
+
+
+def test_a_profile_turn_whose_only_change_is_its_lifted_note_takes_no_status_turn(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile turn whose children's text the room never saw still had its
+    working note lifted (#7904). That lift alone changes the turn's text, so
+    the turn is graded on it: the text is the profile's own answer, with no
+    section, and the status-turn wait is never entered after it."""
+    waits: list[str] = []
+    monkeypatch.setattr(KubeAgentsHarness, "_await_delegated_work", lambda self, *a, **k: waits.append("wait") or "")
+    for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
+        _session_turn(stub_gateway, monkeypatch, route=route, posted_child=False, note=True)
+        submitted = len(stub_gateway.submissions)
+
+        result = KubeAgentsHarness().run("[bench:profile name=delegator] check both clusters")
+
+        final = result.metadata["final_message"]
+        assert final == SESSION_ANSWER and result.output == final, route
+        assert len(stub_gateway.submissions) == submitted + 1 and waits == [], route
+
+
 PLATFORM_CHILD_ACK = "checking all 3 clusters."
 STILL_RUNNING = "Platform has started the checks; the results will post here when its cards finish."
 CARD_REPORT = "seeded-a: ready\nseeded-b: ready\nseeded-c: 1 blocker"
@@ -3498,7 +3552,7 @@ def test_a_session_turn_waits_for_the_cards_its_platform_child_filed(
     final = result.metadata["final_message"]
     # The room's posts lead as the door joined them, then the card's section.
     card = f"Result of delegated task {CARD_A}:\n{CARD_REPORT}"
-    assert final == f"{PLATFORM_CHILD_ACK}{STILL_RUNNING}\n\n{card}"
+    assert final == f"{PLATFORM_CHILD_ACK}\n{STILL_RUNNING}\n\n{card}"
     assert re.findall(r"^Result of delegated task (\S+):$", final, flags=re.M) == [CARD_A]
     assert final.count(PLATFORM_CHILD_ACK) == 1 and final.count(CARD_REPORT) == 1
     assert result.output == final
@@ -3627,7 +3681,7 @@ def test_a_session_turn_whose_child_s_card_runs_to_the_ceiling_says_so(
     result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
 
     final = result.metadata["final_message"]
-    assert final == f"{PLATFORM_CHILD_ACK}{STILL_RUNNING}"
+    assert final == f"{PLATFORM_CHILD_ACK}\n{STILL_RUNNING}"
     assert result.metadata["delegated_cards"] == {CARD_A: "running"}
     assert any(CARD_A in line for line in result.errors), result.errors
 
@@ -4517,11 +4571,13 @@ def test_an_earlier_runs_card_deleted_mid_wait_is_named_as_adopted_not_lost(
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#4794: this run's create was handed an earlier repetition's card by its key, and that card's
-    owed purge deleted it before the wait read it settled. The record says the run was not independent."""
+    owed purge deleted it before the wait read it settled. The record says the run was not independent,
+    and carries the marker the scorer sets such a repetition aside on (#4658)."""
     floor = 1_700_000_000
     result = _adopted_card_run(tmp_path, monkeypatch, created_at=floor - 60, floor=floor)
 
-    (error,) = result.errors
+    marker, error = result.errors
+    assert marker.startswith(f"{harness.NOT_INDEPENDENT_MARKER}: awaited card {CARD_A} was filed before this run")
     assert error.startswith(f"card {CARD_A} not on the board after 3 reads; dropped from the delegation wait")
     assert "filed before this run started, so this run did not file it" in error
     assert "this repetition is not independent" in error
@@ -4587,8 +4643,9 @@ def test_an_earlier_runs_card_that_settles_is_graded_and_logged_as_not_this_runs
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The commoner #4794 case: the earlier run's card stays and is graded as this run's answer. No
-    new error (the scorer reads errors), but the build log names the card this run did not file."""
+    """The commoner #4794 case: the earlier run's card stays and is graded as this run's answer. The
+    build log names the card this run did not file, and errors carries only the marker the scorer
+    sets the repetition aside on (#4658)."""
     floor = 1_700_000_000
     build_session_store(tmp_path, created=[CARD_A])
     set_card(tmp_path, CARD_A, "done", result="all 3 clusters healthy")
@@ -4603,7 +4660,10 @@ def test_an_earlier_runs_card_that_settles_is_graded_and_logged_as_not_this_runs
     with caplog.at_level(logging.WARNING, logger=harness._log.name):
         result = KubeAgentsHarness().run("check the fleet")
 
-    assert not result.errors, result.errors
+    assert result.errors == [
+        f"{harness.NOT_INDEPENDENT_MARKER}: awaited card {CARD_A} was filed before this run started, so this "
+        "run did not file it (most likely an earlier repetition's card, handed back by its idempotency key)"
+    ]
     assert f"Result of delegated task {CARD_A}:\nall 3 clusters healthy" in result.metadata["final_message"]
     (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"awaited card {CARD_A} ")]
     assert "this repetition is not independent" in line
@@ -5970,3 +6030,45 @@ def test_a_probe_reads_the_route_and_the_session_pod_and_tells_absent_from_null(
     assert null.session_pod_reported and null.session_pod is None
     older = inject.Probe.from_body({"probe": {}})
     assert older.route == "" and not older.session_pod_reported
+
+
+def _post_fold(posts: list[tuple[str, bool]]) -> inject.Fold:
+    """A fold of one task's posts, each (text, continues)."""
+    fold = inject.Fold("task-1")
+    fold.apply({"seq": 1, "kind": inject.ENTRY_TASK, "taskId": "task-1"})
+    for i, (text, continues) in enumerate(posts, start=2):
+        entry: dict[str, Any] = {"seq": i, "kind": inject.ENTRY_POST, "text": text, "messageId": f"inj-{i}"}
+        if continues:
+            entry[inject.ENTRY_CONTINUES_FIELD] = True
+        fold.apply(entry)
+    return fold
+
+
+def test_separate_messages_keep_their_line_break_in_the_shown_text() -> None:
+    # #9076: a delegated child's answer ending on a line, then the session's
+    # reply, are two messages, and the join keeps them on separate lines.
+    fold = _post_fold([("seeded-d: cgroup-v2-runtime: none", False), ("Only seeded-b is blocked.", False)])
+    assert fold.shown == "seeded-d: cgroup-v2-runtime: none\nOnly seeded-b is blocked."
+    assert re.search(r"(?m)^seeded-d: cgroup-v2-runtime: none$", fold.shown)
+
+
+def test_a_messages_chunks_rejoin_byte_for_byte() -> None:
+    # The gateway cuts a long message at a line break (the next chunk opens on
+    # it) or, with no break near the cap, mid-line; the door marks every chunk
+    # after the first as continuing, and the join adds nothing between them.
+    whole = "line one\nline two is long" + "x" * 50 + "\nline three"
+    chunks = [whole[:8], whole[8:40], whole[40:]]
+    fold = _post_fold([(chunks[0], False), (chunks[1], True), (chunks[2], True)])
+    assert fold.shown == whole
+
+
+def test_a_post_that_already_breaks_gets_no_extra_line() -> None:
+    fold = _post_fold([("first\n", False), ("second", False), ("\nthird", False)])
+    assert fold.shown == "first\nsecond\nthird"
+
+
+def test_lifting_still_reads_the_shown_posts_as_the_text() -> None:
+    # harness._lift_posts lifts posts only when the text is their join; the
+    # breaks ride inside the posts, so it still is.
+    fold = _post_fold([("⏳ waiting on the child", False), ("the answer", False)])
+    assert harness._lift_posts(fold.shown, fold.shown_posts, {0}) == "the answer"

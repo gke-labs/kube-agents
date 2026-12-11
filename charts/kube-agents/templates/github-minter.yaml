@@ -118,8 +118,9 @@ automountServiceAccountToken: false
 ---
 # Three scopes per policy. `platform-agent-scope` is the write token the agent's
 # managed repositories ride; `platform-agent-read-scope` grants `contents: read`
-# alone and is what the operator renders for each `context_repos` entry, so
-# the broker can clone a private context repository without holding a write
+# alone and is what the operator renders for each `context_repos` and
+# `project_repos` entry, so the broker can clone a private context or project
+# repository without holding a write
 # token for it. The operator reads the read scope out of default.yaml; a
 # ConfigMap without it renders no context policies. `platform-agent-sweep-scope`
 # reads contents, pull requests and issues, and writes nothing: the broker mints
@@ -219,6 +220,9 @@ spec:
         {{- include "kube-agents.labels" . | nindent 8 }}
     spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" ($m.topologySpread | default dict).enabled "replicas" $m.replicaCount "selectorLabels" "app: github-token-minter")) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with (include "kube-agents.podScheduling" $m) }}
       {{- . | nindent 6 }}
       {{- end }}
       serviceAccountName: {{ $m.ksaName }}

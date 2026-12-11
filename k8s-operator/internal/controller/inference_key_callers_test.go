@@ -61,6 +61,10 @@ func newCallerKeysTest(t *testing.T) *callerKeysTest {
 	r, cl, req := a2aGateTestReconciler(t, agent, platformAgentCRDObject(true), litellmGatewayDeployment(agent), litellmGatewayReplicaSet(agent),
 		litellmGatewayPod(agent, "litellm-a", "10.1.0.1"), profileNamespaceObject(agent), &profile)
 	tc := &callerKeysTest{r: r, cl: cl, req: req.NamespacedName, agent: agent}
+	// So the proxies' map can be read (proxyProfileMapUnreadable); the fake
+	// runs no proxy pod, so every replica holds it and a bound profile is
+	// dispatched once the bus has loaded it.
+	r.OperatorNamespace = "kubeagents-system"
 	r.inferenceKeyProbe = &fakeInferenceKeyProber{answer: func(string, string) (int, error) {
 		if tc.admit.Load() {
 			return http.StatusOK, nil

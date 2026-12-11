@@ -714,6 +714,49 @@ func TestANewlyBoundProfilesCardWaitsForTheBus(t *testing.T) {
 	}
 }
 
+// The card waits for the proxies too: with every bus server on a config that
+// lists the profile, its card is not published while the identities Secret
+// records no proxy pass confirming its identities, and goes out once one does.
+func TestANewlyBoundProfilesCardWaitsForTheProxies(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	agent := a2aTestAgentWithBusReplicas(3)
+	agent.Status.BusReplicas = 3
+	p := testAgentProfile(agent.Namespace, "auditor")
+	b := newHoldBus(agent)
+	b.revision(t, "bus-a", "auditor", true)
+	b.sts.Status.UpdateRevision = "bus-a"
+	b.pod(0, "bus-a")
+	b.configSecret(map[string]string{a2aConfigProfilesAnnotation: "auditor"})
+	identities := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{
+		{ServiceAccount: "system:serviceaccount:profiles:agentprofile-auditor-read", Profile: "auditor", Tier: "read"},
+	}}
+	secret := identitiesSecretFor(agent, identities, "")
+	c := b.client(chartProfileNamespace(agent), &p, secret)
+	dir := newFakeDirectory()
+	h := &profileHarness{t: t, c: c, r: &AgentProfileReconciler{Client: c, Scheme: setupScheme(), Cards: dir}, dir: dir}
+
+	h.reconcile(agent.Namespace, "auditor")
+	if len(dir.publishes) != 0 {
+		t.Fatalf("published %v before any proxy pass confirmed the profile's identities", dir.publishes)
+	}
+	if got := condition(h.profile(agent.Namespace, "auditor"), agentv1alpha1.AgentProfileConditionCardPublished); got.Status != metav1.ConditionFalse || !strings.Contains(got.Message, "ProxyProfileMapLoaded") {
+		t.Errorf("CardPublished = %s/%s %q, want False naming ProxyProfileMapLoaded", got.Status, got.Reason, got.Message)
+	}
+
+	live := &corev1.Secret{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(secret), live); err != nil {
+		t.Fatal(err)
+	}
+	live.Annotations = map[string]string{profileIdentitiesConfirmedAnnotation: encodeProfileIdentityDigests(profileIdentityDigests(identities))}
+	if err := c.Update(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+	if !slices.Equal(dir.publishes, []string{"card:auditor"}) {
+		t.Fatalf("publishes = %v, want the card once a proxy pass has confirmed the profile", dir.publishes)
+	}
+}
+
 // The whole pass: with a bus running whose servers haven't loaded a newly
 // bound profile, the dispatch config and the dispatcher's grant leave it out,
 // the bus config carries it, and the pass asks to look again at the recheck.
@@ -946,5 +989,68 @@ func TestABusConvertingToOneServerIsReadAsACluster(t *testing.T) {
 	}
 	if got := loadedList(loadedOrFatal(t, b.client(secret), b.agent)); got != "" {
 		t.Errorf("loaded = %q mid-conversion, want nothing: the one-server revision records no list", got)
+	}
+}
+
+// identitiesSecretFor is the profile identity Secret holding c, with record
+// as the proxies' confirmed digests ("" for none).
+func identitiesSecretFor(agent *agentv1alpha1.PlatformAgent, c credentialProxyProfileConfig, record string) *corev1.Secret {
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: profileIdentitiesSecretName(agent), Namespace: agent.Namespace},
+		Data:       map[string][]byte{profileIdentitiesKey: []byte(c.identitiesJSON())},
+	}
+	if record != "" {
+		s.Annotations = map[string]string{profileIdentitiesConfirmedAnnotation: record}
+	}
+	return s
+}
+
+// A profile every bus server has loaded still waits for the proxies: until
+// a pass records every replica holding its identities, a worker would be
+// refused at one still on the older map. A profile already live stays.
+func TestABusLoadedProfileWaitsForTheProxiesToHoldItsIdentities(t *testing.T) {
+	agent := a2aTestAgentWithBusReplicas(3)
+	agent.Status.BusReplicas = 3
+	b := newHoldBus(agent)
+	b.revision(t, "bus-a", "x,y,z", true)
+	b.sts.Status.UpdateRevision = "bus-a"
+	b.pod(0, "bus-a")
+	b.configSecret(map[string]string{a2aConfigProfilesAnnotation: "x,y,z"})
+	if got := loadedList(loadedOrFatal(t, b.client(), agent)); got != "x,y,z" {
+		t.Fatalf("the bus has loaded %q, want x,y,z: the case is about the proxies", got)
+	}
+	applied, err := json.Marshal(a2aDispatchConfig{Profiles: []a2aDispatchProfile{{Name: "z"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: a2aDispatchConfigName(agent), Namespace: agent.Namespace},
+		Data:       map[string]string{a2aDispatchConfigKey: string(applied)},
+	}
+	confirmed := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{
+		{ServiceAccount: "sa-x", Profile: "x", Tier: "read"},
+	}}
+	current := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{
+		{ServiceAccount: "sa-x", Profile: "x", Tier: "read"},
+		{ServiceAccount: "sa-y", Profile: "y", Tier: "read"},
+		{ServiceAccount: "sa-z", Profile: "z", Tier: "read"},
+	}}
+	secret := identitiesSecretFor(agent, current, encodeProfileIdentityDigests(profileIdentityDigests(confirmed)))
+	r := &PlatformAgentReconciler{Client: b.client(cm, secret), Scheme: setupScheme()}
+	profiles := []agentv1alpha1.AgentProfile{
+		testAgentProfile(agent.Namespace, "x"),
+		testAgentProfile(agent.Namespace, "y"),
+		testAgentProfile(agent.Namespace, "z"),
+	}
+	dispatchable, held, err := r.a2aDispatchableProfiles(context.Background(), agent, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, p := range dispatchable {
+		names = append(names, p.Name)
+	}
+	if !slices.Equal(names, []string{"x", "z"}) || !slices.Equal(held, []string{"y"}) {
+		t.Errorf("dispatchable %v, held %v; want [x z] and [y]", names, held)
 	}
 }

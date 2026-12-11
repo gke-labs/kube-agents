@@ -386,3 +386,27 @@ func TestUniverseDomainUnderGoogleapisIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A mount collides with the bus CA bundle at its path, under it (a subPath
+// file over ca.crt), or above it (a parent that hides it), and not on a path
+// that merely shares the prefix as a string (#3698).
+func TestA2ANATSCAMountPathOverlaps(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/etc/a2a-nats-ca":        true,
+		"/etc/a2a-nats-ca/":       true,
+		"/etc//a2a-nats-ca":       true,
+		"/etc/a2a-nats-ca/ca.crt": true,
+		"/etc":                    true,
+		"/etc/":                   true,
+		"/":                       true,
+		"/etc/a2a-nats-ca-other":  false,
+		"/etc/a2a-nats":           false,
+		"/etc/ssl/certs":          false,
+		"/opt/bus-ca":             false,
+		"":                        false,
+	} {
+		if got := A2ANATSCAMountPathOverlaps(p); got != want {
+			t.Errorf("A2ANATSCAMountPathOverlaps(%q) = %v, want %v", p, got, want)
+		}
+	}
+}

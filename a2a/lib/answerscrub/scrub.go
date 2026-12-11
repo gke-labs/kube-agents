@@ -6,10 +6,11 @@ package answerscrub
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"maps"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -398,7 +399,14 @@ func (s *Seen) Clear() int {
 }
 
 // Redact replaces every tracked value in text with the marker, the longest
-// first where two overlap.
+// first where two overlap: read left to right, the longest tracked value
+// that starts at a position is replaced and the read resumes after it, as
+// strings.Replacer does with the values ordered longest first. A tracked
+// value whose run (wrappedRunBytes, read forward from the value's end) ends
+// in a joiner followed at once by a line break and a wrapped rest, by the
+// rule the wrap pass reads one with (wrappedRestEnd), is replaced with the
+// run's tail and the rest as one marker, as the wrap pass replaces the same
+// text when nothing is tracked.
 func (s *Seen) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
@@ -407,12 +415,150 @@ func (s *Seen) Redact(text string) string {
 	if len(vals) == 0 {
 		return text
 	}
-	sort.SliceStable(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
-	pairs := make([]string, 0, 2*len(vals))
-	for _, v := range vals {
-		pairs = append(pairs, v, Redacted)
+	var sb strings.Builder
+	last, taken := 0, 0 // last: text before it is read; taken: text before it is written or replaced
+	var runs runEnd
+	newValueTrie(vals).eachMatch(text, func(start, end int) {
+		if start > taken {
+			sb.WriteString(text[max(last, taken):start])
+		}
+		last = end
+		if start >= taken {
+			sb.WriteString(Redacted)
+		}
+		if end > taken {
+			taken = end
+			// The head is the value and the rest of its run: a value may
+			// be tracked without a trailing dot, or sit inside a longer
+			// token.
+			head := runs.end(text, end)
+			if rest := wrappedRestEnd(text, head); rest > head {
+				taken = rest
+			}
+		}
+	})
+	if len(text) > taken {
+		sb.WriteString(text[max(last, taken):])
 	}
-	return strings.NewReplacer(pairs...).Replace(text)
+	return sb.String()
+}
+
+// valueTrie is a radix trie over a set of values: each node holds the bytes
+// its values share past its parent's edge, and an edge per next byte. It
+// has at most two nodes per value and refers to the values' own bytes, so
+// it costs memory in the number of values, and finding the longest value
+// at a position reads at most that value's length.
+type valueTrie struct{ nodes []trieNode }
+
+type trieNode struct {
+	prefix string // bytes after the parent's edge byte, common to the node's values
+	term   bool   // a value ends after prefix
+	edges  []byte // the next byte of each child, ascending
+	kids   []int  // the child at each edge
+}
+
+// newValueTrie builds the trie over vals; empty values are left out.
+func newValueTrie(vals []string) *valueTrie {
+	sorted := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if v != "" {
+			sorted = append(sorted, v)
+		}
+	}
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	t := &valueTrie{}
+	if len(sorted) > 0 {
+		t.build(sorted, 0)
+	}
+	return t
+}
+
+// build adds the node for vals (sorted, distinct, non-empty past depth
+// unless one ends there) whose first depth bytes are already read, and
+// returns its index.
+func (t *valueTrie) build(vals []string, depth int) int {
+	first, lastV := vals[0], vals[len(vals)-1]
+	cp := depth
+	for cp < len(first) && cp < len(lastV) && first[cp] == lastV[cp] {
+		cp++
+	}
+	id := len(t.nodes)
+	t.nodes = append(t.nodes, trieNode{prefix: first[depth:cp]})
+	if len(first) == cp {
+		t.nodes[id].term = true
+		vals = vals[1:]
+	}
+	for len(vals) > 0 {
+		c := vals[0][cp]
+		n := 1
+		for n < len(vals) && vals[n][cp] == c {
+			n++
+		}
+		kid := t.build(vals[:n], cp+1)
+		t.nodes[id].edges = append(t.nodes[id].edges, c)
+		t.nodes[id].kids = append(t.nodes[id].kids, kid)
+		vals = vals[n:]
+	}
+	return id
+}
+
+// longestAt is the end of the longest value that text[p:] starts with, or
+// -1.
+func (t *valueTrie) longestAt(text string, p int) int {
+	if len(t.nodes) == 0 {
+		return -1
+	}
+	best, n := -1, &t.nodes[0]
+	for {
+		if !strings.HasPrefix(text[p:], n.prefix) {
+			return best
+		}
+		p += len(n.prefix)
+		if n.term {
+			best = p
+		}
+		if p == len(text) {
+			return best
+		}
+		k, ok := slices.BinarySearch(n.edges, text[p])
+		if !ok {
+			return best
+		}
+		n = &t.nodes[n.kids[k]]
+		p++
+	}
+}
+
+// eachMatch calls fn with the start and end of each match in text, left to
+// right: at each position the longest value there, the read resuming after
+// it; no two matches overlap.
+func (t *valueTrie) eachMatch(text string, fn func(start, end int)) {
+	for p := 0; p < len(text); {
+		if end := t.longestAt(text, p); end > p {
+			fn(p, end)
+			p = end
+			continue
+		}
+		p++
+	}
+}
+
+// runEnd finds where the run of wrappedRunBytes starting at an offset of a
+// text ends, remembering the last run it read: matches in order inside one
+// long run then read it once, not once each.
+type runEnd struct{ from, to int }
+
+func (r *runEnd) end(text string, at int) int {
+	if r.to > 0 && at >= r.from && at <= r.to {
+		return r.to
+	}
+	to := at
+	for to < len(text) && wrappedRunByte[text[to]] {
+		to++
+	}
+	r.from, r.to = at, to
+	return to
 }
 
 // Scrub is what of an answer goes on TASKS: the task's seen
@@ -551,21 +697,236 @@ func (c *toolResultCollector) text(t string, depth int) {
 		return
 	}
 	scan := capBytes(t, toolResultScanCap)
-	if trimmed := strings.TrimSpace(capBytes(t, toolResultParseCap)); depth < toolResultNestDepth && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
+	parse := capBytes(t, toolResultParseCap)
+	embedded := false
+	if trimmed := strings.TrimSpace(parse); depth < toolResultNestDepth && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
 		var v any
 		if json.Unmarshal([]byte(trimmed), &v) == nil {
 			c.value(v, depth+1)
 			c.shapeScan(blankMultilineJSONStrings(scan))
 			return
 		}
-		if strings.Contains(trimmed, "Secret") {
+		// Not one JSON value: values on their own lines, a value cut short,
+		// or a line that opens with a brace and isn't JSON. Scanned whole as
+		// cut-short JSON, as before, which also reads a value later on a line;
+		// and read line by line as well, as text that doesn't open with JSON
+		// is, so a bad line that throws the whole scan off hides nothing after
+		// it.
+		if strings.Contains(parse, "Secret") {
 			c.jsonSecretScan(trimmed)
+			embedded = true
 		}
+	} else if depth < toolResultNestDepth && strings.Contains(parse, "Secret") {
+		// The whole text read, not the shape scan's first part of it: a
+		// Secret printed after a long log is still read.
+		embedded = true
 	}
 	if strings.Contains(scan, "Secret") && yamlAnySecretKindPattern.MatchString(scan) {
 		c.yamlSecrets(scan)
 	}
 	c.shapeScan(scan)
+	// After the text's own shape scan: the values read here go through the
+	// shape rules too, and their reads must not use up the budget the text
+	// itself is scanned with.
+	if embedded {
+		c.embeddedJSON(parse, depth)
+	}
+}
+
+// toolResultEmbeddedStarts bounds how many lines embeddedJSON tries to
+// decode from; past it, the rest of the text is scanned once
+// (jsonSecretScan) instead. A stray quote in that rest ends at its line
+// (jsonSecretScan), so it can't hide what comes after it.
+const toolResultEmbeddedStarts = 256
+
+// embeddedJSON reads the JSON values in t that start on a line of their own
+// after other text (a warning line, a step's echo, a second command's output
+// before a kubectl -o json): each line that opens with { or [ is decoded
+// from there, a value and any that follow it on the same run, and a Secret
+// among them is read as one read whole would be. A line inside a value
+// already read is not tried again.
+//
+// A line that doesn't decode (cut short, or a brace that opens no JSON) is
+// scanned as cut-short JSON (jsonSecretScan) only up to the next line that
+// opens a value no deeper than the line it started on, and
+// the lines from there are tried again, so one bad line hides nothing after
+// it. A try that fails, at once or after values it read, ends its stretch:
+// the rest of it is scanned, not tried again. So each byte of t is decoded
+// at most once and scanned at most once, but for the retries below.
+//
+// A value whose nested value starts a line no deeper than its own opening
+// brace (after a key's colon, say) runs past its stretch: its decode ends
+// early, with the stretch. Then it is decoded again from where that decode
+// started, over the rest of t, and the decoder finds its end; the lines
+// inside it are then still tried from the stretch's end. A retry that fails
+// falls back to the stretch as above; the first that reads to the end of t
+// also scans from its start to the end, once. What the retries read past
+// their stretches is bounded by len(t) in all (retry), so the work stays
+// linear; past that, a value cut by its stretch is scanned as above: the
+// last retry may read to the end of t, so the retries read at most twice
+// len(t) past their stretches in all. It returns how many bytes the
+// retries' decoders took from t, and the scan to the end read, counted
+// apart from that bound (a test holds them to a multiple of len(t)).
+func (c *toolResultCollector) embeddedJSON(t string, depth int) (retried int) {
+	tries, retry, scannedToEnd := 0, len(t), false
+	for off := 0; off < len(t); {
+		nl := strings.IndexByte(t[off:], '\n')
+		lineEnd := len(t)
+		if nl >= 0 {
+			lineEnd = off + nl
+		}
+		start := off
+		for start < lineEnd && (t[start] == ' ' || t[start] == '\t') {
+			start++
+		}
+		if start == lineEnd || (t[start] != '{' && t[start] != '[') {
+			off = lineEnd + 1
+			continue
+		}
+		if tries == toolResultEmbeddedStarts {
+			if strings.Contains(t[start:], "Secret") {
+				c.jsonSecretScan(t[start:])
+			}
+			return retried
+		}
+		tries++
+		end := nextValueLineAt(t, lineEnd, start-off)
+		stretch := t[start:end]
+		dec := json.NewDecoder(strings.NewReader(stretch))
+		read, failed, short := 0, false, false
+		for {
+			var v any
+			if err := dec.Decode(&v); err != nil {
+				failed, short = true, errors.Is(err, io.ErrUnexpectedEOF)
+				break
+			}
+			read = int(dec.InputOffset())
+			c.value(v, depth+1)
+			rest := strings.TrimLeft(stretch[read:], " \t\r\n")
+			if rest == "" || (rest[0] != '{' && rest[0] != '[') {
+				break
+			}
+		}
+		if failed && short && end < len(t) && retry > 0 {
+			from := start + read
+			n, past, pulled, ok := c.decodePast(t[from:], end-from, depth)
+			retried += pulled
+			retry -= past
+			if ok {
+				// The lines inside the value are still tried on their own
+				// from the stretch's end, so a value nested where c.value
+				// doesn't read it as a Secret (under a key a later one
+				// overwrites, in an object that isn't one) is read; and what
+				// follows the value on its last line is scanned.
+				lineEnd := len(t)
+				if i := strings.IndexByte(t[from+n:], '\n'); i >= 0 {
+					lineEnd = from + n + i
+				}
+				if strings.Contains(t[from+n:lineEnd], "Secret") {
+					c.jsonSecretScan(t[from+n : lineEnd])
+				}
+				off = end
+				continue
+			}
+			if past == len(t)-end && !scannedToEnd {
+				// The retry read to the end of t, cut short: the value may
+				// run to the end of the output. What it read is scanned
+				// once, from the try's start, so a cut-short Secret's kind
+				// and data are read in one scan. Only the first such retry
+				// scans; the lines are still tried after it, as below, since
+				// what failed may be a broken line before a value of its own.
+				scannedToEnd = true
+				if strings.Contains(t[from:], "Secret") {
+					c.jsonSecretScan(t[from:])
+					retried += len(t) - from
+				}
+			}
+		}
+		if failed {
+			// The failed decode read the stretch from the last value read
+			// (or its start) up to its error; the rest of the stretch is
+			// scanned instead, once, and no line in it is tried again, so
+			// no byte is decoded twice.
+			if strings.Contains(stretch[read:], "Secret") {
+				c.jsonSecretScan(stretch[read:])
+			}
+			off = end
+			continue
+		}
+		// The values read end before other text on their last line: the
+		// rest of that line is scanned, as a value read whole after other
+		// text on its line would be.
+		next := start + read
+		lineEnd = len(t)
+		off = len(t)
+		if i := strings.IndexByte(t[next:], '\n'); i >= 0 {
+			lineEnd = next + i
+			off = lineEnd + 1
+		}
+		if strings.Contains(t[next:lineEnd], "Secret") {
+			c.jsonSecretScan(t[next:lineEnd])
+		}
+	}
+	return retried
+}
+
+// decodePast decodes one JSON value from the start of t, which a stretch of
+// cut bytes cut short, and reads it (c.value) when it decodes whole. It
+// returns the value's length, what the decode read past cut whether it
+// decoded or not, and how many bytes the decoder took from t.
+func (c *toolResultCollector) decodePast(t string, cut int, depth int) (n, past, pulled int, ok bool) {
+	src := &countingReader{r: strings.NewReader(t)}
+	dec := json.NewDecoder(src)
+	var v any
+	err := dec.Decode(&v)
+	read := len(t) // a value cut short at the end of t read all of it
+	var syntax *json.SyntaxError
+	switch {
+	case err == nil:
+		read = int(dec.InputOffset())
+	case errors.As(err, &syntax):
+		read = int(syntax.Offset)
+	}
+	past = max(read-cut, 0)
+	if err != nil {
+		return 0, past, src.n, false
+	}
+	c.value(v, depth+1)
+	return read, past, src.n, true
+}
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	r *strings.Reader
+	n int
+}
+
+func (cr *countingReader) Read(p []byte) (int, error) {
+	n, err := cr.r.Read(p)
+	cr.n += n
+	return n, err
+}
+
+// nextValueLineAt is where the first line after from starts that opens with
+// { or [ after at most indent spaces or tabs, or len(t): where a value
+// printed after the one at from, at its depth or shallower, would start. A
+// brace indented deeper is a nested value's, inside the one being read.
+func nextValueLineAt(t string, from, indent int) int {
+	for i := from; i < len(t); {
+		nl := strings.IndexByte(t[i:], '\n')
+		if nl < 0 {
+			return len(t)
+		}
+		i += nl + 1
+		j := i
+		for j < len(t) && j-i <= indent && (t[j] == ' ' || t[j] == '\t') {
+			j++
+		}
+		if j-i <= indent && j < len(t) && (t[j] == '{' || t[j] == '[') {
+			return i
+		}
+	}
+	return len(t)
 }
 
 // blankMultilineJSONStrings is JSON text t for the shape rules that pair
@@ -787,14 +1148,24 @@ func (c *toolResultCollector) jsonSecretScan(t string) {
 			i++
 		case '"':
 			end := i + 1
-			for end < len(t) && t[end] != '"' {
-				if t[end] == '\\' {
+			for end < len(t) && t[end] != '"' && t[end] != '\n' {
+				if t[end] == '\\' && end+1 < len(t) && t[end+1] != '\n' {
 					end++
 				}
 				end++
 			}
 			if end >= len(t) {
 				i = len(t) // a string cut short: nothing after it is read
+				break
+			}
+			if t[end] == '\n' {
+				// No JSON string holds a raw line break: this quote opens none
+				// (a stray quote on a line that isn't JSON). The scan goes on at
+				// the line's end, so the quote can't pair with the next line's
+				// and turn what follows inside out. If it stood where a value
+				// goes, that value is done: the next line's string is a key.
+				i = end
+				valueDone()
 				break
 			}
 			var str string

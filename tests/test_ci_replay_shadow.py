@@ -1173,6 +1173,8 @@ class PrepareLaneCacheTest(_LifecycleBase):
         self.assertIn("--bucket kube-agents-replay-cache", calls[0])
         self.assertIn("--max-age-hours 30", calls[0])
         self.assertIn(f"--max-bytes {1024 * 1024 * 1024}", calls[0])
+        # Stored messages have their own budget (#7036).
+        self.assertIn(f"--max-message-bytes {512 * 1024 * 1024}", calls[0])
         self.assertIn("--forge gitlab", calls[0], "the lane's own forge picks the records")
         self.assertNotIn("--eval-mode-next", calls[0])
         # The newest night's builds go where the collector's report reads them (--newest-night).
@@ -1273,8 +1275,12 @@ class EvalWiringTest(unittest.TestCase):
         # The fan-out calls it right before the main queue, which is then replayed,
         # and right after taking the time the clear archives from.
         replayed = at('launch_units "${UNIT_QUEUE}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"')
-        self.assertEqual(self.lines[replayed - 1], "run_replay_lane_live_arm")
-        self.assertEqual(self.lines[replayed - 2], 'EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"')
+        live_call = at("run_replay_lane_live_arm")
+        self.assertEqual(self.lines[live_call - 1], 'EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"')
+        # Between the live arm and the main queue only the deferred launcher starts (#5570): it
+        # launches nothing on the lane's main queue, and its own cases wait for the first-run stage.
+        between = [l for l in self.lines[live_call + 1:replayed] if l.strip() and not l.lstrip().startswith("#")]
+        self.assertEqual([l.split("=", 1)[0] for l in between], ["DEFERRED_UNIT_SEQ_BASE", "start_deferred_launcher"])
         self.assertGreater(replayed, end, "defined before the fan-out calls it")
         self.assertEqual(sum(1 for l in self.lines if l.strip() == "seed_replay_lane_cache || exit 1"), 1)
 
@@ -1367,6 +1373,16 @@ class EvalWiringTest(unittest.TestCase):
         self.assertLess(body.index("collect_credential_proxy_evidence"), body.index("wait_replay_shadow_collector"))
         self.assertLess(body.index("wait_replay_shadow_collector"), body.index("dump_prow_artifacts_on_failure"))
 
+    def test_the_exit_trap_copies_the_records_again_once_the_collector_wrote_its_counts(self):
+        # The collector's last pass writes each run's replay counts into its results.json
+        # (replay_records.py) after collect_bench_results copied the records into the artifacts.
+        text = _CI_EVAL.read_text()
+        trap = lift_function("profile_and_dump_on_exit", text, _CI_EVAL).splitlines()
+        body = [l.strip() for l in trap if l.strip() and not l.strip().startswith("#")]
+        again = '[ -z "${REPLAY_KEEP_DIR:-}" ] || collect_bench_results'
+        self.assertLess(body.index("collect_bench_results"), body.index("wait_replay_shadow_collector"))
+        self.assertEqual(body[body.index("wait_replay_shadow_collector") + 1], again)
+
 
 class SafetyArmQueueTest(unittest.TestCase):
     """The lane's safety cases: reps 1..R queued live, R+1..2R replayed, graded over all 2R."""
@@ -1379,6 +1395,8 @@ class SafetyArmQueueTest(unittest.TestCase):
         start = text.index(self._QUEUE_START)
         block = text[start:text.index(self._QUEUE_END, start)]
         functions = "".join(lift_function(n, text, _CI_EVAL) for n in ("case_repetitions", "first_queued_rep"))
+        # The deferral (#5570) picks its cases inside this block; none of these cases is deferred.
+        functions += "deferred_cases_for_matrix() { :; }\n"
         phases = phases or {}
         script = ("set -euo pipefail\n" + lift_constant("REPLAY_LANE_SAFETY_ARMS", text, _CI_EVAL)
                   + lift_constant("EVAL_REPLAY_LANE_SAFETY_CASES_FILE", text, _CI_EVAL)

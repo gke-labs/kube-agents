@@ -52,8 +52,9 @@ const (
 	// EnvProfileExecutor marks a pod the dispatcher spawned for an
 	// AgentProfile (the A2A profile resource, not a Hermes profile
 	// directory). Literal "true" is on. Such a pod has no A2A_SESSION: it
-	// publishes as its profile and names its consumers for its pod, which is
-	// what the callout's profile narrowing grants. The worker refuses an
+	// publishes as its profile and names its consumers for its pod and its
+	// task (TaskConsumerStem), which is what the callout's profile narrowing
+	// grants on a task connection. The worker refuses an
 	// empty A2A_SESSION under a bus token unless this says otherwise, so a
 	// session pod whose spawner dropped its session name still fails at
 	// startup rather than publishing as its profile.

@@ -31,7 +31,7 @@ their own copies:
 | `DEFAULT_MODEL_PROVIDER`                                                  | Model provider (`gemini`)                                                                                                                              |
 | `DEFAULT_MODEL_GEMINI` / `_OPENAI` / `_ANTHROPIC`                         | The model each provider serves by default; the chart's `_helpers.tpl` mirrors them                                                                     |
 | `DEFAULT_MODEL_MAX_TOKENS`                                                | Output tokens the gateway asks for on a request that names none (`0`: no `max_tokens`)                                                                 |
-| `DEFAULT_LITELLM_REDACTION_ENABLED` / `_IP_ACTION`                        | Gateway redaction (`false`) and what it does with IP literals (`pseudonym`)                                                                            |
+| `DEFAULT_LITELLM_REDACTION_ENABLED` / `_IP_ACTION`                        | Gateway redaction (empty: the chart default, on) and what it does with IP literals (empty: left alone, but pseudonymised under an explicit `true`)     |
 | `DEFAULT_LITELLM_BUDGET_USD` / `_PERIOD`                                  | The gateway's spend ceiling (`0`: none) and its window (`1d`); `install.env` only                                                                      |
 | `DEFAULT_GEMINI_API_KEY_SECRET_NAME`                                      | Secret Manager secret a Gemini key is read from when none is given (`gemini-api-key`)                                                                  |
 | `DEFAULT_NAMESPACE`                                                       | Kubernetes namespace of the release (`kubeagents-system`)                                                                                              |
@@ -547,8 +547,8 @@ delete too, so the warning says so per route: on `--plan` the plan that follows 
 apply is, and on an applying route, which goes ahead without a further prompt, the way to see first
 is to stop and run `upgrade.sh --plan`. The state is read once, and only on a denial. A
 selector's members are resolved in the
-plan and are not probed; the project's number read and its Logging service agent's mint are left
-to the apply. What the selectors do not have is a container's
+plan and are not probed; the project's number is read in the plan too, and its Logging service
+agent's mint is left to the apply. What the selectors do not have is a container's
 zero-touch onboarding: a service project attached, or a project added to the scope, after the last
 full upgrade reads `denied` in the reconcile's snapshot until the next one binds it. An exclude
 entry that names a Shared VPC service project by ID, or a monitored project by its project number,

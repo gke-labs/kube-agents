@@ -14,12 +14,16 @@
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.2",
-    "astro": "^7.4.13",
+    "astro": "^7.4.14",
     "sharp": "^0.35.6"
   },
   "overrides": {
     "postcss-nested": {
       "postcss-selector-parser": "^7.1.6"
-    }
+    },
+    "domutils": {
+      "dom-serializer": "^3.1.2"
+    },
+    "css-what": "^8.1.0"
   }
 }

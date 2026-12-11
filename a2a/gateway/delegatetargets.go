@@ -33,7 +33,7 @@ type profileLister interface {
 // delegation would allow, never offer one it would refuse for these people.
 // approximate reports that branch, where an unknown set may be the
 // superset's overflow rather than the pod's (the primer drops turns to fit),
-// so the caller sends no list rather than an empty one.
+// so the list's caller sends no list rather than an empty one.
 func delegateAuthors(rec *SessionRecord, r TaskRequester) (authors []TaskRequester, unknown, approximate bool) {
 	var out []TaskRequester
 	add := func(a TaskRequester) {
@@ -130,8 +130,9 @@ func (g *Gateway) delegateTargetsFor(role string, r TaskRequester, authors []Tas
 		if len(c.Tiers) > 0 && !slices.Contains(c.Tiers, string(tier)) {
 			continue
 		}
-		// A scriptsOnly profile (#5622) takes no delegation, which is a
-		// model turn: profileRouteRunning refuses it, so it isn't offered.
+		// A scriptsOnly profile (#5622) takes no model child, which
+		// profileRouteRunning refuses, and a session turn asks for no
+		// script child (delegateEntryCheck), so it isn't offered.
 		if c.ScriptsOnly {
 			continue
 		}
@@ -223,8 +224,16 @@ const probeTargetToken = "probe_target"
 // left to the delegation (profileRouteWith). The parent's chain and the
 // requester's lists are checked as they stand at submission; a steer during
 // the task is checked only when the delegation arrives.
+//
+// A script run's parent (TaskRef.TriggerScript), the one a script child may
+// come from (#8282), is told the gateway takes one (ScriptChildren), and each
+// target lists the scripts a script child to it would be accepted with
+// (offeredScripts). A scriptsOnly profile, which its prompt probe never
+// passes, is then listed for its scripts alone, marked ScriptsOnly. Every
+// other parent's list is as it was.
 func (g *Gateway) profileDelegateTargets(rec *SessionRecord, parent TaskRef) lib.DelegateTargets {
-	out := lib.DelegateTargets{Targets: []lib.DelegateTarget{}, WidthMax: g.advertisedWidth(), RoundsMax: g.advertisedRounds()}
+	scriptRun := parent.TriggerScript != ""
+	out := lib.DelegateTargets{Targets: []lib.DelegateTarget{}, WidthMax: g.advertisedWidth(), RoundsMax: g.advertisedRounds(), ScriptChildren: scriptRun}
 	if parent.Requester == nil || parent.Depth >= g.cfg.DelegationDepthMax {
 		return out
 	}
@@ -258,11 +267,17 @@ func (g *Gateway) profileDelegateTargets(rec *SessionRecord, parent TaskRef) lib
 		if len(params) == 0 {
 			params = nil
 		}
-		if _, no := g.delegateEntryCheck(rec, parent, true, lib.DelegateTask{Addressee: c.Name, Parameters: params}, scopeChecked); no != nil {
+		_, no := g.delegateEntryCheck(rec, parent, true, lib.DelegateTask{Addressee: c.Name, Parameters: params}, scopeChecked)
+		var scripts []string
+		if scriptRun {
+			scripts = g.offeredScripts(rec, parent, c, params, scopeChecked)
+		}
+		if no != nil && len(scripts) == 0 {
 			continue
 		}
-		next := lib.DelegateTarget{Name: c.Name, Description: lib.DelegateTargetDescription(c.Description), Parameters: offeredParameters(c)}
-		if !fits(lib.DelegateTargets{}, next) {
+		next := lib.DelegateTarget{Name: c.Name, Description: lib.DelegateTargetDescription(c.Description), Parameters: offeredParameters(c),
+			Scripts: scripts, ScriptsOnly: no != nil}
+		if !fits(lib.DelegateTargets{ScriptChildren: scriptRun}, next) {
 			continue
 		}
 		if len(out.Targets) == lib.DelegateTargetsMax || !fits(out, next) {
@@ -270,6 +285,28 @@ func (g *Gateway) profileDelegateTargets(rec *SessionRecord, parent TaskRef) lib
 			break
 		}
 		out.Targets = append(out.Targets, next)
+	}
+	return out
+}
+
+// offeredScripts is the scripts of c's card a script child from parent would
+// be accepted with: each one, in the card's order, that the delegation's own
+// check (delegateEntryCheck) passes on the probe entry params with that
+// script, skipping a name no part may carry or one already offered, and at
+// most lib.DelegateTargetScriptsMax.
+func (g *Gateway) offeredScripts(rec *SessionRecord, parent TaskRef, c lib.AgentCard, params map[string]string, scopeChecked bool) []string {
+	var out []string
+	for _, sc := range c.Scripts {
+		if len(out) == lib.DelegateTargetScriptsMax {
+			break
+		}
+		// A child script's shape (the lib validator's own test).
+		if !lib.ValidSubjectToken(sc) || slices.Contains(out, sc) {
+			continue
+		}
+		if _, no := g.delegateEntryCheck(rec, parent, true, lib.DelegateTask{Addressee: c.Name, Script: sc, Parameters: params}, scopeChecked); no == nil {
+			out = append(out, sc)
+		}
 	}
 	return out
 }

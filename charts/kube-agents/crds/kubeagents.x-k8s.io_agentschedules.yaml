@@ -26,7 +26,7 @@ spec:
           type: boolean
         - jsonPath: .status.nextScheduleTime
           name: Next
-          type: date
+          type: string
         - jsonPath: .status.lastOutcome
           name: Last
           type: string
@@ -124,9 +124,10 @@ spec:
                     default of 20) does; a turn that resumes the run (a later message, the
                     answer after a delegation) counts again from zero. The run's turns get
                     the lower of the two: a schedule can lower the profile's cap, not raise
-                    it, and a value above it leaves the profile's cap, which the worker
-                    logs. A task the run delegates to keeps its own profile's cap. A script
-                    run takes none: set it only with prompt.
+                    it, and a value above it leaves the profile's cap, which the Accepted
+                    condition notes and the worker logs. A task the run delegates to keeps
+                    its own profile's cap. A script run takes none: set it only with
+                    prompt.
                   format: int32
                   maximum: 1000
                   minimum: 1
@@ -224,6 +225,14 @@ spec:
                 AgentScheduleStatus is the schedule's run state. It is the run ledger: no
                 state lives in a pod.
               properties:
+                activeTaskDeadlineSeconds:
+                  description:
+                    ActiveTaskDeadlineSeconds is the deadline of the run
+                    in flight, in seconds after ActiveTaskStartedAt, as given when it
+                    was accepted.
+                  format: int64
+                  minimum: 1
+                  type: integer
                 activeTaskID:
                   description: ActiveTaskID is the run in flight, if any.
                   type: string
@@ -427,8 +436,9 @@ spec:
                           Reason is why the run's task ended, as the gateway names it: the
                           bare token of the executor's terminal reason, for example
                           deadline-exceeded, script-timeout or canceled-by-request, and never
-                          its detail. Empty when the run completed, when the task gave no token
-                          the gateway knows, and on a Lost run.
+                          its detail; or no-stored-report, a completed run whose schedule stores
+                          its report that stored none. Empty when the run succeeded, when the
+                          task gave no token the gateway knows, and on a Lost run.
                         pattern: ^[A-Za-z0-9._-]{1,64}$
                         type: string
                       slotTime:

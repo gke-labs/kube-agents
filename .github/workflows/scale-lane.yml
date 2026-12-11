@@ -7,11 +7,12 @@ name: Scale Lane
 # when a step could not run (the tools did not install, the cluster did not
 # come up, the seeder or a read errored).
 #
-# Two profiles. A pull request that touches the lane runs the `smoke` profile
-# (100 nodes, 3,000 pods, about ten minutes); the schedule runs `large-cluster`
-# (2,000 nodes, 60,000 pods, most of the 150-minute budget); a dispatch runs
-# the profile it names, `smoke` unless told otherwise. The `Resolve the
-# profile` step is the one place that mapping lives.
+# Two profiles run on their own. A pull request that touches the lane runs the
+# `smoke` profile (100 nodes, 3,000 pods, about ten minutes); the schedule runs
+# `large-cluster` (2,000 nodes, 60,000 pods, most of the 150-minute budget); a
+# dispatch runs the profile it names, `smoke` unless told otherwise, and is the
+# only way to run `smoke-heavy` (the smoke counts with padded pods). The
+# `Resolve the profile` step is the one place that mapping lives.
 #
 # A second job, `saturation`, sweeps the proxy's in-flight cap against a
 # number of concurrent callers (saturation.sh). It always seeds a cluster of
@@ -44,13 +45,13 @@ on:
       - "k8s-api-proxy/go.mod"
       - "k8s-api-proxy/go.sum"
       - ".github/workflows/scale-lane.yml"
-  #checkov:skip=CKV_GHA_7:One input, the profile, a choice between the two profile files; it reaches the steps through env, nothing is built from it and it is not interpolated into a shell
+  #checkov:skip=CKV_GHA_7:One input, the profile, a choice between the profile files; it reaches the steps through env, nothing is built from it and it is not interpolated into a shell
   workflow_dispatch:
     inputs:
       profile:
         description: The profile under tests/scale/kwok/profiles/ to seed and measure
         type: choice
-        options: [smoke, large-cluster]
+        options: [smoke, smoke-heavy, large-cluster]
         default: smoke
   schedule:
     # Off the hour, because GitHub queues on-the-hour crons behind everyone
@@ -246,7 +247,8 @@ jobs:
       PROFILE: smoke
       # saturation.sh reads this variable for where it writes, so the
       # artifact step uploads the directory the script wrote into. Gitignored;
-      # it holds the JSON, the table and one proxy log per cell.
+      # it holds the JSON, the table and one proxy log per cell, and the
+      # `-rows.jsonl` file when no record was built.
       SATURATION_OUT_DIR: tests/scale/kwok/results
 
     steps:
@@ -318,15 +320,24 @@ jobs:
             --summary-out "${RUNNER_TEMP}/seed.json"
 
       # Prints its table and appends it to the job summary itself.
+      # `exec`: believed, and not verified, that a cancelled or timed-out job
+      # signals only the step's shell and not its children; as that shell the
+      # script would get the signal and write the record and the table for
+      # the cells that finished. Without it, or if that is wrong, the rows
+      # file is still uploaded.
       - name: Sweep the proxy's in-flight cap
         env:
           SATURATION_SWEEP: ${{ steps.sweep.outputs.sweep }}
           SATURATION_MEMORY_LIMIT_MODE: ${{ steps.sweep.outputs.limit_mode }}
-        run: ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"
+        run: exec ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"
 
       # always(): a sweep that stopped half way still leaves the proxy logs
-      # of the cells it ran, which are what explains the stop. An artifact of
-      # its own, not the baseline's: the two jobs do not share a directory.
+      # of the cells it ran, which are what explains the stop, and their rows:
+      # in the record and the table when the script reached its exit trap (a
+      # signal, or a cell that could not be measured), else, for a run killed
+      # outright or a record that did not build, in the rows file it appends
+      # to after every cell. An artifact of its own, not the baseline's: the
+      # two jobs do not share a directory.
       - name: Upload the sweep
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

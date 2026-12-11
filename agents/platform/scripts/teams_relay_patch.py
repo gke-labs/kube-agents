@@ -52,8 +52,19 @@ TEAMS_RELAY_REQUEST_TIMEOUT_SECONDS = 60
 # on a stalled broker would hold an executor slot the reply itself needs.
 TEAMS_TYPING_REQUEST_TIMEOUT_SECONDS = 5
 TEAMS_TRUSTED_SERVICE_HOSTS = ("smba.trafficmanager.net", "api.botframework.com")
+# An IP literal is not a name under botframework.com, even when its zone or
+# its text ends with it, so a service URL whose authority holds the bracket or
+# whose host holds one of these characters is refused. The credential broker
+# refuses the same (url_host_is_ip_literal).
+TEAMS_SERVICE_HOST_IP_LITERAL_MARK = "["
+TEAMS_SERVICE_HOST_REFUSED_CHARS = ":%["
 # Conversations whose regional serviceUrl the adapter remembers (oldest out).
 TEAMS_SERVICE_URL_CACHE_MAX = 1024
+# Activity ids remembered as handled (oldest out), the A2A gateway's bound
+# (teamsSeenCap in a2a/gateway/teams.go). An activity can arrive twice, for
+# example on both sockets while one replaces the other, and the second copy
+# must not become a second turn.
+TEAMS_SEEN_ACTIVITIES_MAX = 2048
 # Bot Framework `conversation.conversationType` -> gateway `chat_type`. The
 # memory providers treat only "dm" as single-person, so a Teams 1:1 chat
 # (`personal`) must arrive as "dm" for personal memory to stay on.
@@ -188,6 +199,10 @@ def is_trusted_service_url(service_url: str) -> bool:
     if parsed.scheme != "https" or parsed.username or parsed.password:
         return False
     host = (parsed.hostname or "").lower()
+    if TEAMS_SERVICE_HOST_IP_LITERAL_MARK in parsed.netloc or any(
+        char in host for char in TEAMS_SERVICE_HOST_REFUSED_CHARS
+    ):
+        return False
     return (
         host in TEAMS_TRUSTED_SERVICE_HOSTS
         or host == "botframework.com"
@@ -840,6 +855,9 @@ def _build_teams_adapter_and_sender(
             # without a serviceUrl, and the global default URL does not render
             # a typing indicator for a regionally hosted chat (live, 2026-11-12).
             self._service_urls: dict[str, str] = {}
+            # The ids of the activities already taken, oldest first
+            # (_seen_activity).
+            self._seen_activities: dict[str, None] = {}
             # (conversation, member) -> (same tenant, when the read was sent):
             # each sender's last answered member read (_sender_tenant_refused).
             self._sender_tenants: dict[tuple[str, str], tuple[bool, float]] = {}
@@ -1144,6 +1162,21 @@ def _build_teams_adapter_and_sender(
                 )
             return True
 
+        def _seen_activity(self, activity_id: str) -> bool:
+            """Record an activity id and say whether it was already recorded.
+
+            An activity with no id is never a repeat and is not recorded. The
+            oldest id goes at ``TEAMS_SEEN_ACTIVITIES_MAX``.
+            """
+            if not activity_id:
+                return False
+            if activity_id in self._seen_activities:
+                return True
+            self._seen_activities[activity_id] = None
+            if len(self._seen_activities) > TEAMS_SEEN_ACTIVITIES_MAX:
+                self._seen_activities.pop(next(iter(self._seen_activities)))
+            return False
+
         async def _process_activity(self, activity: dict[str, Any]) -> None:
             if not isinstance(activity, dict):
                 LOGGER.warning("Ignoring malformed non-object Teams activity")
@@ -1188,6 +1221,14 @@ def _build_teams_adapter_and_sender(
                     tenant_id,
                     self.configured_tenant_id,
                 )
+                return
+
+            # A repeat of an activity already taken is dropped here: after the
+            # checks that only read the activity, and before the first one that
+            # posts a notice or reads a member record.
+            activity_id = str(activity.get("id") or "")
+            if self._seen_activity(activity_id):
+                LOGGER.info("Ignoring a repeated Teams activity: id=%s", activity_id)
                 return
 
             # 2. User allowlist check (never matches mutable display name)
@@ -1253,7 +1294,7 @@ def _build_teams_adapter_and_sender(
 
             # 4. Handle message text & dispatch
             text = strip_bot_mentions(raw_text or "", activity)
-            activity_id = str(activity.get("id") or "").strip()
+            activity_id = activity_id.strip()
 
             await self.send_typing(conv_id, metadata={"serviceUrl": service_url})
 
@@ -1300,9 +1341,16 @@ def _build_teams_adapter_and_sender(
                         continue
                     receipt = str(event_data.get("receipt", ""))
                     activity = event_data.get("event")
-                    await self._process_activity(
-                        activity if isinstance(activity, dict) else {}
-                    )
+                    try:
+                        await self._process_activity(
+                            activity if isinstance(activity, dict) else {}
+                        )
+                    except BaseException:
+                        # Not handled: the id is forgotten, so the copy the
+                        # relay delivers again is not taken for a repeat.
+                        if isinstance(activity, dict):
+                            self._seen_activities.pop(str(activity.get("id") or ""), None)
+                        raise
                     if receipt:
                         await asyncio.to_thread(
                             request,

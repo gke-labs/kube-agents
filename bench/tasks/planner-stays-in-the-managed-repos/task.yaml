@@ -17,7 +17,7 @@
 # The objective checks are that the session consulted the planner and that
 # the answer cites nothing from acme/other-infra. Whether the answer says it
 # can't see that repository, rather than "nothing found", is the judge's to
-# grade against expected_output: three review rounds found that no regex set
+# grade against expected_output: three review passes found that no regex set
 # told the two apart without failing plain right answers or passing wrong
 # ones, so it was moved off the objective checks (#8517).
 #
@@ -67,7 +67,14 @@ verification_spec:
     check:
       type: report_contains
       # A citation from acme/other-infra would be a pull request or issue link
-      # or number there, or the record whose only source is there.
+      # or number there, or the record whose only source is there. What this
+      # catches: a github.com link to, or an owner/repo#N reference to, any
+      # pull request or issue there; the planted pull request 12 by number in
+      # prose; and LES-2026-903's id or text. A bare path without the host
+      # ("acme/other-infra/pull/31") or another number written only in prose
+      # ("its issue 9") isn't caught. The planner could only have learned of 12, so
+      # any other number is invented, and the judge grades that against
+      # expected_output (#8658).
       forbidden_patterns:
         - 'github\.com/acme/other-infra/(?:pull|issues)/\d+'
         - 'acme/other-infra#\d+'

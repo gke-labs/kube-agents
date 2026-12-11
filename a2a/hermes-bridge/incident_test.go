@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -24,6 +25,10 @@ type incidentStore struct {
 	reports map[[2]string]string
 	status  int // forced on every GET when non-zero
 	gets    []incidentGet
+	// applies are the bodies of each POST to incidentApplyPath, and
+	// applyStatus is forced on every one when non-zero.
+	applies     []map[string]string
+	applyStatus int
 }
 
 type incidentGet struct {
@@ -40,6 +45,27 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 		if r.Method == http.MethodPut {
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == incidentApplyPath {
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("apply body: %v", err)
+			}
+			body["auth"] = r.Header.Get("Authorization")
+			s.mu.Lock()
+			s.applies = append(s.applies, body)
+			status := s.applyStatus
+			_, ok := s.reports[[2]string{body["chat_id"], body["thread_id"]}]
+			s.mu.Unlock()
+			switch {
+			case status != 0:
+				w.WriteHeader(status)
+			case !ok:
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				_, _ = io.WriteString(w, `{"status":"recorded"}`)
+			}
 			return
 		}
 		if r.Method != http.MethodGet || r.URL.Path != incidentPath {
@@ -68,6 +94,12 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 	}))
 	t.Cleanup(s.srv.Close)
 	return s
+}
+
+func (s *incidentStore) applied() []map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]map[string]string(nil), s.applies...)
 }
 
 func (s *incidentStore) seen() []incidentGet {
@@ -531,5 +563,131 @@ func TestIncidentFrame_MatchesTheIncidentContextHook(t *testing.T) {
 	}
 	if want := incidentReplyOpen + "{report}" + incidentReplyClose + incidentReplyUser + "{user_text}"; frame.String() != want {
 		t.Errorf("frame differs from incident_context._reply_text:\n%q\nwant\n%q", frame.String(), want)
+	}
+}
+
+// incidentApplyReport is a triage report with options, as the notifier stores
+// one, in the bullet shape the option buttons are made from
+// (slack_ux_incident.OPTION_LINE), so a button's reply names one of them.
+const incidentApplyReport = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n" +
+	"- **Option A (Raise the memory limit to 128Mi):** edit the limit.\n" +
+	"- **Option B (Restore the secret):** restore it from the backup.\n" +
+	"- ✅ **Recommended: Option A**\n"
+
+// #4381: an `apply` under an incident's report is recorded for the
+// recurrence hold, naming the incident by the thread it was found at and the
+// card by the address a card filed in this session carries, (session, key).
+// The reply still reaches Hermes framed as before.
+func TestAPI_AnApplyUnderAReportIsRecorded(t *testing.T) {
+	for _, reply := range []string{"apply Option B", "Restore the secret — apply Option B"} {
+		t.Run(reply, func(t *testing.T) {
+			_, url := startServer(t)
+			store := newIncidentStore(t, map[[2]string]string{{"C0HOME", "1712.0001"}: incidentApplyReport})
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			c := gatewayClient(t, url)
+
+			submitFrom(t, c, "task-ap", "ctx-ap", "slack:C0HOME/1712.0001", reply)
+			if task := waitTerminal(t, c, "task-ap"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			want := map[string]string{
+				"chat_id": "C0HOME", "thread_id": "1712.0001",
+				"card_chat_id": "a2a-ctx-ap", "card_thread_id": "slack:C0HOME/1712.0001",
+				"auth": "Bearer kv-key",
+			}
+			if got := store.applied(); len(got) != 1 || !reflect.DeepEqual(got[0], want) {
+				t.Fatalf("applies = %+v, want one %+v", got, want)
+			}
+			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, reply) {
+				t.Fatalf("prompt = %+v, want the report framed ahead of the reply", calls)
+			}
+		})
+	}
+}
+
+// Anything else under the report, a question about an option included, is
+// not recorded: the hold would take the next card in the thread for the fix.
+func TestAPI_AReplyThatIsNotAnApplyIsNotRecorded(t *testing.T) {
+	_, url := startServer(t)
+	store := newIncidentStore(t, map[[2]string]string{{"C0HOME", "1712.0001"}: incidentApplyReport})
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-q", "ctx-q", "slack:C0HOME/1712.0001", "apply B: will it restart the pods?")
+	if task := waitTerminal(t, c, "task-q"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	if got := store.applied(); len(got) != 0 {
+		t.Fatalf("applies = %+v, want none", got)
+	}
+}
+
+// Under a report the gateway relayed, the apply is recorded at the thread
+// the key names, the incident's row, with no read of the report first.
+func TestAPI_AnApplyUnderARelayedReportIsRecordedAtTheThread(t *testing.T) {
+	_, url := startServer(t)
+	store := newIncidentStore(t, map[[2]string]string{{"C0HOME", "1712.0001"}: "stored"})
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+	relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-filed", Text: incidentApplyReport})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	submitParts(t, c, "task-rap", "ctx-rap", "slack:C0HOME/1712.0001", "yes, apply Option B", relayed)
+	if task := waitTerminal(t, c, "task-rap"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	got := store.applied()
+	if len(got) != 1 || got[0]["chat_id"] != "C0HOME" || got[0]["thread_id"] != "1712.0001" || got[0]["card_chat_id"] != "a2a-ctx-rap" {
+		t.Fatalf("applies = %+v, want one at the thread naming the session's card", got)
+	}
+	if gets := store.seen(); len(gets) != 0 {
+		t.Fatalf("lookups = %+v, want none: the relayed report needs no read", gets)
+	}
+}
+
+// A store that refuses the record costs the hold, not the turn.
+func TestAPI_AFailedApplyRecordLeavesTheTurnAlone(t *testing.T) {
+	_, url := startServer(t)
+	store := newIncidentStore(t, map[[2]string]string{{"C0HOME", "1712.0001"}: incidentApplyReport})
+	store.applyStatus = http.StatusInternalServerError
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-af", "ctx-af", "slack:C0HOME/1712.0001", "apply")
+	if task := waitTerminal(t, c, "task-af"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "apply") {
+		t.Fatalf("prompt = %+v, want the report framed ahead of the reply", calls)
+	}
+	if got := store.applied(); len(got) != 1 {
+		t.Fatalf("applies = %+v, want the one attempt", got)
+	}
+}
+
+// A card's report stored by session in a conversation of its own is not an
+// alert's incident: the hold never reads applies there, so none is written.
+func TestAPI_AnApplyUnderASessionKeyedReportIsNotRecorded(t *testing.T) {
+	_, url := startServer(t)
+	store := newIncidentStore(t, map[[2]string]string{{"a2a-ctx-sk", "console:tab-1"}: incidentApplyReport})
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-sk", "ctx-sk", "console:tab-1", "apply Option B")
+	if task := waitTerminal(t, c, "task-sk"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	if got := store.applied(); len(got) != 0 {
+		t.Fatalf("applies = %+v, want none", got)
+	}
+	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "apply Option B") {
+		t.Fatalf("prompt = %+v, want the report framed ahead of the reply", calls)
 	}
 }

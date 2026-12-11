@@ -706,6 +706,33 @@ class RecordModeTest(CollectorTestCase):
         self.collector.collect_pass(final=True)
         self.assertEqual(self.publishes, [(0.0, False), (301.0, False), (302.0, True)])
 
+    def test_the_last_pass_writes_the_record_counts_once_after_its_publish(self):
+        order = []
+        self.collector.record_counts = lambda complete: order.append(("counts", complete)) or {}
+        self.collector.publisher = mock.Mock(publish=lambda final=False: order.append(("publish", final)))
+        self.collector.collect_pass()
+        self.collector.deadline = 1000.0
+        self.collector.collect_pass(final=True)
+        C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
+        self.assertEqual(order[:3], [("publish", False), ("publish", True), ("counts", True)])
+        self.assertEqual(order.count(("counts", True)), 1)
+
+    def test_only_record_and_replay_mode_with_the_verdicts_write_record_counts(self):
+        base = ["--namespace", NAMESPACE, "--selector", SELECTOR, "--container", CONTAINER, "--bucket", BUCKET,
+                "--build", "1790000000000000000"]
+        shadow = C.parse_args([*base, "--kind", "presubmit", "--verdicts-dir", self.root])
+        replay_without = C.parse_args([*base, "--kind", "replay-lane", "--mode", "replay", "--keep-dir", self.root,
+                                       "--seed-dir", self.root])
+        self.assertIsNone(C.make_record_counts(shadow))
+        self.assertIsNone(C.make_record_counts(replay_without))
+        record = C.parse_args([*base, "--kind", "nightly", "--mode", "record", "--keep-dir", self.keep,
+                               "--publish-bucket", BUCKET, "--verdicts-dir", self.root])
+        with mock.patch("replay_records.annotate", return_value={}) as annotate:
+            C.make_record_counts(record)(False)
+        self.assertEqual(annotate.call_args.args[:2], (self.keep, self.root))
+        self.assertEqual(annotate.call_args.args[2], [os.getcwd(), self.root])
+        self.assertEqual(annotate.call_args.kwargs["absent_reason"], "collection_incomplete")
+
     def test_an_ordinary_publish_runs_beside_collection_and_the_last_waits_for_it(self):
         import threading
         release, started, finished, order = threading.Event(), threading.Event(), threading.Event(), []
@@ -1008,6 +1035,59 @@ class ReplayModeTest(CollectorTestCase):
         self.collector.lane_report = lambda out_dir: calls.append(out_dir) or ""
         C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
         self.assertEqual(len(calls), 1)
+
+    def record_counts(self, calls):
+        def counts(complete):
+            kept = os.path.join(self.collector.keep_dir, C.KEEP_PODS_DIR, "proxy-a", "logs")
+            calls.append((complete, sorted(os.listdir(kept)) if os.path.isdir(kept) else [],
+                          self.key("logs/p-1-000001.jsonl") in self.cluster.objects()))
+            return {"runs": 1}
+        return counts
+
+    def test_the_last_pass_writes_the_record_counts_once_after_copying_and_before_uploading(self):
+        self.put("logs/p-1-000001.jsonl", b"last\n")
+        calls = []
+        self.collector.lane_report = lambda out_dir: ""
+        self.collector.record_counts = self.record_counts(calls)
+        C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
+        self.assertEqual(calls, [(True, ["p-1-000001.jsonl"], False)])
+        self.assertIn('"event": "record_counts"', self.out.getvalue())
+
+    def test_a_last_pass_that_could_not_list_the_pods_writes_the_counts_absent(self):
+        calls = []
+        self.collector.lane_report = lambda out_dir: ""
+        self.collector.record_counts = self.record_counts(calls)
+        self.cluster.list_pods_fail = True
+        C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
+        self.assertEqual([complete for complete, _, _ in calls], [False])
+
+    def test_a_last_pass_cut_by_its_byte_budget_writes_the_counts_absent(self):
+        self.put("logs/p-1-000001.jsonl", b"first\n")
+        self.put("logs/p-1-000002.jsonl", b"second\n")
+        calls = []
+        self.collector.lane_report = lambda out_dir: ""
+        self.collector.record_counts = self.record_counts(calls)
+        with mock.patch.object(C, "BATCH_MAX_BYTES", 1), mock.patch.object(C, "PASS_MAX_BYTES", 1):
+            C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
+        self.assertEqual([complete for complete, _, _ in calls], [False])
+
+    def test_an_earlier_pass_that_failed_to_keep_a_line_writes_the_counts_absent(self):
+        # The line was uploaded and emptied in the pod all the same, so the last pass can't recover it.
+        self.put("logs/p-1-000001.jsonl", b"first\n")
+        with mock.patch.object(C, "_copy_atomically", side_effect=OSError("disk full")):
+            self.collector.collect_pass()
+        self.assertEqual(self.size("logs/p-1-000001.jsonl"), 0, "uploaded and emptied")
+        calls = []
+        self.collector.lane_report = lambda out_dir: ""
+        self.collector.record_counts = self.record_counts(calls)
+        C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
+        self.assertEqual([complete for complete, _, _ in calls], [False])
+
+    def test_an_earlier_pass_writes_no_record_counts(self):
+        calls = []
+        self.collector.record_counts = self.record_counts(calls)
+        self.collector.collect_pass()
+        self.assertEqual(calls, [])
 
 
 class ProcessTest(unittest.TestCase):

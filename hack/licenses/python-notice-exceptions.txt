@@ -1,0 +1,39 @@
+# Python distributions an image installs that carry no license text in their
+# own metadata, and the text the image ships for each instead. Read by
+# hack/licenses/python_notices.py, which fails an image build on a distribution
+# with no license text and no line here.
+#
+#   <distribution>==<version> <path of its license text>
+#
+# A path is relative to this file, or absolute for a file of the image. Each
+# text under texts/ is the LICENSE file at the release tag of the project's
+# repository, named above its line with the SHA-256 it had when it was copied.
+#
+# A line holds for one version. The build also fails on a line whose version is
+# not the installed one, on a line for a distribution that carries its own text
+# again, and, in the image that passes --strict (the agent image), on a line for
+# a distribution that is not installed. To move a line to a new version, check
+# the text at the new release tag, replace the file and the SHA-256 in the
+# comment if it changed, and then change the version.
+
+# https://github.com/Snazzah/davey/blob/v0.1.4/LICENSE (MIT)
+# sha256 90760006b6e6c76a67476de39bee25e42e584679eac5d608765355d5d54e8afa
+davey==0.1.4 texts/davey/LICENSE
+
+# https://github.com/firecrawl/anydoc/blob/v0.2.4/LICENSE (MIT), the same file
+# as LICENSE in the 0.2.4 source distribution on PyPI
+# sha256 03a9e7657aac6536fb6458bd220347c4e7f85bd0a51d8d9e8528530b7a682ade
+firecrawl-anydoc==0.2.4 texts/firecrawl-anydoc/LICENSE
+
+# https://github.com/vectorize-io/hindsight/blob/v0.6.1/LICENSE (MIT)
+# sha256 01fde0bedf83bdc185065d7af524a61690efe576a67f922eaff3a1280c17b63a
+hindsight-client==0.6.1 texts/hindsight-client/LICENSE
+
+# https://github.com/deedy5/primp/blob/v2.0.1/LICENSE (MIT), the same file as
+# crates/primp/LICENSE in the 2.0.1 source distribution on PyPI
+# sha256 64f0fdb426abd21f75b48e2ff93b9976b8c374bab3538af33d3c6d3f7c7efae7
+primp==2.0.1 texts/primp/LICENSE
+
+# https://gitlab.matrix.org/matrix-org/olm/-/blob/3.2.16/LICENSE (Apache-2.0)
+# sha256 0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594
+python-olm==3.2.16 texts/python-olm/LICENSE

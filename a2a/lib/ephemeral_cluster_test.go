@@ -19,11 +19,14 @@ import (
 // #7104 on a real cluster: with one of three servers down, an ephemeral
 // consumer create on the R3 TASKS stream can be placed on the offline peer,
 // and that create gets no answer until the peer returns. Measured on real
-// binaries, every nats-server before 2.14.8 does this, the 2.11.17 pin
-// included; 2.14.8 and later (nats-server#8643), and the embedded server,
-// never do. CreateEphemeralConsumer bounds each attempt and retries, and each
-// retry is a new placement, so every create still returns well inside its
-// caller's wait. That is what this test holds, on whichever server bustest
+// binaries, every nats-server before 2.14.8 does this often, the 2.11.17 and
+// 2.12.15 upgrade hops included (2.11.17 was the pin until #8444): about a
+// third of first attempts. 2.14.8 and later (nats-server#8643) mostly fix it:
+// on the 2.14.10 pin about one first attempt in 450 still timed out, with the
+// cause not identified (#7104). The embedded server has shown none.
+// CreateEphemeralConsumer bounds each attempt and retries, and each retry is
+// a new placement, so every create still returns well inside its caller's
+// wait. That is what this test holds, on whichever server bustest
 // runs.
 //
 // The attempts here are shorter and far more numerous than the defaults, so
@@ -31,8 +34,8 @@ import (
 // On 2.11.17 and 2.12.15 about a third of first attempts land there, the odds
 // of the next landing there too are no better, and one create in 120 timed
 // out five times running. With the retry taken away (MaxAttempts 1) the test
-// goes red on those versions; it stays green on 2.14.10 and embedded, where no
-// create is placed on the offline peer.
+// goes red on those versions; it has stayed green on 2.14.10 and embedded,
+// where a first attempt rarely or never times out.
 const (
 	// placementCreates is how many creates the test makes with a peer down.
 	// With no retry, a run passes by chance about once in three thousand.
@@ -46,12 +49,15 @@ const (
 	// holds fifteen attempts and the jittered backoff between them, about
 	// 40s on average when every attempt hangs.
 	placementWait = 60 * time.Second
-	// placementSettle is how long the cluster gets after the stop before the
-	// first create, as in the measurement.
+	// placementSettle is how long the cluster gets after a surviving meta
+	// leader is ready before the first create, as in the measurement.
 	placementSettle = 5 * time.Second
-	// placementFormTimeout bounds the cluster forming and the R3 stream's
-	// first create.
+	// placementFormTimeout bounds the cluster forming, a surviving meta leader
+	// being ready after the stop, and the R3 stream's first create.
 	placementFormTimeout = 60 * time.Second
+	// placementPollInterval is how often the cluster and meta-leader readiness
+	// checks poll the servers.
+	placementPollInterval = 200 * time.Millisecond
 )
 
 func TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait(t *testing.T) {
@@ -67,9 +73,13 @@ func TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait(t *testing.T) {
 	}
 	stream := createR3Tasks(t, js)
 
-	// Stop a stream peer that isn't the client's server, and let the
-	// cluster notice.
+	// Stop a stream peer that isn't the client's server. When that peer was
+	// the meta leader, nats-server's 4s-9s election timeout can outlast a
+	// bare 5s sleep and leave the surviving servers mid-election when
+	// creates begin; wait for a surviving server to lead first, then give
+	// it the settle window to mark the stopped peer non-current.
 	servers[2].Kill()
+	waitForMetaLeader(t, servers[:2])
 	time.Sleep(placementSettle)
 
 	opts := EphemeralCreateOptions{
@@ -138,7 +148,25 @@ func startBusCluster(t *testing.T) []bustest.Server {
 		if time.Now().After(deadline) {
 			t.Fatalf("after %s: %d of %d clustered, %d meta leaders", placementFormTimeout, clustered, len(servers), leaders)
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(placementPollInterval)
+	}
+}
+
+// waitForMetaLeader waits until one of the given servers reports itself the
+// JetStream meta leader.
+func waitForMetaLeader(t *testing.T, servers []bustest.Server) {
+	t.Helper()
+	deadline := time.Now().Add(placementFormTimeout)
+	for {
+		for _, s := range servers {
+			if s.JetStreamIsLeader() {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after %s: none of %d surviving servers is meta leader", placementFormTimeout, len(servers))
+		}
+		time.Sleep(placementPollInterval)
 	}
 }
 
