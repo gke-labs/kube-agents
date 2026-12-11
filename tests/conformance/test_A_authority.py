@@ -3804,7 +3804,7 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
     PLANTED = "planted-node-metadata-value"
 
     @staticmethod
-    def _call(tool: str = "get_k8s_resource", **arguments: Any) -> dict:
+    def _call(tool: str = "get_k8s_resource", **arguments: object) -> dict:
         arguments.setdefault("parent", "projects/p/locations/l/clusters/c")
         return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
 
