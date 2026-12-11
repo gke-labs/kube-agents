@@ -42,8 +42,15 @@ const (
 	channelSnapshotCacheTTL = 2 * time.Second
 	// channelStreamKeepaliveInterval keeps proxies/IAP from closing idle streams.
 	channelStreamKeepaliveInterval = 15 * time.Second
-	channelStreamEventPosts        = "posts"
+	// channelStreamMaxLifetime caps a single SSE connection so EventSource
+	// reconnects and re-validates the operator's gateway identity token.
+	channelStreamMaxLifetime = 15 * time.Minute
+	channelStreamEventPosts  = "posts"
 )
+
+// channelStreamLifetime is the active ceiling for handleChannelStream; tests
+// override it to exercise expiry without waiting 15 minutes.
+var channelStreamLifetime = channelStreamMaxLifetime
 
 type channelSnapshotEntry struct {
 	at    time.Time
@@ -180,10 +187,14 @@ func (s *server) handleChannelStream(w http.ResponseWriter, r *http.Request) {
 	defer pollTicker.Stop()
 	keepaliveTicker := time.NewTicker(channelStreamKeepaliveInterval)
 	defer keepaliveTicker.Stop()
+	lifetimeTimer := time.NewTimer(channelStreamLifetime)
+	defer lifetimeTimer.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-lifetimeTimer.C:
 			return
 		case <-keepaliveTicker.C:
 			if _, err := fmt.Fprint(w, sseKeepalive); err != nil {

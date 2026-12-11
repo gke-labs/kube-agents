@@ -193,3 +193,39 @@ func TestChannelStreamEmitsPostsEventAndRejectsUnknown(t *testing.T) {
 		t.Fatalf("expected initial empty posts SSE frame, got:\n%s", recEmpty.Body.String())
 	}
 }
+
+func TestHandleChannelStreamClosesAtMaxLifetime(t *testing.T) {
+	orig := channelStreamLifetime
+	channelStreamLifetime = 50 * time.Millisecond
+	t.Cleanup(func() { channelStreamLifetime = orig })
+
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer gw.Close()
+
+	s := newServer(config{HermesURL: gw.URL})
+	h := s.routes()
+	req := httptest.NewRequest(http.MethodGet, "/api/channels/alerts/stream", nil)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleChannelStream did not close when channelStreamLifetime elapsed")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stream status %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "event: posts\n") {
+		t.Fatalf("expected initial posts frame before lifetime close, got:\n%s", rec.Body.String())
+	}
+}
