@@ -629,8 +629,35 @@ MOCK_DEPENDENCY_LICENSE_FILES = {
     "PATENTS": "mock PATENTS\n",
     "AUTHORS": "mock AUTHORS\n",
     "COPYING.LESSER": "mock COPYING.LESSER\n",
+    "UNLICENSE": "mock UNLICENSE\n",
+    "LICENCE": "mock LICENCE\n",
+    "COPYRIGHT": "mock COPYRIGHT\n",
+    # A name with an extension that only starts like one of code or data.
+    "LICENSE.special": "mock LICENSE.special\n",
 }
-MOCK_DEPENDENCY_OTHER_FILES = ("README.md", "license.go", "copyright_test.go", "licenses.json")
+# The extensions of code or data, as hack/licenses/notices.sh lists them.
+MOCK_NOT_TEXT_EXTENSIONS = ("go", "s", "c", "h", "js", "cjs", "mjs", "ts", "json", "html", "htm", "css", "xml", "yml", "yaml")
+MOCK_DEPENDENCY_OTHER_FILES = (
+    "README.md",
+    "CONTRIBUTORS",
+    "MIT-LICENSE",
+    "copyright_test.go",
+    "license.YML",
+    "NOTICE.html",
+    *(f"license.{extension}" for extension in MOCK_NOT_TEXT_EXTENSIONS),
+)
+# A module nested in MOCK_DEPENDENCY_MODULE, with its own source directory,
+# LICENSE text and PATENTS. The mock module still has a package below the
+# nested module's path, as a module does that had the directory before it
+# became a module.
+MOCK_NESTED_MODULE = f"{MOCK_DEPENDENCY_MODULE}/nested"
+MOCK_NESTED_SOURCE = "mock-nested-module"
+MOCK_NESTED_LICENSE_TEXT = "license of the nested module\n"
+MOCK_NESTED_PATENTS_TEXT = "PATENTS of the nested module\n"
+# The packages `go list` names: of the mock module (the last has the name of
+# one of its license files in its path), then of the nested module.
+MOCK_DEPENDENCY_PACKAGES = ("internal/pkg", "nested/old", "AUTHORS/pkg")
+MOCK_NESTED_PACKAGES = ("pkg",)
 # Read by the mock go-licenses: the directories under --save_path, separated
 # by spaces, that `save` writes the LICENSE to (default: MOCK_DEPENDENCY_MODULE),
 # as go-licenses names a library for the packages it has, not for its module.
@@ -638,6 +665,8 @@ MOCK_LIBRARY_ENV = "MOCK_GO_LICENSES_LIBRARY"
 # Read by the mock go: the text of the LICENSE in the module's source
 # (default: the text the mock go-licenses saves).
 MOCK_SOURCE_LICENSE_ENV = "MOCK_GO_MODULE_LICENSE"
+# Read by the mock go: the lines `go list` prints in place of its own.
+MOCK_GO_LIST_ENV = "MOCK_GO_LIST"
 
 
 def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_matching=None, fail_license_matching=None):
@@ -655,11 +684,13 @@ def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_m
     exists), and fail_license_matching, a pattern matched like
     fail_build_matching, makes the calls it matches report a license that is
     not allowed. `go env GOROOT` prints a directory holding a LICENSE and a
-    PATENTS file. `go list` prints MOCK_DEPENDENCY_MODULE and the directory of
-    its source, as notices.sh asks for them, and a blank line as a package of
-    the standard library gives; the source holds the LICENSE that `save`
+    PATENTS file. `go list` prints, as notices.sh asks for them, the import
+    path, the directory and the module directory of MOCK_DEPENDENCY_PACKAGES
+    and MOCK_NESTED_PACKAGES, and a blank line as a package of the standard
+    library gives; the mock module's source holds the LICENSE that `save`
     writes for the platform, MOCK_DEPENDENCY_LICENSE_FILES and
-    MOCK_DEPENDENCY_OTHER_FILES.
+    MOCK_DEPENDENCY_OTHER_FILES, and `save` writes the nested module's LICENSE
+    for the library MOCK_NESTED_MODULE.
     """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
@@ -676,6 +707,13 @@ def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_m
         (module_source / name).write_text(text)
     for name in MOCK_DEPENDENCY_OTHER_FILES:
         (module_source / name).write_text("not a license file\n")
+    nested_source = bin_path / MOCK_NESTED_SOURCE
+    nested_source.mkdir(exist_ok=True)
+    (nested_source / "LICENSE").write_text(MOCK_NESTED_LICENSE_TEXT)
+    (nested_source / "PATENTS").write_text(MOCK_NESTED_PATENTS_TEXT)
+    listed = [(f"{MOCK_DEPENDENCY_MODULE}/{package}", module_source / package, module_source) for package in MOCK_DEPENDENCY_PACKAGES]
+    listed += [(f"{MOCK_NESTED_MODULE}/{package}", nested_source / package, nested_source) for package in MOCK_NESTED_PACKAGES]
+    list_lines = "\n".join(f"  printf '%s\\t%s\\t%s\\n' \"{path}\" \"{directory}\" \"{module}\"" for path, directory, module in listed)
     build_exit = "exit 1" if fail_build else ""
     matching_exit = f'case "$GOOS/$GOARCH $*" in {fail_build_matching}) exit 1 ;; esac' if fail_build_matching else ""
     license_exit = (
@@ -698,7 +736,11 @@ done
 if [ -e "$save_path" ]; then echo "mock go-licenses: $save_path already exists" >&2; exit 1; fi
 for library in ${{{MOCK_LIBRARY_ENV}:-{MOCK_DEPENDENCY_MODULE}}}; do
   mkdir -p "$save_path/$library"
-  printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "$save_path/$library/LICENSE"
+  if [ "$library" = "{MOCK_NESTED_MODULE}" ]; then
+    cp "{nested_source}/LICENSE" "$save_path/$library/LICENSE"
+  else
+    printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "$save_path/$library/LICENSE"
+  fi
 done
 """
     )
@@ -716,7 +758,11 @@ if [ "$1" = "list" ]; then
     printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "{module_source}/LICENSE"
   fi
   echo
-  printf '%s\\t%s\\n' "{MOCK_DEPENDENCY_MODULE}" "{module_source}"
+  if [ -n "${{{MOCK_GO_LIST_ENV}:-}}" ]; then
+    printf '%s\\n' "${MOCK_GO_LIST_ENV}"
+    exit 0
+  fi
+{list_lines}
   exit 0
 fi
 # `go -C <dir> build`, as go-licenses is built from its own module.

@@ -39,17 +39,30 @@ REPO_URL=https://github.com/gke-labs/kube-agents
 # The docs page that lists each image's operating system packages and their source.
 SOURCE_PAGE=https://gke-labs.github.io/kube-agents/reference/third-party-software/
 GO_LICENSES_PKG=github.com/google/go-licenses/v2
-# One line for each package of the build that is in a module: the module's
-# path and the directory of its source.
-GO_LIST_MODULE_FORMAT='{{with .Module}}{{.Path}}{{"\t"}}{{.Dir}}{{end}}'
+# One line for each package of the build that is in a module: its import path,
+# its directory, and the directory of its module's source.
+GO_LIST_PACKAGE_FORMAT='{{with .Module}}{{$.ImportPath}}{{"\t"}}{{$.Dir}}{{"\t"}}{{.Dir}}{{end}}'
 # The names, in any case, of the files saved from the directory of a saved
 # license file. go-licenses saves one license file and NOTICE, NOTICE.txt or
 # NOTICE.md; python_notices.py and npm_notices.py collect the same names for
-# their packages, without PATENTS.
+# their packages, without PATENTS. CONTRIBUTORS is not a collected name, here
+# or there.
 LICENSE_FILE_NAME='^((un)?licen[cs]e|copying|copyright|notice|authors|patents)'
 # The extensions of a file that is code or data whatever its name:
 # copyright_test.go, license.json.
 NOT_TEXT_SUFFIX='\.(go|s|c|h|js|cjs|mjs|ts|json|html|htm|css|xml|yml|yaml)$'
+# What grep exits with when no line matches, which is no error.
+GREP_NO_MATCH=1
+# Under <out-dir>: the directory of the dependencies' files.
+THIRD_PARTY_DIR=third_party
+# In the temporary directory: the packages go list names, the files that
+# go-licenses saved, the directories a saved license file may have come from,
+# the names in the one it came from, and those of them that are saved.
+PACKAGES_FILE=packages
+SAVED_FILE=saved
+CANDIDATES_FILE=candidates
+NAMES_FILE=names
+LICENSE_NAMES_FILE=license_names
 
 here=$(cd "$(dirname "$0")" && pwd)
 usage() { sed -n '5,6p' "$0" >&2; exit 2; }
@@ -101,17 +114,18 @@ cd "$mod"
 [ "$mode" = save ] || exit 0
 
 license=${LICENSE_FILE:-$here/../../LICENSE}
-"$bin" save "$@" --ignore "$REPO_MODULE_PREFIX" --save_path "$out/third_party"
+"$bin" save "$@" --ignore "$REPO_MODULE_PREFIX" --save_path "$out/$THIRD_PARTY_DIR"
 # go-licenses saves one license file of a directory and the NOTICE beside it.
 # Save the other license and notice files of that directory too. The saved
 # directory is named for the import path the packages under the license file
-# share, so the license file is in that directory of the module's source or in
-# one above it: the first that holds the same file is where it came from.
-go list -deps -f "$GO_LIST_MODULE_FORMAT" "$@" > "$tmp/packages"
+# share. So the license file is in the directory that a package at or under
+# that path gives for it, or in one above it up to the root of the package's
+# module: the first that holds the same file is where it came from.
+go list -deps -f "$GO_LIST_PACKAGE_FORMAT" "$@" > "$tmp/$PACKAGES_FILE"
 # A binary without a dependency has no file here, and maybe no directory.
-mkdir -p "$out/third_party"
-find "$out/third_party" -type f > "$tmp/found"
-LC_ALL=C sort "$tmp/found" > "$tmp/saved"
+mkdir -p "$out/$THIRD_PARTY_DIR"
+find "$out/$THIRD_PARTY_DIR" -type f > "$tmp/$SAVED_FILE.unsorted"
+LC_ALL=C sort "$tmp/$SAVED_FILE.unsorted" > "$tmp/$SAVED_FILE"
 done_dir=""
 tab=$(printf '\t')
 while IFS= read -r saved; do
@@ -119,29 +133,45 @@ while IFS= read -r saved; do
   # A directory whose files follow each other is done once.
   [ "$saved_dir" != "$done_dir" ] || continue
   done_dir=$saved_dir
-  name=${saved_dir#"$out/third_party/"}
-  # The module of the longest path that the name is, or is under.
-  module=$(awk -F '\t' -v name="$name" '
-    NF == 2 && (name == $1 || index(name, $1 "/") == 1) && length($1) > length(path) { path = $1; dir = $2 }
-    END { if (path != "") print path "\t" dir }' "$tmp/packages")
-  if [ -z "$module" ]; then
-    echo "notices.sh: $saved: no module of the build has the path $name, so its other license files cannot be saved" >&2
+  name=${saved_dir#"$out/$THIRD_PARTY_DIR/"}
+  # For each package at or under the name: its directory without the part of
+  # its path below the name, where that is a directory of the package's
+  # module. Packages of two modules can be under one name, when a module is
+  # nested in another.
+  awk -F '\t' -v name="$name" '
+    NF != 3 { next }
+    $1 == name { dir = $2 }
+    $1 != name {
+      if (index($1, name "/") != 1) next
+      dir = substr($2, 1, length($2) - length($1) + length(name))
+    }
+    dir == $3 || index(dir, $3 "/") == 1 { print dir "\t" $3 }' "$tmp/$PACKAGES_FILE" > "$tmp/$CANDIDATES_FILE.unsorted"
+  LC_ALL=C sort -u "$tmp/$CANDIDATES_FILE.unsorted" > "$tmp/$CANDIDATES_FILE"
+  if [ ! -s "$tmp/$CANDIDATES_FILE" ]; then
+    echo "notices.sh: $saved: no package of the build has the directory of $name in its module, so its other license files cannot be saved" >&2
     exit 1
   fi
-  module_path=${module%%"$tab"*}
-  module_dir=${module#*"$tab"}
-  source_dir=$module_dir${name#"$module_path"}
-  until cmp -s "$source_dir/$(basename "$saved")" "$saved"; do
-    case "$source_dir" in
-      "$module_dir"/*) source_dir=$(dirname "$source_dir") ;;
-      *)
-        echo "notices.sh: $saved: not found in $module_dir, so its other license files cannot be saved" >&2
-        exit 1
-        ;;
-    esac
-  done
-  ls "$source_dir" > "$tmp/names"
-  grep -i -E "$LICENSE_FILE_NAME" "$tmp/names" | grep -v -i -E "$NOT_TEXT_SUFFIX" > "$tmp/license-names" || true
+  source_dir=""
+  while IFS="$tab" read -r dir module_dir; do
+    until cmp -s "$dir/$(basename "$saved")" "$saved"; do
+      case "$dir" in
+        "$module_dir"/*) dir=$(dirname "$dir") ;;
+        *) dir="" && break ;;
+      esac
+    done
+    if [ -n "$dir" ]; then
+      source_dir=$dir
+      break
+    fi
+  done < "$tmp/$CANDIDATES_FILE"
+  if [ -z "$source_dir" ]; then
+    echo "notices.sh: $saved: not found in the source of a package at or under $name, so its other license files cannot be saved" >&2
+    exit 1
+  fi
+  LC_ALL=C ls "$source_dir" > "$tmp/$NAMES_FILE"
+  # No pipeline: an error of either grep stops the save.
+  LC_ALL=C grep -i -E "$LICENSE_FILE_NAME" "$tmp/$NAMES_FILE" > "$tmp/$LICENSE_NAMES_FILE.named" || [ $? -eq "$GREP_NO_MATCH" ]
+  LC_ALL=C grep -v -i -E "$NOT_TEXT_SUFFIX" "$tmp/$LICENSE_NAMES_FILE.named" > "$tmp/$LICENSE_NAMES_FILE" || [ $? -eq "$GREP_NO_MATCH" ]
   while IFS= read -r file; do
     [ -f "$source_dir/$file" ] || continue
     if [ -d "$saved_dir/$file" ]; then
@@ -149,13 +179,13 @@ while IFS= read -r saved; do
       exit 1
     fi
     [ -e "$saved_dir/$file" ] || cp "$source_dir/$file" "$saved_dir/$file"
-  done < "$tmp/license-names"
-done < "$tmp/saved"
+  done < "$tmp/$LICENSE_NAMES_FILE"
+done < "$tmp/$SAVED_FILE"
 cp "$license" "$out/LICENSE"
 # The Go standard library and runtime, linked into every Go binary, which
 # go-licenses does not list.
-mkdir -p "$out/third_party/go"
-cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" "$out/third_party/go/"
+mkdir -p "$out/$THIRD_PARTY_DIR/go"
+cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" "$out/$THIRD_PARTY_DIR/go/"
 {
   echo "Licenses for the software in this $notices_for built from $REPO_URL."
   echo

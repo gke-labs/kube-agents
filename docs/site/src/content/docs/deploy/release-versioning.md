@@ -97,7 +97,7 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 - `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, and the OpenVEX document.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
 
-Each archive of the two binaries has a `licenses/` directory beside the binary. `licenses/third_party/` has the license of each Go module compiled into that platform's binary, and the Go license under `licenses/third_party/go/`. Beside the license of a module are the other license and notice files that the module has there: `NOTICE`, `PATENTS`, `AUTHORS` or a second license file. Archives from releases published before the directory was added do not have it.
+Each archive of the two binaries has a `licenses/` directory beside the binary. `licenses/third_party/` has the license of each Go module compiled into that platform's binary, and the Go license under `licenses/third_party/go/`. Beside the license of a module are the other license and notice files that the module has there, such as `NOTICE`, `PATENTS`, `AUTHORS` or a second license file. Archives from releases published before the directory was added do not have it.
 
 ### Provenance attribution and `.release-bundle` marker
 
