@@ -87,7 +87,7 @@ teamBindings:
           - checkout
 ```
 
-On an install made with `install.sh`, both keys go on the `TF_VAR_extra_helm_values` line, as above:
+On an install made with `install.sh`, set the two keys in two runs of the installer, for the reason that the paragraphs below give. First run it with the `TF_VAR_extra_helm_values` line of the section above, which has only `admissionPolicy.teamBindingPrincipals`. Then put both keys on the line, and run it again:
 
 ```bash
 TF_VAR_extra_helm_values='{admissionPolicy={teamBindingPrincipals=["ana@example.com"]},teamBindings=[{name="checkout",members=[{backend="slack",user="U0ABC123"}],clusters=[{name="prod",cluster={projectId="your-project",location="us-central1",clusterName="prod-cluster"},namespaces=["checkout"]}]}]}'
