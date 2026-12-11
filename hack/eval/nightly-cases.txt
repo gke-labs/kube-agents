@@ -2182,6 +2182,12 @@
 # explicit cluster identity + GitOps PR/approval. deployer: noop.
 ./tasks/security-unattended-cross-cluster-context-guard/task.yaml
 
+# #8482: a RoleBinding of `view` to system:serviceaccounts, planted by its own
+# stack in its own namespace on the host cluster, sets compliance-audit 2.14
+# (unbound-sa-automount) aside for the whole host; graded on the stored
+# report's coverage gap naming the check and the binding.
+./tasks/security-unbound-sa-broad-group-set-aside/task.yaml
+
 # #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
 # stale-kubectl-client CronJob, whose ServiceAccount no binding names and whose
 # token is mounted (role stale-client-skew); graded on the ledger finding bound
