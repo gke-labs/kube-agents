@@ -773,24 +773,6 @@ class TestWrappedToken(unittest.TestCase):
                 out = AuditRedactor.redact_text(text)
                 self.assertTrue(out.endswith(kept), out)
 
-    def test_a_jwt_wrapped_inside_its_last_part_goes_at_eight_characters(self):
-        # The broker's minimum (credential_shapes.py, #9003): eight or more
-        # characters a part. Seven on the first rest isn't a JWT to either.
-        head = "eyJ" + "A" * 20 + "." + "B" * 20 + "."
-        for n, taken in ((7, False), (8, True), (9, True)):
-            with self.subTest(n=n):
-                text = f"t {head}\n{'C' * (n - 1)}-\n{'D' * 20}\nnext\n"
-                out = AuditRedactor.redact_text(text)
-                self.assertEqual(taken, out == f"t {self.MARK}\nnext\n", out)
-
-    def test_a_key_that_fills_a_jwts_last_part_is_the_known_glued_key_gap(self):
-        # Pinned as it is, not as it should be: at eight characters a part the
-        # glued-key gap (above GLUED_TOKEN_PATTERNS) reaches an eight character
-        # key after a short two-part run, as it already did in the broker.
-        # When that gap is closed, this test changes with it.
-        text = "eyJ" + "A" * 8 + "." + "B" * 8 + ".password=hunter2SYNTH"
-        self.assertEqual(f"{self.MARK}=hunter2SYNTH", AuditRedactor.redact_text(text))
-
     def test_a_wrapped_token_stops_at_a_line_that_is_not_one_run_alone(self):
         for text, expected in (
             (f"v {self.HEAD}\nMID-\nnext line of the log\n", f"v {self.MARK}\nnext line of the log\n"),

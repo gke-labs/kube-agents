@@ -323,13 +323,8 @@ class AuditRedactor:
         PREFIXED_SK_TOKEN_PATTERN,
         OPENAI_TOKEN_PATTERN,
     )
-    # Eight or more characters a part, the credential broker's minimum
-    # (credential_shapes.py, #9003). So the glued-key gap above starts at a
-    # key of eight characters: one that fills a whole third part after a
-    # short two-part run (`eyJ<8>.<8>.password=v`) is masked as the JWT's last
-    # part, and the value after the sign stays, as in the broker.
     JWT_PATTERN = re.compile(
-        r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
+        r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
     )
     # A token wrapped past a line break (#8296; the answer scrubber's rule
     # from #8092, which the credential broker's tool-output redactor follows
