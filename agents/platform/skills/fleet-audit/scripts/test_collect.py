@@ -21626,7 +21626,11 @@ class HeavyListCallerRequestsTest(unittest.TestCase):
     def test_a_long_user_agent_on_a_cut_off_read_keeps_the_lower_bound_note_within_the_report_clip(self):
         # The user agent is the caller's to set; a long one must not push the
         # note past the report's clip either.
-        long_agent = "inventory-sync/" + "x" * 300
+        for long_agent in ("inventory-sync/" + "x" * 300, "inventory-sync/" + "x" * 3000):
+            with self.subTest(agent_chars=len(long_agent)):
+                self.assert_long_agent_keeps_the_note(long_agent)
+
+    def assert_long_agent_keeps_the_note(self, long_agent):
         lines = [
             HTTPLOG_OUTSIDE.replace("/apis/apps/v1/deployments", f"/apis/example{i}.dev/v1/widgets{i}").replace(
                 "kube-agents-collector/1.0", long_agent
