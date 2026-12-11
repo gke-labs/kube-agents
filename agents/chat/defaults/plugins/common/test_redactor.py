@@ -861,12 +861,11 @@ class TestLinearJwt(unittest.TestCase):
 
 
 class TestLinearSecretKv(unittest.TestCase):
-    """#8467: credential-named key/value pairs are masked as a plain
-    `SECRET_KV_PATTERN` search masks them, in time near one scan of the text
-    however many word boundaries it holds. The plain reading is
-    `SECRET_KV_PATTERN.sub(_mask_kv_value)`, except that a bare value with a
-    credential key glued onto its end ends at that key (#9277): `_reference`
-    is that reading, written as the obvious loop."""
+    """#8467: credential-named key/value pairs are masked as `_reference`
+    masks them, in time near one scan of the text however many word
+    boundaries it holds. `_reference` is `SECRET_KV_PATTERN.sub(_mask_kv_value)`
+    written as the obvious loop, plus #9277: an unquoted value with a
+    credential key glued onto its end ends at that key."""
 
     FIXTURE = Path(__file__).resolve().parents[5] / "tests" / "conformance" / "fixtures" / "credential-shapes.json"
     ATOMS = (
@@ -920,7 +919,7 @@ class TestLinearSecretKv(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self._plain(text), self._reference(text))
 
-    def test_masks_what_the_plain_pattern_masks(self):
+    def test_masks_what_the_reference_masks(self):
         for case in json.loads(self.FIXTURE.read_text(encoding="utf-8"))["cases"]:
             with self.subTest(case=case["id"]):
                 self._assert_same(case["text"])
@@ -931,7 +930,7 @@ class TestLinearSecretKv(unittest.TestCase):
                     self._assert_same("x " + prefix + "password" + sep + "hunter2 tail")
                     self._assert_same(prefix + "token" + sep + '"v\\"x" y')
 
-    def test_a_random_corpus_masks_what_the_plain_pattern_masks(self):
+    def test_a_random_corpus_masks_what_the_reference_masks(self):
         rnd = random.Random(8467)
         for _ in range(20000):
             self._assert_same("".join(rnd.choice(self.ATOMS) for _ in range(rnd.randint(1, 30))))
@@ -993,17 +992,35 @@ class TestValueGluedToTheNextKey(unittest.TestCase):
                 self.assertEqual(expected, out)
                 self.assertEqual(out, AuditRedactor.redact_text(out), "a second pass changed the output")
 
+    def test_the_split_is_at_the_rightmost_glued_key(self):
+        # Rightmost: the last pair is read on its own, and what is before it
+        # stays in one mask. A split at the first key would leave a glued
+        # value that takes in the second, so it would not be made at all.
+        text = f"password={self.V1}token={self.V2}token=lastSYNTHvalue3"
+        self.assertEqual("password=[REDACTED_SECRET]token=[REDACTED_SECRET]", AuditRedactor.redact_text(text))
+
+    def test_no_split_at_the_values_first_character(self):
+        # A value that starts with a credential word has no first part to end.
+        self.assertEqual("password=[REDACTED_SECRET]", AuditRedactor.redact_text(f"password=token={self.V2}"))
+
     def test_a_quoted_value_is_left_to_its_quote(self):
         text = f'password: "{self.V1}token={self.V2}"'
         self.assertEqual('password: "[REDACTED_SECRET]"', AuditRedactor.redact_text(text))
 
     def test_a_query_string_value_is_still_masked_whole(self):
-        # A split only turns one mask into two: nothing of either value stays.
+        # A split leaves nothing of either value in the clear.
         for text in (f"password={self.V1}&token={self.V2}", f"url_token={self.V1}&api_key={self.V2}&x=1"):
             with self.subTest(text=text):
                 out = AuditRedactor.redact_text(text)
                 self.assertNotIn(self.V1, out)
                 self.assertNotIn(self.V2, out)
+
+    def test_a_quoted_value_after_a_glued_key_is_left_to_the_rules_after(self):
+        # No split before a quote: the first value is masked whole, as on main,
+        # and the quoted text after it is the following rules' to read.
+        self.assertEqual(
+            f"password=[REDACTED_SECRET]'{self.V2}'", AuditRedactor.redact_text(f"password={self.V1}token='{self.V2}'")
+        )
 
     def test_a_glued_key_that_is_no_pair_of_its_own_leaves_the_value_whole(self):
         # A glued key whose separator has nothing a value can start with is

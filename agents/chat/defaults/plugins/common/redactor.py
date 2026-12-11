@@ -388,7 +388,9 @@ class AuditRedactor:
     # does not lose its line break to the mask, and never starts with `[`, so
     # a list under the key (`"tokens": [`) and an existing marker are left
     # alone. The name's prefix is capped so a long hyphenated run is not
-    # rescanned from every word boundary in it.
+    # rescanned from every word boundary in it. `_redact_kv_pairs` also ends
+    # an unquoted value at a credential key glued onto it (`_glued_next_key`,
+    # #9277).
     SECRET_KV_PATTERN = re.compile(
         r"(?i)\b([\w.\-]{0,64}?" + CREDENTIAL_NAME_WORDS + r")\b"
         r"([\"']?[ \t]*[:=][ \t]*)"
@@ -1275,7 +1277,10 @@ class AuditRedactor:
     @classmethod
     def _redact_kv_pairs(cls, text: str) -> str:
         """``SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)``, the same result
-        in time near one scan of the text (#8467).
+        in time near one scan of the text (#8467), except where a credential
+        key is glued onto an unquoted value (#9277): there the value ends at
+        that key (`_glued_next_key`) and the key's pair is read from it
+        (SECRET_KV_GLUED_PATTERN).
 
         A match needs a credential-name word followed by its separator
         (SECRET_KV_SEPARATOR_PATTERN), and starts at the leftmost word boundary
@@ -1331,14 +1336,18 @@ class AuditRedactor:
     def _glued_next_key(cls, text: str, match: "re.Match[str]") -> Optional[int]:
         """Where a credential key glued onto a bare value's end starts, or None (#9277).
 
-        A bare value runs to whitespace, a quote or a bracket, so a key glued
-        straight onto it with no separator between them (`v1token = v2`) is
-        read as part of the value, and the next pair has no key left. The
+        A bare value runs to whitespace, a quote, `,{}]` or a JSON escape, so a
+        key glued straight onto it with no separator between them
+        (`v1token = v2`) is read as part of the value, and the next pair has
+        no key left. The
         value ends at the rightmost credential-name word inside it, after at
         least one value character, that the key separator follows
         (SECRET_KV_SEPARATOR_PATTERN, read past the value's end), and only
-        when that key reads as a pair of its own (SECRET_KV_GLUED_PATTERN).
-        A split only turns one mask into two. The value is read once, and the loop
+        when that key reads as a pair of its own with an unquoted value
+        (SECRET_KV_GLUED_PATTERN) that takes in no further credential key.
+        Nothing masked as one value is left in the clear: the first part keeps
+        its mask, and the second is masked by the key/value rule as any value
+        is. The value is read once, and the loop
         resumes forward from the split, so the pass stays linear.
         """
         value_start, value_end = match.start("bare"), match.end("bare")
@@ -1353,14 +1362,15 @@ class AuditRedactor:
         # key's opening quote would hide that key's value): otherwise the
         # value is masked whole, as before.
         glued = cls.SECRET_KV_GLUED_PATTERN.match(text, split)
-        if glued is None:
+        # Only an unquoted value: a quote opened after a glued key may pair
+        # with one the text meant for something else (a later key, a later
+        # command-line flag), and the mask between them would hide what the
+        # rules after this one read there.
+        if glued is None or glued.group("bare") is None:
             return None
-        for group in ("dq", "sq", "bare"):
-            if glued.group(group) is not None:
-                for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, glued.start(group), glued.end(group)):
-                    if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
-                        return None
-                break
+        for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, glued.start("bare"), glued.end("bare")):
+            if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
+                return None
         return split
 
     @classmethod
