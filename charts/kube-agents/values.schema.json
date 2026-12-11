@@ -1331,6 +1331,15 @@
                   "pattern": "^(([0-9]+)y)?(([0-9]+)w)?(([0-9]+)d)?(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?(([0-9]+)ms)?$",
                   "not": { "pattern": "^((0+)(y|w|d|h|m|s|ms))+$" }
                 },
+                "profileTasksFailedRatio": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "profileTasksFailedMinTasks": {
+                  "type": "number",
+                  "minimum": 0
+                },
                 "stalledOnboardingDays": { "type": "number", "minimum": 0 },
                 "stalledOnboardingSilentDays": {
                   "type": "number",

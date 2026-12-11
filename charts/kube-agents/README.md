@@ -787,17 +787,17 @@ pods that serves metrics: the gateway pod, so GKE Managed Prometheus scrapes the
 event watcher's `k8s_event_watcher_*` metrics from the `agent-api-auth` sidecar's port 9095 on every replica, and, under a second `PodMonitoring` that selects the leader label alone, the chat plugin's `kubeagents_chat_*` series (`kubeagents_chat_messages_inbound_total` among them) from the `platform-agent` container's port 9097 on the one pod that runs Hermes, and the credential-proxy pod (plus its exec tier on port 8766 while `platformAgent.deployment.credentialProxy.exec.replicas` is above 0), so it scrapes the broker's `kubeagents_*`
 tool-invocation, request and version-control metrics from its port 8766 (which also serves bearer-authenticated `/control/*` handoff endpoints under `sizingProfile: auto` in-cluster), and the A2A
 gateway pod, so it scrapes the gateway's inbound-message,
-task terminal and Google Chat pull counters from its metrics-only port 9096, and the kube-proxy pod on port 8444, and `<name>-curator-monitoring`, so it scrapes the OKF memory curator (`<name>-curator`) `kubeagents_curator_*` series from port 8080 when operator env `A2A_CURATOR=true` renders the curator pod (matching no pod while `A2A_CURATOR` is off), and `<name>-a2a-nats-monitoring` on port 7777 when the A2A NATS exporter renders.
+task terminal and Google Chat pull counters from its metrics-only port 9096, the profile dispatcher's task counter from its port 9098 (`<name>-a2a-dispatcher-monitoring`), and the kube-proxy pod on port 8444, and `<name>-curator-monitoring`, so it scrapes the OKF memory curator (`<name>-curator`) `kubeagents_curator_*` series from port 8080 when operator env `A2A_CURATOR=true` renders the curator pod (matching no pod while `A2A_CURATOR` is off), and `<name>-a2a-nats-monitoring` on port 7777 when the A2A NATS exporter renders.
 The operator's policies on those pods admit the
 collector's namespace, `gke-gmp-system`, and the operator's own pods on those ports
 either way; the value only decides
 whether a scrape is configured, and the operator's own read of the counters and
 cluster gauges into `status.usage` does not depend on it.
 
-Non-GMP clusters scrape the gateway, credential-proxy (including exec tier when `credentialProxy.exec.replicas > 0`), A2A gateway, and kube-proxy pods (ports 9095, 9097, 8766, 9096, and 8444) through the corresponding alternative knobs (`<name>-a2a-nats-monitoring` on port 7777 and `<name>-curator-monitoring` on port 8080 are `PodMonitoring`-only):
+Non-GMP clusters scrape the gateway, credential-proxy (including exec tier when `credentialProxy.exec.replicas > 0`), A2A gateway, profile dispatcher, and kube-proxy pods (ports 9095, 9097, 8766, 9096, 9098, and 8444) through the corresponding alternative knobs (`<name>-a2a-nats-monitoring` on port 7777 and `<name>-curator-monitoring` on port 8080 are `PodMonitoring`-only):
 
-- `platformAgent.serviceMonitor` renders Prometheus Operator `ServiceMonitor` objects and headless metrics `Service`s for the gateway, credential-proxy, A2A gateway, and kube-proxy pods (selects `monitoring.coreos.com/v1/ServiceMonitor`).
-- `platformAgent.vmPodScrape` renders VictoriaMetrics Operator `VMPodScrape` objects for the gateway, credential-proxy, A2A gateway, and kube-proxy pods (selects `operator.victoriametrics.com/v1beta1/VMPodScrape`).
+- `platformAgent.serviceMonitor` renders Prometheus Operator `ServiceMonitor` objects and headless metrics `Service`s for the gateway, credential-proxy, A2A gateway, profile dispatcher, and kube-proxy pods (selects `monitoring.coreos.com/v1/ServiceMonitor`).
+- `platformAgent.vmPodScrape` renders VictoriaMetrics Operator `VMPodScrape` objects for the gateway, credential-proxy, A2A gateway, profile dispatcher, and kube-proxy pods (selects `operator.victoriametrics.com/v1beta1/VMPodScrape`).
 
 Each monitoring knob (`podMonitoring`, `serviceMonitor`, `vmPodScrape`) is an independent tri-state:
 `null`, the default, renders them when the cluster serves the corresponding API and
@@ -808,7 +808,7 @@ regardless and fails at apply time where the CRD is absent; `false` never render
 `--api-versions monitoring.coreos.com/v1/ServiceMonitor`, or `--api-versions operator.victoriametrics.com/v1beta1/VMPodScrape`
 to see the default render.
 
-On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, and 9096, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API door (8643 from the web console and `platformAgent.networkPolicy.agentAPIClients`), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766) and A2A gateway (9096) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
+On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, 9096, and 9098, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API door (8643 from the web console and `platformAgent.networkPolicy.agentAPIClients`), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766), A2A gateway (9096) and profile dispatcher (9098) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
 
 When deploying via GitOps tools like ArgoCD, `helm template` passes the destination cluster's discovered API versions by default when connected to the target cluster. If default detection does not pick up your CRDs or if running disconnected templates, explicitly set `platformAgent.serviceMonitor: true` or `platformAgent.vmPodScrape: true` in your Helm values.
 
@@ -831,8 +831,8 @@ a release that predates `operator.metrics` renders with the listener off until t
 
 `platformAgent.healthRules.enabled: true` renders `<name>-health-rules`, a Managed Prometheus
 `Rules` object in the release namespace with the install's At-Risk and Friction alerts over the
-operator's gauges (plus one over the A2A gateway's Slack connection gauge and one over the scrape
-jobs' `up`), and the recording rules for their ratios; the alerts are listed on
+operator's gauges (plus one over the A2A gateway's Slack connection gauge, one over the profile
+dispatcher's task counter and one over the scrape jobs' `up`), and the recording rules for their ratios; the alerts are listed on
 [Observability](https://gke-labs.github.io/kube-agents/concepts/observability/#health-cohorts-and-alerts).
 Off by default, and a plain boolean rather than the tri-state above: on means alerts fire,
 into Managed Prometheus's managed Alertmanager, which routes them by the `alertmanager` Secret
@@ -843,9 +843,10 @@ sample floor is a value under `platformAgent.healthRules.thresholds`, with its d
 string, which the schema refuses). A `helm upgrade --reuse-values` from a release that predates
 the key keeps the rules off; turning them on from such a release needs `--reset-then-reuse-values`, which applies the new
 defaults and keeps the release's values, or every threshold set; the schema requires the whole
-block and the template says so when it is missing. `slackDisconnectedFor` is the exception: it is
-optional and defaults to `5m`, so a `--reuse-values` upgrade from a release without it keeps
-rendering. The rules read the operator's scrape, so
+block and the template says so when it is missing. Three keys are the exception:
+`slackDisconnectedFor` (default `5m`), `profileTasksFailedRatio` (`0.2`) and
+`profileTasksFailedMinTasks` (`5`) are optional, so a `--reuse-values` upgrade from a release
+without them keeps rendering. The rules read the operator's scrape, so
 enabling them with `operator.metrics` off, or where the `PodMonitoring` CRD is absent, fails at
 render with a message. The two proposal alerts read the forge's proposal readings, and a fall in
 `proposalsAuthored` (a repository leaving the managed list, or a deleted proposal) silences them for two weeks; see

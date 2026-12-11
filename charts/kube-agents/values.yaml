@@ -1319,6 +1319,12 @@ platformAgent:
       # How long the A2A gateway's Slack connection reads down before the
       # alert fires; with Slack only.
       slackDisconnectedFor: 5m
+      # The share of one profile's task ends in a day that the dispatcher
+      # failed (a lost worker, a passed deadline, no worker for a Job, a queue
+      # timeout), and
+      # the ends a day must have before that share is read.
+      profileTasksFailedRatio: 0.2
+      profileTasksFailedMinTasks: 5
       # Friction
       stalledOnboardingDays: 5
       stalledOnboardingSilentDays: 30
@@ -1340,7 +1346,7 @@ platformAgent:
       ratiosFor: 1h
   # Namespace where Prometheus Operator or VictoriaMetrics scrapers run.
   # When set, the chart renders NetworkPolicies admitting ingress on the agent's
-  # metrics ports (9095, 9097, 8766, 9096) from this namespace. The gateway
+  # metrics ports (9095, 9097, 8766, 9096, 9098) from this namespace. The gateway
   # admitting policy also carries baseline rules for the agent API door (8643,
   # from the web console and networkPolicy.agentAPIClients below),
   # the GMP collector in gke-gmp-system (9095/9097), and the operator poller

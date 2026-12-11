@@ -5777,6 +5777,39 @@ subjects:
     name: platformagent-a2a-dispatcher
     namespace: kubeagents-system
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: dispatcher-netpol
+  name: platformagent-a2a-dispatcher
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gke-gmp-system
+      ports:
+        - port: 9098
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: platformagent-a2a-dispatcher
+  policyTypes:
+    - Ingress
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5835,6 +5868,8 @@ spec:
               value: "true"
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
+            - name: A2A_DISPATCHER_METRICS_PORT
+              value: "9098"
           image: ghcr.io/gke-labs/kube-agents/a2a-dispatcher:latest
           livenessProbe:
             failureThreshold: 6
@@ -5846,6 +5881,8 @@ spec:
           ports:
             - containerPort: 8080
               name: status
+            - containerPort: 9098
+              name: metrics
           readinessProbe:
             failureThreshold: 3
             httpGet:
