@@ -22,6 +22,18 @@ os.environ.pop("HERMES_EXEC_ASK", None)
 
 failures: list[str] = []
 
+#: The gate's two flags that say the broker's reading was imported, by name.
+BROKER_KUBECTL_READING_NAME = "_BROKER_KUBECTL_READING"
+BROKER_GCLOUD_READING_NAME = "_BROKER_GCLOUD_READING"
+#: What a failed precondition prints in front of its reason.
+VERIFY_FAILED_PREFIX = "\nVERIFY FAILED:\n  "
+#: The environment type the guards are called with, the key of their verdict,
+#: and what the label of a check under risk 'high' starts with.
+ENV_LOCAL = "local"
+APPROVED_KEY = "approved"
+REFUSES_LABEL = "high refuses "
+ALLOWS_LABEL = "high allows "
+
 #: Commands that ran a write, or wrote a file, while the gate read them as a
 #: read. Each is refused under risk 'high'.
 HIDDEN_WRITES = (
@@ -81,14 +93,14 @@ def main() -> int:
             print("\nVERIFY FAILED:\n  " + failures[-1])
             return 1
 
-    if not getattr(crg, "_BROKER_KUBECTL_READING", False):
+    if not getattr(crg, BROKER_KUBECTL_READING_NAME, False):
         failures.append("tools.cron_risk_gate could not import the broker's kubectl reading; every kubectl command would be refused")
-        print("\nVERIFY FAILED:\n  " + failures[-1])
+        print(VERIFY_FAILED_PREFIX + failures[-1])
         return 1
 
-    if not getattr(crg, "_BROKER_GCLOUD_READING", False):
+    if not getattr(crg, BROKER_GCLOUD_READING_NAME, False):
         failures.append("tools.cron_risk_gate could not import the broker's gcloud refusals; every gcloud command would be refused")
-        print("\nVERIFY FAILED:\n  " + failures[-1])
+        print(VERIFY_FAILED_PREFIX + failures[-1])
         return 1
 
     if not getattr(crg, "GCLOUD_READ_COMMANDS", None):
@@ -209,14 +221,14 @@ def main() -> int:
               ap.check_all_command_guards("kubectl exec -n prod deploy/api -- bash -c id --dry-run=client", "local").get("approved"), False)
         check("high refuses dry-run none",
               ap.check_all_command_guards("kubectl delete ns prod --dry-run=client --dry-run=none", "local").get("approved"), False)
-        check("high refuses cluster-info dump past a flag",
-              ap.check_all_command_guards("kubectl cluster-info -A x dump", "local").get("approved"), False)
-        check("high refuses cluster-info dump past an empty word",
-              ap.check_all_command_guards("kubectl cluster-info '' dump", "local").get("approved"), False)
-        check("high refuses dry-run none in the underscore spelling",
-              ap.check_all_command_guards("kubectl delete ns prod --dry-run=client --dry_run=none", "local").get("approved"), False)
-        check("high allows bare cluster-info",
-              ap.check_all_command_guards("kubectl cluster-info", "local").get("approved"), True)
+        check(REFUSES_LABEL + "cluster-info dump past a flag",
+              ap.check_all_command_guards("kubectl cluster-info -A x dump", ENV_LOCAL).get(APPROVED_KEY), False)
+        check(REFUSES_LABEL + "cluster-info dump past an empty word",
+              ap.check_all_command_guards("kubectl cluster-info '' dump", ENV_LOCAL).get(APPROVED_KEY), False)
+        check(REFUSES_LABEL + "dry-run none in the underscore spelling",
+              ap.check_all_command_guards("kubectl delete ns prod --dry-run=client --dry_run=none", ENV_LOCAL).get(APPROVED_KEY), False)
+        check(ALLOWS_LABEL + "bare cluster-info",
+              ap.check_all_command_guards("kubectl cluster-info", ENV_LOCAL).get(APPROVED_KEY), True)
         check("high refuses non-null file redirect",
               ap.check_all_command_guards("echo evil &> /opt/data/jobs.json", "local").get("approved"), False)
         check("high refuses auth reconcile pipe",
@@ -256,17 +268,17 @@ def main() -> int:
         check("high refuses smuggled dry-run in namespace",
               ap.check_all_command_guards("kubectl delete ns prod -n --dry-run=client", "local").get("approved"), False)
         check("high allows legitimate dry-run with value flag",
-              ap.check_all_command_guards("kubectl delete ns prod --request-timeout 5s --dry-run=client", "local").get("approved"), True)
+              ap.check_all_command_guards("kubectl delete ns prod --request-timeout 5s --dry-run=client", ENV_LOCAL).get(APPROVED_KEY), True)
         # The four ways a write used to read as a read: a verb behind a flag
         # kubectl gives the next word to, a dry run that another reading
         # cancels, a word the shell rewrites, and a flag that writes a file
         # or changes the identity.
         for label, hidden_write in HIDDEN_WRITES:
-            check("high refuses " + label,
-                  ap.check_all_command_guards(hidden_write, "local").get("approved"), False)
+            check(REFUSES_LABEL + label,
+                  ap.check_all_command_guards(hidden_write, ENV_LOCAL).get(APPROVED_KEY), False)
         for label, plain_read in PLAIN_READS:
-            check("high allows " + label,
-                  ap.check_all_command_guards(plain_read, "local").get("approved"), True)
+            check(ALLOWS_LABEL + label,
+                  ap.check_all_command_guards(plain_read, ENV_LOCAL).get(APPROVED_KEY), True)
         check("high refuses unknown flag swallowing dry-run",
               ap.check_all_command_guards("kubectl annotate ns prod audit=ok --field-manager --dry-run=client", "local").get("approved"), False)
         check("high refuses raw swallowing dry-run",
@@ -281,10 +293,10 @@ def main() -> int:
               ap.check_all_command_guards("kubectl --profile-output get delete ns prod", "local").get("approved"), False)
         check("high refuses oc profile-output shift",
               ap.check_all_command_guards("oc --profile-output get delete project prod", "local").get("approved"), False)
-        check("high refuses profile-output with value",
-              ap.check_all_command_guards("kubectl --profile-output /tmp/prof get pods", "local").get("approved"), False)
-        check("high allows a global value flag in front of the verb",
-              ap.check_all_command_guards("kubectl --request-timeout 5s get pods", "local").get("approved"), True)
+        check(REFUSES_LABEL + "profile-output with value",
+              ap.check_all_command_guards("kubectl --profile-output /tmp/prof get pods", ENV_LOCAL).get(APPROVED_KEY), False)
+        check(ALLOWS_LABEL + "a global value flag in front of the verb",
+              ap.check_all_command_guards("kubectl --request-timeout 5s get pods", ENV_LOCAL).get(APPROVED_KEY), True)
         check("high refuses gh api delete with view query",
               ap.check_all_command_guards("gh api --method DELETE repos/OWNER/REPO/issues/comments/123 -q view", "local").get("approved"), False)
         check("high refuses bq query with format show",

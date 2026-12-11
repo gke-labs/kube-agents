@@ -83,6 +83,13 @@ _GCLOUD_FLAG_REFUSAL_NAMES = (
     "_gcloud_refuses_identity_change",
     "_gcloud_writes_a_file",
 )
+#: The broker's tables and reader the gate takes by name: the gcloud read
+#: allowlist, kubectl's global flags by arity, and the reading of a kubectl
+#: argv with each long flag's name in the spelling kubectl looks up.
+_GCLOUD_READ_COMMANDS_NAME = "GCLOUD_READ_COMMANDS"
+_KUBECTL_VALUE_FLAGS_NAME = "_KUBECTL_FLAGS_WITH_VALUE"
+_KUBECTL_BOOLEAN_FLAGS_NAME = "_KUBECTL_BOOLEAN_FLAGS"
+_KUBECTL_CANONICAL_FLAG_NAMES_NAME = "kubectl_canonical_flag_names"
 #: What a flag of known arity and its value take from the words, and how many
 #: leading words name a command with a subcommand.
 _FLAG_WITH_VALUE_WIDTH = 2
@@ -196,10 +203,7 @@ _KUBECTL_REFUSED_SUBCOMMANDS = frozenset({("cluster-info", "dump")})
 #: `WordSepNormalizeFunc` on every command's flag set), so for these the gate
 #: reads a flag's name in that spelling and treats an empty word as cobra does.
 _KUBECTL_FAMILY = frozenset({"kubectl", "oc"})
-_LONG_FLAG_PREFIX = "--"
 _FLAG_VALUE_SEPARATOR = "="
-_FLAG_WORD_SEPARATOR = "-"
-_FLAG_WORD_SEPARATOR_ALIAS = "_"
 #: cobra drops an empty argument when it looks for the command and its
 #: subcommand, so `kubectl cluster-info '' dump` runs `dump`. The gate reads
 #: the words as written; a kubectl segment with an empty word is refused.
@@ -393,15 +397,19 @@ def _repository_scripts_dir():
 
 _COMMAND_POLICY_DIRS = (_repository_scripts_dir(), *_COMMAND_POLICY_IMAGE_DIRS)
 _COMMAND_POLICY = _load_command_policy()
-GCLOUD_READ_COMMANDS = getattr(_COMMAND_POLICY, "GCLOUD_READ_COMMANDS", frozenset())
+GCLOUD_READ_COMMANDS = getattr(_COMMAND_POLICY, _GCLOUD_READ_COMMANDS_NAME, frozenset())
 
 #: The broker's readings of a kubectl argv, reused so the two gates do not
 #: drift: which flags are kubectl's own global flags and their arity, and
 #: which flags change the identity, write a file the caller names, or load a
 #: preferences file. None of them is available when the module cannot be
 #: imported, and a kubectl segment is then refused.
-_KUBECTL_GLOBAL_VALUE_FLAGS = getattr(_COMMAND_POLICY, "_KUBECTL_FLAGS_WITH_VALUE", None)
-_KUBECTL_GLOBAL_BOOLEAN_FLAGS = getattr(_COMMAND_POLICY, "_KUBECTL_BOOLEAN_FLAGS", None)
+_KUBECTL_GLOBAL_VALUE_FLAGS = getattr(_COMMAND_POLICY, _KUBECTL_VALUE_FLAGS_NAME, None)
+_KUBECTL_GLOBAL_BOOLEAN_FLAGS = getattr(_COMMAND_POLICY, _KUBECTL_BOOLEAN_FLAGS_NAME, None)
+#: kubectl reads ``--dry_run=none`` as ``--dry-run=none`` and resolves a
+#: repeated flag last-wins. The broker's function rewrites only the name of a
+#: long flag, the part before its first ``=``, and leaves ``argv[0]`` alone.
+_KUBECTL_CANONICAL_FLAG_NAMES = getattr(_COMMAND_POLICY, _KUBECTL_CANONICAL_FLAG_NAMES_NAME, None)
 _KUBECTL_FLAG_REFUSALS = tuple(getattr(_COMMAND_POLICY, name, None) for name in _KUBECTL_FLAG_REFUSAL_NAMES)
 #: The broker's readers of `kubectl get --raw`: every value given to the flag,
 #: and why one is not a paged collection read. A raw path reaches whatever the
@@ -415,6 +423,7 @@ _BROKER_KUBECTL_READING = (
     and all(callable(check) for check in _KUBECTL_FLAG_REFUSALS)
     and callable(_KUBECTL_RAW_VALUES)
     and callable(_KUBECTL_RAW_PATH_PROBLEM)
+    and callable(_KUBECTL_CANONICAL_FLAG_NAMES)
 )
 #: The broker's refusals for gcloud, by flag name wherever it stands: another
 #: principal, a flags file, a credential or configuration the caller names,
@@ -827,23 +836,6 @@ def _extract_command_and_subcommand(
     return cmd, subcmd, flags, positionals, ambiguous_flag
 
 
-def _kubectl_canonical_flag_names(tokens: list[str]) -> list[str]:
-    """``tokens`` with each long flag's name in the spelling kubectl looks up.
-
-    kubectl reads ``--dry_run=none`` as ``--dry-run=none`` and resolves a
-    repeated flag last-wins, so ``delete ns x --dry-run=client --dry_run=none``
-    is a real delete. Only the name, the part of a ``--`` token before its
-    first ``=``, is rewritten; values and bare words stay as they came.
-    """
-    canonical: list[str] = []
-    for token in tokens:
-        if token.startswith(_LONG_FLAG_PREFIX) and _FLAG_WORD_SEPARATOR_ALIAS in token:
-            name, separator, value = token.partition(_FLAG_VALUE_SEPARATOR)
-            token = name.replace(_FLAG_WORD_SEPARATOR_ALIAS, _FLAG_WORD_SEPARATOR) + separator + value
-        canonical.append(token)
-    return canonical
-
-
 def _names_refused_subcommand(tokens: list[str]) -> bool:
     """Whether a kubectl segment holds both words of a refused subcommand, anywhere.
 
@@ -1154,13 +1146,16 @@ def _segment_is_read_only(tokens: list[str], expands: bool = False) -> bool:
 
     rest = cleaned[1:]
     if exe in _KUBECTL_FAMILY:
+        # Without the broker's reading there is no canonical spelling to judge.
+        if not _BROKER_KUBECTL_READING:
+            return False
         if _names_refused_subcommand(rest):
             return False
         # kubectl's reading of the flag names, and the names as written. A
         # refusal of either refuses the segment: `--dry-run=client
         # --dry_run=none` is a write in kubectl's reading, and a segment
         # refused as written stays refused.
-        canonical = _kubectl_canonical_flag_names(rest)
+        canonical = _KUBECTL_CANONICAL_FLAG_NAMES([_KUBECTL, *rest])[1:]
         if _kubectl_flag_is_refused(canonical) or _kubectl_flag_is_refused(rest):
             return False
         # A word the shell replaces at run time can become `dump`, or a

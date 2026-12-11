@@ -2330,6 +2330,12 @@ class CronRiskGateTest(unittest.TestCase):
         self.assertFalse(cron_risk_gate._dry_run_is_certain(["delete", "pod", "x", "--dry-run=client", "--", "y"]))
         self.assertTrue(cron_risk_gate._dry_run_is_certain(["delete", "pod", "x", "--dry-run=client", "y"]))
 
+    def test_the_dry_run_reading_holds_without_the_command_rules(self):
+        # The command rules refuse `kubectl delete ns prod` as well; the
+        # reading of the dry run must not depend on them. A line with no
+        # dry-run flag is not a dry run.
+        self.assertFalse(cron_risk_gate._dry_run_is_certain(["delete", "ns", "prod"]))
+
     def _gate_with_broker_missing(self, name):
         """The gate module loaded against a command policy that lacks ``name``."""
         import importlib.util
@@ -2355,11 +2361,82 @@ class CronRiskGateTest(unittest.TestCase):
                     sys.modules[key] = value
         return module
 
+    def _gate_with_broker_unimportable(self):
+        """The gate module loaded where no copy of the command policy can be imported."""
+        import importlib.util
+        import sys
+        import types
+
+        # A `tools` that is not a package has no `command_policy` to give,
+        # and None in sys.modules makes the import of the bare name fail.
+        saved = {key: sys.modules.get(key) for key in ("tools", "tools.command_policy", "command_policy")}
+        sys.modules["tools"] = types.ModuleType("tools")
+        sys.modules.pop("tools.command_policy", None)
+        sys.modules["command_policy"] = None
+        try:
+            spec = importlib.util.spec_from_file_location("cron_risk_gate_unimportable", cron_risk_gate.__file__)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = value
+        return module
+
+    def test_a_gate_that_cannot_import_the_broker_refuses_kubectl_and_gcloud(self):
+        gate = self._gate_with_broker_unimportable()
+        self.assertIsNone(gate._COMMAND_POLICY)
+        self.assertFalse(gate._BROKER_KUBECTL_READING)
+        self.assertFalse(gate._BROKER_GCLOUD_READING)
+        for cmd in (
+            "kubectl get pods",
+            "oc get pods",
+            "kubectl get --raw /api/v1/pods",
+            "kubectl delete pod x --dry-run=client",
+            "gcloud compute instances list",
+            "gcloud container clusters describe c",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(gate.cron_command_policy_block(cmd, "high"), f"{cmd!r} must be refused")
+        # The tools the gate reads without the broker keep running.
+        for cmd in ("cat /opt/data/x", "gh pr list"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(gate.cron_command_policy_block(cmd, "high"), f"{cmd!r} should be approved")
+
+    def test_the_broker_names_the_gate_reuses_are_these(self):
+        # The test below takes one name away at a time. It reads the names
+        # from these tuples, so a name dropped from a tuple would drop its
+        # check and its test together; the tuples are held to literal values.
+        self.assertEqual(
+            cron_risk_gate._KUBECTL_FLAG_REFUSAL_NAMES,
+            (
+                "_refuses_impersonation",
+                "_kubectl_has_kuberc",
+                "_kubectl_refuses_identity_change",
+                "_kubectl_refuses_file_write",
+            ),
+        )
+        self.assertEqual(
+            cron_risk_gate._KUBECTL_RAW_READER_NAMES,
+            ("_kubectl_raw_values", "_kubectl_raw_path_problem"),
+        )
+        self.assertEqual(
+            cron_risk_gate._GCLOUD_FLAG_REFUSAL_NAMES,
+            (
+                "_refuses_impersonation",
+                "_gcloud_has_flags_file",
+                "_gcloud_refuses_identity_change",
+                "_gcloud_writes_a_file",
+            ),
+        )
+
     def test_a_broker_reading_with_one_name_missing_refuses_the_tool(self):
         for name in (
             cron_risk_gate._KUBECTL_FLAG_REFUSAL_NAMES
             + cron_risk_gate._KUBECTL_RAW_READER_NAMES
-            + ("_KUBECTL_FLAGS_WITH_VALUE", "_KUBECTL_BOOLEAN_FLAGS")
+            + ("_KUBECTL_FLAGS_WITH_VALUE", "_KUBECTL_BOOLEAN_FLAGS", "kubectl_canonical_flag_names")
         ):
             with self.subTest(missing=name):
                 gate = self._gate_with_broker_missing(name)
@@ -2372,6 +2449,25 @@ class CronRiskGateTest(unittest.TestCase):
                 self.assertFalse(gate._BROKER_GCLOUD_READING)
                 self.assertIsNotNone(gate.cron_command_policy_block("gcloud compute instances list", "high"))
 
+    def test_without_the_brokers_gcloud_reads_only_the_gates_own_list_is_approved(self):
+        gate = self._gate_with_broker_missing("GCLOUD_READ_COMMANDS")
+        self.assertEqual(gate.GCLOUD_READ_COMMANDS, frozenset())
+        # The flag refusals are all there, so gcloud is still read.
+        self.assertTrue(gate._BROKER_GCLOUD_READING)
+        self.assertTrue(gate._BROKER_KUBECTL_READING)
+        for cmd in ("gcloud compute instances list", "gcloud compute instances list --project p --format=json"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(gate.cron_command_policy_block(cmd, "high"), f"{cmd!r} should be approved")
+        for cmd in (
+            "gcloud container clusters describe c",
+            "gcloud container clusters list --format='value(name,location)'",
+            'gcloud logging read "resource.type=k8s_container" --limit=10',
+            "gcloud compute instances list --flags-file=/tmp/flags.yaml",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(gate.cron_command_policy_block(cmd, "high"), f"{cmd!r} must be refused")
+        self.assertIsNone(gate.cron_command_policy_block("kubectl get pods", "high"))
+
     def test_the_command_walk_stops_at_an_empty_word(self):
         # cobra drops an empty word when it looks for the command. The kubectl
         # rules refuse one among the positionals too; the walk stops on its own.
@@ -2380,6 +2476,54 @@ class CronRiskGateTest(unittest.TestCase):
                 self.assertEqual(cron_risk_gate._certain_command_words(exe, ["", "get"], 1), [])
         self.assertEqual(cron_risk_gate._certain_command_words("gh", ["pr", "", "view"], 2), ["pr"])
         self.assertEqual(cron_risk_gate._certain_command_words("kubectl", ["-n", "", "get"], 1), ["get"])
+
+    #: The flags each tool takes in front of its command words. A flag taken
+    #: out of a table hides the command behind it and refuses a read; a flag
+    #: put in is passed over, so the tables are held to literal values.
+    HELM_GLOBAL_VALUE_FLAGS = frozenset({
+        "-n", "--namespace", "--kube-context", "--kubeconfig", "--kube-apiserver",
+        "--kube-token", "--kube-as-user", "--kube-as-group", "--kube-ca-file",
+        "--kube-tls-server-name", "--registry-config", "--repository-cache",
+        "--repository-config", "--burst-limit", "--qps",
+    })
+    #: The helm flags above that the gate's other helm table does not hold.
+    #: With the value as the next word the gate reads the line both ways and
+    #: refuses it; the walk still passes over the flag.
+    HELM_GLOBAL_VALUE_FLAGS_REFUSED_WITH_A_NEXT_WORD = frozenset({"--kube-tls-server-name", "--burst-limit", "--qps"})
+    HELM_GLOBAL_BOOLEAN_FLAGS = frozenset({"--debug"})
+    GH_REPO_FLAGS = frozenset({"-R", "--repo"})
+    GCLOUD_BOOLEAN_FLAGS = frozenset({"-q", "--quiet"})
+
+    def test_the_flag_tables_in_front_of_the_command_are_these(self):
+        self.assertEqual(cron_risk_gate._HELM_GLOBAL_VALUE_FLAGS, self.HELM_GLOBAL_VALUE_FLAGS)
+        self.assertEqual(cron_risk_gate._HELM_GLOBAL_BOOLEAN_FLAGS, self.HELM_GLOBAL_BOOLEAN_FLAGS)
+        self.assertEqual(cron_risk_gate._GH_REPO_FLAGS, self.GH_REPO_FLAGS)
+        self.assertEqual(cron_risk_gate._GCLOUD_BOOLEAN_FLAGS, self.GCLOUD_BOOLEAN_FLAGS)
+
+    def test_a_read_behind_a_known_flag_in_front_of_the_command_is_approved(self):
+        # Each command is a read the tests above approve, `helm -n prod list`,
+        # `helm list -A`, `gh pr -R o/r view 12 --json title` and
+        # `gcloud -q compute instances list`, with the flag from the table.
+        for flag in sorted(self.HELM_GLOBAL_VALUE_FLAGS):
+            with self.subTest(tool="helm", flag=flag):
+                self.assertEqual(cron_risk_gate._certain_command_words("helm", [flag, "prod", "list"], 1), ["list"])
+                if flag not in self.HELM_GLOBAL_VALUE_FLAGS_REFUSED_WITH_A_NEXT_WORD:
+                    self.assertIsNone(cron_command_policy_block(f"helm {flag} prod list", "high"))
+        self._assert_allowed(
+            [f"helm {flag} list -A" for flag in sorted(self.HELM_GLOBAL_BOOLEAN_FLAGS)]
+            + [f"gh pr {flag} o/r view 12 --json title" for flag in sorted(self.GH_REPO_FLAGS)]
+            + [f"gcloud {flag} compute instances list" for flag in sorted(self.GCLOUD_BOOLEAN_FLAGS)]
+        )
+
+    def test_the_scan_reads_a_comment_and_a_quote_as_the_shell_does(self):
+        # A `#` inside a word is a character of the word and starts no comment.
+        self.assertEqual(
+            cron_risk_gate._scan_shell("kubectl get pods#x"),
+            ("kubectl get pods#x", ["kubectl", "get", "pods#x"], False),
+        )
+        # The lexer refuses an unfinished single quote as well; the scan must
+        # not depend on that.
+        self.assertIsNone(cron_risk_gate._scan_shell("kubectl get pods 'x"))
 
     def test_the_scan_reads_a_backslash_in_double_quotes_as_the_shell_does(self):
         # The shell drops the backslash only in front of `$`, a backquote, `"`
