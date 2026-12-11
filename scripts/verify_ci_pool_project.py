@@ -714,12 +714,14 @@ GITOPS_SEED_CONTENT = "# GitOps Infrastructure Repo"
 # presence-only check green -- which is why presence alone is not the check.
 # The nightly cases that fail on a project whose note is missing or unread,
 # named in this check's messages: the declared-intent case of each declaring
-# stream, and the exposure sweep, whose report must name the note's path.
+# stream, the exposure sweep, whose report must name the note's path, and the
+# compliance-audit canary, whose broker-searched report splits the token postures.
 GITOPS_INTENT_NOTE_CASES = (
     "obtainability-declared-intent-no-finding",
     "obtainability-fleet-exposure-sweep",
     "compliance-declared-intent-no-finding",
     "compliance-declared-token-shields-siblings",
+    "fleet-audit-canary-shadow-run-stores-only",
     "patch-declared-intent-no-finding",
     "cost-declared-intent-no-finding",
     "stockout-declared-intent-no-finding",
@@ -1461,9 +1463,10 @@ _DENIAL_PATTERNS = (
 # A failed command with no stderr: nothing to match, nothing that says absent.
 NO_OUTPUT_REASON = "the command failed without output (killed, or gone before it could say why)"
 
-# gh with no credential at all (exit 4) names the login command; the read
-# never left the machine, so no path it was asked for is absent.
-_GH_NO_CREDENTIAL = re.compile(r"gh auth login")
+# gh with no credential at all (exit 4) names the login command, or, inside a
+# GitHub Actions workflow, the variable to set; the read never left the
+# machine, so no path it was asked for is absent.
+_GH_NO_CREDENTIAL = re.compile(r"gh auth login|set the GH_TOKEN environment variable")
 _UNREAD_PATTERNS = (
     re.compile(r"timed out after \d+s", re.I),
     re.compile(r"invalid_grant", re.I),

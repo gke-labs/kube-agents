@@ -225,7 +225,11 @@ func (r *PlatformAgentReconciler) busProvisionRefusedOnlyForWidth(ctx context.Co
 	if err != nil {
 		return false
 	}
-	current := a2aProvisionJobForm(agent, thirdFilter).Name
+	capAge, _, err := r.a2aCapBucketAgeFor(ctx, agent)
+	if err != nil {
+		return false
+	}
+	current := a2aProvisionJobForm(agent, thirdFilter, capAge).Name
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
 		if job.Name != current || !metav1.IsControlledBy(job, agent) || job.DeletionTimestamp != nil {

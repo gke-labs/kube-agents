@@ -1046,7 +1046,10 @@ def test_every_probe_the_catalog_declares_is_something_the_terraform_plants():
     for role, entry in _catalog()["roles"].items():
         if entry["cluster_slot"] is None:
             # A project-scoped probe, `<kind>/<name-prefix>*`: the Terraform
-            # names the object `<name-prefix>${var.cluster_prefix}`. A network
+            # names the object `<name-prefix>${var.cluster_prefix}`, with a
+            # literal suffix where the shape a check reads ends after the
+            # prefix (`gke-gone-<prefix>-0badf00d-vms`, `k8s2-svchc-<prefix>-fw`,
+            # the shapes GKE gives the rules it writes). A network
             # is the one kind named whole: bare, where a repository declaration
             # has to spell the object without knowing the prefix (the
             # declared-mtu-peering network), or as the project's own `default`,
@@ -1066,7 +1069,7 @@ def test_every_probe_the_catalog_declares_is_something_the_terraform_plants():
                         )
                     continue
                 prefix = prefix.removesuffix("*")
-                prefixed = rf'name\s*=\s*"{re.escape(prefix)}\$\{{var\.cluster_prefix\}}"'
+                prefixed = rf'name\s*=\s*"{re.escape(prefix)}\$\{{var\.cluster_prefix\}}[a-z0-9-]*"'
                 whole = rf'name\s*=\s*"{re.escape(prefix)}"|global/networks/{re.escape(prefix)}"'
                 pattern = f"{prefixed}|{whole}" if kind == "network" else prefixed
                 assert re.search(pattern, main), (

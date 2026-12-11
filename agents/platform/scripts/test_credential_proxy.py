@@ -4134,6 +4134,21 @@ class SlackRelayTest(unittest.TestCase):
                 headers={"x-oauth-scopes": "chat:write", "other": "ignored"},
             )
 
+    def test_download_refuses_a_url_that_names_an_ip_literal(self):
+        for url in (
+            "https://[::1%25.slack.com]/files-pri/T123-F1/x",
+            "https://[fe80::1%25x.slack.com]:8443/files-pri/T123-F1/x",
+            "https://[v1.slack.com]/files-pri/T123-F1/x",
+            "https://user@[v1.slack.com]/files-pri/T123-F1/x",
+            "https://[::1]/files-pri/T123-F1/x",
+            "https://files%25.slack.com/files-pri/T123-F1/x",
+        ):
+            with self.subTest(url=url):
+                with mock.patch.object(credential_proxy.urllib.request, "build_opener") as build_opener:
+                    with self.assertRaisesRegex(ValueError, "slack.com host"):
+                        self.relay().download("T123", url)
+                build_opener.assert_not_called()
+
     def relay(self):
         relay = SlackRelay.__new__(SlackRelay)
         relay.primary_client = self.FakeClient()
@@ -9397,10 +9412,43 @@ class ServeRefusesAnUnauthenticatedTCPListenerTest(unittest.TestCase):
 class ServeTestsPutTheSharesBackTest(unittest.TestCase):
     """Each class that calls `serve` leaves the role shares as it found them."""
 
+    @staticmethod
+    def _calls_serve(case):
+        stack = [
+            member.__code__
+            for member in vars(case).values()
+            if isinstance(member, types.FunctionType)
+        ]
+        while stack:
+            code = stack.pop()
+            if "serve" in code.co_names:
+                return True
+            stack.extend(const for const in code.co_consts if isinstance(const, types.CodeType))
+        return False
+
     def test_each_serve_class_restores_the_shares(self):
+        import test_credential_proxy_metrics
+
         for attribute in _SERVE_SHARES:
             self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
-        for case in (BackendSocketModeTest, ServeArmsTheReadOnlyGateTest, ServeRefusesAnUnauthenticatedTCPListenerTest):
+        cases = (
+            BackendSocketModeTest,
+            ServeArmsTheReadOnlyGateTest,
+            ServeRefusesAnUnauthenticatedTCPListenerTest,
+            ServeStartsNoRelayOnAnExecPodTest,
+            test_credential_proxy_metrics.ServeWiringTest,
+        )
+        discovered = {
+            obj
+            for module in (sys.modules[__name__], test_credential_proxy_metrics)
+            for obj in vars(module).values()
+            if isinstance(obj, type)
+            and issubclass(obj, unittest.TestCase)
+            and obj is not ServeTestsPutTheSharesBackTest
+            and self._calls_serve(obj)
+        }
+        self.assertSetEqual(set(cases), discovered)
+        for case in cases:
             with self.subTest(case=case.__name__):
                 before = {attribute: getattr(CredentialProxyHandler, attribute) for attribute in _SERVE_SHARES}
                 result = unittest.TestResult()
@@ -13730,6 +13778,19 @@ class TeamsSocketConnectTest(unittest.TestCase):
         )
         self.assertFalse(credential_proxy.is_trusted_teams_service_url("https://amer.botapi.skype.com/"))
 
+    def test_teams_service_url_that_names_an_ip_literal_is_refused(self):
+        self.assertTrue(credential_proxy.is_trusted_teams_service_url("https://smba.trafficmanager.net/teams/"))
+        self.assertTrue(credential_proxy.is_trusted_teams_service_url("https://europe.botframework.com/"))
+        for url in (
+            "https://[::1%25.botframework.com]/",
+            "https://[fe80::1%25x.botframework.com]:8443/teams/",
+            "https://[v1.botframework.com]/",
+            "https://[::1]/",
+            "https://amer%25.botframework.com/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(credential_proxy.is_trusted_teams_service_url(url))
+
     def test_teams_socket_replaces_goes_upstream_as_its_header(self):
         status, _, _, lines, opened = self._post({"geo": "apac", "replaces": self.CONNECTION_ID})
         self.assertEqual(HTTPStatus.OK, status)
@@ -13844,6 +13905,12 @@ class TeamsSocketConnectTest(unittest.TestCase):
             self._answer(url="https://kube.service.signalr.net/client/ x"),
             self._answer(url="https://kube.service.signalr.net/\nclient/"),
             self._answer(url=" https://kube.service.signalr.net/client/"),
+            self._answer(url="https://[::1%25.service.signalr.net]:8443/"),
+            self._answer(url="https://[fe80::1%25x.service.signalr.net]/client/"),
+            self._answer(url="https://[::1]/client/"),
+            self._answer(url="https://[v1.service.signalr.net]/client/"),
+            # No bracket: only the refused-characters half of the check refuses it.
+            self._answer(url="https://amer%25.service.signalr.net/"),
             # accessToken
             no_token,
             self._answer(accessToken=""),
@@ -13905,6 +13972,14 @@ class TeamsSocketConnectTest(unittest.TestCase):
         self.assertRegex(
             signalr_go,
             rf'\bsocketHostSuffix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_SIGNALR_HOST)}"',
+        )
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostRefusedChars\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_HOST_REFUSED_CHARS)}"',
+        )
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostIPLiteralPrefix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX)}"',
         )
         geos = re.search(r"\bsocketGeos\s*=\s*\[\]string\{([^}]*)\}", socket_go)
         self.assertIsNotNone(geos, "socket.go no longer declares socketGeos as a string slice literal")
@@ -15478,6 +15553,8 @@ class ServeStartsNoRelayOnAnExecPodTest(unittest.TestCase):
         pass
 
     def setUp(self):
+        for attribute in _SERVE_SHARES:
+            self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.policy_path = Path(self.tmp.name) / "policy.json"

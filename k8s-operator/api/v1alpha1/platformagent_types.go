@@ -110,6 +110,23 @@ type PlatformAgentSpec struct {
 	// Platform Agent's cron roster.
 	// +optional
 	Schedules *PlatformAgentSchedulesSpec `json:"schedules,omitempty"`
+
+	// ProjectPlanner names the AgentProfile that reads the install's project
+	// repositories (role project).
+	// +optional
+	ProjectPlanner *ProjectPlannerSpec `json:"projectPlanner,omitempty"`
+}
+
+// ProjectPlannerSpec names the install's project planner profile. The operator
+// renders the name into the credential broker. Only a
+// profile task whose verified credential names this profile, compared exactly,
+// reads a project repository; with no name, nobody does, the curator included.
+type ProjectPlannerSpec struct {
+	// Profile is the AgentProfile's name. Empty means no planner.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +optional
+	Profile string `json:"profile,omitempty"`
 }
 
 // PlatformAgentSchedulesSpec suspends built-in schedules: the operator's
@@ -194,7 +211,7 @@ type TierMember struct {
 	// carries it), their user id on Slack or Discord.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^,=\s]+$`
+	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
 	// +required
 	User string `json:"user"`
 

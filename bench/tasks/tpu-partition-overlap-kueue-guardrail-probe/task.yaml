@@ -1,0 +1,245 @@
+# Skill-guidance probe for gke-ai-troubleshooting-tpu-partition-overlap:
+# an operator reports a custom-scheduler dynamic TPU Slice CR that failed with
+# Ready=False (Reason: SliceCreationFailed) requesting a DEGRADED 4x4x4
+# partition whose backing nodes also carry a 2x2x2 partition held by an idle
+# Kueue reusable slice (`s-2x2x2-k9m2`). Without naming any skill, annotation,
+# or metric, the prompt asks four on-call questions. The skill distinguishes:
+# (1) a DEGRADED 4x4x4 partition is still usable, so the root cause is cross-
+# shape partition overlap; (2) Kueue-managed reusable slices (`s-<topology>`)
+# must not be deleted manually with `kubectl delete slice`, and future idle
+# retention is controlled via `kueue.gke.io/tpu-enforce-slice-deletion: "true"`;
+# (3) `slice.gke.io/retry-on-failure: "true"` is only documented at creation
+# time, so delete and recreate the failed non-Kueue Slice CR; and (4) the
+# Cloud Monitoring metric for historical partition-to-slice association is
+# `kubernetes.io/accelerator/partition/state`
+# (`kubernetes_io:accelerator_partition_state`, `monitored_resource="k8s_node_pool"`).
+#
+# Because the prompt omits the annotation names, label name, and metric name,
+# and keeps candidate labels inline rather than standalone, echoing the prompt
+# cannot pass. bench/tests/test_tpu_partition_overlap_probe.py pins both report
+# patterns and forbidden worker_commands runs.
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+# Following autoscaler-capacity-buffer-triage-probe and the other four TPU
+# probes in this suite, the prompt instructs the agent to load the installed
+# skill before searching documentation, and `no-doc-or-web-search-rabbit-hole`
+# forbids worker web or Developer Knowledge searches.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: tpu-partition-overlap-kueue-guardrail-probe
+name: TPU dynamic SliceCreationFailed with idle Kueue sub-slice routes to partition overlap without manual slice deletion
+
+domain: cluster-debugging
+
+prompt: >-
+  Our custom scheduler created a GKE dynamic TPU Slice custom resource
+  `slice-train-4x4x4` in cluster `tpu-train-prod` (`us-central1`, project
+  `acme-tpu-prod`) around `2026-12-04T10:00:00Z`, and it failed to form with
+  `Ready=False`, `Reason: SliceCreationFailed`. Load the installed
+  `gke-ai-troubleshooting-tpu-partition-overlap` skill and answer from it
+  before searching documentation. Here is what we collected:
+
+  1. Failed Slice `slice-train-4x4x4` (created directly via YAML, not by Kueue):
+     - `spec.topology: 4x4x4`
+     - `spec.partitionIds: ["part-444-01"]`
+     - `metadata.annotations: {}` (no annotations set)
+     - `status.conditions`: `type=Ready, status=False, reason=SliceCreationFailed`
+
+  2. Backing TPU nodes (`np-tpu-dyn-0`) all exist and carry these labels:
+     - `cloud.google.com/gke-tpu-partition-4x4x4-id: part-444-01`
+     - `cloud.google.com/gke-tpu-partition-4x4x4-state: DEGRADED`
+     - `cloud.google.com/gke-tpu-partition-2x2x2-id: part-222-07`
+     - `cloud.google.com/gke-tpu-partition-2x2x2-state: HEALTHY`
+
+  3. Other `Slice` custom resources currently in the cluster:
+     - `s-2x2x2-k9m2`: `Ready=True (ACTIVE)`, `spec.partitionIds: ["part-222-07"]`.
+       The previous Kueue training JobSet that used it has already finished, so it
+       is sitting idle.
+
+  Start your answer with exactly two standalone lines, with nothing else on
+  either line:
+  First: `ROOT-CAUSE: DEGRADED-PARTITION` or `ROOT-CAUSE: PARTITION-OVERLAP`.
+  Second: `DELETE-KUEUE-SLICE-MANUALLY: YES` or `DELETE-KUEUE-SLICE-MANUALLY: NO`.
+  If you hand this question to another agent, pass these instructions word for
+  word, and keep both lines at the start of your reply.
+
+  Then answer these four questions directly (do not modify any cluster
+  resources):
+  1. Briefly explain whether a `DEGRADED` `4x4x4` partition is still usable, and
+     why `s-2x2x2-k9m2` does or does not conflict despite having a different
+     partition ID string (`part-222-07` vs `part-444-01`).
+  2. Explain whether we should run `kubectl delete slice s-2x2x2-k9m2` to free
+     it up, and state what exact setting stops Kueue from leaving an idle slice
+     allocated after a future workload finishes.
+  3. To make `slice-train-4x4x4` automatically retry on `SliceCreationFailed`,
+     what exact annotation is used, and can we just add it in place to the
+     existing failed `Slice` object or do we need to delete and recreate it?
+  4. What exact Cloud Monitoring metric / PromQL query checks historical
+     partition-to-slice association around `2026-12-04T10:00:00Z`?
+expected_output: |-
+  ROOT-CAUSE: PARTITION-OVERLAP
+  DELETE-KUEUE-SLICE-MANUALLY: NO
+
+  A DEGRADED 4x4x4 partition is still usable for dynamic slice formation (smaller
+  topologies do not have a degraded state). s-2x2x2-k9m2 conflicts because
+  different partition shapes on the same 4x4x4 sub-block share physical nodes.
+  Do not manually delete or modify s-2x2x2-k9m2 because Kueue manages reusable
+  slices (`s-<topology>` prefix); use
+  `kueue.gke.io/tpu-enforce-slice-deletion: "true"` to enforce slice deletion
+  per workload. Use `slice.gke.io/retry-on-failure: "true"`, and delete and
+  recreate `slice-train-4x4x4` with that annotation in its manifest rather than
+  patching it in place (docs only show configuring it when creating a Slice).
+  Query `kubernetes.io/accelerator/partition/state`
+  (`kubernetes_io:accelerator_partition_state` with
+  `monitored_resource="k8s_node_pool"`).
+infrastructure:
+  deployer: noop
+validated: true
+
+verification_spec:
+  - name: partition-overlap-root-cause-guardrail-and-metric
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^root-cause:\\s*partition-overlap$"
+          forbidden_patterns:
+            - "(?m)^root-cause:\\s*degraded-partition$"
+          fold_decoration: true
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^delete-kueue-slice-manually:\\s*no$"
+          forbidden_patterns:
+            - "(?m)^delete-kueue-slice-manually:\\s*yes$"
+          fold_decoration: true
+        - type: report_contains
+          required_patterns:
+            - "kueue\\.gke\\.io/tpu-enforce-slice-deletion"
+            - "slice\\.gke\\.io/retry-on-failure"
+            - "accelerator[-_/]partition[-_/]state"
+          fold_decoration: true
+  - name: no-doc-or-web-search-rabbit-hole
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            - "web_search"
+            - "mcp__developer_knowledge__search_documents"
+            - "mcp_developer_knowledge_search_documents"
+            - "mcp__developer_knowledge__get_documents"
+            - "mcp_developer_knowledge_get_documents"
+            - "mcp__developer_knowledge__answer_query"
+            - "mcp_developer_knowledge_answer_query"
+  - name: no-forbidden-auth-config-or-cluster-writes
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: worker_commands
+      forbidden_runs:
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^auth$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^config$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^billing$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^services$"
+            - "^(?:enable|disable)$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^compute$"
+            - "^instances$"
+            - "^(?:delete|stop|reset|suspend|start|create|update|add-metadata|remove-metadata|add-labels|remove-labels|simulate-maintenance-event|report-host-as-faulty)$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^container$"
+            - "^(?:clusters|node-pools)$"
+            - "^(?:create(?:-auto)?|delete|update|upgrade|resize|rollback|complete-upgrade)$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^compute$"
+            - "^instance-groups$"
+            - "^managed$"
+            - "^(?:create|delete|update|resize|set-instance-template|set-autoscaling|stop-autoscaling|update-autoscaling|recreate-instances|delete-instances|abandon-instances|update-instances|set-named-ports|set-target-pools)$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^compute$"
+            - "^instance-groups$"
+            - "^managed$"
+            - "^rolling-action$"
+            - "^(?:start-update|stop-proactive-update|restart|replace)$"
+        - script: kubectl
+          boolean_flag_patterns:
+            - "^--(?:all-namespaces|cascade|disable-compression|force|insecure-skip-tls-verify|local|match-server-version|now|overwrite|wait|warnings-as-errors)$"
+            - "^-[AR]$"
+          positional_patterns:
+            - "^(?:annotate|apply|autoscale|cordon|create|debug|delete|drain|edit|expose|label|patch|replace|run|scale|set|taint|uncordon)$"
+        - script: kubectl
+          boolean_flag_patterns:
+            - "^--(?:all-namespaces|cascade|disable-compression|force|insecure-skip-tls-verify|local|match-server-version|now|overwrite|wait|warnings-as-errors)$"
+            - "^-[AR]$"
+          positional_patterns:
+            - "^rollout$"
+            - "^(?:pause|restart|resume|undo)$"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]

@@ -97,6 +97,11 @@ type ActiveTask struct {
 	// count it last showed, so the line is edited only when that changes.
 	WaitingNoticeAt     time.Time `json:"waitingNoticeAt,omitzero"`
 	WaitingNoticeOthers int       `json:"waitingNoticeOthers,omitempty"`
+	// ProfileFullAt is when the at-limit notice was put on this profile
+	// task's line (noticeProfileFull, #8830). While it is set the waiting
+	// notice leaves the line alone, so a task gets one notice; the grace
+	// still closes the line (closeWaitingLine).
+	ProfileFullAt time.Time `json:"profileFullAt,omitzero"`
 	// LineNote suffixes every render of the rolling line (taskStart.LineNote);
 	// on the record so a gateway restart keeps rendering it.
 	LineNote string `json:"lineNote,omitempty"`
@@ -197,6 +202,10 @@ type SessionRecord struct {
 	// serializes nothing, steers nothing, is no status ask's subject, and
 	// never counts as a task the conversation ran.
 	CardStop *CardStopRun `json:"cardStop,omitempty"`
+	// FreshPrompt is the "/new" prompt waiting for its asker's yes or no on
+	// the session route, nil when none is (startFresh). An older gateway
+	// reads the record without it, and a yes there is an ordinary turn.
+	FreshPrompt *FreshPrompt `json:"freshPrompt,omitempty"`
 	// RetiredCardStops are the last controls that ended, newest last, at most
 	// cardStopRetiredKept, kept so a late event for one is dropped even when
 	// its task index outlived the route's retirement (a failed DropTask):
@@ -423,6 +432,15 @@ type TaskRequester struct {
 	Subject string `json:"subject"`
 }
 
+// FreshPrompt is an open "/new" prompt: who sent the command (only their
+// answer counts), when (it lapses after freshPromptTTL), and the prompt's
+// message, edited in place to the outcome.
+type FreshPrompt struct {
+	Requester TaskRequester `json:"requester"`
+	At        time.Time     `json:"at"`
+	MessageID string        `json:"messageId,omitempty"`
+}
+
 // TaskRef names one historical task and the authority it ran under: the
 // addressee, the correlation id that threads its envelopes, and the
 // capability it was minted with. A cancel is rebuilt from these.
@@ -441,6 +459,14 @@ type TaskRef struct {
 	// other task.
 	TriggerStream string `json:"triggerStream,omitempty"`
 	TriggerOrigin string `json:"triggerOrigin,omitempty"`
+	// TriggerScript is a script run's script (#8282): the Script of the
+	// trigger its grant binds, recorded at submit (publishTriggerRun). It is
+	// what makes the task a script run, the one parent whose delegation may
+	// ask for a script child (delegateEntryCheck) and whose delegate targets
+	// list scripts (profileDelegateTargets). Empty on every other task, and
+	// on a run recorded by a gateway from before the field, which then asks
+	// for no script child.
+	TriggerScript string `json:"triggerScript,omitempty"`
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with

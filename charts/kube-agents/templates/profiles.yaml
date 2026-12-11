@@ -238,34 +238,44 @@ resources:
     cpu: 500m
     memory: 512Mi
 {{- end }}
+{{- define "kube-agents.helpersProfileHead" -}}
+{{- $p := .p -}}
+{{- $r := .root -}}
+{{- $reg := include "kube-agents.imageRegistry" $r -}}
+{{- $tag := ($r.Values.platformAgent.deployment.image.tag | default $r.Chart.AppVersion) | toString -}}
+---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: {{ .name | quote }}
+  namespace: {{ $r.Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" $r | nindent 4 }}
+spec:
+  description: {{ $p.description | quote }}
+  persona:
+    image: {{ printf "%s:%s" (include "kube-agents.imageRepository" (dict "repository" $p.persona.image.repository "registry" $reg)) (($p.persona.image.tag | default $tag) | toString) | quote }}
+  harness:
+    image: {{ printf "%s:%s" (include "kube-agents.imageRepository" (dict "repository" $p.harness.image.repository "registry" $reg)) (($p.harness.image.tag | default $tag) | toString) | quote }}
+    model: {{ $p.harness.model | quote }}
+    maxTurns: {{ $p.harness.maxTurns }}
+  identity: {}
+{{- end }}
+{{- define "kube-agents.helpersProfileTail" }}
+  lifecycle:
+    activeDeadlineSeconds: {{ .lifecycle.activeDeadlineSeconds }}
+    ttlSecondsAfterFinished: {{ .lifecycle.ttlSecondsAfterFinished }}
+  concurrency: {{ .concurrency }}
+  resources:
+    {{- toYaml .resources | nindent 4 }}
+{{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled }}
 {{- /* values.yaml's profiles.helpers block, under what the install sets: a
 `helm upgrade --reuse-values` from a release before this key carries only the
 keys someone set (enabled, say), never the chart's defaults.
 tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. */}}
-{{- $hp := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.helpers) -}}
-{{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
-{{- $personaRepo := include "kube-agents.imageRepository" (dict "repository" $hp.persona.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $personaTag := ($hp.persona.image.tag | default $defaultTag) | toString -}}
-{{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $hp.harness.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $harnessTag := ($hp.harness.image.tag | default $defaultTag) | toString }}
----
-apiVersion: kubeagents.x-k8s.io/v1alpha1
-kind: AgentProfile
-metadata:
-  name: {{ "helpers" | quote }}
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "kube-agents.labels" . | nindent 4 }}
-spec:
-  description: {{ $hp.description | quote }}
-  persona:
-    image: {{ printf "%s:%s" $personaRepo $personaTag | quote }}
-  harness:
-    image: {{ printf "%s:%s" $harnessRepo $harnessTag | quote }}
-    model: {{ $hp.harness.model | quote }}
-    maxTurns: {{ $hp.harness.maxTurns }}
-  identity: {}
+{{- $hp := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.helpers) }}
+{{ include "kube-agents.helpersProfileHead" (dict "root" . "name" "helpers" "p" $hp) }}
   allowedTiers:
     {{- toYaml $hp.allowedTiers | nindent 4 }}
   {{- /* Not a value: scriptsOnly is what the profile is. An AgentProfile CRD
@@ -296,12 +306,105 @@ spec:
       required: false
     - name: min_excess_over_floor
       required: false
+  {{- include "kube-agents.helpersProfileTail" $hp }}
+{{- end }}
+{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}
+{{- $hc := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (dict
+  "description" "Deterministic helper-script runner for one target cluster: each task runs one script from the profile's allowlist against the cluster it names, with no model turn."
+  "persona" (dict "image" (dict "repository" "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster"))
+  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 4) (deepCopy .Values.profiles.helpersCluster) }}
+{{ include "kube-agents.helpersProfileHead" (dict "root" . "name" "helpers-cluster" "p" $hc) }}
+  allowedTiers:
+    - read
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpersCluster.enabled" "field" "scriptsOnly") }}
+  scriptsOnly: true
+  parameters:
+    - name: project
+      required: true
+    - name: cluster
+      required: true
+    - name: location
+      required: true
+  {{- include "kube-agents.helpersProfileTail" $hc }}
+{{- end }}
+{{- /*
+The project planner's AgentProfile (agents/project-planner/persona, #8279), when
+both `.Values.platformAgent.enabled` and `.Values.profiles.projectPlanner.enabled`
+are true. Its defaults sit here for the same --reuse-values reason as the
+fleet-audit profile's; tests/test_optional_profiles.py holds them equal to
+values.yaml's.
+*/}}
+{{- define "kube-agents.projectPlannerProfileDefaults" -}}
+description: >-
+  Answers questions about the install's own history, read-only: is anyone
+  already working on this, what happened last time, who owns it, what did
+  we decide. Reads the managed repositories' issues and pull requests and
+  the reviewed decision and lesson records, cites every finding, and never
+  reads a cluster or writes.
+persona:
+  image:
+    repository: ghcr.io/gke-labs/kube-agents/persona-project-planner
+    tag: ""
+harness:
+  image:
+    repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+    tag: ""
+  model: model-default
+  maxTurns: 90
+allowedTiers:
+  - read
+repositoryReads: true
+lifecycle:
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 600
+concurrency: 1
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 2Gi
+{{- end }}
+{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.projectPlanner .Values.profiles.projectPlanner.enabled }}
+{{- $pp := mergeOverwrite (include "kube-agents.projectPlannerProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.projectPlanner) -}}
+{{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
+{{- $personaRepo := include "kube-agents.imageRepository" (dict "repository" $pp.persona.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
+{{- $personaTag := ($pp.persona.image.tag | default $defaultTag) | toString -}}
+{{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $pp.harness.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
+{{- $harnessTag := ($pp.harness.image.tag | default $defaultTag) | toString }}
+---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: {{ "project-planner" | quote }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  description: {{ $pp.description | quote }}
+  persona:
+    image: {{ printf "%s:%s" $personaRepo $personaTag | quote }}
+  harness:
+    image: {{ printf "%s:%s" $harnessRepo $harnessTag | quote }}
+    model: {{ $pp.harness.model | quote }}
+    maxTurns: {{ $pp.harness.maxTurns }}
+  identity: {}
+  allowedTiers:
+    {{- toYaml $pp.allowedTiers | nindent 4 }}
+  {{- /* An AgentProfile CRD from before spec.repositoryReads would prune it
+  silently: the profile would render, and its reads would all be refused.
+  Only true needs the guard; dropping false changes nothing. */}}
+  {{- if $pp.repositoryReads }}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.projectPlanner.enabled" "field" "repositoryReads") }}
+  {{- end }}
+  repositoryReads: {{ $pp.repositoryReads }}
   lifecycle:
-    activeDeadlineSeconds: {{ $hp.lifecycle.activeDeadlineSeconds }}
-    ttlSecondsAfterFinished: {{ $hp.lifecycle.ttlSecondsAfterFinished }}
-  concurrency: {{ $hp.concurrency }}
+    activeDeadlineSeconds: {{ $pp.lifecycle.activeDeadlineSeconds }}
+    ttlSecondsAfterFinished: {{ $pp.lifecycle.ttlSecondsAfterFinished }}
+  concurrency: {{ $pp.concurrency }}
   resources:
-    {{- toYaml $hp.resources | nindent 4 }}
+    {{- toYaml $pp.resources | nindent 4 }}
 {{- end }}
 {{- /*
 Profiles of the install's own (profiles.custom): one AgentProfile per entry,
@@ -337,7 +440,7 @@ resources:
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.custom }}
 {{- $root := . -}}
-{{- $reserved := list "tse" "cluster" "fleet-audit" "helpers" "platform" "session" -}}
+{{- $reserved := list "tse" "cluster" "fleet-audit" "helpers" "helpers-cluster" "project-planner" "platform" "session" -}}
 {{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
 {{- $seen := dict -}}
 {{- range $entry := .Values.profiles.custom }}

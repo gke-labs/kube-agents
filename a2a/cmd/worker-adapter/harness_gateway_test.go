@@ -32,7 +32,7 @@ func TestFakeCoreAgentHarness(t *testing.T) {
 	}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if k != coreAgentGatewayURLEnv && coreAgentWithheld(k) {
+		if k != coreAgentGatewayURLEnv && k != coreAgentStreamIdleEnv && coreAgentWithheld(k) {
 			fmt.Fprintf(os.Stderr, "the harness's env has %s\n", k)
 			os.Exit(5)
 		}
@@ -120,7 +120,7 @@ func TestACoreAgentWorkerCallsTheGatewayThroughOneProxy(t *testing.T) {
 	for k, v := range pod {
 		podEnv = append(podEnv, k+"="+v)
 	}
-	podEnv = append(podEnv, "PATH="+os.Getenv("PATH"), "HOME="+t.TempDir())
+	podEnv = append(podEnv, "PATH="+os.Getenv("PATH"), "HOME="+t.TempDir(), coreAgentStreamIdleEnv+"=1")
 	started := 0
 	start := func(gateway string, log *slog.Logger) (*workeradapter.GatewayProxy, error) {
 		started++
@@ -136,6 +136,11 @@ func TestACoreAgentWorkerCallsTheGatewayThroughOneProxy(t *testing.T) {
 	}
 	if got := envValue(env, coreAgentGatewayURLEnv); got != proxy.URL || !strings.HasPrefix(got, "http://127.0.0.1:") || envCount(env, coreAgentGatewayURLEnv) != 1 {
 		t.Errorf("%s=%q (x%d), want the proxy's loopback URL %q once", coreAgentGatewayURLEnv, got, envCount(env, coreAgentGatewayURLEnv), proxy.URL)
+	}
+	// The proxy's idle bound, for the harness's retry (#9058): the
+	// adapter's, never the pod's.
+	if got := envValue(env, coreAgentStreamIdleEnv); got != "120000" || envCount(env, coreAgentStreamIdleEnv) != 1 {
+		t.Errorf("%s=%q (x%d), want the proxy's bound, 120000, once", coreAgentStreamIdleEnv, got, envCount(env, coreAgentStreamIdleEnv))
 	}
 	for k := range pod {
 		if k != "A2A_MODEL" && k != coreAgentGatewayURLEnv && envCount(env, k) != 0 {
