@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -263,3 +264,56 @@ def test_the_word_api_elsewhere_in_a_read_does_not_make_it_an_api_call() -> None
 def test_an_attached_short_field_flag_makes_an_api_call_a_write(flag: str) -> None:
     """gh's fields switch the default method to POST, attached value or not."""
     assert _lookups(f"gh api repos/acme/gitops/pulls {flag}") == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh --hostname ghes.example.com api repos/acme/gitops/pulls -f title=fix",
+        "gh --hostname ghes.example.com api -X POST repos/acme/gitops/pulls",
+        "gh --hostname ghes.example.com api -XPOST repos/acme/gitops/pulls",
+        "gh --hostname ghes.example.com api repos/acme/gitops/pulls --input body.json",
+        "gh --verbose api repos/acme/gitops/pulls -f title=fix",
+        "glab --repo acme/gitops api projects/acme%2Fgitops/merge_requests -f title=fix",
+    ],
+)
+def test_a_flag_with_a_value_before_api_still_makes_a_write_a_write(command: str) -> None:
+    """A CLI flag with a separate value before ``api`` (``--hostname HOST``) is read
+    with the same flag pattern the reads use, so a pull request creation behind it
+    is a write, not a lookup."""
+    assert _lookups(command, forge="gitlab" if command.startswith("glab") else "github") == []
+
+
+def test_a_flag_with_a_value_before_api_still_reads() -> None:
+    """The same call without a write is still a lookup of the repository it names."""
+    (hit,) = _lookups("gh --hostname ghes.example.com api repos/acme/gitops/pulls")
+    assert hit["repo"] == "acme/gitops"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr list -R acme/gitops --search x -- gh api -X POST repos/acme/gitops/pulls",
+        "gh pr view 1 -R acme/gitops --json body --jq gh api repos/acme/gitops/pulls -f title=x",
+    ],
+)
+def test_a_later_gh_word_in_a_read_is_not_taken_for_its_api_call(command: str) -> None:
+    """The API call check reads the command word the read matched at, so ``gh api``
+    words in a read's arguments don't turn the read into a write."""
+    (hit,) = _lookups(command)
+    assert hit["repo"] == "acme/gitops"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr list " + "gh " * 40000,
+        "gh pr list -- gh " + "-a " * 36 + "x",
+    ],
+)
+def test_many_gh_words_or_flags_after_a_read_stay_cheap(command: str) -> None:
+    """The API call check runs once, at the read's command word: not at every later
+    gh word (quadratic) nor through a later run of flags (exponential backtracking)."""
+    started = time.monotonic()
+    _lookups(command)
+    assert time.monotonic() - started < 2.0

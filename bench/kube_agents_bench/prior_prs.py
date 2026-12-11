@@ -122,32 +122,30 @@ def _api_writes(argv: list[str]) -> bool:
     return fields
 
 
-def _api_call(argv: list[str]) -> bool:
-    """Whether the argv is ``gh api``/``glab api``: ``api`` as the subcommand right
-    after the CLI and its flags, not a word anywhere (``gh pr list --search api``)."""
-    for at, word in enumerate(argv):
-        if os.path.basename(word) not in ("gh", "glab"):
-            continue
-        rest = argv[at + 1 :]
-        skip = False
-        for nxt in rest:
-            if skip:
-                skip = False
-                continue
-            if nxt in _REPO_FLAGS:
-                skip = True
-                continue
-            if nxt.startswith("-"):
-                continue
-            return nxt == "api"
-    return False
+#: ``gh api``/``glab api``: ``api`` as the subcommand after the CLI and its
+#: flags, by the same flag pattern the reads use, so ``gh --hostname HOST api``
+#: is an API call and ``gh pr list --search api`` is not. Matched only at the
+#: command word a read matched at.
+_API_CALL = re.compile(rf"(?:gh|glab){_CLI_FLAGS} api(?!\S)")
 
 
 def _reads(argv: list[str]) -> bool:
-    if not github_writes.runs_command(argv, _reads_at):
+    # The command word the read matched at, so the API call check reads that
+    # one word, where READ_COMMANDS' own pattern already ran: not a later
+    # gh/glab word in the same argv, and not every one of them.
+    matched: list[int] = []
+
+    def reads_at(words: list[str], index: int) -> bool:
+        if _reads_at(words, index):
+            matched.append(index)
+            return True
         return False
-    if _api_call(argv):
-        return not _api_writes(argv)
+
+    if not github_writes.runs_command(argv, reads_at):
+        return False
+    at = matched[-1]
+    if _API_CALL.match(" ".join([os.path.basename(argv[at]), *argv[at + 1 :]])):
+        return not _api_writes(argv[at + 1 :])
     return True
 
 
