@@ -151,6 +151,20 @@ written with its own field manager, never the operator's apply, so an operator f
 change, which applies the StatefulSet without an update strategy, leaves it as it stands after a
 rollback and doesn't release it either.
 
+**Amended 12/11 (#9227):** the record is raised from a tag before the roll, and was never
+lowered, so a version no server ran held the bus for good: a pin reverted before any pod moved, or
+a tag that doesn't name the binary it carries. The operator now also records, in
+`kubeagents.x-k8s.io/a2a-bus-server-version-ran`, the newest version any server has reported from
+`/varz`. It only ever raises it, from the servers, before anything reads it, so a value set down by
+hand can't fall below a server that runs now. When the record is above it, every server answers,
+and the operator no longer targets the recorded version, it lowers the record to it. It does so
+only where the StatefulSet is left on an image no newer than that. Mid-roll a server that is
+restarting doesn't answer, and one that came up on the new version has already raised the
+annotation, so a real roll is never undone. The record keeps its meaning, so an operator that
+doesn't know the annotation is guarded as before. With the annotation absent (state from before
+this release) it is seeded from the record, so a record stranded then is not lowered: it still
+needs the hand edit the upgrade notes give: the record set to the version every server's `/varz` shows.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field

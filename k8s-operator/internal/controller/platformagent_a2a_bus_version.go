@@ -217,6 +217,32 @@ func a2aBusVersionRecordOf(agent *agentv1alpha1.PlatformAgent) (*a2aBusVersionRe
 	return &rec, nil
 }
 
+// a2aBusRanAnnotation records, apart from the version record, the newest NATS
+// server version a bus server has reported from /varz: what has run on the
+// stores, never a target (#9227). It is only raised, by the operator, from
+// the servers. The version record keeps its meaning (the newest of what ran
+// and what a roll is about to run), so an operator that doesn't know this
+// annotation is guarded as before; this one lowers the record to it only
+// where the record names a version no server ran.
+const a2aBusRanAnnotation = "kubeagents.x-k8s.io/a2a-bus-server-version-ran"
+
+// a2aBusRanOf reads the ran record. Absent or unreadable, it is seeded from
+// the version record, and changed is true so the seed is written: state
+// from before the annotation is never taken as proof that its record didn't
+// run, so a record stranded then is not lowered.
+func a2aBusRanOf(agent *agentv1alpha1.PlatformAgent, rec *a2aBusVersionRecord, recErr error) (ran *a2aBusVersionRecord, changed bool) {
+	if raw, ok := agent.Annotations[a2aBusRanAnnotation]; ok {
+		var r a2aBusVersionRecord
+		if err := json.Unmarshal([]byte(raw), &r); err == nil {
+			return &r, false
+		}
+	}
+	if recErr != nil || rec == nil {
+		return nil, false
+	}
+	return &a2aBusVersionRecord{Version: rec.Version}, true
+}
+
 // Why the guard refused the image it was given.
 const (
 	// a2aBusImageOlder: its version is older than the record's.
@@ -379,6 +405,22 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		raised = &a2aBusVersionRecord{Version: srv.newest}
 		rec = raised
 	}
+	// What has run, apart from what is meant to (#9227): ran is raised from
+	// the servers here, before anything reads it, so a value set down by
+	// hand can't fall below a server that runs now. A record above every
+	// version that ran, while every server answers and the operator no
+	// longer targets it, was raised from a tag no server ever ran (a pin
+	// reverted before any pod moved, or a tag that doesn't name its binary):
+	// it goes back to ran, so the bus isn't held over it.
+	ran, ranChanged := a2aBusRanOf(agent, rec, recErr)
+	if srv.anyRead && (ran == nil || ran.Version.Less(srv.newest)) {
+		ran, ranChanged = &a2aBusVersionRecord{Version: srv.newest}, true
+	}
+	var lowered *a2aBusVersionRecord
+	if recErr == nil && rec != nil && ran != nil && ran.Version.Less(rec.Version) && srv.known && wantVersioned && wantV.Less(rec.Version) {
+		lowered = &a2aBusVersionRecord{Version: ran.Version}
+		rec = lowered
+	}
 	// A read that found a server answering behind the record keeps the next
 	// pass reading: a hold is recomputed on every pass, never reported
 	// Current because the bus looks steady (#8951). A server that doesn't
@@ -459,6 +501,18 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	}
 	if raised != nil && d.Record == nil {
 		d.Record = raised
+	}
+	// The record is lowered only where the StatefulSet is left on an image no
+	// newer than it: one that stays on the recorded version keeps the record,
+	// so a rollback mid-roll is still guarded.
+	if lowered != nil && d.Record == nil {
+		image := d.Image
+		if image == "" {
+			image = live
+		}
+		if v, ok := a2aBusImageVersion(image); ok && !lowered.Version.Less(v) {
+			d.Record = lowered
+		}
 	}
 	// A hold that advises an image (the record hold, an older image refused)
 	// advises one at or above the record. If an image at the record itself
@@ -578,10 +632,21 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		requeue = a2aBusWalkPoll
 	}
 	r.warnA2ABusVersion(agent, version)
-	if d.Record != nil {
-		raw, err := json.Marshal(d.Record)
-		if err != nil {
-			return a2aBusGuard{}, err
+	if d.Record != nil || ranChanged {
+		patch := map[string]string{}
+		if d.Record != nil {
+			raw, err := json.Marshal(d.Record)
+			if err != nil {
+				return a2aBusGuard{}, err
+			}
+			patch[a2aBusVersionAnnotation] = string(raw)
+		}
+		if ranChanged {
+			raw, err := json.Marshal(ran)
+			if err != nil {
+				return a2aBusGuard{}, err
+			}
+			patch[a2aBusRanAnnotation] = string(raw)
 		}
 		// A copy is patched, and only the annotation and resource version are
 		// taken back: the patch answers with the stored object, which would
@@ -593,14 +658,18 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		if patched.Annotations == nil {
 			patched.Annotations = map[string]string{}
 		}
-		patched.Annotations[a2aBusVersionAnnotation] = string(raw)
+		for k, v := range patch {
+			patched.Annotations[k] = v
+		}
 		if err := r.Patch(ctx, patched, client.MergeFrom(agent.DeepCopy())); err != nil {
 			return a2aBusGuard{}, fmt.Errorf("recording the A2A bus server version before its roll: %w", err)
 		}
 		if agent.Annotations == nil {
 			agent.Annotations = map[string]string{}
 		}
-		agent.Annotations[a2aBusVersionAnnotation] = string(raw)
+		for k, v := range patch {
+			agent.Annotations[k] = v
+		}
 		agent.ResourceVersion = patched.ResourceVersion
 	}
 	if d.Refused == "" {
