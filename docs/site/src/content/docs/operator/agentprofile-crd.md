@@ -147,7 +147,7 @@ After a rollback to a release before the field, that release's operator doesn't 
 
 `repositoryReads` lets this profile's tasks at the built-in `read` tier that name no cluster read the install's managed repositories. The dispatcher mints such a task a repository-read credential: no cluster, never a write permit. The credential broker admits it to the version-control read verbs alone: identity, clone, issue and pull request list and view, and branch view. Every other route refuses it.
 
-A task that names a cluster, carries a trigger, or runs at another tier or in unattended mode gets the credential it would without the field. Neither does a task delegated below a built-in schedule's run, though it runs at `read`: a built-in schedule reads repositories only through the broker's schedule table. A user schedule's run at the `read` tier, which runs as its creator, gets the credential, without its scheduled-run claim.
+A task that names a cluster, carries a trigger, or runs at another tier or in unattended mode gets the credential it would without the field. Neither does a task delegated below any scheduled or event-triggered run, built-in or user, though it runs at `read`: a built-in schedule reads repositories only through the broker's schedule table. A user schedule's own run at the `read` tier, which runs as its creator, gets the credential, as its creator's own turn would, without its scheduled-run claim.
 
 A person's own turn of the profile carries its requester on this credential but not the interactive claim, so a step that needs an interactive turn treats it as not one. Leave it unset unless the profile's persona reads repositories without a cluster, as a project planner does.
 
