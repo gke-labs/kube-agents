@@ -55,7 +55,7 @@ const (
 	// triggerRequesterBackend and triggerRequesterVerifiedBy are the
 	// requester stamp's backend and how the source was verified: the
 	// callout bound the subject to an unattended source's ServiceAccount.
-	triggerRequesterBackend    = "trigger"
+	triggerRequesterBackend    = capability.TriggerRequesterBackend
 	triggerRequesterVerifiedBy = "unattended-ksa"
 	// triggerAudienceKind is the audience kind of a trigger's task: no
 	// conversation reads it as it runs.
@@ -607,6 +607,9 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		// Its scope, recorded as a profile task's is: the scope its
 		// children are held to when it fans out (#6744).
 		Scope: scope,
+		// The script of the run's recorded trigger, the one its grant was
+		// minted with: what makes it a script run (TaskRef.TriggerScript).
+		TriggerScript: triggerScript(trigger),
 	}
 	// The schedule's cap on the run's model turns rides the task, for the
 	// worker to apply below its own (#8121).
@@ -653,7 +656,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
 		g.log.Error("trigger task index write failed", "taskId", taskID, "err", err)
 	}
-	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env); err != nil {
+	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend()); err != nil {
 		g.log.Error("trigger task publish failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
@@ -722,36 +725,81 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 	if run == nil {
 		return lib.TriggerStatusReply{Found: false}
 	}
-	addressee := ""
-	for _, t := range rec.Tasks {
-		if t.ID == q.TaskID {
-			addressee = t.Addressee
+	var ref *TaskRef
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == q.TaskID {
+			ref = &rec.Tasks[i]
 		}
 	}
-	if addressee == "" || !run.Published {
+	if ref == nil || ref.Addressee == "" || !run.Published {
 		return lib.TriggerStatusReply{Found: true, State: lib.StateSubmitted}
 	}
-	task, err := g.replayForTerminal(ctx, addressee, q.TaskID)
+	task, _, endedAt, err := g.replayForTerminalAt(ctx, ref.Addressee, q.TaskID)
 	if err != nil || task == nil || task.State == "" {
 		return lib.TriggerStatusReply{Found: true, State: lib.StateSubmitted}
 	}
 	reply := lib.TriggerStatusReply{Found: true, State: task.State, Terminal: task.Final}
-	// A completed run has no reason to record: only a run that ended
-	// otherwise (failed, rejected, canceled) carries one.
+	if task.Final && !endedAt.IsZero() {
+		// When the stream stored the terminal, so the run's completion time
+		// is its end and not when the operator asked.
+		reply.EndedAt = endedAt.UTC().Format(time.RFC3339Nano)
+	}
+	// A completed run's task has no reason to record: only a run that ended
+	// otherwise (failed, rejected, canceled) carries one. The run's record
+	// can still fail a completed run below (scheduledCauseNoStoredReport).
 	if task.Final && task.State != lib.StateCompleted && task.FinalMessage != nil {
 		reply.Reason = runReasonToken(joinTextParts(task.FinalMessage.Parts))
 	}
-	if task.Final {
-		// How the run's report was delivered, from its SCHEDULED_REPORTS
-		// record (scheduled_reports.go): omitted while there is none or it
-		// can't be read, so the reconciler asks again.
-		if delivery, why, err := g.scheduledRunStatus(ctx, rec, q.TaskID); err != nil {
-			g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
-		} else {
-			reply.Delivery, reply.DeliveryReason = delivery, why
+	if !task.Final {
+		return reply
+	}
+	// How the run's report was delivered, from its SCHEDULED_REPORTS
+	// record (scheduled_reports.go): omitted while there is none or it
+	// can't be read, so the reconciler asks again.
+	view, err := g.scheduledRunStatus(ctx, rec, q.TaskID)
+	if err != nil {
+		g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
+	}
+	expects := task.State == lib.StateCompleted && g.expectsStoredReport(rec, *ref)
+	if expects && (view == nil || view.Undecided) && g.triggerStatusHolds(endedAt) {
+		// The operator settles a run's outcome on the first terminal
+		// answer, and the relay's handling of the same terminal, which can
+		// come later, decides whether the record fails it: a record not
+		// yet written, or one a try wrote before it read the store (it
+		// went back untried with no time left), has not decided. So a run
+		// whose schedule stores its report answers not yet terminal until
+		// its record has decided, for triggerStatusHoldMax from the
+		// terminal at most; past that it answers as any run does, so a
+		// record that never decides still settles the run.
+		return lib.TriggerStatusReply{Found: true, State: lib.StateWorking}
+	}
+	if view != nil {
+		reply.Delivery, reply.DeliveryReason = view.Status, view.Reason
+		if task.State == lib.StateCompleted && view.Cause != "" {
+			// A completed run the record fails (scheduledCauseNoStoredReport):
+			// the schedule records it failed, with the cause as its reason.
+			reply.State, reply.Reason = lib.StateFailed, view.Cause
 		}
+		return reply
 	}
 	return reply
+}
+
+// triggerStatusHoldMax bounds how long after a run's terminal its status
+// reply holds back the terminal for want of a decided record
+// (handleTriggerStatus). It covers the relay's record retries
+// (scheduledRecordAttempts, scheduledPostRetryDelay apart) and a try that
+// went back for want of time, and stays inside the operator's grace past a
+// run's deadline before it calls the run lost (agentScheduleLostGrace, five
+// minutes) with two minutes to spare: a run's terminal comes by its
+// deadline, so the hold never turns one lost. A record that decides later
+// than this still records its cause, but the run has settled completed.
+const triggerStatusHoldMax = 3 * time.Minute
+
+// triggerStatusHolds reports whether a terminal the stream stored at endedAt
+// is recent enough to hold back. A zero endedAt (none read) never holds.
+func (g *Gateway) triggerStatusHolds(endedAt time.Time) bool {
+	return !endedAt.IsZero() && g.scheduleClock().Sub(endedAt) < triggerStatusHoldMax
 }
 
 // triggerAuthority is the authority a trigger's task rides: the trigger as
@@ -867,7 +915,10 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 	// are sent again (the record is one per subject, and a second cancel for
 	// the same task is answered as the first).
 	if ref.Tier != "" {
-		if err := g.client.PublishDispatchStop(ctx, ref.Addressee, ref.ID); err != nil {
+		stopCtx, cancel := context.WithTimeout(ctx, dispatchStopWait)
+		err := g.client.PublishDispatchStop(stopCtx, ref.Addressee, ref.ID)
+		cancel()
+		if err != nil {
 			g.log.Error("trigger stop record publish failed", "taskId", q.TaskID, "profile", ref.Addressee, "err", err)
 			return refuse(lib.TriggerRefusedUnavailable, "the stop record could not be published")
 		}
@@ -938,6 +989,15 @@ func (g *Gateway) triggerKeysKept() int {
 		rate = DefaultTriggerRatePerHour
 	}
 	return max(triggerKeysKeptMin, rate*int(triggerKeyTTL/time.Hour)+1)
+}
+
+// triggerScript is the script a run's bound trigger names, "" for a run
+// that binds none (a user schedule's) or names none (a prompt run).
+func triggerScript(trigger *capability.Trigger) string {
+	if trigger == nil {
+		return ""
+	}
+	return trigger.Script
 }
 
 // mintTriggerGrant mints a trigger run's grant: triggerMint when a test sets
@@ -1075,7 +1135,11 @@ func (rec *SessionRecord) hasTask(taskID string) bool {
 
 // triggerTaskID derives the run's task id from its idempotency key and the
 // mint attempt, so the same run always names the same task (and the same
-// grant key) unless an earlier attempt's grant took it.
+// grant key) unless an earlier attempt's grant took it. The key already
+// names its trigger (lib.TriggerSubmit's validation: <source>/<kind>/<token>
+// for an event source, schedule/<ns>/<name>/<slot> or run-now/<ns>/<name>/
+// <token> for a schedule), so two triggers never share a key, and the hash
+// needs no trigger name of its own.
 func triggerTaskID(idempotencyKey string, attempt int) string {
 	sum := sha256.Sum256([]byte("trigger-run\x00" + idempotencyKey + "\x00" + strconv.Itoa(attempt)))
 	return "task-" + hex.EncodeToString(sum[:])[:triggerTaskIDHex*2]

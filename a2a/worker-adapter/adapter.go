@@ -113,12 +113,13 @@ type Config struct {
 	// rather than trusting either, because a mismatch is silent: the
 	// connection succeeds and every reply goes to an inbox the grants do not
 	// cover. A profile pod (ProfileExecutor) has no Session; its pod name
-	// names its consumers and inbox, and its profile is the addressee.
+	// names its inbox, its pod name and its task name a task connection's
+	// consumers and inbox (TaskStem), and its profile is the addressee.
 	PodName string
 
 	// ProfileExecutor marks a pod the dispatcher spawned for an AgentProfile
 	// (lib.EnvProfileExecutor): it publishes as Profile, with Session empty,
-	// and names its consumers for PodName. Required under a bus token for
+	// and names its consumers for PodName and the task (TaskStem). Required under a bus token for
 	// that shape, because without it an empty Session is refused as the
 	// session pod that lost its name.
 	ProfileExecutor bool
@@ -189,6 +190,10 @@ type Config struct {
 	// them in-process (core-agent): each turn's are built from these, with
 	// DelegateMCP's server after them on a session turn that may delegate.
 	PersonaMCP []persona.MCPServer
+	// AnswerOpensWith is the persona's answer contract (persona.Answer): a
+	// final answer whose first line opens with none of these is withheld and
+	// the task fails (answerWithheld). Nil checks nothing.
+	AnswerOpensWith []string
 	// DelegateMCP is the delegate server for a harness that takes its MCP
 	// servers in the stdin envelope (core-agent): a turn that may delegate
 	// gets it with that turn's socket and delegateTargets part in its env
@@ -348,9 +353,10 @@ func (c Config) Addressee() string {
 
 // consumerStem names this process's consumers on TASKS. A session pod's is its
 // session, which is also its pod name and its addressee. A profile pod's is
-// its pod name, not its profile: every pod of one AgentProfile shares the
-// addressee, and two of them running at once must not share consumer names
-// (the callout's profile narrowing grants exactly <pod>-<role>). Without a pod
+// its pod name and its task (TaskStem, lib.TaskConsumerStem), not its
+// profile: every pod of one AgentProfile shares the addressee, and two of
+// them running at once must not share consumer names (the callout's profile
+// narrowing grants exactly <pod>_<task>-<role>, on the task connection). Without a pod
 // name, which is the by-hand static-credential path, it is the addressee.
 func (c Config) consumerStem() string {
 	if c.TaskStem != "" {
@@ -722,6 +728,11 @@ type busConns struct {
 	js jetstream.JetStream
 }
 
+// rawConnTestOptions go on the raw connection after its own. Only tests set
+// them, to shorten nats.go's reconnect wait so that an outage longer than
+// its default budget takes a second rather than two minutes.
+var rawConnTestOptions []nats.Option
+
 // dialBus opens the pod's two bus connections with its credential.
 func dialBus(ctx context.Context, cfg Config) (*busConns, func(), error) {
 	return dialBusWith(ctx, cfg, nil)
@@ -805,7 +816,43 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 	// own authorization.timeout still caps the callout's share of the
 	// handshake (spec-nats-deployment.md); what the longer value buys is
 	// the dial, TLS and scheduling share of an attempt on a loaded host.
-	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1))
+	// closing is set when the pod closes the connection itself, so its own
+	// shutdown isn't logged as a loss: LastError keeps the last transient
+	// error, a permission violation for one, until a reconnect clears it.
+	var closing atomic.Bool
+	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1),
+		// nats.go also closes a connection for good when a server refuses it
+		// twice in a row with the same authentication error, whatever
+		// MaxReconnects says. A bus that restarts ahead of the auth callout
+		// that admits its clients does exactly that for a while, so a full
+		// bus restart would still end the pod (gke-labs#7090). The library
+		// connection rebuilds itself after such a close (lib.Client's
+		// rebuild); this one keeps trying instead. A pod the bus keeps
+		// refusing while it is up is the gateway's idle reap's to remove, as
+		// any idle pod is.
+		nats.IgnoreAuthErrorAbort(),
+		// The library connection logs its own drops; these say the same for
+		// this one, which carries the session's JetStream work.
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			if err != nil {
+				log.Warn("the bus connection dropped; reconnecting", "conn", "raw", "err", err)
+			}
+		}),
+		nats.ReconnectHandler(func(nc *nats.Conn) {
+			log.Info("the bus connection is back", "conn", "raw", "url", nc.ConnectedUrlRedacted())
+		}),
+		// A close that isn't the pod's own ends the task watcher
+		// (errBusClosed), and the pod exits.
+		nats.ClosedHandler(func(nc *nats.Conn) {
+			if closing.Load() {
+				return
+			}
+			if err := nc.LastError(); err != nil {
+				log.Error("the bus connection closed and will not reconnect", "conn", "raw", "err", err)
+			}
+		}),
+	)
+	rawOpts = append(rawOpts, rawConnTestOptions...)
 	nc, err := nats.Connect(cfg.NATSURL, append(rawOpts, lib.TLSOptions()...)...)
 	if err != nil {
 		c.Close()
@@ -818,6 +865,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
 	return &busConns{c: c, nc: nc, js: js}, func() {
+		closing.Store(true)
 		nc.Close()
 		c.Close()
 	}, nil
@@ -1530,6 +1578,15 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			reserve.Stop()
 			reserveC = nil
 		}
+		// From here a child's result is dropped (no open wait), so the
+		// gateway is told: it posts a later child's answer to the room
+		// instead of leaving it to this task (#7904). A refused request
+		// minted no child, so there is nothing to post; and a busy refusal
+		// gives its round back, which the next request reuses, so closing
+		// that round would post the retried round's answers too.
+		if wait.refusal == nil {
+			a.publishWaitClosed(wait.round)
+		}
 		log.Info("delegated tasks' wait settled", "task", a.taskID, "why", why,
 			"results", len(wait.got), "asked", len(wait.asked), "refused", wait.refusal != nil)
 		// A steer already taken for the next process (respawn mode) runs
@@ -1750,7 +1807,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 								"task", a.taskID, "outstanding", wait.outstanding())
 							// Not after a stop: the task isn't waiting any more.
 							if !canceled && !deadlineHit {
-								a.publishWorkingNote(waitingText(wait.outstanding()))
+								a.publishWaitingNote(wait.outstanding())
 							}
 							continue
 						} else if pendingTurns <= 0 && heldWhy != "" && !canceled && !deadlineHit {
@@ -2131,6 +2188,17 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			"reason", answerscrub.UnstructuredReasoningToken)
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
+	case sawResult && resultErr == "" && !delegated && a.cfg.AnswerOpensWith != nil && !persona.OpensAsDeclared(resultText, a.cfg.AnswerOpensWith):
+		// Not an answer the persona declares (#8767): most often the model's
+		// working ahead of it, which no word list can catch, so the persona
+		// says how an answer opens and anything else is withheld whole, never
+		// trimmed. The same token and notice as the arm above, which every
+		// gateway and the bench already know.
+		a.log.Warn("answer withheld: it doesn't open as the persona's answer contract declares",
+			"task", a.taskID, "harnessSession", a.harnessSession, "bytes", len(resultText),
+			"opensWith", a.cfg.AnswerOpensWith, "reason", answerscrub.UnstructuredReasoningToken)
+		state := lib.StateFailed
+		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
 		// A child that ran an allowlisted collector command returns the
 		// record that command printed, at the head of its result.
@@ -2503,15 +2571,44 @@ func (a *adapter) publishSteerRefusal(steer, reason string) {
 	a.log.Info("steer refusal published", "task", a.taskID)
 }
 
-// publishWorkingNote publishes text as a non-final working status-update,
-// best-effort like publishSteerRefusal: a dispatched task's word, mid-wait,
-// of what it is waiting on.
-func (a *adapter) publishWorkingNote(text string) {
+// publishWaitingNote publishes the waiting note for n delegated tasks still
+// out, with the childWait part beside its text, so a gateway that knows the
+// part doesn't post it: the delegated child's line shows the wait (#7904).
+func (a *adapter) publishWaitingNote(n int) {
 	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
 	defer cancel()
-	if err := a.publishWorking(ctx, text); err != nil {
-		a.log.Warn("working note publish failed", "task", a.taskID, "err", err)
+	parts := []lib.Part{{Kind: "text", Text: waitingText(n)}}
+	if p, err := lib.ChildWaitPart(lib.ChildWait{Outstanding: n}); err == nil {
+		parts = append(parts, p)
 	}
+	if err := a.publishWorkingParts(ctx, parts); err != nil {
+		a.log.Warn("waiting note publish failed", "task", a.taskID, "err", err)
+	}
+}
+
+// publishWaitClosed tells the gateway the task has stopped waiting on its
+// delegated tasks' round: the childWait part, closed, on a working status
+// with no text, so a gateway that doesn't know the part posts nothing.
+func (a *adapter) publishWaitClosed(round int) {
+	p, err := lib.ChildWaitPart(lib.ChildWait{Closed: true, Round: wireWaitRound(round)})
+	if err != nil {
+		a.log.Warn("wait-closed part not built", "task", a.taskID, "err", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
+	defer cancel()
+	if err := a.publishWorkingParts(ctx, []lib.Part{p}); err != nil {
+		a.log.Warn("wait-closed publish failed; a later child answer is left to this task", "task", a.taskID, "err", err)
+	}
+}
+
+// wireWaitRound is a wait's round as the closed part carries it: omitted
+// for round one, as a child result's is.
+func wireWaitRound(r int) int {
+	if r <= 1 {
+		return 0
+	}
+	return r
 }
 
 // publishStatusAcked builds a non-final status-update envelope once and
@@ -2528,6 +2625,11 @@ func (a *adapter) publishStatusAcked(ctx context.Context, state lib.TaskState) e
 // publishWorking publishes one non-final status-update in state working
 // carrying text: never the thing that moves the task, and never final.
 func (a *adapter) publishWorking(ctx context.Context, text string) error {
+	return a.publishWorkingParts(ctx, []lib.Part{{Kind: "text", Text: text}})
+}
+
+// publishWorkingParts is publishWorking with the message's parts given.
+func (a *adapter) publishWorkingParts(ctx context.Context, parts []lib.Part) error {
 	update := lib.StatusUpdate{
 		TaskID:    a.taskID,
 		ContextID: a.contextID,
@@ -2536,7 +2638,7 @@ func (a *adapter) publishWorking(ctx context.Context, text string) error {
 			Message: &lib.Message{
 				Role:      "agent",
 				MessageID: "msg-" + nuid.Next(),
-				Parts:     []lib.Part{{Kind: "text", Text: text}},
+				Parts:     parts,
 			},
 		},
 		Final: false,
@@ -2643,6 +2745,12 @@ func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string)
 		// The same rule as the result: withheld, not attached.
 		evidence = ""
 	}
+	if a.cfg.AnswerOpensWith != nil && !persona.OpensAsDeclared(evidence, a.cfg.AnswerOpensWith) {
+		// The persona's answer contract, likewise (#8767): a failed turn's
+		// text that doesn't open as an answer is the model's working, and
+		// it isn't attached as partial output either.
+		evidence = ""
+	}
 	if evidence = a.scrub(evidence); evidence != "" {
 		text += "\npartial output:\n" + truncate(evidence, failureEvidenceCap)
 	}
@@ -2722,10 +2830,10 @@ func unstructuredReasoningReason(harnessSession string) string {
 // threshold has reaped it, is not an error.
 func (a *adapter) sessionConsumer(ctx context.Context, role, filter string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
 	name := lib.SessionConsumerName(a.cfg.consumerStem(), role)
-	// A reused session and a warm profile worker run task after task under
-	// one stem (a profile worker's is the pod's until its confirms carry a
-	// task credential), so the previous task's consumer goes first rather
-	// than lending this one its delivery state.
+	// A reused session runs task after task under one stem, so the previous
+	// task's consumer goes first rather than lending this one its delivery
+	// state. A profile worker's stem is its task's (TaskStem): the delete
+	// removes whatever stands under that task's names.
 	if a.cfg.SessionReuse || a.cfg.ProfileExecutor {
 		_ = deleteConsumer(ctx, a.nc, a.js, name)
 	}

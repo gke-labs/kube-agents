@@ -475,8 +475,9 @@ func (r *PlatformAgentReconciler) dispatchConfigLiveProfiles(ctx context.Context
 
 // a2aDispatchableProfiles splits the bound profiles the identity map admits
 // into the ones the dispatcher may take (every bus server has loaded the
-// profile's config, or the dispatch config already lists it live) and the
-// names of the ones held until the bus has. A refused profile is in neither.
+// profile's config and every proxy replica its identities, or the dispatch
+// config already lists it live) and the names of the ones held until they
+// have. A refused profile is in neither.
 func (r *PlatformAgentReconciler) a2aDispatchableProfiles(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) ([]agentv1alpha1.AgentProfile, []string, error) {
 	if len(profiles) == 0 {
 		return profiles, nil, nil
@@ -486,6 +487,17 @@ func (r *PlatformAgentReconciler) a2aDispatchableProfiles(ctx context.Context, a
 		return nil, nil, fmt.Errorf("reading which profiles every A2A bus server has loaded: %w", err)
 	}
 	live, err := r.dispatchConfigLiveProfiles(ctx, agent)
+	if err != nil {
+		return nil, nil, err
+	}
+	// And every kube-proxy and broker replica holds the profile at its
+	// current identities (proxyHeldProfiles): before then a worker's
+	// credential is refused at a replica still on the older map.
+	names := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		names = append(names, p.Name)
+	}
+	proxyHeld, err := proxyHeldProfiles(ctx, r.a2aReader(), agent, names)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -500,7 +512,7 @@ func (r *PlatformAgentReconciler) a2aDispatchableProfiles(ctx context.Context, a
 		if resolved[p.Name].refused != nil {
 			continue
 		}
-		if loaded.has(p.Name) || live[p.Name] {
+		if (loaded.has(p.Name) && !proxyHeld[p.Name]) || live[p.Name] {
 			dispatchable = append(dispatchable, p)
 		} else {
 			held = append(held, p.Name)
@@ -509,8 +521,9 @@ func (r *PlatformAgentReconciler) a2aDispatchableProfiles(ctx context.Context, a
 	return dispatchable, held, nil
 }
 
-// agentProfileCardHeld reports whether the profile's card waits for the bus:
-// no bus server set has loaded its config yet and the directory has no live
+// agentProfileCardHeld reports whether the profile's card waits for the bus
+// or the proxies: no bus server set has loaded its config yet, or a proxy
+// replica its identities (proxyHeldProfiles), and the directory has no live
 // card for it. A card already published stays (the profile was dispatchable
 // when it went out). A directory that can't be read holds nothing here:
 // publishCard meets the same failure and reports it.
@@ -519,7 +532,11 @@ func (r *AgentProfileReconciler) agentProfileCardHeld(ctx context.Context, agent
 	if err != nil {
 		return false, err
 	}
-	if loaded.has(p.Name) || !isDNS1123LabelToken(p.Name) {
+	proxyHeld, err := proxyHeldProfiles(ctx, r.apiReader(), agent, []string{p.Name})
+	if err != nil {
+		return false, err
+	}
+	if (loaded.has(p.Name) && !proxyHeld[p.Name]) || !isDNS1123LabelToken(p.Name) {
 		return false, nil
 	}
 	if _, _, ok := operatorBusPrincipal(); !ok {

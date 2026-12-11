@@ -162,7 +162,7 @@ var ErrOverRenderedLimits = errors.New("snapshot does not fit the operator's ren
 // (widenedMaxConsumers).
 func withRenderedLimits(cfg nats.StreamConfig, policy StreamPolicy) nats.StreamConfig {
 	cfg.MaxBytes = policy.MaxBytes
-	cfg.MaxAge = policy.MaxAge
+	cfg.MaxAge = widenedMaxAge(cfg.MaxAge, policy.MaxAge, policy.KeepWiderMaxAge)
 	cfg.MaxConsumers = widenedMaxConsumers(cfg.MaxConsumers, policy.MaxConsumers)
 	return cfg
 }
@@ -179,6 +179,21 @@ func widenedMaxConsumers(snapshot, rendered int) int {
 		return snapshot
 	}
 	return rendered
+}
+
+// widenedMaxAge is the max_age a forward restore creates a stream with: the
+// render's, unless keepWider and the snapshot's is longer. A snapshot with no
+// age (zero) keeps none: zero is an age not yet set, and the render's is only
+// the floor, which can be shorter than the install's bound, so setting it
+// could drop entries still in use. A render of zero is no age either way.
+func widenedMaxAge(snapshot, rendered time.Duration, keepWider bool) time.Duration {
+	if !keepWider || rendered <= 0 {
+		return rendered
+	}
+	if snapshot <= 0 {
+		return 0
+	}
+	return max(snapshot, rendered)
 }
 
 // fitsRenderedLimits refuses a snapshot whose state, as its pinned metadata
@@ -235,6 +250,9 @@ func RestoreVerifiedCounting(ctx context.Context, nc *nats.Conn, cfg nats.Stream
 	// The stream is held to the width it is sent with, on the way in and on
 	// read-back, as it is to the rendered max_bytes and max_age.
 	policy.MaxConsumers = cfg.MaxConsumers
+	// And to the age it is sent with, which a policy that keeps a wider
+	// max_age may have taken from the snapshot (widenedMaxAge).
+	policy.MaxAge = cfg.MaxAge
 	if d := policy.Check(cfg); len(d) != 0 {
 		return 0, fmt.Errorf("stream %s: %w: %s", cfg.Name, ErrOutsidePolicy, strings.Join(d, "; "))
 	}

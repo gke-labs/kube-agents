@@ -44,9 +44,10 @@ import (
 // Chat), a kanban card's completion goes back to the conversation
 // asynchronously through the gateway's chat.notify route, using the route
 // this executor records before a task's first turn (route.go). On console,
-// MCP and A2A door turns only (waitsForCardsInTurn), runTaskAPI waits in-turn
-// for the session's kanban cards to settle and synthesizes their findings
-// into the task's answer (kanban.go); every other turn ends at its
+// MCP and A2A door turns and a session's single delegated child only
+// (via.waitCards; waitsForCardsInTurn), runTaskAPI waits in-turn for the
+// session's kanban cards to settle and synthesizes their findings into the
+// task's answer (kanban.go); every other turn ends at its
 // acknowledgement. Both are named in a2a/docs/hermes-bridge.md.
 const (
 	// ExecutorAPI runs a task as a turn in the conversation's Hermes session
@@ -433,7 +434,8 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	}()
 	// Recorded before the first turn, so a card any turn files finds it;
 	// every turn of the task is the same session and conversation. Best
-	// effort: the task runs either way, and a failure is said in the answer.
+	// effort: the task runs either way, and a failure is said in the answer
+	// of a task that filed a card.
 	routeLost := false
 	routeErr := b.recordRoute(recordCtx, sessionID, run.origin)
 	<-originDone
@@ -446,9 +448,10 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	// Only a recorded route lets a card's post reach the conversation, so only
 	// then may the terminal keep the ask for those posts to settle (cardsMark).
 	run.routeRecorded.Store(routeErr == nil)
-	// Only a console, MCP or A2A door turn waits on its cards in turn
-	// (#5170, #5180); every other turn ends at its acknowledgement, as
-	// before the in-turn wait.
+	// Only a console, MCP or A2A door turn, or a session's single delegated
+	// child (via.waitCards, #8909), waits on its cards in turn (#5170,
+	// #5180); every other turn ends at its acknowledgement, as before the
+	// in-turn wait.
 	waitKanbanInTurn := waitsForCardsInTurn(run.origin)
 	if waitKanbanInTurn {
 		b.rememberConsoleSession(sessionID, run.origin)
@@ -474,11 +477,10 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	go b.runActivity(run)
 	run.mu.Unlock()
 
-	carriedCards := false
 	if waitKanbanInTurn {
 		b.beginKanbanWait(sessionID)
 		defer func() {
-			if run.canceled.Load() && (act.cardsFiled.Load() || carriedCards) {
+			if run.canceled.Load() && (act.cardsFiled.Load() || run.cardsCarried.Load()) {
 				b.markRunCanceled(run, sessionID)
 			}
 			b.endKanbanWait(sessionID)
@@ -516,12 +518,17 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			text = restated
 		}
 		if waitKanbanInTurn {
-			text, ok = b.waitForKanbanCards(run, taskCtx, act, sessionID, taskStartUnix, turn, text)
+			var settled bool
+			text, settled, ok = b.waitForKanbanCards(run, taskCtx, act, sessionID, taskStartUnix, turn, text)
 			if !ok {
 				return
 			}
-			carriedCards = act.cardsFiled.Load()
-			if !carriedCards {
+			// A card an earlier turn left running stays carried until a
+			// wait settles the session's cards: a wait that gave up on the
+			// board (unreadable, gone) leaves it running, as it was.
+			carried := act.cardsFiled.Load() || (run.cardsCarried.Load() && !settled)
+			run.cardsCarried.Store(carried)
+			if !carried {
 				taskStartUnix = time.Now().Unix() - kanbanStartGraceSeconds
 			}
 		}
@@ -530,7 +537,19 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// A canceled task whose turn finished anyway won the race:
 			// completed wins, per the payload spec's cancel mapping, as on
 			// the subprocess path.
-			if routeLost {
+			// The note speaks of work still running, so it needs a card. A
+			// chat turn that does not wait on its cards never clears
+			// cardsFiled, so it holds for a card any turn of this task
+			// filed. A turn that waits (a console, MCP or A2A door turn, or
+			// a session's single delegated child, via.waitCards, on any
+			// route) clears it when the turn starts
+			// and when the wait settles its cards, so
+			// here it says this turn's wait left a card running;
+			// cardsCarried adds one an earlier turn left running that no
+			// wait since has settled. An untraced bridge never hears a card
+			// filed (apiTraced), so it keeps the note rather than drop it
+			// where a result is lost.
+			if routeLost && (act.cardsFiled.Load() || run.cardsCarried.Load() || !act.traced) {
 				// Above a declared step's line, which has to stay last.
 				text = chatanswer.WithNote(text, routeLostNote)
 			}

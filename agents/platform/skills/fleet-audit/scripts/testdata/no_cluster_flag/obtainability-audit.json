@@ -107,6 +107,10 @@
         {
           "check": "boot-disk-log-throughput",
           "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
+        },
+        {
+          "check": "pid-exhaustion",
+          "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
         }
       ],
       "commands": [
@@ -283,6 +287,10 @@
       "checks_unevaluated": [
         {
           "check": "boot-disk-log-throughput",
+          "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
+        },
+        {
+          "check": "pid-exhaustion",
           "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
         }
       ],

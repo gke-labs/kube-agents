@@ -163,6 +163,7 @@ class UsageCountersSeriesNamesTest(unittest.TestCase):
             ("VCS_PROPOSAL_TOUCHES_METRIC", "vcsTouchesSeries"),
             ("VCS_PROPOSAL_TOUCHES_PER_PROPOSAL_METRIC", "vcsTouchesPerProposalSeries"),
             ("VCS_PROPOSALS_IGNORED_METRIC", "vcsProposalsIgnoredSeries"),
+            ("VCS_STOCKOUT_PROPOSALS_METRIC", "vcsStockoutProposalsSeries"),
             ("VCS_READINGS_AGE_METRIC", "vcsReadingsAgeSeries"),
         ):
             with self.subTest(series=python):
@@ -267,6 +268,17 @@ class UsageCountersSeriesNamesTest(unittest.TestCase):
         self.assertIsNotNone(match, "USAGE_ORIGIN_FIELDS not found")
         self.assertEqual(re.findall(r'"(\w+)"', match.group(1)), crd)
         self.assertEqual(len(crd), 9)
+
+    def test_the_usage_summarys_stockout_fields_are_the_crds_json_tags(self):
+        """The summary reads the four stockout fields by their json names; a renamed tag
+        would leave stockoutProposals unprinted with every suite green. The gateway's and
+        web console's copies are pinned to the script's in test_feedback_summary.py and
+        test_web_console_usage_parity.py."""
+        crd = re.findall(r'json:"(stockoutProposals\w+),omitempty"', _COMMON_TYPES_GO.read_text())
+        match = re.search(r"^USAGE_STOCKOUT_FIELDS[^=]*= \(([^)]*)\)", _FEEDBACK_SUMMARY_PY.read_text(), re.M)
+        self.assertIsNotNone(match, "USAGE_STOCKOUT_FIELDS not found")
+        self.assertEqual(re.findall(r'"(\w+)"', match.group(1)), crd)
+        self.assertEqual(len(crd), 4)
 
     def test_the_watchers_cluster_gauge_is_the_one_the_poller_counts(self):
         self.assertEqual(_watcher_gauge_family("clusterUp"), _go_const(_SCRAPE_GO, "clusterUpSeries"))

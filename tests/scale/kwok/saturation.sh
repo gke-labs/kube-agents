@@ -246,6 +246,9 @@ readonly PROXY_CERT_DAYS=2
 readonly PROXY_CONTEXT="proxy"
 readonly PROXY_HEALTHZ_PATH="/_kube_proxy/healthz"
 readonly PROXY_START_TIMEOUT_SECONDS=60
+# One probe of the health path. Without it a proxy that accepts the connection
+# and never answers holds the script, and the exit trap behind it.
+readonly HEALTH_PROBE_TIMEOUT_SECONDS=5
 readonly PROXY_MAX_IN_FLIGHT_FLAG="max-in-flight"
 readonly PROXY_LOG_TAIL_LINES=20
 readonly METRICS_PATH="/metrics"
@@ -428,6 +431,12 @@ requests_by_outcome() {
 # (STOP_TIMEOUT_SECONDS when not given), then SIGKILL, so a process that
 # ignores SIGTERM cannot hold the script. Sets STOPPED_EXIT; it must run in
 # this shell, since only the parent can wait.
+# tests/test_scale_lane_wiring.py reads this function and times its loop for
+# every call, so it keeps the form it has: the locals on one line, a loop
+# counted by the grace that only tests the process and sleeps, the SIGKILL on
+# the line after it. A call passes the proxy's pid and, at most, a constant.
+# The test holds a call by where it is: one in cleanup, or in a function
+# cleanup reaches, may wait no longer than the exit trap can afford.
 STOPPED_EXIT=""
 stop_process() {
   local pid="$1" grace="${2:-$STOP_TIMEOUT_SECONDS}"
@@ -553,15 +562,16 @@ start_proxy() {
 
 # wait_proxy_healthy LOG: baseline.sh's readiness wait. A proxy that does not
 # answer is a cell that could not be measured, so it ends the run, with the
-# end of its log in this one.
+# end of its log in this one. The loop probes PROXY_START_TIMEOUT_SECONDS
+# times and the line after it once more, so the message counts that one too.
 wait_proxy_healthy() {
   local log_file="$1"
   for _ in $(seq 1 "$PROXY_START_TIMEOUT_SECONDS"); do
-    curl -fsS --cacert "$PROXY_CERT" -o /dev/null "$PROXY_HEALTHZ_URL" 2>/dev/null && return 0
+    curl -fsS --max-time "$HEALTH_PROBE_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -o /dev/null "$PROXY_HEALTHZ_URL" 2>/dev/null && return 0
     kill -0 "$PROXY_PID" 2>/dev/null || break
     sleep "$POLL_SECONDS"
   done
-  if curl -fsS --cacert "$PROXY_CERT" -o /dev/null "$PROXY_HEALTHZ_URL"; then return 0; fi
+  if curl -fsS --max-time "$HEALTH_PROBE_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -o /dev/null "$PROXY_HEALTHZ_URL"; then return 0; fi
   echo "---- last $PROXY_LOG_TAIL_LINES lines of $log_file ----" >&2
   tail -n "$PROXY_LOG_TAIL_LINES" "$log_file" >&2 || true
   if ! kill -0 "$PROXY_PID" 2>/dev/null; then
@@ -572,7 +582,7 @@ wait_proxy_healthy() {
     fi
     die "$PROXY_BINARY exited $STOPPED_EXIT before answering $PROXY_HEALTHZ_URL; see $log_file"
   fi
-  die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL within ${PROXY_START_TIMEOUT_SECONDS}s; see $log_file"
+  die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL in $(( PROXY_START_TIMEOUT_SECONDS + 1 )) probes of up to ${HEALTH_PROBE_TIMEOUT_SECONDS}s each, ${POLL_SECONDS}s apart; see $log_file"
 }
 
 # ─── The callers ─────────────────────────────────────────────────────────────
@@ -629,8 +639,9 @@ run_calibration() {
   fi
   start_proxy "$cap" "$proxy_log"
   wait_proxy_healthy "$proxy_log"
-  kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
-    || die "calibration: the CLI cannot read through the proxy; see $proxy_log"
+  timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
+    kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
+    || die "calibration: the warm-up read through the proxy failed or did not finish within ${SATURATION_CELL_SECONDS}s; see $proxy_log"
   calibrate "$CALIBRATION_LABEL" "$proxy_log"
   stop_process "$PROXY_PID"
   PROXY_PID=""
@@ -862,7 +873,11 @@ record_sweep() {
 # write_summary: the table, from the record on disk, to stdout, to its file
 # and to the job summary, which is only ever appended to. Non-zero when it
 # could not be written; the record stays either way. The exit trap stops
-# owing the table once its file is in place.
+# owing the table once its file is in place. A signal between the append and
+# that point sends the trap through here again, so the append is marked as
+# started before it is made: the job summary gets the table once at most, and
+# a signal on that one line costs it the table, which stdout and the file have.
+SUMMARY_APPEND_STARTED=false
 write_summary() {
   local summary
   summary="$(jq -r --arg name "$NAME" --arg file "$RESULT_FILE" --argjson mib "$MIB" --arg column "$RSS_GROWTH_COLUMN" '
@@ -900,7 +915,10 @@ write_summary() {
   echo "$summary"
   printf '%s\n' "$summary" >"$TABLE_FILE$PARTIAL_SUFFIX" || return 1
   mv "$TABLE_FILE$PARTIAL_SUFFIX" "$TABLE_FILE" || return 1
-  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$summary" >>"$GITHUB_STEP_SUMMARY" || return 1; fi
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ "$SUMMARY_APPEND_STARTED" = false ]; then
+    SUMMARY_APPEND_STARTED=true
+    printf '%s\n' "$summary" >>"$GITHUB_STEP_SUMMARY" || return 1
+  fi
   TABLE_OWED=false
 }
 
@@ -1002,9 +1020,11 @@ run_cell() {
   start_proxy "$cap" "$proxy_log"
   wait_proxy_healthy "$proxy_log"
   # Also the check that the CLI reads through this proxy at all, and what
-  # fills the CLI's discovery cache before the callers share it.
-  kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
-    || die "cell $label: the CLI cannot read through the proxy; see $proxy_log"
+  # fills the CLI's discovery cache before the callers share it. Once a cell,
+  # under the bound a calibration read has: a cell's length.
+  timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
+    kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
+    || die "cell $label: the warm-up read through the proxy failed or did not finish within ${SATURATION_CELL_SECONDS}s; see $proxy_log"
   scrape "$CELL_DIR/metrics.last" \
     || die "cell $label: the proxy's metrics port $SATURATION_PROXY_METRICS_PORT did not answer before the callers started; see $proxy_log"
   capacity="$(metric_value "$CELL_DIR/metrics.last" "$PROXY_SLOTS_CAPACITY_METRIC")"
