@@ -12,7 +12,11 @@ pod is already gone, and a `helm upgrade --wait` hangs at pending-upgrade.
 chart.
 
 This script names the images the operator will ask for and checks each one
-exists in Artifact Registry. With --release it also reads the release's helm
+exists in Artifact Registry. With --sandbox-image it also checks the shell
+sandbox image the override pins on the PlatformAgent
+(spec.harness.experimental.shellSandbox.image): the operator does not derive
+the sandbox from the agent image, and a pin to a missing image leaves the agent
+with no shell. With --release it also reads the release's helm
 history. A `helm upgrade` keeps only the newest 10 revisions unless given
 --history-max 0, so a long history loses the revision a restore would roll back
 to.
@@ -42,6 +46,8 @@ BRIDGE_ENV = "A2A_BRIDGE_IMAGE"
 # (scripts/confirm_agent_image.sh reads the pins the same way).
 OPERATOR_DEPLOYMENT_SELECTOR = "app.kubernetes.io/name=kube-agents-operator"
 OPERATOR_MANAGER_CONTAINER = "manager"
+# The CR field a sandbox pin sets; the sandbox is not derived from the agent image.
+SANDBOX_PIN_FIELD = "spec.harness.experimental.shellSandbox.image"
 # Helm's default --history-max for `helm upgrade` and `helm rollback`.
 HELM_DEFAULT_HISTORY_MAX = 10
 # The only registry this script can ask about without credentials of its own.
@@ -52,9 +58,9 @@ Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
 
 @dataclass(frozen=True)
 class Derived:
-    role: str  # "credential broker" or "hermes-bridge"
+    role: str  # "credential broker", "hermes-bridge" or "shell sandbox"
     ref: str | None  # None: the operator takes it from its release set
-    pin_key: str  # the chart key that pins it
+    pin_key: str  # the chart key or CR field that pins it
     note: str = ""
 
 
@@ -139,6 +145,8 @@ def image_exists(ref: str, run: Runner) -> bool | None:
 
 
 def pin_flags(d: Derived, ref: str) -> str:
+    if d.pin_key == SANDBOX_PIN_FIELD:
+        return f"{SANDBOX_PIN_FIELD}: {ref}"
     prefix, name, tag = _split(ref)
     return (
         f"--set-string {d.pin_key}.repository={prefix}{name} --set-string {d.pin_key}.tag={tag or 'latest'}"
@@ -224,6 +232,9 @@ def main(argv: Sequence[str] | None = None, run: Runner = _run, out=sys.stdout, 
     p.add_argument("--agent-image", required=True, help="the agent image the override sets, <repository>:<tag>")
     p.add_argument("--proxy-image", help="a credentialProxy.image pin the override also sets, <repository>:<tag>")
     p.add_argument("--bridge-image", help="a hermesBridge.image pin the override also sets, <repository>:<tag>")
+    p.add_argument(
+        "--sandbox-image", help=f"the shell sandbox image the override pins ({SANDBOX_PIN_FIELD}), <repository>:<tag>"
+    )
     p.add_argument("--cr-tag", help="the PlatformAgent's spec.deployment.tag, used for a digest-pinned agent image")
     p.add_argument("--release", help="helm release to read history for (warns when an upgrade would prune it)")
     p.add_argument("--namespace", default="kubeagents-system")
@@ -239,8 +250,11 @@ def main(argv: Sequence[str] | None = None, run: Runner = _run, out=sys.stdout, 
         proxy_pin = proxy_pin or set_on_operator.get(PROXY_ENV)
         bridge_pin = bridge_pin or set_on_operator.get(BRIDGE_ENV)
 
+    images = derived_images(args.agent_image, proxy_pin, bridge_pin, args.cr_tag)
+    if args.sandbox_image:
+        images.append(Derived("shell sandbox", args.sandbox_image, SANDBOX_PIN_FIELD, "pinned"))
     missing = 0
-    for d in derived_images(args.agent_image, proxy_pin, bridge_pin, args.cr_tag):
+    for d in images:
         if d.ref is None:
             print(f"{d.role}: not derived from the agent image ({d.note})", file=out)
             continue

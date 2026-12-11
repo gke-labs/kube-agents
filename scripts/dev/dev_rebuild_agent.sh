@@ -18,6 +18,16 @@ readonly BRIDGE_DOCKERFILE="a2a/Dockerfile.hermes-bridge"
 readonly BRIDGE_BUILD_CONTEXT="a2a"
 readonly BRIDGE_BUILD_CONFIG="scripts/dev/cloudbuild-hermes-bridge.yaml"
 
+# The shell sandbox's image. The agent runs skill scripts in the sandbox from
+# the sandbox image's own copy of agents/platform/skills/, and the operator
+# takes the sandbox from its own release, not from the agent image. So the
+# rebuild builds it under the dev tag and pins it on the PlatformAgent
+# (spec.harness.experimental.shellSandbox.image); without the pin a skill-script
+# change runs the installed release's scripts.
+readonly SANDBOX_IMAGE_NAME="agent-sandbox"
+readonly SANDBOX_DOCKERFILE="deploy/sandbox/Dockerfile"
+readonly SANDBOX_BUILD_CONFIG="deploy/sandbox/cloudbuild.yaml"
+
 # scripts/dev/ is two levels below the repository root, and the shared helpers
 # are its sibling in scripts/installer/.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -127,6 +137,9 @@ PROXY_IMAGE_BASE="$REGION-docker.pkg.dev/$PROJECT_ID/$GCP_ARTIFACT_REGISTRY_REPO
 PROXY_IMAGE_URI="$PROXY_IMAGE_BASE:$DEV_TAG"
 PROXY_IMAGE_URI_LATEST="$PROXY_IMAGE_BASE:latest"
 BRIDGE_IMAGE_URI="$REGION-docker.pkg.dev/$PROJECT_ID/$GCP_ARTIFACT_REGISTRY_REPO_NAME/$BRIDGE_IMAGE_NAME:$DEV_TAG"
+SANDBOX_IMAGE_BASE="$REGION-docker.pkg.dev/$PROJECT_ID/$GCP_ARTIFACT_REGISTRY_REPO_NAME/$SANDBOX_IMAGE_NAME"
+SANDBOX_IMAGE_URI="$SANDBOX_IMAGE_BASE:$DEV_TAG"
+SANDBOX_IMAGE_URI_LATEST="$SANDBOX_IMAGE_BASE:latest"
 
 # ─── Step Implementations ─────────────────────────────────────────────────────
 
@@ -172,6 +185,9 @@ execute_image_build() {
     # bridge from the deployed agent image's registry path and tag.
     docker build --platform linux/amd64 -t "$BRIDGE_IMAGE_URI" -f "${REPO_ROOT}/${BRIDGE_DOCKERFILE}" "${REPO_ROOT}/${BRIDGE_BUILD_CONTEXT}" || return 1
     docker push "$BRIDGE_IMAGE_URI" || return 1
+    DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --cache-from "$SANDBOX_IMAGE_URI_LATEST" --build-arg BUILDKIT_INLINE_CACHE=1 -t "$SANDBOX_IMAGE_URI" -t "$SANDBOX_IMAGE_URI_LATEST" -f "${REPO_ROOT}/${SANDBOX_DOCKERFILE}" "${REPO_ROOT}" || return 1
+    docker push "$SANDBOX_IMAGE_URI" || return 1
+    docker push "$SANDBOX_IMAGE_URI_LATEST" || return 1
   else
     print_info "Submitting build for '$AGENT_TARGET' agent to Google Cloud Build..."
     print_info "Target Images: $IMAGE_URI and $IMAGE_URI_LATEST"
@@ -203,6 +219,15 @@ execute_image_build() {
           ${BUILD_POOL_ARGS[@]+"${BUILD_POOL_ARGS[@]}"} \
           .
     ) || return 1
+    (
+      cd "${REPO_ROOT}"
+      gcloud builds submit \
+          --config="${SANDBOX_BUILD_CONFIG}" \
+          --substitutions="_IMAGE_URI=${SANDBOX_IMAGE_URI},_IMAGE_URI_LATEST=${SANDBOX_IMAGE_URI_LATEST}" \
+          --project="${PROJECT_ID}" \
+          ${BUILD_POOL_ARGS[@]+"${BUILD_POOL_ARGS[@]}"} \
+          .
+    ) || return 1
   fi
 }
 
@@ -223,10 +248,11 @@ verify_redeploy() {
 }
 execute_redeploy() {
   # The operator renders the credential broker and hermes-bridge from this tag too;
-  # pointing the CR at it before both exist takes the gateway down (check_image_override.py).
-  print_info "Checking the images the operator derives from ${IMAGE_URI}..."
-  python3 "${REPO_ROOT}/scripts/dev/check_image_override.py" --agent-image "${IMAGE_URI}" || {
-    print_error "Not redeploying: an image the operator derives from ${IMAGE_URI} is missing (above)."
+  # pointing the CR at it before both exist takes the gateway down, and a sandbox
+  # pin to a missing image leaves the agent with no shell (check_image_override.py).
+  print_info "Checking the images the operator derives from ${IMAGE_URI}, and the sandbox image..."
+  python3 "${REPO_ROOT}/scripts/dev/check_image_override.py" --agent-image "${IMAGE_URI}" --sandbox-image "${SANDBOX_IMAGE_URI}" || {
+    print_error "Not redeploying: an image this redeploy points the operator at is missing (above)."
     return 1
   }
   print_info "Searching for running instances of ${CR_KIND} across cluster..."
@@ -238,8 +264,8 @@ execute_redeploy() {
       for inst in $instances; do
         local ns="${inst%%:*}"
         local name="${inst#*:}"
-        print_info "Updating Custom Resource '${name}' (${CR_KIND}) in namespace '${ns}' to use image '${IMAGE_BASE}' tag '${DEV_TAG}'..."
-        kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type='merge' -p '{"spec":{"deployment":{"image":"'"${IMAGE_BASE}"'","tag":"'"${DEV_TAG}"'"}}}' || return 1
+        print_info "Updating Custom Resource '${name}' (${CR_KIND}) in namespace '${ns}' to use image '${IMAGE_BASE}' tag '${DEV_TAG}' and sandbox '${SANDBOX_IMAGE_URI}'..."
+        kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type='merge' -p '{"spec":{"deployment":{"image":"'"${IMAGE_BASE}"'","tag":"'"${DEV_TAG}"'"},"harness":{"experimental":{"shellSandbox":{"image":"'"${SANDBOX_IMAGE_URI}"'"}}}}}' || return 1
         cr_found=1
       done
     fi
@@ -308,7 +334,8 @@ run_step "3. Connect to Host GKE Cluster" verify_kubeconfig execute_kubeconfig 0
 run_step "4. Trigger Redeployment in GKE" verify_redeploy execute_redeploy 0
 
 echo -e "\n${C_GREEN}${C_BOLD}🚀 Fast iteration update complete for ${SELECTED_AGENT}!${C_RESET}"
-echo -e "  ${C_CYAN}New sandbox image deployed:${C_RESET} ${IMAGE_URI}"
+echo -e "  ${C_CYAN}New agent image deployed:${C_RESET} ${IMAGE_URI}"
+echo -e "  ${C_CYAN}New shell sandbox image pinned:${C_RESET} ${SANDBOX_IMAGE_URI}"
 echo -e "  ${C_CYAN}New credential proxy image deployed:${C_RESET} ${PROXY_IMAGE_URI}"
 echo -e "  ${C_CYAN}New Hermes bridge image built:${C_RESET} ${BRIDGE_IMAGE_URI}"
 echo ""

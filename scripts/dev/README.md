@@ -9,7 +9,7 @@ shared helpers two of them source live in the sibling [`../installer/`](../insta
 | ------------------------------------------ | --------------------------------------------------------------------------------------- |
 | `audit_canary_compare.py`                  | Compares each recent canary run of a fleet audit with the live run beside it, read-only |
 | `check_image_override.py`                  | Checks the images the operator derives from an agent image override exist (see below)   |
-| `dev_rebuild_agent.sh`                     | Rebuilds the agent image and the two that follow its tag, and redeploys (see below)     |
+| `dev_rebuild_agent.sh`                     | Rebuilds the agent, its two sidecars and the shell sandbox, and redeploys (see below)   |
 | `measure_kubectl_admission_overhead.sh`    | Times kubectl with and without its wrapper inside a pod; prints p50 and p95 (see below) |
 | `profile_kubectl_costs.py`                 | Profiles each fleet-wide `kubectl get` and writes `deploy/sandbox/kubectl-costs.json`   |
 | `profile_kubectl_costs_job.sh`             | Runs that profiler as a Job on a tier's reference cluster                               |
@@ -23,10 +23,15 @@ dev tag, because the operator takes two sidecar images from the agent image on t
 `PlatformAgent` (the same registry path and tag): `platform-agent`, `credential-proxy` and
 `hermes-bridge`, the last one the bridge binary alone under the same tag
 ([where the bridge runs](../../a2a/docs/hermes-bridge.md)). An operator that has
-`A2A_BRIDGE_IMAGE` or `CREDENTIAL_PROXY_IMAGE` set keeps that image for the sidecar. `kube-proxy`,
-the shell sandbox and the `a2a-*` images follow the operator's image, so a rebuild does not move
-them. Before it patches the `PlatformAgent` it runs `check_image_override.py` and stops if either
-derived image is missing.
+`A2A_BRIDGE_IMAGE` or `CREDENTIAL_PROXY_IMAGE` set keeps that image for the sidecar. It also
+builds `agent-sandbox` under the dev tag and pins it with
+`spec.harness.experimental.shellSandbox.image`, because the agent runs skill scripts in the sandbox
+from that image's copy of the skills. The pin outlives the next upgrade (the `ShellSandboxPinned`
+condition says so), so remove it when you return the install to a release:
+`kubectl patch platformagent <name> -n <namespace> --type=json -p '[{"op":"remove","path":"/spec/harness/experimental/shellSandbox/image"}]'`.
+`kube-proxy` and the `a2a-*` images follow the operator's image, so a rebuild does not move them.
+Before it patches the `PlatformAgent` it runs `check_image_override.py` and stops if a derived
+image or the sandbox image is missing.
 
 `check_image_override.py` is the same check for an override made any other way, such as
 `helm upgrade --set platformAgent.deployment.image.tag=...` on a shared install. Run it first:
@@ -39,7 +44,8 @@ python3 scripts/dev/check_image_override.py --agent-image <repository>/platform-
 It prints the credential broker and hermes-bridge images the operator will render for that agent
 image, using the operator's own derivation, and exits 1 when one of them is missing from Artifact
 Registry, with the shape of the `credentialProxy.image` or `hermesBridge.image` flags that pin one
-that exists. Pass such pins as `--proxy-image` and `--bridge-image` to check them instead. With
+that exists. Pass such pins as `--proxy-image` and `--bridge-image` to check them instead, and a
+sandbox pin as `--sandbox-image`. With
 `--context` it reads `CREDENTIAL_PROXY_IMAGE` and `A2A_BRIDGE_IMAGE` off the operator first, since
 either one replaces its derivation, and for a digest-pinned agent image it takes the CR's tag from
 `--cr-tag`. An image it cannot ask about (another registry, or a failed `gcloud` call) is reported
