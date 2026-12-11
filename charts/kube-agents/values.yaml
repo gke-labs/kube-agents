@@ -1806,8 +1806,12 @@ platformAgent:
     # request back. Rendered as INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS in
     # spec.deployment.env when above 0. 0 is no limit. An entry with the same
     # name in env above wins, and a valueFrom entry for it fails the render
-    # while this key is above 0. The site's chatops page, "Limiting the open
-    # triage pull requests", has the rules.
+    # while this key is above 0. Above 0, with
+    # INCIDENT_TRIAGE_OPEN_PULL_REQUEST "true", it also has the credential
+    # broker keep its listing of the install's open pull requests, which the
+    # count reads, unless CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING in env above
+    # says off. The site's chatops page, "Limiting the open triage pull
+    # requests", has the rules.
     incidentMaxOpenPullRequests: 0
     # Eval installs only: true renders KUBEAGENTS_EVAL_RUN_TAGS=1 into
     # spec.deployment.env. The agent then tags each model request with the eval

@@ -1001,8 +1001,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-proposal-listing-answers-every-kept-repository",
         "agents/platform/scripts/proposal_listing.py",
-        ('        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in managed:\n',
-         '        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in sorted(self._entries):\n'),
+        ('            exceeded = len(counted) > bound\n            for key in managed:\n',
+         '            exceeded = len(counted) > bound\n            for key in sorted(self._entries):\n'),
         "test_A3_the_proposal_listing_with_no_repository_answers_only_declared_repositories",
         "answer every repository the broker keeps a listing for, not the managed "
         "list read now, so a repository taken off the list is still served until its next refresh",

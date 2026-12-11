@@ -1284,7 +1284,10 @@ or being opened at once when `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is `"true"` in
 `platformAgent.deployment.env`. Above `0` it becomes an `INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS`
 entry in the CR's `spec.deployment.env`; `0`, the default, is no limit and renders no entry. The same
 rules as `alertDailyLimits` apply: an entry with the same name in `platformAgent.deployment.env`
-wins, and a `valueFrom` entry for it fails the render while the key is above `0`. The
+wins, and a `valueFrom` entry for it fails the render while the key is above `0`. Above `0`, with
+`INCIDENT_TRIAGE_OPEN_PULL_REQUEST` `"true"`, it also has the credential broker keep its listing of
+the install's open pull requests, which the count reads, unless
+`CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` in `platformAgent.deployment.env` is `off`. The
 [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#limiting-the-open-triage-pull-requests)
 says what is counted and what a held triage does.
 
