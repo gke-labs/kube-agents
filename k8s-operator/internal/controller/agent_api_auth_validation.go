@@ -73,7 +73,7 @@ func validateAgentAPIAuthResourcesAt(deployment *agentv1alpha1.DeploymentSpec, t
 	if deployment == nil || deployment.AgentAPIAuth == nil || deployment.AgentAPIAuth.Resources == nil {
 		return nil, nil
 	}
-	return validateContainerResources(*deployment.AgentAPIAuth.Resources, resolveAgentAPIAuthResources(deployment, tier),
+	return validateContainerResources(*deployment.AgentAPIAuth.Resources, resolveAgentAPIAuthResourcesFor(deployment, true, tier),
 		path, acceptedContainerResourceNames, agentAPIAuthMessages, nil)
 }
 

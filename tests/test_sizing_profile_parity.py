@@ -42,7 +42,11 @@ ROWS = (
     ("medium", "credentialProxy", "autopilotRequests", "memory", "credentialProxyMediumMemoryRequest"),
     ("medium", "credentialProxy", "limits", "cpu", "credentialProxyMediumCPULimit"),
     ("medium", "credentialProxy", "limits", "memory", "credentialProxyMediumMemoryLimit"),
+    ("medium", "agentAPIAuth", "autopilotRequests", "cpu", "agentAPIAuthMediumAutopilotCPURequest"),
+    ("medium", "agentAPIAuth", "autopilotRequests", "memory", "agentAPIAuthMediumAutopilotMemoryRequest"),
     ("medium", "agentAPIAuth", "limits", "memory", "agentAPIAuthMediumMemoryLimit"),
+    ("medium", "shellSandbox", "autopilotRequests", "cpu", "shellSandboxMediumAutopilotCPURequest"),
+    ("medium", "shellSandbox", "autopilotRequests", "memory", "shellSandboxMediumAutopilotMemoryRequest"),
     ("fleet", "credentialProxy", "requests", "cpu", "credentialProxyFleetCPURequest"),
     ("fleet", "credentialProxy", "requests", "memory", "credentialProxyFleetMemoryRequest"),
     ("fleet", "credentialProxy", "autopilotRequests", "cpu", "credentialProxyFleetCPURequest"),
@@ -50,7 +54,11 @@ ROWS = (
     ("fleet", "credentialProxy", "limits", "cpu", "credentialProxyFleetCPULimit"),
     ("fleet", "credentialProxy", "limits", "memory", "credentialProxyFleetMemoryLimit"),
     ("fleet", "credentialProxy", "limits", "ephemeral-storage", "credentialProxyFleetEphemeralStorageLimit"),
+    ("fleet", "agentAPIAuth", "autopilotRequests", "cpu", "agentAPIAuthFleetAutopilotCPURequest"),
+    ("fleet", "agentAPIAuth", "autopilotRequests", "memory", "agentAPIAuthFleetAutopilotMemoryRequest"),
     ("fleet", "agentAPIAuth", "limits", "memory", "agentAPIAuthFleetMemoryLimit"),
+    ("fleet", "shellSandbox", "autopilotRequests", "cpu", "shellSandboxFleetAutopilotCPURequest"),
+    ("fleet", "shellSandbox", "autopilotRequests", "memory", "shellSandboxFleetAutopilotMemoryRequest"),
     ("fleet", "shellSandbox", "limits", "memory", "shellSandboxFleetMemoryLimit"),
 )
 # Every medium or fleet constant sizing_profile.go declares, whichever container it sizes:

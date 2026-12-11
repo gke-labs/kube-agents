@@ -31,7 +31,7 @@ need the raises below.
 | Pods in the largest single cluster                                  | under 2,500             | 2,500 to 7,499   | 7,500 or more               |
 | Objects in the host cluster                                         | under 15,000            | 15,000 to 49,999 | 50,000 or more              |
 
-(`charts/kube-agents/values.yaml` defaults an omitted `sizingProfile` to `small`; `install.sh` and `upgrade.sh` default `PLATFORM_AGENT_SIZING_PROFILE`, and Terraform defaults `platform_agent_sizing_profile`, to `auto`, which begins at `small` below 10 clusters and steps up automatically at the 10- and 25-cluster thresholds above.)
+(`charts/kube-agents/values.yaml` defaults an omitted `sizingProfile` to `small`; `install.sh` and `upgrade.sh` default `PLATFORM_AGENT_SIZING_PROFILE`, and Terraform defaults `platform_agent_sizing_profile`, to `auto`, which begins at `small` and steps up automatically across the fleet-shape thresholds above and PR volume.)
 
 The host-cluster row is the one that sizes the operator. The manager caches every Deployment,
 StatefulSet, Service, ConfigMap, ServiceAccount, PersistentVolumeClaim, NetworkPolicy,
@@ -331,8 +331,8 @@ helm upgrade kube-agents ./charts/kube-agents -n kubeagents-system \
 ```
 
 An install made with `install.sh` and `upgrade.sh` defaults `PLATFORM_AGENT_SIZING_PROFILE` to
-`auto` (`spec.deployment.sizingProfile: auto`), which promotes runtime pod sizes at 10 and 25
-clusters when namespace quota allows. Both `install.sh` and `upgrade.sh` (`--plan`, `full`,
+`auto` (`spec.deployment.sizingProfile: auto`), which promotes runtime pod sizes across clusters,
+nodes, node pools, controllers, pods, PR volume, and live utilization when namespace quota allows. Both `install.sh` and `upgrade.sh` (`--plan`, `full`,
 `harness`, and `operator`, though `--upgrade-mode=operator` refuses `--sizing-profile` and leaves
 chart values unchanged) scan visible clusters in scope and print host and storage guidance
 before applying. On a fresh Standard install with 25 or more clusters and `auto` or `fleet`
