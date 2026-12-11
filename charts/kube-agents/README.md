@@ -207,6 +207,8 @@ mirrored path instead; the operator's `PLATFORM_AGENT_IMAGE`, `AGENT_SANDBOX_IMA
 `FLUENT_BIT_IMAGE` and the four `A2A_NATS_*`/`A2A_PROVISION_IMAGE` variables are
 rendered from those values either way, and `CREDENTIAL_PROXY_IMAGE` and `A2A_BRIDGE_IMAGE`
 from `credentialProxy.image` and `hermesBridge.image` when those are set.
+Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream digest: the default tag
+carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
 therefore wins.

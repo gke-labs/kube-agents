@@ -193,6 +193,36 @@ class ReplayRecordsTest(unittest.TestCase):
         self.assertEqual(self.counts("case-a", 1)["replay_live_prompt_tokens"], 70)
         self.assertEqual(stats["undated_lines"], 1)
 
+    def test_an_undated_continuation_leaves_its_cardless_opening_without_a_run(self):
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.line(front(), "fp-open", mode="record", prompt_tokens=30)
+        self.line(front({"role": "assistant", "content": "A"}, *created("t_00000001")), "fp-cont",
+                  mode="record", prompt_tokens=70)
+        del self.world.lines[-1]["ts"]
+        stats = self.annotate()
+        self.assertEqual(self.counts("case-a", 1)["replay_live_prompt_tokens"], 70)
+        self.assertEqual(stats["undated_lines"], 1)
+
+    def test_only_lines_of_the_counted_modes_are_counted_as_undated(self):
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.conversation("t_00000001", (False, False), mode="record")
+        self.line(front(), "fp-shadow", mode="shadow", prompt_tokens=5)
+        del self.world.lines[-1]["ts"]
+        stats = self.annotate()
+        self.assertEqual(stats["undated_lines"], 0, "a shadow line is not grouped, dated or not")
+
+    def test_a_numeric_string_ts_is_dated_and_orders_with_the_rest(self):
+        # Line.from_entry reads `ts` with float(), so "1800000001.0" sorts like 1800000001.0.
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.line(front(), "fp-open", mode="record", prompt_tokens=30)
+        self.world.lines[-1]["ts"] = str(self.world.lines[-1]["ts"])
+        self.line(front({"role": "assistant", "content": "A"}, *created("t_00000001")), "fp-cont",
+                  mode="record", prompt_tokens=70)
+        self.world.lines.reverse()
+        stats = self.annotate()
+        self.assertEqual(self.counts("case-a", 1)["replay_live_prompt_tokens"], 100)
+        self.assertEqual(stats["undated_lines"], 0)
+
     def test_the_log_counts_counted_and_absent_runs_apart(self):
         self.run_with_record("case-a", 1, ["t_00000001"])
         self.run_with_record("case-a", 2, ["t_00000002"])

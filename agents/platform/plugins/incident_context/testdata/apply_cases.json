@@ -4,7 +4,7 @@
     "(a2a/lib/incidentapply.go) are both tested on: test_incident_context.py and",
     "incidentapply_test.go read this one table, so the two copies cannot drift.",
     "`hook` is the hook's answer; `gateway` is the Go matcher's where it differs,",
-    "which is only an option button's reply, a form the hook has no branch for."
+    "which is only an option led by its label, a form the hook has no branch for."
   ],
   "reports": {
     "options": "## Triage\nOOMKilled at 64Mi.\n\n**Option A: Raise the memory limit to 128Mi** (recommended)\n**Option B: Restore the secret**\n**Option C: Scale & wait**\n",
@@ -465,6 +465,46 @@
       "text": "I am not sure — apply",
       "report": "buttons",
       "hook": false
+    },
+    {
+      "text": "apply Option A",
+      "report": "buttons",
+      "hook": true
+    },
+    {
+      "text": "apply Option B",
+      "report": "buttons",
+      "hook": true
+    },
+    {
+      "text": "apply Option C",
+      "report": "buttons",
+      "hook": true
+    },
+    {
+      "text": "apply",
+      "report": "proposed_fix",
+      "hook": true
+    },
+    {
+      "text": "apply Option A",
+      "report": "long_titles",
+      "hook": true
+    },
+    {
+      "text": "apply Option B",
+      "report": "long_titles",
+      "hook": true
+    },
+    {
+      "text": "apply Option A",
+      "report": "decoys",
+      "hook": true
+    },
+    {
+      "text": "apply Option B",
+      "report": "decoys",
+      "hook": true
     }
   ]
 }

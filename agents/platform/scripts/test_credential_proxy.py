@@ -31,6 +31,7 @@ from unittest import mock
 import yaml
 
 import credential_proxy
+import forge_budget
 import credential_proxy_client
 
 
@@ -4887,7 +4888,12 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
                     self.assertEqual(frozenset({"github.com/acme/infra"}), sweep._managed())
                 with mock.patch.object(credential_proxy, "sweep_transport_for", return_value="transport") as built:
                     self.assertEqual("transport", sweep._transport_for("forge", "acme/infra"))
-                built.assert_called_once_with(CredentialProxyHandler.executor, "forge", "acme/infra")
+                # Counted by the broker's one forge-call budget, the request path's too.
+                self.assertIsInstance(CredentialProxyHandler.vcs.forge_budget, forge_budget.ForgeBudget)
+                self.assertIs(CredentialProxyHandler.metrics.forge_budget, CredentialProxyHandler.vcs.forge_budget)
+                built.assert_called_once_with(
+                    CredentialProxyHandler.executor, "forge", "acme/infra", budget=CredentialProxyHandler.vcs.forge_budget
+                )
 
         proxy = mock.MagicMock()
         with mock.patch.object(credential_proxy, "resolve_role", return_value="api-proxy"), \
@@ -5757,6 +5763,19 @@ class ForgeCliPathTest(unittest.TestCase):
         self.assertEqual(str(self.executor.vcs_root), seen["cwd"])
         self.assertEqual(self.executor.vcs_root, seen["containment_root"])
         self.assertFalse(Path(seen["cwd"], ".git").exists())
+
+    def test_a_body_at_the_output_cap_still_fits_behind_a_printed_head(self):
+        # `gh api --include` prints a status line and headers before the body.
+        cap = self.executor.max_output_bytes
+        allowance = credential_proxy.FORGE_CLI_HEAD_ALLOWANCE_BYTES
+        script = Path(self.temp_dir.name) / "fake-forge-cli"
+        script.write_text('#!/bin/sh\nhead -c "$1" /dev/zero | tr "\\0" a\n', encoding="utf-8")
+        script.chmod(0o755)
+        self.executor.executables["fake-forge-cli"] = str(script)
+        whole = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance)])
+        self.assertEqual(cap + allowance, len(whole.stdout))
+        cut = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance + 1000)])
+        self.assertEqual(cap + allowance, len(cut.stdout))
 
     def test_the_request_body_travels_on_stdin_and_not_in_argv(self):
         # What a caller wrote must not be visible in `ps`, nor reappear in a
@@ -12849,6 +12868,26 @@ class SweepTransportTest(unittest.TestCase):
         self.assertEqual("Bearer ghs_sweep_2", search.get_header("Authorization"))
         self.assertEqual(credential_proxy.GITHUB_COM_API_URL, "https://api.github.com")
         self.assertEqual(credential_proxy.GITHUB_COM_GRAPHQL_URL, "https://api.github.com/graphql")
+
+    def test_a_search_answer_of_the_sweep_is_kept_under_search_not_under_core(self):
+        """The sweep's transport hands the budget each answer's own quota, as the request path's does."""
+        from test_providers_http_transport import _Response
+
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        reset = 1767225600
+        search = {
+            "X-RateLimit-Limit": "30",
+            "X-RateLimit-Remaining": "28",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "search",
+        }
+        budget = forge_budget.ForgeBudget(clock=lambda: reset - 30.0)
+        opener = self._opener(_Response(b'{"items": []}', headers=search))
+
+        transport = credential_proxy.sweep_transport_for(_SweepExecutor(), forge, "acme/gitops", opener=opener, budget=budget)
+        transport.api("GET", "search/issues")
+
+        self.assertEqual({("github", "search"): (30, 28)}, budget.quotas())
 
     def test_github_enterprise_server_gets_its_own_api_and_graphql(self):
         forge = _forge_class("github")(host="ghe.example.test", mint_write=mock.Mock(side_effect=AssertionError))
