@@ -151,8 +151,10 @@ type notifyFeedbackTarget interface {
 // conversation (Gateway.reports): under the root of the task it reported
 // on for a console post, under the key alone (root "") for a post into a
 // chat thread, so a reply under it can carry the report to the executor.
+// message is the id of the post the report landed as, which a click on one
+// of that post's buttons names.
 type notifyReportKeeper interface {
-	KeepReport(conversation, root, text string)
+	KeepReport(conversation, root, message, text string)
 }
 
 // notifyPostFeedback is the optional extension NotifyConversations
@@ -536,9 +538,11 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 	// reply_to alone cannot tell them apart); into a chat thread
 	// (lib.ThreadKeyedConversation), under the key alone, for the next
 	// human turn there to take once, since a thread reply names no task.
+	// It is kept with the id of the post it landed as, for a click on one
+	// of that post's buttons, which is under that report alone.
 	if r.Error == "" && r.MessageID != "" && job.req.Report && (job.rootTask != "" || lib.ThreadKeyedConversation(job.req.Conversation)) {
 		if keeper, ok := n.conv.(notifyReportKeeper); ok {
-			keeper.KeepReport(job.req.Conversation, job.rootTask, job.req.Text)
+			keeper.KeepReport(job.req.Conversation, job.rootTask, r.MessageID, job.req.Text)
 		}
 	}
 	// After the answer, so the requester does not wait on the session lock,
@@ -1717,17 +1721,18 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 	return root
 }
 
-// KeepReport keeps a report the route posted into a conversation, under
-// the root of the task it reported on, or under the conversation alone
-// when root is "" (notifyReportKeeper).
-func (c gatewayConversations) KeepReport(conversation, root, text string) {
-	c.g.reports.put(conversation, root, text)
+// KeepReport keeps a report the route posted into a conversation as
+// message, under the root of the task it reported on, or under the
+// conversation alone when root is "" (notifyReportKeeper).
+func (c gatewayConversations) KeepReport(conversation, root, message, text string) {
+	c.g.reports.put(conversation, root, message, text)
 }
 
 // KeepPlantedReport keeps a report the inject door's plant route planted,
 // under the root it minted, in the plant route's own cache (ReportKeeper).
 func (c gatewayConversations) KeepPlantedReport(conversation, root, text string) {
-	c.g.planted.put(conversation, root, text)
+	// A planted report is no chat post: no message id, so no click names it.
+	c.g.planted.put(conversation, root, "", text)
 }
 
 func (c gatewayConversations) Post(conversation, text string) (string, error) {

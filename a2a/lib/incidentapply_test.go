@@ -41,7 +41,7 @@ func readApplyCases(t *testing.T) applyCases {
 }
 
 // Every case answers as the hook does, except where the table gives this
-// gateway an answer of its own: an option button's reply.
+// gateway an answer of its own: an option led by its label.
 func TestIsIncidentApply(t *testing.T) {
 	table := readApplyCases(t)
 	for _, c := range table.Cases {
@@ -165,9 +165,8 @@ func TestIncidentApplyMirrorsTheHook(t *testing.T) {
 		t.Skipf("chat_message source not beside this module: %v", err)
 	}
 	for _, line := range []string{
-		`TRIAGE_REPLY = "{label} — {action}"`,
-		`TRIAGE_OPTION_ACTION = "apply Option {letter}"`,
-		`TRIAGE_SINGLE_ACTION = "apply"`,
+		`FIXED_OPTION_REPLY = re.compile(r"apply(?: Option [A-Z])?")`,
+		`TRIAGE_OFFER = "{label} — {reply}"`,
 	} {
 		if !strings.Contains(string(msg), line) {
 			t.Errorf("chat_message no longer carries %s; update triageButton to match", line)
@@ -184,7 +183,7 @@ func TestIncidentApplyMirrorsTheHook(t *testing.T) {
 		`RECOMMENDED_SUFFIX = " (recommended)"`,
 		`HEADING = re.compile(r"^ {0,3}#{1,6} +(.+?)[ #]*$")`,
 		`WHAT_TO_DO = re.compile(r"what to do", re.IGNORECASE)`,
-		`            choices.append((SINGLE_LABEL.format(title=title), SINGLE_REPLY.format(title=title), True))`,
+		`            choices.append((SINGLE_LABEL.format(title=title), SINGLE_REPLY, True))`,
 		`label = _presenter._clip(label, _presenter.BUTTON_TEXT_MAX - len(RECOMMENDED_SUFFIX)) + RECOMMENDED_SUFFIX`,
 	} {
 		if !strings.Contains(string(incident), line) {

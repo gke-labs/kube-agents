@@ -99,14 +99,12 @@ NOTE_STATUSES = frozenset({_status.TASK_RUNNING, _status.TASK_ERROR})
 #: Today's suffix on the recommended incident option's label; on next the
 #: choice is primary instead.
 RECOMMENDED_SUFFIX = " (recommended)"
-#: An incident choice's reply starts with its label, which the spec requires
-#: of every reply: the option's title, then what the report's call to action
-#: asks for. Today's reply ("apply Option B: <title>") does not.
-TRIAGE_REPLY = "{label} — {action}"
-TRIAGE_OPTION_ACTION = "apply Option {letter}"
-TRIAGE_SINGLE_ACTION = "apply"
-#: Today's option reply, ``slack_ux_incident.OPTION_REPLY``, read back for its letter.
-TRIAGE_OPTION_REPLY = re.compile(r"^apply Option ([A-Z]):")
+#: The fixed option replies, ``slack_ux_incident.OPTION_REPLY`` and ``SINGLE_REPLY``: what the
+#: report's call to action asks for, naming the option and nothing else. The one reply the spec
+#: lets leave its label out (``a2a/lib/chattext`` ``IsOptionReply``); matched whole.
+FIXED_OPTION_REPLY = re.compile(r"apply(?: Option [A-Z])?")
+#: An incident option in the text fallback: its label, then the reply that asks for it.
+TRIAGE_OFFER = "{label} — {reply}"
 #: A triage link's label, ``slack_ux_incident.LINK_LABEL``.
 TRIAGE_LINK_LABEL = "{label} ↗"
 #: The failure reply's offer, ``slack_ux_failure.OFFER_LABEL``.
@@ -231,7 +229,7 @@ def _choice(label: str, reply: str = "", primary: bool = False, next_step: bool 
     # a format character removed from between two spaces leaves them doubled in both,
     # and the reply must still contain the label.
     reply = _HORIZONTAL_RUN.sub(" ", _button_text(reply))
-    if reply and (text not in reply or len(reply) > REPLY_MAX):
+    if reply and ((text not in reply and not FIXED_OPTION_REPLY.fullmatch(reply)) or len(reply) > REPLY_MAX):
         return None
     if command_word(text) or (reply and command_word(reply)):
         return None
@@ -626,26 +624,27 @@ def failure_message(reply: str, offer: bool, label: str = "") -> dict | None:
     return message(headline=headline, detail=detail, choices=[choice] if choice else None)
 
 
-def _triage_reply(label: str, reply: str) -> str:
-    """An incident choice's reply led by its label: "<label> — apply Option B"."""
-    letter = TRIAGE_OPTION_REPLY.match(str(reply))
-    action = TRIAGE_OPTION_ACTION.format(letter=letter.group(1)) if letter else TRIAGE_SINGLE_ACTION
-    return TRIAGE_REPLY.format(label=label, action=action)
+def _triage_label(label: Any) -> str:
+    """An incident choice's label: the option's title on one line, without the recommended suffix, clipped."""
+    return _presenter._clip(_line(str(label).removesuffix(RECOMMENDED_SUFFIX)), _presenter.BUTTON_TEXT_MAX)
 
 
 def triage_message(triage: Mapping[str, Any], fold_text: str) -> dict | None:
     """``slack_ux_incident.parse_triage``'s result as the alert's edit, or None when it cannot fold.
 
-    Each label is the option's title, the recommended one primary rather than suffixed, and its reply
-    starts with that label: "<label> — apply Option B". A ``detail`` (a drift alert's what, who and
-    when, ``slack_ux_incident.drift_triage``) sits under the headline.
+    Each label is the option's title, the recommended one primary rather than suffixed. The title is
+    display only: a click sends the choice's reply, one of the fixed option replies ("apply Option B",
+    or "apply" for the single fix), and a choice whose reply is any other text makes no message. A
+    ``detail`` (a drift alert's what, who and when, ``slack_ux_incident.drift_triage``) sits under
+    the headline.
     """
     if len(fold_text) > FOLD_TEXT_MAX:
         return None
     choices = []
     for label, reply, recommended in triage["choices"]:
-        text = _presenter._clip(_line(str(label).removesuffix(RECOMMENDED_SUFFIX)), _presenter.BUTTON_TEXT_MAX)
-        choice = _choice(text, _triage_reply(text, reply), primary=bool(recommended))
+        if not FIXED_OPTION_REPLY.fullmatch(str(reply)):
+            return None
+        choice = _choice(_triage_label(label), str(reply), primary=bool(recommended))
         if choice is None:
             return None
         choices.append(choice)
@@ -661,8 +660,7 @@ def triage_message(triage: Mapping[str, Any], fold_text: str) -> dict | None:
 
 
 def triage_text(triage: Mapping[str, Any], report: str) -> str:
-    """The alert edit's fallback: the headline, what each button sends, then the report."""
-    replies = [_triage_reply(_presenter._clip(_line(str(label).removesuffix(RECOMMENDED_SUFFIX)), _presenter.BUTTON_TEXT_MAX), reply)
-               for label, reply, _rec in triage["choices"]]
-    head = "\n".join([_headline(triage["headline"]), *([triage["detail"]] if triage.get("detail") else []), *replies])
+    """The alert edit's fallback: the headline, each option with the reply that asks for it, then the report."""
+    offers = [TRIAGE_OFFER.format(label=_triage_label(label), reply=reply) for label, reply, _rec in triage["choices"]]
+    head = "\n".join([_headline(triage["headline"]), *([triage["detail"]] if triage.get("detail") else []), *offers])
     return f"{head}\n\n{report}"

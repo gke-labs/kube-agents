@@ -322,7 +322,8 @@ target is not reachable from here. A steer into a running task that holds `Chang
 structured confirm started, or its child or wake) is refused from every door (rule
 `steer-change-requested`): it is not published, its author is not recorded, and the room is
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
-click too, since both arrive as steers. A steer into a running task whose grant carries the
+click too, since both arrive as steers (but for an incident option's click, which is refused
+before it is a steer: "Proactive posts"). A steer into a running task whose grant carries the
 `interactive` run claim (a person's own profile turn, #5624), or a person's own session turn that
 qualifies for a session turn credential, whether or not it was minted ([spec-a2a-payloads.md](spec-a2a-payloads.md)), from anyone but that task's
 requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
@@ -2434,13 +2435,36 @@ alone would allow 1024 × 8 × 64 KiB). A human turn, on any route, that names a
 frame's `replyTo`, or the inject door's, read as its chain's root) carries the newest report kept on that root, as often
 as a turn names it; a human turn that opens a task in a chat thread names no task and carries the
 newest report kept for the thread's key, and once that turn's submission is on the bus the gateway
-forgets the reports the turn read (one kept during the publish stays for the next turn); a message
+forgets the reports the turn read (one kept during the publish stays for the next turn); a click on
+a choice button that opens a task in a chat thread is the exception: it names the message it was
+made on, and carries the report kept as that message (each thread report is kept with the id of its
+post) and no other, so that the letter of a fixed option reply (`spec-a2a-payloads.md`,
+"Chat messages") is read against the report of the clicked message; once the click's
+submission is on the bus the gateway forgets that report and the
+older ones, and a newer one stays; with no report kept as that message (an alert's triage, which the route does not
+keep; a report a turn already took; a restart) the click carries none, the thread's kept reports
+stay for the next typed turn, and the bridge's own lookup reads the report stored for the thread,
+which for an alert's thread is the alert's triage, the one its option buttons are on; a click whose
+reply is a fixed option reply is never a follow-up: with a task running in the
+conversation, or a turn of it waiting at the session cap, the gateway refuses the click with
+`⚠️ not started: a task is still running here; click the option again once it has finished`, runs
+no turn and queues nothing, and the adapter hears that the click does not go on (`VerifiedObserver`,
+whose word on such a click the gateway holds back until the route is decided), so the clicked
+message keeps its buttons; the word comes after the session cap's decision, so a click whose
+turn the cap refuses (the wait for the cap check ran out, the count of the session workers
+failed, or the line is full) also hears that it does not go on, while a click whose turn takes a
+place in the cap's line hears that it goes on when it is queued, and its message stays rewritten
+if the line later gives the turn up; the retry of such a click that finds a task running is
+refused on its queued notice, which names the reply to type
+(``🚦 not started — a task is still running here; reply `apply Option B` once it has finished``),
+since its buttons are gone; a click on a stopped task whose terminal event has not
+arrived (a detached task) is not refused and opens its own turn; a message
 steered into the thread's running task empties the thread's kept reports once the steer is on the
 bus (the session at work there answers it; a report kept since that task opened is not carried
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message, or none, as on the platform route, and forgets nothing. The gateway reads its memory alone for a click on either route, since a stored report names no message. The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
 the platform route, the install's default, and the a2a-worker frames the same way on the session
 route (`lib.FrameReport`). Memory is the first read; each report is also
@@ -2549,8 +2573,9 @@ button's function and parameters) or the legacy one (`message`, `user`, `space`,
 `common` at the top level), which is the layout the one install measured so far delivers
 clicks in while its messages arrive in the add-on layout; both are read the same.
 The adapter turns it into a text turn from the clicker whose text is the
-choice's reply, bound to the conversation the clicked message sits in by the rule a message
-takes, marked as a click, and handed over like a typed message, so the allowlist decides.
+choice's reply (an older incident option's is cut to its fixed option reply:
+spec-a2a-payloads.md, "Chat messages"), bound to the conversation the clicked message sits in
+by the rule a message takes, marked as a click, and handed over like a typed message, so the allowlist decides.
 Once the gateway says the clicker is verified it rewrites the clicked message, off the inbox
 worker, from the message's one layout record (above): the choice buttons go, every other
 button stays (links, a row's Retry and Drop, Stop), the rating buttons are drawn last, and
@@ -2970,10 +2995,13 @@ question was answered then lifts ⏸️ on the ask rather than marking the answe
 continued no longer marks that ask, so its late terminal (a stop confirmed after the answer)
 leaves the reactions to the continuing chain. Interactive
 envelopes are acked like events. A click on a choice button the renderer drew is a message from
-the clicker whose text is the choice's reply, handed to the gateway like a typed one, so the
+the clicker whose text is the choice's reply (for an incident option that an earlier release drew,
+the fixed option reply that its reply ends in: spec-a2a-payloads.md, "Chat messages"), handed to
+the gateway like a typed one, so the
 allowlist and the map judge it the same way and it carries no intent. The gateway tells the
 adapter whether each message's sender passed (`VerifiedObserver`; a shortcut's verdict goes to
-`ShortcutVerifiedObserver` where the adapter implements it), and only then does the
+`ShortcutVerifiedObserver` where the adapter implements it; an incident option's click that the
+gateway refuses is told as not passed: "Proactive posts"), and only then does the
 adapter rewrite the clicked question: its choice buttons removed, "✓ <name>: <label>"
 added, the name from `users.info` (display name, real name, handle; never an id). A
 typed reply in a conversation whose question is still open answers it the same way, with the
@@ -3146,8 +3174,9 @@ chat message changes, and the Slack adapter's text `Edit` sends the blocks and s
 so a live message laid out before a gateway restart does not keep a stale plan. A post or edit
 that fails for any other reason (a rate limit, an outage, a message that is gone) is no refusal:
 it is not counted, and the live message tries the layout again on its next artifact. A click on
-a choice button is a message from the clicker whose text is the button's `value` (Reactions,
-clicks and Agent Sessions, above); a link button opens its url and its click is only acked.
+a choice button is a message from the clicker whose text is the button's `value`, with the cut
+of an older incident option's reply (Reactions, clicks and Agent Sessions, above); a link button
+opens its url and its click is only acked.
 That is the exception to the notify route's refusal of interactive blocks: a raw `blocks`
 request is the sender's layout and the gateway cannot vouch for what a click sends, while a chat
 message's buttons are the gateway's own, built from validated choices whose click text the
@@ -3643,7 +3672,9 @@ message that opens with the row's text, which the buttons carry. The session-kv 
 the plan.
 
 A press of a choice (`teams_clicks.go`) arrives as the Stop press does and becomes the turn its
-reply spells, marked a click, from the presser, so the allowlist decides as for a typed
+reply spells (an older incident option's reply is cut to its fixed option reply:
+spec-a2a-payloads.md, "Chat messages"), marked a click, from the presser, so the allowlist
+decides as for a typed
 message. Teams acknowledges a Submit with nothing and leaves the buttons pressable, so the
 adapter keeps the Google Chat adapter's bookkeeping: one press waits on the gateway's verdict
 at a time, the first verified answer stands (`InboundVerified`), and the card is edited to its

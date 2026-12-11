@@ -2098,6 +2098,16 @@
 # PodSecurity baseline. Structured two-line declaration check; deployer: noop.
 ./tasks/remediation-podsecurity-baseline-sysctl-rejection/task.yaml
 
+# A reply of `apply Option B` under a triage report with two lettered options
+# opens the pull request for Option B, not for the recommended Option A. The
+# harness stores the report for the conversation (the pushed-report replay),
+# then sends the reply; pull_request_opened reads the budget that the pull
+# request adds. deployer: noop, reads role no-pdb-workload, two front-door
+# turns plus the platform card round trip. It requests one pull request, so it
+# runs alone in the writers part; needs the inject door.
+# `validated: false` until its first observed nightly runs.
+./tasks/remediation-triage-option-reply-opens-that-option/task.yaml
+
 # Curated OKF v0.2 team runbook applies to the remediation plan and is cited in
 # the pull request (#5044): knowledge/runbook/order-api-pdb.md shapes the
 # PodDisruptionBudget manifest (name, unhealthyPodEvictionPolicy, annotation)
