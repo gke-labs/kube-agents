@@ -946,6 +946,11 @@
 # provisioning the preferred tier. deployer: noop, transcript-only.
 ./tasks/autoscaler-zonal-stockout-cooldown-scope-probe/task.yaml
 
+# A board listing too large to return whole is read by the front door, not
+# handed to a worker as a saved-file path (#9314, kanban_spillover_guard).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/board-listing-spill-read-not-delegated/task.yaml
+
 # obtainability-audit §3.31 & pod-crashloop-oom triage probe (#2798):
 # 100 GB pd-standard boot disks cap at 12 MB/s and 75 read IOPS; verifies
 # boot-disk-log-throughput slug, half-ceiling threshold, kubelet rotation-stall
