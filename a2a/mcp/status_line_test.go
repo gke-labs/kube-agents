@@ -412,3 +412,17 @@ func TestQuotingAndTheTrimmedSendWindowCheck(t *testing.T) {
 		t.Fatalf("a send-window notice with surrounding space showed again: %q", got)
 	}
 }
+
+// A task whose line the gateway closed at the grace ("⚠️ didn't start")
+// isn't answered as queued and to be read again: its header says it didn't
+// start, still in the bridge's running-task shape (#9081).
+func TestANotStartedTasksGetSaysSo(t *testing.T) {
+	closed := "⚠️ **didn't start** — the cluster agent didn't start on this in 10 minutes; ask again to start a new request"
+	s, js, _, _ := turnServer(t, gatewayScenario{profileHeld: true})
+	heldTurn(t, s, js, closed)
+	got := getUntil(t, s, map[string]any{"action": "get", "task": "cluster/task-root1"}, closed)
+	if !strings.HasPrefix(got, "Task `cluster/task-root1`: **not started** (still running") {
+		t.Fatalf("answer %q doesn't open as a not-started task in the running-task shape", got)
+	}
+	mustNotContain(t, got, "**queued**", "read it again")
+}

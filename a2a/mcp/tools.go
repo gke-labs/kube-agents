@@ -523,8 +523,8 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				if err != nil {
 					// A task with nothing on its stream yet is the one the
 					// gateway's waiting line is about (#9081): answer with
-					// that line, under "no events yet", rather than the
-					// bare not-found.
+					// that line (waitingAnswer) rather than the bare
+					// not-found.
 					if waiting, ok := waitingAnswer(convs, ref, err); ok {
 						return waiting, nil
 					}
@@ -662,11 +662,23 @@ func waitingAnswer(convs *Conversations, ref TaskRef, err error) (string, bool) 
 	if line == "" || !waitingLine(line) {
 		return "", false
 	}
-	return fmt.Sprintf(waitingTaskHeader, ref) + quoteLines(line) + "\n", true
+	header := waitingTaskHeader
+	if strings.HasPrefix(line, "⚠️") {
+		header = notStartedTaskHeader
+	}
+	return fmt.Sprintf(header, ref) + quoteLines(line) + "\n", true
 }
 
-// waitingTaskHeader opens waitingAnswer: %s is the task's reference.
-const waitingTaskHeader = "Task `%s`: **queued** (still running: it hasn't started yet; read it again with task_control get)\n\n"
+// waitingTaskHeader opens waitingAnswer for a task still waiting (a "⏳"
+// line), and notStartedTaskHeader for one whose line the gateway closed or
+// warned on (a "⚠️" line: it didn't start in the first-event grace, and the
+// line says what to do instead of reading it again). Both keep the
+// bridge's running-task shape, since the task is still on the bus and a stop
+// by its id should still reach it. %s is the task's reference.
+const (
+	waitingTaskHeader    = "Task `%s`: **queued** (still running: it hasn't started yet; read it again with task_control get)\n\n"
+	notStartedTaskHeader = "Task `%s`: **not started** (still running on the bus, but it didn't start in time; the gateway's line below says what to do)\n\n"
+)
 
 // quoteLines quotes every line of text with "> ", as a step quotes a gateway
 // notice (writeNotices), so text the gateway shows can't read as the tool's
