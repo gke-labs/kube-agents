@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,13 +26,21 @@ func (rig *walkRig) ranRecord() string {
 	return rec.Version.String()
 }
 
+// setRan writes ran as this operator would have, stamped with the record
+// as it stands.
 func (rig *walkRig) setRan(v string) {
+	rig.t.Helper()
+	rig.setRanStamped(v, rig.record())
+}
+
+// setRanStamped writes ran with the record it was written beside.
+func (rig *walkRig) setRanStamped(v, record string) {
 	rig.t.Helper()
 	agent := rig.agent()
 	if agent.Annotations == nil {
 		agent.Annotations = map[string]string{}
 	}
-	agent.Annotations[a2aBusRanAnnotation] = recJSON(v)
+	agent.Annotations[a2aBusRanAnnotation] = `{"version":"` + v + `","record":"` + record + `"}`
 	if err := rig.cl.Update(context.Background(), agent); err != nil {
 		rig.t.Fatal(err)
 	}
@@ -173,5 +182,38 @@ func TestARecordIsntLoweredUnderANewerImageTheSpecKeeps(t *testing.T) {
 	}
 	if got := rig.record(); got != "2.15.0" {
 		t.Fatalf("record %s with the spec kept on 2.15.0, want 2.15.0", got)
+	}
+	if !strings.Contains(g.message, "older than 2.15.0") {
+		t.Fatalf("message %q; want it to name the record as it stands, 2.15.0", g.message)
+	}
+}
+
+// An older operator (a rollback) raises the record from the servers but
+// doesn't know ran: a ran stamped beside an older record is stale, and the
+// record it doesn't match counts as run.
+func TestStaleRanFromAnOlderOperatorDoesntLowerTheRecord(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.15.0"))
+	rig.setRanStamped("2.14.10", "2.14.10")
+	rig.reconcile()
+	if got := rig.record(); got != "2.15.0" {
+		t.Fatalf("record lowered to %s from a ran stamped beside an older record", got)
+	}
+	if got := rig.ranRecord(); got != "2.15.0" {
+		t.Fatalf("ran %q, want reseeded to the record it didn't match, 2.15.0", got)
+	}
+}
+
+// A fresh install's first record comes from a tag before any server runs:
+// ran is written beside it as nothing run yet, so a tag that doesn't name
+// its binary isn't taken as run (shape 2 from the start).
+func TestAFreshInstallsTagIsntSeededAsRan(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "", "")
+	t.Setenv(a2aNATSImageEnvVar, "registry.example/nats:2.16.0")
+	rig.reconcile()
+	rig.reconcile()
+	t.Setenv(a2aNATSImageEnvVar, "")
+	g := rig.reconcile()
+	if g.message != "" || rig.ranRecord() != "2.14.10" || rig.record() != "2.14.10" {
+		t.Fatalf("held over a version no server reported: %+v record=%s ran=%q", g, rig.record(), rig.ranRecord())
 	}
 }

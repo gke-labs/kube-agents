@@ -156,7 +156,11 @@ lowered, so a version no server ran held the bus for good: a pin reverted before
 a tag that doesn't name the binary it carries. The operator now also records, in
 `kubeagents.x-k8s.io/a2a-bus-server-version-ran`, the newest version any server has reported from
 `/varz`. It only ever raises it, from the servers, before anything reads it, so a value set down by
-hand can't fall below a server that runs now. When the record is above it, every server answers,
+hand can't fall below a server that runs now. It is stamped with the record this operator last wrote
+beside it: a record that doesn't match the stamp was changed by another writer (an older operator
+after a rollback raises the record from the servers but doesn't know the annotation, or a person),
+and that version counts as run. On a fresh install it is written as nothing run yet beside the
+first record, which comes from a tag before any server runs. When the record is above it, every server answers,
 and the operator no longer targets the recorded version, it lowers the record to it. It does so
 only where the StatefulSet is left on an image no newer than that. Mid-roll a server that is
 restarting doesn't answer, and one that came up on the new version has already raised the
