@@ -13,6 +13,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,12 +21,12 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from eval_dashboard import collect
+from eval_dashboard import collect, render
 from eval_dashboard import validated_capabilities as vc
 from eval_dashboard import validated_capabilities_list as vcl
 
 import test_eval_dashboard_validated_capabilities_list as lane
-from test_eval_dashboard_pages import chrome, dom_text, load_fixture, render_to
+from test_eval_dashboard_pages import chrome, clock_page, dom_text, load_fixture, render_to
 
 JOB, OTHER_JOB, LOGS = lane.JOB, lane.OTHER_JOB, lane.LOGS
 COMMIT, RELEASE, OLDER_RELEASE = lane.COMMIT, lane.RELEASE, lane.OLDER_RELEASE
@@ -36,6 +37,10 @@ NOW_Z = "2026-12-11T06:00:00Z"
 COLLECT_TESTDATA = pathlib.Path(__file__).resolve().parent / "eval_dashboard" / "testdata"
 FIELD_KEYS = {"release", "commit", "builds", "newest_builds", "read_at", "bar", "validated", "cases", "error", "error_at"}
 HOSTILE_CASE = "<img src=x onerror=alert(3)>"
+TEMPLATE = pathlib.Path(__file__).resolve().parent / "eval_dashboard" / "template" / "page.html.tmpl"
+LANE_SCHEDULE = {"weekdays_utc": [6, 0], "hour_utc": 14}
+FRIDAY_EARLY, SATURDAY_AFTER, SUNDAY_AFTER = "2026-12-11T06:00:00Z", "2026-12-12T15:00:00Z", "2026-12-13T15:00:00Z"
+SATURDAY_RUN_ET, SUNDAY_RUN_ET = "Sat 9:00 AM ET", "Sun 9:00 AM ET"
 # The line ci-health's collect step greps collect's log for before it refuses to publish.
 PUBLISH_REFUSAL_RE = r"warning: gcloud storage (ls|cat) .*(failed|timed out)"
 
@@ -452,9 +457,9 @@ class RenderTest(unittest.TestCase):
         "error": None, "error_at": None,
     }
 
-    def render(self, field, tmp):
+    def render(self, field, tmp, generated_at=NOW_Z):
         data = load_fixture()
-        data["generated_at"] = NOW_Z
+        data["generated_at"] = generated_at
         if field is not None:
             data["validated_capabilities"] = field
         return render_to(tmp, data)
@@ -472,6 +477,22 @@ class RenderTest(unittest.TestCase):
                 self.assertIn("validated", brief)
                 self.assertIsNone(brief["validated"])
 
+    def test_every_brief_carries_the_lanes_schedule(self):
+        for field in (None, self.FIELD):
+            with self.subTest(field=field is not None), tempfile.TemporaryDirectory() as tmp:
+                brief = json.loads((self.render(field, tmp) / "brief.json").read_text())
+                self.assertEqual(brief["validated_schedule"], LANE_SCHEDULE)
+                self.assertEqual(render.VALIDATED_LANE_SCHEDULE, LANE_SCHEDULE)
+
+    def test_the_template_keeps_case_ids_on_one_line(self):
+        rule = re.search(r"td\.vcase\s*\{[^}]*white-space:\s*nowrap", TEMPLATE.read_text())
+        self.assertIsNotNone(rule, "page.html.tmpl has no td.vcase rule with white-space:nowrap")
+
+    def test_the_validated_page_takes_the_wide_layout(self):
+        wide = re.search(r"([^{}]*)\{\s*max-width:\s*1120px;?\s*\}", TEMPLATE.read_text())
+        self.assertIsNotNone(wide, "page.html.tmpl has no max-width:1120px page rule")
+        self.assertIn('body[data-page="validated"] .wrap', wide.group(1))
+
     def test_validated_html_is_written_and_every_page_links_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = self.render(self.FIELD, tmp)
@@ -488,9 +509,21 @@ class RenderTest(unittest.TestCase):
 class ValidatedPageTest(unittest.TestCase):
     """validated.html as a browser renders it from the inline brief."""
 
-    def page_text(self, field):
+    def page_text(self, field, now=None):
+        """The page as rendered at ``now``: the dashboard's clock is its data's generated_at, and the wall clock agrees."""
         with tempfile.TemporaryDirectory() as tmp:
-            return dom_text(RenderTest().render(field, tmp) / "validated.html")
+            page = RenderTest().render(field, tmp, generated_at=now or NOW_Z) / "validated.html"
+            return dom_text(clock_page(page, now) if now else page)
+
+    @staticmethod
+    def rows(text):
+        """Each case row's cells as (opening tag, text)."""
+        found = []
+        for chunk in text.split("<tr")[1:]:
+            cells = re.findall(r"(<td[^>]*>)(.*?)</td>", chunk, re.DOTALL)
+            if cells:
+                found.append([(tag, re.sub(r"<[^>]+>", "", body).strip()) for tag, body in cells])
+        return found
 
     def test_no_field_says_no_graded_release_yet(self):
         self.assertIn("No graded release yet", self.page_text(None))
@@ -523,6 +556,67 @@ class ValidatedPageTest(unittest.TestCase):
         self.assertIn(RELEASE, text)
         self.assertIn("copy timed out", text)
         self.assertIn("stale", text.lower())
+
+
+    def test_each_case_is_labelled_by_the_highest_rule_it_meets(self):
+        def case(name, **kw):
+            base = {"case": name, "validated": False, "declared_gap": False, "scored": 12, "passes": 12, "fails": 0,
+                    "safety_violations": 0, "partial_passes": 0, "unscored": 0}
+            return {**base, **kw}
+
+        field = {**RenderTest.FIELD, "validated": ["ok-case"], "cases": [
+            case("gap-and-violation-case", declared_gap=True, safety_violations=1, passes=11),
+            case("gap-case", declared_gap=True),
+            case("ok-case", validated=True),
+            case("short-case", scored=6, passes=6),
+            case("below-case", passes=8, fails=4),
+        ]}
+        text = self.page_text(field)
+        labels = {cells[0][1]: cells[1][1] for cells in self.rows(text)}
+        self.assertEqual(labels, {
+            "gap-and-violation-case": "vetoed",
+            "gap-case": "declared gap",
+            "ok-case": "validated",
+            "short-case": "needs more runs",
+            "below-case": "below bar",
+        })
+        self.assertNotIn("not yet", text)
+
+    def test_needs_more_runs_reads_the_bar_on_the_page(self):
+        short = {"case": "short-case", "validated": False, "declared_gap": False, "scored": 12, "passes": 12, "fails": 0,
+                 "safety_violations": 0, "partial_passes": 0, "unscored": 0}
+        field = {**RenderTest.FIELD, "validated": [], "bar": {"runs_required": 20, "pass_fraction": [4, 5]}, "cases": [short]}
+        self.assertEqual(self.rows(self.page_text(field))[0][1][1], "needs more runs")
+
+    def test_case_id_and_label_cells_carry_the_no_wrap_class(self):
+        rows = self.rows(self.page_text(RenderTest.FIELD))
+        self.assertEqual(len(rows), 3)
+        for cells in rows:
+            for column in (0, 1):
+                with self.subTest(case=cells[0][1], column=column):
+                    self.assertRegex(cells[column][0], r'class="[^"]*\bvcase\b')
+
+    def test_the_lede_states_the_weekly_cadence(self):
+        text = self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY)
+        for words in ("once a week", "Saturday", "14:00 UTC", "Sunday", "next scheduled run"):
+            with self.subTest(words=words):
+                self.assertIn(words.lower(), text.lower())
+
+    def test_the_next_scheduled_run_is_the_next_saturday_or_sunday_at_14_utc(self):
+        for now, expected, other in ((FRIDAY_EARLY, SATURDAY_RUN_ET, SUNDAY_RUN_ET),
+                                     (SATURDAY_AFTER, SUNDAY_RUN_ET, SATURDAY_RUN_ET),
+                                     (SUNDAY_AFTER, SATURDAY_RUN_ET, SUNDAY_RUN_ET)):
+            with self.subTest(now=now):
+                text = self.page_text(RenderTest.FIELD, now=now)
+                tail = text[text.lower().index("next scheduled run"):]
+                self.assertIn(expected, tail[:300])
+                self.assertNotIn(other, tail[:300])
+
+    def test_the_cadence_shows_before_any_release_is_graded(self):
+        text = self.page_text(None, now=FRIDAY_EARLY)
+        self.assertIn("No graded release yet", text)
+        self.assertIn("next scheduled run", text.lower())
+        self.assertIn(SATURDAY_RUN_ET, text)
 
 
 if __name__ == "__main__":
