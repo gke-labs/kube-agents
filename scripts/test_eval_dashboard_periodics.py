@@ -107,6 +107,11 @@ def archive(job, builds, podinfo=None, log=None):
     return objects
 
 
+# The lane's five jobs each grade the whole suite on the same release; the
+# names are the Prow job names in oss-test-infra.
+LANE_JOB_COUNT = 5
+LANE_JOB_NAMES = tuple(f"ci-kube-agents-validated-capabilities-{n}" for n in range(1, LANE_JOB_COUNT + 1))
+LANE = tuple(periodics.WATCHED_BY_JOB[name] for name in LANE_JOB_NAMES if name in periodics.WATCHED_BY_JOB)
 CERT = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-1"]
 CERT_2 = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-2"]
 REPLAY_LANE = periodics.WATCHED_BY_JOB["ci-kube-agents-eval-replay-lane"]
@@ -135,7 +140,7 @@ class FetchTest(unittest.TestCase):
         # nightlies, so their builds live under EVAL_NIGHTLY_LOGS_ROOT; a read
         # under the periodic-logs root would find nothing and the lane would be
         # unwatched without anyone knowing.
-        for job in (CERT, CERT_2, REPLAY_LANE):
+        for job in (*LANE, REPLAY_LANE):
             with self.subTest(job=job.job):
                 root = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{job.job}"
                 # The newest build is still running (no finished.json), so the read
@@ -152,18 +157,25 @@ class FetchTest(unittest.TestCase):
         self.assertNotIn(periodics.LOGS_ROOT, "".join(call[-1] for call in gcloud.calls))
         self.assertEqual(periodics.history_url(CERT.job, CERT.logs_root), f"https://oss.gprow.dev/job-history/gs/kube-agents-evals-nightly-logs/logs/{CERT.job}")
         self.assertEqual(periodics.history_url(DAILY.job), f"https://oss.gprow.dev/job-history/gs/kube-agents-periodic-logs/logs/{DAILY.job}")
-        for slice_ in (CERT, CERT_2):
+        for slice_ in LANE:
             self.assertEqual(slice_.stale_after, timedelta(days=8), "a week between runs plus a day: a missed Saturday reads STALE on the Sunday")
 
-    def test_each_lane_slice_is_watched_under_its_own_part(self):
-        # The slices hold disjoint cases, so a note has to say which part
-        # stopped recording; the same words on both would hide the second.
-        self.assertEqual(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS, {1: CERT.job, 2: CERT_2.job})
-        for part, slice_ in ((1, CERT), (2, CERT_2)):
-            self.assertIn(f"slice {part}", slice_.label)
-            for words in (slice_.absence, slice_.presence, slice_.does, slice_.effect):
-                self.assertIn(f"part {part}", words)
-        self.assertEqual((CERT.logs_root, CERT.artifact, CERT.runbook), (CERT_2.logs_root, CERT_2.artifact, CERT_2.runbook))
+    def test_each_lane_job_grades_the_whole_suite_at_two_repetitions_under_its_own_name(self):
+        # Five jobs x 2 repetitions make a release's 10-run window. Every job
+        # runs the whole suite, so no note may speak of a part; a note still
+        # has to say which job stopped recording, or one silent job hides
+        # behind four that record.
+        self.assertEqual([job.job for job in LANE], list(LANE_JOB_NAMES), "all five lane jobs are watched")
+        for words in ("label", "absence", "presence"):
+            self.assertEqual(len({getattr(job, words) for job in LANE}), LANE_JOB_COUNT, f"each lane job's {words} names it")
+        for job in LANE:
+            with self.subTest(job=job.job):
+                for words in (job.label, job.absence, job.presence, job.does, job.effect):
+                    self.assertNotRegex(words, r"\bpart\b|\bslice\b", "every job grades the whole suite")
+                self.assertIn("2 repetitions", job.does)
+                self.assertNotIn("3 repetitions", job.does)
+                self.assertIn("Saturday", job.does)
+                self.assertEqual((job.logs_root, job.artifact, job.runbook), (CERT.logs_root, CERT.artifact, CERT.runbook))
 
     def test_a_failed_build_of_one_slice_is_a_note_and_the_other_slice_stays_silent(self):
         objects = archive_at(f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{CERT_2.job}", {"300": finished(NOW - timedelta(days=1), passed=False)})
@@ -1175,8 +1187,8 @@ class WorkflowWiring(unittest.TestCase):
         # can check; a rename there is a rename here.
         self.assertEqual(
             [p.job for p in periodics.WATCHED],
-            ["ci-kube-agents-pull-sweep", "ci-kube-agents-fleet-reconcile-daily", "post-kube-agents-fleet-reconcile", "ci-kube-agents-validated-capabilities-1",
-             "ci-kube-agents-validated-capabilities-2", "ci-kube-agents-eval-replay-lane"],
+            ["ci-kube-agents-pull-sweep", "ci-kube-agents-fleet-reconcile-daily", "post-kube-agents-fleet-reconcile",
+             *LANE_JOB_NAMES, "ci-kube-agents-eval-replay-lane"],
         )
         for periodic in periodics.WATCHED:
             self.assertTrue(periodic.stale_after is None or periodic.stale_after >= timedelta(hours=1))
