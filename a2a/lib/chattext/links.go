@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // urlLabelRE finds the URLs a link's label carries, anywhere in the label
@@ -18,12 +19,36 @@ import (
 // auto-link (`hxxps://`, `https:/`).
 var urlLabelRE = regexp.MustCompile(`(?i)https?://[^\s/?#&<>|'")]*`)
 
-// labelMarksRE matches what a label can carry that does not render:
-// emphasis and code marks, and Unicode format characters (a zero-width
-// space, a joiner, a soft hyphen). They come out before the label is read
-// for a URL, so `**https**://good.example` and `https:/​/good.example`
-// are read as they render.
-var labelMarksRE = regexp.MustCompile("[*_`\\p{Cf}]")
+// asRendered is a label as it renders: emphasis and code marks dropped, and
+// every character that draws nothing (labelIgnorable). They come out before
+// the label is read for a URL, so `**https**://good.example` and
+// `https:/​/good.example` are read as they render.
+func asRendered(label string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '*' || r == '_' || r == '`' || labelIgnorable(r) {
+			return -1
+		}
+		return r
+	}, label)
+}
+
+// labelIgnorable reports whether r draws nothing in a label: a Unicode
+// format character (a zero-width space, a joiner, a soft hyphen, a tag
+// character), or a Default_Ignorable_Code_Point, which Unicode derives from
+// Other_Default_Ignorable_Code_Point, the format characters and the
+// variation selectors, less whitespace (UAX #44). That covers what \p{Cf}
+// alone missed: the combining grapheme joiner (U+034F), the variation
+// selectors (U+FE00..FE0F, U+E0100..E01EF, the Mongolian ones), and the
+// Hangul fillers (#9316). The web console page reads labels the same way
+// (linkLabelMisnamesHost), and both are held to
+// testdata/label-host-cases.json.
+func labelIgnorable(r rune) bool {
+	if unicode.Is(unicode.White_Space, r) {
+		return false
+	}
+	return unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
+		unicode.Is(unicode.Variation_Selector, r)
+}
 
 // hostTrailingPunct is the sentence punctuation a label's URL may end on
 // (`Read https://x.example.`); Go's URL parser admits it into the host, so
@@ -31,7 +56,7 @@ var labelMarksRE = regexp.MustCompile("[*_`\\p{Cf}]")
 const hostTrailingPunct = ".,;!"
 
 // LinkLabelMisnamesHost reports whether label, read as it renders
-// (labelMarksRE), carries a URL (urlLabelRE) whose host is not dest's,
+// (asRendered), carries a URL (urlLabelRE) whose host is not dest's,
 // compared case-insensitively and without the port: a label naming the host
 // of a destination on another port is honest. Every URL in the label is
 // checked, so an honest first one does not cover a second. A carried URL
@@ -56,7 +81,7 @@ func LinkLabelMisnamesHost(label, dest string) bool {
 // rules: the chat message validator reads a url as the today presenter
 // does, and must not refuse one for a second reader's parse.
 func LabelMisnamesHost(label, destHost string) bool {
-	for _, claim := range urlLabelRE.FindAllString(labelMarksRE.ReplaceAllString(label, ""), -1) {
+	for _, claim := range urlLabelRE.FindAllString(asRendered(label), -1) {
 		lu, err := url.Parse(strings.TrimRight(claim, hostTrailingPunct))
 		if err != nil || lu.User != nil || lu.Hostname() == "" || !strings.EqualFold(lu.Hostname(), destHost) {
 			return true
@@ -67,5 +92,5 @@ func LabelMisnamesHost(label, destHost string) bool {
 
 // labelClaims reports whether label, read as it renders, carries a URL.
 func labelClaims(label string) bool {
-	return urlLabelRE.MatchString(labelMarksRE.ReplaceAllString(label, ""))
+	return urlLabelRE.MatchString(asRendered(label))
 }

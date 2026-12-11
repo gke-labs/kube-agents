@@ -1483,6 +1483,36 @@ console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name firs
 // for an http(s) URL. Code spans keep a link written inside them literal, and
 // the neighbours a link rule could break stay as they were: inline code
 // inside bold, bold alone, and pills next to a link.
+// TestPageLabelHostCheckMatchesTheGoRule: the page's linkLabelMisnamesHost
+// answers every case in the vector the Go rule is held to
+// (a2a/lib/chattext/testdata/label-host-cases.json), so a label that draws
+// one host and links another stays text in the console as in chat, a
+// character that draws nothing included (#9316).
+func TestPageLabelHostCheckMatchesTheGoRule(t *testing.T) {
+	raw, err := os.ReadFile("../../lib/chattext/testdata/label-host-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := pageJS(t, "linkLabelMisnamesHost") + `
+const cases = ` + string(raw) + `;
+console.log(JSON.stringify(cases.map((c) => ({ name: c.name, want: c.misnames, got: linkLabelMisnamesHost(c.label, c.dest) }))));`
+	var got []struct {
+		Name      string `json:"name"`
+		Want, Got bool
+	}
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got) < 10 {
+		t.Fatalf("the page answered %d cases", len(got))
+	}
+	for _, c := range got {
+		if c.Got != c.Want {
+			t.Errorf("%s: linkLabelMisnamesHost = %v, want %v (the Go rule's answer)", c.Name, c.Got, c.Want)
+		}
+	}
+}
+
 func TestPageRendersMarkdownLinksInsideAndOutsideBold(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map();

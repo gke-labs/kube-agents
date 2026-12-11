@@ -4790,11 +4790,15 @@
       // linkLabelMisnamesHost: whether a link's label (escaped text) names an
       // http(s) URL whose host isn't the target's (escaped href), the check the
       // chat renderers make (a2a/lib/chattext, LinkLabelMisnamesHost) so a
-      // label can't show one host and open another. Emphasis marks and format
-      // characters are dropped first; an unreadable target counts as a
-      // mismatch when the label names any URL.
+      // label can't show one host and open another. Emphasis marks and every
+      // character that draws nothing (a format character, or any
+      // Default_Ignorable_Code_Point: a variation selector, the combining
+      // grapheme joiner, a Hangul filler) are dropped first, as the Go rule
+      // drops them (#9316); both are held to
+      // a2a/lib/chattext/testdata/label-host-cases.json. An unreadable target
+      // counts as a mismatch when the label names any URL.
       function linkLabelMisnamesHost(label, href) {
-        const claims = label.replace(/[*_`\p{Cf}]/gu, "").match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
+        const claims = label.replace(/[*_`\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "").match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
         try {
