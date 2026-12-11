@@ -730,3 +730,83 @@ details.ka-details > summary {
 details.ka-details[open] > summary {
   margin-bottom: 0.85rem;
 }
+
+/* --- Print ---
+ * Starlight's print.css forces a light palette under bare `:root`,
+ * but the [data-theme] selectors in our token block out-rank it —
+ * browsers skip printing dark backgrounds, so without this block a
+ * printout in dark mode would be light-gray text on white paper.
+ * Re-assert Starlight's print palette and custom --ka-* surfaces at
+ * matching specificity (guarded by tests/test_docs_site_print_css.py). */
+@media print {
+  :root,
+  :root[data-theme='light'],
+  :root[data-theme='dark'] {
+    --sl-color-white: hsl(224, 10%, 10%);
+    --sl-color-gray-1: hsl(224, 14%, 16%);
+    --sl-color-gray-2: hsl(224, 10%, 23%);
+    --sl-color-gray-3: hsl(224, 7%, 36%);
+    --sl-color-gray-4: hsl(224, 6%, 56%);
+    --sl-color-gray-5: hsl(224, 6%, 77%);
+    --sl-color-gray-6: hsl(224, 20%, 94%);
+    --sl-color-gray-7: hsl(224, 19%, 97%);
+    --sl-color-black: hsl(0, 0%, 100%);
+
+    --sl-color-orange-high: hsl(var(--sl-hue-orange), 80%, 25%);
+    --sl-color-orange: hsl(var(--sl-hue-orange), 90%, 60%);
+    --sl-color-orange-low: hsl(var(--sl-hue-orange), 90%, 88%);
+    --sl-color-green-high: hsl(var(--sl-hue-green), 80%, 22%);
+    --sl-color-green: hsl(var(--sl-hue-green), 90%, 46%);
+    --sl-color-green-low: hsl(var(--sl-hue-green), 85%, 90%);
+    --sl-color-blue-high: hsl(var(--sl-hue-blue), 80%, 30%);
+    --sl-color-blue: hsl(var(--sl-hue-blue), 90%, 60%);
+    --sl-color-blue-low: hsl(var(--sl-hue-blue), 88%, 90%);
+    --sl-color-purple-high: hsl(var(--sl-hue-purple), 90%, 30%);
+    --sl-color-purple: hsl(var(--sl-hue-purple), 90%, 60%);
+    --sl-color-purple-low: hsl(var(--sl-hue-purple), 80%, 90%);
+    --sl-color-red-high: hsl(var(--sl-hue-red), 80%, 30%);
+    --sl-color-red: hsl(var(--sl-hue-red), 90%, 60%);
+    --sl-color-red-low: hsl(var(--sl-hue-red), 80%, 90%);
+
+    --sl-color-accent-high: hsl(234, 80%, 30%);
+    --sl-color-accent: hsl(234, 90%, 60%);
+    --sl-color-accent-low: hsl(234, 88%, 90%);
+
+    --sl-color-text: var(--sl-color-gray-2);
+    --sl-color-text-accent: var(--sl-color-accent);
+    --sl-color-text-invert: var(--sl-color-black);
+    --sl-color-bg: var(--sl-color-black);
+    --sl-color-bg-nav: var(--sl-color-gray-7);
+    --sl-color-bg-sidebar: var(--sl-color-bg);
+    --sl-color-bg-inline-code: var(--sl-color-gray-6);
+    --sl-color-bg-accent: var(--sl-color-accent);
+    --sl-color-hairline: var(--sl-color-gray-5);
+    --sl-color-hairline-light: var(--sl-color-gray-6);
+    --sl-color-hairline-shade: var(--sl-color-gray-6);
+    --sl-color-backdrop-overlay: hsla(225, 9%, 36%, 0.66);
+
+    --ka-surface: #ffffff;
+    --ka-surface-alt: #f8f9fa;
+    --ka-accent-soft: #e8f0fe;
+    --ka-green-soft: #e6f4ea;
+    --ka-green-text: #137333;
+    --ka-shadow-sm: none;
+    --ka-shadow-md: none;
+  }
+
+  .site-title,
+  .hero h1 {
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+    color: var(--sl-color-white);
+  }
+  .sl-markdown-content :not(pre) > code {
+    color: var(--sl-color-gray-1);
+    border-color: var(--sl-color-gray-5);
+  }
+  .sl-markdown-content h3,
+  .sl-markdown-content h4,
+  .sl-markdown-content table th {
+    color: var(--sl-color-white);
+  }
+}

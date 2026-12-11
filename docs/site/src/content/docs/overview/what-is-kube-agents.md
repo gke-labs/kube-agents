@@ -47,5 +47,5 @@ kube-agents installs into a single `kubeagents-system` namespace and co-exists a
 
 - [Architecture](/kube-agents/overview/architecture/) — request flows, pod topology, and deployment footprint.
 - [Models, cost, and BYOT](/kube-agents/overview/models-and-cost/) — supported model providers, prompt caching, and spend caps.
-- [Trust, security, and autonomy](/kube-agents/overview/trust-and-autonomy/) — read-only boundaries, `devops-bench` exams, graduated autonomy model, and two-layer memory.
+- [Trust, security, and autonomy](/kube-agents/overview/trust-and-autonomy/) — read-only boundaries, `devops-bench` exams, three autonomy levels, and two-layer memory.
 - [A day with kube-agents](/kube-agents/overview/day-in-the-life/) — from hour-one scan to day-one audits and pull requests.

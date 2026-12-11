@@ -115,26 +115,7 @@ export default defineConfig({
         {
           label: 'Operator & CRDs',
           collapsed: true,
-          items: [
-            { label: 'Operator overview', link: '/operator/' },
-            { label: 'PlatformAgent CRD', link: '/operator/platformagent-crd/' },
-            { label: 'AgentProfile CRD', link: '/operator/agentprofile-crd/' },
-            { label: 'AgentPlugin CRD', link: '/operator/agentplugin-crd/' },
-            { label: 'AgentPlugin custom MCP', link: '/operator/agentplugin-custom-mcp/' },
-            { label: 'AgentSchedule CRD', link: '/operator/agentschedule-crd/' },
-            { label: 'Tier CRD', link: '/operator/tier-crd/' },
-            {
-              label: 'CRD Field Schemas (generated)',
-              collapsed: true,
-              items: [
-                { label: 'PlatformAgent fields', link: '/operator/platformagent-fields/' },
-                { label: 'AgentProfile fields', link: '/operator/agentprofile-fields/' },
-                { label: 'AgentPlugin fields', link: '/operator/agentplugin-fields/' },
-                { label: 'AgentSchedule fields', link: '/operator/agentschedule-fields/' },
-                { label: 'Tier fields', link: '/operator/tier-fields/' },
-              ],
-            },
-          ],
+          items: [{ autogenerate: { directory: 'operator' } }],
         },
         {
           label: 'Reference',
