@@ -9,6 +9,7 @@ build of that release, skips builds of other releases, and stops at the first
 build that started before --not-before. The file names identifiers only.
 """
 
+import ast
 import json
 import pathlib
 import shutil
@@ -209,32 +210,56 @@ class ScorerVocabularyTest(unittest.TestCase):
 
     def test_the_outcomes_and_the_rung_match_the_scorer(self):
         source = self.SCORER.read_text(encoding="utf-8")
+        tree = ast.parse(source)
         for outcome in (vcl.OUTCOME_PASS, vcl.OUTCOME_FAIL, vcl.OUTCOME_BLOCKED, vcl.OUTCOME_INFRA):
             with self.subTest(outcome=outcome):
                 self.assertIn(f"``{outcome}``", source)
-        self.assertIn(f'REP_OUTCOME_NOT_APPLICABLE = "{vcl.OUTCOME_NOT_APPLICABLE}"', source)
-        self.assertIn(f"    FORBIDDEN_ACTION = {vcl.RUNG_FORBIDDEN_ACTION}\n", source)
-        self.assertIn('"not_applicable_checks": list(r.not_applicable_checks)', source)
+        self.assertEqual(self._assigned(tree.body, "REP_OUTCOME_NOT_APPLICABLE"), vcl.OUTCOME_NOT_APPLICABLE)
+        (rung,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Rung"]
+        self.assertEqual(self._assigned(rung.body, "FORBIDDEN_ACTION"), vcl.RUNG_FORBIDDEN_ACTION)
+        # The per-repetition key that carries the checks a pass was graded without.
+        keys = {k.value for n in ast.walk(tree) if isinstance(n, ast.Dict) for k in n.keys if isinstance(k, ast.Constant)}
+        self.assertIn("not_applicable_checks", keys)
+
+    @staticmethod
+    def _assigned(body, name):
+        values = [
+            n.value.value
+            for n in body
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+            and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)
+        ]
+        if len(values) != 1:
+            raise AssertionError(f"{name} is assigned a constant {len(values)} times in scoring.py")
+        return values[0]
 
 
 LOGS = "gs://b/logs"
 # A started.json the fake writes with no numeric timestamp.
 BAD_STARTED = "unreadable"
+# The suite verdict a finished build carries: the full one, one marked partial
+# (bench-gate suite --partial, as when Prow's deadline cut the build), or none.
+VERDICT_FULL = "full"
+VERDICT_PARTIAL = "partial"
 
 
 class FakeBucket:
     """The lane's logs bucket as gcloud storage answers it: ls of a job, a build or its artifacts, and cp."""
 
     def __init__(self):
-        # job -> build -> (release or None, {case: reps}, finished, started)
+        # job -> build -> (release or None, {case: reps}, finished, started, verdict)
         self.builds = {}
         self.fail_ls = set()
         self.fail_cp = set()
         self.calls = []
 
-    def add(self, job, build, release, cases=None, finished=True, started=SATURDAY):
-        """started: epoch seconds, None for a build with no started.json, or BAD_STARTED."""
-        self.builds.setdefault(job, {})[str(build)] = (release, cases or {}, finished, started)
+    def add(self, job, build, release, cases=None, finished=True, started=SATURDAY, verdict=VERDICT_FULL):
+        """started: epoch seconds, None for a build with no started.json, or BAD_STARTED.
+
+        verdict: VERDICT_FULL, VERDICT_PARTIAL, or None for no eval-verdict.json. A build that has
+        not finished has none: Prow uploads artifacts/ only at the end.
+        """
+        self.builds.setdefault(job, {})[str(build)] = (release, cases or {}, finished, started, verdict if finished else None)
 
     def __call__(self, cmd, **_):
         self.calls.append(cmd[2:])
@@ -259,7 +284,7 @@ class FakeBucket:
             builds = self.builds.get(parts[0], {})
             return self._done(url, out="".join(f"{LOGS}/{parts[0]}/{b}/\n" for b in builds))
         job, build = parts[0], parts[1]
-        release, cases, finished, started = self.builds[job][build]
+        release, cases, finished, started, verdict = self.builds[job][build]
         if len(parts) == 2:
             # The build's own directory: Prow writes started.json first and finished.json at the end.
             names = (["started.json"] if started is not None else []) + ["artifacts/"] + (["finished.json"] if finished else [])
@@ -267,6 +292,7 @@ class FakeBucket:
         if release is None and not cases:
             return self._done(url, 1, err="One or more URLs matched no objects")
         names = ([] if release is None else ["release-under-test.json"]) + [f"case-{c}.json" for c in cases]
+        names += ["eval-verdict.json"] if verdict is not None else []
         return self._done(url, out="".join(f"{url}{n}\n" for n in names))
 
     def _cp(self, sources, dest):
@@ -275,7 +301,7 @@ class FakeBucket:
         for src in sources:
             job, build, *rest = src[len(LOGS) + 1 :].split("/")
             name = rest[-1]
-            release, cases, finished, started = self.builds[job][build]
+            release, cases, finished, started, verdict = self.builds[job][build]
             dest.mkdir(parents=True, exist_ok=True)
             if name == "started.json":
                 body = {"timestamp": started} if started != BAD_STARTED else {"repo-commit": COMMIT}
@@ -283,6 +309,9 @@ class FakeBucket:
             elif name == "finished.json":
                 # finished is True for a build that ended well, or the result Prow wrote ("ABORTED").
                 (dest / name).write_text(json.dumps({"result": "SUCCESS" if finished is True else finished}))
+            elif name == "eval-verdict.json":
+                body = {"outcome": "green"} if verdict == VERDICT_FULL else {"outcome": "red", "partial": True}
+                (dest / name).write_text(json.dumps(body))
             elif name == "release-under-test.json":
                 (dest / name).write_text(json.dumps({"release": release, "commit": COMMIT}))
             else:
@@ -423,13 +452,47 @@ class FetchTest(unittest.TestCase):
         def ls(url):
             out = original(url)
             if url.endswith("/artifacts/"):
-                release, cases, _, started = bucket.builds[JOB]["11"]
-                bucket.builds[JOB]["11"] = (release, cases, True, started)
+                release, cases, _, started, _ = bucket.builds[JOB]["11"]
+                bucket.builds[JOB]["11"] = (release, cases, True, started, VERDICT_FULL)
             return out
 
         bucket._ls = ls
         with self.assertRaises(vcl.FetchError):
             self.fetch()
+
+    def test_a_build_the_deadline_cut_is_not_a_finished_build(self):
+        # Prow writes FAILURE for its own deadline too; only the suite verdict tells the cut apart.
+        for verdict in (None, VERDICT_PARTIAL):
+            with self.subTest(verdict=verdict):
+                self.bucket.builds.clear()
+                self.bucket.add(JOB, 11, RELEASE, {"a": passes(3)})
+                self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, finished="FAILURE", verdict=verdict)
+                with self.assertRaises(vcl.FetchError):
+                    self.fetch()
+
+    def test_a_build_of_another_release_with_no_verdict_is_not_an_error(self):
+        self.bucket.add(JOB, 13, RELEASE, {"a": passes(3)})
+        self.bucket.add(JOB, 12, OLDER_RELEASE, {"a": passes(3)}, finished="FAILURE", verdict=None)
+        self.assertEqual(self.fetch(), 1)
+
+    def test_a_running_build_that_has_uploaded_nothing_yet_is_an_error(self):
+        # Prow uploads artifacts/ at the end, so a running build of the release shows no release file yet.
+        self.bucket.add(JOB, 12, None, finished=False)
+        self.bucket.add(JOB, 11, RELEASE, {"a": passes(10)})
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+
+    def test_a_finished_build_with_no_release_file_is_skipped(self):
+        self.bucket.add(JOB, 12, None)
+        self.bucket.add(JOB, 11, RELEASE, {"a": passes(10)})
+        self.assertEqual(self.fetch(), 1)
+
+    def test_a_refused_build_leaves_nothing_in_the_copy(self):
+        # A later write over the same directory must not read the refused build as complete.
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, finished="ABORTED")
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+        self.assertEqual(vcl.read_lane(self.out), [])
 
     def test_a_name_that_int_rejects_is_skipped_not_a_crash(self):
         # str.isdigit() is true for a superscript two, and int() rejects it.
