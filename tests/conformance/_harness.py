@@ -274,6 +274,10 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/config/rbac/leader_election_role.yaml",
         ("kind: Role", "leader-election-role"),
     ),
+    "operator_schedule_runners": Source(
+        "k8s-operator/internal/controller/schedule_runners.go",
+        ("func scheduleRunnersUsername", "func a2aGatewayRendered"),
+    ),
     "chart_operator_rbac": Source(
         "charts/kube-agents/templates/operator-rbac.yaml",
         # The end marker bounds the generated block. The leader-election Role

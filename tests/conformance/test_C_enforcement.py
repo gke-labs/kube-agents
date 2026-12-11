@@ -2701,11 +2701,20 @@ class C1IsolationIsStructural(unittest.TestCase):
     #: tokens, the batch-of-one collapse carrying the entry's script, the
     #: script-run parent check, the entry's script handed to the route (so a
     #: scriptsOnly profile takes a script child alone), the card check and
-    #: the one assignment of the checked script to the route.
+    #: the one assignment of the checked script to the route. And the log
+    #: lines that name a script child's script (#9080), on a refusal and on
+    #: each mint, through scriptAttr, which branches only on whether there
+    #: is a script to name.
     DELEGATION_SCRIPT_LINES = (
         'ruleDelegationScriptParent = "delegation.script-parent"',
         'ruleDelegationUnknownScript = "delegation.unknown-script"',
         "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
+        "refuse(no.rule, no.notice, append(append([]any{}, no.extra...), scriptAttr(e.Script)...)...)",
+        'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee}, '
+        "scriptAttr(routeChildScript(route))...)...)",
+        "func scriptAttr(script string) []any {",
+        'if script == "" {',
+        'return []any{"script", script}',
         'if e.Script != "" && (!profileParent || parent.TriggerScript == "") {',
         "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)",
         "if route, err = g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed); err != nil {",
@@ -2716,6 +2725,8 @@ class C1IsolationIsStructural(unittest.TestCase):
         "route.ChildScript = e.Script",
         "func cardListsScript(card lib.AgentCard, script string) bool {",
         "return slices.Contains(card.Scripts, script)",
+        'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee, '
+        '"batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)',
     )
 
     @staticmethod
@@ -4872,6 +4883,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("coordination.k8s.io", "leases"),
         ("kubeagents.x-k8s.io", "agentschedules"),
         ("kubeagents.x-k8s.io", "dispatchjobtemplates"),
+        ("kubeagents.x-k8s.io", "schedulerunners"),
         ("networking.gke.io", "fqdnnetworkpolicies"),
         ("networking.k8s.io", "networkpolicies"),
         ("policy", "poddisruptionbudgets"),

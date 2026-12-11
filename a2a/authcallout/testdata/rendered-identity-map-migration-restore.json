@@ -1,5 +1,5 @@
 {
-  "version": "abf3bb5bb8124fc6",
+  "version": "2532a7e13d23bf46",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -106,7 +106,14 @@
           "$JS.API.STREAM.DELETE.KV_SCHEDULE_THREADS",
           "$JS.SNAPSHOT.RESTORE.KV_SCHEDULE_THREADS.>",
           "$JS.API.CONSUMER.NAMES.KV_SCHEDULE_THREADS",
-          "$JS.API.CONSUMER.INFO.KV_SCHEDULE_THREADS.*"
+          "$JS.API.CONSUMER.INFO.KV_SCHEDULE_THREADS.*",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.RESTORE.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.UPDATE.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.DELETE.KV_SCHEDULE_PROPOSALS",
+          "$JS.SNAPSHOT.RESTORE.KV_SCHEDULE_PROPOSALS.>",
+          "$JS.API.CONSUMER.NAMES.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.CONSUMER.INFO.KV_SCHEDULE_PROPOSALS.*"
         ],
         "subscribe": [
           "_INBOX.migrate-stream-3-1.>"

@@ -65,6 +65,34 @@ class Mutation:
 MUTATIONS: list[Mutation] = [
     # ---- A. Authority ---------------------------------------------------
     Mutation(
+        "A3-schedule-runners-wildcard-in-a-chart-role",
+        "charts/kube-agents/templates/platform-agent-cr-cleanup.yaml",
+        ('    resources: ["platformagents", "agentprofiles"]\n', '    resources: ["*"]\n'),
+        "test_A3_only_the_operator_may_write_a_namespaces_schedule_runners",
+        "let the uninstall hook delete every kube-agents kind it finds, rather "
+        "than list each one -- the wildcard also hands it writes on the "
+        "run-now exemption list",
+    ),
+    Mutation(
+        "A3-schedule-runners-name-the-model-pods-account",
+        "k8s-operator/internal/controller/schedule_runners.go",
+        ("agent.Namespace, a2aGatewayName(agent))", "agent.Namespace, gatewayServiceAccountName(agent))"),
+        "test_A3_the_list_names_the_a2a_gateways_account_never_the_model_pods",
+        "list the agent's gateway account by the helper with gateway in its "
+        "name -- the main agent pod's, where the model runs, rather than the "
+        "A2A gateway's",
+    ),
+    Mutation(
+        "A3-schedule-runners-written-by-the-gateway",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  name: platformagent-a2a-gateway\n  namespace: kubeagents-system\n  ownerReferences:\n    - apiVersion: kubeagents.x-k8s.io/v1alpha1\n      blockOwnerDeletion: true\n      controller: true\n      kind: PlatformAgent\n      name: platformagent\n      uid: \"\"\nrules:\n",
+         "  name: platformagent-a2a-gateway\n  namespace: kubeagents-system\n  ownerReferences:\n    - apiVersion: kubeagents.x-k8s.io/v1alpha1\n      blockOwnerDeletion: true\n      controller: true\n      kind: PlatformAgent\n      name: platformagent\n      uid: \"\"\nrules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - schedulerunners\n    verbs:\n      - update\n"),
+        "test_A3_only_the_operator_may_write_a_namespaces_schedule_runners",
+        "let the gateway keep its own runner list current, since it is the "
+        "identity the list names -- it could then name any identity as a "
+        "runner of a creator's schedule",
+    ),
+    Mutation(
         "A3-a2a-chat-any-caller",
         "agents/platform/scripts/credential_proxy.py",
         ("        if role == CALLER_ROLE_A2A_CHAT and self.a2a_chat_callers and username not in self.a2a_chat_callers:\n",
