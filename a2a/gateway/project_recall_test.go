@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,10 +10,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/nats-io/nats.go"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
@@ -232,9 +235,11 @@ func TestOnlyThePlannerAsksForProjectRecords(t *testing.T) {
 func TestAFailedProjectRecallStartsTheTaskWithoutIt(t *testing.T) {
 	t.Parallel()
 	for name, fake := range map[string]*fakeProjectQuery{
-		"an error":        {err: errors.New("nats: timeout")},
-		"an error reply":  {resp: memory.MemoryQueryResponse{Schema: memory.ProjectReplySchema, Error: "project recall failed", Results: plannerReply().Results}},
-		"backend off":     {resp: memory.MemoryQueryResponse{Schema: memory.ProjectReplySchema, Backend: "off"}},
+		"an error": {err: errors.New("nats: timeout")},
+		// Each row would attach the kept record but for its own check: the
+		// error reply and the off backend both carry it.
+		"an error reply":  {resp: memory.MemoryQueryResponse{Schema: memory.ProjectReplySchema, Backend: "hindsight", Error: "project recall failed", Results: plannerReply().Results}},
+		"backend off":     {resp: memory.MemoryQueryResponse{Schema: memory.ProjectReplySchema, Backend: "off", Results: plannerReply().Results}},
 		"no results":      {resp: memory.MemoryQueryResponse{Schema: memory.ProjectReplySchema, Backend: "hindsight"}},
 		"all refused":     {resp: memory.MemoryQueryResponse{Schema: memory.ProjectReplySchema, Backend: "hindsight", Results: plannerReply().Results[1:]}},
 		"the wrong reply": {err: memory.ErrProjectReplySchema},
@@ -382,12 +387,24 @@ func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(t *testing.T) 
 	}
 }
 
-// After a round trip that times out, the recall is skipped for the
-// cool-down, so a hung curator holds at most one task, not every one queued
-// behind it; the next task after the window asks again.
+// After a round trip that times out or finds no curator, the recall is
+// skipped for the cool-down, so a hung curator holds at most one task, not
+// every one queued behind it; the next task after the window asks again.
 func TestAProjectRecallTimeoutPausesTheRecall(t *testing.T) {
 	t.Parallel()
-	fake := &fakeProjectQuery{err: context.DeadlineExceeded}
+	for name, miss := range map[string]error{
+		"a timeout":     context.DeadlineExceeded,
+		"no responders": fmt.Errorf("request: %w", nats.ErrNoResponders),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testProjectRecallMissPausesTheRecall(t, miss)
+		})
+	}
+}
+
+func testProjectRecallMissPausesTheRecall(t *testing.T, miss error) {
+	fake := &fakeProjectQuery{err: miss}
 	r := startPlannerRig(t, fake)
 	ask := func() {
 		r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, "q", true)
@@ -407,5 +424,56 @@ func TestAProjectRecallTimeoutPausesTheRecall(t *testing.T) {
 	ask()
 	if n := len(fake.calls()); n != 3 {
 		t.Fatalf("%d queries, want every one asked after error replies", n)
+	}
+}
+
+// A question of markup or code is cut so that the request, as its JSON
+// carries it, stays inside the curator's 8 KiB cap: encoding/json writes each
+// <, > and & as six bytes. A plain question keeps its 2 KiB.
+func TestAProjectQueryFitsTheCuratorsRequestCap(t *testing.T) {
+	t.Parallel()
+	task := strings.Repeat("t", projectQueryTaskCap)
+	for name, c := range map[string]struct {
+		question string
+		wantLen  int
+	}{
+		"markup":       {strings.Repeat("<a&b>", 1000), -1},
+		"control text": {strings.Repeat("\x01", 3000), -1},
+		"plain":        {strings.Repeat("why ", 1000), projectQueryTextCap},
+		"short":        {"what's wrong with it", len("what's wrong with it")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q := fitProjectQuery(c.question)
+			if !utf8.ValidString(q) || !strings.HasPrefix(c.question, q) || q == "" {
+				t.Fatalf("fitted query %q isn't a non-empty prefix on a rune boundary", q)
+			}
+			if c.wantLen >= 0 && len(q) != c.wantLen {
+				t.Fatalf("fitted length = %d, want %d", len(q), c.wantLen)
+			}
+			body, err := json.Marshal(memory.ProjectQueryRequest{
+				Schema: memory.ProjectQuerySchema, Query: q, MaxRecords: projectRecallMaxRecords, Task: task,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(body) > 8<<10 {
+				t.Fatalf("request is %d bytes, over the curator's 8 KiB", len(body))
+			}
+		})
+	}
+}
+
+// The planner's own question goes out fitted: what the curator receives is
+// the cut query, not the raw 2 KiB.
+func TestAPlannerQuestionOfMarkupIsAskedFitted(t *testing.T) {
+	t.Parallel()
+	fake := &fakeProjectQuery{resp: plannerReply()}
+	r := startPlannerRig(t, fake)
+	question := strings.Repeat("<a&b>", 1000)
+	r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, question, true)
+	calls := fake.calls()
+	if len(calls) != 1 || calls[0].Query != fitProjectQuery(question) || len(calls[0].Query) >= projectQueryTextCap {
+		t.Fatalf("requests = %d, query length %d; want one, fitted below %d bytes", len(calls), len(calls[0].Query), projectQueryTextCap)
 	}
 }

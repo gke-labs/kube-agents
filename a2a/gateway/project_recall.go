@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,6 +13,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/nats-io/nats.go"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
@@ -28,8 +30,9 @@ import (
 // tags or its sources.
 
 // projectRecallTimeout bounds the curator round trip. The task waits on it
-// before it is published, so it is short: the curator answers from one
-// Hindsight recall per project repository.
+// before it is published, so it is short: the curator recalls the project
+// repositories side by side (memory.projectRecallConcurrency), so its answer
+// takes about one Hindsight recall.
 const projectRecallTimeout = 3 * time.Second
 
 // projectRecallCooldown is how long the recall is skipped after a round trip
@@ -77,11 +80,8 @@ func projectRecallRefusal(planner, profile string, credential bool) string {
 		return projectRecallNotPlanner
 	case !credential:
 		return projectRecallNoCredential
-	case profile == planner:
-		return ""
-	default:
-		return projectRecallNotPlanner
 	}
+	return ""
 }
 
 // projectAsker is what the asker could already see, from the gateway's own
@@ -236,9 +236,7 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 		g.log.Info("project recall skipped; the curator missed its last deadline", "taskId", taskID)
 		return nil
 	}
-	if len(query) > projectQueryTextCap {
-		query = truncateBytes(query, projectQueryTextCap)
-	}
+	query = fitProjectQuery(query)
 	rctx, cancel := context.WithTimeout(ctx, projectRecallTimeout)
 	defer cancel()
 	resp, err := g.projectRecallQuery(rctx, memory.ProjectQueryRequest{
@@ -286,11 +284,35 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 }
 
 // projectQueryTextCap is the request's query cap (2 KiB once trimmed), and
-// projectQueryTaskCap its task field's.
+// projectQueryTaskCap its task field's. projectQueryEncodedCap bounds the
+// query as the request's JSON carries it: encoding/json writes <, > and & and
+// control characters as six bytes each, so 2 KiB of markup or code would
+// overrun the curator's 8 KiB cap on the whole request
+// (memory.maxProjectRequestBytes) and be answered with an error. 6 KiB leaves
+// the schema, the record count and a 256-byte task id their room.
 const (
-	projectQueryTextCap = 2 << 10
-	projectQueryTaskCap = 256
+	projectQueryTextCap    = 2 << 10
+	projectQueryTaskCap    = 256
+	projectQueryEncodedCap = 6 << 10
 )
+
+// fitProjectQuery is query cut to projectQueryTextCap bytes, then at the
+// first rune whose JSON encoding would take the query past
+// projectQueryEncodedCap, on a rune boundary either way.
+func fitProjectQuery(query string) string {
+	query = truncateBytes(query, projectQueryTextCap)
+	encoded := 0
+	for i, r := range query {
+		b, err := json.Marshal(string(r))
+		if err != nil {
+			return strings.TrimSpace(query[:i])
+		}
+		if encoded += len(b) - 2; encoded > projectQueryEncodedCap {
+			return strings.TrimSpace(query[:i])
+		}
+	}
+	return query
+}
 
 // projectQueryTask is taskID as the request's task field carries it, or ""
 // when it isn't an id's shape: the curator logs it, so it must be one.
@@ -316,7 +338,7 @@ func projectRecallErrorName(err error) string {
 		return "timeout"
 	case errors.Is(err, memory.ErrProjectReplySchema):
 		return "wrong-schema"
-	case strings.Contains(err.Error(), "no responders"):
+	case errors.Is(err, nats.ErrNoResponders):
 		return "no-responders"
 	default:
 		return "request"

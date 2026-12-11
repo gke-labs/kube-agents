@@ -6156,8 +6156,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         for line in ('case planner == "":\n\t\treturn projectRecallNoPlanner',
                      'case profile == "":\n\t\treturn projectRecallNoProfile',
                      "case profile != planner:\n\t\treturn projectRecallNotPlanner",
-                     "case !credential:\n\t\treturn projectRecallNoCredential",
-                     "default:\n\t\treturn projectRecallNotPlanner"):
+                     "case !credential:\n\t\treturn projectRecallNoCredential\n\t}\n\treturn \"\""):
             self.assertIn(line, rule)
         self.assertNotIn("EqualFold", rule)
         # The route's profile, the gateway's own, and the grant it minted.
