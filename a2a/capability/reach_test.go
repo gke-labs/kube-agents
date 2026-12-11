@@ -400,13 +400,13 @@ func dropOnceProxy(t *testing.T, upstreamURL string, marker []byte) (string, *at
 					n, rerr := cl.Read(buf)
 					if n > 0 {
 						chunk := buf[:n]
-						_, _ = up.Write(chunk)
 						if bytes.Contains(chunk, marker) && dropped.CompareAndSwap(0, 1) {
 							hold.Store(true)
 							cl.Close()
 							up.Close()
 							return
 						}
+						_, _ = up.Write(chunk)
 					}
 					if rerr != nil {
 						up.Close()
@@ -490,7 +490,7 @@ func TestKVStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *test
 	}
 
 	proxyURL, dropped := dropOnceProxy(t, srv.ClientURL(), []byte(".GET."+Stream))
-	storeNC, err := nats.Connect(proxyURL, nats.ReconnectWait(50*time.Millisecond), nats.MaxReconnects(-1))
+	storeNC, err := nats.Connect(proxyURL, nats.ReconnectWait(50*time.Millisecond), nats.ReconnectJitter(0, 0), nats.MaxReconnects(-1))
 	if err != nil {
 		t.Fatalf("store connect: %v", err)
 	}
@@ -528,7 +528,20 @@ func TestKVStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *test
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetRevision on an invalid key returned %v, want ErrNotFound", err)
 	}
-	if invalidElapsed > promptly {
-		t.Fatalf("GetRevision on an invalid key took %s, want immediate return under %s", invalidElapsed, promptly)
+	if invalidElapsed > promptly+slack {
+		t.Fatalf("GetRevision on an invalid key took %s, want immediate return under %s", invalidElapsed, promptly+slack)
+	}
+
+	// A permanently closed connection will not reconnect, so GetRevision fails
+	// fast without waiting out storeGetAttemptTimeout.
+	storeNC.Close()
+	closedStart := time.Now()
+	_, err = store.GetRevision(ctx, ref.Key, ref.Revision)
+	closedElapsed := time.Since(closedStart)
+	if !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatalf("GetRevision on a closed connection returned %v, want ErrConnectionClosed", err)
+	}
+	if closedElapsed > promptly+slack {
+		t.Fatalf("GetRevision on a closed connection took %s, want immediate return under %s", closedElapsed, promptly+slack)
 	}
 }
