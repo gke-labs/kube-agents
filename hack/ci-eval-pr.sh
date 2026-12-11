@@ -1092,6 +1092,9 @@ profile_and_dump_on_exit() {
   collect_litellm_log
   collect_credential_proxy_evidence
   wait_replay_shadow_collector
+  # A collector that kept the lines (record, replay) wrote each run's replay counts into its results.json in
+  # its last pass (hack/replay-proxy/replay_records.py), after collect_bench_results above copied the records.
+  [ -z "${REPLAY_KEEP_DIR:-}" ] || collect_bench_results
   # Defined further down; a run that died before then paused nothing. The watch
   # stops first, and a pass of it under way finishes, so none pauses after the
   # resume what the resume would lift.

@@ -23,7 +23,7 @@ In `platform-agent`, Node.js is not from Debian and not from the Hermes image. I
 
 `credential-proxy` also has software from outside Debian. `google-cloud-cli` and `google-cloud-cli-gke-gcloud-auth-plugin` come from the Google Cloud package repository (packages.cloud.google.com), and `gh` comes from its project's releases as a package; these three appear in its package list with their own maintainers. `kubectl` is the release binary from dl.k8s.io at `/usr/local/bin/kubectl` and is not in the package list. Its Python packages are in `/usr/local/lib/python3.14/site-packages`, each with its own license metadata.
 
-`agent-sandbox` also has tools from outside Debian. `kubectl`, `helm`, `yq`, `leeway` and `tofu` are release binaries of their projects. They are not in the package list.
+`agent-sandbox` also has tools from outside Debian. `kubectl`, `helm`, `leeway` and `tofu` are release binaries of their projects. The image build compiles `yq` from the source of its release. They are not in the package list.
 
 ## Software from outside the package manager
 

@@ -785,6 +785,18 @@ SOURCES: dict[str, Source] = {
             "a2aBridgeUser",
         ),
     ),
+    # The broker's one bus identity is built in its own file too: the session
+    # revocation process and the schedule relay (cron epic #4685, piece 4)
+    # share it, since the callout allows one identity per ServiceAccount.
+    "a2a_session_revocations": Source(
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        (
+            "func sessionRevocationsIdentity(",
+            "a2aSessionRevocationsUser",
+            "a2aScheduleAskWildcard",
+            "a2aScheduleReplyWildcard",
+        ),
+    ),
     # The AgentProfile dispatcher's identity is built in its own file, from the
     # profiles and durables the authmap lists, and joins the identity map
     # beside the rows above. A writer set read from the identities file alone
