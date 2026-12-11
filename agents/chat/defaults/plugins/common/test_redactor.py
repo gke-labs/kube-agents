@@ -1007,6 +1007,20 @@ class TestValueGluedToTheNextKey(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(expected, AuditRedactor.redact_text(text))
 
+    def test_no_split_where_the_glued_keys_value_would_take_in_a_later_key(self):
+        # A glued key whose quoted value runs on to a later key's quote would
+        # hide that key's value: the value is masked whole instead, as on main,
+        # and the later pair keeps its own mask.
+        v3 = "laterSYNTHvalue3"
+        for text in (
+            f"secret-key: {self.V1}apikey='{self.V2} | x Token='{v3}' end",
+            f'{{"a": "b", "c": "{self.V1}apikey=\'{self.V2}\', d access_key": {v3}"}}',
+        ):
+            with self.subTest(text=text[:30]):
+                out = AuditRedactor.redact_text(text)
+                self.assertNotIn(v3, out)
+                self.assertNotIn(self.V1, out)
+
     def test_the_first_part_is_masked_whenever_the_whole_value_was(self):
         # Alone, `none` is no credential; the whole value was one, so it stays masked.
         text = f"password: nonetoken: {self.V2}"
