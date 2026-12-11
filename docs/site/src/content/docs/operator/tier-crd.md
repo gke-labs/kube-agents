@@ -33,6 +33,44 @@ spec:
 
 A tier's name is a token in the task submission subject, so it must be a DNS-1123 label.
 
+## Permissions
+
+A tier can carry the rules for what its tasks may read from the Kubernetes API, in `spec.permissions`:
+
+```yaml
+spec:
+  mode: interactive
+  permissions:
+    kubernetes:
+      rules:
+        - apiGroups: ["", "apps"]
+          resources: ["pods", "pods/log", "deployments"]
+          verbs: ["get", "list", "watch"]
+```
+
+The operator renders each tier that sets `permissions` into two ConfigMaps, from the same rules:
+
+- **`<agent>-a2a-tier-permissions`**, key `tier-permissions.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. It's separate from `<agent>-a2a-tiers`, whose `tiers.json` doesn't change. The broker doesn't read it yet.
+- **`<agent>-tier-rbac`**, with one key per tier (`<tier>.yaml`). Each holds a ClusterRole named `kubeagents-tier.<namespace>.<tier>` with those rules and the hash in the `kubeagents.x-k8s.io/tier-permissions-hash` annotation. It's there for your own per-cluster provisioning (Config Sync, Terraform, GitOps) to apply to the clusters agents work on. The operator doesn't apply it anywhere, and it renders no binding yet: the ServiceAccount a tier runs as on each cluster comes with a later change.
+
+Both are removed once no tier sets permissions. A tier without `permissions` keeps the install's default read policy.
+
+**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, so the broker refuses its tasks every read, and it gets no ClusterRole. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers.
+
+The rules are written out in the tier. There's no way to point at an existing ClusterRole by name, since an edit to that role would change the tier without anyone touching it. The API server refuses a rule that:
+
+- has a verb other than `get`, `list` or `watch`
+- uses `*` anywhere in its API groups or resources (RBAC reads `*/log` as every resource's log)
+- reads Secrets (`secrets` in the core group)
+- names a `proxy`, `exec`, `attach` or `portforward` subresource, since a read verb on one of those reaches past the API
+- names any subresource of a node (`nodes/log`, `nodes/stats` and the rest), since the kubelet serves those from the node itself
+
+These limits are part of the `Tier` CRD, so they hold whether or not the chart's admission policies are installed.
+
+**Setting a tier's permissions needs `escalate` on clusterroles.** Kubernetes refuses a role that grants more than its writer holds, unless the writer may escalate roles. A tier's rules end up in a role written by someone else, so the chart's admission policy `kube-agents-tier-permissions` asks the same of whoever sets, changes or removes them, or deletes a tier that has them. Removing them is checked too, since a tier without permissions falls back to the install's default read policy, which can be wider, and deleting a tier then creating it again without them would be a removal. Creating a tier without permissions, or editing a tier without changing them, isn't checked.
+
+A delete in a namespace that is being deleted isn't checked either, so the namespace controller can empty it. The garbage collector gets no such pass, so don't put an owner reference on a tier that has permissions: its delete through one is refused, and the tier stays.
+
 With `platformAgent.enabled`, the chart creates `read` (`interactive`) and `unattended`, and owns them: an edit to either is reverted on the next upgrade. It creates them only when the API server serves the `Tier` kind, so apply `charts/kube-agents/crds/` before a hand `helm upgrade`, as `upgrade.sh` does.
 
 **Who may write tiers.** A tier is authority, so only cluster administrators should write one. No agent ServiceAccount gets a verb on `tiers`. The operator reads them and writes their status, and nothing in the install aggregates `tiers` into the `admin` or `edit` roles, so a namespace admin doesn't get them by default. The operator reports each tier it has read with an `Accepted` condition. It looks for the `Tier` kind once, at startup: if the CRD isn't installed or its role can't read tiers, it skips the Tier controller and the Tier watch, and keeps running everything else until it restarts. Its tiers file is then an empty list, so the built-in tiers serve.

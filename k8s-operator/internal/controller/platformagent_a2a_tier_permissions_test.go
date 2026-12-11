@@ -1,0 +1,327 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The tiers-file fixtures the other modules read. tiers.json is what
+// capability.ParseTierFile must keep accepting (a2a/capability's
+// TestTheOperatorsTiersFileStillParses reads it); tier-permissions.json is
+// the contract the broker builds against (#9367).
+var (
+	operatorTiersFixture           = filepath.Join("..", "..", "..", "a2a", "capability", "testdata", "operator-tiers.json")
+	operatorTierPermissionsFixture = filepath.Join("..", "..", "..", "agents", "platform", "scripts", "testdata", "operator-tier-permissions.json")
+)
+
+func tierWithPermissions(name string, rules ...agentv1alpha1.TierRule) agentv1alpha1.Tier {
+	t := testTier(name, agentv1alpha1.TierModeInteractive)
+	t.Spec.Permissions = &agentv1alpha1.TierPermissions{Kubernetes: &agentv1alpha1.TierKubernetesPermissions{Rules: rules}}
+	return t
+}
+
+func sreRules() []agentv1alpha1.TierRule {
+	return []agentv1alpha1.TierRule{
+		{APIGroups: []string{"apps", ""}, Resources: []string{"pods", "deployments", "pods/log"}, Verbs: []string{"list", "get"}},
+		{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"watch", "list", "list"}},
+	}
+}
+
+// fixtureTiers is the set the fixtures are rendered from: two tiers with
+// permissions, one without, and an unattended tier.
+func fixtureTiers() []agentv1alpha1.Tier {
+	return []agentv1alpha1.Tier{
+		tierWithPermissions("sre", sreRules()...),
+		testTier("oncall", agentv1alpha1.TierModeInteractive),
+		testTier("nightly", agentv1alpha1.TierModeUnattended),
+		tierWithPermissions("auditor", agentv1alpha1.TierRule{
+			APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"roles"}, ResourceNames: []string{"b", "a"}, Verbs: []string{"get"},
+		}),
+	}
+}
+
+// bigTier is a tier whose rules render to about n bytes.
+func bigTier(name string, n int) agentv1alpha1.Tier {
+	var names []string
+	for i := 0; len(strings.Join(names, "")) < n; i++ {
+		names = append(names, fmt.Sprintf("%s-%06d-%s", name, i, strings.Repeat("x", 200)))
+	}
+	var rules []agentv1alpha1.TierRule
+	for len(names) > 0 {
+		k := min(32, len(names))
+		rules = append(rules, agentv1alpha1.TierRule{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: names[:k], Verbs: []string{"get"}})
+		names = names[k:]
+	}
+	return tierWithPermissions(name, rules...)
+}
+
+// TestTheTiersFileIsUnchangedByPermissions: a tier's permissions never reach
+// the tiers ConfigMap, which stays byte-for-byte what it is without them,
+// since capability.ParseTierFile refuses unknown fields. They go to a
+// ConfigMap of their own, rendered only while some tier sets them.
+func TestTheTiersFileIsUnchangedByPermissions(t *testing.T) {
+	agent := a2aTestAgent()
+	with, err := buildA2ATiersConfigMap(agent, fixtureTiers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain []agentv1alpha1.Tier
+	for _, tier := range fixtureTiers() {
+		tier.Spec.Permissions = nil
+		plain = append(plain, tier)
+	}
+	without, err := buildA2ATiersConfigMap(agent, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(with.Data) != 1 || with.Data[a2aTiersKey] != without.Data[a2aTiersKey] {
+		t.Fatalf("the tiers ConfigMap changed with permissions:\n%v\nwithout:\n%v", with.Data, without.Data)
+	}
+	entries, _ := tierPermissionsEntries(agent.Namespace, plain)
+	if cm, err := buildA2ATierPermissionsConfigMap(agent, entries); err != nil || cm != nil {
+		t.Errorf("no tier with permissions renders %v, %v; want no ConfigMap", cm, err)
+	}
+	entries, _ = tierPermissionsEntries(agent.Namespace, fixtureTiers())
+	perms, err := buildA2ATierPermissionsConfigMap(agent, entries)
+	if err != nil || perms == nil || perms.Name != a2aTierPermissionsName(agent) {
+		t.Fatalf("tiers with permissions render %v, %v; want %s", perms, err, a2aTierPermissionsName(agent))
+	}
+	checkFixture(t, operatorTiersFixture, with.Data[a2aTiersKey])
+	checkFixture(t, operatorTierPermissionsFixture, perms.Data[a2aTierPermissionsKey])
+}
+
+// TestTheTierPermissionsFileIsCanonical: only tiers that set permissions are
+// listed, sorted by name, each with its rules in one order (lists sorted and
+// deduplicated) and the hash of that order. The same rules written in
+// another order hash the same; different rules don't.
+func TestTheTierPermissionsFileIsCanonical(t *testing.T) {
+	agent := a2aTestAgent()
+	gone := tierWithPermissions("gone", sreRules()...)
+	gone.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	entries, denied := tierPermissionsEntries(agent.Namespace, append(fixtureTiers(), gone))
+	if len(denied) != 0 {
+		t.Fatalf("denied %v, want none", denied)
+	}
+	cm, err := buildA2ATierPermissionsConfigMap(agent, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f a2aTierPermissionsFile
+	if err := json.Unmarshal([]byte(cm.Data[a2aTierPermissionsKey]), &f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Tiers) != 2 || f.Tiers[0].Name != "auditor" || f.Tiers[1].Name != "sre" {
+		t.Fatalf("tiers = %+v, want auditor then sre (no oncall, nightly or gone)", f.Tiers)
+	}
+	sre := f.Tiers[1]
+	// Sorted by each rule's JSON, so `["","apps"]` comes before `[""]`.
+	want := []a2aTierRule{
+		{APIGroups: []string{"", "apps"}, Resources: []string{"deployments", "pods", "pods/log"}, Verbs: []string{"get", "list"}},
+		{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"list", "watch"}},
+	}
+	gotRaw, _ := json.Marshal(sre.Kubernetes.Rules)
+	wantRaw, _ := json.Marshal(want)
+	if string(gotRaw) != string(wantRaw) {
+		t.Errorf("sre's rules = %s, want %s", gotRaw, wantRaw)
+	}
+	if sre.Hash != tierRulesHash(want) || sre.Error != "" {
+		t.Errorf("sre = hash %s error %q, want the hash of its canonical rules and no error", sre.Hash, sre.Error)
+	}
+	reordered := sreRules()
+	reordered[0], reordered[1] = reordered[1], reordered[0]
+	if got := tierRulesHash(canonicalTierRules(reordered)); got != sre.Hash {
+		t.Errorf("the same rules in another order hash %s, want %s", got, sre.Hash)
+	}
+	if got := tierRulesHash(canonicalTierRules(sreRules()[:1])); got == sre.Hash {
+		t.Error("different rules hash the same")
+	}
+}
+
+// TestEachTierRendersAClusterRoleAndNoBinding: <agent>-tier-rbac carries one
+// ClusterRole per tier with permissions, named for the install's namespace
+// and the tier, its rules the canonical ones and the hash annotated, and no
+// binding: phase one binds nothing.
+func TestEachTierRendersAClusterRoleAndNoBinding(t *testing.T) {
+	agent := a2aTestAgent()
+	entries, _ := tierPermissionsEntries(agent.Namespace, fixtureTiers())
+	cm, err := buildTierRBACConfigMap(agent, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cm.Data) != 2 {
+		t.Fatalf("keys = %v, want auditor.yaml and sre.yaml", cm.Data)
+	}
+	for _, e := range entries {
+		raw := cm.Data[e.Name+".yaml"]
+		var role rbacv1.ClusterRole
+		if err := yaml.UnmarshalStrict([]byte(raw), &role); err != nil {
+			t.Fatalf("%s.yaml: %v\n%s", e.Name, err, raw)
+		}
+		wantName := "kubeagents-tier." + agent.Namespace + "." + e.Name
+		if role.Kind != "ClusterRole" || role.Name != wantName {
+			t.Errorf("%s.yaml is %s %s, want ClusterRole %s", e.Name, role.Kind, role.Name, wantName)
+		}
+		if role.Annotations[tierPermissionsHashAnnotation] != e.Hash {
+			t.Errorf("%s's ClusterRole hash = %q, want %q", e.Name, role.Annotations[tierPermissionsHashAnnotation], e.Hash)
+		}
+		gotRaw, _ := json.Marshal(role.Rules)
+		var want []rbacv1.PolicyRule
+		for _, r := range e.Kubernetes.Rules {
+			want = append(want, rbacv1.PolicyRule{APIGroups: r.APIGroups, Resources: r.Resources, ResourceNames: r.ResourceNames, Verbs: r.Verbs})
+		}
+		wantRaw, _ := json.Marshal(want)
+		if string(gotRaw) != string(wantRaw) {
+			t.Errorf("%s's rules = %s, want %s", e.Name, gotRaw, wantRaw)
+		}
+	}
+	if cm, err := buildTierRBACConfigMap(agent, nil); err != nil || cm != nil {
+		t.Errorf("no tier with permissions renders %v, %v; want no ConfigMap", cm, err)
+	}
+}
+
+// TestTiersPastTheBudgetRenderDenyAll: tiers are taken in name order until
+// the budget is spent. Tiers that each fit alone but together don't: the
+// ones past the budget render with no rules and an error, get no ClusterRole,
+// and the condition names them. Both ConfigMaps stay under 1 MiB.
+func TestTiersPastTheBudgetRenderDenyAll(t *testing.T) {
+	agent := a2aTestAgent()
+	// Each tier costs a little under a quarter of the budget once rendered
+	// (quotes, indentation and YAML add about 7% to the raw names), so four
+	// fit and the fifth doesn't.
+	var tiers []agentv1alpha1.Tier
+	for _, name := range []string{"e", "a", "d", "c", "b"} {
+		tiers = append(tiers, bigTier(name, tierPermissionsBudget*10/46))
+	}
+	for _, tier := range tiers[:1] {
+		entries, _ := tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{tier})
+		if c := tierPermissionsCost(agent.Namespace, entries[0]); c >= tierPermissionsBudget/4 || c*5 <= tierPermissionsBudget {
+			t.Fatalf("a test tier costs %d, want between a fifth and a quarter of %d", c, tierPermissionsBudget)
+		}
+	}
+	entries, denied := tierPermissionsEntries(agent.Namespace, tiers)
+	if strings.Join(denied, ",") != "e" {
+		t.Fatalf("denied %v, want only e (a-d fit, in name order)", denied)
+	}
+	for _, e := range entries {
+		if (e.Error != "") != (e.Name == "e") {
+			t.Errorf("tier %s: error %q", e.Name, e.Error)
+		}
+	}
+	last := entries[len(entries)-1]
+	if last.Name != "e" || len(last.Kubernetes.Rules) != 0 || last.Error == "" {
+		t.Errorf("e = %+v, want no rules and an error", last)
+	}
+	perms, err := buildA2ATierPermissionsConfigMap(agent, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(perms.Data[a2aTierPermissionsKey], `"rules": []`) {
+		t.Error("the deny-all tier's rules aren't an empty list in tier-permissions.json")
+	}
+	bundle, err := buildTierRBACConfigMap(agent, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bundle.Data["e.yaml"]; ok || len(bundle.Data) != 4 {
+		t.Errorf("bundle keys = %d (e.yaml present: %v), want a-d only", len(bundle.Data), ok)
+	}
+	for _, cm := range []*corev1.ConfigMap{perms, bundle} {
+		size := 0
+		for k, v := range cm.Data {
+			size += len(k) + len(v)
+		}
+		if size >= 1<<20 {
+			t.Errorf("%s is %d bytes, over a ConfigMap's 1 MiB", cm.Name, size)
+		}
+	}
+	setTierPermissionsCondition(agent, len(entries), denied, metav1.Now())
+	c := meta.FindStatusCondition(agent.Status.Conditions, tierPermissionsRenderedCondition)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != tierPermissionsOverBudget || !strings.Contains(c.Message, "tier(s) e render deny-all") {
+		t.Errorf("condition = %+v, want False OverBudget naming e", c)
+	}
+	setTierPermissionsCondition(agent, 2, nil, metav1.Now())
+	if c := meta.FindStatusCondition(agent.Status.Conditions, tierPermissionsRenderedCondition); c == nil || c.Status != metav1.ConditionTrue {
+		t.Errorf("condition with every tier rendered = %+v, want True", c)
+	}
+	setTierPermissionsCondition(agent, 0, nil, metav1.Now())
+	if c := meta.FindStatusCondition(agent.Status.Conditions, tierPermissionsRenderedCondition); c != nil {
+		t.Errorf("condition with no tier setting permissions = %+v, want removed", c)
+	}
+}
+
+// TestTheTierPermissionConfigMapsFollowTheTiers: the reconcile writes both
+// ConfigMaps when a tier sets permissions and removes them once none does.
+// With Tiers unreadable it leaves them alone, since an empty list would read
+// as every tier dropping its narrowing. It never deletes a ConfigMap of that
+// name the agent doesn't own.
+func TestTheTierPermissionConfigMapsFollowTheTiers(t *testing.T) {
+	agent := a2aTestAgent()
+	r, c, _ := a2aGateTestReconciler(t, agent)
+	ctx := context.Background()
+	keys := []client.ObjectKey{
+		{Namespace: agent.Namespace, Name: a2aTierPermissionsName(agent)},
+		{Namespace: agent.Namespace, Name: tierRBACName(agent)},
+	}
+	present := func() []bool {
+		var out []bool
+		for _, k := range keys {
+			err := c.Get(ctx, k, &corev1.ConfigMap{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				t.Fatal(err)
+			}
+			out = append(out, err == nil)
+		}
+		return out
+	}
+	if err := r.applyTierPermissions(ctx, agent, []agentv1alpha1.Tier{testTier("oncall", agentv1alpha1.TierModeInteractive)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := present(); got[0] || got[1] {
+		t.Fatalf("with no tier setting permissions, present = %v, want neither", got)
+	}
+	if err := r.applyTierPermissions(ctx, agent, fixtureTiers()); err != nil {
+		t.Fatal(err)
+	}
+	if got := present(); !got[0] || !got[1] {
+		t.Fatalf("after a tier set permissions, present = %v, want both", got)
+	}
+	// Tiers unreadable: applyA2ATiers lists nothing and must leave both.
+	r.Client = &listFailsOnTiers{Client: c}
+	r.tiersUnreadable = true
+	if err := r.applyA2ATiers(ctx, agent, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := present(); !got[0] || !got[1] {
+		t.Fatalf("with Tiers unreadable, present = %v, want both kept", got)
+	}
+	r.Client, r.tiersUnreadable = c, false
+	if err := r.applyTierPermissions(ctx, agent, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := present(); got[0] || got[1] {
+		t.Fatalf("after the last tier dropped its permissions, present = %v, want neither", got)
+	}
+	// A ConfigMap of that name the agent doesn't own is left alone.
+	mustCreate(ctx, t, c, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: tierRBACName(agent), Namespace: agent.Namespace}})
+	if err := r.applyTierPermissions(ctx, agent, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := present(); !got[1] {
+		t.Fatal("deleted a ConfigMap the agent doesn't own")
+	}
+}
