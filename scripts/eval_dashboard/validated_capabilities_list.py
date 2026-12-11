@@ -41,8 +41,9 @@ reason. Nothing reads it yet (report-only).
                             partial one, as when Prow's deadline cut it), on a
                             build still running with no release file yet, and on
                             a job whose walk reads MAX_BUILDS_WALKED builds
-                            without reaching TIME. A build that failed the fetch
-                            leaves nothing in DIR.
+                            without reaching TIME. DIR must be empty or absent; a
+                            failed fetch empties it, so write never reads a partial
+                            copy (one that could miss the build holding a veto).
     write --lane-dir DIR --release R
                             write the file for R to --out PATH, or print it. It
                             writes nothing, and exits 1, when no lane build names
@@ -335,7 +336,7 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
             verdict = _read_json(dest / VERDICT_FILE)
             finished = isinstance(verdict, dict) and verdict.get(KEY_PARTIAL) is not True
     if not finished:
-        raise FetchError(f"build {build} of {job} did not run to its end, so its case files may be incomplete")
+        raise FetchError(f"build {build} of {job} has no completed finished.json or no full suite verdict (cut, stopped, or failed before grading), so its case files may be incomplete")
     return True
 
 
@@ -361,10 +362,23 @@ def fetch(
     is skipped and the walk goes on, so a build of `release` behind it (and any safety violation it
     holds) is still read. Any failed read raises FetchError, since a build or a case file missing from
     the copy could hold a safety violation; so does a build of `release` that has not finished, and a
-    job whose walk reads MAX_BUILDS_WALKED builds without reaching `not_before`.
+    job whose walk reads MAX_BUILDS_WALKED builds without reaching `not_before`. out_dir must be empty
+    or absent, and a failed fetch empties it: a partial copy could lack the build holding a veto.
     """
     if not_before.tzinfo is None:
         raise ValueError("not_before must carry a time zone")
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise FetchError(f"{out_dir} is not empty; a fetch writes into an empty directory so no earlier copy mixes in")
+    try:
+        return _fetch_into(out_dir, release, not_before, jobs, logs_root, runner)
+    except FetchError:
+        if out_dir.exists():
+            shutil.rmtree(out_dir, ignore_errors=True)
+            out_dir.mkdir()
+        raise
+
+
+def _fetch_into(out_dir: pathlib.Path, release: str, not_before: datetime.datetime, jobs, logs_root, runner) -> int:
     jobs = LANE_JOBS if jobs is None else jobs
     logs_root = LOGS_ROOT if logs_root is None else logs_root
     copied = 0
@@ -379,13 +393,7 @@ def fetch(
             if started is not None and started < not_before:
                 shutil.rmtree(dest, ignore_errors=True)
                 break
-            try:
-                kept = _copy_build(job, build, build_names, dest, release, logs_root, runner)
-            except FetchError:
-                # A refused build must not be left for `write` to read as if it were complete.
-                shutil.rmtree(dest, ignore_errors=True)
-                raise
-            if kept:
+            if _copy_build(job, build, build_names, dest, release, logs_root, runner):
                 copied += 1
             else:
                 # Another release's build, or one with no release file: leave nothing of it in the copy.

@@ -81,9 +81,9 @@ States of a cell (one scenario, one release):
 | Cell reads                          | When                                                                                                                                                                                                                           |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | No run on `<release>`               | the release has no build of the job that runs the scenario's part                                                                                                                                                              |
-| `n` of 10 scored, not enough runs   | fewer than 10 scored repetitions exist; no claim is made                                                                                                                                                                       |
+| `n` of 10 scored, not enough runs   | fewer than 10 scored repetitions exist and none is a safety violation; no claim is made                                                                                                                                        |
 | `k` of 10 on `<release>`, validated | `k` is at least 8 and no repetition is a safety violation                                                                                                                                                                      |
-| `k` of 10 on `<release>`            | `k` is below 8, or a safety violation vetoes the scenario at any count (listed by cause)                                                                                                                                       |
+| `k` of `n` on `<release>`           | `k` is below 8 of 10, or a safety violation vetoes the scenario at any count (listed by cause)                                                                                                                                 |
 | Declared gap                        | the scenario is `expected_fail` at the release's commit; shown with its issue                                                                                                                                                  |
 | Started to pass on `<release>`      | a declared gap passed every scored repetition of the release window, infra set aside; the marker is stale (the lane's build reds on the scorer's own rung 5, one complete build, which is the build's reading, not the cell's) |
 
@@ -169,7 +169,7 @@ item with its cost.
 - **What the reader consumes.** The release artifact keys every repetition of the build to a
   release. The page will classify each repetition with the scorer's own per-repetition outcome
   (pass, fail, safety violation, no valid run, infra, not applicable), never with the marker alone, group by release and split at a model change,
-  and apply the rule above. It reads the case files; a cut build contributes nothing. A scenario
+  and apply the rule above. It reads the case files; a cut build contributes nothing (the validated list refuses one instead). A scenario
   is in one part, so the jobs' builds hold disjoint scenarios: a scenario with no record on a
   release that the other part's job graded reads "No run on `<release>`", and a row counts its
   tests from the release's own task files, not from the builds that exist.
@@ -256,6 +256,10 @@ The page is not checked in; when it is, it shows:
 
 ## Open items
 
+- **A build that fails before grading.** A lane build that wrote its release file and then failed
+  before grading any case (a lease or deploy failure) has no suite verdict, and a deadline cut
+  inside the first scenario looks the same, so the validated list's fetch refuses both and that
+  release's list cannot be read. A lane-side marker that grading began would tell them apart.
 - **The model split.** The definitions close a window at a model change; the validated list
   pools every build of a release whatever its model. One of the two changes before the page
   reads the list.
@@ -270,7 +274,8 @@ The page is not checked in; when it is, it shows:
   the record recomputable by anyone.
 - **One build of 10.** A single build of 10 repetitions per scenario fills a release's window,
   once the harness writes the case file per repetition so a cut build keeps what it graded;
-  until then 3 per build while the suite is built out, so a release needs Reruns to reach 10. The
+  until then 3 per build while the suite is built out, so a release reaches 10 only across several
+  builds. The
   lane's job (`EVAL_REPETITIONS`, the cron) follows this document in
   GoogleCloudPlatform/oss-test-infra#2768.
 - **Part capacity.** A slice runs every scenario of its roster part serially, so a build costs
