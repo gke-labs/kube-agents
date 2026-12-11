@@ -2236,9 +2236,10 @@ def init_db() -> None:
                 except sqlite3.OperationalError as exc:
                     if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
                         raise
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_post_merge_records_outcome ON post_merge_records (outcome)"
-            )
+            if "outcome" in existing_pm_cols:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_post_merge_records_outcome ON post_merge_records (outcome)"
+                )
             # One-time stamp tickets for a card's board origin; spent or
             # expired rows are removed by `cleanup_old_records`.
             conn.execute(
