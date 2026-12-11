@@ -35,15 +35,15 @@ import tempfile
 try:
     from . import periodics
     from . import validated_capabilities_list as vcl
-except ImportError:  # run as a script: python3 scripts/eval_dashboard/validated_capabilities_view.py
+except ImportError:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import periodics
     import validated_capabilities_list as vcl
 
 SCHEMA_VERSION = 1
-# The ci-health tick runs every 15 minutes; a view older than this is rebuilt, so once a day.
-REFRESH_AFTER = datetime.timedelta(hours=20)
-# The fetch's own record of the release it copied, beside the lane builds in --out-dir.
+DAY = datetime.timedelta(days=1)
+TICK_DRIFT_SLACK = datetime.timedelta(hours=4)
+REFRESH_AFTER = DAY - TICK_DRIFT_SLACK
 RELEASE_RECORD = "release.json"
 GIT_COMMIT_TIME_FORMAT = "--format=%cI"
 UTC_SUFFIX = "Z"
@@ -53,7 +53,6 @@ OUTPUT_INDENT = 2
 PAGE_TITLE = "Validated capabilities"
 DASHBOARD_HOME = "index.html"
 
-# The view's keys.
 OUT_SCHEMA = "schema"
 OUT_GENERATED_AT = "generated_at"
 OUT_RELEASE = "release"
@@ -61,7 +60,6 @@ OUT_COMMIT = "commit"
 OUT_BUILDS = "builds"
 OUT_VALIDATED = "validated"
 OUT_CASES = "cases"
-# One case's tally.
 TALLY_CASE = "case"
 TALLY_VALIDATED = "validated"
 TALLY_DECLARED_GAP = "declared_gap"
@@ -75,7 +73,6 @@ TALLY_PARTIAL_PASSES = "partial_passes"
 TALLY_UNSCORED = "unscored"
 UNSCORED_KINDS = (vcl.KIND_INFRA, vcl.KIND_NO_VALID_RUN, vcl.KIND_NOT_APPLICABLE)
 
-# The page's columns: heading and tally key, in order.
 COLUMNS = (
     ("Case", TALLY_CASE),
     ("Validated", TALLY_VALIDATED),
@@ -98,13 +95,14 @@ PAGE_STYLE = (
 )
 
 
-def _version_key(release: str) -> tuple:
-    """A release's dotted numeric parts, for ordering; a non-numeric part sorts first."""
-    return tuple(int(part) if part.isdecimal() else -1 for part in release.split("."))
+def _ga_version(release: str) -> tuple[int, ...]:
+    parts = release.split(".")
+    if not all(part.isdecimal() for part in parts):
+        raise vcl.FetchError(f"the lane names {release!r}, which is not a GA release")
+    return tuple(int(part) for part in parts)
 
 
 def newest_graded_release(jobs=None, logs_root: str | None = None, runner=subprocess.run) -> tuple[str, str]:
-    """(release, commit) of the newest GA release any lane job's newest graded build names."""
     jobs = vcl.LANE_JOBS if jobs is None else jobs
     logs_root = vcl.LOGS_ROOT if logs_root is None else logs_root
     named: dict[str, set[str]] = {}
@@ -126,7 +124,7 @@ def newest_graded_release(jobs=None, logs_root: str | None = None, runner=subpro
             break
     if not named:
         raise vcl.FetchError(f"no build among the newest {vcl.MAX_BUILDS_WALKED} of each lane job names a release")
-    release = max(named, key=_version_key)
+    release = max(named, key=_ga_version)
     commits = named[release]
     if len(commits) > 1:
         raise vcl.FetchError(f"the lane jobs name release {release} with more than one commit: {sorted(commits)}")
@@ -137,7 +135,6 @@ def newest_graded_release(jobs=None, logs_root: str | None = None, runner=subpro
 
 
 def commit_time(commit: str, repo_root: pathlib.Path, git_runner=subprocess.run) -> datetime.datetime:
-    """The commit's committer time, from the checkout at repo_root."""
     try:
         proc = git_runner(
             ["git", "-C", str(repo_root), "show", "-s", GIT_COMMIT_TIME_FORMAT, commit],
@@ -158,10 +155,9 @@ def commit_time(commit: str, repo_root: pathlib.Path, git_runner=subprocess.run)
 
 
 def tally(case: str, builds: list[vcl.Build]) -> dict:
-    """One case's counts over the builds of one release, oldest first."""
     kinds: list[str] = []
     declared_gap = False
-    for build in builds:
+    for build in sorted(builds, key=vcl._build_key):
         if case not in build.cases:
             continue
         declared_gap, reps = build.cases[case]
@@ -188,7 +184,6 @@ def _iso_utc(moment: datetime.datetime) -> str:
 
 
 def view(builds: list[vcl.Build], release: str, generated_at: datetime.datetime) -> dict:
-    """The view of the named release; builds of any other release are ignored."""
     listed = vcl.validated_list(builds, release)
     of_release = sorted((b for b in builds if b.release == release), key=vcl._build_key)
     cases = sorted({case for b in of_release for case in b.cases})
@@ -212,7 +207,6 @@ def _cell(value) -> str:
 
 
 def render_html(doc: dict) -> str:
-    """The view as a standalone page: one row per case."""
     release = html.escape(str(doc.get(OUT_RELEASE, "")))
     head = "".join(f"<th>{html.escape(title)}</th>" for title, _ in COLUMNS)
     rows = "".join(
@@ -238,7 +232,6 @@ def render_html(doc: dict) -> str:
 
 
 def is_due(prior, now: datetime.datetime) -> bool:
-    """Whether the published view is missing, malformed, or older than REFRESH_AFTER."""
     if not isinstance(prior, dict) or not isinstance(prior.get(OUT_GENERATED_AT), str):
         return True
     try:

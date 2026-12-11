@@ -571,14 +571,9 @@ jobs:
           mkdir -p work/periodics
           python3 scripts/eval_dashboard/periodics.py fetch --out-dir work/periodics
 
-      # The Validated page's input, still as the reader: once a day (the view
-      # carries its generated_at, and `due` says whether it is older than
-      # REFRESH_AFTER in scripts/eval_dashboard/validated_capabilities_view.py),
-      # the newest GA release the validated-capabilities lane has graded,
-      # copied from the lane's builds. The release's commit time comes from
-      # this full-history checkout (tags included). Best-effort and bounded: a failed or hung
-      # read leaves the published page as it was, and the next tick retries.
-      # Before the store read, whose budget is what the clock has left.
+      # Before the store read, whose budget is what the job clock has left: a
+      # fetch that fails retries every tick until it succeeds, and the store
+      # read shrinks to fit rather than the job overrunning.
       - name: Decide whether the Validated page is due
         id: validated_due
         continue-on-error: true
@@ -888,9 +883,6 @@ jobs:
           python3 scripts/eval_dashboard/render.py --data work/data.json --out-dir work/site "${render_args[@]}" --public-url
           python3 scripts/eval_dashboard/publish.py --out-dir work/site --target "$DASHBOARD_BUCKET/"
 
-      # The Validated page (validated.html) and its data, private to the
-      # dashboard bucket like every page here: written from the lane builds
-      # fetched above, as the publisher. Nothing else publishes them.
       - name: Write and publish the Validated page
         if: steps.validated_due.outputs.due == 'true' && steps.validated_fetch.outcome == 'success'
         continue-on-error: true
