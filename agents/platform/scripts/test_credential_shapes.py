@@ -817,6 +817,14 @@ class JwtOverlapTest(unittest.TestCase):
                 self.assertEqual((f"x {cs.REDACTED}", 1), cs.redact_cut_tail(redacted))
         self.assertEqual(("plain text ends here", 0), cs.redact_cut_tail("plain text ends here"))
 
+    def test_a_cut_wrapped_run_that_continues_a_masks_jwt_goes_from_the_mask(self):
+        # The run before the break starts with the JWT's `.` straight after a
+        # mask that took its lead: it goes from the mask on.
+        text = "a=eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-eyJ" + "R" * 12 + "." + "P" * 12 + ".SS-eyJ" + "T" * 3 + "." + "U" * 9 + "-\n"
+        redacted, _ = cs.redact_tool_output_counted(text)
+        self.assertEqual((f"a={cs.REDACTED}", 1), cs.redact_cut_tail(redacted))
+        self.assertEqual(("plain - \nok", 0), cs.redact_cut_tail("plain - \nok"))
+
     def test_a_chain_of_overlaps_goes_whole(self):
         text = f"x {self._short(12)}{self._short(12)}{self.REAL} end"
         self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
