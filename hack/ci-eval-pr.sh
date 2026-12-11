@@ -5722,8 +5722,8 @@ unit_cost_hint() {
     networking-health-check-shadowed-destination) echo 900 ;;
     networking-shared-vpc-host-subnet-exhaustion) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
-    # The same full audit over the orphaned-cluster-rule role, parked in
-    # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
+    # The same full audit over the orphaned-cluster-rule and
+    # service-owned-firewall-rules roles, unmeasured.
     networking-orphaned-cluster-firewall-rule) echo 900 ;;
     networking-service-owned-firewall-rules) echo 900 ;;
     # The same full audit over the orphaned-service-rule role in a Shared VPC

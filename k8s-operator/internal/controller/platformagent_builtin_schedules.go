@@ -116,22 +116,6 @@ const (
 		"and finish with `--manifest-file` naming it."
 )
 
-// The project review's canary (#8281): the project-planner profile's weekly review of the
-// install's own work, as a shadow run. It renders only where the project-planner AgentProfile is
-// installed (installedProfileRows; the chart renders it only under profiles.projectPlanner, off
-// by default) and only while the schedule reconciler is on (A2A_AGENT_SCHEDULES, on by default).
-// As a canary it delivers locally and carries dry_run=true, and its task credential is the
-// report-only one: the broker reaches the managed repositories for it only through its schedule
-// table's read entry, and never for a write. The persona's project-review skill carries the
-// procedure; the prompt only names the task. Weekly, Monday 07:00 UTC.
-const (
-	projectReviewCanaryName     = "project-review" + builtinCanarySuffix
-	projectReviewCanarySchedule = "0 7 * * 1"
-	// projectPlannerProfileName is the chart's project-planner AgentProfile.
-	projectPlannerProfileName = "project-planner"
-	projectReviewCanaryPrompt = "Run the weekly project review, following the project-review skill."
-)
-
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
@@ -153,15 +137,6 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                fleetDriftCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
-		},
-	}, {
-		Name:   projectReviewCanaryName,
-		Canary: true,
-		Spec: agentv1alpha1.AgentScheduleSpec{
-			Schedule:              projectReviewCanarySchedule,
-			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: projectPlannerProfileName},
-			Prompt:                projectReviewCanaryPrompt,
-			ActiveDeadlineSeconds: ptrInt64(1800),
 		},
 	}}
 }

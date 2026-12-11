@@ -116,6 +116,15 @@ _SCRAPES = (
         "port_name": "a2a-metrics",
         "selector_keys": ("app",),
     },
+    # The profile dispatcher's metrics-only listener (a2aDispatcherMetricsPort).
+    {
+        "suffix": "-a2a-dispatcher-monitoring",
+        "sm_suffix": "-dispatch-metrics",
+        "deployment": "platformagent-a2a-dispatcher",
+        "container": "dispatcher",
+        "port_name": "metrics",
+        "selector_keys": ("app",),
+    },
     {
         "suffix": "-kube-proxy-monitoring",
         "sm_suffix": "-kube-metrics",
@@ -536,6 +545,10 @@ class MonitoringRenderTest(unittest.TestCase):
         self.assertIn(f"{_AGENT}-gw-mon-netpol", netpols)
         self.assertIn(f"{_AGENT}-cred-mon-netpol", netpols)
         self.assertIn(f"{_AGENT}-a2a-mon-netpol", netpols)
+        self.assertIn(f"{_AGENT}-disp-mon-netpol", netpols)
+        disp_np = netpols[f"{_AGENT}-disp-mon-netpol"]
+        self.assertEqual({"app": f"{_AGENT}-a2a-dispatcher"}, disp_np["spec"]["podSelector"]["matchLabels"])
+        self.assertEqual([9098], [p["port"] for r in disp_np["spec"]["ingress"] for p in r["ports"]])
 
         gw_np = netpols[f"{_AGENT}-gw-mon-netpol"]
         self.assertEqual(gw_np["spec"]["podSelector"]["matchLabels"]["app"], f"{_AGENT}-gateway")
@@ -628,7 +641,7 @@ class MonitoringRenderTest(unittest.TestCase):
             for doc in yaml.safe_load_all(proc.stdout)
             if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
         }
-        self.assertEqual(len(netpols), 3)
+        self.assertEqual(len(netpols), 4)
 
     def test_monitoring_scraper_namespace_quoted_properly_for_yaml_non_strings(self):
         for ns in ["123", "on", "yes", "true"]:
@@ -646,7 +659,7 @@ class MonitoringRenderTest(unittest.TestCase):
                     doc for doc in yaml.safe_load_all(proc.stdout)
                     if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy" and "mon-netpol" in doc.get("metadata", {}).get("name", "")
                 ]
-                self.assertEqual(len(netpols), 3)
+                self.assertEqual(len(netpols), 4)
                 for np in netpols:
                     val = np["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
                     self.assertIsInstance(val, str)

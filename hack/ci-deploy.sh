@@ -456,6 +456,14 @@ readonly NAMESPACE_CONDITIONS_JSONPATH='{range .status.conditions[*]}{.type}={.s
 readonly A2A_NATS_STATEFULSET_NAME="${PLATFORM_AGENT_CR_NAME}-a2a-nats"
 readonly A2A_NATS_CLAIM_NAME_RE="^persistentvolumeclaim/data-${A2A_NATS_STATEFULSET_NAME}-[0-9]+\$"
 readonly A2A_NATS_CLAIM_DELETE_TIMEOUT="60s"
+# The shell sandbox StatefulSet the operator renders, and its two claims,
+# data-<statefulset>-<ordinal> and sshd-<statefulset>-<ordinal> (shellSandboxName,
+# shellSandboxDataVolume and shellSandboxSshdVolume in shell_sandbox_manifests.go).
+# They are retained on deletion too, and nothing reaps them; a pair an earlier
+# lease left would hand this install's sandbox that lease's /opt/data (#1730).
+# 5b‴ deletes them while no StatefulSet owns them.
+readonly SHELL_SANDBOX_STATEFULSET_NAME="${PLATFORM_AGENT_CR_NAME}-shell"
+readonly SHELL_SANDBOX_CLAIM_NAME_RE="^persistentvolumeclaim/(data|sshd)-${SHELL_SANDBOX_STATEFULSET_NAME}-[0-9]+\$"
 # The Slack lane's nightly (EVAL_SLACK_LANE=1 on ci-kube-agents-eval-nightly-slack): the install gets Slack through the eval Slack app, and
 # hack/ci-eval-pr.sh runs hack/slack-lane/run.sh in place of the matrix. The app's
 # tokens, the CI channel and the test user's member id live in Secret Manager in
@@ -2295,8 +2303,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[10].value=${A2A_DISPATCHER_URI}"
   # The profiles' images. Unset, the chart takes each from ghcr at the agent
   # image's tag, which on this lane is a CI tag ghcr never has, and the
-  # profile's worker never pulls. The cluster and tse profiles run this
-  # build's personas and worker.
+  # profile's worker never pulls. The cluster, tse and project-planner
+  # profiles run this build's personas and worker. The project planner is on
+  # in every eval install (the helm install below) for its record-proposal
+  # case (#8281); it renders no schedule of its own.
   --set-string "profiles.cluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}"
   --set-string "profiles.cluster.persona.image.tag=${TAG}"
   --set-string "profiles.cluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
@@ -2755,6 +2765,45 @@ delete_orphaned_nats_claims() {
   done <<<"${claims}"
 }
 delete_orphaned_nats_claims
+
+# ─── 5b‴. Delete shell sandbox claims no StatefulSet owns ──────────────────
+# The same, for the shell sandbox's data and sshd claims: teardown deletes them
+# (hack/ci-teardown.sh Step 7), and this takes any a pool project already holds
+# with no StatefulSet, such as the claims of an install from before Step 7. It
+# does not cover a run killed before its teardown: that run leaves its
+# StatefulSet standing, the claims are then its data and stay, and this lease's
+# sandbox starts on them until this lease's teardown reaps them. Never fatal.
+#
+# The delete does not wait, as teardown's does not: a pod left from an
+# interrupted recreate can still hold a claim (kubernetes.io/pvc-protection),
+# and the claim goes when that pod does.
+delete_orphaned_shell_sandbox_claims() {
+  local sts claims
+  if ! sts="$(kubectl get statefulset "${SHELL_SANDBOX_STATEFULSET_NAME}" -n "${NAMESPACE}" \
+    --ignore-not-found -o name 2>&1)"; then
+    echo "WARNING: could not check for statefulset/${SHELL_SANDBOX_STATEFULSET_NAME} (${sts}); leaving any shell sandbox claims in place."
+    return 0
+  fi
+  if [ -n "${sts}" ]; then
+    echo "statefulset/${SHELL_SANDBOX_STATEFULSET_NAME} exists; leaving its claims in place."
+    return 0
+  fi
+  if ! claims="$(kubectl get persistentvolumeclaims -n "${NAMESPACE}" -o name 2>&1)"; then
+    echo "WARNING: could not list claims in ${NAMESPACE} (${claims}); leaving any shell sandbox claims in place."
+    return 0
+  fi
+  claims="$(grep -E "${SHELL_SANDBOX_CLAIM_NAME_RE}" <<<"${claims}" || true)"
+  if [ -z "${claims}" ]; then
+    return 0
+  fi
+  while IFS= read -r claim; do
+    echo "WARNING: ${claim} outlived its StatefulSet (a previous lease left it, #1730); deleting it."
+    if ! kubectl delete -n "${NAMESPACE}" "${claim}" --ignore-not-found --wait=false; then
+      echo "WARNING: could not delete ${claim}; this install's shell sandbox may start on the last lease's files."
+    fi
+  done <<<"${claims}"
+}
+delete_orphaned_shell_sandbox_claims
 
 # ─── 5c. Deploy the chart ─────────────────────────────────────────────────────
 # Named in the build log so a run's dispatcher behaviour can be read against

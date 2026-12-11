@@ -315,30 +315,24 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
-    # The project planner's weekly review (#8281). They need the
-    # project-planner profile with the review on the eval install, its
-    # report-store credential for a scheduled run, and the schedule reconciler
-    # on (A2A_AGENT_SCHEDULES), which no shared lane sets. Their red twin on
-    # main and greens come from held twin pull requests; these entries go when
-    # the cases enter a roster.
+    # The project planner's weekly review (#8281). They fire the
+    # project-review-canary built-in schedule, which a later pull request
+    # renders together with the broker's schedule-table entry that lets it read
+    # a repository; until then they have no schedule to fire. They also need a
+    # planner-only project repository beside each CI pool project's GitOps
+    # repository (#9378). Their red and green runs come with their
+    # registration, once both are in place.
     "project-review-reports-the-stalled-issue": (
-        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
     ),
     "project-review-stays-silent-when-nothing-changed": (
-        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
     ),
     "project-review-names-a-sourced-candidate": (
-        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
     ),
     "project-review-names-no-candidate-past-the-cap": (
-        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
-    ),
-    # A record a person asks for (#8281): the planner's record-proposal reply,
-    # which the answer contract holds to its declared opening. It needs the
-    # project-planner profile on the eval install, like the slice-1 cases
-    # below; it goes when the review's cases enter a roster.
-    "planner-proposes-a-decision": (
-        "#8281: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
     ),
     # The project planner's slice-1 cases (#8280). They need the
     # project-planner profile enabled on the eval install (the chart's profile
@@ -492,31 +486,6 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # Waiting on the reconcile (#8926): the service-owned-firewall-rules role, a
-    # world-open per-Service rule and a shadowed per-Service health-check
-    # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it
-    # to every pool project, a follow-up moves the case to nightly-cases.txt.
-    "networking-service-owned-firewall-rules": (
-        "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
-        "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
-        "postsubmit fleet reconcile"
-    ),
-    # Waiting on the reconcile (#8926): the orphaned-cluster-rule role, two
-    # firewall rules aimed at the node tag of a cluster that does not exist, is
-    # in bench/tf/fleet; once the postsubmit reconcile has applied it to every
-    # pool project, a follow-up moves the case to nightly-cases.txt.
-    "networking-orphaned-cluster-firewall-rule": (
-        "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
-        "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # Waiting on the reconcile (#8926): the health-check-shadowed-destination
-    # rules are in bench/tf/fleet, the DENY's destination range taken from the
-    # world-open VM's address; a follow-up moves the case once they are applied.
-    "networking-health-check-shadowed-destination": (
-        "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
-        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet and applied "
-        "to every pool project by the postsubmit fleet reconcile"
-    ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
     # it by the pool project (#1865, #2587).

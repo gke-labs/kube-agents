@@ -44,6 +44,42 @@ A build with no count for an answer it produced (a record written before
 counts) adds 1; one whose newest count is 0 adds nothing. A weights file
 past `--max-bytes` is left out and counted; its key's answers then weigh 1.
 
+When the window holds more than one night, each other night is compared with
+the anchor, the night --print-commit and --night-out choose (below), by the
+conversation roots their builds' newest records count (`root_counts`,
+publish_cache.py: an agent's request settings and first message) (prefer_anchor(),
+gke-labs/kube-agents#7881). A night is compared only when its graded builds
+name more than half of the jobs (shards) the anchor's name (NIGHT_ROSTER_SHARE,
+the share newest_night() chooses the anchor by): a one-shard rerun, or an
+older night partly aged out of the window, lacks the roots of the clusters
+its missing shards ran. A night covering half or fewer is `uncompared` and
+pools as before. A night differs from the anchor only when the
+anchor counts a root at least ROOT_MIN_COUNT times that the night never saw:
+a changed prompt shows as a new root on the newer, anchor side. A root only
+the other night saw is no difference, since a partial anchor (tonight's
+shards, before all have graded) can lack a cluster's root (a Cluster Agent's
+SOUL names its cluster) that an older full night ran; nor is a rarer root,
+or one both saw however often. A night that does not differ pools fully.
+A night that differs, an agent's prompt having changed between the two
+commits, gives at a key the anchor produced only the answers the anchor produced too,
+so a run stays on the anchor's recorded chain, and still gives every
+answer of a key the anchor lacks; what it leaves out is counted (`skipped`:
+`anchor_preferred`, an alternate a kept build lists with a count of 0
+included), and the weights count only what is kept. When none of the
+alternates kept for such a key arrives (a failed download, one left out for
+room, one the lifecycle deleted), the alternates the rule left out there are
+downloaded after all and weighed as before, so the key keeps an answer
+(`anchor_missing_restored` in the summary; each that arrives leaves
+`skipped`). A night, or an
+anchor, with a build whose newest record predates `root_counts` pools as
+before. The summary's `nights` names the anchor's builds and each other
+night's under `pooled`, `anchor_preferred` or `uncompared`, with how many of
+its alternates the rule left out and how many roots only one side counted.
+The fetch's anchor is the newest night at fetch time, as --night-out's is
+(the lane passes no --ancestor-of to its fetch); in a rare race around the
+06:00 UTC lane start it can differ from the night --print-commit chose, and
+the lane's report-only ancestor check warns when it does.
+
 What fits is chosen before anything downloads, under two budgets. What replay
 serves fits under `--max-bytes`, in this order: answers in the older layout;
 alternates; room for a weights file for each key with two or more chosen
@@ -153,10 +189,12 @@ boundary, which leaves an older night or none, never a wrong one). With
 ancestor night in the window it prints nothing on stdout and exits 1, saying
 how many hours it searched, and with a commit that does not resolve
 (`error: ancestor_unresolved`) the same. With --night-out, the night file
-names the ancestor night's builds, and is empty when there is none; the fetch
-and its exit status are as without the option. In a fetch, a commit that does
-not resolve aborts before any download: the summary line carries
-`error: ancestor_unresolved` and it exits 1. Without the option the choice is
+names the ancestor night's builds, and is empty when there is none; that
+night is also the anchor prefer_anchor() compares the other nights with
+(with no ancestor night, nothing is preferred and every night pools as
+before). The download and its exit status are otherwise as without the
+option. In a fetch, a commit that does not resolve aborts before any
+download: the summary line carries `error: ancestor_unresolved` and it exits 1. Without the option the choice is
 unchanged.
 """
 
@@ -212,6 +250,8 @@ NIGHT_SPAN_HOURS = 4.0
 # lane anchors on. Half: a night missing a shard or two still takes over (7 of
 # the 29 nights from 2026-11-11 to 12-09 UTC had one with no graded run), and a
 # rerun of one shard does not while a night of most shards is in the window.
+# prefer_anchor() compares a night with the anchor only when the night's jobs
+# cover more than this share of the anchor night's (covers_most()).
 NIGHT_ROSTER_SHARE = 0.5
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
@@ -276,6 +316,42 @@ GIT_TIMEOUT_SECONDS = 60.0
 # What `--ancestor-of` resolves to: a commit, never a tree or tag object.
 GIT_COMMIT_SUFFIX = "^{commit}"
 ANCESTOR_UNRESOLVED = "ancestor_unresolved"
+# A night pools fully with the anchor night (the one --print-commit and
+# --night-out choose) unless the anchor starts conversations from a root
+# (publish_cache.RECORD_ROOT_COUNTS) the night never saw; then the anchor is
+# preferred per key (prefer_anchor()). Such a root is a difference only when
+# the anchor's graded runs produced answers from it at least this many times,
+# so a prompt version one errored or odd run reached doesn't split two nights
+# that otherwise match. A root both nights have is never one, so a root whose
+# count sits near this bound can't flip the comparison from one day to the
+# next. The bound was chosen from the same lane days the offline replay
+# measured, where the roots of rare runs and those of changed prompts were
+# well separated.
+ROOT_MIN_COUNT = 50
+# How prefer_anchor() treated each night besides the anchor, in the summary's
+# SUMMARY_NIGHTS: pooled fully (no root of the anchor's is missing from it),
+# anchor preferred per key (one is), or not compared (its jobs cover half the anchor's or fewer, a
+# night's records predate root counts, or no anchor night), which pools as before.
+SUMMARY_NIGHTS = "nights"
+NIGHTS_ANCHOR = "anchor"
+NIGHT_POOLED = "pooled"
+NIGHT_ANCHOR_PREFERRED = "anchor_preferred"
+NIGHT_UNCOMPARED = "uncompared"
+NIGHT_BUILDS_FIELD = "builds"
+# Alternates of this night's that prefer_anchor() left out: at a key the anchor
+# produced, given by no night that pools with it, less any restored for want of another answer at the key.
+NIGHT_LEFT_OUT = "left_out"
+# Roots one of the anchor and this night counts ROOT_MIN_COUNT times and the other lacks (new_roots()); only the
+# anchor's decide the rule, the night's are reported.
+NIGHT_ROOTS_ONLY_ANCHOR = "roots_only_anchor"
+NIGHT_ROOTS_ONLY_NIGHT = "roots_only_night"
+# An alternate prefer_anchor() left out, in the summary's `skipped`.
+ANCHOR_PREFERRED = "anchor_preferred"
+# Summary field: alternates prefer_anchor() left out that came back because
+# none of the alternates kept for their key arrived (Fetcher._restore_missing).
+SUMMARY_ANCHOR_MISSING_RESTORED = "anchor_missing_restored"
+# Where those are staged on download, apart from the planned alternates.
+RESTORED_DIR = "restored"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -302,6 +378,19 @@ class NightCommit:
     missing_jobs: List[str] = field(default_factory=list)
     # No night named most of the window's jobs, so the night with the most was taken.
     no_majority: bool = False
+
+
+@dataclass
+class NightRule:
+    """How prefer_anchor() treated one night besides the anchor (SUMMARY_NIGHTS)."""
+
+    builds: List[str]
+    rule: str = NIGHT_UNCOMPARED
+    left_out: int = 0
+    roots_only_anchor: int = 0
+    roots_only_night: int = 0
+    # The alternates the rule took out of this night's builds, whether or not another build still gives them.
+    taken: Set[Tuple[str, str]] = field(default_factory=set)
 
 
 Ancestry = Callable[[str], Optional[bool]]
@@ -390,12 +479,16 @@ class Fetched:
     # The same per budget (budget_of): served under --max-bytes, messages under --max-message-bytes.
     disk_by_budget: Dict[str, int] = field(default_factory=dict)
     removed: Dict[str, int] = field(default_factory=dict)
-    # Alternates the lane may not load (NOT_PRODUCED, ZERO_COUNT).
+    # Alternates the lane may not load (NOT_PRODUCED, ZERO_COUNT, ANCHOR_PREFERRED).
     skipped: Dict[str, int] = field(default_factory=dict)
     runs: Dict[str, List[Dict[str, object]]] = field(default_factory=dict)
     # The newest night of the lane's mode and forge (newest_night), as --night-out writes it.
     night_builds: List[str] = field(default_factory=list)
     night_commit_builds: Dict[str, List[str]] = field(default_factory=dict)
+    # Every other night of the window, by how prefer_anchor() treated it.
+    night_rules: List[NightRule] = field(default_factory=list)
+    # Alternates the rule left out that arrived after all, their key having no other (_restore_missing).
+    restored: int = 0
 
     def count(self, table: Dict[str, int], kind: str, n: int = 1) -> None:
         table[kind] = table.get(kind, 0) + n
@@ -467,6 +560,27 @@ def graded(record: Dict[str, object]) -> bool:
     return isinstance(runs, list) and len(runs) > 0
 
 
+def nights_of(builds, started: Dict[str, float]) -> List[List[str]]:
+    """`builds` by start, split wherever two starts are more than NIGHT_SPAN_HOURS apart."""
+    nights: List[List[str]] = []
+    for build in sorted(builds, key=lambda b: (started[b], b)):
+        if nights and started[build] - started[nights[-1][-1]] <= NIGHT_SPAN_HOURS * SECONDS_PER_HOUR:
+            nights[-1].append(build)
+        else:
+            nights.append([build])
+    return nights
+
+
+def night_jobs(builds: Sequence[str], names: Dict[str, str]) -> Set[str]:
+    """The jobs (shards) `builds` name; a build naming none counts for none."""
+    return {names.get(b, "") for b in builds} - {""}
+
+
+def covers_most(jobs: Set[str], roster: Set[str]) -> bool:
+    """Whether `jobs` name more than NIGHT_ROSTER_SHARE of `roster` (newest_night(), prefer_anchor())."""
+    return len(jobs & roster) > NIGHT_ROSTER_SHARE * len(roster)
+
+
 def newest_night(started: Dict[str, float], commits: Dict[str, str],
                  names: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int, List[str], List[str], bool]:
     """The newest night that ran most of the window's shards (module docstring, --print-commit).
@@ -501,15 +615,10 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
     """
     if not commits:
         return [], {}, 0, [], [], False
-    nights: List[List[str]] = []
-    for build in sorted(commits, key=lambda b: (started[b], b)):
-        if nights and started[build] - started[nights[-1][-1]] <= NIGHT_SPAN_HOURS * SECONDS_PER_HOUR:
-            nights[-1].append(build)
-        else:
-            nights.append([build])
-    jobs = [{names.get(b, "") for b in night} - {""} for night in nights]
+    nights = nights_of(commits, started)
+    jobs = [night_jobs(night, names) for night in nights]
     roster: Set[str] = set().union(*jobs)
-    most = [i for i, night_jobs in enumerate(jobs) if len(night_jobs) > NIGHT_ROSTER_SHARE * len(roster)]
+    most = [i for i, jobs_of_night in enumerate(jobs) if covers_most(jobs_of_night, roster)]
     if most:
         pick = most[-1]
     elif roster:
@@ -518,7 +627,7 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
         pick = len(nights) - 1
     chosen = nights[pick]
     passed = [b for night in nights[pick + 1:] for b in night]
-    lacked: Set[str] = set().union(*(roster - night_jobs for night_jobs in jobs[pick + 1:]))
+    lacked: Set[str] = set().union(*(roster - jobs_of_night for jobs_of_night in jobs[pick + 1:]))
     builds = sorted(chosen)
     commit_builds: Dict[str, List[str]] = {}
     for build in builds:
@@ -526,6 +635,87 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str],
             commit_builds.setdefault(commits[build], []).append(build)
     return (builds, commit_builds, sum(1 for b in builds if not commits[b]), sorted(passed), sorted(lacked),
             bool(roster) and not most)
+
+
+def new_roots(counts: Dict[str, int], other: Dict[str, int]) -> Set[str]:
+    """The roots `counts` reaches ROOT_MIN_COUNT for that `other` never counted (the anchor's against a night's decide prefer_anchor())."""
+    return {root for root, count in counts.items() if count >= ROOT_MIN_COUNT and not other.get(root)}
+
+
+def prefer_anchor(anchor: Sequence[str], started: Dict[str, float], produced_by: Dict[str, Set[Tuple[str, str]]],
+                  counted: Dict[str, Dict[Tuple[str, str], int]], roots: Dict[str, Optional[Dict[str, int]]],
+                  names: Dict[str, str]) -> Tuple[Dict[str, Set[Tuple[str, str]]], List[NightRule], Set[Tuple[str, str]]]:
+    """Each night's answers kept or left out against the anchor night's (module docstring, gke-labs/kube-agents#7881).
+
+    `anchor` is the night newest_night() chose; `produced_by` and `counted`
+    are fetch()'s, per build; `roots` is each build's newest in-window
+    record's root counts (publish_cache.RECORD_ROOT_COUNTS), None for a record
+    without them; `names` the job each graded build names, as newest_night()
+    reads them. The other builds that produced anything split into nights
+    as nights_of() splits them. A night is compared only when its jobs cover
+    more than half of the anchor night's (covers_most(), the share
+    newest_night() chooses by): a one-shard rerun, or an older night partly
+    aged out of the window, lacks the roots of the clusters its missing shards
+    ran, which says nothing about a prompt change. A night differs from the
+    anchor only when the anchor, summed over its builds, counts a root
+    ROOT_MIN_COUNT times that
+    the night never saw (new_roots()): a changed prompt is a new root on the
+    newer, anchor side. A root only the other night has is no difference, so
+    a partial anchor (tonight, before every shard has graded) that has not
+    yet reached a cluster an older full night ran still pools with it; it is
+    counted all the same (NightRule.roots_only_night). A night that does not
+    differ pools fully. A night that differs keeps only, at each key the
+    anchor produced (an alternate it counts more than 0 times), the
+    alternates the anchor produced too; it still gives every alternate of a
+    key the anchor lacks. A night covering half the anchor's jobs or fewer, a
+    night or an anchor with a build lacking root counts, or no anchor at all,
+    pools as before.
+
+    Returns `produced_by` with those alternates taken out of the differing
+    nights' builds (so weight() counts only what is kept), each night's rule,
+    and the alternates the rule left out: those the window vouched for
+    (weight() above 0) that no kept build vouches for any more. One a kept
+    build still lists with a count of 0 is among them: only the rule took
+    its weight away.
+    """
+    anchor_builds = [b for b in anchor if b in produced_by]
+    others = nights_of([b for b, pairs in produced_by.items() if pairs and b not in anchor_builds], started)
+    rules = [NightRule(builds=sorted(night)) for night in others]
+    if not anchor_builds or any(roots.get(b) is None for b in anchor_builds):
+        return produced_by, rules, set()
+    anchor_roots = summed_roots(roots, anchor_builds)
+    anchor_jobs = night_jobs(anchor, names)
+    anchor_pairs = {pair for b in anchor_builds for pair in produced_by[b] if counted.get(b, {}).get(pair, 1) > 0}
+    anchor_keys = {fingerprint for fingerprint, _ in anchor_pairs}
+    kept = {build: set(pairs) for build, pairs in produced_by.items()}
+    for night, rule in zip(others, rules):
+        if not covers_most(night_jobs(night, names), anchor_jobs) or any(roots.get(b) is None for b in night):
+            continue
+        night_roots = summed_roots(roots, night)
+        rule.roots_only_anchor = len(new_roots(anchor_roots, night_roots))
+        rule.roots_only_night = len(new_roots(night_roots, anchor_roots))
+        if not rule.roots_only_anchor:
+            rule.rule = NIGHT_POOLED
+            continue
+        rule.rule = NIGHT_ANCHOR_PREFERRED
+        for build in night:
+            out = {pair for pair in kept[build] if pair[0] in anchor_keys and pair not in anchor_pairs}
+            kept[build] -= out
+            rule.taken |= out
+    taken = set().union(*(rule.taken for rule in rules))
+    preferred = {pair for pair in taken if weight(pair, kept, counted) == 0 < weight(pair, produced_by, counted)}
+    for rule in rules:
+        rule.left_out = len(rule.taken & preferred)
+    return kept, rules, preferred
+
+
+def summed_roots(roots: Dict[str, Optional[Dict[str, int]]], builds: Sequence[str]) -> Dict[str, int]:
+    """Root counts summed over builds: separate runs, as weight() sums them."""
+    out: Dict[str, int] = {}
+    for build in builds:
+        for root, count in (roots.get(build) or {}).items():
+            out[root] = out.get(root, 0) + count
+    return out
 
 
 class Fetcher:
@@ -652,6 +842,28 @@ class Fetcher:
                         out[(fingerprint, answer)] = count
         return out
 
+    def _root_counts(self, record: Dict[str, object]) -> Optional[Dict[str, int]]:
+        """A record's root counts (publish_cache.RECORD_ROOT_COUNTS) at this version; None for a record written before them.
+
+        Refused when the field is there but not in its shape, as _produced is.
+        """
+        counts = record.get(P.RECORD_ROOT_COUNTS)
+        if counts is None:
+            return None
+        if not isinstance(counts, dict):
+            raise Refused("a record's root counts are not a map")
+        out: Dict[str, int] = {}
+        for version, roots in counts.items():
+            if not isinstance(roots, dict):
+                raise Refused("a record's root counts are not a map")
+            for root, count in roots.items():
+                if not (isinstance(root, str) and P.ROOT_RE.match(root)) or not isinstance(count, int) \
+                        or isinstance(count, bool) or count < 0:
+                    raise Refused("a record counts a root that is not one")
+                if version == self.version:
+                    out[root] = count
+        return out
+
     def _same_job(self, record: Dict[str, object]) -> bool:
         """Whether a record's job graded the lane's own mode on its forge; a record naming no job doesn't."""
         job = record.get(P.RECORD_JOB)
@@ -705,6 +917,7 @@ class Fetcher:
             self._confirmed(record, version)
         self._produced(record)
         self._produced_counts(record)
+        self._root_counts(record)
         return self._commit(record)
 
     def night_commit(self) -> NightCommit:
@@ -855,6 +1068,61 @@ class Fetcher:
                 result.count(result.by_kind, WEIGHTS)
         return used
 
+    def _restore_missing(self, left_out_by_key: Dict[str, List[Tuple[str, int, str]]],
+                         answers_of: Dict[str, List[str]], produced_by: Dict[str, Set[Tuple[str, str]]],
+                         produced_all: Dict[str, Set[Tuple[str, str]]], result: Fetched,
+                         land: Callable[[List[Tuple[str, int, str]]], Tuple[List[str], List[str]]]) -> None:
+        """Bring back the alternates prefer_anchor() left out at each key none of the kept alternates arrived for.
+
+        The rule keeps a run on the anchor's chain only while the anchor's
+        answer is there to serve: one that fails to download, is left out for
+        room, or has expired from the bucket would otherwise leave the key
+        with no answer, where pooling would have served the differing night's.
+        Those alternates are given back to the builds that produced them, so
+        the key's weights count them, downloaded with `land` (at their real
+        size, under the served budget), and counted in `objects`. Each that
+        arrives leaves the rule's counts (`skipped`, the night's `left_out`):
+        one moved into the cache is counted as restored and downloaded, one
+        left out for room as removed, never in both places.
+
+        Known limit: restores land after the planned alternates, so near
+        `--max-bytes` they compete with the weights files written after them,
+        and a restored alternate can take the room a weights file needed (its
+        key's answers then weigh 1, as for any weights file past the budget).
+        """
+        restore = [item for fingerprint, items in sorted(left_out_by_key.items()) if fingerprint not in answers_of
+                   for item in items]
+        if not restore:
+            return
+        result.objects += len(restore)
+        for name, _, _ in restore:
+            pair = P.alternate_parts(name)
+            for build, pairs in produced_all.items():
+                if pair in pairs:
+                    produced_by[build].add(pair)  # type: ignore[arg-type]
+        moved, arrived = land(restore)
+        result.restored += len(moved)
+        for name in arrived:
+            pair = P.alternate_parts(name)
+            result.count(result.skipped, ANCHOR_PREFERRED, -1)
+            for rule in result.night_rules:
+                if pair in rule.taken:
+                    rule.left_out -= 1
+        if not result.skipped.get(ANCHOR_PREFERRED):
+            result.skipped.pop(ANCHOR_PREFERRED, None)
+
+    def _newest_roots(self, newest_key: Dict[str, str], stage: str) -> Dict[str, Optional[Dict[str, int]]]:
+        """Each build's root counts from its newest in-window record, already in `stage` (prefer_anchor()).
+
+        None for a build whose newest record is unreadable, of another job, or
+        written before root counts.
+        """
+        out: Dict[str, Optional[Dict[str, int]]] = {}
+        for build, key in newest_key.items():
+            record = P.read_json(os.path.join(stage, BUILDS_DIR, build, os.path.basename(key)))
+            out[build] = self._root_counts(record) if isinstance(record, dict) and self._same_job(record) else None
+        return out
+
     def fetch(self, dest: str, runs_out: Optional[str] = None, night_out: Optional[str] = None) -> Fetched:
         result = Fetched()
         listed = self.listed()
@@ -918,6 +1186,7 @@ class Fetcher:
                 items = self._confirmed(record)
                 produced = self._produced(record)
                 counts = self._produced_counts(record)
+                self._root_counts(record)
                 if not self._same_job(record):
                     result.other_job_records += 1
                     continue
@@ -940,26 +1209,42 @@ class Fetcher:
                         alternates.setdefault(item[0], item)
                     else:
                         confirmed.setdefault(item[0], item)
-            eligible = set().union(*produced_by.values()) if produced_by else set()
-            for name, item in alternates.items():
-                pair = P.alternate_parts(name)
+            if self.ancestry is not None:
+                commits = ancestor_builds(commits, self.ancestry)[0]
+            result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
+            # What the records say before prefer_anchor() takes anything out:
+            # an alternate is refused (NOT_PRODUCED, ZERO_COUNT) by these, and
+            # only one they let in can be one the rule left out.
+            produced_all = produced_by
+            produced_by, result.night_rules, preferred = prefer_anchor(
+                result.night_builds, started, produced_all, counted, self._newest_roots(newest_key, stage), names)
+            if preferred:
+                result.count(result.skipped, ANCHOR_PREFERRED, len(preferred))
+            # The alternates the rule left out, by key, each as it would be
+            # planned: restore_missing() brings back a key's when none of the
+            # alternates kept for it arrives.
+            left_out_by_key: Dict[str, List[Tuple[str, int, str]]] = {}
+            eligible = set().union(*produced_all.values()) if produced_all else set()
+
+            def admit(pair: Tuple[str, str], item: Tuple[str, int, str]) -> None:
                 if pair not in eligible:
                     # Confirmed in the bucket, but no build in the window produced
                     # it: it could be an older night's, so it never comes in.
                     result.count(result.skipped, NOT_PRODUCED)
-                elif weight(pair, produced_by, counted) == 0:  # type: ignore[arg-type]
+                elif weight(pair, produced_all, counted) == 0:
                     result.count(result.skipped, ZERO_COUNT)
+                elif pair in preferred:
+                    left_out_by_key.setdefault(pair[0], []).append(item)
                 else:
-                    confirmed.setdefault(name, item)
+                    confirmed.setdefault(item[0], item)
+
+            for name, item in alternates.items():
+                admit(P.alternate_parts(name), item)  # type: ignore[arg-type]
             for fingerprint, answer in sorted(eligible):
                 name = f"{P.ALTS}/{fingerprint}{P.VARIANT_SEPARATOR}{answer}{P.JSON_SUFFIX}"
-                if name in alternates:
-                    continue
-                # Counted by a build whose confirming record aged out of the window.
-                if weight((fingerprint, answer), produced_by, counted) == 0:
-                    result.count(result.skipped, ZERO_COUNT)
-                else:
-                    confirmed.setdefault(name, (name, UNKNOWN_SIZE, ""))
+                if name not in alternates:
+                    # Counted by a build whose confirming record aged out of the window.
+                    admit((fingerprint, answer), (name, UNKNOWN_SIZE, ""))
             result.objects = len(confirmed)
             chosen = self._plan(list(confirmed.values()), result, produced_by, counted)
             prefix = P.cache_prefix(self.bucket, self.version)
@@ -969,20 +1254,21 @@ class Fetcher:
             answers: Set[str] = set()
             # Each key's alternates that arrived, for its weights file.
             answers_of: Dict[str, List[str]] = {}
-            for kind in PRIORITY:
-                if kind == P.SLOTS:
-                    # Right after the alternates, before anything below them can take the room.
-                    used[BUDGET_SERVED] = self._write_weights(dest, produced_by, counted, answers_of,
-                                                              used[BUDGET_SERVED], result)
-                if not chosen[kind]:
-                    continue
-                into = os.path.join(stage, kind)
+
+            def land(kind: str, items: Sequence[Tuple[str, int, str]], into: str) -> Tuple[List[str], List[str]]:
+                """Download `items` of `kind` into `into` and move each that fits into the cache.
+
+                Returns the names moved, and every name that arrived (moved, or removed for room or a wrong target).
+                """
                 budget = budget_of(kind)
-                self._download("fetch_objects", [f"{prefix}/{name}" for name, _, _ in chosen[kind]], into)
-                for name, _, target in chosen[kind]:
+                self._download("fetch_objects", [f"{prefix}/{name}" for name, _, _ in items], into)
+                moved: List[str] = []
+                arrived: List[str] = []
+                for name, _, target in items:
                     got = os.path.join(into, os.path.basename(name))
                     if not os.path.isfile(got) or os.path.islink(got):
                         continue
+                    arrived.append(name)
                     if kind == P.SLOTS and (P.read_json(got) != target or target not in answers):
                         result.count(result.removed, kind)
                         continue
@@ -1010,13 +1296,22 @@ class Fetcher:
                     result.downloaded += 1
                     result.bytes += size
                     result.count(result.by_kind, kind)
+                    moved.append(name)
+                return moved, arrived
+
+            for kind in PRIORITY:
+                if kind == P.SLOTS:
+                    # Right after the alternates, before anything below them can take the room.
+                    self._restore_missing(left_out_by_key, answers_of, produced_by, produced_all, result,
+                                          lambda items: land(P.ALTS, items, os.path.join(stage, RESTORED_DIR)))
+                    used[BUDGET_SERVED] = self._write_weights(dest, produced_by, counted, answers_of,
+                                                              used[BUDGET_SERVED], result)
+                if chosen[kind]:
+                    land(kind, chosen[kind], os.path.join(stage, kind))
             result.disk = sum(used.values())
             result.disk_by_budget = dict(used)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
-        if self.ancestry is not None:
-            commits = ancestor_builds(commits, self.ancestry)[0]
-        result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
         if runs_out:
             with open(runs_out, "w", encoding=TEXT_ENCODING) as handle:
                 json.dump(result.runs, handle, sort_keys=True)
@@ -1081,6 +1376,16 @@ def default_run(kind: str, cmd: Sequence[str], timeout: float, input: Optional[b
     if proc.returncode != 0 and kind not in ("fetch_records", "fetch_objects", "list_records"):
         return None
     return proc
+
+
+def nights_summary(result: Fetched) -> Dict[str, object]:
+    """SUMMARY_NIGHTS: the anchor night's builds, and every other night under the rule prefer_anchor() gave it."""
+    out: Dict[str, object] = {NIGHTS_ANCHOR: result.night_builds}
+    for kind in (NIGHT_POOLED, NIGHT_ANCHOR_PREFERRED, NIGHT_UNCOMPARED):
+        out[kind] = [{NIGHT_BUILDS_FIELD: r.builds, NIGHT_LEFT_OUT: r.left_out,
+                      NIGHT_ROOTS_ONLY_ANCHOR: r.roots_only_anchor, NIGHT_ROOTS_ONLY_NIGHT: r.roots_only_night}
+                     for r in result.night_rules if r.rule == kind]
+    return out
 
 
 def print_commit(fetcher: Fetcher) -> int:
@@ -1186,6 +1491,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary[SUMMARY_DISK] = result.disk
     summary[SUMMARY_DISK_BY_BUDGET] = result.disk_by_budget
     summary[SUMMARY_LEFT_OUT_BYTES] = result.left_out_bytes
+    summary[SUMMARY_NIGHTS] = nights_summary(result)
+    summary[SUMMARY_ANCHOR_MISSING_RESTORED] = result.restored
     print(json.dumps(summary, sort_keys=True))
     return 0 if answers_arrived(args.dest) else 1
 
