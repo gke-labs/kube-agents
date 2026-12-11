@@ -2890,10 +2890,10 @@ profiles:
       model: model-default
       maxTurns: 90
     # A person's question runs at read. The read tier also makes the profile a
-    # delegate target of every chat session. The weekly project review runs
-    # at unattended, the tier every scheduled task takes; its credential is
-    # the report-only one, which reaches the version-control read verbs only
-    # through the broker's schedule table, and never a write.
+    # delegate target of every chat session. unattended is the tier every
+    # scheduled task takes, for the weekly project review's schedule. That
+    # tier's credential is the report-only one: it reads a repository only
+    # once the broker's schedule table lists the schedule, and never writes.
     allowedTiers:
       - read
       - unattended

@@ -315,23 +315,24 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
-    # The project planner's weekly review (#8281). They need the
-    # project-planner profile with the review on the eval install, its
-    # report-store credential for a scheduled run, and the schedule reconciler
-    # on (A2A_AGENT_SCHEDULES), which no shared lane sets. Their red twin on
-    # main and greens come from held twin pull requests; these entries go when
-    # the cases enter a roster.
+    # The project planner's weekly review (#8281). They fire the
+    # project-review-canary built-in schedule, which a later pull request
+    # renders together with the broker's schedule-table entry that lets it read
+    # a repository; until then they have no schedule to fire. They also need a
+    # planner-only project repository beside each CI pool project's GitOps
+    # repository (#9378). Their red and green runs come with their
+    # registration, once both are in place.
     "project-review-reports-the-stalled-issue": (
-        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
     ),
     "project-review-stays-silent-when-nothing-changed": (
-        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
     ),
     "project-review-names-a-sourced-candidate": (
-        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
     ),
     "project-review-names-no-candidate-past-the-cap": (
-        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
     ),
     # A record a person asks for (#8281): the planner's record-proposal reply,
     # which the answer contract holds to its declared opening. It needs the
