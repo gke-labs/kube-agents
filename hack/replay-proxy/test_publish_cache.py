@@ -220,10 +220,12 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(self.publisher.publish(final=True)["uploaded"], {"slots": 1},
                          "its answer is in the bucket from an earlier call")
 
-    def alternate(self, n, answer, version=VERSION, pod_dir=None):
-        self.cache_file(f"alts/{fp(n)}/{answer}.json", json.dumps(
-            {"fingerprint": fp(n), "answer": {"content": f"answer {answer[0]}"}, "normalizer_version": version}),
-            pod_dir)
+    def alternate(self, n, answer, version=VERSION, pod_dir=None, root=None):
+        entry = {"fingerprint": fp(n), "answer": {"content": f"answer {answer[0]}"}, "normalizer_version": version}
+        if root is not None:
+            # (settings hash, first message hash), as replay_proxy.py saves them.
+            entry.update(diag_settings_hash=root[0], message_hashes=[root[1], "e" * 16])
+        self.cache_file(f"alts/{fp(n)}/{answer}.json", json.dumps(entry), pod_dir)
 
     def test_each_reps_answer_goes_up_whether_its_run_passed_or_failed(self):
         # Two reps answered one request differently: rep 1 (failed) and rep 2
@@ -530,6 +532,53 @@ class PublishTest(unittest.TestCase):
         self.write_logs()
         self.publisher.publish(final=True)
         self.assertEqual(self._records()[-1]["produced_counts"], {VERSION: {fp(1): {a: 1}}})
+
+    def test_a_record_sums_its_counts_by_conversation_root(self):
+        # Keys 1 and 2 start from one root (the same system prompt and tools),
+        # key 3 from another; key 4's entry has no hashes and counts for no root.
+        a, b = "a" * 64, "b" * 64
+        front_root, worker_root = ("1" * 64, "2" * 16), ("3" * 64, "4" * 16)
+        self.world.run("case-a", 1, "pass", ["t_11111111"])
+        self.world.run("case-a", 2, "fail", ["t_22222222"])
+        self.world.request(worker("t_11111111"), fp(1), recorded=True, answer=a)
+        self.world.request(worker("t_22222222"), fp(1), recorded=True, answer=b)
+        self.world.request(worker("t_11111111"), fp(2), recorded=True, answer=a)
+        self.world.request(worker("t_11111111"), fp(3), recorded=True, answer=a)
+        self.world.request(worker("t_22222222"), fp(3), answer=a)
+        self.world.request(worker("t_11111111"), fp(4), recorded=True, answer=a)
+        self.alternate(1, a, root=front_root)
+        self.alternate(1, b, root=front_root)
+        self.alternate(2, a, root=front_root)
+        self.alternate(3, a, root=worker_root)
+        self.alternate(4, a)
+        self.write_logs()
+        self.publisher.publish(final=True)
+        self.assertEqual(self._records()[-1]["root_counts"],
+                         {VERSION: {"1" * 64 + "-" + "2" * 16: 3, "3" * 64 + "-" + "4" * 16: 2}})
+
+    def test_a_later_call_counts_a_root_again_for_an_answer_already_up(self):
+        a = "a" * 64
+        root = ("1" * 64, "2" * 16)
+        self.world.run("case-a", 1, "pass", ["t_11111111"])  # rep 2 still running
+        self.world.request(worker("t_11111111"), fp(1), recorded=True, answer=a)
+        self.world.request(worker("t_22222222"), fp(1), answer=a)
+        self.alternate(1, a, root=root)
+        self.write_logs()
+        self.publisher.publish(final=False)
+        self.assertEqual(self._records()[-1]["root_counts"], {VERSION: {"1" * 64 + "-" + "2" * 16: 1}})
+        self.world.run("case-a", 2, "pass", ["t_22222222"])
+        self.publisher.publish(final=True)
+        self.assertEqual(self._records()[-1]["root_counts"], {VERSION: {"1" * 64 + "-" + "2" * 16: 2}},
+                         "the newest record holds the fullest count, as produced_counts does")
+
+    def test_an_entry_root_needs_both_hashes_in_their_shape(self):
+        good = {"diag_settings_hash": "1" * 64, "message_hashes": ["2" * 16, "3" * 16]}
+        self.assertEqual(P.entry_root(good), "1" * 64 + "-" + "2" * 16)
+        for broken in ({}, {"diag_settings_hash": "1" * 64}, {"message_hashes": ["2" * 16]},
+                       dict(good, message_hashes=[]), dict(good, diag_settings_hash="not hex"),
+                       dict(good, message_hashes=[None])):
+            with self.subTest(entry=broken):
+                self.assertEqual(P.entry_root(broken), "")
 
     def test_the_first_night_to_record_a_key_keeps_it(self):
         earlier = self.bucket.path(f"gs://{BUCKET}/replay-cache/{VERSION}/answers/{fp(1)}.json")
