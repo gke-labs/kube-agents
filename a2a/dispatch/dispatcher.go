@@ -1531,10 +1531,13 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 // trigger. A child qualifies as a top-level task does: the profile's opt-in
 // is what grants it, and the credential is the task's own. A child below an
 // unattended trigger's run (unattendedChain) doesn't: it runs at read, but
-// for a schedule with nobody watching, and a schedule reaches the repository
-// reads only through the broker's schedule table (REPORT_VCS_READ_SCHEDULES),
-// on the report credential of the run it lists. Otherwise any scheduled run
-// could reach them by delegating to a profile that lists unattended. It is
+// for a built-in schedule with nobody watching, and a built-in schedule
+// reaches the repository reads only through the broker's schedule table
+// (REPORT_VCS_READ_SCHEDULES), on the report credential of the run it lists.
+// Otherwise any built-in schedule's run could reach them by delegating to a
+// profile that lists unattended. A user schedule's own run carries no
+// trigger and runs at its creator's tier, so at read it qualifies as its
+// creator's own turn would. It is
 // checked before claimsOnlyTurn, which an opted-in profile's interactive turn
 // would otherwise take.
 func repoReadTask(h *holding) bool {
