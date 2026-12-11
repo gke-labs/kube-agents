@@ -1406,11 +1406,11 @@ resolve_replay_presubmit_cases() {
       echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is not a case id (one per line: a task's directory under bench/tasks/)." >&2
       return 1
     fi
-    if ! printf '%s\n' "${roster}" | grep -qxF -- "${REPLAY_PRESUBMIT_ROSTER_ENTRY_PREFIX}${entry}${REPLAY_PRESUBMIT_ROSTER_ENTRY_SUFFIX}"; then
+    if ! grep -qxF -- "${REPLAY_PRESUBMIT_ROSTER_ENTRY_PREFIX}${entry}${REPLAY_PRESUBMIT_ROSTER_ENTRY_SUFFIX}" <<<"${roster}"; then
       echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is not in ${REPLAY_PRESUBMIT_ROSTER_FILE}; only a case the presubmit runs is replayed." >&2
       return 1
     fi
-    if [ "${#cases[@]}" -gt 0 ] && printf '%s\n' "${cases[@]}" | grep -qxF -- "${entry}"; then
+    if [ "${#cases[@]}" -gt 0 ] && grep -qxF -- "${entry}" <<<"$(printf '%s\n' "${cases[@]}")"; then
       echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is listed twice; a case is listed once." >&2
       return 1
     fi
