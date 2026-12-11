@@ -77,7 +77,7 @@ func validateShellSandboxResourcesAt(agent *agentv1alpha1.PlatformAgent, tier si
 	if spec == nil || spec.Resources == nil {
 		return nil, nil
 	}
-	return validateContainerResources(*spec.Resources, resolveShellSandboxResources(agent, tier),
+	return validateContainerResources(*spec.Resources, resolveShellSandboxResourcesFor(agent, true, tier),
 		path, acceptedContainerResourceNames, shellSandboxMessages, nil)
 }
 

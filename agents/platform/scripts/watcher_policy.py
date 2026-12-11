@@ -306,12 +306,17 @@ CLUSTER_FIELDS = frozenset(
     {"name", "location", "status", "endpoint", "controlPlaneEndpointsConfig", "autopilot", "currentNodeCount"}
 )
 CLUSTER_MASTER_AUTH_FIELDS = frozenset({"clusterCaCertificate"})
+CLUSTER_NODE_POOL_FIELDS = frozenset({"name"})
 # Google API partial-response `fields` selectors matching `project_cluster` and
 # `watcher_cluster_address`, so high node-pool clusters stay far under the
-# broker's 8 MiB response cap and `masterAuth.clientKey` is never sent over the
-# wire.
+# broker's 8 MiB response cap (only `nodePools/name` is requested for
+# fleet-shape counting) and `masterAuth.clientKey` is never sent over the wire.
 GKE_CLUSTER_UPSTREAM_FIELDS = ",".join(
-    (*sorted(CLUSTER_FIELDS), *(f"masterAuth/{f}" for f in sorted(CLUSTER_MASTER_AUTH_FIELDS)))
+    (
+        *sorted(CLUSTER_FIELDS),
+        *(f"masterAuth/{f}" for f in sorted(CLUSTER_MASTER_AUTH_FIELDS)),
+        *(f"nodePools/{f}" for f in sorted(CLUSTER_NODE_POOL_FIELDS)),
+    )
 )
 WATCHER_ENDPOINT_UPSTREAM_FIELDS = (
     "endpoint,controlPlaneEndpointsConfig,masterAuth/clusterCaCertificate"
@@ -369,6 +374,13 @@ def project_cluster(body: bytes) -> bytes | None:
     master_auth = cluster.get("masterAuth")
     if isinstance(master_auth, dict):
         kept["masterAuth"] = {k: v for k, v in master_auth.items() if k in CLUSTER_MASTER_AUTH_FIELDS}
+    node_pools = cluster.get("nodePools")
+    if isinstance(node_pools, list):
+        kept["nodePools"] = [
+            {k: v for k, v in pool.items() if k in CLUSTER_NODE_POOL_FIELDS}
+            for pool in node_pools
+            if isinstance(pool, dict)
+        ]
     return json.dumps(kept, separators=(",", ":")).encode()
 
 
