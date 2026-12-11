@@ -280,3 +280,112 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		t.Errorf("a binding that allows a missing param reads as in place (%v)", err)
 	}
 }
+
+// TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten is the upgrade that
+// skips the release writing the list (N straight to N+2): the next release's
+// policy and binding are in place, and the namespace has a PlatformAgent but
+// no ScheduleRunners yet, as an N operator leaves it. Every schedule write is
+// refused, the operator's own included, until the operator writes the list;
+// then they're admitted. This is the window the step's fragment describes.
+func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const ns, operatorSA, writerSA = agentScheduleBuiltinPolicyNamespace, "kubeagents-controller", "schedule-writer"
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	for _, sa := range []string{operatorSA, writerSA} {
+		mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: ns}})
+	}
+	mustCreate(ctx, t, admin, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{agentv1alpha1.GroupVersion.Group}, Resources: []string{"agentschedules"},
+			Verbs: []string{"get", "create", "update", "patch"},
+		}},
+	})
+	mustCreate(ctx, t, admin, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "schedules"},
+		Subjects: []rbacv1.Subject{
+			{Kind: "ServiceAccount", Name: operatorSA, Namespace: ns},
+			{Kind: "ServiceAccount", Name: writerSA, Namespace: ns},
+		},
+	})
+	mustCreate(ctx, t, admin, &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: ns},
+		Spec: agentv1alpha1.PlatformAgentSpec{Harness: &agentv1alpha1.HarnessSpec{
+			ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
+		}},
+	})
+	// The N+2 chart's policy, with no list in the namespace.
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyRunnersFile)
+
+	operator := impersonatedClientWith(t, cfg, scheme, ns, operatorSA)
+	writer := impersonatedClientWith(t, cfg, scheme, ns, writerSA)
+	schedule := func(name string, ann map[string]string) *agentv1alpha1.AgentSchedule {
+		return &agentv1alpha1.AgentSchedule{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Annotations: ann,
+				Labels: map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}},
+			Spec: agentv1alpha1.AgentScheduleSpec{
+				Schedule: "0 * * * *", ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Prompt: "Run the audit.",
+			},
+		}
+	}
+	stamped := func() map[string]string {
+		ann := creator("slack", testCreatorSubject)
+		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+		return ann
+	}
+	const noParams = "no params found"
+
+	// Wait for the policy, then: the operator's stamped schedule and a
+	// writer's creatorless one are both refused for want of the list.
+	deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	var opErr error
+	for {
+		opErr = operator.Create(ctx, schedule("op-stamped", stamped()))
+		if opErr != nil && strings.Contains(opErr.Error(), noParams) {
+			break
+		}
+		if opErr == nil {
+			_ = admin.Delete(ctx, schedule("op-stamped", nil))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("with no list, the operator's schedule was not refused within %s (last: %v)", agentScheduleBuiltinPolicyActivation, opErr)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if err := writer.Create(ctx, schedule("w-none", nil)); err == nil || !strings.Contains(err.Error(), noParams) {
+		t.Fatalf("with no list, a writer's creatorless schedule: %v, want the missing-param refusal", err)
+	}
+	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
+	if uid, _, err := creatorPolicyInPlace(ctx, true, admin, self, ns); err != nil || uid != "" {
+		t.Fatalf("with no list, the policy reads as in place (%v)", err)
+	}
+
+	// The N+2 operator rolls and writes the list first: admitted.
+	r := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	for {
+		opErr = operator.Create(ctx, schedule("op-stamped", stamped()))
+		if opErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after the list was written, the operator's schedule is still refused: %v", opErr)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if err := writer.Create(ctx, schedule("w-none", nil)); err != nil {
+		t.Errorf("after the list was written, a writer's creatorless schedule: %v", err)
+	}
+	if uid, why, err := creatorPolicyInPlace(ctx, true, admin, self, ns); err != nil || uid == "" {
+		t.Errorf("after the list was written, the policy reads as not in place: %s %v", why, err)
+	}
+}
