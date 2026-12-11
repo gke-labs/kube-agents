@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // Operator container names (#9120).
@@ -65,6 +66,7 @@ const (
 // operatorContainerNames is every container the operator renders into the
 // agent Pod under a fixed name, init containers and containers both.
 var operatorContainerNames = []string{
+	profilepod.StagerName,
 	sandboxCredentialCleanupContainerName,
 	shellSandboxClientKeyContainerName,
 	agentAPIAuthContainerName,
@@ -309,12 +311,45 @@ func setContainersDroppedCondition(agent *agentv1alpha1.PlatformAgent, msg strin
 // so a CR init container under the same name is not reported on the plugin.
 // The image is not compared: an admission policy may rewrite it (a mirror, a
 // digest pin), and the operator's container is still the plugin's.
+//
+// Both staging commands count: the stager's copier (profilepod.StagerBinary
+// in plugin mode, #9327) and the shell script, which an operator without the
+// stager's image renders and which a pod an older operator rendered still
+// runs until it rolls.
 func isOperatorStagingContainer(c corev1.Container, plugin *agentv1alpha1.AgentPlugin) bool {
-	if c.Name != buildPluginStagingContainerName(plugin.Name) || len(c.Command) != 3 || c.Command[0] != "/bin/sh" || c.Command[1] != "-c" {
+	if c.Name != buildPluginStagingContainerName(plugin.Name) || len(c.Command) != 3 {
+		return false
+	}
+	shell := c.Command[0] == "/bin/sh" && c.Command[1] == "-c"
+	copier := c.Command[0] == profilepod.StagerBinary && c.Command[1] == pluginStagerMode
+	if !shell && !copier {
 		return false
 	}
 	for _, m := range c.VolumeMounts {
-		if m.Name == buildPluginVolumeName(plugin.Name) && strings.HasPrefix(c.Command[2], "mkdir -p "+m.MountPath+" && ") {
+		if m.Name != buildPluginVolumeName(plugin.Name) {
+			continue
+		}
+		if shell && strings.HasPrefix(c.Command[2], "mkdir -p "+m.MountPath+" && ") {
+			return true
+		}
+		if copier && c.Command[2] == m.MountPath {
+			return true
+		}
+	}
+	return false
+}
+
+// isOperatorStagerContainer reports whether a pod's init container is the
+// stager the operator renders ahead of the plugin staging containers: its
+// name, its install command, and a mount of its volume. A CR init container
+// under the name is dropped from the render (operatorContainerNames), so a
+// pod the operator rendered has only its own.
+func isOperatorStagerContainer(c corev1.Container) bool {
+	if c.Name != profilepod.StagerName || len(c.Command) != 3 || c.Command[1] != "install" || c.Command[2] != profilepod.StagerBinary {
+		return false
+	}
+	for _, m := range c.VolumeMounts {
+		if m.Name == profilepod.StagerName && m.MountPath == profilepod.StagerMountPath {
 			return true
 		}
 	}

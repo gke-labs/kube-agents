@@ -65,6 +65,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // PlatformAgentControllerName is the name this controller records Events
@@ -3502,7 +3503,7 @@ func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *
 	}
 	r.updatePluginStatuses(ctx, agent, agentPlugins, imageVolumeSupported)
 
-	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
+	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, stagerImage: stagerImageRef(), otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
 		inferenceKeys: inferenceKeyCallersFrom(ctx)}
 	held, err := r.heldGitHubOrg(ctx, agent)
 	if err != nil {
@@ -8446,10 +8447,26 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 		// in this pod. A CR init container under a staging name is not the
 		// plugin's, and its failure is not the plugin's either (#9120).
 		staging := map[string]bool{}
+		stager := ""
 		for _, c := range pod.Spec.InitContainers {
+			if isOperatorStagerContainer(c) {
+				stager = c.Image
+			}
 			for _, plugin := range plugins {
 				if isOperatorStagingContainer(c, plugin) {
 					staging[c.Name] = true
+				}
+			}
+		}
+		// The stager runs ahead of every staging container, so while it fails
+		// none of them starts and each plugin staged here waits on it: each is
+		// reported with the stager's failure, not left looking healthy (#9327).
+		if stager != "" {
+			if f, failed := stagerFailure(pod.Status.InitContainerStatuses, stager); failed {
+				for _, plugin := range plugins {
+					if staging[buildPluginStagingContainerName(plugin.Name)] {
+						failures[plugin.Name] = f
+					}
 				}
 			}
 		}
@@ -8505,6 +8522,45 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 		}
 	}
 	return failures, nil
+}
+
+// stagerFailure is the plugins' failure when the stager's init container
+// status shows it cannot run: its image (the operator's own) not pulled, or
+// the install exiting non-zero. A stager still being created or started is
+// not a failure.
+func stagerFailure(statuses []corev1.ContainerStatus, image string) (pluginFailure, bool) {
+	for _, cs := range statuses {
+		if cs.Name != profilepod.StagerName {
+			continue
+		}
+		prefix := fmt.Sprintf("the staging copier init container %s (operator image %s) did not run, so no plugin was staged", profilepod.StagerName, image)
+		if w := cs.State.Waiting; w != nil {
+			if w.Reason == "ImagePullBackOff" || w.Reason == "ErrImagePull" {
+				return pluginFailure{reason: pluginFailureReasonImagePull, message: fmt.Sprintf("%s: %s", prefix, w.Message)}, true
+			}
+			if w.Reason == reasonContainerCreating || w.Reason == reasonPodInitializing {
+				return pluginFailure{}, false
+			}
+			msg := w.Reason
+			if t := cs.LastTerminationState.Terminated; t != nil && t.ExitCode != 0 {
+				msg = fmt.Sprintf("exited with code %d", t.ExitCode)
+				if t.Message != "" {
+					msg += fmt.Sprintf(" (%s)", t.Message)
+				}
+			} else if w.Message != "" {
+				msg = fmt.Sprintf("%s: %s", w.Reason, w.Message)
+			}
+			return pluginFailure{reason: pluginFailureReasonStaging, message: fmt.Sprintf("%s: %s", prefix, msg)}, true
+		}
+		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+			msg := fmt.Sprintf("exited with code %d", t.ExitCode)
+			if t.Message != "" {
+				msg += fmt.Sprintf(" (%s)", t.Message)
+			}
+			return pluginFailure{reason: pluginFailureReasonStaging, message: fmt.Sprintf("%s: %s", prefix, msg)}, true
+		}
+	}
+	return pluginFailure{}, false
 }
 
 func isPluginStagingContainer(name string) bool {

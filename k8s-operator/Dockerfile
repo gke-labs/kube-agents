@@ -51,6 +51,11 @@ RUN if [ -n "$PREBUILT_BINARY" ] && [ -f "${TARGETPLATFORM}/${PREBUILT_BINARY}" 
     else \
       CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -a -ldflags "-s -w -X github.com/gke-labs/kube-agents/k8s-operator/internal/controller.DefaultPlatformAgentVersion=${VERSION}" -o manager cmd/main.go; \
     fi
+# The staging copier (cmd/stage, #9327): static, standard library only. The
+# operator's staging init containers run it from this image so the images they
+# stage need no shell. Built from source in both paths: it is not a release
+# artifact of its own.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags "-s -w" -o stage ./cmd/stage
 # The build fails on a dependency whose license is not allowed; then the license
 # and NOTICE of each Go module in the manager, Go's own, and this repository's LICENSE (k8s-operator/LICENSE, a copy of the root one that
 # tests/test_license_notices.py holds identical), as hack/licenses/notices.sh
@@ -79,6 +84,7 @@ FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}
 WORKDIR /
 
 COPY --from=builder /workspace/manager .
+COPY --from=builder /workspace/stage /stage
 COPY --from=builder /out/licenses/ /usr/share/licenses/kube-agents/
 
 USER 65532:65532

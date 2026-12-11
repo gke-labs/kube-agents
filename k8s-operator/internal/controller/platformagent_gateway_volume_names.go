@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // The gateway pod's operator volume names that agentv1alpha1.ReservedVolumeNames
@@ -67,6 +68,10 @@ var (
 		tmpScratchVolumeName,
 		credentialProxyTmpVolumeName,
 		eventWatcherAlertExcludeVolume,
+		// The stager's copier (#9327), rendered only while plugins are staged
+		// and the operator knows its own image digest; reserved always, as
+		// the name is the operator's either way.
+		profilepod.StagerName,
 	}
 	gatewaySingleContainerVolumeNames = []string{
 		kubeAPITokenVolumeName,

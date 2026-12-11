@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // manifestsLog is for logging in the manifests builder functions.
@@ -1896,42 +1897,63 @@ func pluginMountPath(homeDir string, plugin *agentv1alpha1.AgentPlugin) string {
 // into an emptyDir volume on clusters where ImageVolumeSource is unsupported or restricted:
 // - GKE Autopilot clusters always use staging (Warden admission controller blocks ImageVolumeSource).
 // - GKE Standard < 1.35 clusters use staging as a version fallback since native ImageVolumeSource requires K8s 1.35+.
-// Custom plugin images deployed on these clusters must contain a minimal shell (/bin/sh, e.g. busybox or alpine)
-// to execute the extraction script, otherwise the init container will crash-loop the main agent pod.
-func buildPluginStagingInitContainer(homeDir string, plugin *agentv1alpha1.AgentPlugin) corev1.Container {
+//
+// With useStager the container runs the stager's copier in plugin mode (stagecopy.Plugin), which copies
+// what the script does, so the image needs no shell. Without it (the operator could not read its own image
+// digest) it runs the script, and a plugin image must contain a minimal shell (/bin/sh, e.g. busybox or
+// alpine), otherwise the init container will crash-loop the main agent pod.
+func buildPluginStagingInitContainer(homeDir string, plugin *agentv1alpha1.AgentPlugin, useStager bool) corev1.Container {
 	mountPath := pluginMountPath(homeDir, plugin)
 	pullPolicy := corev1.PullIfNotPresent
 	if plugin.Spec.ImagePullPolicy != nil {
 		pullPolicy = *plugin.Spec.ImagePullPolicy
 	}
-	stageScript := fmt.Sprintf("mkdir -p %s && (if [ -d /files ]; then cp -a /files/. %s/; else for item in /*; do case \"$item\" in /bin|/boot|/dev|/etc|/home|/lib*|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var) ;; *) cp -a \"$item\" %s/ ;; esac; done; fi) && [ -n \"$(ls -A %s)\" ]",
-		mountPath, mountPath, mountPath, mountPath)
+	command := []string{"/bin/sh", "-c", pluginStageScript(mountPath)}
+	mounts := []corev1.VolumeMount{
+		{
+			Name:      buildPluginVolumeName(plugin.Name),
+			MountPath: mountPath,
+		},
+	}
+	if useStager {
+		command = []string{profilepod.StagerBinary, pluginStagerMode, mountPath}
+		mounts = append(mounts, profilepod.StagerMount())
+	}
 
 	return corev1.Container{
 		Name:            buildPluginStagingContainerName(plugin.Name),
 		Image:           plugin.Spec.Image,
 		ImagePullPolicy: pullPolicy,
 		SecurityContext: hardenedSecurityContext(),
-		Command: []string{
-			"/bin/sh",
-			"-c",
-			stageScript,
+		Command:         command,
+		Resources:       pluginStagingResources(),
+		VolumeMounts:    mounts,
+	}
+}
+
+// pluginStagerMode is the copier's AgentPlugin mode (cmd/stage).
+const pluginStagerMode = "plugin"
+
+// pluginStagingResources are a plugin staging container's requests and
+// limits, the stager's in the gateway pod too.
+func pluginStagingResources() corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceEphemeralStorage: resource.MustParse(pluginStagingEphemeralRequest),
 		},
-		Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{
-				corev1.ResourceEphemeralStorage: resource.MustParse(pluginStagingEphemeralRequest),
-			},
-			Limits: corev1.ResourceList{
-				corev1.ResourceEphemeralStorage: resource.MustParse(pluginStagingEphemeralRequest),
-			},
-		},
-		VolumeMounts: []corev1.VolumeMount{
-			{
-				Name:      buildPluginVolumeName(plugin.Name),
-				MountPath: mountPath,
-			},
+		Limits: corev1.ResourceList{
+			corev1.ResourceEphemeralStorage: resource.MustParse(pluginStagingEphemeralRequest),
 		},
 	}
+}
+
+// pluginStageScript is the shell staging script: the image's /files when it
+// has one, otherwise each top-level entry outside the system directories,
+// copied into mountPath, failing when that leaves it empty. The stager's
+// plugin mode does the same without a shell (stagecopy.Plugin).
+func pluginStageScript(mountPath string) string {
+	return fmt.Sprintf("mkdir -p %s && (if [ -d /files ]; then cp -a /files/. %s/; else for item in /*; do case \"$item\" in /bin|/boot|/dev|/etc|/home|/lib*|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var) ;; *) cp -a \"$item\" %s/ ;; esac; done; fi) && [ -n \"$(ls -A %s)\" ]",
+		mountPath, mountPath, mountPath, mountPath)
 }
 
 // partitionPluginsByProfile splits plugins into those belonging to the default profile
@@ -2916,6 +2938,10 @@ func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent, pv pluginVolu
 type renderOptions struct {
 	// imageVolumeSupported reports whether the cluster can mount plugin image volumes.
 	imageVolumeSupported bool
+	// stagerImage is the operator's own image by digest, which the stager
+	// installs the staging copier from (stagerImageRef). Empty: staging runs
+	// the shell script, as before the stager.
+	stagerImage string
 	// otlpEndpoint is the resolved OpenTelemetry collector base URL. Empty means the GKE
 	// managed collector, so the zero value is the historical behaviour.
 	otlpEndpoint string
@@ -3259,9 +3285,16 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// When ImageVolumeSource is unavailable (GKE Autopilot where Warden blocks image volumes,
 	// or GKE Standard < 1.35 clusters without native image volume support), stage plugin files
 	// via an init container copying into an emptyDir volume.
-	if !opts.imageVolumeSupported {
+	// With the stager's image known, the stager installs the static copier
+	// first and each staging container runs it, so a plugin image needs no
+	// shell (#9327); otherwise each runs the shell script.
+	if !opts.imageVolumeSupported && len(agentPlugins) > 0 {
+		stager := opts.stagerImage
+		if stager != "" {
+			initContainers = append(initContainers, profilepod.StagerInitContainer(stager, hardenedSecurityContext(), pluginStagingResources(), emptyDirLogsAllowance))
+		}
 		for _, plugin := range agentPlugins {
-			initContainers = append(initContainers, buildPluginStagingInitContainer(homeDir, plugin))
+			initContainers = append(initContainers, buildPluginStagingInitContainer(homeDir, plugin, stager != ""))
 		}
 	}
 
@@ -4009,6 +4042,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 				},
 			})
 		}
+	}
+	if !opts.imageVolumeSupported && len(agentPlugins) > 0 && opts.stagerImage != "" {
+		volumes = append(volumes, profilepod.StagerVolume())
 	}
 	volumes = append(volumes, buildCustomStorageVolumes(agent, attachedPluginVols)...)
 	// The credential runtime's volumes go with it into its own Pod. The

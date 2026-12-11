@@ -8019,7 +8019,7 @@ func TestBuildPluginStagingInitContainer_AssertsNonEmptyAndFailsOnErrors(t *test
 			Image: "busybox:musl",
 		},
 	}
-	c := buildPluginStagingInitContainer("/home/agent", plugin)
+	c := buildPluginStagingInitContainer("/home/agent", plugin, false)
 	if len(c.Command) != 3 || c.Command[0] != "/bin/sh" || c.Command[1] != "-c" {
 		t.Fatalf("unexpected command: %v", c.Command)
 	}

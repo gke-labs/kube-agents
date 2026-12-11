@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // operatorStagingPodSpec is a pod spec carrying the staging init container
@@ -22,7 +23,7 @@ import (
 func operatorStagingPodSpec(plugins ...*agentv1alpha1.AgentPlugin) corev1.PodSpec {
 	var spec corev1.PodSpec
 	for _, p := range plugins {
-		spec.InitContainers = append(spec.InitContainers, buildPluginStagingInitContainer("/opt/data", p))
+		spec.InitContainers = append(spec.InitContainers, buildPluginStagingInitContainer("/opt/data", p, false))
 	}
 	return spec
 }
@@ -57,12 +58,23 @@ func assertNoDuplicateContainerName(t *testing.T, spec corev1.PodSpec) {
 // operatorContainerNames or an attached plugin's staging container, in every
 // chat shape, with and without image volumes; and every listed name is
 // rendered in each, so the list neither misses nor keeps a stale name.
+//
+// The stager is the one conditional name here: rendered only when plugins
+// are staged and the operator knows its own image digest, so it is checked
+// in the staged render with the stager and must be absent from the others.
 func TestEveryOperatorContainerNameIsListed(t *testing.T) {
 	for shape, tc := range scheduleDestinationsAgents() {
-		for _, iv := range []bool{true, false} {
+		for _, c := range []struct {
+			iv     bool
+			stager string
+		}{{true, ""}, {false, ""}, {false, testStagerImage}} {
+			iv := c.iv
 			plugin := pluginVolumeTestPlugin("x", tc.agent.Name)
-			spec := buildPodTemplateSpec(tc.agent, "h", "h", "h", "h", []*agentv1alpha1.AgentPlugin{plugin}, renderOptions{imageVolumeSupported: iv}).Spec
+			spec := buildPodTemplateSpec(tc.agent, "h", "h", "h", "h", []*agentv1alpha1.AgentPlugin{plugin}, renderOptions{imageVolumeSupported: iv, stagerImage: c.stager}).Spec
 			rendered := podContainerNames(spec)
+			if got, want := slices.Contains(rendered, profilepod.StagerName), c.stager != ""; got != want {
+				t.Errorf("%s (image volumes %v, stager %q): the stager is rendered = %v, want %v", shape, iv, c.stager, got, want)
+			}
 			for _, n := range rendered {
 				if slices.Contains(operatorContainerNames, n) {
 					continue
@@ -73,6 +85,9 @@ func TestEveryOperatorContainerNameIsListed(t *testing.T) {
 				t.Errorf("%s (image volumes %v): the operator renders container %q, and operatorContainerNames does not list it", shape, iv, n)
 			}
 			for _, n := range operatorContainerNames {
+				if n == profilepod.StagerName {
+					continue
+				}
 				if !slices.Contains(rendered, n) {
 					t.Errorf("%s (image volumes %v): operatorContainerNames lists %q, and the pod has no such container", shape, iv, n)
 				}
@@ -367,7 +382,7 @@ func TestAPluginFailureIsReadOnlyFromItsOwnStagingContainer(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: agent.Namespace},
 		Spec:       agentv1alpha1.AgentPluginSpec{Image: "example.com/demo:v1"},
 	}
-	pinned := buildPluginStagingInitContainer("/opt/data", plugin)
+	pinned := buildPluginStagingInitContainer("/opt/data", plugin, false)
 	pinned.Image = "mirror.example.com/demo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	failing := []corev1.ContainerStatus{{
 		Name:  buildPluginStagingContainerName(plugin.Name),
@@ -377,7 +392,7 @@ func TestAPluginFailureIsReadOnlyFromItsOwnStagingContainer(t *testing.T) {
 		container corev1.Container
 		want      bool
 	}{
-		"operator's":                          {buildPluginStagingInitContainer("/opt/data", plugin), true},
+		"operator's":                          {buildPluginStagingInitContainer("/opt/data", plugin, false), true},
 		"CR's":                                {corev1.Container{Name: buildPluginStagingContainerName(plugin.Name), Image: "cr/other"}, false},
 		"CR's, plugin image, no plugin mount": {corev1.Container{Name: buildPluginStagingContainerName(plugin.Name), Image: plugin.Spec.Image}, false},
 		"CR's, plugin image and mount, own command": {corev1.Container{
