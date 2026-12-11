@@ -764,6 +764,7 @@ class ArrayHygieneTest(unittest.TestCase):
             "fleet-audit-manifest-fix-names-stalled-config-connector",
             "fleet-audit-remediation-right-and-not-stale",
             "fleet-audit-wrong-kept-remediation-gives-way",
+            "security-unbound-sa-broad-group-set-aside",
         ):
             with self.subTest(audit=audit):
                 result = run_bash(f"{hint_fn}\nunit_cost_hint {audit}")
