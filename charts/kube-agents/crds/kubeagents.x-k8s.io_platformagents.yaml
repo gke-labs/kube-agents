@@ -11391,8 +11391,8 @@ spec:
                         Repositories declares the repositories this agent works with, each on
                         one of Forges, and what the agent does with it. The operator seeds them
                         into the gitops-state ConfigMap: the GitOps repository and the managed
-                        ones into managed_repos, in that order, and the context ones into
-                        context_repos. Seeding only adds; an entry removed here stays in the
+                        ones into managed_repos, in that order, the context ones into
+                        context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
                         ConfigMap until an administrator removes it there too.
                       items:
                         description: |-
@@ -11405,7 +11405,7 @@ spec:
                               target. The credential broker enforces it: it refuses a proposal onto
                               any other branch, and a clone that names no branch checks it out. Empty
                               means the repository's own default branch. It may be set on a "gitops"
-                              or a "managed" repository, not on a "context" one, which is never
+                              or a "managed" repository, not on a "context" or "project" one, which is never
                               written and whose branch pin is the ref in the gitops-state ConfigMap.
                               The deprecated GitHub alias has no place for it: pinning the GitOps
                               repository's base takes Forges and Repositories.
@@ -11477,11 +11477,13 @@ spec:
                             description: |-
                               Role is what the agent does with the repository: "gitops" for the
                               repository its GitOps work lands in, "managed" for a further repository
-                              it writes to, "context" for one it only reads.
+                              it writes to, "context" for one it only reads, "project" for one holding
+                              a project's planner records, which only the planner profile reads.
                             enum:
                               - gitops
                               - managed
                               - context
+                              - project
                             type: string
                         required:
                           - forge
@@ -11490,12 +11492,12 @@ spec:
                         type: object
                         x-kubernetes-validations:
                           - message:
-                              "baseBranch may not be set on a context repository:
-                              it is never written, and its branch pin is the ref in the
-                              gitops-state ConfigMap"
+                              "baseBranch may not be set on a context or project
+                              repository: it is never written, and its branch pin is the
+                              ref in the gitops-state ConfigMap"
                             rule:
                               "!has(self.baseBranch) || size(self.baseBranch) == 0
-                              || self.role != 'context'"
+                              || (self.role != 'context' && self.role != 'project')"
                       maxItems: 64
                       type: array
                       x-kubernetes-list-type: atomic
@@ -11998,6 +12000,19 @@ spec:
                       required:
                         - endpoint
                       type: object
+                  type: object
+                projectPlanner:
+                  description: |-
+                    ProjectPlanner names the AgentProfile that reads the install's project
+                    repositories (role project).
+                  properties:
+                    profile:
+                      description:
+                        Profile is the AgentProfile's name. Empty means no
+                        planner.
+                      maxLength: 63
+                      pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
                   type: object
                 proxy:
                   description:
@@ -13088,7 +13103,7 @@ spec:
                               carries it), their user id on Slack or Discord.
                             maxLength: 128
                             minLength: 1
-                            pattern: ^[^,=\s]+$
+                            pattern: ^[^,=\s\v\x85\p{Z}]+$
                             type: string
                         required:
                           - backend

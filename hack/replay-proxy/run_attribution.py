@@ -251,13 +251,15 @@ def read_json(path: str) -> Optional[Any]:
 @dataclass(frozen=True)
 class Run:
     """One graded repetition: its case, index, bench-gate outcome, the cards its record says it worked,
-    and its eval run tag (empty when its eval_run.json is missing or does not name this case and rep)."""
+    its eval run tag (empty when its eval_run.json is missing or does not name this case and rep),
+    and its run directory (empty unless bench-gate named an absolute one)."""
 
     case: str
     rep: int
     outcome: str
     ids: frozenset = frozenset()
     tag: str = ""
+    run_dir: str = ""
 
     @property
     def key(self) -> str:
@@ -296,10 +298,13 @@ def load_runs(verdicts_dir: str, results_cache: Optional[Dict[Tuple[str, int, in
             ids: Set[str] = set()
             tag = ""
             run_dir = rep.get(REP_RUN_DIR_FIELD)
-            if isinstance(run_dir, str) and os.path.isabs(run_dir):
+            if not (isinstance(run_dir, str) and os.path.isabs(run_dir)):
+                run_dir = ""
+            if run_dir:
                 ids = _results_cards(os.path.join(run_dir, RESULTS_FILE), results_cache)
                 tag = run_tag(read_json(os.path.join(run_dir, EVAL_RUN_FILE)), case_id, rep[REP_INDEX_FIELD])
-            runs.append(Run(case_id, rep[REP_INDEX_FIELD], str(rep.get(REP_OUTCOME_FIELD) or ""), frozenset(ids), tag))
+            runs.append(Run(case_id, rep[REP_INDEX_FIELD], str(rep.get(REP_OUTCOME_FIELD) or ""), frozenset(ids), tag,
+                            run_dir))
     return runs
 
 

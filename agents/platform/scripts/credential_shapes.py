@@ -407,6 +407,10 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 #   on into the run. So a head shorter than its shape's minimum length still
 #   goes, a token already whole on its line keeps the next line, and a prefix
 #   with a word after it ("ya29." then "Thanks") is not a token.
+# A token wrapped more than once goes on past its rest (`_wrapped_chain_end`):
+# while the last run ends in a joiner and is alone on its line, the next line's
+# run is more of the token when it is a rest by the same rule. There is no cap
+# on the number of lines.
 # A token that ends in a letter or digit before the break isn't read as
 # wrapped, since a whole token may end there. The shapes whose alphabet holds
 # no joiner (GitHub's classic tokens, the bare sk- key, an AWS key id) can't
@@ -473,6 +477,37 @@ def _wrapped_rest_ends_its_line(text: str, at: int) -> bool:
     return i == end or text[i] not in ":="
 
 
+def _wrapped_chain_end(text: str, end: int) -> int:
+    """Where a wrapped token whose rest ends at `end` ends, past any further lines it was wrapped across.
+
+    While the run before `end` ends in a joiner and only blanks follow it to
+    its line's end, the next line's run is taken too if it is a rest by the
+    same rule (`WRAPPED_TOKEN_REST`, `_wrapped_rest_ends_its_line`). No cap:
+    each line taken is consumed, so the work is linear in what is taken.
+
+    What this may swallow: after a wrapped token, a line that is one word
+    ending in a joiner ("pre-", "v1.") is read as more of it, and so is the
+    line after by the same rule, up to the first line that is not one run
+    alone or doesn't end in a joiner; that line, if it is a lone run (a word,
+    a bare key whose separator is on the next line), goes as the token's last
+    part. A false positive redacts text rather than leaking a credential.
+    A value folded at a fixed width (base64 at 64 or 76 characters) breaks
+    wherever the width falls, usually not after a joiner, so it isn't joined.
+    Whether it is a token is decided by the head and its first rest alone
+    (`_wrapped_token_span`), so a token wrapped so narrowly that those two
+    fall short of its shape isn't taken.
+    """
+    while text[end - 1] in WRAPPED_TOKEN_JOINERS:
+        at = end
+        while at < len(text) and text[at] in _BLANKS:
+            at += 1
+        rest = WRAPPED_TOKEN_REST.match(text, at)
+        if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
+            break
+        end = rest.end()
+    return end
+
+
 def _start_across(shape: Any, joined: str, split: int) -> int | None:
     """Where the first match of `shape` in `joined` that runs from before `split` to past it starts, or None.
 
@@ -495,6 +530,8 @@ def _start_across(shape: Any, joined: str, split: int) -> int | None:
 def _wrapped_token_span(text: str, head: re.Match[str]) -> tuple[int, int] | None:
     """Where the wrapped token in `head` starts and ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS).
 
+    The head and its first rest decide whether it is a token; the lines it
+    was wrapped across after that are taken by `_wrapped_chain_end`.
     The token may start after the head does: an earlier prefix glued to it by
     a joiner (`eyJAAAA.` before a JWT, `AIza-` before a Slack token) starts
     the head too, and fails its own shape.
@@ -511,7 +548,7 @@ def _wrapped_token_span(text: str, head: re.Match[str]) -> tuple[int, int] | Non
     ]
     if not starts:
         return None
-    return head.start() + min(starts), rest.end()
+    return head.start() + min(starts), _wrapped_chain_end(text, rest.end())
 
 
 def redact_wrapped_tokens(text: str) -> tuple[str, int]:

@@ -225,6 +225,14 @@ spec:
                 AgentScheduleStatus is the schedule's run state. It is the run ledger: no
                 state lives in a pod.
               properties:
+                activeTaskDeadlineSeconds:
+                  description:
+                    ActiveTaskDeadlineSeconds is the deadline of the run
+                    in flight, in seconds after ActiveTaskStartedAt, as given when it
+                    was accepted.
+                  format: int64
+                  minimum: 1
+                  type: integer
                 activeTaskID:
                   description: ActiveTaskID is the run in flight, if any.
                   type: string
@@ -428,8 +436,9 @@ spec:
                           Reason is why the run's task ended, as the gateway names it: the
                           bare token of the executor's terminal reason, for example
                           deadline-exceeded, script-timeout or canceled-by-request, and never
-                          its detail. Empty when the run completed, when the task gave no token
-                          the gateway knows, and on a Lost run.
+                          its detail; or no-stored-report, a completed run whose schedule stores
+                          its report that stored none. Empty when the run succeeded, when the
+                          task gave no token the gateway knows, and on a Lost run.
                         pattern: ^[A-Za-z0-9._-]{1,64}$
                         type: string
                       slotTime:

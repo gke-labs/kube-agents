@@ -118,6 +118,8 @@ mkdir -p ~/.local/bin
 install -m 0755 "kube-agents-mcp_${VERSION}_${OS}_${ARCH}/kube-agents-mcp" ~/.local/bin/
 ```
 
+The archive's `licenses/` directory holds the licenses of the third-party Go modules compiled into the bridge. Archives from releases before the directory was added have none.
+
 `~/.local/bin` must be on your `PATH`; macOS doesn't put it there, so add it in your shell's profile, or install into another directory on your `PATH`. On Linux, `sha256sum -c -` takes the place of `shasum -a 256 -c -`.
 
 Without `gh`, download the same two files from the release's page. On macOS a browser download is quarantined, and Gatekeeper can then refuse to run the bridge. Clear the flag with `xattr -d com.apple.quarantine` on the installed binary.
@@ -281,7 +283,9 @@ The other tools are `read_topics` (the install's standing topics and agent cards
 
 A question the install hands to a card, which is common for anything that reads a cluster, can come back first as a short acknowledgement such as "checking namespaces on the host cluster." The card's report arrives after `send_message` has returned. The answer ends with the `conversation_token` and `since` cursor to read it with: call `poll_events` with those two, and it returns the reports posted since that cursor. Set `wait_seconds` (60 at most) to have it wait for a report when none has arrived yet, and pass the cursor it returns on the next call. A `status` message on the same conversation lists the cards and whether each is done, but not what they found.
 
-To answer a report, send the next message with `reply_to` set to the task its heading gave as `on task`; the agent then reads that report before answering. That read happens on the [platform route](/kube-agents/concepts/chatops/#session), the install's default; a conversation on its own session pod does not read it yet.
+A streamed turn that delegates can settle before the delegated work answers, for example while the child task waits at the dispatcher. Its status is then `pending`, not `completed`, and the answer says to poll. `poll_events` returns that answer when it comes, labelled as the chain result for the turn's root task.
+
+To answer a report, send the next message with `reply_to` set to the task its heading gave as `on task`; the agent then reads that report before answering, on either route.
 
 ## Troubleshooting
 

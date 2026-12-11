@@ -52,7 +52,10 @@ Three checks run at import and refuse a table that widens the profile role
 - `snapshot` or `capabilities` in the profile set, because they answer for a repository that the
   install does not manage.
 
-The same function refuses a verb that the route table does not serve.
+The same function refuses a verb that the route table does not serve. With the grant of
+`capabilities` and `snapshot`, an assertion that the managed-list check exists replaces the third
+check. Questions 1 and 2 of [Open Questions](#open-questions) state the condition and what it
+leaves open.
 
 `identity` with no repository answers the names of the managed repositories to a profile. That is
 the profile's read of the managed list. A script that reads the list from a file on the platform's
@@ -97,14 +100,14 @@ issue writes, `label-ensure`, `proposal-comment`, `proposal-close`, `proposal-ac
 
 ### Reads
 
-| Verb                | Work today                                                                                                                                        | Who gets it  | Proposal                                                                                                                                                                                                                                                                                                                                                   | Check that changes                                                                                                                             |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `proposal-reviews`  | The post-merge check reads change requests                                                                                                        | None         | No grant in this document. The caller is a script with no model, and `vcs.py` has no command for the verb. Option D: the work stays with the script run. The state homes design (`platform-as-profile-state-homes.md`) decides who runs the post-merge work, and this document adds the verb row when that decision is made                                | None                                                                                                                                           |
-| `revision-contains` | The post-merge check asks if a revision contains a commit                                                                                         | None         | Same                                                                                                                                                                                                                                                                                                                                                       | None                                                                                                                                           |
-| `proposal-closer`   | The decision-memory sweep reads who closed a proposal                                                                                             | None         | No grant in this document, for the same reason. Decide with the move of the watcher script                                                                                                                                                                                                                                                                 | None                                                                                                                                           |
-| `capabilities`      | `submit-suggestion` reads the install's write mode before a publish; the audit ledger, the chat-delivery watch and the issue resolver call it too | Each profile | Grant only with a new hold: for the profile role the broker's dispatch (`_dispatch_vcs_post`) resolves the repository and asks the managed list, as for each other verb. Open question 1                                                                                                                                                                   | The import check; the row that holds the exact verb set; a new row: a profile's `capabilities` for a repository that is not managed is refused |
-| `snapshot`          | `inspect-repository`, the audit collectors and the API deprecation scan read one revision as a tar                                                | Each profile | Grant for a managed repository only, the rule that the `curator` role has today. That serves the collectors' reads of the GitOps repository. It does not serve the audit's declared-intent search, which reads each context repository through `inspect_repository.py clone`, and it does not serve the `inspect-repository` skill. Open questions 2 and 3 | The import check; the row that holds the exact verb set; a new row (the `curator` rule has a unit test only)                                   |
-| `proposal-claim`    | The `pr_opened` plugin claims a proposal with the token of its `proposal-create` answer                                                           | None         | No grant in this document. A profile's `proposal-create` answer carries no token: by row 7 of the hooks design (#7253) the broker itself logs each write of a profile task that succeeds                                                                                                                                                                   | None                                                                                                                                           |
+| Verb                | Work today                                                                                                                                        | Who gets it  | Proposal                                                                                                                                                                                                                                                                                                                                                                                            | Check that changes                                                                                                                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `proposal-reviews`  | The post-merge check reads change requests                                                                                                        | None         | No grant in this document. The caller is a script with no model, and `vcs.py` has no command for the verb. Option D: the work stays with the script run. The state homes design (`platform-as-profile-state-homes.md`) decides who runs the post-merge work, and this document adds the verb row when that decision is made                                                                         | None                                                                                                                                                                                |
+| `revision-contains` | The post-merge check asks if a revision contains a commit                                                                                         | None         | Same                                                                                                                                                                                                                                                                                                                                                                                                | None                                                                                                                                                                                |
+| `proposal-closer`   | The decision-memory sweep reads who closed a proposal                                                                                             | None         | No grant in this document, for the same reason. Decide with the move of the watcher script                                                                                                                                                                                                                                                                                                          | None                                                                                                                                                                                |
+| `capabilities`      | `submit-suggestion` reads the install's write mode before a publish; the audit ledger, the chat-delivery watch and the issue resolver call it too | Each profile | Grant only with a new hold: for the profile role the broker's dispatch (`_dispatch_vcs_post`) resolves the repository and asks the managed list, as for each other verb. Decided: yes, with the condition of question 1                                                                                                                                                                             | The import check, as the condition of question 1 says; the row that holds the exact verb set; a new row: a profile's `capabilities` for a repository that is not managed is refused |
+| `snapshot`          | `inspect-repository`, the audit collectors and the API deprecation scan read one revision as a tar                                                | Each profile | Grant for a managed repository only, the rule that the `curator` role has today. That serves the collectors' reads of the GitOps repository. It does not serve the audit's declared-intent search, which reads each context repository through `inspect_repository.py clone`, and it does not serve the `inspect-repository` skill. Decided: yes, with the condition of question 2. Open question 3 | The import check, as the condition of question 2 says; the row that holds the exact verb set; a new row (the `curator` rule has a unit test only)                                   |
+| `proposal-claim`    | The `pr_opened` plugin claims a proposal with the token of its `proposal-create` answer                                                           | None         | No grant in this document. A profile's `proposal-create` answer carries no token: by row 7 of the hooks design (#7253) the broker itself logs each write of a profile task that succeeds                                                                                                                                                                                                            | None                                                                                                                                                                                |
 
 ### Writes
 
@@ -166,7 +169,7 @@ refuses to a profile and the platform's skills use. These rows keep that list in
 | A read with no project (`projects list`, billing, organization)       | Fleet and cost work                                 | Not here. It stays out until the design for reads with no cluster                                                                                                                                                                                                                                                                                                          |
 | `bq`, `helm`, `tofu`, `leeway`                                        | Cost analysis, chart and Terraform skills, topology | Not here. No role runs them through the broker. They need a tools image or a relay entry, and no design holds that for `helm`, `tofu` or `leeway`. For billing data, [`billing-export-queries.md`](billing-export-queries.md) gives the shell named queries over the install's billing export through the relay; `bq` itself stays out, and a profile gets no billing read |
 
-## Conformance: Refusals With No Row
+## Conformance: The Four Gaps
 
 A "row" is a test in `tests/conformance/`. A "mutation" is an entry of
 `hack/conformance-mutations.py` that removes a refusal and names the row that must go red. The rows
@@ -174,26 +177,24 @@ for the profile role hold the route table, the permit, the ownership bar, the ta
 set and the audit-report rules, and several of them drive the handler. Most of the other refusals
 of the role, such as the kubectl flag allowlist and most confinement rules, have unit tests only.
 
-Four gaps touch the grants of this document:
+Four gaps touched the grants of this document. At commit `f2caee274`, each has a row in
+`tests/conformance/test_A_authority.py`, and mutations that name the row:
 
-1. No row holds the exact verb set of the profile role. The row of today asserts the three writes
-   and that the set has no other write. A read verb added to the set turns no row red.
-2. Four checks have a row that does not go through the handler. The route row reads
-   `ROUTE_ROLES`. The verb allowlist has no row at the dispatch: no row calls
-   `vcs_verb_permitted`, and no row sends a verb outside the set through `_dispatch_vcs_post`.
-   The permit row calls `profile_vcs_refusal`, and no row sends a write without the permit
-   through the dispatch. The target rows call `task_confinement.confine`. If the handler
-   stops its call to one of these checks, the suite stays green.
-3. The import checks have unit tests only: no row and no mutation.
-4. The checks on the task credential (signature, expiry, and the binding to the pod, the profile
-   and the tier) have unit tests only. The conformance suite does not import that module, because
-   the module needs `cryptography`.
+| Gap                                                                                                            | Row                                                                                   | Mutations                                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. The exact verb set of the profile role                                                                      | `test_A3_the_profile_role_reaches_these_vcs_verbs_and_no_other`                       | `A3-profile-reads-another-verb`, `A3-profile-verb-set-unread`                                                                                                                                                                                         |
+| 2. The checks at the handler: the role table and the task gate                                                 | `test_A3_the_handler_asks_the_role_table_and_the_task_gate_for_a_profile_caller`      | `A3-handler-skips-the-role-table`, `A3-role-table-admits-any-role`, `A3-handler-skips-the-task-gate`, `A3-task-gate-refusal-admits`                                                                                                                   |
+| 2. The checks at the handler: the verb set and the permit at the dispatch                                      | `test_A3_the_vcs_dispatch_refuses_a_profile_caller_ahead_of_the_body`                 | `A3-vcs-dispatch-skips-the-verb-set`, `A3-vcs-dispatch-skips-the-permit`                                                                                                                                                                              |
+| 2. The checks at the handler: the confinement call of the exec route                                           | `test_A3_the_exec_handler_confines_a_profile_call_to_the_target_of_its_credential`    | `A3-exec-handler-drops-the-confined-command`                                                                                                                                                                                                          |
+| 3. The import checks                                                                                           | `test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role`               | `A3-profile-write-needs-no-permit-gate`, `A3-profile-write-needs-no-ownership-bar`, `A3-profile-reads-unmanaged-repositories`, `A3-route-roles-as-a-string`, `A3-role-verbs-as-a-string`, `A3-role-verbs-unknown-verb`, `A3-route-roles-unknown-role` |
+| 4. The checks on the task credential (signature, expiry, and the binding to the pod, the profile and the tier) | `test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller` | Each entry whose id starts with `A3-task-credential-`                                                                                                                                                                                                 |
 
-Proposal: one pull request with tests only adds rows and mutations for gaps 1 to 3 before the
-first grant: the exact verb set, a handler row for the route table and the task gate, a handler row
-with a refused verb and with no permit, and the import checks. It adds no authority. The handler
-row for the confinement call and gap 4 need a verified credential in the suite, which is open
-question 11.
+One limit stays in gap 2: the mutation for the exec route keeps the handler's call to
+`task_confinement.confine` and drops the command that the call gives back. No mutation removes
+the call.
+
+The rows and the mutations are tests only and add no authority. The row for the exec route and the
+row of gap 4 verify a signed credential in the suite, with the dependency of question 11.
 
 ## What Stays Out
 
@@ -207,15 +208,12 @@ question 11.
 ## Order of the Work
 
 1. The conformance rows for gaps 1 to 3, with tests only.
+   This step is built: [Conformance: The Four Gaps](#conformance-the-four-gaps) names the rows.
 2. The six Monitoring, Trace and Logging entries of the Cloud API relay, with the target check.
-3. `capabilities` and `snapshot`, only if the approver accepts the changed import check.
+3. `capabilities` and `snapshot`, with the condition of questions 1 and 2 on the import check.
 4. The issue verbs and `label-ensure`, after the unattended write permit. The ledger also calls
-   `capabilities`, so this step depends on open question 1.
+   `capabilities`, so this step depends on the grant of that verb in step 3.
 5. The proposal verbs and `branch-delete`, after open question 6.
-
-At most two pull requests of this work are open on `credential_proxy.py` at one time, and the
-second opens only when the first is in review. The tests-only change, the permit gate and the
-findings route of the state homes design take turns in the same queue.
 
 ## Done When
 
@@ -226,7 +224,7 @@ The group issue for blocker 7 is done when:
 - [ ] Each grant is merged as its own pull request, with a conformance row and a mutation. A write
       verb that waits for the permit of another issue is "moved" to that issue's design until the
       permit exists.
-- [ ] Each of the four conformance gaps has a row and a mutation, or a written decision.
+- [x] Each of the four conformance gaps has a row and a mutation, or a written decision.
 - [ ] The site page `reference/credential-isolation.md` names each grant.
 - [ ] Each grant has its proof. For a verb that the model's tool calls: a paired eval case that
       passes three times on the profile side. For a route, and for a verb that no model tool
@@ -253,14 +251,27 @@ Not checked:
 
 ## Open Questions
 
-Each question takes "yes", "no" or "later", and our recommendation follows it. Question 7 is
-the exception: another design owns it.
+The security approver decided questions 1, 2 and 11 on 2026-12-09
+([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123));
+questions 3 to 10 are open. Each open question takes "yes", "no" or "later", and our
+recommendation follows it. Question 7 is the exception: another design owns it.
 
-1. May each profile call `capabilities`, held to the managed list? Recommendation: yes.
-2. May each profile call `snapshot` for a managed repository? Recommendation: yes.
+1. Each profile may call `capabilities`, held to the managed list. Decided: yes, with the
+   condition that question 2 states.
+2. Each profile may call `snapshot` for a managed repository. Decided: yes, with the same
+   condition. The condition holds for both verbs
+   ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
+   "don't just delete the import-time refusal. Replace it with an assertion that the managed-list check exists, plus the conformance row."
+   With the grant of the two verbs, an assertion that the managed-list check exists replaces the
+   third import check of [What a Profile Reaches Today](#what-a-profile-reaches-today), and the
+   grant of each verb has its conformance row. One choice is open: where the assertion runs, at
+   import or in a test.
 3. May a profile call `snapshot` for a context repository, which the operator registered for
    reading? The audit's declared-intent search and the `inspect-repository` skill need it.
    Recommendation: later, with the move of the audits.
+   One case is settled apart from this question: the profile that `spec.projectPlanner` names
+   may `clone` and `snapshot` a repository in `project_repos`, read-only, and no other profile
+   may (the project planner design, epic #8279).
 4. Does a new read verb go to a named profile from an operator list, and not to each profile as
    the eight reads of today? Recommendation: yes, when one kind of work needs the verb.
 5. For a ledger issue of an earlier run, is this bar sufficient: opened by the credential's login,
@@ -279,5 +290,10 @@ the exception: another design owns it.
 9. Does a profile file feedback? Recommendation: no; it stays with the session.
 10. Do the six control-plane tools of the `gke` server get a grant? Recommendation: later; gcloud
     gives a profile each of those reads but one.
-11. Does the conformance suite take `cryptography` as a dependency, so that rows can verify a task
-    credential? Recommendation: yes.
+11. The conformance suite takes `cryptography` as a dependency, so that rows can verify a task
+    credential. Decided: yes, with a hash pin
+    ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
+    "The three small exceptions are fine, and please hash-pin the new test dependency."
+    Question 11 is one of the three. The lock `tests/conformance/requirements.txt` pins
+    `cryptography` with its hashes, and the conformance workflow installs the lock with
+    `--require-hashes`.

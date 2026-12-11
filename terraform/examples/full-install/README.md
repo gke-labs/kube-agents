@@ -798,7 +798,10 @@ declaration; the composition run directly does not. A composition applied direct
 install also applies no CRDs: run `kubectl --context gke_<project>_<region>_<cluster> apply
 --server-side --force-conflicts -f charts/kube-agents/crds/` first, through the install's own context
 as `upgrade.sh` does, or a `spec.scope` the served schema does not know is pruned on write and, the
-release record then carrying it, never re-sent. The identity running the apply needs
+release record then carrying it, never re-sent. From a release before 0.32.0, set `spec.mode` before
+the CRDs, as `upgrade.sh` does
+([Moving to the A2A stack](../../../docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack)).
+The identity running the apply needs
 to set IAM policy in each project named, and, with `enable_drift_pubsub` on, to create a Log Router
 sink there, read the project's number and mint its Logging service agent
 ([Drift audit-log ingress](#drift-audit-log-ingress) has what each listed project gets). The release's dependency on the module orders creation,

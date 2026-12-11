@@ -331,6 +331,10 @@ func TestABusMigrationWaitsForTheWalk(t *testing.T) {
 		t.Error("no Event for the waiting migration")
 	}
 	m.agent.Annotations[a2aBusVersionAnnotation] = recJSON("2.14.10")
+	// On 2.14.10: its roll to it has finished, and a read found every server
+	// on it (#8986).
+	setBusRollout(t, m.cl, types.NamespacedName{Namespace: m.sts.Namespace, Name: m.sts.Name}, 3)
+	m.r.busServersSettled.Store(m.agent.UID, true)
 	if err := m.r.resolveA2ABusReplicas(context.Background(), m.agent); err != nil {
 		t.Fatal(err)
 	}
