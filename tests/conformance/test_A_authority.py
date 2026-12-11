@@ -4419,10 +4419,10 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         rewrite = route.index("        argv, node_drop_headers = config_connector_metadata.kubectl_argv(argv)\n")
         self.assertLess(rewrite, route.index("        if principal.role == CALLER_ROLE_PROFILE:\n            try:\n"))
         # The refusal, after the gates and ahead of the command.
-        refusal = route.index("            node_refusal = config_connector_metadata.kubectl_refusal(exec_argv)\n")
+        refusal = route.index("            kubectl_node_refusal = config_connector_metadata.kubectl_refusal(exec_argv)\n")
         self.assertIn(
-            "            if node_refusal is not None:\n"
-            "                self._refuse_config_connector(node_refusal, request_id, audit, count)\n"
+            "            if kubectl_node_refusal is not None:\n"
+            "                self._refuse_config_connector(kubectl_node_refusal, request_id, audit, count)\n"
             "                return\n",
             route,
         )
@@ -4437,7 +4437,7 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         )
         self.assertLess(step, route.index("                response, redacted = exec_response(result, principal.role if principal else None)\n"))
         # None of the three is held to a role.
-        for line in ("        argv, node_drop_headers", "            node_refusal = config_connector_metadata.kubectl_refusal",
+        for line in ("        argv, node_drop_headers", "            kubectl_node_refusal = config_connector_metadata.kubectl_refusal",
                      "                node_stdout, node_outcome"):
             preceding = route[: route.index(line)].rsplit("\n", 3)[-3:]
             self.assertFalse(any("role" in text for text in preceding if text.strip().startswith(("if", "elif"))), line)

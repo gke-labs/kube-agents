@@ -21842,9 +21842,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # template, a watch, a sort on a value), for every caller
             # (config_connector_metadata); kube-proxy applies the same rule to
             # a profile worker's kubectl when it is routed there.
-            node_refusal = config_connector_metadata.kubectl_refusal(exec_argv)
-            if node_refusal is not None:
-                self._refuse_config_connector(node_refusal, request_id, audit, count)
+            kubectl_node_refusal = config_connector_metadata.kubectl_refusal(exec_argv)
+            if kubectl_node_refusal is not None:
+                self._refuse_config_connector(kubectl_node_refusal, request_id, audit, count)
                 return
             # It already carries the broker's --format, or a pinned GCE audit
             # format (forced_json, above confinement), so redact_output always

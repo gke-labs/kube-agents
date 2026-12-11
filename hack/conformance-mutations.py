@@ -2372,7 +2372,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-kcc-kubectl-refusal-unwired',
         'agents/platform/scripts/credential_proxy.py',
-        ('            if node_refusal is not None:\n                self._refuse_config_connector(',
+        ('            if kubectl_node_refusal is not None:\n                self._refuse_config_connector(',
          '            if False:\n                self._refuse_config_connector('),
         'test_A3_the_exec_route_applies_the_rule_for_every_caller',
         'run describe, a template, a watch or a value sort on the two kinds',
