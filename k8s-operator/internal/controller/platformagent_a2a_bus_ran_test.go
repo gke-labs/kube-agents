@@ -159,3 +159,19 @@ func TestAWalkStepsRecordIsntLoweredBeforeItsRoll(t *testing.T) {
 		}
 	}
 }
+
+// A lowering that would leave a newer image in the StatefulSet isn't made:
+// with the operator's image now below what ran, the guard keeps the 2.15.0
+// image in the spec, so the record stays at 2.15.0 for the roll of it.
+func TestARecordIsntLoweredUnderANewerImageTheSpecKeeps(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "nats:2.15.0-alpine", recJSON("2.15.0"))
+	rig.setRan("2.14.10")
+	t.Setenv(a2aNATSImageEnvVar, "nats:2.12.15-alpine")
+	g := rig.reconcile()
+	if g.image != "nats:2.15.0-alpine" {
+		t.Fatalf("guard = %+v; want the 2.15.0 image kept in the spec", g)
+	}
+	if got := rig.record(); got != "2.15.0" {
+		t.Fatalf("record %s with the spec kept on 2.15.0, want 2.15.0", got)
+	}
+}
