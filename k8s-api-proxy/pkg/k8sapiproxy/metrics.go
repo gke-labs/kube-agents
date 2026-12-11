@@ -178,6 +178,7 @@ var (
 		ReasonAuthResourceBlocked:      {},
 		ReasonSecretSubresourceBlocked: {},
 		ReasonSecretWriteBlocked:       {},
+		ReasonNodeMetadataWriteBlocked: {},
 		ReasonSubresourceBlocked:       {},
 		ReasonDryRunRequired:           {},
 		ReasonVerbBlocked:              {},
