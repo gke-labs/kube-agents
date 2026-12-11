@@ -7,6 +7,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import apply_kanban_create_dedup as applier
@@ -121,6 +122,19 @@ class KanbanCreateDedupTest(unittest.TestCase):
             )
         finally:
             bad_conn.close()
+
+    def test_redacted_stored_title_matches_raw_incoming_title(self) -> None:
+        self._insert("t_redacted", "sess-1", "platform", "Check [REDACTED] cluster", "running")
+        with unittest.mock.patch.object(
+            dedup, "_normalize_stored_title", return_value="Check [REDACTED] cluster"
+        ):
+            raw = dedup.duplicate_active_card_response(
+                self.conn, "sess-1", "platform", "Check secret-prod cluster"
+            )
+        self.assertIsNotNone(raw)
+        data = json.loads(raw)
+        self.assertEqual(data["task_id"], "t_redacted")
+        self.assertTrue(data["deduplicated"])
 
 
 class TestTheApplier(unittest.TestCase):

@@ -39,6 +39,19 @@ DUPLICATE_LOOKUP_SQL = (
 )
 
 
+def _normalize_stored_title(title: str) -> str:
+    """Match ``hermes_cli/kanban_db.py::create_task`` when store-time redaction is active."""
+    try:
+        from agent.credential_redaction import redact_store_text
+    except Exception:  # noqa: BLE001 — fall back when redaction module is absent
+        return title
+    try:
+        redacted = redact_store_text(title)
+        return str(redacted).strip() if redacted is not None else title
+    except Exception:  # noqa: BLE001 — never fail dedup on redactor error
+        return title
+
+
 def duplicate_active_card_response(
     conn: Any,
     session_id: object,
@@ -57,9 +70,10 @@ def duplicate_active_card_response(
         ttl = str(title).strip() if title is not None else ""
         if not sid or not who or not ttl:
             return None
+        lookup_title = _normalize_stored_title(ttl)
         row = conn.execute(
             DUPLICATE_LOOKUP_SQL,
-            (sid, who, ttl, *ACTIVE_CARD_STATUSES),
+            (sid, who, lookup_title, *ACTIVE_CARD_STATUSES),
         ).fetchone()
     except Exception as exc:  # noqa: BLE001 — never fail kanban_create
         logger.debug("kanban create dedup lookup failed: %r", exc)
