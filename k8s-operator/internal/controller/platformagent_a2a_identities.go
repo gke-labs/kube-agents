@@ -331,9 +331,14 @@ const (
 	a2aWebConsoleBusUser = "web-console"
 
 	// a2aConsoleReadSubjects is the gateway's console read route (#9208):
-	// requests the web console publishes and the gateway answers on the
-	// requester's inbox.
+	// asks the web console publishes and the gateway answers on
+	// a2aConsoleReplySubjects, the reply namespace the ask names.
 	a2aConsoleReadSubjects = "a2a.console.read.>"
+	a2aConsoleReplySubjects = "a2a.console.reply.>"
+	// a2aConsoleSubjects covers both: an ask carries a person's login
+	// token, and an answer that person's conversations, so no principal
+	// that reads a2a.> may see either.
+	a2aConsoleSubjects = "a2a.console.>"
 
 	// a2aConsoleMCPUser is the static user the MCP server (a2a/cmd/mcp)
 	// logs in as, separated from console so its inbox prefix and
@@ -785,6 +790,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		"$JS.ACK.TASKS.>",
 		"$JS.FC.>",
 		"_INBOX.gateway.>",
+		// The console read route's answers (#9208), in their own
+		// namespace, which TRUSTED exports to CONSOLE: no principal names
+		// another's inbox.
+		a2aConsoleReplySubjects,
 	)
 	// The project memory query (a2a/gateway/project_recall.go): the
 	// gateway asks it for a task it submits to the named project planner,
@@ -854,6 +863,8 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"$KV.people.>",
 			"chat.console.*.in",
 			a2aConsoleConfirmSubject,
+			// The web console's read asks (#9208), from CONSOLE.
+			a2aConsoleReadSubjects,
 			// Proactive posts from the agent to the home channel, and a
 			// card's report back to its conversation, one subject per backend.
 			a2aNotifySubjectGchat,
@@ -1581,10 +1592,11 @@ func webIdentity() a2aIdentity {
 // may read it. With the curator off nothing sends it, and the list is as
 // before, so those installs' bus config doesn't change.
 func a2aBrowserSubscribeDeny() []string {
-	// a2aConsoleReadSubjects: a console read request carries the asking
-	// person's login token (#9208), so no principal that reads a2a.> may see
-	// one, the model-driven console-mcp above all.
-	deny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}
+	// a2aConsoleSubjects: a console read ask carries the asking person's
+	// login token and its answer that person's conversations (#9208), so no
+	// principal that reads a2a.> may see either, the model-driven
+	// console-mcp above all.
+	deny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleSubjects}
 	if a2aCuratorEnabled() {
 		deny = append(deny, a2aMemoryProjectSubject)
 	}
@@ -1763,6 +1775,8 @@ func webConsoleBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIde
 			"_INBOX." + a2aWebConsoleBusUser + ".>",
 		},
 		subscribe: []string{
+			// The gateway's answers to its read asks (#9208 step 2).
+			a2aConsoleReplySubjects,
 			"_INBOX." + a2aWebConsoleBusUser + ".>",
 		},
 	}

@@ -18,9 +18,10 @@ const (
 	ConsoleReadPrefix = "a2a.console.read."
 	// ConsoleReadWildcard is what the gateway subscribes.
 	ConsoleReadWildcard = ConsoleReadPrefix + "*"
-	// ConsoleReadReplyPrefix is the only reply namespace an ask may name:
-	// the web console server's own inbox.
-	ConsoleReadReplyPrefix = "_INBOX.web-console."
+	// ConsoleReadReplyPrefix is the only reply namespace an ask may name.
+	// Only the gateway publishes there and only the web console server
+	// reads it; no principal names another's inbox.
+	ConsoleReadReplyPrefix = "a2a.console.reply."
 
 	ConsoleReadConversations = "conversations"
 	ConsoleReadConversation  = "conversation"
@@ -49,8 +50,8 @@ func ParseConsoleReadSubject(subject string) (string, error) {
 	return "", errors.New("not a console read op")
 }
 
-// ValidConsoleReadReplySubject reports whether reply is under the web console
-// server's own inbox, so an answer can't be steered to another listener.
+// ValidConsoleReadReplySubject reports whether reply is in the console reply
+// namespace, so an answer can't be steered to another listener.
 func ValidConsoleReadReplySubject(reply string) bool {
 	rest, ok := strings.CutPrefix(reply, ConsoleReadReplyPrefix)
 	if !ok || rest == "" {

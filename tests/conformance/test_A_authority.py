@@ -8230,7 +8230,7 @@ class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
             entry["grants"],
             {
                 "publish": ["chat.console.*.in", "a2a.console.read.>", "_INBOX.web-console.>"],
-                "subscribe": ["_INBOX.web-console.>"],
+                "subscribe": ["a2a.console.reply.>", "_INBOX.web-console.>"],
             },
         )
 
@@ -8238,8 +8238,8 @@ class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
         identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
         part = identities[identities.index("func a2aBrowserSubscribeDeny("):]
         deny = part[: part.index("\n}\n")]
-        self.assertIn("a2aConsoleReadSubjects}", deny)
-        self.assertIn('a2aConsoleReadSubjects = "a2a.console.read.>"', identities)
+        self.assertIn("a2aConsoleSubjects}", deny)
+        self.assertIn('a2aConsoleSubjects = "a2a.console.>"', identities)
 
 
 if __name__ == "__main__":  # pragma: no cover

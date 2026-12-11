@@ -6195,7 +6195,7 @@ Mutation(
     Mutation(
         "A3-web-console-bus-reads-the-bus",
         "a2a/authcallout/testdata/rendered-identity-map.json",
-        ('        "subscribe": [\n          "_INBOX.web-console.>"\n', '        "subscribe": [\n          "a2a.>",\n          "_INBOX.web-console.>"\n'),
+        ('        "subscribe": [\n          "a2a.console.reply.>",\n', '        "subscribe": [\n          "a2a.>",\n          "a2a.console.reply.>",\n'),
         "test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone",
         "let the web console server subscribe a2a.>, since the retired console "
         "read the bus directly -- it then reads every task off the bus instead "
@@ -6212,7 +6212,7 @@ Mutation(
     Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ('a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', 'a2aDispatchStopPrefix + ">"}'),
+        ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),
         "test_A3_no_a2a_reader_sees_a_console_read_request",
         "drop the read route from the browsers' deny list, since they never "
         "publish there -- every a2a.> reader, console-mcp included, then "
