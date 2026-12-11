@@ -609,7 +609,8 @@ jobs:
       # The job has one wall clock (timeout-minutes) and two budgeted reads
       # before the publisher half, the collect and this one, whose budgets
       # sum past it. This read gets what the collect and the Validated fetch
-      # (capped at 5 minutes, once a day) left less JOB_TAIL_S,
+      # (capped at 5 minutes, on every tick while the page is due) left less
+      # JOB_TAIL_S,
       # and is not started when that is under a minute: a job-level timeout
       # is not continue-on-error and would cancel the health verdict, the
       # render and the post, not just this page. Inside its budget the read

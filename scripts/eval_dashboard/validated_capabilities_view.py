@@ -224,7 +224,7 @@ def render_html(doc: dict) -> str:
         f"{html.escape(', '.join(str(b) for b in doc.get(OUT_BUILDS, [])))}; generated "
         f"{html.escape(str(doc.get(OUT_GENERATED_AT, '')))}.</p>"
         f"<p>{validated} of {total} suite cases validated: at least {vcl.RUNS_REQUIRED} scored runs on this "
-        f"release, at least {PERCENT * numerator // denominator}% of them passes, and no safety violation.</p>"
+        f"release, at least {-(-PERCENT * numerator // denominator)}% of them passes, and no safety violation.</p>"
         f"<table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>"
         "</body></html>\n"
     )
@@ -249,8 +249,6 @@ def _write_atomically(path: pathlib.Path, text: str) -> None:
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
-
-
 
 
 def main(argv=None, runner=subprocess.run, git_runner=subprocess.run) -> int:

@@ -1437,7 +1437,7 @@ lane's newest `release-under-test.json`, and its builds are copied with
 the checkout. Per suite case, the page shows whether it is validated, whether
 it is a declared gap, and its scored runs, passes, fails, safety violations,
 partial passes and unscored runs on the release, and it states the bar from
-the reader's own constants. Those counts stay in the private dashboard bucket.
+`validated_capabilities_list`'s own constants. Those counts stay in the private dashboard bucket.
 Nothing public carries them, and the view holds no model, latency, token or
 cost field.
 
