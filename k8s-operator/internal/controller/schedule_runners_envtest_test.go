@@ -61,11 +61,12 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		agentName              = "platform-agent"
 		operatorSA, writerSA   = "kubeagents-controller", "schedule-writer"
 	)
-	gatewaySA := agentName + gatewayServiceAccountSuffix
+	gatewaySA := a2aGatewayName(&agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: agentName}})
 	nameAlikeSA := gatewaySA + "2"
 	for _, n := range []string{ns, other, fresh, open} {
 		mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: n}})
-		for _, sa := range []string{gatewaySA, writerSA, nameAlikeSA} {
+		// The gateway's own account is created with its agent, below.
+		for _, sa := range []string{writerSA, nameAlikeSA} {
 			mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: n}})
 		}
 		// Every identity may write schedules here, the other namespace's
@@ -100,11 +101,21 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		}
 	}
 	reconciler := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme}
-	for _, n := range []string{ns, other} {
-		mustCreate(ctx, t, admin, agent(n))
+	// An agent and its A2A gateway as the operator renders it: the
+	// Deployment and its pod's ServiceAccount, both controlled by the agent.
+	withGateway := func(n string) {
+		a := agent(n)
+		mustCreate(ctx, t, admin, a)
+		for _, obj := range renderedGateway(a) {
+			obj.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(a, agentv1alpha1.GroupVersion.WithKind("PlatformAgent"))})
+			mustCreate(ctx, t, admin, obj)
+		}
 		if err := reconciler.reconcileScheduleRunners(ctx, n); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for _, n := range []string{ns, other} {
+		withGateway(n)
 	}
 
 	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyRunnersFile)
@@ -229,10 +240,7 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 	}
 
 	// The operator reconciles an agent there, list first: then admitted.
-	mustCreate(ctx, t, admin, agent(fresh))
-	if err := reconciler.reconcileScheduleRunners(ctx, fresh); err != nil {
-		t.Fatal(err)
-	}
+	withGateway(fresh)
 	if uid, why, err := creatorPolicyInPlace(ctx, true, admin, self, fresh); err != nil || uid == "" {
 		t.Fatalf("after the list was written the runners policy reads as not in place: %s %v", why, err)
 	}

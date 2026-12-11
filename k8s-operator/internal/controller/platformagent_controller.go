@@ -7777,6 +7777,18 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 	}
 
+	// A namespace's ScheduleRunners list (schedule_runners.go) is put back
+	// by its agents' next pass: an edit or a deletion requeues every agent
+	// that owns it. Registered only when the CRD is served and the role reads
+	// it, like the AgentSchedule watch above.
+	runnersGVK := agentv1alpha1.GroupVersion.WithKind("ScheduleRunners")
+	if mgr != nil && mgr.GetRESTMapper() != nil && len(ScheduleRunnersReadDenied(r.RBAC)) == 0 {
+		if _, err := mgr.GetRESTMapper().RESTMapping(runnersGVK.GroupKind(), runnersGVK.Version); err == nil {
+			bld = bld.Watches(&agentv1alpha1.ScheduleRunners{},
+				handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &agentv1alpha1.PlatformAgent{}))
+		}
+	}
+
 	// AgentProfiles feed the identity map, so a profile created, edited or
 	// deleted re-renders it. Registered only when the CRD is installed, like
 	// AgentPlugin's watch above.

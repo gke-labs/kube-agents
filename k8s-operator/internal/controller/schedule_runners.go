@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"slices"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,30 +46,69 @@ import (
 // +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=schedulerunners,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=schedulerunners,verbs=create;update;patch;delete,namespace=kubeagents-system
 
-// scheduleRunnersUsername is the API server's username for the gateway
-// ServiceAccount of agent.
+// scheduleRunnersUsername is the API server's username for agent's A2A
+// gateway ServiceAccount, a2aGatewayName(agent): the identity that relays a
+// person's run from chat in the schedule writer (buildA2AGatewayRole). Never
+// gatewayServiceAccountName(agent), the main agent pod's account, where the
+// model runs.
 func scheduleRunnersUsername(agent *agentv1alpha1.PlatformAgent) string {
-	return fmt.Sprintf("system:serviceaccount:%s:%s", agent.Namespace, gatewayServiceAccountName(agent))
+	return fmt.Sprintf("system:serviceaccount:%s:%s", agent.Namespace, a2aGatewayName(agent))
 }
 
-// scheduleRunnersFor is the sorted set of gateway usernames of the
-// PlatformAgents in namespace, read uncached, and those agents. An agent on
-// its way out (a deletion timestamp) is left out, so its gateway stops being
-// listed the moment it starts to go.
+// a2aGatewayRendered is whether agent's A2A gateway is in the cluster as the
+// operator renders it: its Deployment and its ServiceAccount, both named
+// a2aGatewayName(agent) and both controlled by agent. Only then does the list
+// name its account. An account of that name that isn't the agent's (a
+// namespace admin's, or another agent's broker through
+// spec.security.serviceAccountName) is never listed.
+func a2aGatewayRendered(ctx context.Context, reader client.Reader, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+	key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aGatewayName(agent)}
+	var dep appsv1.Deployment
+	if err := reader.Get(ctx, key, &dep); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read the A2A gateway Deployment %s: %w", key, err)
+	}
+	if !metav1.IsControlledBy(&dep, agent) || dep.Spec.Template.Spec.ServiceAccountName != key.Name {
+		return false, nil
+	}
+	var sa corev1.ServiceAccount
+	if err := reader.Get(ctx, key, &sa); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read the A2A gateway ServiceAccount %s: %w", key, err)
+	}
+	return metav1.IsControlledBy(&sa, agent), nil
+}
+
+// scheduleRunnersFor is the sorted set of A2A gateway usernames of the
+// PlatformAgents in namespace whose gateway is rendered (a2aGatewayRendered),
+// read uncached, and the live agents. An agent on its way out (a deletion
+// timestamp) is left out, so its gateway stops being listed the moment it
+// starts to go. The set is empty when no agent here has a rendered gateway:
+// the list then names no one, and run-now has no runner.
 func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace string) ([]string, []agentv1alpha1.PlatformAgent, error) {
 	var agents agentv1alpha1.PlatformAgentList
 	if err := reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
 		return nil, nil, fmt.Errorf("list the PlatformAgents in namespace %s: %w", namespace, err)
 	}
 	var live []agentv1alpha1.PlatformAgent
-	var usernames []string
+	usernames := []string{}
 	for i := range agents.Items {
 		agent := &agents.Items[i]
 		if !agent.DeletionTimestamp.IsZero() {
 			continue
 		}
 		live = append(live, *agent)
-		usernames = append(usernames, scheduleRunnersUsername(agent))
+		rendered, err := a2aGatewayRendered(ctx, reader, agent)
+		if err != nil {
+			return nil, nil, err
+		}
+		if rendered {
+			usernames = append(usernames, scheduleRunnersUsername(agent))
+		}
 	}
 	slices.Sort(usernames)
 	return slices.Compact(usernames), live, nil
@@ -81,12 +122,18 @@ func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace str
 // a gateway whose agent left.
 func (r *PlatformAgentReconciler) reconcileScheduleRunners(ctx context.Context, namespace string) error {
 	err := r.writeScheduleRunners(ctx, namespace)
-	if meta.IsNoMatchError(err) {
+	switch {
+	case meta.IsNoMatchError(err):
 		// The ScheduleRunners CRD isn't served yet: a chart upgrade that left
 		// crds/ unapplied. Nothing reads the param in this release, and the
 		// creator policy's check reads a missing one as not in place, so the
 		// pass goes on; upgrade.sh applies crds/ first.
 		logf.FromContext(ctx).Info("the ScheduleRunners CRD is not served; apply charts/kube-agents/crds/", "namespace", namespace)
+		return nil
+	case apierrors.IsForbidden(err):
+		// The operator's role is behind its image (RBAC skew, #1009): the
+		// same reasoning, and the RBAC self-check reports the missing grant.
+		logf.FromContext(ctx).Info("the operator may not read or write ScheduleRunners yet; its ClusterRole is behind this image", "namespace", namespace, "error", err.Error())
 		return nil
 	}
 	return err
@@ -164,6 +211,8 @@ func scheduleRunnersInPlace(ctx context.Context, reader client.Reader, namespace
 			return fmt.Sprintf("its param ScheduleRunners %s/%s is not in the cluster", namespace, agentv1alpha1.ScheduleRunnersName), nil
 		case apierrors.IsForbidden(err):
 			return fmt.Sprintf("the operator can't read its param ScheduleRunners %s/%s", namespace, agentv1alpha1.ScheduleRunnersName), nil
+		case meta.IsNoMatchError(err):
+			return "its param kind ScheduleRunners is not served (apply charts/kube-agents/crds/)", nil
 		}
 		return "", fmt.Errorf("read ScheduleRunners %s/%s: %w", namespace, agentv1alpha1.ScheduleRunnersName, err)
 	}

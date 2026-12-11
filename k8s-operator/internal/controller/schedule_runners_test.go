@@ -28,9 +28,14 @@ import (
 	"testing"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -164,7 +169,10 @@ func TestARunnersCreatorPolicyLoosenedIsNotInPlace(t *testing.T) {
 }
 
 func testAgent(ns, name string) *agentv1alpha1.PlatformAgent {
-	return &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID("uid-" + name)}}
+	return &agentv1alpha1.PlatformAgent{
+		TypeMeta:   metav1.TypeMeta{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID("uid-" + name)},
+	}
 }
 
 func testRunners(ns string, usernames ...string) *agentv1alpha1.ScheduleRunners {
@@ -174,35 +182,127 @@ func testRunners(ns string, usernames ...string) *agentv1alpha1.ScheduleRunners 
 	}
 }
 
+// renderedGateway is agent's A2A gateway as the operator renders it: the
+// Deployment buildA2AGatewayDeployment returns and a ServiceAccount of its
+// pod's name, both controlled by agent.
+func renderedGateway(agent *agentv1alpha1.PlatformAgent) []client.Object {
+	controller := []metav1.OwnerReference{*metav1.NewControllerRef(agent, agentv1alpha1.GroupVersion.WithKind("PlatformAgent"))}
+	dep := buildA2AGatewayDeployment(agent)
+	dep.OwnerReferences = controller
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Namespace: agent.Namespace, Name: dep.Spec.Template.Spec.ServiceAccountName, OwnerReferences: controller,
+	}}
+	return []client.Object{dep, sa}
+}
+
+// The list names the A2A gateway's ServiceAccount as the rendered gateway
+// Deployment's pod runs it, derived from that Deployment, not from
+// scheduleRunnersUsername; and never the main agent pod's account
+// (gatewayServiceAccountName), where the model runs.
+func TestTheListNamesTheRenderedA2AGatewaysAccountNeverTheModelPods(t *testing.T) {
+	agent := testAgent("kubeagents-system", "platform-agent")
+	want := "system:serviceaccount:kubeagents-system:" + buildA2AGatewayDeployment(agent).Spec.Template.Spec.ServiceAccountName
+	objs := append([]client.Object{agent}, renderedGateway(agent)...)
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
+	got, _, err := scheduleRunnersFor(context.Background(), c, agent.Namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{want}) {
+		t.Fatalf("the list names %v, want the rendered A2A gateway's account %q", got, want)
+	}
+	model := "system:serviceaccount:kubeagents-system:" + gatewayServiceAccountName(agent)
+	if slices.Contains(got, model) || scheduleRunnersUsername(agent) == model {
+		t.Fatalf("the list names the model pod's account %q", model)
+	}
+}
+
+// The list names a gateway only while it's rendered as the agent's own: no
+// Deployment, a Deployment another owner controls, a pod on another account,
+// or a ServiceAccount the agent doesn't control (a namespace admin's, or
+// another agent's broker through spec.security.serviceAccountName) each
+// leave it out.
+func TestTheListNamesOnlyAGatewayRenderedAsTheAgentsOwn(t *testing.T) {
+	const ns = "kubeagents-system"
+	agent := testAgent(ns, "platform-agent")
+	other := testAgent(ns, "other")
+	for _, tc := range []struct {
+		name   string
+		mutate func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object
+		listed bool
+	}{
+		{"rendered", func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object { return []client.Object{dep, sa} }, true},
+		{"no Deployment", func(_ *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object { return []client.Object{sa} }, false},
+		{"no ServiceAccount", func(dep *appsv1.Deployment, _ *corev1.ServiceAccount) []client.Object { return []client.Object{dep} }, false},
+		{"a ServiceAccount nobody controls", func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object {
+			sa.OwnerReferences = nil
+			return []client.Object{dep, sa}
+		}, false},
+		{"a ServiceAccount another agent controls", func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object {
+			sa.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(other, agentv1alpha1.GroupVersion.WithKind("PlatformAgent"))}
+			return []client.Object{dep, sa}
+		}, false},
+		{"a Deployment another agent controls", func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object {
+			dep.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(other, agentv1alpha1.GroupVersion.WithKind("PlatformAgent"))}
+			return []client.Object{dep, sa}
+		}, false},
+		{"a pod on another account", func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object {
+			dep.Spec.Template.Spec.ServiceAccountName = "something-else"
+			return []client.Object{dep, sa}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := renderedGateway(agent)
+			objs := append([]client.Object{agent, other}, tc.mutate(gw[0].(*appsv1.Deployment), gw[1].(*corev1.ServiceAccount))...)
+			c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
+			got, _, err := scheduleRunnersFor(context.Background(), c, ns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if listed := slices.Contains(got, scheduleRunnersUsername(agent)); listed != tc.listed {
+				t.Fatalf("listed = %v (%v), want %v", listed, got, tc.listed)
+			}
+		})
+	}
+}
+
 // With the runners shape, the policy is in place only while the schedule's
-// namespace's ScheduleRunners lists exactly that namespace's gateways: with
-// two agents (the singleton webhook off) both, in any order; missing, with
-// one left out, one more, or another namespace's gateway, it isn't. Another
-// namespace's list never enters this namespace's verdict.
+// namespace's ScheduleRunners lists exactly that namespace's rendered A2A
+// gateways: with two agents (the singleton webhook off) both, in any order;
+// missing, with one left out, one more, or another namespace's gateway, it
+// isn't. An empty list where no gateway is rendered is in place (run-now
+// simply has no runner); a non-empty one there isn't. Another namespace's list
+// never enters this namespace's verdict.
 func TestTheRunnersCreatorPolicyIsInPlaceOnlyWithThisNamespacesList(t *testing.T) {
 	const ns = "kubeagents-system"
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
 	a, b2 := testAgent(ns, "platform-agent"), testAgent(ns, "second")
 	gwA, gwB := scheduleRunnersUsername(a), scheduleRunnersUsername(b2)
 	elsewhere := testAgent("team-b", "platform-agent")
+	rendered := append(renderedGateway(a), renderedGateway(b2)...)
 	for _, tc := range []struct {
-		name    string
-		runners []client.Object
-		inPlace bool
+		name     string
+		gateways []client.Object
+		runners  []client.Object
+		inPlace  bool
 	}{
-		{"both gateways", []client.Object{testRunners(ns, gwA, gwB)}, true},
-		{"both gateways in another order", []client.Object{testRunners(ns, gwB, gwA)}, true},
-		{"another namespace's list drifted", []client.Object{testRunners(ns, gwA, gwB), testRunners("team-b", "system:serviceaccount:team-b:evil")}, true},
-		{"no list", nil, false},
-		{"one gateway left out", []client.Object{testRunners(ns, gwA)}, false},
-		{"one more username", []client.Object{testRunners(ns, gwA, gwB, "system:serviceaccount:kubeagents-system:evil")}, false},
-		{"another namespace's gateway", []client.Object{testRunners(ns, gwA, scheduleRunnersUsername(elsewhere))}, false},
-		{"empty", []client.Object{testRunners(ns)}, false},
-		{"a gateway twice", []client.Object{testRunners(ns, gwA, gwA, gwB)}, false},
+		{"both gateways", rendered, []client.Object{testRunners(ns, gwA, gwB)}, true},
+		{"both gateways in another order", rendered, []client.Object{testRunners(ns, gwB, gwA)}, true},
+		{"another namespace's list drifted", rendered, []client.Object{testRunners(ns, gwA, gwB), testRunners("team-b", "system:serviceaccount:team-b:evil")}, true},
+		{"a gateway rendered and no list", rendered, nil, false},
+		{"one gateway left out", rendered, []client.Object{testRunners(ns, gwA)}, false},
+		{"one more username", rendered, []client.Object{testRunners(ns, gwA, gwB, "system:serviceaccount:kubeagents-system:evil")}, false},
+		{"another namespace's gateway", rendered, []client.Object{testRunners(ns, gwA, scheduleRunnersUsername(elsewhere))}, false},
+		{"the model pod's account", rendered, []client.Object{testRunners(ns, gwA, gwB, "system:serviceaccount:kubeagents-system:"+gatewayServiceAccountName(a))}, false},
+		{"a gateway twice", rendered, []client.Object{testRunners(ns, gwA, gwA, gwB)}, false},
+		{"no gateway rendered and an empty list", nil, []client.Object{testRunners(ns)}, true},
+		{"no gateway rendered and a listed one", nil, []client.Object{testRunners(ns, gwA)}, false},
+		{"no gateway rendered and no list", nil, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, bind := runnersCreatorPolicy(t)
-			objs := append([]client.Object{p, bind, a, b2, elsewhere}, tc.runners...)
+			objs := append([]client.Object{p, bind, a, b2, elsewhere}, tc.gateways...)
+			objs = append(objs, tc.runners...)
 			reader := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
 			uid, why, err := creatorPolicyInPlace(context.Background(), true, reader, self, ns)
 			if err != nil {
@@ -215,9 +315,93 @@ func TestTheRunnersCreatorPolicyIsInPlaceOnlyWithThisNamespacesList(t *testing.T
 	}
 }
 
-// The writer lists every live agent's gateway, sorted, owned by each agent
-// (none a controller), and follows agents arriving and leaving; with none
-// left it deletes the list. An agent on its way out is dropped at once.
+// The ScheduleRunners kind not served (its CRD missing) reads as not in
+// place, a verdict, not an error: the schedule shows CreatorPolicyMissing
+// rather than requeueing for ever.
+func TestAnUnservedScheduleRunnersKindIsNotInPlace(t *testing.T) {
+	const ns = "kubeagents-system"
+	a := testAgent(ns, "platform-agent")
+	objs := append([]client.Object{a}, renderedGateway(a)...)
+	base := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
+	reader := noMatchRunners{Client: base}
+	why, err := scheduleRunnersInPlace(context.Background(), reader, ns)
+	if err != nil || why == "" {
+		t.Fatalf("an unserved ScheduleRunners kind: %q, %v; want not in place with a reason", why, err)
+	}
+}
+
+// noMatchRunners answers every ScheduleRunners read and write as an unserved
+// kind, as the API server does before the CRD is applied.
+type noMatchRunners struct{ client.Client }
+
+func (c noMatchRunners) runnersErr(obj client.Object) error {
+	if _, ok := obj.(*agentv1alpha1.ScheduleRunners); ok {
+		return &meta.NoKindMatchError{GroupKind: agentv1alpha1.GroupVersion.WithKind("ScheduleRunners").GroupKind()}
+	}
+	return nil
+}
+
+func (c noMatchRunners) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.runnersErr(obj); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// forbiddenRunners answers every ScheduleRunners read and write as Forbidden,
+// as the API server does for an operator whose role is behind its image.
+type forbiddenRunners struct{ client.Client }
+
+func (c forbiddenRunners) runnersErr(obj client.Object) error {
+	if _, ok := obj.(*agentv1alpha1.ScheduleRunners); ok {
+		return apierrors.NewForbidden(schema.GroupResource{Group: agentv1alpha1.GroupVersion.Group, Resource: "schedulerunners"}, obj.GetName(), errors.New("no"))
+	}
+	return nil
+}
+
+func (c forbiddenRunners) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.runnersErr(obj); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c forbiddenRunners) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if err := c.runnersErr(obj); err != nil {
+		return err
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+// A role behind the image (Forbidden on the list) or a CRD not yet applied
+// (no kind match) fails neither a pass nor a deletion: nothing reads the list
+// in this release, and the next release's check reads a missing one as not in
+// place.
+func TestAListTheOperatorCantReachFailsNoPass(t *testing.T) {
+	const ns = "kubeagents-system"
+	a := testAgent(ns, "platform-agent")
+	objs := append([]client.Object{a}, renderedGateway(a)...)
+	for _, tc := range []struct {
+		name string
+		c    func(client.Client) client.Client
+	}{
+		{"forbidden", func(c client.Client) client.Client { return forbiddenRunners{Client: c} }},
+		{"kind not served", func(c client.Client) client.Client { return noMatchRunners{Client: c} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.c(fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build())
+			r := &PlatformAgentReconciler{Client: c, APIReader: c}
+			if err := r.reconcileScheduleRunners(context.Background(), ns); err != nil {
+				t.Fatalf("a pass: %v, want it to go on", err)
+			}
+		})
+	}
+}
+
+// The writer lists every live agent's rendered A2A gateway, sorted, owned by
+// each agent (none a controller), and follows agents arriving and leaving;
+// an agent with no rendered gateway leaves an empty list; with no agent left
+// it deletes the list. An agent on its way out is dropped at once.
 func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 	const ns = "kubeagents-system"
 	ctx := context.Background()
@@ -231,6 +415,7 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 		return &got, err
 	}
 
+	// No gateway rendered yet: an empty list.
 	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +423,18 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(got.Spec.Usernames) != 0 {
+		t.Fatalf("with no gateway rendered the list names %v", got.Spec.Usernames)
+	}
+	for _, obj := range renderedGateway(a) {
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = read()
 	if want := []string{scheduleRunnersUsername(a)}; !slices.Equal(got.Spec.Usernames, want) {
 		t.Fatalf("usernames %v, want %v", got.Spec.Usernames, want)
 	}
@@ -249,9 +446,14 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 		t.Fatal("writing one namespace's list wrote another's")
 	}
 
-	// A second agent: both, sorted.
+	// A second agent with its gateway: both, sorted.
 	if err := c.Create(ctx, b2); err != nil {
 		t.Fatal(err)
+	}
+	for _, obj := range renderedGateway(b2) {
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
 		t.Fatal(err)

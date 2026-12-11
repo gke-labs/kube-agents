@@ -719,6 +719,23 @@ func TierAccessDenied(c *RBACChecker) []string {
 // (agentScheduleWriteVerbs, on the namespaced Role) don't, so an older Role that lacks them
 // keeps the schedule controller running, and the renderer reports the
 // refusal itself (reconcileBuiltinSchedules).
+// ScheduleRunnersReadDenied is the read verbs on schedulerunners the
+// operator's role lacks: with any of them missing the ScheduleRunners watch
+// would never sync, so it isn't registered.
+func ScheduleRunnersReadDenied(c *RBACChecker) []string {
+	denied := c.Denied()
+	if len(denied) == 0 {
+		return nil
+	}
+	var out []string
+	for _, tuple := range flattenRequiredPermissions() {
+		if tuple.resource == "schedulerunners" && slices.Contains(rbacReadVerbs, tuple.verb) && slices.Contains(denied, tuple.label) {
+			out = append(out, tuple.label)
+		}
+	}
+	return out
+}
+
 func AgentScheduleAccessDenied(c *RBACChecker) []string {
 	denied := c.Denied()
 	if len(denied) == 0 {
