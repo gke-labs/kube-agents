@@ -700,6 +700,9 @@ var inlineScrubRules = []inlineScrubRule{
 	// redacts a wrapped value's head and leaves its rest behind.
 	{"token-wrapped", scrubWrappedTokens},
 	{"auth-scheme-wrapped", scrubWrappedAuthSchemeCredentials},
+	// Before token-prefix, which would end a JWT's mask where the match
+	// ends and keep the rest of a JWT joined to it (jwtEndThroughOverlap).
+	{"token-jwt-overlap", scrubJWTOverlaps},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
 	{"token-prefix", func(s string, sink secretSink) string {
 		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
@@ -3114,4 +3117,81 @@ func findUnescapedEscapedQuote(s string, q byte) int {
 		}
 	}
 	return -1
+}
+
+var (
+	// jwtAtPattern is the JWT alternative of inlineTokenValuePattern,
+	// anchored, for a JWT read from a given start.
+	jwtAtPattern = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}`)
+	// jwtFirstPartPattern is a JWT's first part from its start.
+	jwtFirstPartPattern = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]*`)
+)
+
+// jwtPrefix is how a JWT's first part starts.
+const jwtPrefix = "eyJ"
+
+// scrubJWTOverlaps reads s as the token-prefix rule does, match by match
+// from the left, and redacts each JWT match whose mask jwtEndThroughOverlap
+// carries past the match's end, through to that end. The whole run goes to
+// sink, so a tracked value starting where the match starts takes all of it,
+// and so does each JWT joined to it (jwtEndThroughOverlap), so a later
+// answer that repeats one alone stays redacted. Every other match is left
+// for token-prefix, which then reads the same matches, a marker standing
+// where this rule redacted.
+func scrubJWTOverlaps(s string, sink secretSink) string {
+	if !strings.Contains(s, jwtPrefix) {
+		return s
+	}
+	var sb strings.Builder
+	last, pos := 0, 0
+	for pos < len(s) {
+		m := inlineTokenValuePattern.FindStringIndex(s[pos:])
+		if m == nil {
+			break
+		}
+		lo, hi := pos+m[0], pos+m[1]
+		end := hi
+		if strings.HasPrefix(s[lo:hi], jwtPrefix) {
+			end = jwtEndThroughOverlap(s, lo, hi, sink)
+		}
+		if end > hi {
+			sb.WriteString(s[last:lo])
+			sb.WriteString(Redacted)
+			sink.emit(s[lo:end])
+			last = end
+		}
+		pos = end
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// jwtEndThroughOverlap returns where the mask of the JWT match s[lo:hi]
+// ends: past every JWT that starts inside its last part and runs on past
+// the end so far. The last part's alphabet takes in a later JWT's start and
+// its first part up to the next ".", so the match alone would end there
+// and keep that JWT's later parts. Each start from the last part's start
+// up to the moving end is tried, so a JWT starting in a joined one's
+// middle part goes too, and each joined JWT that moves the end goes to
+// sink. A start that does not reach past the end skips the rest of its
+// first part: every later start there reaches the same "." with a shorter
+// first part. It reads each start once, in time linear in what it reads.
+func jwtEndThroughOverlap(s string, lo, hi int, sink secretSink) int {
+	end := hi
+	at := lo + strings.LastIndexByte(s[lo:hi], '.') + 1
+	for {
+		i := strings.Index(s[at:end], jwtPrefix)
+		if i < 0 {
+			return end
+		}
+		at += i
+		if m := jwtAtPattern.FindStringIndex(s[at:]); m != nil && at+m[1] > end {
+			sink.emit(s[at : at+m[1]])
+			end = at + m[1]
+		}
+		at += jwtFirstPartPattern.FindStringIndex(s[at:])[1]
+	}
 }
