@@ -2959,13 +2959,19 @@ func isLowerWord(k string) bool {
 	return k != ""
 }
 
+// isLineLeadingKVKey says whether the key at matchStart opens its line: only
+// blanks, or blanks and then one "-" straight before the key, stand between
+// the line start and the key. It walks back from the key and stops at the
+// first byte that is neither.
 func isLineLeadingKVKey(s string, matchStart int) bool {
-	lineStart := 0
-	if nl := strings.LastIndexByte(s[:matchStart], '\n'); nl >= 0 {
-		lineStart = nl + 1
+	i := matchStart
+	if i > 0 && s[i-1] == '-' {
+		i--
 	}
-	prefix := strings.TrimLeft(s[lineStart:matchStart], " \t")
-	return prefix == "" || prefix == "-"
+	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+		i--
+	}
+	return i == 0 || s[i-1] == '\n'
 }
 
 // inlineKVLaterKeyPattern is inlineKVSecretPattern without marks before the
