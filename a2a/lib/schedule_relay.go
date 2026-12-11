@@ -1,6 +1,8 @@
 package lib
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -66,4 +68,55 @@ func ParseScheduleAskSubject(subject string) (string, error) {
 func ValidScheduleReplySubject(reply string) bool {
 	id, ok := strings.CutPrefix(reply, ScheduleReplyPrefix)
 	return ok && oneToken(id)
+}
+
+// ScheduleAsk is one relayed schedule tool call: the caller's credential as
+// the broker received it, and the call's action and arguments. The gateway
+// verifies the credential itself; the broker's word on it counts for nothing.
+type ScheduleAsk struct {
+	Credential string          `json:"credential"`
+	Action     string          `json:"action"`
+	Arguments  json.RawMessage `json:"arguments,omitempty"`
+}
+
+// ScheduleAnswer is the gateway's answer to a ScheduleAsk: a Code from the
+// list below, a plain Text the tool shows the agent, and on success the
+// action's Result.
+type ScheduleAnswer struct {
+	Code   string          `json:"code"`
+	Text   string          `json:"text"`
+	Result json.RawMessage `json:"result,omitempty"`
+}
+
+// The answer codes. Every code but ScheduleCodeOK is a refusal, and the tool
+// answers it as an error result.
+const (
+	ScheduleCodeOK                  = "ok"
+	ScheduleCodeNotAvailable        = "not_available"
+	ScheduleCodeConfirmNotAvailable = "confirm_not_available"
+	ScheduleCodeRefused             = "refused"
+	ScheduleCodeNotFound            = "not_found"
+	ScheduleCodeInvalid             = "invalid"
+)
+
+// MaxScheduleAskBytes bounds one ask on the bus, the broker's request size
+// limit's order.
+const MaxScheduleAskBytes = 64 << 10
+
+// ParseScheduleAsk reads an ask, refusing anything over MaxScheduleAskBytes,
+// unknown fields, or an empty credential or action.
+func ParseScheduleAsk(data []byte) (ScheduleAsk, error) {
+	var ask ScheduleAsk
+	if len(data) > MaxScheduleAskBytes {
+		return ask, fmt.Errorf("the ask is %d bytes, over %d", len(data), MaxScheduleAskBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ask); err != nil {
+		return ScheduleAsk{}, fmt.Errorf("the ask: %w", err)
+	}
+	if ask.Credential == "" || ask.Action == "" {
+		return ScheduleAsk{}, fmt.Errorf("the ask needs a credential and an action")
+	}
+	return ask, nil
 }
