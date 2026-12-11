@@ -579,6 +579,9 @@ func TestAFailedReadFilesPathIsBoundedToTheRoots(t *testing.T) {
 		{"../etc/secret", "other"},
 		{"/wx/a", "other"},
 		{"/opt/data/personal/a", "other"},
+		// The harness reads "~" as its home, which is under no root.
+		{"~/.config/gcloud/credentials.db", "other"},
+		{"~", "other"},
 	}
 	h := newToolLogHarness(t)
 	for i, c := range cases {
@@ -663,5 +666,28 @@ func TestAFailedReadFilesClassIsOneOfTheKnownValues(t *testing.T) {
 	}
 	if l := lines[4]; l["path"] != nil || l["errorClass"] != "refused" {
 		t.Errorf("a never-started call's line %v, want the class and no path", l)
+	}
+}
+
+// A profile task's tool lines carry the workspace as the first root (what a
+// relative path is read against), then the rendered persona the harness
+// reads, whose paths the persona's text gives the model, and the persona
+// mount: a failed read of a persona file the model was told about names it.
+func TestAProfileTasksToolLinesBoundPathsToTheWorkspaceAndPersona(t *testing.T) {
+	w := &profileWorker{pw: ProfileWorkerConfig{Workdir: "/scratch", PersonaDir: "/persona", HarnessPersonaDir: "/var/lib/agent-persona"}, skills: []string{"fleet-audit"}}
+	lines := w.toolLines()
+	if len(lines.Skills) != 1 || lines.Skills[0] != "fleet-audit" {
+		t.Errorf("skills %v, want the worker's", lines.Skills)
+	}
+	l := newToolLog(slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), "task-1", lines)
+	for path, want := range map[string]string{
+		"/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md": "/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md",
+		"/persona/AGENTS.md":     "/persona/AGENTS.md",
+		"references/findings.md": "/scratch/references/findings.md",
+		"/home/node/.config/x":   toolLineOtherPath,
+	} {
+		if got := l.boundedPath(path); got != want {
+			t.Errorf("path %q is %q, want %q", path, got, want)
+		}
 	}
 }

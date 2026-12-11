@@ -156,7 +156,7 @@ Rows 2 and 3 of the hooks design give the line, which that design calls the per-
 adapter writes it at the start of a tool call and at its result, with the task id, a call id, the
 tool's name, the status, the duration that the adapter measures, and the skill's name when the tool
 is the harness's skill tool. The line holds no result, and no tool input apart from that skill's
-name and, for a failed `read_file` (#9028), the path it asked for when it lies under the persona or the workspace (`other` elsewhere) and the failure's class. It ships as each adapter line does: stderr and the node log agent, with the keys of "The task
+name and, for a failed `read_file`, the path it asked for when it lies under the persona or the workspace (`other` elsewhere) and the failure's class. It ships as each adapter line does: stderr and the node log agent, with the keys of "The task
 keys".
 
 The activity entry stays on the bus, and this design does not change it.

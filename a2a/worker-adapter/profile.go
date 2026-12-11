@@ -100,6 +100,11 @@ type ProfileWorkerConfig struct {
 	// content manifest (lib.EnvPersonaIntegrity). A manifest that is
 	// present is checked either way.
 	RequirePersonaIntegrity bool
+	// HarnessPersonaDir is the persona as the harness reads it, rendered by
+	// the operator's init container (/var/lib/agent-persona for core-agent):
+	// the paths the persona's text points the model at. Empty when the
+	// harness reads none.
+	HarnessPersonaDir string
 	// Harness is the persona adapter to render with (persona.CoreAgent).
 	Harness persona.Harness
 	// Workdir is the harness's working directory, the workspace a
@@ -622,6 +627,14 @@ func (w *profileWorker) renew(task string, final bool) {
 	}
 }
 
+// toolLines is a task's per-tool log settings: the persona's skill names,
+// and the roots a failed read's path is written under: the workspace first
+// (what a relative path is read against), then the persona as the harness
+// reads it and as it is mounted.
+func (w *profileWorker) toolLines() *ToolLines {
+	return &ToolLines{Skills: w.skills, PathRoots: []string{w.pw.Workdir, w.pw.HarnessPersonaDir, w.pw.PersonaDir}}
+}
+
 func (w *profileWorker) publish(subject string, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -640,9 +653,8 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg.TaskID = h.offer.TaskID
 	// A copy: this task's additions must not land in the worker's slice.
 	cfg.HarnessEnv = append([]string(nil), w.cfg.HarnessEnv...)
-	// A profile task's tool calls go on the worker's log (toollog.go). A
-	// failed read names its path only under the workspace or the persona.
-	cfg.ToolLines = &ToolLines{Skills: w.skills, PathRoots: []string{w.pw.Workdir, w.pw.PersonaDir}}
+	// A profile task's tool calls go on the worker's log (toollog.go).
+	cfg.ToolLines = w.toolLines()
 	cfg.VerbatimResults = verbatimFor(h.offer.Kind, w.cfg.VerbatimResults)
 	h.done = make(chan turnOutcome, 1)
 	if h.taskCredential == "" {

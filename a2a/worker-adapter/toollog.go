@@ -6,10 +6,10 @@ package workeradapter
 // the time between the two as the adapter measured it. A call of the
 // harness's skill tool also names its skill. A failed read_file call's second
 // line also names the path it asked for and why it failed, as the harness
-// classed it (#9028). The path is bounded as the skill name is: it is written
-// only when, cleaned, it lies under the persona or the workspace root, and is
-// "other" anywhere else, so the key holds no free text from outside those
-// roots. It is cut to the field budget, and written for no successful read
+// classed it (#9028). The path is bounded to the persona's and the
+// workspace's directories: it is written only when, cleaned, it lies under
+// one of them, and is "other" anywhere else, so the key holds no text from
+// outside those roots. It is cut to the field budget, and written for no successful read
 // and no other tool. Beyond that the lines hold no tool
 // input and no result, and they are not audit records: they are what the harness
 // reported, which a process in the worker can omit or forge
@@ -193,7 +193,9 @@ func (l *toolLog) boundedPath(path string) string {
 	if path == "" {
 		return ""
 	}
-	if logSafe(path) != path {
+	// A leading "~" is the harness's home, which no root is: written as
+	// a workspace path it would name a file that was never read.
+	if logSafe(path) != path || strings.HasPrefix(path, "~") {
 		return toolLineOtherPath
 	}
 	if !filepath.IsAbs(path) {
