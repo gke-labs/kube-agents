@@ -112,6 +112,110 @@
         }
       }
     },
+    "teamBindings": {
+      "description": "The TeamBindings of the install, one TeamBinding per entry in the release namespace. Each takes a name, members and clusters, with the limits of the kind's CRD. A list, as profiles.custom is, so no name the installer chose becomes a key. The chart refuses to render with an entry while admissionPolicy.teamBindingPrincipals names no principal.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "members", "clusters"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+          },
+          "members": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 200,
+            "uniqueItems": true,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["backend", "user"],
+              "properties": {
+                "backend": {
+                  "type": "string",
+                  "enum": [
+                    "gchat",
+                    "slack",
+                    "discord",
+                    "a2a-google",
+                    "a2a-entra"
+                  ]
+                },
+                "user": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[^,=\\s\\v\\x85\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$"
+                }
+              }
+            }
+          },
+          "clusters": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "cluster", "namespaces"],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 63,
+                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+                },
+                "cluster": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["projectId", "location", "clusterName"],
+                  "properties": {
+                    "projectId": {
+                      "type": "string",
+                      "maxLength": 63,
+                      "pattern": "^[a-z0-9][a-z0-9-]*$"
+                    },
+                    "location": {
+                      "type": "string",
+                      "maxLength": 63,
+                      "pattern": "^[a-z0-9][a-z0-9-]*$"
+                    },
+                    "clusterName": {
+                      "type": "string",
+                      "maxLength": 63,
+                      "pattern": "^[a-z0-9][a-z0-9-]*$"
+                    }
+                  }
+                },
+                "namespaces": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                    "not": {
+                      "enum": [
+                        "default",
+                        "kube-system",
+                        "kube-public",
+                        "kube-node-lease"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "quotaPreflight": {
       "type": "object",
       "additionalProperties": false,
@@ -1330,6 +1434,15 @@
                   "minLength": 1,
                   "pattern": "^(([0-9]+)y)?(([0-9]+)w)?(([0-9]+)d)?(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?(([0-9]+)ms)?$",
                   "not": { "pattern": "^((0+)(y|w|d|h|m|s|ms))+$" }
+                },
+                "profileTasksFailedRatio": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "profileTasksFailedMinTasks": {
+                  "type": "number",
+                  "minimum": 0
                 },
                 "stalledOnboardingDays": { "type": "number", "minimum": 0 },
                 "stalledOnboardingSilentDays": {
