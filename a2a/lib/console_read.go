@@ -1,0 +1,137 @@
+package lib
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+)
+
+// The console read route (#9208): the web console server asks the gateway for
+// one person's conversations, a conversation's metadata or its transcript,
+// and the gateway answers on the asker's own inbox, bounded by the person the
+// forwarded login token names. The web console's bus principal is the only
+// publisher on the asks and holds no other read of the bus; every principal
+// that reads a2a.> is denied the asks, since each carries a login token.
+const (
+	// ConsoleReadPrefix starts every ask: a2a.console.read.<op>.
+	ConsoleReadPrefix = "a2a.console.read."
+	// ConsoleReadWildcard is what the gateway subscribes.
+	ConsoleReadWildcard = ConsoleReadPrefix + "*"
+	// ConsoleReadReplyPrefix is the only reply namespace an ask may name:
+	// the web console server's own inbox.
+	ConsoleReadReplyPrefix = "_INBOX.web-console."
+
+	ConsoleReadConversations = "conversations"
+	ConsoleReadConversation  = "conversation"
+	ConsoleReadTranscript    = "transcript"
+
+	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
+	ConsoleReadMaxBytes = 32 << 10
+	// ConsoleReadListMax bounds one page of conversations.
+	ConsoleReadListMax = 100
+)
+
+// ConsoleReadOps are the asks the route answers.
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript}
+
+// ParseConsoleReadSubject returns the op an ask's subject names.
+func ParseConsoleReadSubject(subject string) (string, error) {
+	op, ok := strings.CutPrefix(subject, ConsoleReadPrefix)
+	if !ok || !oneToken(op) {
+		return "", errors.New("not a console read subject")
+	}
+	for _, known := range ConsoleReadOps {
+		if op == known {
+			return op, nil
+		}
+	}
+	return "", errors.New("not a console read op")
+}
+
+// ValidConsoleReadReplySubject reports whether reply is under the web console
+// server's own inbox, so an answer can't be steered to another listener.
+func ValidConsoleReadReplySubject(reply string) bool {
+	rest, ok := strings.CutPrefix(reply, ConsoleReadReplyPrefix)
+	if !ok || rest == "" {
+		return false
+	}
+	for _, token := range strings.Split(rest, ".") {
+		if !oneToken(token) {
+			return false
+		}
+	}
+	return true
+}
+
+// ConsoleReadAsk is the body of an ask.
+type ConsoleReadAsk struct {
+	// Token is the ingress gateway's login token, as the web console read
+	// it. Never logged.
+	Token string `json:"token"`
+	// Conversation names one conversation, console:<token>, for the
+	// conversation and transcript ops.
+	Conversation string `json:"conversation,omitempty"`
+	// Limit bounds the conversations op; zero or more than
+	// ConsoleReadListMax is ConsoleReadListMax.
+	Limit int `json:"limit,omitempty"`
+}
+
+// ConsoleReadCode classifies a refusal, so the console can say what to do.
+type ConsoleReadCode string
+
+const (
+	// ConsoleReadRefused: the token was refused, or the route is off.
+	ConsoleReadRefused ConsoleReadCode = "refused"
+	// ConsoleReadUnchecked: the token could not be checked (no key set).
+	ConsoleReadUnchecked ConsoleReadCode = "unchecked"
+	// ConsoleReadNotFound: no such conversation, or not the asker's. The
+	// two are one answer, so the route says nothing of others'.
+	ConsoleReadNotFound ConsoleReadCode = "not-found"
+	// ConsoleReadMalformed: the ask did not decode or named nothing.
+	ConsoleReadMalformed ConsoleReadCode = "malformed"
+	// ConsoleReadUnavailable: the gateway could not read its records.
+	ConsoleReadUnavailable ConsoleReadCode = "unavailable"
+)
+
+// ConsoleReadAnswer is the body of an answer. Exactly one of Code and the
+// payload fields is set.
+type ConsoleReadAnswer struct {
+	Code          ConsoleReadCode          `json:"code,omitempty"`
+	Message       string                   `json:"message,omitempty"`
+	Conversations []ConsoleConversation    `json:"conversations,omitempty"`
+	Conversation  *ConsoleConversation     `json:"conversation,omitempty"`
+	Transcript    []ConsoleTranscriptEntry `json:"transcript,omitempty"`
+}
+
+// ConsoleConversation is one conversation's metadata.
+type ConsoleConversation struct {
+	Key          string    `json:"key"`
+	LastActivity time.Time `json:"lastActivity"`
+	Turns        int       `json:"turns"`
+}
+
+// ConsoleTranscriptEntry is one turn: what was asked and what came back.
+// A turn whose task has aged out of TASKS carries Expired and no text.
+type ConsoleTranscriptEntry struct {
+	TaskID  string    `json:"taskId"`
+	Asked   time.Time `json:"asked"`
+	Ask     string    `json:"ask,omitempty"`
+	Answer  string    `json:"answer,omitempty"`
+	State   string    `json:"state,omitempty"`
+	Expired bool      `json:"expired,omitempty"`
+}
+
+// DecodeConsoleReadAsk decodes an ask strictly.
+func DecodeConsoleReadAsk(data []byte) (ConsoleReadAsk, error) {
+	var ask ConsoleReadAsk
+	if len(data) > ConsoleReadMaxBytes {
+		return ask, errors.New("the ask is larger than a console read takes")
+	}
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ask); err != nil {
+		return ConsoleReadAsk{}, errors.New("the ask does not decode")
+	}
+	return ask, nil
+}
