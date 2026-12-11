@@ -65,6 +65,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // PlatformAgentControllerName is the name this controller records Events
@@ -3502,7 +3503,7 @@ func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *
 	}
 	r.updatePluginStatuses(ctx, agent, agentPlugins, imageVolumeSupported)
 
-	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
+	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, stagerImage: stagerImageRef(), otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
 		inferenceKeys: inferenceKeyCallersFrom(ctx)}
 	held, err := r.heldGitHubOrg(ctx, agent)
 	if err != nil {
@@ -7342,10 +7343,10 @@ func (r *PlatformAgentReconciler) getDeploymentStatusDetails(ctx context.Context
 				if isPluginStagingContainer(cs.Name) {
 					if cs.LastTerminationState.Terminated != nil {
 						term := cs.LastTerminationState.Terminated
-						if isMissingShellFailure(term.ExitCode, term.Message) {
+						if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(term.ExitCode, term.Message) {
 							message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason, term.ExitCode)
 						}
-					} else if isMissingShellFailure(0, cs.State.Waiting.Message) {
+					} else if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(0, cs.State.Waiting.Message) {
 						message = fmt.Sprintf("Container '%s' in pod %s is waiting: %s - staging failed: plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Waiting.Reason)
 					}
 				}
@@ -7358,7 +7359,7 @@ func (r *PlatformAgentReconciler) getDeploymentStatusDetails(ctx context.Context
 					reason = reasonContainerError
 				}
 				message = fmt.Sprintf("Container '%s' in pod %s terminated with exit code %d: %s", cs.Name, pod.Name, cs.State.Terminated.ExitCode, cs.State.Terminated.Message)
-				if isMissingShellFailure(cs.State.Terminated.ExitCode, cs.State.Terminated.Message) {
+				if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(cs.State.Terminated.ExitCode, cs.State.Terminated.Message) {
 					message = fmt.Sprintf("Container '%s' in pod %s failed to stage plugin (exit code %d): plugin image may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", cs.Name, pod.Name, cs.State.Terminated.ExitCode)
 				}
 				return phase, reason, message
@@ -8446,10 +8447,26 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 		// in this pod. A CR init container under a staging name is not the
 		// plugin's, and its failure is not the plugin's either (#9120).
 		staging := map[string]bool{}
+		stager := ""
 		for _, c := range pod.Spec.InitContainers {
+			if isOperatorStagerContainer(c) {
+				stager = c.Image
+			}
 			for _, plugin := range plugins {
 				if isOperatorStagingContainer(c, plugin) {
 					staging[c.Name] = true
+				}
+			}
+		}
+		// The stager runs ahead of every staging container, so while it fails
+		// none of them starts and each plugin staged here waits on it: each is
+		// reported with the stager's failure, not left looking healthy (#9327).
+		if stager != "" {
+			if f, failed := stagerFailure(pod.Status.InitContainerStatuses, stager); failed {
+				for _, plugin := range plugins {
+					if staging[buildPluginStagingContainerName(plugin.Name)] {
+						failures[plugin.Name] = f
+					}
 				}
 			}
 		}
@@ -8468,8 +8485,8 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 						msg := w.Message
 						if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.ExitCode != 0 {
 							term := cs.LastTerminationState.Terminated
-							msg = formatStagingFailureMessage(term.ExitCode, term.Message, plugin.Spec.Image)
-						} else if isMissingShellFailure(0, w.Message) {
+							msg = formatStagingFailureMessage(term.ExitCode, term.Message, plugin.Spec.Image, stagesWithShell(pod.Spec, cs.Name))
+						} else if stagesWithShell(pod.Spec, cs.Name) && isMissingShellFailure(0, w.Message) {
 							msg = fmt.Sprintf("staging init container failed (%s): plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", w.Reason, plugin.Spec.Image)
 						} else if msg == "" {
 							msg = fmt.Sprintf("staging init container failed: %s", w.Reason)
@@ -8482,7 +8499,7 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 				} else if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
 					failures[plugin.Name] = pluginFailure{
 						reason:  pluginFailureReasonStaging,
-						message: formatStagingFailureMessage(t.ExitCode, t.Message, plugin.Spec.Image),
+						message: formatStagingFailureMessage(t.ExitCode, t.Message, plugin.Spec.Image, stagesWithShell(pod.Spec, cs.Name)),
 					}
 				}
 			}
@@ -8507,8 +8524,59 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 	return failures, nil
 }
 
+// stagerFailure is the plugins' failure when the stager's init container
+// status shows it cannot run: its image (the operator's own) not pulled, or
+// the install exiting non-zero. A stager still being created or started is
+// not a failure.
+func stagerFailure(statuses []corev1.ContainerStatus, image string) (pluginFailure, bool) {
+	for _, cs := range statuses {
+		if cs.Name != profilepod.StagerName {
+			continue
+		}
+		prefix := fmt.Sprintf("the staging copier init container %s (operator image %s) did not run, so no plugin was staged", profilepod.StagerName, image)
+		if w := cs.State.Waiting; w != nil {
+			if w.Reason == "ImagePullBackOff" || w.Reason == "ErrImagePull" {
+				return pluginFailure{reason: pluginFailureReasonImagePull, message: fmt.Sprintf("%s: %s", prefix, w.Message)}, true
+			}
+			if w.Reason == reasonContainerCreating || w.Reason == reasonPodInitializing {
+				return pluginFailure{}, false
+			}
+			msg := w.Reason
+			if t := cs.LastTerminationState.Terminated; t != nil && t.ExitCode != 0 {
+				msg = fmt.Sprintf("exited with code %d", t.ExitCode)
+				if t.Message != "" {
+					msg += fmt.Sprintf(" (%s)", t.Message)
+				}
+			} else if w.Message != "" {
+				msg = fmt.Sprintf("%s: %s", w.Reason, w.Message)
+			}
+			return pluginFailure{reason: pluginFailureReasonStaging, message: fmt.Sprintf("%s: %s", prefix, msg)}, true
+		}
+		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
+			msg := fmt.Sprintf("exited with code %d", t.ExitCode)
+			if t.Message != "" {
+				msg += fmt.Sprintf(" (%s)", t.Message)
+			}
+			return pluginFailure{reason: pluginFailureReasonStaging, message: fmt.Sprintf("%s: %s", prefix, msg)}, true
+		}
+	}
+	return pluginFailure{}, false
+}
+
 func isPluginStagingContainer(name string) bool {
 	return strings.HasPrefix(name, pluginStagingContainerPrefix)
+}
+
+// stagesWithShell is whether the pod's init container of that name runs the
+// /bin/sh staging script, the only shape a missing shell can fail. The
+// copier shape runs the operator-supplied static copier instead (#9327).
+func stagesWithShell(spec corev1.PodSpec, name string) bool {
+	for _, c := range spec.InitContainers {
+		if c.Name == name {
+			return len(c.Command) > 0 && (c.Command[0] == "/bin/sh" || c.Command[0] == "sh")
+		}
+	}
+	return false
 }
 
 func isMissingShellFailure(exitCode int32, msg string) bool {
@@ -8526,12 +8594,15 @@ func isMissingShellFailure(exitCode int32, msg string) bool {
 // formatStagingFailureMessage constructs an informative error message when a staging init container fails.
 // If the container exited with code 127 or the failure indicates a missing shell, it clarifies that
 // the plugin image may be outdated or missing /bin/sh (required on clusters using init container staging).
-func formatStagingFailureMessage(exitCode int32, termMsg string, pluginImage string) string {
+// The missing-shell explanation is given only when the container ran the
+// shell script: on the copier shape (#9327) an ENOENT from the copier says
+// nothing about a shell, and blaming one would send the user the wrong way.
+func formatStagingFailureMessage(exitCode int32, termMsg string, pluginImage string, ranShell bool) string {
 	baseMsg := fmt.Sprintf("staging init container exited with code %d", exitCode)
 	if termMsg != "" {
 		baseMsg = fmt.Sprintf("%s (%s)", baseMsg, termMsg)
 	}
-	if isMissingShellFailure(exitCode, termMsg) {
+	if ranShell && isMissingShellFailure(exitCode, termMsg) {
 		return fmt.Sprintf("%s: plugin image '%s' may be outdated or missing /bin/sh (init container staging requires a minimal shell such as busybox:musl or alpine)", baseMsg, pluginImage)
 	}
 	return baseMsg

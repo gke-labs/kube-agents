@@ -16,6 +16,17 @@ func renderGatewayPod(agent *agentv1alpha1.PlatformAgent) corev1.PodSpec {
 	return buildPodTemplateSpec(agent, "h", "h", "h", "h", nil, renderOptions{}).Spec
 }
 
+// testStagerImage is an operator image by digest, as SetStagerImage records it.
+const testStagerImage = "registry.example/k8s-operator@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// renderStagedGatewayPod is the gateway pod staging one plugin with the
+// stager, the shape that adds the stager's init container and volume.
+func renderStagedGatewayPod(agent *agentv1alpha1.PlatformAgent) corev1.PodSpec {
+	plugin := pluginVolumeTestPlugin("x", agent.Name)
+	return buildPodTemplateSpec(agent, "h", "h", "h", "h", []*agentv1alpha1.AgentPlugin{plugin},
+		renderOptions{imageVolumeSupported: false, stagerImage: testStagerImage}).Spec
+}
+
 // gatewayVolumeGuarded reports whether a CR volume under name is refused and
 // stripped by one of the reservations the gateway pod has.
 func gatewayVolumeGuarded(agent *agentv1alpha1.PlatformAgent, name string) bool {
@@ -34,7 +45,11 @@ func TestEveryGatewayVolumeNameIsReserved(t *testing.T) {
 	// rendered under only one of them is still checked against the classifier.
 	rendered := map[string]bool{}
 	for shape, tc := range scheduleDestinationsAgents() {
-		for _, v := range renderGatewayPod(tc.agent).Volumes {
+		for _, v := range slices.Concat(renderGatewayPod(tc.agent).Volumes, renderStagedGatewayPod(tc.agent).Volumes) {
+			// A plugin's own volume has its own reservation (platformagent_plugin_volume_names.go).
+			if strings.HasPrefix(v.Name, pluginVolumeNamePrefix) {
+				continue
+			}
 			rendered[v.Name] = true
 			if !gatewayVolumeGuarded(tc.agent, v.Name) {
 				t.Errorf("%s: the gateway pod renders volume %q with no reservation: add it to platformagent_gateway_volume_names.go", shape, v.Name)

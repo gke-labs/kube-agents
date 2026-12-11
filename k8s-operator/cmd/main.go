@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -309,7 +310,12 @@ func main() {
 	// (controller.SetRunningOperatorImage): an env var left behind by an
 	// image bump would otherwise derive the gateway and broker of an older
 	// release. Unread (off the cluster, or the GET failed), the guard refuses.
-	if runningImage := discoverOwnImage(mgr.GetAPIReader()); runningImage != "" {
+	runningImage, runningImageID := discoverOwnImage(mgr.GetAPIReader())
+	// The stager's image: this one, by the digest the pod runs, so the copier
+	// staged pods run is this operator's (controller.SetStagerImage). Without
+	// a digest the render keeps the shell staging scripts.
+	controller.SetStagerImage(controller.StagerImageRef(runningImage, runningImageID))
+	if runningImage != "" {
 		controller.SetRunningOperatorImage(runningImage)
 		if os.Getenv(operatorImageEnv) == "" && os.Getenv(platformAgentImageEnv) == "" {
 			setupLog.Info("Auto-discovered operator container image from pod spec", "image", runningImage)
@@ -553,21 +559,72 @@ func main() {
 // discoverOwnImage is the image of this pod's manager container (or its only
 // container), read through the API from the pod named by HOSTNAME in the
 // service account's namespace, or "" when any of that can't be read.
-func discoverOwnImage(reader client.Reader) string {
+func discoverOwnImage(reader client.Reader) (image, imageID string) {
 	podName := os.Getenv(ownPodNameEnv)
 	nsBytes, err := os.ReadFile(serviceAccountNamespaceFile)
 	if err != nil || podName == "" {
-		return ""
+		return "", ""
 	}
-	var pod corev1.Pod
-	if err := reader.Get(context.Background(), types.NamespacedName{Namespace: strings.TrimSpace(string(nsBytes)), Name: podName}, &pod); err != nil {
-		setupLog.Info("Could not read the operator's own pod; the run claims switch stays refused", "error", err.Error())
-		return ""
+	key := types.NamespacedName{Namespace: strings.TrimSpace(string(nsBytes)), Name: podName}
+	read := func() (string, string, error) {
+		var pod corev1.Pod
+		if err := reader.Get(context.Background(), key, &pod); err != nil {
+			return "", "", err
+		}
+		image, imageID := ownContainerImage(&pod)
+		return image, imageID, nil
 	}
+	return waitForOwnDigest(read, ownDigestWait, time.Second)
+}
+
+// ownDigestWait bounds how long startup waits for the kubelet to report the
+// running digest. Under the liveness probe's window, so a slow report delays
+// the manager rather than restarting it.
+const ownDigestWait = 30 * time.Second
+
+// waitForOwnDigest reads the operator's own image and, while its spec image
+// carries no digest and the status has not reported one yet, reads it again
+// every interval until wait has passed. The kubelet writes a container's
+// imageID to the API after the container starts, so a first read can race
+// it; without the wait, a restart that lost the race would render the shell
+// staging scripts for that operator's whole life, and every staged pod would
+// roll each time a restart won or lost it (#9327).
+func waitForOwnDigest(read func() (string, string, error), wait, interval time.Duration) (image, imageID string) {
+	deadline := time.Now().Add(wait)
+	for {
+		img, id, err := read()
+		if err != nil {
+			setupLog.Info("Could not read the operator's own pod; the run claims switch stays refused and staging keeps the shell scripts", "error", err.Error())
+			return "", ""
+		}
+		if img == "" || controller.StagerImageRef(img, id) != "" {
+			return img, id
+		}
+		if !time.Now().Before(deadline) {
+			setupLog.Error(nil, "The operator's pod reports no image digest; staging keeps the shell scripts, so an image without /bin/sh cannot be staged until the operator restarts", "image", img, "waited", wait.String())
+			return img, id
+		}
+		time.Sleep(interval)
+	}
+}
+
+// ownContainerImage is the manager container's spec image and the imageID
+// its status reports ("" until the kubelet has pulled it).
+func ownContainerImage(pod *corev1.Pod) (image, imageID string) {
+	var name string
 	for _, c := range pod.Spec.Containers {
 		if (c.Name == managerContainerName || len(pod.Spec.Containers) == 1) && c.Image != "" {
-			return c.Image
+			name, image = c.Name, c.Image
+			break
 		}
 	}
-	return ""
+	if image == "" {
+		return "", ""
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == name {
+			imageID = cs.ImageID
+		}
+	}
+	return image, imageID
 }
