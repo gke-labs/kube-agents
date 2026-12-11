@@ -6767,7 +6767,7 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
 
     `container clusters describe` and `list`, `node-pools describe` and
     `list`, and the gke MCP server's get_cluster, list_clusters,
-    get_node_pool and list_node_pools return node configs. The broker parses a
+    get_node_pool, list_node_pools and run_preflight_check return node configs. The broker parses a
     JSON answer and takes every value out of every map under a `metadata` key,
     keeping the keys; a YAML format becomes JSON; a value, table or csv format,
     filter, sort or flatten passes only when none of its keys reaches
@@ -6899,7 +6899,7 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
             {"type": "resource", "resource": {"text": json.dumps(self.CLUSTER)}},
             {"type": "text", "text": json.dumps(self.CLUSTER)}]}}).encode())
         self.assertNotIn(self.VALUE.encode(), out)
-        self.assertEqual({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"}, set(cm.MCP_TOOLS))
+        self.assertEqual({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools", "run_preflight_check"}, set(cm.MCP_TOOLS))
 
     def test_A3_an_unlisted_container_methods_entry_never_comes_back(self) -> None:
         im = h.instance_metadata

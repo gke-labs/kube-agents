@@ -927,6 +927,7 @@ class NodeMetadataReplyTest(unittest.TestCase):
         ("get_node_pool", {"name": f"{CLUSTER_NAME}/nodePools/np"}),
         ("list_node_pools", {"parent": CLUSTER_NAME}),
         ("list_clusters", {"parent": "projects/p/locations/-"}),
+        ("run_preflight_check", {"name": f"{CLUSTER_NAME}/nodePools/np"}),
     )
 
     def setUp(self):

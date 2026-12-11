@@ -6,8 +6,8 @@ reads return those values, for every caller, unless the broker takes them out:
 
   - `container clusters describe` and `container clusters list`;
   - `container node-pools describe` and `container node-pools list`;
-  - the gke MCP server's get_cluster, list_clusters, get_node_pool and
-    list_node_pools (MCP_TOOLS, redact_mcp_reply).
+  - the gke MCP server's get_cluster, list_clusters, get_node_pool,
+    list_node_pools and run_preflight_check (MCP_TOOLS, redact_mcp_reply).
 
 The keys stay, so a read can still tell which keys are set. For the gcloud
 reads the broker:
@@ -490,7 +490,7 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError(f"repeated key {key!r}")
         out[key] = value
     return out
-MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"})
+MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools", "run_preflight_check"})
 
 
 def mcp_tool(server_name: str, message: Any) -> str | None:

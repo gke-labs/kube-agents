@@ -7306,8 +7306,8 @@ Mutation(
     Mutation(
         'A3-node-metadata-mcp-list-clusters-left-out',
         'agents/platform/scripts/container_metadata.py',
-        ('MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"})\n',
-         'MCP_TOOLS = frozenset({"get_cluster", "get_node_pool", "list_node_pools"})\n'),
+        ('MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools", "run_preflight_check"})\n',
+         'MCP_TOOLS = frozenset({"get_cluster", "get_node_pool", "list_node_pools", "run_preflight_check"})\n'),
         'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
         'relay list_clusters, whose clusters carry node configs, whole',
     ),
