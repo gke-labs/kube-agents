@@ -72,6 +72,11 @@
 # released uid ever existed without it. Keep it that way. A change that would stop protecting the
 # creator or provenance keys, even briefly, must ship as a new policy object (a new name), so its uid
 # changes and every earlier stamp needs re-adoption. Never loosen this one in place.
+# That rule is about editing the shipped policy on a live install, which the operator's shape check
+# (creatorPolicyLoosened) reads as loosened. A release may still change the shipped shape, as long as
+# it changes the operator's expected shape in the same release (the ScheduleRunners alternatives,
+# #9233): that is a new shape the operator recognises, not an in-place edit, and the creator and
+# provenance keys stay protected from everyone but their named writers.
 #
 # The operator's identity is listed below: the kustomize path's here, and the release's in the
 # chart's copy (hack/sync-chart-manifests.sh). DELETE is not matched: deleting a schedule names
