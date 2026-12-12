@@ -394,10 +394,6 @@ _TOKEN_DOOR_PORTS = (
     ("AGENT_INJECT_LOCAL_PORT", _INJECT_DEFAULT_LOCAL_PORT, "AGENT_INJECT_URL"),
     ("AGENT_A2A_DOOR_LOCAL_PORT", _A2A_DOOR_DEFAULT_LOCAL_PORT, "AGENT_A2A_DOOR_URL"),
 )
-# The infrastructure reason when first tunnel setup finds a foreign listener
-# on the inject door's port: refused at once, never retried as a tunnel that
-# would not come up.
-_INJECT_SETUP_REFUSED = "the inject tunnel was refused at setup"
 #: The longest a door ask waits between reads of its task.
 _A2A_DOOR_ASK_POLL_CEILING = 5.0
 # The trajectory entries a card-wait run or a door ask records for the door:
@@ -5163,7 +5159,7 @@ class KubeAgentsHarness(AgentHarness):
                     _tunnel(reset=False)
                     break
                 except _ForeignListener as exc:
-                    return _infra_failure(f"{_INJECT_SETUP_REFUSED}: {exc}")
+                    return _infra_failure(str(exc))
                 except RuntimeError as exc:
                     failures += 1
                     if failures >= _MAX_TRANSPORT_FAILURES:
@@ -5428,7 +5424,7 @@ class KubeAgentsHarness(AgentHarness):
                     _tunnel(reset=False)
                     break
                 except _ForeignListener as exc:
-                    return _infra_failure(f"{_INJECT_SETUP_REFUSED}: {exc}")
+                    return _infra_failure(str(exc))
                 except RuntimeError as exc:
                     failures += 1
                     if failures >= _MAX_TRANSPORT_FAILURES:
@@ -6705,7 +6701,7 @@ class KubeAgentsHarness(AgentHarness):
                 _tunnel(reset=False)
                 break
             except _ForeignListener as exc:
-                return _infra_failure(f"{_INJECT_SETUP_REFUSED}: {exc}")
+                return _infra_failure(str(exc))
             except RuntimeError as exc:
                 transport_failures += 1
                 _log.warning(
