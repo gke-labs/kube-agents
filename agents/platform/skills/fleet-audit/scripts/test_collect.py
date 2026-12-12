@@ -14214,8 +14214,28 @@ class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
         self.assertNotIn(self.SLUG, self.unevaluated(result))
         self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
         limitations = result.get("limitations") or ""
-        self.assertIn("storefront", limitations)
-        self.assertIn("catalog-readers", limitations)
+        self.assertIn("namespace storefront", limitations)
+        # A RoleBinding's name is unique only within its namespace.
+        self.assertIn("RoleBinding/storefront/catalog-readers", limitations)
+
+    def test_a_namespace_group_grant_over_no_reported_workload_records_nothing(self):
+        grant = role_binding("ClusterRole", "view", [subject("Group", "system:serviceaccounts:storefront")], ns="storefront")
+        grant["metadata"]["name"] = "catalog-readers"
+        result = self.run_cluster(["billing"], [grant])
+        self.assertEqual(self.flagged_namespaces(result), {"billing"})
+        self.assertFalse(result.get("limitations"))
+
+    def test_a_reason_names_five_broad_bindings_then_counts_the_rest(self):
+        bindings = []
+        for i in range(1, 7):
+            broad = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
+            broad["metadata"]["name"] = f"browse-{i}"
+            bindings.append(broad)
+        reason = self.unevaluated(self.run_cluster(["shop"], bindings))[self.SLUG]
+        for i in range(1, 6):
+            self.assertIn(f"ClusterRoleBinding/browse-{i}", reason)
+        self.assertNotIn("browse-6", reason)
+        self.assertIn("and 1 more", reason)
 
     def test_a_broad_binding_that_hides_no_workload_records_nothing(self):
         # The only named-account workload has its token off, so 2.14 had
