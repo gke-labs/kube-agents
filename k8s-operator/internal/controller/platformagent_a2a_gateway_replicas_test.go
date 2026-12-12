@@ -594,3 +594,43 @@ func TestTheGatewayBudgetRecoversFromAForeignBudgetField(t *testing.T) {
 		t.Errorf("maxUnavailable = %v, want 1", pdb.Spec.MaxUnavailable)
 	}
 }
+
+// TestASwitchToRecreateChangesTheReplicaCountFirst: the four live-against-
+// render combinations of strategy and replica count, plus the wait on the
+// Deployment controller and the cases that never sequence (#9399). Only a
+// switch from RollingUpdate to Recreate that changes the count goes in two
+// writes; the count first.
+func TestASwitchToRecreateChangesTheReplicaCountFirst(t *testing.T) {
+	deployment := func(strategy appsv1.DeploymentStrategyType, replicas int32, generation, observed int64) *appsv1.Deployment {
+		d := &appsv1.Deployment{}
+		d.Generation = generation
+		d.Status.ObservedGeneration = observed
+		d.Spec.Replicas = ptr.To(replicas)
+		d.Spec.Strategy.Type = strategy
+		return d
+	}
+	const ru, rc = appsv1.RollingUpdateDeploymentStrategyType, appsv1.RecreateDeploymentStrategyType
+	render := deployment(rc, 1, 0, 0)
+	for _, tc := range []struct {
+		name   string
+		live   *appsv1.Deployment
+		exists bool
+		render *appsv1.Deployment
+		want   a2aGatewayRecreateStep
+	}{
+		{"RollingUpdate, count differs: the count first", deployment(ru, 2, 4, 4), true, render, a2aGatewayScaleFirst},
+		{"RollingUpdate, count differs, controller behind: still the count first", deployment(ru, 2, 5, 4), true, render, a2aGatewayScaleFirst},
+		{"RollingUpdate, count matches, observed: the switch", deployment(ru, 1, 5, 5), true, render, a2aGatewayApplyAll},
+		{"RollingUpdate, count matches, not yet observed: wait", deployment(ru, 1, 5, 4), true, render, a2aGatewayWaitForScale},
+		{"Recreate, count differs: one write", deployment(rc, 2, 5, 4), true, render, a2aGatewayApplyAll},
+		{"Recreate, count matches: one write", deployment(rc, 1, 5, 4), true, render, a2aGatewayApplyAll},
+		{"no live Deployment: one write", &appsv1.Deployment{}, false, render, a2aGatewayApplyAll},
+		{"a render on RollingUpdate (scale-out): one write", deployment(rc, 1, 5, 4), true, deployment(ru, 2, 0, 0), a2aGatewayApplyAll},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := a2aGatewayRecreateStepFor(tc.live, tc.exists, tc.render); got != tc.want {
+				t.Errorf("step %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

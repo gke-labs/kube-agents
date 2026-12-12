@@ -9571,6 +9571,30 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// held gateway pays no Secret read; once one exists this is one Get per
 	// referenced Secret per pass, the cost the other two stamped pods already
 	// carry.
+	// A switch to Recreate that also changes the replica count goes in two
+	// writes, the count first (a2aGatewayRecreateStepFor, #9399). Both
+	// steps return before the Deployment apply and everything after it; the
+	// next pass runs them.
+	switch a2aGatewayRecreateStepFor(liveGateway, gatewayExists, dep) {
+	case a2aGatewayScaleFirst:
+		replicas := ptr.Deref(dep.Spec.Replicas, 1)
+		// A merge patch of spec.replicas alone: an apply that omitted the
+		// strategy and template would drop the operator's ownership of them.
+		// The next full apply forces ownership of the count back.
+		scale := client.RawPatch(types.MergePatchType, fmt.Appendf(nil, `{"spec":{"replicas":%d}}`, replicas))
+		if err := r.Patch(ctx, liveGateway, scale, client.FieldOwner(fieldOwner)); err != nil {
+			return state, fmt.Errorf("failed to scale the A2A gateway Deployment before switching it to Recreate: %w", err)
+		}
+		logf.FromContext(ctx).Info("scaled the A2A gateway Deployment ahead of its switch to Recreate; the switch waits for the Deployment controller to observe it",
+			"deployment", dep.Name, "replicas", replicas)
+		state.leaseRequeue = minPositive(state.leaseRequeue, a2aGatewayScaleSettleRecheck)
+		return state, nil
+	case a2aGatewayWaitForScale:
+		r.noteA2AGatewayScaleHold(ctx, agent, liveGateway, time.Now())
+		state.leaseRequeue = minPositive(state.leaseRequeue, a2aGatewayScaleSettleRecheck)
+		return state, nil
+	}
+	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))
 	if err := r.stampSecretEnvHash(ctx, agent, dep, &dep.Spec.Template); err != nil {
 		return state, err
 	}

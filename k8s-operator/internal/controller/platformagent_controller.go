@@ -663,6 +663,13 @@ type PlatformAgentReconciler struct {
 	// goes once per request and kind of reason, not once per pass. Keyed by
 	// ObjectKey, value "<nonce>/<kind>".
 	busReshapeRefused sync.Map
+	// gatewayScaleHeld records, per CR, the gateway Deployment generation a
+	// switch to Recreate is waiting on and when the wait began
+	// (a2aGatewayScaleHold), so a kube-controller-manager that never
+	// observes the scale is logged once past a2aGatewayScaleSettleWarnAfter
+	// rather than looking like an operator hang. Keyed by ObjectKey. A
+	// restart starts the clock again.
+	gatewayScaleHeld sync.Map
 	// prunedBusMigrationStatus records, per CR, that a status write carrying
 	// status.busMigration came back without it: the served CRD predates the
 	// field. A run the API server drops is gone by the next pass, which would
