@@ -1275,9 +1275,9 @@ _FLEET_MEMBERSHIP_READER_ROLE = "membership-reader"
 _FLEET_MEMBERSHIP_API_GROUP = "hub.gke.io"
 _FLEET_MEMBERSHIP_RESOURCE = "memberships"
 _READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
-# How many group bindings a §2.14 set-aside reason names before it gives a
-# count for the rest, so one cluster's line stays readable in the report.
-_SET_ASIDE_BINDINGS_SHOWN = 5
+# How many bindings, and how many hidden workloads, a §2.14 set-aside note
+# names before it gives a count for the rest, so the line stays readable.
+_SET_ASIDE_NAMES_SHOWN = 5
 # The same finding on a cluster where a group binding grants every
 # ServiceAccount a read of its own fleet membership and the check treated that
 # read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
@@ -10122,7 +10122,7 @@ def _sa_groups_granted(context: dict) -> tuple[list[str], dict[str, list[str]], 
     `system:serviceaccounts:<ns>` group is granted anything to the bindings
     that grant it, which covers only the ServiceAccounts in `<ns>` -- one
     namespace's grant must not silence the check for the rest of the cluster.
-    The names are what `_unbound_sa_set_aside` writes into the manifest.
+    The names are what `_unbound_sa_set_aside` writes into the manifest's `notes`.
     `fleet_reads` names each ClusterRoleBinding of GKE's fleet membership read
     grant to one of the universal groups that was set aside
     (`_is_fleet_membership_reader`), so a finding can say what the check did
@@ -10159,69 +10159,65 @@ def _sa_groups_granted(context: dict) -> tuple[list[str], dict[str, list[str]], 
     return sorted(universal), {ns: sorted(refs) for ns, refs in namespaces.items()}, sorted(fleet_reads)
 
 
-def _name_bindings(refs: list[str]) -> str:
-    """The first `_SET_ASIDE_BINDINGS_SHOWN` binding names, then a count."""
-    shown = ", ".join(refs[:_SET_ASIDE_BINDINGS_SHOWN])
-    more = len(refs) - _SET_ASIDE_BINDINGS_SHOWN
+def _name_first(refs: list[str]) -> str:
+    """The first `_SET_ASIDE_NAMES_SHOWN` names, then a count of the rest."""
+    shown = ", ".join(refs[:_SET_ASIDE_NAMES_SHOWN])
+    more = len(refs) - _SET_ASIDE_NAMES_SHOWN
     return f"{shown} and {more} more" if more > 0 else shown
 
 
-def _unbound_sa_set_aside(context: dict) -> tuple[str, str]:
-    """What §2.14 set aside on this cluster, as `(unevaluated, limitation)`.
+def _name_hidden(workloads: list[dict]) -> str:
+    """How many workloads a set-aside hid, and the first of them."""
+    noun = "workload" if len(workloads) == 1 else "workloads"
+    refs = [f"{wl['kind']}/{wl['ns']}/{wl['name']}" for wl in workloads]
+    return f"it hid {len(workloads)} {noun}: {_name_first(refs)}"
 
-    Without this a cluster where a broad group grant silenced the check and a
+
+def _unbound_sa_set_aside(context: dict) -> str:
+    """The manifest `notes` sentence for what §2.14 set aside on this cluster.
+
+    Without it a cluster where a broad group grant silenced the check and a
     clean cluster read the same: no candidate, and a command recorded as run.
 
-    `unevaluated` is the `checks_unevaluated` reason when a group covering
-    every ServiceAccount is granted a role (`_sa_groups_granted`'s
-    `universal`) and the check would otherwise have reported a workload,
-    naming the bindings (the first `_SET_ASIDE_BINDINGS_SHOWN`, then a count).
-    The same sentence is also returned as `limitation`, so the drafted report
-    names the bindings. Not `checks_not_applicable`: the check
-    cleared nothing there, and a not-applicable entry leaves the coverage
-    denominator, so `finish` would resolve every open 2.14 finding on the
-    cluster.
+    A grant to a group covering every ServiceAccount (`_sa_groups_granted`'s
+    `universal`) sets the check aside for the cluster; a
+    `system:serviceaccounts:<ns>` grant, for that namespace. The sentence
+    names the bindings and the workloads the check would otherwise have
+    reported, and is empty when the grant hid none.
 
-    `limitation` is the manifest's `limitations` line for namespaces whose own
-    `system:serviceaccounts:<ns>` grant set aside a workload the check would
-    otherwise have reported, naming the namespace and the bindings. That
-    case cannot go in `checks_unevaluated`, which is per check and per
-    cluster: it would drop the check's candidates in every other namespace.
-    A `limitations` line keeps them; the SOP has the agent copy it, and
-    `finish` refuses the cluster if its `limitations` is empty, so the run
-    reads as partial for that cluster.
-
-    Both are empty when nothing was set aside.
+    A note, not a coverage gap: such a grant is a lasting posture, and as a
+    gap it would hold every run partial and stop `finish` resolving any
+    finding in the stream for as long as it stands. The check did run, so
+    an open 2.14 finding on the cluster resolves: with the grant in place
+    its claim that nothing grants the ServiceAccount anything no longer
+    holds.
     """
     universal, granted_namespaces, _ = _sa_groups_granted(context)
-    # A workload the check would report with no group grant counted. With none,
-    # the grant hid nothing and the check ran clean or, on an empty scope, the
-    # empty-scope declaration says so; recording a gap there would be false.
-    shielded_workloads = _unbound_sa_workloads(context, granted_namespaces={})
-    if universal and shielded_workloads:
-        verb = "grants" if len(universal) == 1 else "grant"
-        why = (
-            f"{_name_bindings(universal)} {verb} a role to every ServiceAccount by "
-            "group, so this check's claim that nothing has granted a ServiceAccount "
-            "anything is false for all of them. The check reported nothing on this "
-            "cluster for that reason; it did not find the cluster clean."
-        )
-        # The same sentence as a limitation: `draft` copies the entry's
-        # `limitations` but only the slug of a `checks_unevaluated` entry, so
-        # without it the published gap would name no binding.
-        return f"Undetermined: {why}", f"§2.14 (unbound-sa-automount) was set aside: {why}"
+    shielded = [wl for wl, _ in _unbound_sa_workloads(context, granted_namespaces={})]
     if universal:
-        return "", ""
-    shielded = sorted({wl["ns"] for wl, _ in shielded_workloads} & set(granted_namespaces))
-    if not shielded:
-        return "", ""
-    named = "; ".join(f"namespace {ns} by {_name_bindings(granted_namespaces[ns])}" for ns in shielded)
+        if not shielded:
+            return ""
+        verb = "grants" if len(universal) == 1 else "grant"
+        return (
+            f"§2.14 (unbound-sa-automount) was set aside: {_name_first(universal)} {verb} a role "
+            "to every ServiceAccount by group, so the check's claim that nothing has granted a "
+            f"ServiceAccount anything is false on this cluster; {_name_hidden(shielded)}. The "
+            "note goes when the grant does, or once each of these workloads turns its token "
+            "off or gets a binding of its own."
+        )
+    by_ns: dict[str, list[dict]] = {}
+    for wl in shielded:
+        if wl["ns"] in granted_namespaces:
+            by_ns.setdefault(wl["ns"], []).append(wl)
+    if not by_ns:
+        return ""
+    named = "; ".join(
+        f"namespace {ns} by {_name_first(granted_namespaces[ns])} ({_name_hidden(by_ns[ns])})"
+        for ns in sorted(by_ns)
+    )
     return (
-        "",
-        f"§2.14 (unbound-sa-automount) was set aside where a binding grants a "
-        f"role to every ServiceAccount in the namespace by group ({named}): "
-        "its workloads there were not checked, and the check did not find "
-        "them clean.",
+        "§2.14 (unbound-sa-automount) was set aside where a binding grants a role to every "
+        f"ServiceAccount in the namespace by group: {named}. Those workloads were not checked."
     )
 
 
@@ -10307,7 +10303,7 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
     """
     universal, granted_namespaces, fleet_reads = _sa_groups_granted(context)
     if universal:
-        return []  # `_unbound_sa_set_aside` records why in the manifest
+        return []  # `_unbound_sa_set_aside` records why in the manifest's `notes`
     hits = []
     for wl, sa_name in _unbound_sa_workloads(context, granted_namespaces):
         hits.append(
@@ -14921,11 +14917,9 @@ def _collect_compliance(
     sa_record = _record(paged_text(SERVICEACCOUNT_DUMP_KINDS), sa_result)
     commands["default-sa-automount"] = sa_record
     commands["unbound-sa-automount"] = sa_record
-    sa_unevaluated, sa_limitation = _unbound_sa_set_aside(context)
-    if sa_unevaluated:
-        context.setdefault("unevaluated", {})["unbound-sa-automount"] = sa_unevaluated
-    if sa_limitation:
-        context.setdefault("limitations", []).append(sa_limitation)
+    sa_note = _unbound_sa_set_aside(context)
+    if sa_note:
+        context["notes"] = sa_note
 
     describe_argv = [
         "gcloud", "container", "clusters", "describe", name, "--location", location, "--project", project,
@@ -16188,11 +16182,8 @@ def collect_cluster(
     }
     if checks_not_applicable:
         result["checks_not_applicable"] = checks_not_applicable
-    # A gap inside a check that still ran: the agent copies it into the
-    # cluster's `limitations` (`finish` refuses an empty one), so the run
-    # reads as partial there.
-    if collected.context.get("limitations"):
-        result["limitations"] = " ".join(collected.context["limitations"])
+    if collected.context.get("notes"):
+        result["notes"] = collected.context["notes"]
     # Only the compliance context builder reads `gcp`, so only its entries
     # carry these keys.
     result.update(collected.context.get("kcc_health") or {})

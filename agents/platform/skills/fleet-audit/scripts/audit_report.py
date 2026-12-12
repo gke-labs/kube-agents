@@ -8448,12 +8448,12 @@ def cross_check_manifest(data: dict, manifest: dict) -> None:
             for entry in manifest_cluster.get("checks_not_applicable") or []
             if isinstance(entry, dict)
         }
-        # A check whose own read failed, or whose inputs could not decide it,
-        # did not run and is not inapplicable, so it may sit in neither list; it belongs in `limitations`, which
+        # A check whose own read failed did not run and is not inapplicable,
+        # so it may sit in neither list; it belongs in `limitations`, which
         # makes the run partial and keeps every finding it filed here open.
         # Declared not applicable instead, it would leave the denominator and
-        # a clean document would resolve those findings over a check that
-        # never ran.
+        # a clean document would resolve those findings over a read that never
+        # happened.
         collector_unevaluated = {
             str(entry.get("check"))
             for entry in manifest_cluster.get("checks_unevaluated") or []
@@ -8464,9 +8464,8 @@ def cross_check_manifest(data: dict, manifest: dict) -> None:
             raise ValidationError(
                 f"scope.clusters: {name!r} reports {', '.join(repr(s) for s in misfiled)} "
                 f"as run or not applicable, but the collector manifest for {audit_id} "
-                f"lists them in checks_unevaluated on {name!r}: a read each check "
-                "depends on failed or its inputs could not decide it, so it neither "
-                "ran nor was found inapplicable. "
+                f"lists them in checks_unevaluated on {name!r}: the read each check "
+                "depends on failed, so it neither ran nor was found inapplicable. "
                 "Leave them out of checks_run and checks_not_applicable and name "
                 "them in this target's `limitations`."
             )
@@ -8475,8 +8474,8 @@ def cross_check_manifest(data: dict, manifest: dict) -> None:
                 f"scope.clusters: {name!r} has no `limitations`, but the collector "
                 f"manifest for {audit_id} lists "
                 f"{', '.join(repr(s) for s in sorted(collector_unevaluated))} in "
-                f"checks_unevaluated on {name!r}. Name each one and its reason "
-                "(the collector's checks_unevaluated entry) in `limitations`, so the run reports the gap instead of "
+                f"checks_unevaluated on {name!r}. Name each one and the read that "
+                "failed in `limitations`, so the run reports the gap instead of "
                 "publishing over it."
             )
         manifest_limitations = str(manifest_cluster.get("limitations") or "").strip()
