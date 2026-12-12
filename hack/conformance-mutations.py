@@ -1123,14 +1123,6 @@ MUTATIONS: list[Mutation] = [
         "the gateway's answer onto a subject its wider grants reach",
     ),
     Mutation(
-        "A3-schedule-writer-creates-without-a-confirm",
-        "a2a/gateway/schedule_writer.go",
-        ("\tcase scheduleActionCreate, scheduleActionUpdate:\n\t\treturn scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, scheduleConfirmNotAvailableText)\n",
-         "\tcase scheduleActionCreate, scheduleActionUpdate:\n\t\t_ = g.scheduleStore.Update(ctx, nil)\n\t\treturn scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, scheduleConfirmNotAvailableText)\n"),
-        "test_A3_create_and_update_are_refused_and_write_nothing",
-        "write on create or update before the person's confirm exists",
-    ),
-    Mutation(
         "A3-schedule-writer-touches-another-persons-schedule",
         "a2a/gateway/schedule_writer.go",
         ("\ta := u.GetAnnotations()\n\treturn requester.Backend != \"\" && requester.Subject != \"\" &&\n\t\ta[agentScheduleCreatedByBackendAnnotation] == requester.Backend &&\n\t\ta[agentScheduleCreatedBySubjectAnnotation] == requester.Subject\n",
@@ -1157,12 +1149,13 @@ MUTATIONS: list[Mutation] = [
         "is left as the only check",
     ),
     Mutation(
-        "A3-schedule-gateway-may-create-schedules",
+        "A3-schedule-gateway-may-patch-schedules",
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
-        ("\t\t\t\tVerbs:     []string{\"update\", \"delete\"},\n",
-         "\t\t\t\tVerbs:     []string{\"update\", \"delete\", \"create\"},\n"),
-        "test_A3_the_gateway_may_update_and_delete_schedules_never_create_them",
-        "let the gateway create AgentSchedules -- a write path with no confirm",
+        ("\t\t\t\tVerbs:     []string{\"create\", \"update\", \"delete\"},\n",
+         "\t\t\t\tVerbs:     []string{\"create\", \"update\", \"delete\", \"patch\"},\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "let the gateway patch AgentSchedules -- a write the schedule tool's "
+        "code paths don't take, and that no test holds to the creator rules",
     ),
     Mutation(
         "A3-other-targetless-credential-admitted",
