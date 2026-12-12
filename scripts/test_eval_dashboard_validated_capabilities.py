@@ -49,10 +49,6 @@ def release_file(release, commit=COMMIT):
     return json.dumps({"release": release, "commit": commit, "registry": "ghcr.io/gke-labs/kube-agents"})
 
 
-def z(when):
-    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def parse_z(text):
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
@@ -621,6 +617,22 @@ class ValidatedPageTest(unittest.TestCase):
         text = self.page_text(RenderTest.FIELD)
         self.assertNotIn(HOSTILE_CASE, text)
         self.assertIn("&lt;img src=x onerror=alert(3)&gt;", text)
+
+    def test_a_lane_error_and_a_job_name_are_escaped(self):
+        # The error can carry gcloud's stderr; the job name comes from the bucket listing.
+        hostile = "<img src=x onerror=this.remove()>"
+        fields = {
+            "error beside a release": {**RenderTest.FIELD, "error": hostile, "error_at": NOW_Z},
+            "error with no release": {"release": None, "commit": None, "builds": [], "newest_builds": None, "read_at": None,
+                                      "bar": None, "validated": [], "cases": [], "error": hostile, "error_at": NOW_Z},
+            "job left on an older release": {**RenderTest.FIELD, "parts": {JOB: RELEASE, hostile: OLDER_RELEASE}},
+            "job that graded no release": {**RenderTest.FIELD, "parts": {JOB: RELEASE, hostile: None}},
+        }
+        for name, field in fields.items():
+            with self.subTest(name):
+                text = self.page_text(field)
+                self.assertNotIn(hostile, text)
+                self.assertIn("&lt;img src=x onerror=this.remove()&gt;", text)
 
     def test_an_error_beside_a_release_shows_a_stale_note_with_the_error(self):
         text = self.page_text({**RenderTest.FIELD, "error": "copy timed out", "error_at": NOW_Z})
