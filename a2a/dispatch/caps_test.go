@@ -50,7 +50,7 @@ func refusedChain(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind st
 }
 
 func TestTheTestReservesMatchTheOperatorsExamples(t *testing.T) {
-	for _, tc := range []struct{ ceiling, child, interactive int }{{1, 0, 0}, {2, 1, 0}, {3, 1, 1}, {6, 2, 2}} {
+	for _, tc := range []struct{ ceiling, child, interactive int }{{1, 0, 0}, {2, 1, 0}, {3, 1, 1}, {6, 2, 2}, {7, 3, 2}, {10, 4, 3}} {
 		c := capsSnapshot(tc.ceiling)
 		if c.ChildReserve != tc.child || c.InteractiveReserve != tc.interactive {
 			t.Errorf("ceiling %d: child %d interactive %d, want %d and %d", tc.ceiling, c.ChildReserve, c.InteractiveReserve, tc.child, tc.interactive)
