@@ -103,16 +103,19 @@ func freshPromptMessage() OutMessage {
 		Schema:   chatmsg.Schema,
 		Headline: noticeFreshPromptButtons,
 		Choices: []chatmsg.Choice{
-			{Text: "Start fresh", Reply: freshYes, Gateway: true},
-			{Text: "Keep this conversation", Reply: freshNo, Gateway: true},
+			{Text: freshYesLabel, Reply: freshYes, Gateway: true},
+			{Text: freshNoLabel, Reply: freshNo, Gateway: true},
 		},
 	}}
 }
 
-// freshYes and freshNo answer a "/new" prompt, typed or sent by its buttons.
+// freshYes and freshNo answer a "/new" prompt, typed or sent by its buttons;
+// freshYesLabel and freshNoLabel are those buttons.
 const (
-	freshYes = "yes"
-	freshNo  = "no"
+	freshYes      = "yes"
+	freshNo       = "no"
+	freshYesLabel = "Start fresh"
+	freshNoLabel  = "Keep this conversation"
 )
 
 // freshAnswer reads a message as an answer to a "/new" prompt: 1 for yes,
@@ -2088,12 +2091,22 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// is. A retry whose waiter a stop took out of the line is not refused
 	// here: it is dropped (routeParked), not told that a task it never met
 	// is running.
-	refusedClick := !proposalAnswer && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
+	// A press on the "/new" prompt's buttons answers that prompt or nothing
+	// (a confirm card's press is the proposal branch's, above whatever else):
+	// nobody typed its bare yes or no, so a press the answer case below won't
+	// take (the route turned off, a task running, a turn parked at the cap)
+	// is dropped, before it can be parked, queued or started as a task.
+	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
+		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
+	dropPress := msg.GatewayPressOn != "" && !proposalAnswer && (!answersFresh || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
+	refusedClick := !proposalAnswer && !dropPress && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !proposalAnswer && !refusedClick && g.routeParked(rec, msg, backend, stopping)
+	parked := !proposalAnswer && !dropPress && !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case proposalAnswer:
 		g.answerProposal(ctx, rec.Key, presser, msg, backend, proposalID, proposalConfirm)
+	case dropPress:
+		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
 	case refusedClick:
 		g.log.Info("option click refused: it would join another turn", "conversation", msg.Conversation)
 		// A retry from the session cap's line lost its buttons when it was
@@ -2105,7 +2118,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	case parked:
 	case msg.Intent == "" && newCmd && rec.SessionRouted:
 		g.promptFresh(rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
-	case msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted && (active == nil || active.Detached) && freshAnswer(msg.Text) != 0:
+	case answersFresh:
 		if g.answerFresh(ctx, rec, msg, backend, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}, freshAnswer(msg.Text) > 0) {
 			// The record is gone; writing it below would bring it back.
 			return
