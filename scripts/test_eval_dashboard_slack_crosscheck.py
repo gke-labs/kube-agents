@@ -60,7 +60,7 @@ class CrosscheckTest(unittest.TestCase):
             (tmp / "prev.json").write_text(json.dumps(prior))
         argv = ["--data", str(tmp / "data.json"), "--env", "autopush=p-auto", "--env", "staging=p-stage",
                 "--prior", str(tmp / "prev.json"), "--out", str(tmp / "out.json")]
-        self.assertEqual(0, slack_crosscheck.main(argv, runner=token_runner, opener=opener))
+        self.assertEqual(0, slack_crosscheck.main(argv, runner=token_runner, opener=opener, now=NOW))
         out = tmp / "out.json"
         return json.loads(out.read_text()) if out.exists() else None
 
