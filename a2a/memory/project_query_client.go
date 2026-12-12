@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,10 +60,54 @@ func RequestProjectQuery(ctx context.Context, nc *nats.Conn, req ProjectQueryReq
 }
 
 // ConfiguredProjectRepos reads /etc/gitops/project_repos (GITOPS_STATE_PATH
-// moves it beside managed_repos), the install's project repository list. A
-// missing list is empty, and one that exists but can't be read is an error.
+// moves it beside managed_repos), the install's project repository list, as
+// strictly as the credential broker reads it (gitops_workspace.py
+// _parse_repos_json): a JSON array of {"type", "url"} objects. A missing or
+// empty list is empty. One that exists but can't be read, or holds anything
+// else (bare strings, an entry with no type or url, one repository per line,
+// JSON that isn't an array), is an error, so the gateway never counts a
+// repository visible that the broker would not let the planner read.
 func ConfiguredProjectRepos() ([]string, error) {
-	return configuredProjectEntries()
+	_, _, projectPath := gitopsStateFilePaths()
+	raw, err := readFileViaRoot(projectPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return parseProjectReposStrict(raw)
+}
+
+// errProjectReposShape is a project_repos value that isn't a JSON array of
+// {"type", "url"} objects. It names no part of the value.
+var errProjectReposShape = errors.New("project_repos is not a JSON array of {type, url} objects")
+
+// parseProjectReposStrict is each entry's url, or errProjectReposShape when
+// any entry, or the value as a whole, is outside the broker's shape.
+func parseProjectReposStrict(raw []byte) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	var items []json.RawMessage
+	if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {
+		return nil, errProjectReposShape
+	}
+	urls := make([]string, 0, len(items))
+	for _, item := range items {
+		var entry map[string]any
+		if json.Unmarshal(item, &entry) != nil || entry == nil {
+			return nil, errProjectReposShape
+		}
+		repoType, _ := entry["type"].(string)
+		url, _ := entry["url"].(string)
+		if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {
+			return nil, errProjectReposShape
+		}
+		urls = append(urls, strings.TrimSpace(url))
+	}
+	return urls, nil
 }
 
 // ConfiguredManagedRepos reads /etc/gitops/managed_repos (GITOPS_STATE_PATH

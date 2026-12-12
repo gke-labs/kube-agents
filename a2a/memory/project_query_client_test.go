@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -153,9 +154,10 @@ func TestConfiguredManagedRepos(t *testing.T) {
 	}
 }
 
-// The project list reads as the managed one does, beside it: missing is
-// empty, listed entries come back as written, and one that can't be read is
-// an error, never an empty list.
+// The project list reads as the credential broker reads it: missing or empty
+// is an empty list, a JSON array of {type, url} objects gives each url, and a
+// list that can't be read, or holds any other shape, is an error, never a
+// list (the broker would let the planner read none of it).
 func TestConfiguredProjectRepos(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(gitopsStateEnv, dir)
@@ -163,12 +165,40 @@ func TestConfiguredProjectRepos(t *testing.T) {
 		t.Fatalf("missing list: %v %v", got, err)
 	}
 	path := filepath.Join(dir, defaultProjectReposFile)
-	if err := os.WriteFile(path, []byte(`["acme/plans","https://github.com/Acme/Roadmap"]`), 0o600); err != nil {
-		t.Fatal(err)
+	write := func(v string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	for name, v := range map[string]string{"empty": "", "blank": " \n", "an empty array": "[]"} {
+		write(v)
+		if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
+			t.Fatalf("%s: %v %v, want an empty list", name, got, err)
+		}
+	}
+	write(`[{"type":"github","url":"https://github.com/acme/plans"},{"type":"github","url":" https://github.com/Acme/Roadmap ","ref":"main"}]`)
 	got, err := ConfiguredProjectRepos()
-	if err != nil || len(got) != 2 {
+	if err != nil || !slices.Equal(got, []string{"https://github.com/acme/plans", "https://github.com/Acme/Roadmap"}) {
 		t.Fatalf("list: %v %v", got, err)
+	}
+	for name, v := range map[string]string{
+		"bare strings":          `["acme/plans","https://github.com/acme/other"]`,
+		"a bare string beside":  `[{"type":"github","url":"https://github.com/acme/plans"},"acme/other"]`,
+		"no type":               `[{"url":"https://github.com/acme/other"}]`,
+		"an empty type":         `[{"type":" ","url":"https://github.com/acme/other"}]`,
+		"no url":                `[{"type":"github","repo":"acme/other"}]`,
+		"a url that isn't text": `[{"type":"github","url":7}]`,
+		"one repository a line": "acme/plans\nacme/other",
+		"an object, not a list": `{"type":"github","url":"https://github.com/acme/other"}`,
+		"truncated JSON":        `[{"type":"github","url":"https://github.com/acme/plans"}`,
+		"a null entry":          `[null]`,
+		"a nested list":         `[[{"type":"github","url":"https://github.com/acme/other"}]]`,
+	} {
+		write(v)
+		if got, err := ConfiguredProjectRepos(); err == nil {
+			t.Errorf("%s: read as %v, want an error", name, got)
+		}
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
