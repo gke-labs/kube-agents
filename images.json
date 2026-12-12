@@ -362,7 +362,7 @@
       "name": "envoy",
       "origin": "build-time",
       "repository": "docker.io/envoyproxy/envoy",
-      "tag": "v1.39.6",
+      "tag": "v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed",
       "buildArg": "ENVOY_IMAGE",
       "pulledBy": "deploy/docker/Dockerfile (envoy-bin stage).",
       "description": "Source of the envoy binary copied into the credential-proxy image."
@@ -371,7 +371,7 @@
       "name": "golang",
       "origin": "build-time",
       "repository": "docker.io/library/golang",
-      "tag": "1.27.5-alpine",
+      "tag": "1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1",
       "buildArg": "GOLANG_IMAGE",
       "pulledBy": "deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools and hack/ghes-proxy/Dockerfile builder stages, and deploy/sandbox/Dockerfile (yq-builder stage).",
       "description": "Go toolchain for the operator, kube-proxy, k8s-api-proxy, and k8s-event-watcher builds, and for the yq binary of the agent sandbox, which is compiled from source."
@@ -380,7 +380,7 @@
       "name": "python",
       "origin": "build-time",
       "repository": "docker.io/library/python",
-      "tag": "3.14-slim",
+      "tag": "3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e",
       "buildArg": "PYTHON_IMAGE",
       "pulledBy": "examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage).",
       "description": "Runtime base for the replay proxies, for the agent sandbox — which needs a python3 on PATH because that is what execute_code invokes — and for the credential proxy, whose runtime is Python."
@@ -389,7 +389,7 @@
       "name": "distroless-static",
       "origin": "build-time",
       "repository": "gcr.io/distroless/static",
-      "tag": "nonroot",
+      "tag": "nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5",
       "buildArg": "DISTROLESS_IMAGE",
       "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages.",
       "description": "Runtime base for the operator, kube-proxy and k8s-api-proxy images."

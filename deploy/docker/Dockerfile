@@ -55,14 +55,14 @@
 # The defaults are the upstream references, so an ordinary build is unchanged.
 ARG HERMES_AGENT_TAG
 ARG HERMES_AGENT_IMAGE=nousresearch/hermes-agent
-ARG ENVOY_VERSION=v1.39.6
+ARG ENVOY_VERSION=v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
 ARG ENVOY_IMAGE=envoyproxy/envoy
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27.5-alpine
+ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 # The credential-proxy image's base: the Python the inventory already pins for
 # the shell sandbox, not the Hermes image. See the proxy-tools stage.
 ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim
+ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 # Declared here as well as in the `platform` stage that consumes it, so the
 # credential-proxy build -- which shares deploy/docker/cloudbuild.yaml and is
 # therefore handed the same --build-arg -- does not warn about an argument no
@@ -3631,6 +3631,8 @@ ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e
 # project's own only. google-cloud-cli is a Debian package with its own
 # copyright file, and carries the license files of what it bundles inside
 # /usr/lib/google-cloud-sdk.
+# ENVOY_VERSION pins the image by tag and digest (v1.2.3@sha256:...); the tag
+# half is the release the two files are read from.
 ARG ENVOY_VERSION
 ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
 ARG GH_LICENSE_SHA256=6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f
@@ -3698,9 +3700,9 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     rm -f /tmp/kubernetes.tar.gz /usr/share/licenses/kubectl/OWNERS && \
     curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/gh/LICENSE "https://raw.githubusercontent.com/cli/cli/v${GH_VERSION}/LICENSE" && \
     echo "${GH_LICENSE_SHA256}  /usr/share/licenses/gh/LICENSE" | sha256sum -c - && \
-    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/LICENSE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/LICENSE" && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/LICENSE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/LICENSE" && \
     echo "${ENVOY_LICENSE_SHA256}  /usr/share/licenses/envoy/LICENSE" | sha256sum -c - && \
-    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/NOTICE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/NOTICE" && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/NOTICE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/NOTICE" && \
     echo "${ENVOY_NOTICE_SHA256}  /usr/share/licenses/envoy/NOTICE" | sha256sum -c - && \
     chmod -R u=rwX,go=rX /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy && \
     test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor && \

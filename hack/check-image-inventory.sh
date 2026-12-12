@@ -56,8 +56,13 @@ readonly CERT_MANAGER_NAME_PREFIX=cert-manager-
 # of the manifest the tag named when the pin was written. A tag alone is
 # whatever the registry serves under it on the day of the pull: an upstream
 # that rebuilds a tag in place, or one that loses control of it, changes what
-# an install runs with no change in this repository.
-readonly DIGEST_PINNED_ORIGINS="third-party"
+# an install runs with no change in this repository. A build-time entry is a
+# base or a builder of the images this repository builds, so its tag alone
+# changes what a release ships in the same way. A digest also holds an entry
+# to the packages of the day it was read: the weekly pin report
+# (scripts/image_pin_report.py) marks a pin whose tag has another digest now,
+# and the refresh moves it (docs/pull-request-workflow.md, "Refresh cadence").
+readonly DIGEST_PINNED_ORIGINS="third-party build-time"
 readonly DIGEST_PIN_RE='^[^@:]+@sha256:[0-9a-f]{64}$'
 # What the jq program of check 0b prints for a field the entry does not have,
 # an empty name included: `read` folds two tabs in a row into one and drops a
@@ -206,8 +211,8 @@ unknown_origins="$(jq -r '.images[].origin | select(. != "first-party" and . != 
 #     `tag@sha256:<digest>`: its own `tag`, or the value its `tagFrom` points
 #     at. The checks below hold each copy to the inventory byte for byte, so a
 #     digest that is in the inventory is in the chart value, the compiled
-#     constant and the example manifest too. First-party images are not here:
-#     the release sets their tag.
+#     constant, the example manifest and the Dockerfile ARG default too.
+#     First-party images are not here: the release sets their tag.
 # ---------------------------------------------------------------------------
 check_digest_pins() {
   local name origin pin file key

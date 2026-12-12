@@ -1,7 +1,7 @@
 # Build args so this can be rebuilt from a mirrored base; see
 # deploy/docker/Dockerfile for the reasoning. Defaults are upstream.
 ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim
+ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}
 WORKDIR /app
 # The upgrade takes the fixes Debian has published since the base image was

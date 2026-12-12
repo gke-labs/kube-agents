@@ -811,7 +811,10 @@ ORIGIN_SECTIONS: list[tuple[str, str, str]] = [
         "build-time",
         "Base images",
         "Needed only to rebuild the images above from source, not to run an install. "
-        "Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference.",
+        "Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. "
+        "Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the "
+        "multi-platform index, so a rebuild starts from the image the pin names even if upstream "
+        "builds the tag again.",
     ),
 ]
 

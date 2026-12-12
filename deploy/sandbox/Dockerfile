@@ -29,9 +29,9 @@
 # the other Go builder stages of the repository take. Nothing of that stage
 # ships but the one binary it compiles and the license text of its source.
 ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim
+ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27.5-alpine
+ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 # `base` is the start of the image: the python base and the apt layer. The
 # image itself continues from it at the last FROM of this file; the yq-builder
 # stage is between the two, and the image takes two files from it.
@@ -89,7 +89,7 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # take the newest version the base's sources (trixie, trixie-updates and
 # trixie-security) offer when the layer is built. A build that reuses this
 # layer from a cache (deploy/sandbox/cloudbuild.yaml passes --cache-from) gets
-# the versions of the day the layer was first built, until the base tag or
+# the versions of the day the layer was first built, until the base pin or
 # these lines change; the release build and the pull request build use no
 # cache.
 RUN apt-get update && \
@@ -154,10 +154,11 @@ ARG YQ_MODULE_SUM=h1:1SnmdehRmL1Z56SuPH8IQUW3D73Q74F3mpGWW0jAb3E=
 # The lowest Go that may build yq: the first 1.27 patch with the corrections
 # for CVE-2026-97050 (encoding/json) and the mime and net/http findings of the
 # same release; 1.27.4 was the floor for CVE-2026-97040. GOLANG_VERSION names
-# this patch by default, but a build can pass another tag, and a mirrored copy
-# of a tag that names a minor stays at the patch it was copied at. The build
-# fails on a binary from an older Go; the answer is a fresh mirror copy or a
-# GOLANG_VERSION that names a patch at or above this.
+# this patch by default, with the digest of its image, but a build can pass
+# another tag, and a mirrored copy of a tag that names a minor stays at the
+# patch it was copied at. The build fails on a binary from an older Go; the
+# answer is a fresh mirror copy or a GOLANG_VERSION that names a patch at or
+# above this.
 # Raise it when a later Go patch corrects a CVE that a scanner reports for yq.
 ARG YQ_MIN_GO_VERSION=1.27.5
 # The steps of the RUN, in order:
