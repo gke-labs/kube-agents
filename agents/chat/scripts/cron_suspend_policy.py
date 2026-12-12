@@ -149,20 +149,27 @@ def apply(
         setting = scaffold.parse_cron_suspend(text)
     except SystemExit as exc:  # how the parser refuses a document it cannot read
         return [f"{label}: cron suspend policy cannot read {SETTING_ENV} ({_excerpt(str(exc))}); nothing changed"]
-    if setting is None or not (
-        setting[scaffold.CRON_SUSPEND_ALL_KEY] or any(setting[scaffold.CRON_SUSPEND_OVERRIDES_KEY].values())
-    ):
+    if setting is None:
         return []
+    has_suspensions = setting[scaffold.CRON_SUSPEND_ALL_KEY] or any(
+        setting[scaffold.CRON_SUSPEND_OVERRIDES_KEY].values()
+    )
 
     store_path = home / PROFILES_DIR / PLATFORM_PROFILE / CRON_DIR / JOBS_FILE_NAME
     if not store_path.is_file():
         return []
     image_path = IMAGE_ROSTER if image_roster is None else image_roster
     image = scaffold.read_json(image_path)
-    if _jobs_of(image) is None:
+    image_jobs = _jobs_of(image)
+    if image_jobs is None:
+        if not has_suspensions:
+            return []
         # Said, not skipped: without the image's roster nothing can be held off, which is the
         # fault this policy exists to close.
         return [f"{label}: cron suspend policy cannot read the image roster {image_path}; nothing changed"]
+    has_opt_in = any(isinstance(job, dict) and job.get("opt_in") is True for job in image_jobs)
+    if not has_suspensions and not has_opt_in:
+        return []
     if not to_suspend(scaffold.read_json(store_path), image, setting, now, scaffold):
         return []  # a quiet minute costs no lock and no write
 
