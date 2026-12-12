@@ -164,7 +164,7 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 	}
 	// The root filesystem is read-only, so every place the worker and its
 	// harness write is an emptyDir: the working directory (the fleet-audit
-	// scripts' too), $HOME, /tmp, the harness config root and the task token.
+	// scripts' too), $HOME, /tmp, /dev/shm, the harness config root and the task token.
 	if sc := c.SecurityContext; sc == nil || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
 		t.Errorf("the worker container's root filesystem is writable: %+v", c.SecurityContext)
 	}
@@ -591,10 +591,49 @@ func TestEveryWritableWorkerMountIsResetBetweenTasks(t *testing.T) {
 					t.Errorf("the reset list names %s, which the worker doesn't mount", p)
 				}
 			}
-			for _, want := range []string{profileWorkerScratchPath, profileWorkerHomePath, profileWorkerTmpPath, profileWorkerConfigPath, profileWorkerTaskTokenPath} {
+			for _, want := range []string{profileWorkerScratchPath, profileWorkerHomePath, profileWorkerTmpPath, profileWorkerShmPath, profileWorkerConfigPath, profileWorkerTaskTokenPath} {
 				if !reset[want] {
 					t.Errorf("%s isn't reset between tasks", want)
 				}
+			}
+		})
+	}
+}
+
+// The worker's /dev/shm is a volume of the pod spec, in the warm pool and in
+// the Job template: a memory-backed emptyDir of 64Mi, mounted writable in the
+// worker container, and on the list that the worker empties after a task and
+// at its start.
+func TestTheWorkersShmIsAMemoryVolumeOnTheResetList(t *testing.T) {
+	agent := a2aTestAgent()
+	for name, mode := range map[string]profileWorkerMode{"warm pool": profileWorkerPool, "Job template": profileWorkerOneShot} {
+		t.Run(name, func(t *testing.T) {
+			profile := testAgentProfile(agent.Namespace, "auditor", func(*agentv1alpha1.AgentProfile) {})
+			spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", mode, false)
+			var source *corev1.EmptyDirVolumeSource
+			for _, v := range spec.Volumes {
+				if v.Name == "shm" {
+					source = v.EmptyDir
+				}
+			}
+			if source == nil || source.Medium != corev1.StorageMediumMemory {
+				t.Fatalf("the volume shm = %+v, want a memory-backed emptyDir", source)
+			}
+			if source.SizeLimit == nil || source.SizeLimit.Cmp(resource.MustParse("64Mi")) != 0 {
+				t.Errorf("the size limit of the volume shm = %v, want 64Mi", source.SizeLimit)
+			}
+			c := spec.Containers[0]
+			var mounts []corev1.VolumeMount
+			for _, m := range c.VolumeMounts {
+				if m.Name == "shm" || m.MountPath == "/dev/shm" {
+					mounts = append(mounts, m)
+				}
+			}
+			if len(mounts) != 1 || mounts[0].Name != "shm" || mounts[0].MountPath != "/dev/shm" || mounts[0].ReadOnly || mounts[0].SubPath != "" || mounts[0].SubPathExpr != "" {
+				t.Errorf("the worker's mounts of the volume shm or at /dev/shm = %+v, want the whole volume, writable, at /dev/shm", mounts)
+			}
+			if reset := envOf(c)[profileWorkerResetPathsEnv]; !slices.Contains(strings.Split(reset, ":"), "/dev/shm") {
+				t.Errorf("the reset list %q does not name /dev/shm", reset)
 			}
 		})
 	}

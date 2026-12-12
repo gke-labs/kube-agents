@@ -59,6 +59,13 @@
                 }
               },
               {
+                "name": "shm",
+                "emptyDir": {
+                  "medium": "Memory",
+                  "sizeLimit": "64Mi"
+                }
+              },
+              {
                 "name": "harness-config",
                 "emptyDir": {
                   "sizeLimit": "256Mi"
@@ -296,7 +303,7 @@
                   },
                   {
                     "name": "A2A_PROFILE_RESET_PATHS",
-                    "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                    "value": "/scratch:/home/node:/tmp:/dev/shm:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
                   }
                 ],
                 "resources": {
@@ -323,6 +330,10 @@
                   {
                     "name": "tmp",
                     "mountPath": "/tmp"
+                  },
+                  {
+                    "name": "shm",
+                    "mountPath": "/dev/shm"
                   },
                   {
                     "name": "harness-config",
@@ -451,6 +462,13 @@
             "name": "tmp",
             "emptyDir": {
               "sizeLimit": "1Gi"
+            }
+          },
+          {
+            "name": "shm",
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "64Mi"
             }
           },
           {
@@ -695,7 +713,7 @@
               },
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
-                "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                "value": "/scratch:/home/node:/tmp:/dev/shm:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
               }
             ],
             "resources": {
@@ -722,6 +740,10 @@
               {
                 "name": "tmp",
                 "mountPath": "/tmp"
+              },
+              {
+                "name": "shm",
+                "mountPath": "/dev/shm"
               },
               {
                 "name": "harness-config",
@@ -880,6 +902,13 @@
                 "name": "tmp",
                 "emptyDir": {
                   "sizeLimit": "1Gi"
+                }
+              },
+              {
+                "name": "shm",
+                "emptyDir": {
+                  "medium": "Memory",
+                  "sizeLimit": "64Mi"
                 }
               },
               {
@@ -1112,7 +1141,7 @@
                   },
                   {
                     "name": "A2A_PROFILE_RESET_PATHS",
-                    "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                    "value": "/scratch:/home/node:/tmp:/dev/shm:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
                   }
                 ],
                 "resources": {
@@ -1139,6 +1168,10 @@
                   {
                     "name": "tmp",
                     "mountPath": "/tmp"
+                  },
+                  {
+                    "name": "shm",
+                    "mountPath": "/dev/shm"
                   },
                   {
                     "name": "harness-config",
@@ -1267,6 +1300,13 @@
             "name": "tmp",
             "emptyDir": {
               "sizeLimit": "1Gi"
+            }
+          },
+          {
+            "name": "shm",
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "64Mi"
             }
           },
           {
@@ -1503,7 +1543,7 @@
               },
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
-                "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                "value": "/scratch:/home/node:/tmp:/dev/shm:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
               }
             ],
             "resources": {
@@ -1530,6 +1570,10 @@
               {
                 "name": "tmp",
                 "mountPath": "/tmp"
+              },
+              {
+                "name": "shm",
+                "mountPath": "/dev/shm"
               },
               {
                 "name": "harness-config",
@@ -1688,6 +1732,13 @@
                 "name": "tmp",
                 "emptyDir": {
                   "sizeLimit": "1Gi"
+                }
+              },
+              {
+                "name": "shm",
+                "emptyDir": {
+                  "medium": "Memory",
+                  "sizeLimit": "64Mi"
                 }
               },
               {
@@ -1939,7 +1990,7 @@
                   },
                   {
                     "name": "A2A_PROFILE_RESET_PATHS",
-                    "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                    "value": "/scratch:/home/node:/tmp:/dev/shm:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
                   }
                 ],
                 "resources": {
@@ -1966,6 +2017,10 @@
                   {
                     "name": "tmp",
                     "mountPath": "/tmp"
+                  },
+                  {
+                    "name": "shm",
+                    "mountPath": "/dev/shm"
                   },
                   {
                     "name": "harness-config",
@@ -2100,6 +2155,13 @@
             "name": "tmp",
             "emptyDir": {
               "sizeLimit": "1Gi"
+            }
+          },
+          {
+            "name": "shm",
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "64Mi"
             }
           },
           {
@@ -2355,7 +2417,7 @@
               },
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
-                "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+                "value": "/scratch:/home/node:/tmp:/dev/shm:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
               }
             ],
             "resources": {
@@ -2382,6 +2444,10 @@
               {
                 "name": "tmp",
                 "mountPath": "/tmp"
+              },
+              {
+                "name": "shm",
+                "mountPath": "/dev/shm"
               },
               {
                 "name": "harness-config",
