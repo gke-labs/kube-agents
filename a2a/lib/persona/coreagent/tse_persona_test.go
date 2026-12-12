@@ -343,3 +343,10 @@ func tseNormalizeMarkdown(s string) string {
 	}
 	return strings.Join(out, "\n")
 }
+
+// Every file the tse persona's rendered text points at
+// resolves where a profile worker reads it, by the rule the other
+// personas share (assertPersonaFileReferencesResolve).
+func TestTheTsePersonasFileReferencesResolveOnTheWorker(t *testing.T) {
+	assertPersonaFileReferencesResolve(t, tsePersonaDir)
+}

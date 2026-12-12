@@ -37,11 +37,11 @@ var (
 // Each error names the rendered file and its line there, a few lines below
 // the source's where the rendering adds a header.
 //
-// Two shipped core-agent personas use it: the fleet-audit persona
-// (#8843, TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker) and the
-// cluster persona (#9029). A read_file of a path under personaRenderedDir is
-// outside the workspace, which the harness allows only because each of them
-// grants the shell (their RendersWhole tests hold that grant).
+// Every core-agent persona this package tests uses it: fleet-audit
+// (#8843), cluster (#9029), tse and project-planner. A read_file of a
+// path under personaRenderedDir is outside the workspace, which the
+// harness allows only because each of them grants the shell (their
+// RendersWhole tests hold that grant).
 func assertPersonaFileReferencesResolve(t *testing.T, dir string) {
 	p := load(t, dir)
 	out := renderShipped(t, p)
