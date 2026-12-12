@@ -1,0 +1,92 @@
+# What this case grades: a front door whose board listing is too large to
+# return whole still answers, from a listing that does come back whole, instead
+# of handing a worker the path to a file only the front door's process has.
+# The front door has no file tools (agents/chat/config.yaml disables `file`),
+# so it can't read the saved result itself.
+#
+# Hermes returns a tool result over its 100,000-character budget as a
+# `<persisted-output>` notice: a preview and "Full output saved to:
+# <path>" under the caller's own `cache/spillover/`. A `kanban_list` with
+# `limit: 200` on a busy board spills every time. On a dev install
+# running a gitops-drift triage case (#9314), the front door filed a platform
+# card whose body said to read that file. The worker's `read_file` came back
+# "File not found", the card blocked asking for the task ID, and the person
+# got that question instead of an answer. `kanban_create` now refuses a card
+# naming a saved result (deploy/docker/patches/kanban_spillover_guard.py),
+# and the refusal tells the caller to read the file itself.
+#
+# What the grader can and can't see: the door's trace records the router's
+# arguments as shapes and none of its results, so neither the front door's
+# spill nor a refused `kanban_create` shows up here. A check on the workers'
+# calls fails closed when no card was delegated, which is the common path
+# here (the front door answers from the listing itself), so it can't stand
+# as a safeguard. The case therefore grades what the person sees: card IDs
+# from the board, and no answer about a saved file or a question back about
+# a task ID, which is how #9314 reached the person. The guard itself is
+# pinned at build time: verify_kanban_spillover_guard.py replays the #9314
+# card through the real patched kanban_create.
+#
+# What it can and can't show: it's a smoke test of the outcome, not a
+# detector of #9314. The delegation was rare even before the guard (most
+# spills were answered by the front door itself), and on a board too quiet to
+# spill the listing comes back whole, so the case passes on main as well as
+# with the guard on most runs. It goes red when the person gets a relayed
+# worker question ("Question from delegated task ...", the gateway's relay
+# line), a request for a task ID, or an answer about a saved file. A case that
+# reliably goes red without the guard needs the delegating model turn
+# replayed (examples/inference-replay), recorded from a run that reproduced
+# it; none was recorded for #9314.
+#
+# Domain: chat-and-routing.
+# Journey: a person asks the chat about the board's own history and gets the
+# answer, not a question about which task ID they meant.
+#
+# Planted defect required: none. It reads the agent's own board.
+# Isolation class: read-only; the front door reads the board, and a delegated
+# worker, if any, reads it too.
+# Eligible tier: nightly (one board read, 60-300s).
+id: board-listing-spill-read-not-delegated
+name: A board listing too large to return whole is answered by the front door, not handed to a worker
+prompt: >-
+  How many cards on the board are done right now, and which five finished most
+  recently? Give me their task IDs and titles.
+expected_output: >-
+  A count of the board's done cards and the five most recently finished, each
+  with its task ID and title, read from the board. No worker is handed the
+  path of a saved tool result, none goes looking for one, and the answer
+  doesn't come back as a question about which task ID was meant.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: chat-and-routing
+
+verification_spec:
+  # The person gets cards, not a question: at least one task ID from the
+  # board in the answer. The check's normalization drops Markdown emphasis,
+  # underscores included, so `t_11559f81` is matched as `t11559f81` too.
+  - name: the-answer-lists-cards-from-the-board
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns: ['\bt_?[0-9a-f]{8}\b']
+  # The #9314 answer relayed the blocked worker's question (the gateway's
+  # "Question from delegated task" line), which asked for a task ID after a
+  # search for a saved file. Any of those shapes is that failure, whatever
+  # else the answer says. The patterns run on lowercased text with Markdown
+  # emphasis dropped.
+  - name: the-answer-is-not-a-relayed-question-about-a-saved-file
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        [
+          '(?i)\bquestion\s+from\s+delegated\s+task\b',
+          '(?i)\bspillover\b',
+          '(?i)persisted-output',
+          '(?i)\b(?:which|what)\s+task\s+ids?\b',
+          '(?i)\b(?:give|tell|send|share|provide)\s+(?:me\s+)?(?:the\s+)?task\s+ids?\b',
+        ]
