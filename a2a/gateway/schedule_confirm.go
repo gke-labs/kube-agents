@@ -134,6 +134,11 @@ func scheduleContentRefusal(c scheduleContent) string {
 		return "delivery mode must be chat or local"
 	}
 	for k, v := range c.Parameters {
+		if k == "stream" {
+			// A user schedule writes no report stream, so it can never
+			// claim a built-in audit's (scheduling-on-profiles.md section 1).
+			return "a schedule of yours can't set the stream parameter"
+		}
 		if !proposalKeyShape(k) {
 			return fmt.Sprintf("the parameter name %q must be letters, digits, '-' and '_'", k)
 		}

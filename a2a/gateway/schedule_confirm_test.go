@@ -282,6 +282,7 @@ func TestScheduleContent_NormalizesAndRefuses(t *testing.T) {
 		"dotted param":    func(c *scheduleContent) { c.Parameters = map[string]string{"a.b": "x"} },
 		"empty param":     func(c *scheduleContent) { c.Parameters = map[string]string{"a": ""} },
 		"duplicate skill": func(c *scheduleContent) { c.Skills = []string{"s", "s"} },
+		"stream param":    func(c *scheduleContent) { c.Parameters = map[string]string{"stream": "AUDIT"} },
 	} {
 		c := ok
 		change(&c)
