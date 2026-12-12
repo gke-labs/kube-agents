@@ -1565,10 +1565,11 @@ class PresubmitReplayResolveTest(unittest.TestCase):
         self.assertEqual(values["cache"], "")
 
 
-def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b", "case.c")):
+def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b", "case.c"), head_roster=None):
     """A checkout whose base commit lists `base_list`, and whose pull request commit lists `head_list`.
 
-    `base_list` None leaves the file out of the base. Returns (repo, base sha)."""
+    `base_list` None leaves the file out of the base. `head_roster`, a tuple of case ids, is the pull
+    request's own copy of the presubmit roster. Returns (repo, base sha)."""
     repo = pathlib.Path(tmp, "repo")
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -1582,8 +1583,12 @@ def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
     base = _git(repo, "rev-parse", "HEAD")
-    if head_list is not None:
-        (repo / "hack/eval/replay-presubmit-cases.txt").write_text("# header\n" + head_list)
+    if head_list is not None or head_roster is not None:
+        if head_list is not None:
+            (repo / "hack/eval/replay-presubmit-cases.txt").write_text("# header\n" + head_list)
+        if head_roster is not None:
+            (repo / "hack/eval/presubmit-cases.txt").write_text(
+                "# roster\n" + "".join(f"./tasks/{case}/task.yaml\n" for case in head_roster))
         _git(repo, "add", "-A")
         _git(repo, "commit", "-q", "-m", "pull request")
     return repo, base
@@ -1636,6 +1641,20 @@ class PresubmitCasesTest(unittest.TestCase):
         repo, base = _presubmit_repo(self.tmp, "case-a\n", head_list="")
         values, _, _ = self._cases(repo, base)
         self.assertEqual((values["mode"], values["cases"]), ("replay", "case-a"))
+
+    def test_the_roster_is_read_from_the_base_not_the_pull_requests_checkout(self):
+        # The base lists case-z for replay; only the pull request's roster copy runs it.
+        roster = ("case-a", "case-b", "case.c", "case-z")
+        repo, base = _presubmit_repo(self.tmp, "case-z\n", head_list="case-z\n", head_roster=roster)
+        values, args, out = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["mode"], values["cases"]), ("1", "shadow", ""))
+        self.assertIn("'case-z' is not in hack/eval/presubmit-cases.txt", out)
+        self.assertFalse(any("serveCases" in a for a in args))
+        # The base's roster runs it: the same list is taken.
+        shutil.rmtree(repo)
+        repo, base = _presubmit_repo(self.tmp, "case-z\n", presubmit=roster)
+        values, _, _ = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["mode"], values["cases"]), ("0", "replay", "case-z"))
 
     def test_a_listed_case_replays_with_both_switches_and_one_serve_case_each(self):
         repo, base = _presubmit_repo(self.tmp, "case-a  # first\n\ncase.c\n")
