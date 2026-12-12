@@ -297,6 +297,42 @@ GKE_LOG_CACHE_FIXED_VERSION: tuple[int, int, int, int] | None = None
 GKE_VERSION_RE = re.compile(
     r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-gke\.(?P<build>\d+))?"
 )
+# §3.24's GKE version condition, on the control plane version, where the
+# Cluster Autoscaler runs. The autoscaler can leave a node pool with the
+# compute-class label out of scale-up for pods that name no class. Three live
+# tests: the pool grew on 1.34.13, stayed on 1.35.8, and grew on 1.36.4 in one
+# trial. The check runs from the start bound on. The end bound is exclusive,
+# and None is no end: one trial on one later version is not enough to stop
+# reporting there, so from the minor after the one that showed the skip the
+# finding says what the tests showed. The start bound is the version that the
+# SOP named before these tests; none of them ran on it. The bounds are (major,
+# minor, patch): no test separates `-gke.N` builds, so the build takes no part.
+# A cluster whose version the listing did not give keeps the check.
+COMPUTE_CLASS_PREFILTER_START_VERSION = (1, 35, 6)
+COMPUTE_CLASS_PREFILTER_END_VERSION: tuple[int, int, int] | None = None
+COMPUTE_CLASS_PREFILTER_GREW_BEFORE_VERSION = (1, 34, 13)
+COMPUTE_CLASS_PREFILTER_SEEN_VERSION = (1, 35, 8)
+COMPUTE_CLASS_PREFILTER_GREW_AFTER_VERSION = (1, 36, 4)
+GKE_RELEASE_PARTS = 3
+GKE_MINOR_PARTS = 2
+GKE_RELEASE_TEXT = "GKE {}.{}.{}"
+COMPUTE_CLASS_PREFILTER_BEFORE_REASON = (
+    "The cluster's control plane runs {version}. This check covers {start} and later. A live test on "
+    "{grew} saw the Cluster Autoscaler scale up a ComputeClass-labeled node pool for pods that name no class."
+)
+COMPUTE_CLASS_PREFILTER_AFTER_REASON = (
+    "The cluster's control plane runs {version}. This check covers versions before {end}."
+)
+COMPUTE_CLASS_PREFILTER_UNREAD_NOTE = "GKE version not read"
+COMPUTE_CLASS_PREFILTER_LATER_MINOR_NOTE = (
+    "{version}; a live test saw the autoscaler skip on {seen}, and one test on {grew} did not see it"
+)
+UNTARGETED_COMPUTE_CLASS_WORKLOAD_SLUG = "untargeted-compute-class-workload"
+# The control plane version, from the `clusters list` item that discovered the
+# cluster: the key on the cluster record and in a check's context. Held for
+# this run only, like the listing fields.
+CLUSTER_LISTING_VERSION_FIELD = "currentMasterVersion"
+CONTROL_PLANE_VERSION_KEY = "control_plane_version"
 LOG_SIZE_QUANTITY_RE = re.compile(
     r"^\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>[KMGTPE]i?|[kmgtpe]i?|B|b)?\s*$"
 )
@@ -1908,7 +1944,7 @@ def refusal_owner(project: str, stderr: str, *, run: RunFn) -> tuple[bool, str]:
 
 def enumerate_clusters(project: str, *, run: RunFn = default_run) -> tuple[list[dict], list[dict], str | None]:
     """Every auditable cluster in `project`, as `{name, target, location,
-    project, autopilot}`, plus a manifest target for each cluster that is not,
+    project, autopilot, control_plane_version}`, plus a manifest target for each cluster that is not,
     plus the error that makes the project a `gate-failed` target.
 
     `name` is the bare GKE name, which `get-credentials` and the GitOps tree's
@@ -1959,6 +1995,7 @@ def enumerate_clusters(project: str, *, run: RunFn = default_run) -> tuple[list[
                 "location": location,
                 "project": project,
                 "autopilot": bool((c.get("autopilot") or {}).get("enabled")),
+                CONTROL_PLANE_VERSION_KEY: str(c.get(CLUSTER_LISTING_VERSION_FIELD) or ""),
                 # The node pools this listing already returned, for the two
                 # streams that read them (`collector_run.listed_node_pools`).
                 **listing_fields(c, listing_argv),
@@ -6087,11 +6124,17 @@ def _gke_effective_tolerations(template: dict) -> list[dict]:
 def check_untargeted_compute_class_workload(workload: dict, context: dict) -> dict | None:
     """A workload on a ComputeClass cluster omitting cloud.google.com/compute-class.
 
-    On GKE 1.35.6+, Cluster Autoscaler pre-filters node pools bound to a
-    ComputeClass and skips them during primary scale-up simulations unless the
-    pending pod explicitly requests that ComputeClass.
+    Cluster Autoscaler can pre-filter node pools bound to a ComputeClass and
+    skip them during primary scale-up simulations unless the pending pod
+    explicitly requests that ComputeClass. The check runs at the control
+    plane versions that COMPUTE_CLASS_PREFILTER_START_VERSION and the
+    constants beside it give; outside them it files nothing.
     """
     if workload.get("kind") not in SCALABLE_WORKLOAD_KINDS:
+        return None
+
+    control_plane_version = context.get(CONTROL_PLANE_VERSION_KEY)
+    if compute_class_prefilter_exclusion(control_plane_version) is not None:
         return None
 
     template = workload.get("template") or {}
@@ -6193,6 +6236,7 @@ def check_untargeted_compute_class_workload(workload: dict, context: dict) -> di
         "object": f"{workload['kind']}/{workload['name']}",
         "excerpt": (
             f"workload omits {COMPUTE_CLASS_LABEL} on ComputeClass-backed cluster"
+            f" ({compute_class_prefilter_version_note(control_plane_version)})"
             + reason_str
         ),
         "single_compute_class": single_cc,
@@ -7261,6 +7305,43 @@ def parse_gke_version(raw: object) -> tuple[int, int, int, int] | None:
         int(match.group("minor")),
         int(match.group("patch")),
         int(match.group("build") or 0),
+    )
+
+
+def compute_class_prefilter_exclusion(version: object) -> str | None:
+    """Why §3.24 cannot apply at this control plane version, or None when the
+    check runs: inside the bounds, and for a version that was not read."""
+    parsed = parse_gke_version(version)
+    if parsed is None:
+        return None
+    release = parsed[:GKE_RELEASE_PARTS]
+    if release < COMPUTE_CLASS_PREFILTER_START_VERSION:
+        return COMPUTE_CLASS_PREFILTER_BEFORE_REASON.format(
+            version=GKE_RELEASE_TEXT.format(*release),
+            start=GKE_RELEASE_TEXT.format(*COMPUTE_CLASS_PREFILTER_START_VERSION),
+            grew=GKE_RELEASE_TEXT.format(*COMPUTE_CLASS_PREFILTER_GREW_BEFORE_VERSION),
+        )
+    end = COMPUTE_CLASS_PREFILTER_END_VERSION
+    if end is not None and release >= end:
+        return COMPUTE_CLASS_PREFILTER_AFTER_REASON.format(
+            version=GKE_RELEASE_TEXT.format(*release), end=GKE_RELEASE_TEXT.format(*end)
+        )
+    return None
+
+
+def compute_class_prefilter_version_note(version: object) -> str:
+    """The cluster's GKE version as a §3.24 finding states it. From the minor
+    after the one that showed the skip, it adds what the live tests showed."""
+    parsed = parse_gke_version(version)
+    if parsed is None:
+        return COMPUTE_CLASS_PREFILTER_UNREAD_NOTE
+    text = GKE_RELEASE_TEXT.format(*parsed[:GKE_RELEASE_PARTS])
+    if parsed[:GKE_MINOR_PARTS] <= COMPUTE_CLASS_PREFILTER_SEEN_VERSION[:GKE_MINOR_PARTS]:
+        return text
+    return COMPUTE_CLASS_PREFILTER_LATER_MINOR_NOTE.format(
+        version=text,
+        seen=GKE_RELEASE_TEXT.format(*COMPUTE_CLASS_PREFILTER_SEEN_VERSION),
+        grew=GKE_RELEASE_TEXT.format(*COMPUTE_CLASS_PREFILTER_GREW_AFTER_VERSION),
     )
 
 
@@ -13851,6 +13932,7 @@ def _collect_obtainability(
     context = build_context(dump, workloads)
     # 3.27 reads system namespaces on a Standard cluster and not on Autopilot.
     context[CONTEXT_AUTOPILOT] = bool(cluster.get("autopilot"))
+    context[CONTROL_PLANE_VERSION_KEY] = str(cluster.get(CONTROL_PLANE_VERSION_KEY) or "")
     commands = {spec.slug: record for spec in checks}
     if any(spec.slug == INGRESS_GATEWAY_HEALTHCHECK_MISMATCH_SLUG for spec in checks):
         served_crd_runs: list[tuple[str, Run]] = []
@@ -14035,6 +14117,13 @@ def _collect_obtainability(
             f"({stderr}), so whether ComputeClasses are configured was not established. "
             "This check cleared nothing on this cluster."
         )
+
+    # After the reads, so a cluster whose read failed keeps that reason. The
+    # check itself files nothing at such a version.
+    version_exclusion = compute_class_prefilter_exclusion(context[CONTROL_PLANE_VERSION_KEY])
+    if version_exclusion is not None and UNTARGETED_COMPUTE_CLASS_WORKLOAD_SLUG in commands:
+        commands.pop(UNTARGETED_COMPUTE_CLASS_WORKLOAD_SLUG, None)
+        context.setdefault("not_applicable", {})[UNTARGETED_COMPUTE_CLASS_WORKLOAD_SLUG] = version_exclusion
 
     if BOOT_DISK_LOG_THROUGHPUT_SLUG in commands:
         pools_listed, _, np_cmd, np_err = _ensure_node_pools()

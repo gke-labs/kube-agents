@@ -1322,3 +1322,154 @@ class TestUntargetedComputeClassWorkload(unittest.TestCase):
         self.assertEqual(hit_aff["single_compute_class"], "")
         self.assertIn("manual remediation: workload has scheduling constraints", hit_aff["excerpt"])
 
+
+class TestUntargetedComputeClassVersionCondition(unittest.TestCase):
+    """The check's GKE version condition: the control plane version decides if
+    the check files a finding, and a finding names that version."""
+
+    SLUG = "untargeted-compute-class-workload"
+    # The three versions of the live tests: the pool grew, the pool stayed, the pool grew.
+    BEFORE = "1.34.13-gke.1051000"
+    SEEN = "1.35.8-gke.1796000"
+    LATER = "1.36.4-gke.2377000"
+
+    def setUp(self):
+        self.cc = compute_class("standard-cc")
+        self.base_pool = pool("pool-1", labels={"cloud.google.com/compute-class": "standard-cc"}, taints=[])
+        self.base_node = node("node-1", labels={"cloud.google.com/gke-nodepool": "pool-1"})
+        self.ns = namespace("default")
+        self.workload = collect.normalize_workloads({"items": [deployment("api")]})[0]
+        self.spec = collect.CheckSpec(
+            self.SLUG, "workload", collect.check_untargeted_compute_class_workload, "major", None, "impact description"
+        )
+
+    def hit(self, version=None):
+        """The check's answer for the planted workload on a cluster at `version`;
+        None leaves the version out of the context."""
+        ctx = {
+            "compute_classes": [self.cc],
+            "node_pools": [self.base_pool],
+            "namespaces": [self.ns],
+            "nodes": [self.base_node],
+        }
+        if version is not None:
+            ctx[collect.CONTROL_PLANE_VERSION_KEY] = version
+        return collect.check_untargeted_compute_class_workload(self.workload, ctx)
+
+    def prepare(self, version, *, compute_classes_read=None):
+        """`_collect_obtainability` for a cluster at `version`, with the
+        ComputeClass read and the node pool read answered."""
+        fake_dump = {"items": [deployment("api"), self.base_node, self.ns]}
+        classes = {"items": [self.cc]}
+        answers = [
+            compute_classes_read or (classes, MagicMock(rc=0, duration_s=0.05, stdout=json.dumps(classes))),
+            ([self.base_pool], MagicMock(rc=0, duration_s=0.08, stdout=json.dumps([self.base_pool]))),
+        ]
+        cluster = {"name": "c1", "project": "p1", "location": "l1", collect.CONTROL_PLANE_VERSION_KEY: version}
+        with patch.object(collect, "dump_state") as mock_dump, patch.object(collect, "run_and_gate") as mock_run:
+            mock_dump.return_value = (fake_dump, MagicMock(rc=0, duration_s=0.1, stdout="{}"), True)
+            mock_run.side_effect = answers
+            return collect._collect_obtainability(cluster, Path("/fake/kubeconfig"), (self.spec,), run=MagicMock())
+
+    def entry(self, collected):
+        """The manifest entry `collect_cluster` builds from a prepared cluster."""
+        return collect.collect_cluster(
+            {"name": "c1", "project": "p1", "location": "l1"},
+            checks=(self.spec,),
+            collected=collected,
+            declarations={},
+        )
+
+    def test_a_cluster_inside_the_range_gets_the_finding_with_its_version(self):
+        hit = self.hit(self.SEEN)
+        self.assertIsNotNone(hit)
+        self.assertIn("(GKE 1.35.8)", hit["excerpt"])
+        self.assertNotIn("did not see it", hit["excerpt"])
+        self.assertIn("target class: standard-cc", hit["excerpt"])
+        self.assertEqual("standard-cc", hit["single_compute_class"])
+
+    def test_a_cluster_before_the_range_gets_no_finding(self):
+        self.assertIsNone(self.hit(self.BEFORE))
+
+    def test_the_start_bound_is_inclusive_and_the_build_takes_no_part(self):
+        self.assertIsNotNone(self.hit("1.35.6-gke.1"))
+        self.assertIsNone(self.hit("1.35.5-gke.9999999"))
+
+    def test_a_later_minor_keeps_the_finding_and_says_what_the_tests_showed(self):
+        hit = self.hit("1.36.9-gke.1")
+        self.assertIsNotNone(hit)
+        self.assertIn(
+            "(GKE 1.36.9; a live test saw the autoscaler skip on GKE 1.35.8, "
+            "and one test on GKE 1.36.4 did not see it)",
+            hit["excerpt"],
+        )
+        self.assertIn("target class: standard-cc", hit["excerpt"])
+        # The minor of the test that saw the skip gets the version alone, at each patch.
+        self.assertIn("(GKE 1.35.6)", self.hit("1.35.6-gke.1")["excerpt"])
+
+    def test_a_version_that_was_not_read_keeps_the_finding_and_says_so(self):
+        for version in (None, "", "not-a-version"):
+            with self.subTest(version=version):
+                hit = self.hit(version)
+                self.assertIsNotNone(hit)
+                self.assertIn("(GKE version not read)", hit["excerpt"])
+
+    def test_an_end_bound_when_one_is_set_is_exclusive(self):
+        with patch.object(collect, "COMPUTE_CLASS_PREFILTER_END_VERSION", (1, 36, 4)):
+            self.assertIsNotNone(self.hit("1.36.3-gke.1"))
+            self.assertIsNone(self.hit(self.LATER))
+            # A version that is not the bound, so the reason must take it from the cluster.
+            reason = collect.compute_class_prefilter_exclusion("1.36.5-gke.1")
+        self.assertIn("GKE 1.36.5", reason)
+        self.assertIn("GKE 1.36.4", reason)
+
+    def test_the_collector_records_a_cluster_before_the_range_as_not_applicable(self):
+        # A version that no constant holds, so the reason must take it from the cluster.
+        collected = self.prepare("1.35.5-gke.1")
+        reason = collected.context["not_applicable"][self.SLUG]
+        self.assertIn("GKE 1.35.5", reason)
+        self.assertIn("GKE 1.34.13", reason)
+        self.assertIn("GKE 1.35.6", reason)
+        self.assertNotIn(self.SLUG, collected.commands)
+        self.assertNotIn(self.SLUG, collected.context.get("unevaluated", {}))
+        # The other checks still get the ComputeClasses and the node pools.
+        self.assertEqual([self.cc], collected.context["compute_classes"])
+        self.assertEqual([self.base_pool], collected.context["node_pools"])
+        entry = self.entry(collected)
+        self.assertEqual([], entry["candidates"])
+        self.assertEqual([{"check": self.SLUG, "reason": reason}], entry["checks_not_applicable"])
+        self.assertNotIn("checks_unevaluated", entry)
+
+    def test_the_collector_runs_the_check_on_a_cluster_inside_the_range(self):
+        collected = self.prepare(self.SEEN)
+        self.assertIn(self.SLUG, collected.commands)
+        self.assertNotIn(self.SLUG, collected.context.get("not_applicable", {}))
+        entry = self.entry(collected)
+        self.assertEqual([self.SLUG], [c["check"] for c in entry["candidates"]])
+        self.assertIn("(GKE 1.35.8)", entry["candidates"][0]["excerpt"])
+        # The version is held for the run: it reaches the entry only in the excerpt.
+        self.assertNotIn(collect.CONTROL_PLANE_VERSION_KEY, entry)
+
+    def test_a_failed_read_on_a_cluster_before_the_range_stays_unevaluated(self):
+        timed_out = (None, MagicMock(rc=124, stderr="command timed out after 60s"))
+        collected = self.prepare(self.BEFORE, compute_classes_read=timed_out)
+        self.assertIn(self.SLUG, collected.context["unevaluated"])
+        self.assertNotIn(self.SLUG, collected.context.get("not_applicable", {}))
+
+    def test_the_cluster_record_takes_the_version_from_the_listing(self):
+        listing = [
+            {"name": "c1", "location": "us-central1", "status": "RUNNING", "currentMasterVersion": self.SEEN},
+            {"name": "c2", "location": "us-central1", "status": "RUNNING"},
+        ]
+
+        def run(argv, **kwargs):
+            return collect.Run(list(argv), 0, json.dumps(listing), "", 0.0)
+
+        running, not_running, error = collect.enumerate_clusters("p1", run=run)
+        self.assertIsNone(error)
+        self.assertEqual([], not_running)
+        self.assertEqual(
+            {"c1": self.SEEN, "c2": ""},
+            {c["name"]: c[collect.CONTROL_PLANE_VERSION_KEY] for c in running},
+        )
+
