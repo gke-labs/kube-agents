@@ -502,11 +502,12 @@ PEM_REDACTED = "[REDACTED PRIVATE KEY]"
 #: A BEGIN line with no END within this many lines stops dropping, so a stray
 #: BEGIN cannot silence the rest of the log.
 PEM_MAX_LINES = 200
-#: However many BEGINs open inside an unclosed block, dropping stops this many
-#: lines after the first, so output that keeps printing BEGIN can't silence a
-#: log for good. A real key (about 50 lines for RSA 4096) that starts inside a
-#: stray block still fits.
-PEM_CHAIN_MAX_LINES = 4 * PEM_MAX_LINES
+#: How many BEGINs inside an unclosed block may restart its line count. Each
+#: of them gets a full PEM_MAX_LINES, so a real key (about 50 lines for RSA
+#: 4096) that opens inside a stray block is dropped whole; after this many,
+#: further BEGINs don't extend it, so output that keeps printing BEGIN can't
+#: silence a log for more than (PEM_MAX_RESTARTS + 1) * PEM_MAX_LINES lines.
+PEM_MAX_RESTARTS = 4
 
 #: How far back from the cap a piece's end may move so that it doesn't cut a
 #: ``-----BEGIN ... PRIVATE KEY-----`` marker in two: longer than the longest
@@ -553,7 +554,7 @@ class MaskingLineWriter:
         self._redact = redact
         self._pending = ""
         self._pem_lines = -1  # -1: outside a key block
-        self._pem_chain = 0  # lines dropped since the first BEGIN of the open block
+        self._pem_restarts = 0  # nested BEGINs that restarted the open block's count
 
     def feed(self, text: str) -> None:
         self._pending += text
@@ -595,16 +596,16 @@ class MaskingLineWriter:
             if self._pem_lines >= 0:
                 end = _PEM_END_RE.search(line, pos)
                 if end is None:
-                    if _PEM_BEGIN_RE.search(line, pos) is not None:
+                    if (_PEM_BEGIN_RE.search(line, pos) is not None
+                            and self._pem_restarts < PEM_MAX_RESTARTS):
                         # A new block opens inside one never closed (a stray
                         # BEGIN, or an END the line cap split): count from it,
                         # so the first one's limit can't run out mid-key.
                         self._pem_lines = 0
+                        self._pem_restarts += 1
                     elif not opened_here:  # the BEGIN line isn't one of the block's lines
                         self._pem_lines += 1
-                    if not opened_here:
-                        self._pem_chain += 1
-                    if self._pem_lines >= PEM_MAX_LINES or self._pem_chain >= PEM_CHAIN_MAX_LINES:
+                    if self._pem_lines >= PEM_MAX_LINES:
                         self._pem_lines = -1
                     # The block's line is dropped; the line's own end stays
                     # only where something before the block was written.
@@ -621,7 +622,7 @@ class MaskingLineWriter:
                 return "".join(out)
             out.append(self._redact(line[pos : begin.start()]) + PEM_REDACTED)
             self._pem_lines = 0
-            self._pem_chain = 0
+            self._pem_restarts = 0
             opened_here = True
             pos = begin.end()
 

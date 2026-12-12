@@ -1535,15 +1535,33 @@ class MaskingLineWriterTest(unittest.TestCase):
         self.assertTrue(out.endswith("after\n"), out[-200:])
 
     def test_repeated_begins_cannot_silence_the_log_for_good(self):
-        # A BEGIN every so often keeps restarting the block's own count; the
-        # chain's ceiling still ends the dropping.
+        # A BEGIN every 100 lines restarts the block's count only so many times.
         self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
-        for i in range(cr.PEM_CHAIN_MAX_LINES + 50):
-            line = "-----BEGIN PRIVATE KEY-----\n" if i % 100 == 99 else f"line {i}\n"
-            self.writer.feed(line)
+        total = (cr.PEM_MAX_RESTARTS + 2) * cr.PEM_MAX_LINES
+        for i in range(total):
+            self.writer.feed("-----BEGIN PRIVATE KEY-----\n" if i % 100 == 99 else f"line {i}\n")
         out = self.sink.getvalue()
-        self.assertIn(f"line {cr.PEM_CHAIN_MAX_LINES + 48}\n", out)
         self.assertNotIn("line 150\n", out)
+        # The last restart came at line 399; its count ends after line 599,
+        # and a BEGIN arriving in that window no longer extends the block.
+        last = 99 + 100 * (cr.PEM_MAX_RESTARTS - 1)
+        self.assertNotIn(f"line {last + cr.PEM_MAX_LINES - 2}\n", out)
+        self.assertIn(f"line {last + cr.PEM_MAX_LINES + 1}\n", out)
+
+    def test_a_key_opening_late_in_a_restarted_block_still_gets_its_full_count(self):
+        # The fourth stray BEGIN restarts the count, so a key right behind it
+        # has PEM_MAX_LINES to close, however long the chain already ran.
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        for _ in range(cr.PEM_MAX_RESTARTS - 1):
+            self.writer.feed("".join(f"filler\n" for _ in range(cr.PEM_MAX_LINES - 5)))
+            self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("".join(f"filler\n" for _ in range(cr.PEM_MAX_LINES - 5)))
+        self.writer.feed("-----BEGIN RSA PRIVATE KEY-----\n")
+        self.writer.feed("".join("MIIB" + "Q" * 60 + "\n" for _ in range(60)))
+        self.writer.feed("-----END RSA PRIVATE KEY-----\nafter\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertTrue(out.endswith("after\n"), out[-200:])
 
     def test_a_whole_block_in_one_line_is_replaced(self):
         self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
