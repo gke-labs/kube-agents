@@ -53,11 +53,19 @@ const (
 	ChatPlatformTeams       = "teams"
 	ChatPlatformConsoleOnly = "console"
 
-	badgeActive   = "🟢 **Active**"
-	badgeStandby  = "⚪ Standby"
-	badgeReady    = "✅ Ready"
-	badgeNotReady = "⚠️ Not Ready"
+	badgeActive              = "🟢 **Active**"
+	badgeStandby             = "⚪ Standby"
+	badgeReady               = "✅ Ready"
+	badgeNotReady            = "⚠️ Not Ready"
+	badgeReadyNoMCPServer    = "⚠️ Ready (no MCP server)"
+	badgeNotReadyNoMCPServer = "⚠️ Not Ready (no MCP server)"
 )
+
+// IsMCPServerMissing reports whether p is known to lack the in-cluster MCP server.
+// DirectMCPURL entries reach the server directly and are never flagged as missing.
+func (p DeploymentProfile) IsMCPServerMissing() bool {
+	return p.MCPServerMissing && strings.TrimSpace(p.DirectMCPURL) == ""
+}
 
 // FormatDeploymentsMarkdown renders discovered/saved DeploymentProfiles as a rich Markdown table.
 // ContextProbeFailure entries are listed after the table (or after the "none found" line) so a
@@ -77,9 +85,15 @@ func FormatDeploymentsMarkdown(profiles []DeploymentProfile, activeName string) 
 		if p.Name == activeName {
 			activeCol = badgeActive
 		}
+		missingMCPServer := p.IsMCPServerMissing()
 		readyCol := badgeNotReady
-		if p.Ready {
+		switch {
+		case p.Ready && missingMCPServer:
+			readyCol = badgeReadyNoMCPServer
+		case p.Ready:
 			readyCol = badgeReady
+		case missingMCPServer:
+			readyCol = badgeNotReadyNoMCPServer
 		}
 		clusterLoc := p.ClusterName
 		if p.Location != "" {
