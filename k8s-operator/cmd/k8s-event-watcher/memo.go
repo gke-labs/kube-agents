@@ -71,8 +71,7 @@ func (b *boundedEntries[V]) store(uid string, value V, at, now time.Time) {
 }
 
 // evictIfFull drops expired entries first, and only if that frees nothing
-// evicts one live entry (evictee) — the same bounded-scan approach dedupCache
-// uses, on a map an order of magnitude smaller.
+// evicts one live entry (evictee) via a bounded scan over a small map.
 func (b *boundedEntries[V]) evictIfFull(now time.Time) {
 	if len(b.entries) < b.max {
 		return
