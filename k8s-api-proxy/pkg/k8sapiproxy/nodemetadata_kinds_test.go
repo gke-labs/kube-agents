@@ -29,6 +29,8 @@ func plantKCCPath(obj map[string]any, steps []string, shape kccMetadataShape) {
 			}
 		case kccShapeString:
 			obj[field] = plantedNodeMetadata
+		case kccShapeStrings:
+			obj[field] = []any{plantedNodeMetadata, plantedNodeMetadata}
 		}
 		return
 	}
@@ -91,7 +93,7 @@ func TestKCCMetadataKindsRedactEveryPath(t *testing.T) {
 				body := string(out)
 				wants := []string{redactedNodeMetadataValue, redactedNodeMetadataAnnotationText, `"cnrm.cloud.google.com/project-id":"p"`}
 				for _, p := range k.paths {
-					if p.shape != kccShapeString {
+					if p.shape == kccShapeMap || p.shape == kccShapePairs {
 						wants = append(wants, "startup-script") // a key, kept
 					}
 				}
@@ -118,9 +120,10 @@ func TestKCCMetadataKindsRedactEveryPath(t *testing.T) {
 
 // wrongAtLeaf is a value of the wrong type for each shape.
 var wrongAtLeaf = map[kccMetadataShape]any{
-	kccShapeMap:    "startup-script=" + plantedNodeMetadata,
-	kccShapePairs:  map[string]any{"startup-script": plantedNodeMetadata},
-	kccShapeString: []any{plantedNodeMetadata},
+	kccShapeMap:     "startup-script=" + plantedNodeMetadata,
+	kccShapePairs:   map[string]any{"startup-script": plantedNodeMetadata},
+	kccShapeString:  []any{plantedNodeMetadata},
+	kccShapeStrings: []any{plantedNodeMetadata, map[string]any{"script": plantedNodeMetadata}},
 }
 
 func TestKCCMetadataPathOfTheWrongTypeIsRefused(t *testing.T) {
@@ -172,6 +175,68 @@ func TestKCCMetadataPairsWithAnotherFieldAreRefused(t *testing.T) {
 	obj["spec"].(map[string]any)["metadata"] = []any{map[string]any{fieldKey: "k", "valueFrom": plantedNodeMetadata}}
 	if err := redactNodeMetadataObject(obj); err == nil || !strings.Contains(err.Error(), "valueFrom") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// TestKCCMetadataAbsentLastFieldIsNothingToRedact: an object that leaves out a path's last field,
+// under a parent that is there, passes with its other paths redacted.
+func TestKCCMetadataAbsentLastFieldIsNothingToRedact(t *testing.T) {
+	for i := range kccMetadataKinds {
+		k := &kccMetadataKinds[i]
+		for _, p := range k.paths {
+			steps := strings.Split(p.path, ".")
+			t.Run(k.kind+" "+p.path, func(t *testing.T) {
+				obj := plantedKCCObject(k, true)
+				parents := []map[string]any{obj}
+				for _, step := range steps[:len(steps)-1] {
+					field, each := strings.CutSuffix(step, eachListItem)
+					var next []map[string]any
+					for _, parent := range parents {
+						if each {
+							for _, it := range parent[field].([]any) {
+								if item, ok := it.(map[string]any); ok {
+									next = append(next, item)
+								}
+							}
+						} else {
+							next = append(next, parent[field].(map[string]any))
+						}
+					}
+					parents = next
+				}
+				for _, parent := range parents {
+					delete(parent, steps[len(steps)-1])
+				}
+				if err := redactNodeMetadataObject(obj); err != nil {
+					t.Fatalf("err = %v", err)
+				}
+				out, _ := json.Marshal(obj)
+				if len(k.paths) > 1 {
+					assertNoNodeMetadata(t, out)
+				}
+			})
+		}
+	}
+}
+
+func TestKCCMetadataPairsAreJudgedItemByItem(t *testing.T) {
+	k := kccMetadataByKind["compute.cnrm.cloud.google.com/ComputeInstance"]
+	for _, value := range []any{nil, map[string]any{"v": plantedNodeMetadata}, []any{plantedNodeMetadata}} {
+		obj := plantedKCCObject(k, true)
+		obj["spec"].(map[string]any)["metadata"] = []any{map[string]any{fieldKey: "k", fieldValue: value}}
+		if err := redactNodeMetadataObject(obj); err != nil {
+			t.Fatalf("value %v: err = %v", value, err)
+		}
+		out, _ := json.Marshal(obj)
+		assertNoNodeMetadata(t, out)
+		if !strings.Contains(string(out), `{"key":"k","value":"`+redactedNodeMetadataValue+`"}`) {
+			t.Errorf("value %v was not replaced: %s", value, out)
+		}
+	}
+	obj := plantedKCCObject(k, true)
+	obj["spec"].(map[string]any)["metadata"] = []any{map[string]any{fieldKey: "k", fieldValue: plantedNodeMetadata}, nil}
+	if err := redactNodeMetadataObject(obj); err == nil {
+		t.Error("a null pair passed")
 	}
 }
 
@@ -300,6 +365,17 @@ func TestHandlerRedactsConfigConnectorComputeInstances(t *testing.T) {
 	rec = serve(h, req)
 	if rec.Code != http.StatusForbidden || called {
 		t.Errorf("patch: code %d, upstream called %v: %s", rec.Code, called, rec.Body.String())
+	}
+	assertNoNodeMetadata(t, rec.Body.Bytes())
+
+	// The one write the install's mode admits on these kinds, a dry-run create, comes back redacted.
+	upstream = &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse(body, nil) }}
+	h, _ = newTestHandler(t, Config{Upstream: upstream, Policy: Policy{Mode: ModeReadOnlyWithDryRun, RedactSecrets: true}})
+	req = httptest.NewRequest(http.MethodPost, strings.TrimSuffix(instancePath, "/vm")+"?dryRun=All", strings.NewReader(string(body)))
+	req.Header.Set(headerContentType, contentTypeJSON)
+	rec = serve(h, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dry-run create: code %d: %s", rec.Code, rec.Body.String())
 	}
 	assertNoNodeMetadata(t, rec.Body.Bytes())
 }

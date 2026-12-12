@@ -14,11 +14,14 @@ To review a newer Config Connector, check out its repository
     python3 hack/kcc-instance-metadata-sweep.py <checkout>/config/crds/resources \\
         --check k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json
 
-It prints each candidate field the record doesn't account for, and each
-difference in the record's "uncovered_kinds" (below), and exits 1 if there are
-any. Judge each one: a field that holds VM metadata goes into the
+It prints each candidate field the record doesn't account for, each
+difference in the record's "uncovered_kinds" (below), each path of the record's
+kinds whose CRD schema isn't the shape the record gives it (map, pairs, string,
+or strings: a list of scripts), and each of those kinds whose CRD names it by a
+word the broker doesn't derive; it exits 1 if there are any. Judge each one: a field that holds VM metadata goes into the
 kinds table (kccMetadataKinds in nodemetadata.go) and the record's "kinds";
-any other goes into "reviewed_not_instance_metadata". Then set "kcc_commit" to
+any other goes into "reviewed_not_instance_metadata", with a line in
+"notes" saying why. Then set "kcc_commit" to
 the commit read, and "uncovered_kinds" to what --uncovered prints. Without
 --check or --uncovered it prints every candidate, one per line: kind, group,
 version, path, shape.
@@ -31,7 +34,7 @@ reviewed.
 
 A candidate is a schema property, at any depth of any served version, whose
 name is `metadata` (other than the object's own), ends in `metadata`
-(`instanceMetadata`), starts with `metadataFrom`, contains `startup`, or is
+(`instanceMetadata`), starts with `metadataFrom`, contains `startup`, has `script` as a word of its camelCase name, or is
 `instanceTemplate` or `gceClusterConfig`. CRD files are read as data and nothing in them runs.
 """
 
@@ -49,6 +52,9 @@ import yaml
 CANDIDATE = re.compile(
     r"(?i)^(metadata|.*metadata|metadataStartupScript|.*startup.*|instanceTemplate|gceClusterConfig|metadataFrom.*)$"
 )
+# `script` as a word of a camelCase name (`script`, `scriptPath`, `prologBashScripts`), so not
+# `description` or `transcript`.
+SCRIPT_WORD = re.compile(r"^(script|.*Script)")
 GROUP_SUFFIX = ".cnrm.cloud.google.com"
 LIST_STEP = "[]"
 
@@ -77,7 +83,7 @@ def candidates(schema: Any, path: str = "") -> Iterator[tuple[str, str]]:
         return
     for name, child in (schema.get("properties") or {}).items():
         at = f"{path}.{name}" if path else name
-        if CANDIDATE.match(name) and at != "metadata":
+        if (CANDIDATE.match(name) or SCRIPT_WORD.match(name)) and at != "metadata":
             yield at, shape(child)
         yield from candidates(child, at)
     if isinstance(schema.get("items"), dict):
@@ -159,6 +165,65 @@ def covered_names_drift(crd_dir: Path, record: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _at_path(schema: dict[str, Any], path: str) -> dict[str, Any] | None:
+    """The schema of the property at a table path (dotted, `[]` for each list item), or None."""
+    node: Any = schema
+    for step in path.split("."):
+        field, each = (step[: -len(LIST_STEP)], True) if step.endswith(LIST_STEP) else (step, False)
+        node = ((node or {}).get("properties") or {}).get(field)
+        if not isinstance(node, dict):
+            return None
+        if each:
+            node = node.get("items")
+            if not isinstance(node, dict):
+                return None
+    return node
+
+
+def _table_shape(schema: dict[str, Any]) -> str:
+    """The table shape a property's schema has: map, pairs, string, strings, or what it is instead."""
+    kind = schema.get("type")
+    items = schema.get("items") if isinstance(schema.get("items"), dict) else {}
+    extra = schema.get("additionalProperties")
+    if kind == "string":
+        return "string"
+    if kind == "object" and isinstance(extra, dict) and extra.get("type") == "string" and not schema.get("properties"):
+        return "map"
+    if kind == "array" and items.get("type") == "string":
+        return "strings"
+    if kind == "array" and items.get("type") == "object" and set(items.get("properties") or {}) == {"key", "value"}:
+        return "pairs"
+    return shape(schema)
+
+
+def covered_shape_drift(crd_dir: Path, record: dict[str, Any]) -> list[str]:
+    """A line for each path of the record's kinds whose schema, in a served version of its CRD,
+    isn't the shape the record gives it, or isn't there."""
+    covered = {(kind["group"], kind["kind"]): kind["paths"] for kind in record["kinds"]}
+    lines = []
+    for crd_file in sorted(crd_dir.glob("*.yaml")):
+        for doc in yaml.safe_load_all(crd_file.read_text(encoding="utf-8")):
+            if not isinstance(doc, dict) or doc.get("kind") != "CustomResourceDefinition":
+                continue
+            spec = doc["spec"]
+            paths = covered.get((spec["group"], spec["names"]["kind"]))
+            if paths is None:
+                continue
+            for version in spec.get("versions") or []:
+                if not version.get("served"):
+                    continue
+                schema = (version.get("schema") or {}).get("openAPIV3Schema") or {}
+                for entry in paths:
+                    found = _at_path(schema, entry["path"])
+                    have = "absent" if found is None else _table_shape(found)
+                    if have != entry["shape"]:
+                        lines.append(
+                            f"shape: {spec['names']['kind']}\t{spec['group']}\t{version['name']}\t"
+                            f"{entry['path']}\trecord {entry['shape']}, CRD {have}"
+                        )
+    return lines
+
+
 def unaccounted(found: list[tuple[str, str, str, str, str]], record: dict[str, Any]) -> list[str]:
     """The candidates the record neither covers nor reviewed, one line each."""
     covered = {
@@ -202,7 +267,11 @@ def main(argv: list[str] | None = None) -> int:
             print("\t".join(row))
         return 0
     record = json.loads(args.check.read_text(encoding="utf-8"))
-    lines = unaccounted(found, record) + covered_names_drift(args.crd_dir, record)
+    lines = (
+        unaccounted(found, record)
+        + covered_names_drift(args.crd_dir, record)
+        + covered_shape_drift(args.crd_dir, record)
+    )
     want = uncovered_kinds(args.crd_dir, record)
     have = record.get("uncovered_kinds", [])
     lines += sorted(

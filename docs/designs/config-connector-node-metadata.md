@@ -19,11 +19,13 @@ it under "Where it applies", and points here rather than restating it.
 
 For a read of one of the kinds below, at any version:
 
-- Each metadata value at the kind's paths becomes `[REDACTED]`. A path holds one of three shapes:
+- Each metadata value at the kind's paths becomes `[REDACTED]`. A path holds one of four shapes:
   - a map of key to value (`spec.nodeConfig.metadata`): every key stays;
   - a list of key/value pairs (`ComputeInstance`'s `spec.metadata`): every `key` stays. A pair
     with any field other than `key` and `value` is refused;
-  - a script (`spec.metadataStartupScript`): the whole string becomes `[REDACTED]`.
+  - a script (`spec.metadataStartupScript`): the whole string becomes `[REDACTED]`;
+  - a list of scripts (`HypercomputeClusterCluster`'s Slurm prolog and epilog scripts): each item
+    becomes `[REDACTED]`. An item that isn't a string is refused.
 - A path step marked `[]` is each item of a list. A null item at such a step is skipped.
 - Every annotation value becomes `[REDACTED]`, and every annotation key stays, except for the
   Config Connector settings listed below. Any annotation can hold a copy of the object, eg
@@ -39,30 +41,30 @@ For a read of one of the kinds below, at any version:
   client reads to know its initial list is complete, and only with the value `"true"`.
 - An object that had something redacted gets the annotation key the Secret redaction uses,
   `kubeagents.x-k8s.io/redacted`, with a value naming the path:
-  `"true (node metadata values are redacted by kube-proxy)"` or
-  `"true (node metadata values are redacted by the credential proxy)"`.
+  `"true (VM metadata values are redacted by kube-proxy)"` or
+  `"true (VM metadata values are redacted by the credential proxy)"`.
 - Nothing else in the object changes.
 
-| Kind                                | Group                                       | Paths                                                                                                                                                                                                     |
-| ----------------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ContainerCluster`                  | `container.cnrm.cloud.google.com`           | `spec.nodeConfig.metadata`                                                                                                                                                                                |
-| `ContainerNodePool`                 | `container.cnrm.cloud.google.com`           | `spec.nodeConfig.metadata`                                                                                                                                                                                |
-| `ComputeInstance`                   | `compute.cnrm.cloud.google.com`             | `spec.metadata` (pairs), `spec.metadataStartupScript` (script)                                                                                                                                            |
-| `ComputeInstanceTemplate`           | `compute.cnrm.cloud.google.com`             | `spec.metadata` (pairs), `spec.metadataStartupScript` (script)                                                                                                                                            |
-| `ComputeProjectMetadata`            | `compute.cnrm.cloud.google.com`             | `spec.metadata`                                                                                                                                                                                           |
-| `ComputeInstanceSetting`            | `compute.cnrm.cloud.google.com`             | `spec.metadata.items`                                                                                                                                                                                     |
-| `ComputePerInstanceConfig`          | `compute.cnrm.cloud.google.com`             | `spec.preservedState.metadata`                                                                                                                                                                            |
-| `ComputeRegionPerInstanceConfig`    | `compute.cnrm.cloud.google.com`             | `spec.preservedState.metadata`                                                                                                                                                                            |
-| `DataprocCluster`                   | `dataproc.cnrm.cloud.google.com`            | `spec.config.gceClusterConfig.metadata`                                                                                                                                                                   |
-| `DataprocWorkflowTemplate`          | `dataproc.cnrm.cloud.google.com`            | `spec.placement.managedCluster.config.gceClusterConfig.metadata`                                                                                                                                          |
-| `NotebookInstance`                  | `notebooks.cnrm.cloud.google.com`           | `spec.metadata`                                                                                                                                                                                           |
-| `NotebookInstanceV2`                | `notebooks.cnrm.cloud.google.com`           | `spec.gceSetup.metadata`                                                                                                                                                                                  |
-| `NotebooksRuntime`                  | `notebooks.cnrm.cloud.google.com`           | `spec.virtualMachine.virtualMachineConfig.metadata`                                                                                                                                                       |
-| `TPUVirtualMachine`                 | `tpu.cnrm.cloud.google.com`                 | `spec.metadata`                                                                                                                                                                                           |
-| `TPUQueuedResource`                 | `tpu.cnrm.cloud.google.com`                 | `spec.tpu.nodeSpec[].node.metadata`                                                                                                                                                                       |
-| `VMMigrationMigratingVM`            | `vmmigration.cnrm.cloud.google.com`         | `spec.computeEngineTargetDefaults.metadata`, `status.observedState.recentCloneJobs[].computeEngineTargetDetails.metadata`, `status.observedState.recentCutoverJobs[].computeEngineTargetDetails.metadata` |
-| `HypercomputeClusterCluster`        | `hypercomputecluster.cnrm.cloud.google.com` | `spec.orchestrator.slurm.loginNodes.startupScript` (script), `spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript` (script)                                                                  |
-| `AIPlatformNotebookRuntimeTemplate` | `aiplatform.cnrm.cloud.google.com`          | `spec.softwareConfig.postStartupScriptConfig.postStartupScript` (script)                                                                                                                                  |
+| Kind                                | Group                                       | Paths                                                                                                                                                                                                                                                  |
+| ----------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ContainerCluster`                  | `container.cnrm.cloud.google.com`           | `spec.nodeConfig.metadata`                                                                                                                                                                                                                             |
+| `ContainerNodePool`                 | `container.cnrm.cloud.google.com`           | `spec.nodeConfig.metadata`                                                                                                                                                                                                                             |
+| `ComputeInstance`                   | `compute.cnrm.cloud.google.com`             | `spec.metadata` (pairs), `spec.metadataStartupScript` (script)                                                                                                                                                                                         |
+| `ComputeInstanceTemplate`           | `compute.cnrm.cloud.google.com`             | `spec.metadata` (pairs), `spec.metadataStartupScript` (script)                                                                                                                                                                                         |
+| `ComputeProjectMetadata`            | `compute.cnrm.cloud.google.com`             | `spec.metadata`                                                                                                                                                                                                                                        |
+| `ComputeInstanceSetting`            | `compute.cnrm.cloud.google.com`             | `spec.metadata.items`                                                                                                                                                                                                                                  |
+| `ComputePerInstanceConfig`          | `compute.cnrm.cloud.google.com`             | `spec.preservedState.metadata`                                                                                                                                                                                                                         |
+| `ComputeRegionPerInstanceConfig`    | `compute.cnrm.cloud.google.com`             | `spec.preservedState.metadata`                                                                                                                                                                                                                         |
+| `DataprocCluster`                   | `dataproc.cnrm.cloud.google.com`            | `spec.config.gceClusterConfig.metadata`                                                                                                                                                                                                                |
+| `DataprocWorkflowTemplate`          | `dataproc.cnrm.cloud.google.com`            | `spec.placement.managedCluster.config.gceClusterConfig.metadata`                                                                                                                                                                                       |
+| `NotebookInstance`                  | `notebooks.cnrm.cloud.google.com`           | `spec.metadata`                                                                                                                                                                                                                                        |
+| `NotebookInstanceV2`                | `notebooks.cnrm.cloud.google.com`           | `spec.gceSetup.metadata`                                                                                                                                                                                                                               |
+| `NotebooksRuntime`                  | `notebooks.cnrm.cloud.google.com`           | `spec.virtualMachine.virtualMachineConfig.metadata`                                                                                                                                                                                                    |
+| `TPUVirtualMachine`                 | `tpu.cnrm.cloud.google.com`                 | `spec.metadata`                                                                                                                                                                                                                                        |
+| `TPUQueuedResource`                 | `tpu.cnrm.cloud.google.com`                 | `spec.tpu.nodeSpec[].node.metadata`                                                                                                                                                                                                                    |
+| `VMMigrationMigratingVM`            | `vmmigration.cnrm.cloud.google.com`         | `spec.computeEngineTargetDefaults.metadata`, `status.observedState.recentCloneJobs[].computeEngineTargetDetails.metadata`, `status.observedState.recentCutoverJobs[].computeEngineTargetDetails.metadata`                                              |
+| `HypercomputeClusterCluster`        | `hypercomputecluster.cnrm.cloud.google.com` | `spec.orchestrator.slurm.loginNodes.startupScript` (script), `spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript` (script), `spec.orchestrator.slurm.prologBashScripts` (scripts), `spec.orchestrator.slurm.epilogBashScripts` (scripts) |
+| `AIPlatformNotebookRuntimeTemplate` | `aiplatform.cnrm.cloud.google.com`          | `spec.softwareConfig.postStartupScriptConfig.postStartupScript` (script)                                                                                                                                                                               |
 
 A path not marked otherwise is a map.
 
@@ -82,6 +84,10 @@ have no more cells than the Table has columns. The broker's paths read the print
 also allow kubectl's `NAMESPACE` column (and, on the broker's `kubectl`, the label columns after the
 printer columns, in the order the read asked for them), and each row's cells must sit under those
 columns, one word each.
+
+kube-proxy reads a response of these kinds whole, up to the 16 MiB its Secret redaction allows.
+A larger list page is answered with a 502, so a reader with very large objects pages with a
+smaller `--chunk-size`.
 
 A reply the path can't read is refused, not passed through. That means a body that isn't JSON,
 an object of some other kind, or any step on a metadata path of the wrong type. kube-proxy
@@ -113,24 +119,31 @@ The rule is a list of kinds.
 
 The list comes from a review of every CRD in Config Connector at commit
 `b434036a95bbce0315e51e2e5ea4c27acd8f94e4`. Every field at any depth of a served version whose name
-is `metadata`, ends in `metadata`, starts with `metadataFrom`, contains `startup`, or is
-`instanceTemplate` or `gceClusterConfig` was a candidate. Each was judged. The ones that hold VM metadata are the table above. The
-others, and why, are in `k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json`, which
-kube-proxy's tests hold the table to.
+is `metadata`, ends in `metadata`, starts with `metadataFrom`, contains `startup`, has `script` as a
+word of its name (`prologBashScripts`, not `description`), or is `instanceTemplate` or
+`gceClusterConfig` was a candidate. Each was judged. The ones that hold VM metadata, or scripts a
+kind's VMs run as part of the VM's own setup, are the table above. The others are in
+`k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json`, each with a note saying why,
+and kube-proxy's tests hold the table to that file.
+
+Scripts in other products' objects were seen and are out: an OS Config policy's scripts, a Batch
+job step's script and a Cloud Build step's script are workload or configuration definitions that
+those services run, not VM instance metadata.
 
 To review a newer Config Connector, run `hack/kcc-instance-metadata-sweep.py` on a checkout of it
 with `--check` against that file. It prints each candidate the record doesn't account for, each
-other kind of the table's groups the record doesn't list, and each kind of the table whose CRD gives
-it a name the broker's word list doesn't derive. The broker's tables
+other kind of the table's groups the record doesn't list, each path of the table whose CRD schema
+isn't the shape the table gives it, and each kind of the table whose CRD gives it a name the
+broker's word list doesn't derive. The broker's tables
 (`agents/platform/scripts/config_connector_metadata.py`) are held to the same record by its tests.
 
 ## Where it applies
 
-| Path             | Callers                                                             | Kinds                                      | Where                                                                                                                          |
-| ---------------- | ------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| kube-proxy       | `kubectl` in the shell sandbox and session pods                     | every kind in the table                    | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on unless `KUBE_PROXY_REDACT_SECRETS` is false (the operator sets it to true) |
-| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds   | every kind in the table                    | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
-| broker `kubectl` | every caller of `/v1/exec`, a profile worker's `kubectl` among them | every kind in the table                    | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's exec route for every caller                     |
+| Path             | Callers                                                             | Kinds                   | Where                                                                                                                          |
+| ---------------- | ------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| kube-proxy       | `kubectl` in the shell sandbox and session pods                     | every kind in the table | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on unless `KUBE_PROXY_REDACT_SECRETS` is false (the operator sets it to true) |
+| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds   | every kind in the table | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
+| broker `kubectl` | every caller of `/v1/exec`, a profile worker's `kubectl` among them | every kind in the table | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's exec route for every caller                     |
 
 kube-proxy asks the API server for JSON on these resources, with no content encoding. The
 caller keeps the view it asked for (a Table, PartialObjectMetadata or the object), always in its

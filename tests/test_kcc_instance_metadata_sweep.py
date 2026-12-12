@@ -128,6 +128,41 @@ class SweepTest(unittest.TestCase):
                 ["names: ComputeProjectMetadata\tcompute.cnrm.cloud.google.com\tall cpm"], out.stdout.splitlines(),
             )
 
+    def test_check_reports_a_path_whose_crd_schema_isnt_its_shape(self) -> None:
+        group = "compute.cnrm.cloud.google.com"
+        spec = {
+            "metadata": STRING_MAP,
+            "scripts": {"type": "array", "items": {"type": "string"}},
+            "pairs": {"type": "array", "items": {"type": "object", "properties": {
+                "key": {"type": "string"}, "value": {"type": "string"}}}},
+            "startupScript": {"type": "string"},
+        }
+        files = {"a.yaml": crd("ComputeProjectMetadata", group, spec)}
+        paths = [("spec.metadata", "map"), ("spec.scripts", "strings"), ("spec.pairs", "pairs"),
+                 ("spec.startupScript", "string")]
+        with TemporaryDirectory() as tmp:
+            record = Path(tmp) / "record.json"
+
+            def check(shapes):
+                record.write_text(json.dumps({
+                    "kcc_commit": "0" * 40,
+                    "kinds": [{"group": group, "kind": "ComputeProjectMetadata", "resource": "computeprojectmetadatas",
+                               "paths": [{"path": p, "shape": s} for p, s in shapes]}],
+                    "reviewed_not_instance_metadata": [], "uncovered_kinds": [],
+                }), encoding="utf-8")
+                return self.run_sweep(files, "--check", str(record))
+
+            out = check(paths)
+            self.assertEqual((0, ""), (out.returncode, out.stdout))
+            out = check([("spec.metadata", "pairs"), ("spec.scripts", "string"), ("spec.gone", "map"), *paths[2:]])
+            self.assertEqual(1, out.returncode, out.stdout)
+            self.assertEqual(
+                ["shape: ComputeProjectMetadata\tcompute.cnrm.cloud.google.com\tv1beta1\tspec.metadata\trecord pairs, CRD map",
+                 "shape: ComputeProjectMetadata\tcompute.cnrm.cloud.google.com\tv1beta1\tspec.scripts\trecord string, CRD strings",
+                 "shape: ComputeProjectMetadata\tcompute.cnrm.cloud.google.com\tv1beta1\tspec.gone\trecord map, CRD absent"],
+                out.stdout.splitlines(),
+            )
+
     def test_a_directory_with_no_crds_is_an_error(self) -> None:
         self.assertEqual(2, self.run_sweep({"x.yaml": "kind: ConfigMap\n"}).returncode)
 
@@ -138,9 +173,13 @@ class RecordTest(unittest.TestCase):
         self.assertRegex(record["kcc_commit"], r"^[0-9a-f]{40}$")
         paths = [(k["group"], k["kind"], p["path"]) for k in record["kinds"] for p in k["paths"]]
         self.assertEqual(len(paths), len(set(paths)))
-        self.assertTrue(all(p["shape"] in {"map", "pairs", "string"} for k in record["kinds"] for p in k["paths"]))
+        self.assertTrue(all(p["shape"] in {"map", "pairs", "string", "strings"}
+                            for k in record["kinds"] for p in k["paths"]))
         reviewed = record["reviewed_not_instance_metadata"]
         self.assertEqual(sorted(set(reviewed)), reviewed)
+        # Every field judged not to hold VM metadata says why, and nothing else has a note.
+        self.assertEqual(set(reviewed), set(record["notes"]))
+        self.assertTrue(all(note.strip() for note in record["notes"].values()))
 
 
 if __name__ == "__main__":

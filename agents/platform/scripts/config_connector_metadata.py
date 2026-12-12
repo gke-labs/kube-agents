@@ -90,9 +90,9 @@ RULE = "gcp.config-connector-node-metadata"
 # k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json. Each path
 # is dotted, a step ending in `[]` is each item of a list, and its shape is
 # SHAPE_MAP (a map of key to value: each value replaced), SHAPE_PAIRS (a list
-# of key/value objects: each value replaced) or SHAPE_STRING (a script:
-# replaced whole).
-SHAPE_MAP, SHAPE_PAIRS, SHAPE_STRING = "map", "pairs", "string"
+# of key/value objects: each value replaced), SHAPE_STRING (a script:
+# replaced whole) or SHAPE_STRINGS (a list of scripts: each replaced whole).
+SHAPE_MAP, SHAPE_PAIRS, SHAPE_STRING, SHAPE_STRINGS = "map", "pairs", "string", "strings"
 EACH_ITEM = "[]"
 _COMPUTE, _CONTAINER, _DATAPROC, _NOTEBOOKS, _TPU = (
     f"{name}.cnrm.cloud.google.com" for name in ("compute", "container", "dataproc", "notebooks", "tpu")
@@ -139,6 +139,8 @@ METADATA_KINDS: dict[tuple[str, str], tuple[str, tuple[tuple[str, str], ...]]] =
         (
             ("spec.orchestrator.slurm.loginNodes.startupScript", SHAPE_STRING),
             ("spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript", SHAPE_STRING),
+            ("spec.orchestrator.slurm.prologBashScripts", SHAPE_STRINGS),
+            ("spec.orchestrator.slurm.epilogBashScripts", SHAPE_STRINGS),
         ),
     ),
     ("aiplatform.cnrm.cloud.google.com", "AIPlatformNotebookRuntimeTemplate"): (
@@ -348,7 +350,7 @@ OTHER_WHITESPACE = re.compile(r"[^\S ]")
 
 REDACTED = "[REDACTED]"
 REDACTED_ANNOTATION = "kubeagents.x-k8s.io/redacted"
-REDACTED_ANNOTATION_TEXT = "true (node metadata values are redacted by the credential proxy)"
+REDACTED_ANNOTATION_TEXT = "true (VM metadata values are redacted by the credential proxy)"
 # The annotations whose values a read keeps (docs/designs/config-connector-node-metadata.md).
 SETTING_ANNOTATIONS = frozenset(
     "cnrm.cloud.google.com/" + key
@@ -651,6 +653,14 @@ def _redact_value(value: Any, shape: str, at: str) -> bool:
                 pair["value"] = REDACTED
                 redacted = True
         return redacted
+    if shape == SHAPE_STRINGS:
+        if not isinstance(value, list):
+            raise Unreadable(f"{at} is not a list")
+        for index, item in enumerate(value):
+            if not isinstance(item, str):
+                raise Unreadable(f"an item of {at} is not a string")
+            value[index] = REDACTED
+        return bool(value)
     if not isinstance(value, str):
         raise Unreadable(f"{at} is not a string")
     return True

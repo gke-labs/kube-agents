@@ -775,7 +775,7 @@ def planted_object(group, kind, paths, value=PLANTED):
             else:
                 node = node.setdefault(step, {})
         leaf = {ccm.SHAPE_MAP: {"k": value}, ccm.SHAPE_PAIRS: [{"key": "k", "value": value}],
-                ccm.SHAPE_STRING: value}[shape]
+                ccm.SHAPE_STRING: value, ccm.SHAPE_STRINGS: [value, value]}[shape]
         node[steps[-1]] = leaf
     return obj
 
@@ -852,7 +852,7 @@ class AllKindsTest(unittest.TestCase):
                     self.assertEqual(outcome, "redacted")
                     self.assertNotIn(PLANTED, out)
                     self.assertIn(ccm.REDACTED, out)
-                    if any(shape != ccm.SHAPE_STRING for _path, shape in paths):
+                    if any(shape in (ccm.SHAPE_MAP, ccm.SHAPE_PAIRS) for _path, shape in paths):
                         parsed = yaml.safe_load(out) if output_format == "yaml" else json.loads(out)
                         self.assertIn('"k"', json.dumps(parsed))
 
@@ -924,6 +924,20 @@ class AllKindsTest(unittest.TestCase):
             ccm.kubectl_redact_output(kubectl("get", "crd", "-o", "yaml"), crd.replace("kind:", "kind: ["), False),
             (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
         )
+
+    def test_a_list_of_scripts_is_replaced_item_by_item_and_any_other_item_withheld(self):
+        group, kind = "hypercomputecluster.cnrm.cloud.google.com", "HypercomputeClusterCluster"
+        argv = kubectl("get", "hypercomputeclusterclusters", "-o", "json")
+        obj = {"apiVersion": f"{group}/v1alpha1", "kind": kind, "metadata": {"name": "c"},
+               "spec": {"orchestrator": {"slurm": {"prologBashScripts": [PLANTED, PLANTED], "epilogBashScripts": []}}}}
+        out, outcome = ccm.kubectl_redact_output(argv, json.dumps(obj), False)
+        self.assertEqual("redacted", outcome)
+        self.assertEqual([ccm.REDACTED, ccm.REDACTED], json.loads(out)["spec"]["orchestrator"]["slurm"]["prologBashScripts"])
+        for bad in ([PLANTED, {"script": PLANTED}], [None], PLANTED):
+            obj["spec"]["orchestrator"]["slurm"]["prologBashScripts"] = bad
+            with self.subTest(bad=bad):
+                self.assertEqual(ccm.kubectl_redact_output(argv, json.dumps(obj), False),
+                                 (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
 
     def test_a_bare_merge_key_value_is_read_as_a_string(self):
         out = ("apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Pod\n  metadata:\n"
