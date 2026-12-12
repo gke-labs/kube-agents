@@ -61,7 +61,7 @@ terraform {
 
 locals {
   # Read by the store and side-effect checks as `since_state_file`.
-  state_file = "/opt/data/.bench-builtin-schedule-run-now.json"
+  state_file = var.state_file
   # The script inlined, so the destroy runs the copy the apply ran, as
   # audit-chat-report carries arm.py.
   run_now_b64 = base64encode(file("${path.module}/run_now.py"))

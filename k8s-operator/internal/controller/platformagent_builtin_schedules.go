@@ -71,6 +71,11 @@ type builtinSchedule struct {
 	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
 	// none as failed (#7966).
 	StoredReport bool
+	// RepositoryReads marks a row whose runs read the managed repositories through the broker's
+	// schedule table (REPORT_VCS_READ_SCHEDULES). It renders only where its profile also sets
+	// spec.repositoryReads, so turning that off stops the scheduled reads with the profile's own:
+	// the row is deleted like any other that leaves the table.
+	RepositoryReads bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -157,6 +162,34 @@ const (
 		"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
 )
 
+// The project review's canary (#8281): the project-planner profile's weekly review of the
+// install's own work, as a shadow run. It renders only where the project-planner AgentProfile is
+// installed (installedProfileRows; the chart renders it only under profiles.projectPlanner, off
+// by default) and only while the schedule reconciler is on (A2A_AGENT_SCHEDULES, on by default).
+// As a canary it delivers locally and carries dry_run=true, and its task credential is the
+// report-only one: the broker reaches the managed repositories for it only through its schedule
+// table's read entry, and never for a write. The persona's project-review skill carries the
+// procedure; the prompt only names the task. Weekly, Monday 07:00 UTC.
+const (
+	projectReviewCanaryName     = "project-review" + builtinCanarySuffix
+	projectReviewCanarySchedule = "0 7 * * 1"
+	// projectPlannerProfileName is the chart's project-planner AgentProfile.
+	projectPlannerProfileName = "project-planner"
+	projectReviewCanaryPrompt = "Run the weekly project review, following the project-review skill."
+)
+
+// The project review itself (#8281): the same weekly review, live, posting its digest to the home
+// channel and nothing when nothing changed. It ships suspended: an install opts in at install time
+// with an override, `platformAgent.schedules.overrides: [{name: project-review, suspend: false}]`
+// in the chart. Like its canary it renders only where the project-planner AgentProfile is
+// installed, and its report credential reaches the managed repositories only through the broker's
+// schedule table's read entry (REPORT_VCS_READ_SCHEDULES), never for a write.
+const (
+	projectReviewName     = "project-review"
+	projectReviewSchedule = projectReviewCanarySchedule
+	projectReviewPrompt   = projectReviewCanaryPrompt
+)
+
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
@@ -198,6 +231,31 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:            projectReviewCanaryName,
+		RepositoryReads: true,
+		Canary:          true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              projectReviewCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: projectPlannerProfileName},
+			Prompt:                projectReviewCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(1800),
+		},
+	}, {
+		Name:            projectReviewName,
+		RepositoryReads: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              projectReviewSchedule,
+			Suspend:               true,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: projectPlannerProfileName},
+			Prompt:                projectReviewPrompt,
+			ActiveDeadlineSeconds: ptrInt64(1800),
+			Delivery: agentv1alpha1.AgentScheduleDelivery{
+				Mode:            agentv1alpha1.AgentScheduleDeliveryChat,
+				SilentWhenClean: true,
+				JobKey:          projectReviewName,
+			},
 		},
 	}}
 }
@@ -644,8 +702,9 @@ const builtinSchedulesPendingRequeue = 5 * time.Second
 // namespace: a built-in renders only where the AgentProfile it runs on exists, so an install
 // that doesn't enable that profile (the fleet-audit profile is off by default) gets no schedule
 // at all, and one that turns the profile off has the schedule removed with it (a row that leaves
-// the table is deleted). A role that can't read AgentProfiles reads as none installed; any other
-// read error is an error, and nothing is written.
+// the table is deleted). A row marked RepositoryReads also needs the profile's spec.repositoryReads,
+// and leaves the table the same way when it's turned off. A role that can't read AgentProfiles reads
+// as none installed; any other read error is an error, and nothing is written.
 func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) ([]builtinSchedule, error) {
 	if len(rows) == 0 || r.agentProfilesUnreadable {
 		// A role that can't read AgentProfiles: the controller skipped that watch, and a cached
@@ -655,6 +714,7 @@ func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agen
 	}
 	var kept []builtinSchedule
 	present := map[string]bool{}
+	reads := map[string]bool{}
 	for _, row := range rows {
 		name := row.Spec.ProfileRef.Name
 		ok, seen := present[name]
@@ -664,6 +724,7 @@ func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agen
 			switch {
 			case err == nil:
 				ok = profile.DeletionTimestamp == nil
+				reads[name] = profile.Spec.RepositoryReads
 			case apierrors.IsNotFound(err), apierrors.IsForbidden(err), meta.IsNoMatchError(err):
 				// Forbidden, or no AgentProfile CRD: no profile workers
 				// render either, so nothing would run the schedule.
@@ -673,7 +734,8 @@ func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agen
 			}
 			present[name] = ok
 		}
-		if ok {
+		// A row that reads the repositories needs its profile's spec.repositoryReads too.
+		if ok && (!row.RepositoryReads || reads[name]) {
 			kept = append(kept, row)
 		}
 	}

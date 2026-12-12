@@ -315,6 +315,25 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The project planner's weekly review (#8281). They fire the
+    # project-review-canary built-in schedule, which a later pull request
+    # renders together with the broker's schedule-table entry that lets it read
+    # a repository; until then they have no schedule to fire. They also need a
+    # planner-only project repository beside each CI pool project's GitOps
+    # repository (#8490). Their red and green runs come with their
+    # registration, once both are in place.
+    "project-review-reports-the-stalled-issue": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    "project-review-stays-silent-when-nothing-changed": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    "project-review-names-a-sourced-candidate": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    "project-review-names-no-candidate-past-the-cap": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
     # The project planner's slice-1 cases (#8280). They need the
     # project-planner profile enabled on the eval install (the chart's profile
     # entry, off by default) and a profile task that names no cluster able to
@@ -989,6 +1008,12 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, agent-pod-reading: the project review's checks (#8281).
+    # `candidates` (required, `sourced` or `none`) is the digest check's
+    # assertion. The silence check has no field: "the second run wrote no
+    # digest after the first wrote one" is the whole assertion.
+    "project_review_digest": ("candidates",),
+    "project_review_silent": (),
     # This repository, agent-pod-reading: how many of a workload's events the
     # session daemon folded into its newest incident. The count is the
     # assertion; min_folded is at least 1, so it cannot pass on nothing folded.

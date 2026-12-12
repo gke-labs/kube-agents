@@ -817,35 +817,51 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 	}
 }
 
-// The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
-// profile, local delivery and dry_run=true forced, at its Hermes job's time
-// (agents/platform/cron/jobs.json).
-func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
-	want := map[string]string{
-		"compliance-audit-canary":        "20 6 * * *",
-		"fleet-consistency-drift-canary": "20 8 * * 1",
-		"ai-security-audit-canary":       "50 8 * * *",
-		"upgrade-retrospective-canary":   "0 18 * * 0",
+// The shipped table holds five canaries, each a shadow run with local delivery and dry_run=true
+// forced: the four fleet-audit canaries at their Hermes jobs' times (agents/platform/cron/jobs.json),
+// and the project review's, on the project-planner profile weekly. Its one live row, the project
+// review, TestTheLiveProjectReviewShipsSuspended covers.
+func TestTheShippedTableIsTheCanaries(t *testing.T) {
+	want := map[string]struct{ profile, schedule string }{
+		"compliance-audit-canary":        {"fleet-audit", "20 6 * * *"},
+		"fleet-consistency-drift-canary": {"fleet-audit", "20 8 * * 1"},
+		"ai-security-audit-canary":       {"fleet-audit", "50 8 * * *"},
+		"upgrade-retrospective-canary":   {"fleet-audit", "0 18 * * 0"},
+		"project-review-canary":          {"project-planner", "0 7 * * 1"},
 	}
-	rows := builtinSchedules(builtinTestAgent())
+	var rows []builtinSchedule
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		if row.Name != projectReviewName {
+			rows = append(rows, row)
+		}
+	}
 	if len(rows) != len(want) {
-		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
+		t.Fatalf("shipped rows %d besides the live project review, want %d", len(rows), len(want))
 	}
 	for _, row := range rows {
-		schedule, ok := want[row.Name]
-		if !ok || !row.Canary || row.RunNowOnly || !row.StoredReport {
-			t.Errorf("row %+v, want one of the fleet-audit canaries, storing its report, not run-now-only", row)
+		w, ok := want[row.Name]
+		// Only the fleet-audit canaries store their report through audit_report.py (#7966).
+		if !ok || !row.Canary || row.RunNowOnly || row.StoredReport != (w.profile == fleetAuditProfileName) {
+			t.Errorf("row %+v, want one of the shipped canaries, not run-now-only, storing its report only on fleet-audit", row)
 			continue
 		}
-		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
-			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		if row.Spec.ProfileRef.Name != w.profile || row.Spec.Schedule != w.schedule {
+			t.Errorf("%s runs %q at %q, want %q at %q", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, w.profile, w.schedule)
 		}
-		audit := strings.TrimSuffix(row.Name, "-canary")
-		if !strings.Contains(row.Spec.Prompt, "(audit id "+audit+")") {
-			t.Errorf("%s prompt %q doesn't name audit id %s", row.Name, row.Spec.Prompt, audit)
-		}
-		if row.Spec.ActiveDeadlineSeconds == nil || *row.Spec.ActiveDeadlineSeconds != 3600 {
-			t.Errorf("%s deadline %v, want 3600", row.Name, row.Spec.ActiveDeadlineSeconds)
+		// The fleet-audit canaries name their audit and run an hour; the project review's
+		// canary names its skill and runs half an hour.
+		if w.profile != fleetAuditProfileName {
+			if row.Spec.Prompt != projectReviewCanaryPrompt || row.Spec.ActiveDeadlineSeconds == nil || *row.Spec.ActiveDeadlineSeconds != 1800 {
+				t.Errorf("%s prompt %q deadline %v, want the project-review prompt and 1800", row.Name, row.Spec.Prompt, row.Spec.ActiveDeadlineSeconds)
+			}
+		} else {
+			audit := strings.TrimSuffix(row.Name, "-canary")
+			if !strings.Contains(row.Spec.Prompt, "(audit id "+audit+")") {
+				t.Errorf("%s prompt %q doesn't name audit id %s", row.Name, row.Spec.Prompt, audit)
+			}
+			if row.Spec.ActiveDeadlineSeconds == nil || *row.Spec.ActiveDeadlineSeconds != 3600 {
+				t.Errorf("%s deadline %v, want 3600", row.Name, row.Spec.ActiveDeadlineSeconds)
+			}
 		}
 		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
 		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
@@ -904,6 +920,109 @@ func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
 		if !strings.Contains(fleetDriftCanaryPrompt, part) {
 			t.Errorf("the drift canary's prompt doesn't name %q", part)
 		}
+	}
+}
+
+// The project review's canary renders nothing on an install without the project-planner
+// profile, which the chart leaves off by default, even with the fleet-audit profile installed;
+// with the planner installed it renders as a local, dry-run canary.
+func TestTheProjectReviewCanaryRendersOnlyWhereThePlannerIsInstalled(t *testing.T) {
+	agent := builtinTestAgent()
+	fleetAudit := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: fleetAuditProfileName, Namespace: agent.Namespace}}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, fleetAudit).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var sched agentv1alpha1.AgentSchedule
+	key := client.ObjectKey{Namespace: agent.Namespace, Name: projectReviewCanaryName}
+	if err := c.Get(context.Background(), key, &sched); !apierrors.IsNotFound(err) {
+		t.Fatalf("with no project-planner profile, %s reads %v, want not found", projectReviewCanaryName, err)
+	}
+	planner := &agentv1alpha1.AgentProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace},
+		Spec:       agentv1alpha1.AgentProfileSpec{RepositoryReads: true},
+	}
+	if err := c.Create(context.Background(), planner); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), key, &sched); err != nil {
+		t.Fatalf("with the planner installed, %s wasn't rendered: %v", projectReviewCanaryName, err)
+	}
+	if sched.Spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || sched.Spec.Parameters[builtinDryRunParameter] != "true" {
+		t.Errorf("%s spec = %+v, want local delivery and dry_run=true", projectReviewCanaryName, sched.Spec)
+	}
+}
+
+// The live project review ships suspended: it renders where the planner is installed, on the
+// canary's schedule, with chat delivery that stays silent when clean and no dry_run, and runs on its
+// schedule only once an install's override sets suspend: false. Its name is the broker's schedule
+// table key (REPORT_VCS_READ_SCHEDULES in credential_proxy.py), spelled out here so a rename of the
+// constant alone fails: the review would otherwise lose its reads without a test noticing.
+func TestTheLiveProjectReviewShipsSuspended(t *testing.T) {
+	if projectReviewName != "project-review" || projectReviewCanaryName != "project-review-canary" {
+		t.Fatalf("built-in names %q, %q; the broker's schedule table lists project-review and project-review-canary", projectReviewName, projectReviewCanaryName)
+	}
+	var row *builtinSchedule
+	for _, r := range builtinSchedules(builtinTestAgent()) {
+		if r.Name == projectReviewName {
+			row = &r
+		}
+	}
+	if row == nil {
+		t.Fatalf("the shipped table has no %s row", projectReviewName)
+	}
+	if row.Canary || row.RunNowOnly || !row.Spec.Suspend || row.Spec.ProfileRef.Name != projectPlannerProfileName || row.Spec.Schedule != "0 7 * * 1" {
+		t.Errorf("row %+v, want a suspended live row on %s at 0 7 * * 1", *row, projectPlannerProfileName)
+	}
+	agent := builtinTestAgent()
+	planner := &agentv1alpha1.AgentProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace},
+		Spec:       agentv1alpha1.AgentProfileSpec{RepositoryReads: true},
+	}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, planner).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var sched agentv1alpha1.AgentSchedule
+	key := client.ObjectKey{Namespace: agent.Namespace, Name: projectReviewName}
+	if err := c.Get(context.Background(), key, &sched); err != nil {
+		t.Fatalf("with the planner installed, %s wasn't rendered: %v", projectReviewName, err)
+	}
+	d := sched.Spec.Delivery
+	if !sched.Spec.Suspend || d.Mode != agentv1alpha1.AgentScheduleDeliveryChat || !d.SilentWhenClean || d.JobKey != projectReviewName {
+		t.Errorf("%s spec = %+v, want suspended, chat delivery, silent when clean, job key %s", projectReviewName, sched.Spec, projectReviewName)
+	}
+	if _, ok := sched.Spec.Parameters[builtinDryRunParameter]; ok {
+		t.Errorf("%s carries %s: %v, want none on the live row", projectReviewName, builtinDryRunParameter, sched.Spec.Parameters)
+	}
+	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{Overrides: []agentv1alpha1.AgentScheduleOverride{{Name: projectReviewName, Suspend: false}}}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), key, &sched); err != nil {
+		t.Fatal(err)
+	}
+	if sched.Spec.Suspend {
+		t.Errorf("with an override of suspend: false, %s is still suspended", projectReviewName)
+	}
+}
+
+// With the schedule reconciler off (A2A_AGENT_SCHEDULES=false; it's on by default), the shipped
+// table renders nothing, the project review's canary included.
+func TestTheShippedTableRendersNothingWithSchedulesOff(t *testing.T) {
+	t.Setenv(AgentSchedulesEnvVar, "false")
+	r := &PlatformAgentReconciler{}
+	if rows := r.builtinScheduleRows(builtinTestAgent()); len(rows) != 0 {
+		t.Errorf("with schedules off, rows %v", builtinScheduleNames(rows))
+	}
+	t.Setenv(AgentSchedulesEnvVar, "true")
+	if names := builtinScheduleNames(r.builtinScheduleRows(builtinTestAgent())); !slices.Contains(names, projectReviewCanaryName) {
+		t.Errorf("with schedules on, rows %v, want %s among them", names, projectReviewCanaryName)
 	}
 }
 
@@ -1078,6 +1197,49 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 	}
 }
 
+// The two project reviews read the managed repositories through the broker's schedule table, so
+// they render only where the planner profile also sets spec.repositoryReads: an install that turns
+// the profile's reads off has no scheduled reads either. Turning it off deletes rows already
+// rendered, and turning it back on renders them again.
+func TestTheProjectReviewsRenderOnlyWithTheProfilesRepositoryReads(t *testing.T) {
+	agent := builtinTestAgent()
+	planner := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace}}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, planner).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	reviews := []string{projectReviewName, projectReviewCanaryName}
+	rendered := func(when string, want bool) {
+		t.Helper()
+		if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range reviews {
+			var sched agentv1alpha1.AgentSchedule
+			err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched)
+			switch {
+			case want && err != nil:
+				t.Fatalf("%s: %s wasn't rendered: %v", when, name, err)
+			case !want && !apierrors.IsNotFound(err):
+				t.Fatalf("%s: %s reads %v, want not found", when, name, err)
+			}
+		}
+	}
+	setReads := func(on bool) {
+		t.Helper()
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(planner), planner); err != nil {
+			t.Fatal(err)
+		}
+		planner.Spec.RepositoryReads = on
+		if err := c.Update(context.Background(), planner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rendered("repositoryReads false", false)
+	setReads(true)
+	rendered("repositoryReads true", true)
+	setReads(false)
+	rendered("repositoryReads turned off", false)
+}
+
 // With the shipped table and no fleet-audit profile (it's off by default), no built-in renders.
 func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
 	agent := builtinTestAgent()
@@ -1093,7 +1255,8 @@ func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
 	if len(list.Items) != 0 {
 		t.Fatalf("with no fleet-audit profile, schedules %v were rendered", list.Items)
 	}
-	// The control: with the profile installed, every shipped row renders.
+	// The control: with the profile installed, every shipped row on it renders. The project
+	// reviews run on the project-planner profile, which TestTheProjectReviewsRenderOnlyWithTheProfilesRepositoryReads covers.
 	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
 	if err := c.Create(context.Background(), profile); err != nil {
 		t.Fatal(err)
@@ -1101,7 +1264,11 @@ func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
 	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range builtinScheduleNames(builtinSchedules(agent)) {
+	for _, row := range builtinSchedules(agent) {
+		if row.Spec.ProfileRef.Name != fleetAuditProfileName {
+			continue
+		}
+		name := row.Name
 		var sched agentv1alpha1.AgentSchedule
 		if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched); err != nil {
 			t.Errorf("with the fleet-audit profile installed, %s wasn't rendered: %v", name, err)

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
+	"github.com/gke-labs/kube-agents/a2a/gateway"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
@@ -17,6 +19,12 @@ import (
 
 // repoReadRun is claimsRun with the profile's repositoryReads set to optIn.
 func repoReadRun(t *testing.T, optIn bool, tier, kind, claims string, params map[string]string) (*fakeWorker, string, *syncBuffer, *bus) {
+	t.Helper()
+	return repoReadRunEnv(t, optIn, tier, kind, claimedEnv(t, "tse", "task-1", "cap-ok", claims, params))
+}
+
+// repoReadRunEnv is repoReadRun publishing env as the submission.
+func repoReadRunEnv(t *testing.T, optIn bool, tier, kind string, env *lib.Envelope) (*fakeWorker, string, *syncBuffer, *bus) {
 	t.Helper()
 	b := newBus(t, "tse-1")
 	b.ensure("tse", 2, 0, "read", "unattended")
@@ -34,10 +42,42 @@ func repoReadRun(t *testing.T, optIn bool, tier, kind, claims string, params map
 	b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
 		d.log = slog.New(slog.NewTextHandler(logs, nil))
 	})
-	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("tse", tier, kind, "task-1"), claimedEnv(t, "tse", "task-1", "cap-ok", claims, params)); err != nil {
+	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("tse", tier, kind, "task-1"), env); err != nil {
 		t.Fatal(err)
 	}
 	return w, pub, logs, b
+}
+
+// From the submission's envelope to the confirm: a child whose authority names
+// the trigger as requester (below a built-in schedule's, an event's or a user
+// schedule's run) is read as below a scheduled run on its way in, so it gets
+// no repository-read credential; a person's child, through the same path, does.
+func TestAChildBelowATriggersRunGetsNoRepositoryReadCredentialEndToEnd(t *testing.T) {
+	for name, tc := range map[string]struct {
+		backend  string
+		repoRead bool
+	}{
+		"below a trigger's run": {capability.TriggerRequesterBackend, false},
+		"a person's child":      {"slack", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := submissionEnv(t, "tse", "task-1", "cap-ok", nil)
+			auth := gateway.BuildAuthority(gateway.NewPseudonymizer([]byte("salt")), func(string) string { return "" },
+				"test:bnaylor", tc.backend, "U1001", "slack-member", "slack:C1/1", "group", []string{"U1001"}, true)
+			env.Authority = auth.Render(&capability.Ref{Key: "cap-ok", Revision: 1})
+			w, pub, _, b := repoReadRunEnv(t, true, "read", lib.SubmitKindChild, env)
+			b.waitTerminal("task-1", 10*time.Second)
+			got := false
+			for _, c := range confirmsOf(w) {
+				if c.ProxyToken != "" && verifyAs(t, c.ProxyToken, pub, taskcred.AudienceCredentialProxy).RepoReadOnly() {
+					got = true
+				}
+			}
+			if got != tc.repoRead {
+				t.Fatalf("repository-read credential given: %v; want %v", got, tc.repoRead)
+			}
+		})
+	}
 }
 
 // From the profile's config through admission to the confirm: an opted-in
@@ -142,8 +182,8 @@ func TestAnOptedInClusterTaskKeepsItsTarget(t *testing.T) {
 }
 
 // The mint itself, past admission, holds every gate: only an opted-in task
-// at the read tier, not in unattended mode, naming no cluster and no trigger,
-// gets a repository-read token, and that token never carries a permit, even
+// at the read tier, not in unattended mode and not below a schedule, naming
+// no cluster and no trigger, gets a repository-read token, and that token never carries a permit, even
 // for a task that asked for a change on a Job of its own.
 func TestTheRepositoryReadMintHoldsEveryGate(t *testing.T) {
 	b := newBus(t, "tse-0")
@@ -166,6 +206,15 @@ func TestTheRepositoryReadMintHoldsEveryGate(t *testing.T) {
 	}{
 		{"opted in, read, no cluster", func() *holding { return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindTop} }, "repo-read"},
 		{"opted in, a child", func() *holding { return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindChild} }, "repo-read"},
+		{"opted in, a child below a schedule", func() *holding {
+			return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindChild, unattendedChain: true}
+		}, ""},
+		// A user schedule's run is a top-level task at its creator's tier with
+		// no trigger: at read it gets what its creator's own turn would.
+		{"opted in, a user schedule's own run at read", func() *holding {
+			return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindTop,
+				claims: runClaims{scheduledRun: &taskcred.ScheduledRun{Origin: "user", Schedule: "kubeagents-system/nightly"}}}
+		}, "repo-read"},
 		{"opted in, a change asked on a Job", func() *holding {
 			return &holding{repositoryReads: true, tier: "read", kind: lib.SubmitKindTop, changeRequested: true, onJob: true}
 		}, "repo-read"},
@@ -206,6 +255,9 @@ func TestTheRepositoryReadMintHoldsEveryGate(t *testing.T) {
 			c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy)
 			if (tc.mint == "repo-read") != c.RepoReadOnly() || (tc.mint == "target") != (c.Target != nil) || (tc.mint == "report") != c.ReportOnly() {
 				t.Fatalf("proxy token %+v (RepoReadOnly %v, ReportOnly %v); want %s", c, c.RepoReadOnly(), c.ReportOnly(), tc.mint)
+			}
+			if tc.mint == "repo-read" && c.ScheduledRun != nil {
+				t.Fatalf("proxy token %+v carries a scheduled run; a repository-read credential never does", c)
 			}
 			if tc.mint != "target" && c.RepoRead != (tc.mint == "repo-read") {
 				t.Fatalf("proxy token %+v: repo_read %v; want it only on a repository-read credential", c, c.RepoRead)

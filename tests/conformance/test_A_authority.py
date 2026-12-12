@@ -2559,11 +2559,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table ships empty, so the readers are inert until a later
-        # release names a schedule. Driven through _admit_task with a gate
-        # that admits a stand-in, with one schedule listed for the test.
+        # it. The table lists the project review and its canary, each on the
+        # project-planner profile, and nothing else (#8281). Driven through
+        # _admit_task with a gate that admits a stand-in.
         cp = h.credential_proxy
-        self.assertEqual({}, dict(cp.REPORT_VCS_READ_SCHEDULES), "the readers ship before any schedule is listed")
+        self.assertEqual(
+            {"project-review": "project-planner", "project-review-canary": "project-planner"},
+            dict(cp.REPORT_VCS_READ_SCHEDULES),
+            "the table names the project review and its canary, on the project-planner profile, and nothing else",
+        )
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def tick(**over):
@@ -2597,12 +2601,20 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
         reads = [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.REPO_READ_VCS_VERBS)]
         self.assertEqual(7, len(reads))
-        # Shipped empty: a tick of any schedule keeps the audit-report routes alone.
+        # As shipped: both listed schedules reach the reads on their profile,
+        # and a schedule the table doesn't list, or a listed one on another
+        # profile, keeps the audit-report routes alone.
+        canary = dict(name="schedule/project-review-canary", origin="builtin", stream="project-review-canary")
+        unlisted = dict(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
         for method, path in reads:
             with self.subTest(table="shipped", path=path):
-                admitted, replies = admit(tick(), method, path)
-                self.assertFalse(admitted)
-                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+                for task in (tick(), tick(trigger=canary)):
+                    admitted, replies = admit(task, method, path)
+                    self.assertTrue(admitted, replies)
+                for task in (tick(trigger=unlisted), tick(profile="fleet-audit")):
+                    admitted, replies = admit(task, method, path)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
         original = cp.REPORT_VCS_READ_SCHEDULES
         cp.REPORT_VCS_READ_SCHEDULES = types.MappingProxyType({"project-review": "project-planner"})
         try:
@@ -2653,6 +2665,40 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(cp.RULE_PROJECT_VERB, cp.project_read_refusal(role, "project-planner", "project-planner", "issue-list"))
         self.assertEqual(cp.RULE_PROJECT_NOT_PLANNER, cp.project_read_refusal(role, "fleet-audit", "project-planner", "clone"))
         self.assertEqual(cp.RULE_PROJECT_NO_PLANNER, cp.project_read_refusal(role, "project-planner", "", "clone"))
+
+    def test_A3_the_project_reviews_render_only_with_the_profiles_repository_reads(self) -> None:
+        # #8281: the schedules REPORT_VCS_READ_SCHEDULES lists read the
+        # managed repositories on a report credential, which never looks at
+        # the profile's spec.repositoryReads. So the operator renders those
+        # rows only where the profile sets it: turning the profile's reads
+        # off stops the scheduled reads too, and rows already rendered leave
+        # the table and are deleted.
+        operator = h.text("operator_builtin_schedules")
+        table = operator[operator.index("func builtinSchedules("):]
+        for row in ("projectReviewName", "projectReviewCanaryName"):
+            with self.subTest(row=row):
+                self.assertRegex(
+                    table,
+                    r"Name:\s+" + row + r",\s+RepositoryReads:\s+true,",
+                    f"the {row} row marks its repository reads",
+                )
+        self.assertEqual(
+            set(h.credential_proxy.REPORT_VCS_READ_SCHEDULES),
+            {"project-review", "project-review-canary"},
+            "every schedule the broker's table lists is a row marked here",
+        )
+        renderer = operator[operator.index("func (r *PlatformAgentReconciler) installedProfileRows("):]
+        renderer = renderer[: renderer.index("\n}\n") + 3]
+        self.assertIn("reads[name] = profile.Spec.RepositoryReads", renderer)
+        self.assertRegex(
+            renderer,
+            r"if ok && \(!row\.RepositoryReads \|\| reads\[name\]\) \{\n\s+kept = append\(kept, row\)",
+            "a marked row is kept only where its profile sets spec.repositoryReads",
+        )
+        self.assertIn(
+            "func TestTheProjectReviewsRenderOnlyWithTheProfilesRepositoryReads(",
+            h.text("operator_builtin_schedules_test"),
+        )
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses

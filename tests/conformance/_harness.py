@@ -1047,7 +1047,16 @@ SOURCES: dict[str, Source] = {
     ),
     "operator_builtin_schedules": Source(
         "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
-        ("const builtinCanarySuffix = ", "const builtinDryRunParameter = "),
+        (
+            "const builtinCanarySuffix = ",
+            "const builtinDryRunParameter = ",
+            "func (r *PlatformAgentReconciler) installedProfileRows(",
+            "func builtinSchedules(",
+        ),
+    ),
+    "operator_builtin_schedules_test": Source(
+        "k8s-operator/internal/controller/platformagent_builtin_schedules_test.go",
+        ("func TestTheProjectReviewsRenderOnlyWithTheProfilesRepositoryReads(",),
     ),
     # The callout's reader of the static principal list and the fixed-name
     # addressee list the operator renders into its Deployment. The operator

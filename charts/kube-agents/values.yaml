@@ -2956,7 +2956,8 @@ profiles:
     # Its read tasks, naming no cluster, get a credential for the
     # version-control read verbs alone (spec.repositoryReads): who am I,
     # clone, issue and pull request list and view, branch view. Never a
-    # write. False, the persona can read nothing and says so.
+    # write. False, the persona can read nothing and says so, and neither
+    # weekly review schedule renders.
     repositoryReads: true
     lifecycle:
       activeDeadlineSeconds: 1800

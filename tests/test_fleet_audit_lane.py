@@ -284,12 +284,18 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                     self.assertIn("platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[1].suspend=true", helm_sets)
                     # Every built-in canary the operator renders with the profile is
-                    # suspended, read from its table, so a new canary can't be missed.
+                    # suspended, read from its table, so a new canary can't be missed. A
+                    # canary on another profile (the project review's, on project-planner)
+                    # doesn't render on this lane, so only the fleet-audit rows count.
                     suspended = {
                         m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
                         if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
                     }
-                    canaries = set(re.findall(r'CanaryName\s+=\s+"([a-z-]+)"\s*\+\s*builtinCanarySuffix', _BUILTINS.read_text()))
+                    builtins = _BUILTINS.read_text()
+                    canary_names = dict(re.findall(r'(\w+CanaryName)\s+=\s+"([a-z-]+)"\s*\+\s*builtinCanarySuffix', builtins))
+                    rows = re.findall(r"Name:\s+(\w+CanaryName),(.*?)\n\t\}", builtins, re.S)
+                    self.assertEqual({n for n, _ in rows}, set(canary_names))
+                    canaries = {canary_names[n] for n, body in rows if "fleetAuditProfileName" in body}
                     self.assertTrue(canaries)
                     self.assertEqual({c + "-canary" for c in canaries} - suspended, set())
                 else:
