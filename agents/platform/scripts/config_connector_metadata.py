@@ -492,7 +492,7 @@ REFUSED_KUBECTL_DESCRIBE = (
 REFUSED_KUBECTL_FORMAT = (
     RULE,
     "kubectl reads of the Config Connector kinds that carry VM metadata take only a table, -o wide, "
-    "-o name, -o yaml or -o json, with no --template, since another format can print a node "
+    "-o name, -o yaml or -o json, with no --template, since another format can print a VM "
     "metadata value.",
 )
 REFUSED_KUBECTL_WATCH = (
@@ -576,12 +576,14 @@ def _custom_columns(arguments: dict[str, Any]) -> bool:
 
 
 def reaches_by_arguments(arguments: dict[str, Any]) -> bool:
-    """Whether `resourceType` (canonical arguments, `_arguments`) may resolve to either kind.
+    """Whether `resourceType` (canonical arguments, `_arguments`) may resolve to one of the kinds.
 
-    Each comma-separated part, before any ``/name``, is case-folded and cut at
-    its first dot (``containercluster.container.cnrm.cloud.google.com`` and
-    ``containercluster.v1beta1.container...`` both fold to the word). A value
-    that isn't a string reaches them: the server's reading of it is unknown.
+    The value is judged as a kubectl resource word (`_word_reaches`): each
+    comma-separated part, before any ``/name``, is case-folded and matched
+    against the word list cut at its first dot, a part in one of the kinds'
+    groups reaches unless it names a reviewed other kind of that group, and a
+    character outside ASCII reaches. A value that isn't a string reaches them:
+    the server's reading of it is unknown.
     """
     value = arguments.get("resourcetype")
     if not isinstance(value, str):
@@ -725,9 +727,10 @@ def redact_document(doc: Any) -> int:
     """Redact every object of the kinds in one parsed document, in place.
 
     An object of the kinds, their typed lists (each item as the list's kind),
-    and a generic List's items are walked. Any other object passes as it came,
-    other kinds of the same groups among them. Returns how many objects of the
-    kinds it read.
+    and a generic List's items are walked. An object of a reviewed other kind
+    of the same groups (`UNCOVERED_KIND_NAMES`), or of another group, passes as
+    it came. An object of any other kind of these groups is unreadable. Returns
+    how many objects of the kinds it read.
     """
     if not isinstance(doc, dict):
         raise Unreadable("the document is not an object")

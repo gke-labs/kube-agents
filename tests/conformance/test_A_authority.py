@@ -4096,15 +4096,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
 
 class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
-    """A3: a gke MCP read of a Config Connector GKE cluster or node pool
-    returns no node metadata value, for every caller.
+    """A3: a gke MCP read of a Config Connector kind that carries VM metadata
+    returns no metadata value, for every caller.
 
     docs/designs/config-connector-node-metadata.md holds the rule, which
     kube-proxy applies to kubectl. The broker applies it to the gke server's
     get_k8s_resource and describe_k8s_resource (config_connector_metadata).
-    These rows hold the spellings that reach the two kinds, the refused
-    forms, each reply shape, a reply it can't read, and the two hooks in the
-    MCP relay.
+    These rows hold the spellings that reach the kinds, the refused forms,
+    each reply shape, a reply it can't read, and the two hooks in the MCP
+    relay.
     """
 
     PLANTED = "planted-node-metadata-value"
@@ -4236,12 +4236,12 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
         # Neither step is held to a role.
         self.assertIn(
             "        if decision.allowed:\n"
-            "            # A Config Connector cluster or node pool read in a form the broker\n",
+            "            # A read of the Config Connector kinds that carry VM metadata in a form\n",
             handler,
         )
         self.assertIn(
             "        if refused is None:\n"
-            "            # A gke Kubernetes read that reaches Config Connector clusters or\n",
+            "            # A gke Kubernetes read that reaches the Config Connector kinds that\n",
             handler,
         )
 
@@ -4313,14 +4313,14 @@ class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
 
 
 class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
-    """A3: a kubectl read the broker runs of a Config Connector GKE cluster
-    or node pool returns no node metadata value, for every caller.
+    """A3: a kubectl read the broker runs of a Config Connector kind that
+    carries VM metadata returns no metadata value, for every caller.
 
     The broker's kubectl is a profile worker's when the operator has not
     routed it through kube-proxy (the rollback switch, or a keep pass whose
     live object is unrouted). config_connector_metadata applies the rule of
     docs/designs/config-connector-node-metadata.md to its get, describe and
-    wait. These rows hold the spellings that reach the two kinds, the refused
+    wait. These rows hold the spellings that reach the kinds, the refused
     forms, each output shape, output it can't read, and the three hooks in the
     exec route.
     """

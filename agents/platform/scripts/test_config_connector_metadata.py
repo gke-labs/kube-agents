@@ -1,4 +1,4 @@
-"""config_connector_metadata: the gke k8s-resource reads of Config Connector clusters and node pools."""
+"""config_connector_metadata: broker reads of the Config Connector kinds that carry VM metadata."""
 
 import json
 from pathlib import Path

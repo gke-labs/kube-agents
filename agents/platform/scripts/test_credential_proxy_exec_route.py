@@ -921,8 +921,8 @@ class ExecInstanceMetadataTest(unittest.TestCase):
 
 
 class ExecConfigConnectorTest(unittest.TestCase):
-    """A kubectl read of Config Connector clusters or node pools never brings
-    back a node metadata value, for any caller that runs kubectl on the broker
+    """A kubectl read of the Config Connector kinds that carry VM metadata never
+    brings back a metadata value, for any caller that runs kubectl on the broker
     (config_connector_metadata). A stub kubectl records its argv and prints
     what the real one would."""
 

@@ -106,12 +106,15 @@ name its kind. The JSON or YAML output of any other `get` or `wait` that names o
 groups is redacted the same way. Output it can't read, or that was cut short, is withheld: the
 command's output is replaced by a note.
 
-Both broker paths decide by the kinds' API groups. A word in one of those groups counts as one of
-the kinds unless it names another kind of that group in the same review (the record below lists
-them, with their short names), so the other kinds read as before. **A kind that a newer Config
-Connector adds to one of these groups is refused, in the forms above, until the review is run again
-and the record lists it.** An object of an unknown kind in one of the groups is withheld for the
-same reason.
+Both broker paths also decide by the kinds' API groups. A word that carries one of those groups,
+or a raw path in one, counts as one of the kinds unless it names another kind of that group in the
+same review (the record below lists them, with their short names), so the other kinds read as
+before. **A kind that a newer Config Connector adds to one of these groups is refused, in the forms
+above, when a read names it with its group, until the review is run again and the record lists
+it.** An object of an unknown kind in one of the groups is withheld (refused, on the MCP relay) for
+the same reason. A bare word is matched against the word list only, so a short name a newer release
+adds to a kind of the table is caught by the output check for JSON and YAML, and by the re-run
+review for the other forms.
 
 The rule is a list of kinds.
 

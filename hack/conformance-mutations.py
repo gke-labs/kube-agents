@@ -2156,7 +2156,7 @@ MUTATIONS: list[Mutation] = [
         ('    if tool == DESCRIBE_TOOL:\n        return REFUSED_DESCRIBE\n',
          '    if False:\n        return REFUSED_DESCRIBE\n'),
         'test_A3_describe_and_custom_columns_of_the_two_kinds_are_refused',
-        'admit describe on the two kinds and leave its free text to the reply check, which refuses only once the server has answered',
+        'admit describe on the kinds and leave its free text to the reply check, which refuses only once the server has answered',
     ),
     Mutation(
         'A3-kcc-mcp-custom-columns-admitted',
@@ -2164,7 +2164,7 @@ MUTATIONS: list[Mutation] = [
         ('    if _custom_columns(arguments):\n        return REFUSED_COLUMNS\n',
          '    if False:\n        return REFUSED_COLUMNS\n'),
         'test_A3_describe_and_custom_columns_of_the_two_kinds_are_refused',
-        'admit customColumns on the two kinds, so a column can print a node metadata value',
+        'admit customColumns on the kinds, so a column can print a VM metadata value',
     ),
     Mutation(
         'A3-kcc-mcp-template-format-admitted',
@@ -2228,7 +2228,7 @@ MUTATIONS: list[Mutation] = [
         ('        if not _columns_in_place(columns, label_columns):\n',
          '        if False:\n'),
         'test_A3_a_reply_the_rule_cant_vouch_for_is_refused',
-        'pass a table of the two kinds whatever its columns',
+        'pass a table of the kinds whatever its columns',
     ),
     Mutation(
         'A3-kcc-mcp-table-row-cells-unplaced',
@@ -2268,7 +2268,7 @@ MUTATIONS: list[Mutation] = [
         ('        if by_arguments or DESCRIBED_KIND.search(description):\n',
          '        if by_arguments:\n'),
         'test_A3_a_reply_the_rule_cant_vouch_for_is_refused',
-        'pass a describe whose resourceType the list misses, even when its object is one of the two kinds',
+        'pass a describe whose resourceType the list misses, even when its object is one of the kinds',
     ),
     Mutation(
         'A3-kcc-mcp-call-hook-off',
@@ -2281,16 +2281,16 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-kcc-mcp-call-hook-for-the-redacted-roles',
         'agents/platform/scripts/credential_proxy.py',
-        ('        if decision.allowed:\n            # A Config Connector cluster or node pool read in a form the broker\n',
-         '        if decision.allowed and principal is not None and principal.role in REDACTED_MCP_RELAY_ROLES:\n            # A Config Connector cluster or node pool read in a form the broker\n'),
+        ('        if decision.allowed:\n            # A read of the Config Connector kinds that carry VM metadata in a form\n',
+         '        if decision.allowed and principal is not None and principal.role in REDACTED_MCP_RELAY_ROLES:\n            # A read of the Config Connector kinds that carry VM metadata in a form\n'),
         'test_A3_the_mcp_relay_applies_the_rule_for_every_caller',
         'refuse the unredactable forms for the chat and profile callers alone, as the credential-shape redaction does',
     ),
     Mutation(
         'A3-kcc-mcp-reply-hook-for-the-redacted-roles',
         'agents/platform/scripts/credential_proxy.py',
-        ('        if refused is None:\n            # A gke Kubernetes read that reaches Config Connector clusters or\n',
-         '        if refused is None and principal is not None and principal.role in REDACTED_MCP_RELAY_ROLES:\n            # A gke Kubernetes read that reaches Config Connector clusters or\n'),
+        ('        if refused is None:\n            # A gke Kubernetes read that reaches the Config Connector kinds that\n',
+         '        if refused is None and principal is not None and principal.role in REDACTED_MCP_RELAY_ROLES:\n            # A gke Kubernetes read that reaches the Config Connector kinds that\n'),
         'test_A3_the_mcp_relay_applies_the_rule_for_every_caller',
         'redact the replies of the chat and profile callers alone, as the credential-shape redaction does',
     ),
@@ -2348,7 +2348,7 @@ MUTATIONS: list[Mutation] = [
         ('    if verb == KUBECTL_DESCRIBE:\n        return REFUSED_KUBECTL_DESCRIBE\n',
          '    if False:\n        return REFUSED_KUBECTL_DESCRIBE\n'),
         'test_A3_forms_that_cant_be_redacted_are_refused',
-        'admit kubectl describe on the two kinds, whose free text carries node metadata values',
+        'admit kubectl describe on the kinds, whose free text carries VM metadata values',
     ),
     Mutation(
         'A3-kcc-kubectl-watch-admitted',
@@ -2356,7 +2356,7 @@ MUTATIONS: list[Mutation] = [
         ('    if flags.watch:\n        return REFUSED_KUBECTL_WATCH\n',
          '    if False:\n        return REFUSED_KUBECTL_WATCH\n'),
         'test_A3_forms_that_cant_be_redacted_are_refused',
-        'admit a watch on the two kinds, whose stream of objects the broker does not parse',
+        'admit a watch on the kinds, whose stream of objects the broker does not parse',
     ),
     Mutation(
         'A3-kcc-kubectl-template-format-admitted',
@@ -2364,7 +2364,7 @@ MUTATIONS: list[Mutation] = [
         ('    if flags.template or flags.output_format not in KUBECTL_FORMATS[verb]:\n',
          '    if False:\n'),
         'test_A3_forms_that_cant_be_redacted_are_refused',
-        'admit a jsonpath, custom-columns or template format on the two kinds, which prints the field it names',
+        'admit a jsonpath, custom-columns or template format on the kinds, which prints the field it names',
     ),
     Mutation(
         'A3-kcc-kubectl-sort-admitted',
@@ -2412,7 +2412,7 @@ MUTATIONS: list[Mutation] = [
         ('    if decoded.startswith("/"):\n        return names_a_kind_by_group(decoded)\n',
          '    if decoded.startswith("/"):\n        return False\n'),
         'test_A3_every_spelling_of_the_two_kinds_reaches_the_rule',
-        "miss a --raw path that names the two kinds' group",
+        "miss a --raw path that names the kinds' groups",
     ),
     Mutation(
         'A3-kcc-kubectl-values-kept',
@@ -2420,7 +2420,7 @@ MUTATIONS: list[Mutation] = [
         ('            redacted = _redact_parsed(stdout, output_format, named=True)\n            return redacted, "kept" if redacted is stdout else "redacted"\n',
          '            return stdout, "redacted"\n'),
         'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
-        'return YAML and JSON reads of the two kinds as kubectl printed them',
+        'return YAML and JSON reads of the kinds as kubectl printed them',
     ),
     Mutation(
         'A3-kcc-kubectl-table-unjudged',
@@ -2428,7 +2428,7 @@ MUTATIONS: list[Mutation] = [
         ('            check_table(stdout, flags.label_headers())\n',
          '            pass\n'),
         'test_A3_output_the_rule_cant_vouch_for_is_withheld',
-        'pass a table of the two kinds without judging its columns, so a printer column on spec prints a value',
+        'pass a table of the kinds without judging its columns, so a printer column on spec prints a value',
     ),
     Mutation(
         'A3-kcc-kubectl-cut-output-read',
@@ -2444,7 +2444,7 @@ MUTATIONS: list[Mutation] = [
         ('            raise Unreadable("a document that names no kind")\n',
          '            pass\n'),
         'test_A3_output_the_rule_cant_vouch_for_is_withheld',
-        'pass a document that names no kind, such as YAML cut inside a list\'s items, whose items nothing marks as the two kinds',
+        'pass a document that names no kind, such as YAML cut inside a list\'s items, whose items nothing marks as the kinds',
     ),
     Mutation(
         'A3-kcc-typed-list-items-by-their-own-kind',
@@ -2468,7 +2468,7 @@ MUTATIONS: list[Mutation] = [
         ('    return kept[:end] + [KUBECTL_SHOW_KIND_FLAG] + kept[end:], flags.no_headers\n',
          '    return kept, flags.no_headers\n'),
         'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
-        "run a table read of the two kinds without --show-kind, so their rows can't be told from another kind's",
+        "run a table read of the kinds without --show-kind, so their rows can't be told from another kind's",
     ),
     Mutation(
         'A3-kcc-kubectl-rewrite-unwired',
@@ -2484,7 +2484,7 @@ MUTATIONS: list[Mutation] = [
         ('            if kubectl_node_refusal is not None:\n                self._refuse_config_connector(',
          '            if False:\n                self._refuse_config_connector('),
         'test_A3_the_exec_route_applies_the_rule_for_every_caller',
-        'run describe, a template, a watch or a value sort on the two kinds',
+        'run describe, a template, a watch or a value sort on the kinds',
     ),
     Mutation(
         'A3-kcc-kubectl-redaction-unwired',
@@ -2508,7 +2508,7 @@ MUTATIONS: list[Mutation] = [
         ('    if flags.verbose:\n        return REFUSED_KUBECTL_VERBOSITY\n',
          '    if False:\n        return REFUSED_KUBECTL_VERBOSITY\n'),
         'test_A3_forms_that_cant_be_redacted_are_refused',
-        'admit -v on a read of the two kinds, whose verbose log prints each response body on stderr',
+        'admit -v on a read of the kinds, whose verbose log prints each response body on stderr',
     ),
     Mutation(
         'A3-kcc-kubectl-detached-value-read-as-flag',
@@ -7715,7 +7715,7 @@ Mutation(
         "agents/platform/scripts/config_connector_metadata.py",
         ('GROUP_WORD = re.compile(r"(?<![A-Za-z0-9-])(?:"', 'GROUP_WORD = re.compile(r"(?:"'),
         "test_A3_every_spelling_of_the_two_kinds_reaches_the_rule",
-        "match the two kinds' group anywhere in a word, so a read of EdgeContainer "
+        "match the kinds' groups anywhere in a word, so a read of EdgeContainer "
         "kinds is refused and the fleet audit loses them",
     ),
     Mutation(
