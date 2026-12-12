@@ -946,7 +946,7 @@ router_settings:
         role: system
         control:
           type: ephemeral
-          ttl: 1h
+          ttl: {{ .systemCacheTTL | default "1h" }}
       - location: message
         index: -3
       - location: message
