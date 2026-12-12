@@ -7051,6 +7051,72 @@ class A4DelegationAttenuates(unittest.TestCase):
                                         )
         self.assertGreater(scanned, 0)
 
+    def test_A4_a_delegate_calls_text_file_reads_only_the_task_directory(self) -> None:
+        """A delegate call's text_file adds nothing the call could not carry.
+
+        The delegate tool reads a call's text_file into the task's text
+        before the request leaves the MCP process (#9058), so the request
+        the adapter validates and the gateway checks is the one the same text
+        inline would make. What the file must not become is a way to forward
+        some other file the pod can read, a mounted credential say, to an
+        agent the gateway lets this one reach. So the one file read is a
+        plain .task name directly in the task directory: the path is the
+        directory joined with that name, the directory is reached with no
+        symlink at any component, is the worker's own and private, and is
+        never created by the reader; the file is opened with O_NOFOLLOW and
+        must be a regular file the worker owns, with one link, read up to
+        the delegation cap and no further. A refusal returns before anything
+        is forwarded. A reused pod's turns can have different requesters, so
+        each delegating turn there gets a fresh directory, and the delegate
+        server reads the one that turn's tool children are told.
+        """
+        source = h.text("a2a_worker_adapter_delegatetaskfile")
+        name = re.search(r"var delegateTaskFileName = regexp\.MustCompile\(`([^`]*)`\)", source)
+        self.assertIsNotNone(name, "the task file name's pattern moved")
+        self.assertEqual(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.task$", name.group(1), "the task file name admits a new shape")
+        read = re.sub(r"//[^\n]*", "", h.go_function_body(source, "readDelegateTaskFile"))
+        for part, why in (
+            ("filepath.Dir(path) != dir", "the path need not be directly in the task directory"),
+            ("filepath.Clean(path) != path", "a path with .. or // is no longer refused"),
+            ("!delegateTaskFileName.MatchString(name)", "the file's name is no longer held to its pattern"),
+            ("openPrivateDir(dir, false)", "the directory is opened some other way, or created by the reader"),
+            ("unix.O_NOFOLLOW", "the file is opened following a symlink"),
+            ("st.Mode&unix.S_IFMT != unix.S_IFREG", "a file that isn't regular is read"),
+            ("int(st.Uid) != os.Geteuid()", "a file the worker doesn't own is read"),
+            ("st.Nlink != 1", "a hard link to some other file of the worker's is read"),
+            ("data, over, err := readTaskText(f)", "the file is read some other way than the bounded read"),
+            ("if over {", "a file past the cap is sent cut, not refused"),
+        ):
+            self.assertIn(part, read, why)
+        bounded = re.sub(r"//[^\n]*", "", h.go_function_body(source, "readTaskText"))
+        self.assertIn("io.ReadAll(io.LimitReader(r, lib.DelegateTextCap+1))", bounded, "the read is no longer bounded by the delegation cap")
+        self.assertIn("len(data) > lib.DelegateTextCap", bounded, "a text past the cap is no longer reported over")
+        opened = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_worker_adapter_delegationfiles"), "openPrivateDir"))
+        self.assertIn("unix.O_NOFOLLOW", opened, "a task directory component is followed through a symlink")
+        self.assertIn("if create && errors.Is(err, unix.ENOENT)", opened, "a reader can create the directory")
+        self.assertIn("st.Mode&0o077 != 0", opened, "a shared task directory is used")
+        turn = re.sub(r"//[^\n]*", "", h.go_function_body(source, "turnDelegateTaskDir"))
+        self.assertRegex(turn, r"if !reused \{\s*return base, nil", "a pod that runs one task reads some other directory")
+        self.assertIn('return base + "-" + hex.EncodeToString(suffix), nil', turn, "a reused pod's turn no longer gets a fresh directory")
+        adapter = h.text("a2a_worker_adapter")
+        for part, why in (
+            ("taskDir, err = turnDelegateTaskDir(cfg.SessionReuse)", "a reused pod's turns share a task directory"),
+            ("env = withDelegateTaskDirEnv(env, taskDir)", "the tool children are told some other directory than the turn's"),
+            ("turnDelegateServer(cfg.DelegateMCP, delegate, socket, taskDir, origin)", "the delegate server reads some other directory than the turn's"),
+        ):
+            self.assertIn(part, adapter, why)
+        expand = re.sub(r"//[^\n]*", "", h.go_function_body(source, "expandDelegateCall"))
+        self.assertRegex(expand, r'if inline != "" \{\s*return "", errors\.New\(refuseTextAndFile\)', "text and text_file together are no longer refused")
+        call = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_worker_adapter_mcp"), "callDelegate"))
+        expanded = call.find("req, read, err := expandDelegateCall(p.Arguments, delegateTaskDir())")
+        refused = call.find("return toolText(err.Error(), true)")
+        forwarded = call.find("forwardDelegate(socketPath, req)")
+        self.assertTrue(
+            0 <= expanded < refused < forwarded,
+            "the delegate tool forwards before it reads the text_file, or forwards a refused call",
+        )
+        self.assertNotIn("p.Arguments)", call[forwarded:], "the call as sent, text_file and all, is forwarded")
+
     def test_A4_triggering_is_covered_by_the_A3_inject_finding(self) -> None:
         """The second half of A4 has one instance in this codebase, already named.
 

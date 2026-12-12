@@ -18,6 +18,7 @@ import inspect
 import io
 import json
 import secrets
+import shlex
 import shutil
 import os
 import re
@@ -7763,6 +7764,25 @@ class CanaryCasePhraseTest(unittest.TestCase):
                             self.assertIn(phrase, fid)
 
 
+class SlicesNextStepTest(unittest.TestCase):
+    """The slices command's last line is the parent's next step (#8843); the
+    canary's prompt names the line by its prefix, so the two stay in step."""
+
+    PROMPT = Path(__file__).resolve().parents[5] / "k8s-operator/internal/controller/platformagent_builtin_schedules.go"
+
+    def test_the_prompt_names_the_next_step_lines_prefix(self):
+        if not self.PROMPT.is_file():
+            self.skipTest("the operator source is not beside these scripts")
+        self.assertIn(f"a last line starting {ur.SLICES_NEXT_STEP_PREFIX}, which is your next step:", self.PROMPT.read_text())
+
+    def test_the_next_step_delegates_before_any_read(self):
+        text = ur.SLICES_NEXT_STEP_FORMAT.format(count=5)
+        self.assertTrue(text.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+        for part in ("delegate now", "5 cluster task(s)", "exactly as printed", "Read nothing and run nothing else until every result is in"):
+            self.assertIn(part, text)
+        self.assertNotIn("\n", text)
+
+
 class ClusterReviewMergeTest(unittest.TestCase):
     """Profile work (#5620): each cluster child reviews its one cluster over
     the parent's slice of the state (`cluster_review`), and the parent runs
@@ -8130,7 +8150,10 @@ class ClusterReviewMergeTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out), mock.patch.object(ur, "broker_state", return_value=None):
             self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED, GEMMA]), 0)
-        slices = dict(line.split(" ", 1) for line in out.getvalue().splitlines())
+        lines = out.getvalue().splitlines()
+        # The parent's next step comes last, after every slice line (#8843).
+        self.assertEqual(lines[-1], ur.SLICES_NEXT_STEP_FORMAT.format(count=2))
+        slices = dict(line.split(" ", 1) for line in lines[:-1])
         self.assertEqual(sorted(slices), sorted([SEEDED, GEMMA]))
         pairs = []
         for target in (SEEDED, GEMMA):
@@ -8352,3 +8375,270 @@ class ClusterReviewMergeTest(unittest.TestCase):
         out = ur.recheck_operation_guards([guard], [peer_op], {PROJECT}, set(), "2026-10-09T00:00:00Z")
         self.assertNotIn(guard["id"], [c["id"] for c in out["cleared"]])
         self.assertIn(guard["id"], [c["id"] for c in out["unlisted"]])
+
+
+class TaskFilesTest(unittest.TestCase):
+    """Task files (#8843, #9058): on a worker that names its delegate task
+    directory, --slices writes each child's whole task text,
+    carrying its slice, goes to a private file in the worker's delegate task
+    directory, and the parent's delegate call names the file (text_file)
+    instead of carrying the slice. The text is the inline task's, byte for
+    byte; the call shrinks to a path per cluster; a refusal writes no file and
+    prints no line to delegate from."""
+
+    # A delegate call's entry for one cluster, as the NEXT STEP line asks for
+    # it, must stay under this: the point is that the call carries no slice.
+    ENTRY_MAX_BYTES = 512
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.task_dir = self.home / "scratch" / "delegate-tasks"
+        (self.home / "scratch").mkdir(mode=0o700)
+        self.env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name, ur.DELEGATE_TASK_DIR_ENV: str(self.task_dir)})
+        self.env.start()
+        self.err = io.StringIO()
+        self.err_cm = redirect_stderr(self.err)
+        self.err_cm.__enter__()
+        self.state_mock = mock.patch.object(ur, "broker_state", return_value=None)
+        self.state_mock.start()
+
+    def tearDown(self):
+        self.state_mock.stop()
+        self.err_cm.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def run_slices(self, *targets, task_files=True):
+        """--slices as a worker runs it: with the task directory named, as a
+        delegating turn on an adapter that reads text_file is told it, or
+        without, as on an older adapter."""
+        out = io.StringIO()
+        env = {} if task_files else {ur.DELEGATE_TASK_DIR_ENV: ""}
+        with redirect_stdout(out), mock.patch.dict(os.environ, env):
+            if not task_files:
+                del os.environ[ur.DELEGATE_TASK_DIR_ENV]
+            code = ur.main(["--scope-projects", PROJECT, "--full", "--slices", *targets])
+        return code, out.getvalue().splitlines()
+
+    def saved_runs(self, count):
+        for week in range(count):
+            ur.collect(args(), run=FakeFleet(), now=NOW + timedelta(days=7 * week), session=FakeSession())
+
+    def files(self):
+        return sorted(self.task_dir.iterdir()) if self.task_dir.exists() else []
+
+    def test_each_file_holds_the_inline_task_and_the_lines_name_them(self):
+        self.saved_runs(1)
+        code, inline = self.run_slices(SEEDED, GEMMA, task_files=False)
+        self.assertEqual(code, 0)
+        slices = dict(line.split(" ", 1) for line in inline[:-1])
+        code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, 0, self.err.getvalue())
+        self.assertEqual(lines[-1], ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=2))
+        printed = dict(line.split(" ", 1) for line in lines[:-1])
+        self.assertEqual(sorted(printed), sorted([SEEDED, GEMMA]))
+        for target, path in printed.items():
+            with self.subTest(target=target):
+                p = Path(path)
+                self.assertEqual(p.parent, self.task_dir)
+                self.assertRegex(p.name, ur.DELEGATE_TASK_FILE_NAME)
+                self.assertEqual(p.read_text(), ur.child_task_text(target, slices[target]))
+                st = p.lstat()
+                self.assertTrue(stat.S_ISREG(st.st_mode))
+                self.assertEqual(st.st_mode & 0o777, 0o400)
+                self.assertEqual(st.st_uid, os.geteuid())
+        self.assertEqual(self.task_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_a_second_batch_gets_new_files_and_leaves_the_first(self):
+        self.saved_runs(1)
+        _, first = self.run_slices(SEEDED)
+        _, second = self.run_slices(SEEDED)
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(len(self.files()), 2)
+
+    def test_the_child_task_runs_the_review_over_the_slice_and_the_merge_takes_it(self):
+        self.saved_runs(1)
+        _, lines = self.run_slices(SEEDED, GEMMA)
+        pairs = []
+        for target, path in (line.split(" ", 1) for line in lines[:-1]):
+            text = Path(path).read_text()
+            command = text.splitlines()[2]
+            self.assertEqual(shlex.split(command.removesuffix(" <<'SLICE'")), ["python3", ur.INSTALLED_COLLECTOR, "--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", "-"])
+            # What the heredoc hands the command on stdin: the lines between
+            # it and the closing SLICE line.
+            body = text.split(command + "\n", 1)[1].split("\nSLICE\n", 1)[0] + "\n"
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO(body)), mock.patch.object(ur, "default_run", FakeFleet()), mock.patch.object(ur, "default_monitoring_session", FakeSession):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", "-"]), 0)
+            result = self.home / f"result-{target.replace('/', '_')}"
+            result.write_text(out.getvalue())
+            pairs.append(f"{target}={result}")
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(ur, "default_run", no_commands):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--dry-run", "--merge-reviews", *pairs]), 0)
+        self.assertNotIn("not used", out.getvalue())
+
+    def test_after_several_saved_runs_the_call_carries_a_path_not_the_slice(self):
+        # Several weekly runs' ledger and guards: the state a slice carries
+        # grows with them, and the delegate call must not.
+        self.saved_runs(4)
+        _, inline = self.run_slices(SEEDED, GEMMA, task_files=False)
+        slices = dict(line.split(" ", 1) for line in inline[:-1])
+        _, lines = self.run_slices(SEEDED, GEMMA)
+        for target, path in (line.split(" ", 1) for line in lines[:-1]):
+            project, location, cluster = target.split("/")
+            entry = {"addressee": "cluster", "text_file": path, "parameters": {"project": project, "location": location, "cluster": cluster}}
+            size = len(json.dumps(entry).encode())
+            with self.subTest(target=target):
+                self.assertLessEqual(size, self.ENTRY_MAX_BYTES)
+                self.assertGreater(len(slices[target].encode()), 4 * size, "the slice must be big enough for this to mean anything")
+                self.assertEqual(Path(path).read_text(), ur.child_task_text(target, slices[target]))
+                self.assertLessEqual(len(Path(path).read_bytes()), ur.DELEGATE_TEXT_CAP)
+
+    def test_the_longest_task_fits_the_delegation_cap(self):
+        # A slice at its cap, for the longest target the names allow, still
+        # fits a delegation with the command around it.
+        target = f"{'p' * 30}/{'l' * 30}/{'c' * 40}"
+        text = ur.child_task_text(target, "x" * ur.STATE_SLICE_MAX_BYTES)
+        self.assertLessEqual(len(text.encode()), ur.DELEGATE_TEXT_CAP)
+
+    def test_a_task_over_the_cap_writes_no_file_for_any_cluster(self):
+        self.saved_runs(1)
+        with mock.patch.object(ur, "DELEGATE_TEXT_CAP", 600):
+            code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual(self.files(), [])
+        self.assertIn("over the delegation cap", self.err.getvalue())
+
+    def test_a_symlinked_or_shared_directory_is_refused(self):
+        self.saved_runs(1)
+        elsewhere = self.home / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        cases = {
+            "symlinked directory": lambda: self.task_dir.symlink_to(elsewhere),
+            "symlinked parent": lambda: (shutil.rmtree(self.home / "scratch"), (self.home / "scratch").symlink_to(elsewhere)),
+            "group-writable directory": lambda: (self.task_dir.mkdir(), self.task_dir.chmod(0o770)),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                code, lines = self.run_slices(SEEDED)
+                self.assertEqual(code, ur.EXIT_USAGE)
+                self.assertEqual(lines, [])
+                self.assertEqual(list(elsewhere.iterdir()), [])
+                self.assertIn("can't be used", self.err.getvalue())
+                for p in (self.task_dir, self.home / "scratch"):
+                    if p.is_symlink():
+                        p.unlink()
+                    elif p.is_dir() and p == self.task_dir:
+                        shutil.rmtree(p)
+                (self.home / "scratch").mkdir(mode=0o700, exist_ok=True)
+
+    def test_a_task_directory_name_the_adapter_wouldnt_read_is_refused(self):
+        # The adapter reads only a clean path (filepath.Clean, no control
+        # character), so a name it would refuse writes no file and prints
+        # no line to delegate from, rather than paths every call then fails on.
+        self.saved_runs(1)
+        for name, value in {
+            "leading //": "/" + str(self.task_dir),
+            "newline": str(self.task_dir) + "\nx",
+            "DEL": str(self.task_dir) + "\x7f",
+        }.items():
+            with self.subTest(name), mock.patch.dict(os.environ, {ur.DELEGATE_TASK_DIR_ENV: value}):
+                code, lines = self.run_slices(SEEDED)
+                self.assertEqual(code, ur.EXIT_USAGE)
+                self.assertEqual(lines, [])
+                self.assertFalse(self.task_dir.exists())
+                self.assertIn("can't be used", self.err.getvalue())
+
+    def test_an_existing_name_is_never_replaced_or_followed(self):
+        self.saved_runs(1)
+        self.task_dir.mkdir(mode=0o700, parents=True)
+        target_file = self.home / "victim"
+        target_file.write_text("keep")
+        name = f"{SEEDED.replace('/', '_')}-00000000.task"
+        (self.task_dir / name).symlink_to(target_file)
+        with mock.patch.object(ur.os, "urandom", return_value=b"\0\0\0\0"):
+            code, lines = self.run_slices(SEEDED)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual(target_file.read_text(), "keep")
+
+    def test_a_failure_partway_leaves_no_file(self):
+        self.saved_runs(1)
+        self.task_dir.mkdir(mode=0o700, parents=True)
+        (self.task_dir / f"{GEMMA.replace('/', '_')}-00000000.task").write_text("in the way")
+        with mock.patch.object(ur.os, "urandom", return_value=b"\0\0\0\0"):
+            code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual([p.name for p in self.files()], [f"{GEMMA.replace('/', '_')}-00000000.task"])
+
+    def test_a_directory_another_run_made_first_is_used(self):
+        self.saved_runs(1)
+        real_mkdir = os.mkdir
+
+        def racing_mkdir(name, mode=0o777, *, dir_fd=None):
+            real_mkdir(name, 0o700, dir_fd=dir_fd)
+            raise FileExistsError(name)
+
+        with mock.patch.object(ur.os, "mkdir", racing_mkdir):
+            code, lines = self.run_slices(SEEDED)
+        self.assertEqual(code, 0, self.err.getvalue())
+        self.assertEqual(len(self.files()), 1)
+
+    def test_the_worker_decides_the_form_both_ways(self):
+        # Skew (#9058): the prompt passes no flag, so an operator of any
+        # release works with either worker image. Without the task directory
+        # named (an adapter that doesn't read text_file, or a turn with no
+        # delegate tool) the slices print inline, as before, and no file is
+        # written; with it, files, and the next step names text_file.
+        self.saved_runs(1)
+        code, lines = self.run_slices(SEEDED, GEMMA, task_files=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1], ur.SLICES_NEXT_STEP_FORMAT.format(count=2))
+        for line in lines[:-1]:
+            self.assertTrue(line.split(" ", 1)[1].startswith(ur.STATE_SLICE_PREFIX), line[:80])
+        self.assertEqual(self.files(), [])
+        code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1], ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=2))
+        self.assertEqual([Path(line.split(" ", 1)[1]).parent for line in lines[:-1]], [self.task_dir] * 2)
+        self.assertNotIn("text_file", ur.SLICES_NEXT_STEP_FORMAT)
+
+    def test_an_empty_task_directory_name_is_the_inline_form(self):
+        self.saved_runs(1)
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.dict(os.environ, {ur.DELEGATE_TASK_DIR_ENV: ""}):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED]), 0)
+        self.assertTrue(out.getvalue().splitlines()[0].split(" ", 1)[1].startswith(ur.STATE_SLICE_PREFIX))
+
+    def test_the_next_step_names_text_file_and_no_text(self):
+        text = ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=3)
+        self.assertTrue(text.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+        for part in ("delegate now", "3 cluster task(s)", "text_file the path on that line, exactly as printed", "with no text", "Read nothing and run nothing else until every result is in"):
+            self.assertIn(part, text)
+
+    def test_the_names_and_paths_match_the_worker_adapters(self):
+        adapter = Path(__file__).resolve().parents[5] / "a2a/worker-adapter/delegatetaskfile.go"
+        prompt = SlicesNextStepTest.PROMPT
+        if not adapter.is_file() or not prompt.is_file():
+            self.skipTest("the Go sources are not beside these scripts")
+        go = adapter.read_text()
+        self.assertIn(f'EnvDelegateTaskDir     = "{ur.DELEGATE_TASK_DIR_ENV}"', go)
+        self.assertIn(f'DefaultDelegateTaskDir = "{ur.DELEGATE_TASK_DIR_DEFAULT}"', go)
+        self.assertIn("regexp.MustCompile(`^" + ur.DELEGATE_TASK_FILE_NAME.pattern.removeprefix("\\A").removesuffix("\\Z") + "$`)", go)
+        self.assertIn(f'upgradeRetroCollector      = "{ur.INSTALLED_COLLECTOR}"', prompt.read_text())
+        self.assertNotIn("--task-files", prompt.read_text())
+        self.assertIn("either the path of a file holding that cluster's whole task or that cluster's slice line", prompt.read_text())
+        # The adapter names the directory to a delegating turn's tool
+        # children: the collector's sign that text_file is read.
+        self.assertIn("EnvDelegateTaskDir,", (adapter.parent / "childenv.go").read_text())
+        payload = adapter.parents[1] / "lib/payload.go"
+        self.assertIn(f"const DelegateTextCap = {ur.DELEGATE_TEXT_CAP // 1024} * 1024", payload.read_text())

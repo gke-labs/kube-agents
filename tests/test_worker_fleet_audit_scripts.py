@@ -226,6 +226,32 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
         self.assertEqual(name, target)
         self.assertTrue(line.startswith("UPGRADE_RETROSPECTIVE_SLICE "), line[:80])
 
+    def test_the_retrospective_task_files_run_from_the_image_layout(self):
+        """The canary's slices command on a worker that names its delegate
+        task directory (#9058), from the flat
+        directory: one private task file per cluster in the delegate task
+        directory, carrying the slice, and its path printed."""
+        target = "acme/us-central1/c0"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            store = Path(tmp) / "store"
+            store.mkdir()
+            task_dir = Path(tmp) / "delegate-tasks"
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1", "HERMES_HOME": str(store), "UPGRADE_RETROSPECTIVE_HOME": str(store), "A2A_DELEGATE_TASK_DIR": str(task_dir)}
+            out = subprocess.run(
+                [sys.executable, "upgrade_retrospective.py", "--scope-projects", "acme", "--full", "--slices", target],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+            lines = out.stdout.strip().splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            name, path = lines[0].split(" ", 1)
+            self.assertEqual(name, target)
+            self.assertEqual(Path(path).parent, task_dir)
+            self.assertIn("\nUPGRADE_RETROSPECTIVE_SLICE ", Path(path).read_text())
+            self.assertTrue(lines[1].startswith("NEXT STEP:"), lines[1])
+
     def test_the_drift_vote_runs_from_the_image_layout(self):
         """A parent's vote over a child's record, from the flat directory,
         with no gcloud: the record made by the repository's own collector

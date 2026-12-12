@@ -1106,6 +1106,27 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 		env = withDelegateSocketEnv(env, socket)
 	}
+	// The delegate tool reads a text_file from this directory, and a
+	// collector writes task files only when told it (delegatetaskfile.go):
+	// a turn without the tool gets no name, even one the pod's own env
+	// carries, so its collectors print their task text inline.
+	// A reused pod's turn gets a directory of its own (turnDelegateTaskDir),
+	// and the delegate server reads the one its tool children are told.
+	taskDir := ""
+	if delegate {
+		taskDir, err = turnDelegateTaskDir(cfg.SessionReuse)
+		if err != nil {
+			// The same token as the socket's name above: both fail only
+			// when the random suffix can't be read, and the gateway already
+			// renders this one (relay.go).
+			state := lib.StateFailed
+			ferr := a.finalize(state, "reason: delegate-socket-failed - "+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		env = withDelegateTaskDirEnv(env, taskDir)
+	} else {
+		env = withoutDelegateTaskDirEnv(env)
+	}
 
 	// A harness that takes its MCP servers in-process gets this turn's in its
 	// envelope, built from source here each turn so nothing an earlier turn
@@ -1115,7 +1136,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	// (a wake, or a pod with the tool off, gets none). The turn's driver
 	// stays local: a reused pod's next turn, or a wake, starts again from the
 	// pod's.
-	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, origin)
+	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, taskDir, origin)
 	drv = turnDriver(drv, cfg.PersonaMCP, ds)
 	if ds != nil {
 		if drv, err = withDelegateGrant(drv, ds); err != nil {

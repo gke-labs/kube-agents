@@ -962,7 +962,12 @@ that has no seed, stops with nothing written rather than starting from an empty 
 
 On the fleet-audit profile's canary (`upgrade-retrospective-canary`, #5620) the run is split, because
 the parent holds the state and reaches no cluster, and a child reaches its one cluster and holds no
-state. The parent prints each cluster's slice of the state (`--slices`). Each `cluster` child
+state. The parent prints each cluster's slice of the state (`--slices`). On a worker
+whose delegate tool takes a task's text from a file (the adapter names its delegate task
+directory to a delegating turn), the collector writes each child's whole task text, its command
+and the slice, to a private file there and prints the file's path instead; the
+parent's delegate call names the file (`text_file`), and the worker's delegate tool reads it and
+sends its text as the task's, so the parent never copies a slice into its call (#9058). Each `cluster` child
 reviews its cluster over its slice and prints one sealed record (`--cluster-review`). The parent
 then runs over the whole state with every read answered from the records (`--merge-reviews`),
 reading no cluster. A record line is at most 60 KiB; its reads, compressed in the record, decode to

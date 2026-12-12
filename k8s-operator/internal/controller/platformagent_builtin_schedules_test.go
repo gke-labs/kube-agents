@@ -847,7 +847,10 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 }
 
 // The retrospective canary's prompt names the three collector modes the split runs on, the
-// slice's and the record's prefixes, and a collector path the worker image carries.
+// slice's and the record's prefixes, and a collector path the worker image carries. It takes
+// both forms of the slices output: a task file per cluster, on a worker whose delegate tool
+// takes text_file (the collector decides, from A2A_DELEGATE_TASK_DIR, #9058), and the slice
+// line inline otherwise, so the prompt works with either worker image.
 func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 	for _, part := range []string{"--slices", "--cluster-review", "--slice-file -", "--merge-reviews", "=<that child's saved path>", "UPGRADE_RETROSPECTIVE_SLICE", "UPGRADE_RETROSPECTIVE_REVIEW", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py",
 		// Forward-compatible with a worker whose collector writes each task to a file for the
@@ -857,6 +860,9 @@ func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
 			t.Errorf("the retrospective canary's prompt doesn't name %q", part)
 		}
+	}
+	if strings.Contains(upgradeRetroCanaryPrompt, "--task-files") {
+		t.Errorf("the prompt passes a flag an older collector refuses; the collector chooses the form")
 	}
 	if len(upgradeRetroCanaryPrompt) > 16384 {
 		t.Errorf("the prompt is %d characters, over the AgentSchedule cap", len(upgradeRetroCanaryPrompt))
@@ -886,6 +892,14 @@ func TestTheRetrospectiveCanaryRunsItsFirstCommandBeforeAnyRead(t *testing.T) {
 	first := "First run `python3 " + upgradeRetroCollector + " --full"
 	if !strings.Contains(upgradeRetroCanaryPrompt, "\n\n"+line+" "+first) {
 		t.Errorf("the retrospective canary's prompt doesn't open its steps with %q right before its first command", line)
+	}
+}
+
+// The slices command ends its output with the parent's next step (SLICES_NEXT_STEP_PREFIX in
+// upgrade_retrospective.py, #8843), and the prompt tells the parent that line is its next step.
+func TestTheRetrospectiveCanaryPromptNamesTheSlicesNextStepLine(t *testing.T) {
+	if !strings.Contains(upgradeRetroCanaryPrompt, "a last line starting NEXT STEP:, which is your next step:") {
+		t.Errorf("the retrospective canary's prompt doesn't name the slices command's NEXT STEP: line")
 	}
 }
 
