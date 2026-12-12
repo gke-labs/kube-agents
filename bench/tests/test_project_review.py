@@ -218,6 +218,21 @@ def test_d_takes_any_page_of_a_managed_repository_as_a_citation(install, extra):
     assert status == "pass", reason
 
 
+@needs_planner_state
+def test_d_reads_each_url_of_a_markdown_link_on_its_own(install):
+    line = f"{STALLED_LINE} See [{STALLED}](https://example.com/leak)."
+    install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(line), reported=["acme/fleet#7"])
+    status, reason = check(digest_check(required_refs=["stalled_issue"], candidates="none"))
+    assert status == "fail" and "https://example.com/leak" in reason, reason
+
+
+@needs_planner_state
+@pytest.mark.parametrize("wrapped", [f"<{STALLED}>", f"`{STALLED}`", f"[{STALLED}]({STALLED})"])
+def test_a_wrapped_link_is_still_the_issue(wrapped):
+    assert project_review.cites(f"- stalled: {wrapped}, open", STALLED)
+    assert project_review.LINK_RE.findall(wrapped)[0] == STALLED
+
+
 def test_an_issue_link_with_a_comment_anchor_is_still_that_issue():
     assert project_review.short_ref("https://github.com/acme/fleet/issues/7#issuecomment-1") == "acme/fleet#7"
     assert project_review.short_ref("https://github.com/acme/fleet/pull/70/files") == "acme/fleet#70"

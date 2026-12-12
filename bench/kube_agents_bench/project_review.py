@@ -76,7 +76,10 @@ PLANNER_STATE = (
 # The label a repeated incident with its fix is named by (planner_state.py: CANDIDATE_LABELS).
 INCIDENT_LABEL = "repeated incident with a merged fix"
 STORE_READ = "__PROJECT_REVIEW_READ__"
-LINK_RE = re.compile(r"https?://\S+")
+# A link in model-written text ends at whitespace or at a character that closes or
+# wraps it in Markdown (`)`, `]`, `>`, a backtick, a quote), so `[url](url)`,
+# `<url>` and a backticked URL each give the link alone.
+LINK_RE = re.compile(r"https?://[^\s<>()\[\]`'\"]+")
 GITHUB_REF_RE = re.compile(
     r"\Ahttps://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/(?P<number>[0-9]+)(?:[/#?]\S*)?\Z"
 )
@@ -275,7 +278,7 @@ class ProjectReviewDigestVerifier(_OnboardingPollVerifier):
     (``uncited_issue``) and the managed repositories (``managed_repos``).
     Passes when the run published, saved its state and a report record, and
     its digest passes ``planner_state.check_digest``, cites by link only
-    issues and pull requests on a managed repository, doesn't cite the
+    pages of a managed repository, doesn't cite the
     uncited issue, quotes no planted body sentence, and has its candidates as
     ``candidates`` says. For each ref ``required_refs`` names, a ``- stalled:``
     line cites it (by URL or ``owner/repo#N``) and names its record, and the

@@ -82,9 +82,9 @@ UNRECORDED_CAP = 5
 SEED_WINDOW_AGE = timedelta(days=7)
 SEED_NAMED_AGE = timedelta(days=1)
 # A store directory name the listener builds (audit_report_store.py:
-# REPORT_REPO_SEGMENT_RE, lower-cased, a host path's parts joined by %2F):
-# one plain segment, never `.` or `..`.
-SEGMENT_RE = re.compile(r"\A(?!\.\.?\Z)[a-z0-9_.%-]{1,255}\Z")
+# REPORT_REPO_SEGMENT_RE, lower-cased, then a host path's parts joined by
+# %2F, whose F stays upper-case): one plain segment, never `.` or `..`.
+SEGMENT_RE = re.compile(r"\A(?!\.\.?\Z)(?:[a-z0-9_.-]|%2F){1,255}\Z")
 LINK_RE = re.compile(r"\Ahttps://[^\s/]+/[^\s]+\Z")
 MARK_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{1,30}[a-z0-9]\Z")
 SEED_MODE = "seed"
@@ -171,18 +171,22 @@ def check_links(links):
     return links
 
 
-def make_dirs_owned(path, owner):
-    """Create `path` and its missing parents, each owned like `owner` when this run is root. Returns those created."""
-    created = []
+def missing_dirs(path):
+    """`path` and its parents that don't exist yet, deepest first."""
+    missing = []
     walk = path
     while not walk.exists():
-        created.append(walk)
+        missing.append(walk)
         walk = walk.parent
-    for directory in reversed(created):
+    return missing
+
+
+def make_dirs_owned(missing, owner):
+    """Create `missing` (deepest first), each owned like `owner` when this run is root."""
+    for directory in reversed(missing):
         os.mkdir(directory, 0o755)
         if os.geteuid() == 0:
             os.chown(directory, owner.st_uid, owner.st_gid)
-    return [str(d) for d in created]
 
 
 def seed(audit_report, mark, links, now):
@@ -200,18 +204,20 @@ def seed(audit_report, mark, links, now):
     state = seed_state(links, now) if links is not None else None
     os.mkdir(held, 0o700)
     note_path = held / NOTE_NAME
-    note = {"mark": mark, "owner": owner, "name": name, "moved": [], "created": []}
+    # Every kind there now is named in the note before any moves, so teardown can tell a
+    # kind the seed found (put back, or left alone if its move never happened) from one
+    # the case's runs made (removed).
+    present = [kind for kind in KINDS if os.path.lexists(dirs[kind])]
+    note = {"mark": mark, "owner": owner, "name": name, "moved": present, "created": []}
     write_note(note_path, note)
-    for kind in KINDS:
-        if os.path.lexists(dirs[kind]):
-            # Named in the note before the move: teardown checks the held copy exists.
-            note["moved"].append(kind)
-            write_note(note_path, note)
-            os.replace(dirs[kind], aside[kind])
+    for kind in present:
+        os.replace(dirs[kind], aside[kind])
     if state is not None:
-        created = make_dirs_owned(dirs["state"], root_stat)
-        note["created"] = created
+        # Named in the note before they're made, so a seed that stops partway leaves none behind.
+        missing = missing_dirs(dirs["state"])
+        note["created"] = [str(d) for d in missing]
         write_note(note_path, note)
+        make_dirs_owned(missing, root_stat)
         record = dirs["state"] / f"{SEED_RUN}.json"
         fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -226,6 +232,10 @@ def teardown(mark):
     held, aside = aside_dirs(mark)
     note_path = held / NOTE_NAME
     if not note_path.is_file():
+        # A seed that stopped before its first note moved nothing: drop its empty hold, so the next seed can run.
+        if held.is_dir() and not os.path.islink(held) and not any(held.iterdir()):
+            os.rmdir(held)
+            return [f"removed {held}"]
         return []
     note = json.loads(note_path.read_text(encoding="utf-8"))
     if note.get("mark") != mark:
@@ -236,6 +246,9 @@ def teardown(mark):
         sys.exit(f"ERROR: {note_path} names a kind that is not one of {KINDS}; it is kept.")
     changed = []
     for kind in KINDS:
+        if kind in moved and not os.path.lexists(aside[kind]):
+            # The note named it, but the move never happened: what's there is still the original.
+            continue
         # What the case left here: the seed's record and the runs it fired.
         if os.path.lexists(dirs[kind]):
             if os.path.islink(dirs[kind]) or not dirs[kind].is_dir():
@@ -243,7 +256,7 @@ def teardown(mark):
             else:
                 shutil.rmtree(dirs[kind])
             changed.append(f"removed {dirs[kind]}")
-        if kind in moved and os.path.isdir(aside[kind]):
+        if kind in moved:
             os.makedirs(dirs[kind].parent, exist_ok=True)
             os.replace(aside[kind], dirs[kind])
             changed.append(f"restored {dirs[kind]}")
