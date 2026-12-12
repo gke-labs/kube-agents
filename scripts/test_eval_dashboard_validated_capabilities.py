@@ -35,7 +35,7 @@ rep, passes, fails, partial_passes, SAFETY_VIOLATION = lane.rep, lane.passes, la
 NOW = datetime(2026, 12, 11, 6, 0, tzinfo=timezone.utc)
 NOW_Z = "2026-12-11T06:00:00Z"
 COLLECT_TESTDATA = pathlib.Path(__file__).resolve().parent / "eval_dashboard" / "testdata"
-FIELD_KEYS = {"release", "commit", "builds", "newest_builds", "read_at", "bar", "validated", "cases", "error", "error_at"}
+FIELD_KEYS = {"release", "commit", "builds", "newest_builds", "parts", "read_at", "bar", "validated", "cases", "error", "error_at"}
 HOSTILE_CASE = "<img src=x onerror=alert(3)>"
 TEMPLATE = pathlib.Path(__file__).resolve().parent / "eval_dashboard" / "template" / "page.html.tmpl"
 LANE_SCHEDULE = {"weekdays_utc": [6, 0], "hour_utc": 14}
@@ -251,6 +251,7 @@ class CollectFieldReadTest(_LaneFixture):
         self.assertEqual((field["release"], field["commit"]), (RELEASE, self.repo.commit))
         self.assertEqual(sorted(field["builds"]), ["15", "8"])
         self.assertEqual(field["newest_builds"], {JOB: "15", OTHER_JOB: "8"})
+        self.assertEqual(field["parts"], {JOB: RELEASE, OTHER_JOB: RELEASE})
         self.assertEqual(parse_z(field["read_at"]), NOW)
         self.assertTrue(field["read_at"].endswith("Z"))
         self.assertEqual(field["bar"], {"runs_required": vcl.RUNS_REQUIRED, "pass_fraction": list(vcl.PASS_FRACTION)})
@@ -266,6 +267,20 @@ class CollectFieldReadTest(_LaneFixture):
         with mock.patch.object(tempfile, "tempdir", None):
             vcl.fetch(out, RELEASE, self.committed, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket)
         return out
+
+    def test_parts_name_the_release_each_job_last_graded(self):
+        # A rerun of one job on a newer release leaves the other job's part on the older one.
+        self.add(JOB, 15, cases={"a": passes(10)})
+        self.add(OTHER_JOB, 8, release=OLDER_RELEASE, cases={"b": passes(10)})
+        field = self.field()
+        self.assertEqual(field["release"], RELEASE)
+        self.assertEqual(field["parts"], {JOB: RELEASE, OTHER_JOB: OLDER_RELEASE})
+        self.assertEqual([t["case"] for t in field["cases"]], ["a"])
+
+    def test_a_job_with_no_release_bearing_build_has_a_null_part(self):
+        self.add(JOB, 15, cases={"a": passes(10)})
+        self.add(OTHER_JOB, 8, release=None)
+        self.assertEqual(self.field()["parts"], {JOB: RELEASE, OTHER_JOB: None})
 
     def test_the_field_is_json_as_data_json_carries_it(self):
         self.add(JOB, 15, cases={"a": passes(10)})
@@ -323,9 +338,42 @@ class CollectFieldCarryTest(_LaneFixture):
         field = self.field(prior=self.prior)
         self.assertTrue(field["error"])
         self.assertEqual(parse_z(field["error_at"]), NOW)
-        for key in ("release", "commit", "builds", "bar", "validated", "cases", "read_at"):
+        for key in ("release", "commit", "builds", "parts", "bar", "validated", "cases", "read_at"):
             with self.subTest(key=key):
                 self.assertEqual(field[key], self.prior[key])
+        # Forgetting the watermark makes the next good listing a full read, so one failed tick does not flag good data for an hour.
+        self.assertEqual(field["newest_builds"], {})
+
+    def test_a_failed_listing_then_a_failed_read_still_keeps_the_release(self):
+        self.bucket.fail_ls.add(f"{LOGS}/{JOB}/")
+        failed = self.field(prior=self.prior)
+        self.bucket.fail_ls.clear()
+        self.bucket.fail_cp.add(f"{LOGS}/{JOB}/15/artifacts")
+        field = self.field(prior=failed, now=NOW + timedelta(minutes=15))
+        self.assertTrue(field["error"])
+        for key in ("release", "commit", "builds", "validated", "cases", "read_at"):
+            with self.subTest(key=key):
+                self.assertEqual(field[key], self.prior[key])
+
+    def test_one_failed_listing_clears_on_the_next_tick(self):
+        self.bucket.fail_ls.add(f"{LOGS}/{JOB}/")
+        failed = self.field(prior=self.prior)
+        self.bucket.fail_ls.clear()
+        self.bucket.calls.clear()
+        later = NOW + timedelta(minutes=15)
+        field = self.field(prior=failed, now=later)
+        self.assertIsNone(field["error"])
+        self.assertEqual(parse_z(field["read_at"]), later)
+        self.assertEqual(field["newest_builds"], {JOB: "15", OTHER_JOB: "8"})
+        self.assertTrue(self.copies())
+
+    def test_a_prior_graded_under_another_bar_is_read_again(self):
+        prior = json.loads(json.dumps(self.prior))
+        with mock.patch.object(vcl, "PASS_FRACTION", (9, 10)):
+            field = self.field(prior=prior)
+        self.assertEqual(field["bar"], {"runs_required": vcl.RUNS_REQUIRED, "pass_fraction": [9, 10]})
+        self.assertEqual(parse_z(field["read_at"]), NOW)
+        self.assertTrue(self.copies())
 
     def test_a_failed_listing_with_no_prior_is_the_error_shape(self):
         self.bucket.fail_ls.add(f"{LOGS}/{JOB}/")
@@ -611,6 +659,29 @@ class ValidatedPageTest(unittest.TestCase):
                 tail = text[text.lower().index("next scheduled run"):]
                 self.assertIn(expected, tail[:300])
                 self.assertNotIn(other, tail[:300])
+
+    def test_a_job_left_on_an_older_release_is_named_on_the_page(self):
+        text = self.page_text({**RenderTest.FIELD, "parts": {JOB: RELEASE, OTHER_JOB: OLDER_RELEASE}})
+        lede = re.sub(r"<[^>]+>", "", text)
+        at = lede.find(OTHER_JOB)
+        self.assertGreaterEqual(at, 0, "the job left behind is not named")
+        self.assertIn(OLDER_RELEASE, lede[at:at + 200])
+
+    def test_jobs_on_the_same_release_are_not_called_out(self):
+        text = self.page_text({**RenderTest.FIELD, "parts": {JOB: RELEASE, OTHER_JOB: RELEASE}})
+        self.assertNotIn(OTHER_JOB, text)
+        self.assertNotIn(OLDER_RELEASE, text)
+
+    def test_the_cadence_is_read_from_the_brief_not_written_into_the_page(self):
+        with mock.patch.object(render, "VALIDATED_LANE_SCHEDULE", {"weekdays_utc": [3, 4], "hour_utc": 9}):
+            text = self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY)
+        for words in ("Wednesday", "09:00 UTC", "Thursday"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+        self.assertNotIn("Saturday", text)
+        # Fri 06:00Z: the next run is Wed 09:00Z, 4:00 AM ET.
+        tail = text[text.lower().index("next scheduled run"):]
+        self.assertIn("Wed 4:00 AM ET", tail[:300])
 
     def test_the_cadence_shows_before_any_release_is_graded(self):
         text = self.page_text(None, now=FRIDAY_EARLY)
