@@ -41,7 +41,8 @@ KUBERNETES_TAR_FILE = "/tmp/kubernetes.tar.gz"
 KUBERNETES_TAR_UNPACK = f"tar -xzf {KUBERNETES_TAR_FILE} --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES"
 KUBERNETES_TAR_REMOVAL = re.compile(rf"\brm(?: [^\s&|;]+)* {re.escape(KUBERNETES_TAR_FILE)}(?= |$)")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-VERSION_IN_URL = re.compile(r"v?\$\{\w+_VERSION\}")
+#: The version ARG in a download's URL, whole or cut at its digest (`${ENVOY_VERSION%%@*}`: that pin is tag@sha256:<digest>).
+VERSION_IN_URL = re.compile(r"v?\$\{\w+_VERSION(?:%%@\*)?\}")
 SANDBOX = "deploy/sandbox/Dockerfile"
 AGENT = "deploy/docker/Dockerfile"
 WORKER = "a2a/Dockerfile.worker"
@@ -98,8 +99,8 @@ CREDENTIAL_PROXY_TOOLS = (
         "envoy",
         "-o /usr/share/licenses/envoy/LICENSE ",
         (
-            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/LICENSE", "/usr/share/licenses/envoy/LICENSE", "ENVOY_LICENSE_SHA256"),
-            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/NOTICE", "/usr/share/licenses/envoy/NOTICE", "ENVOY_NOTICE_SHA256"),
+            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/LICENSE", "/usr/share/licenses/envoy/LICENSE", "ENVOY_LICENSE_SHA256"),
+            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/NOTICE", "/usr/share/licenses/envoy/NOTICE", "ENVOY_NOTICE_SHA256"),
         ),
         license_files=("LICENSE", "NOTICE"),
     ),

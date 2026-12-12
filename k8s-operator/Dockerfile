@@ -3,9 +3,9 @@
 # a full reference rather than a shared prefix. Defaults are upstream, so an
 # ordinary build is unchanged.
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27.5-alpine
+ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static
-ARG DISTROLESS_VERSION=nonroot
+ARG DISTROLESS_VERSION=nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 # Build stage
 FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder

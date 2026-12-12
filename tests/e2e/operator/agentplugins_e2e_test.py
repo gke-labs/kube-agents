@@ -103,7 +103,7 @@ TEST_DESTRUCTIVE_CRD: bool = (
     or "--test-destructive-crd" in sys.argv
 )
 
-OPERATOR_BASE_IMAGE: str = "gcr.io/distroless/static:nonroot"
+OPERATOR_BASE_IMAGE: str = "gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5"
 OPERATOR_USER: str = "65532:65532"
 
 # Mirrors tests/e2e/operator/templates/plugin_src/Dockerfile.
