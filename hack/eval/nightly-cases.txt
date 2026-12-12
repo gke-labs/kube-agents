@@ -2199,7 +2199,8 @@
 # #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
 # stack plants two namespaces exporting one host everywhere and two exporting
 # another to themselves only, on the host cluster, installing a minimal
-# ServiceEntry CRD when none is served; graded on the report store's finding ids.
+# ServiceEntry CRD (a host whose mesh serves the kind cannot take the plant);
+# graded on the report store's finding ids.
 ./tasks/security-serviceentry-host-collision/task.yaml
 
 # Probe for stale ValidatingAdmissionPolicy CEL admission diagnostics
