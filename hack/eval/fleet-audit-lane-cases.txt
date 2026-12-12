@@ -11,6 +11,5 @@
 # 2026-12-08) read schedules, AgentProfiles, the fleet-audit profile or the
 # cluster card's tiers, and its nights ran well inside the shard's timeout; two
 # held twins with the lane on matched its nights case by case (#7832). The
-# install suspends the canaries' built-in crons (compliance, drift and ai-security), which
-# a case fires by run-now.
+# install suspends every canary's built-in cron, which a case fires by run-now.
 ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml
