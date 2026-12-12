@@ -7,7 +7,7 @@ Usage::
         [--health health.json] [--health-history health-history.jsonl] \\
         [--store store.json] [--scorecard scorecard.json] [--public-url [BASE]]
 
-writes six pages and two data files into ``out/``:
+writes seven pages and two data files into ``out/``:
 
 * ``index.html`` -- **the Brief**: what state the smoke gate is in, why the
   bot thinks so, what the agent saw, what changed right before, what is
@@ -54,7 +54,11 @@ writes six pages and two data files into ``out/``:
   can support, and the nights where the version key changed marked; under
   each, the latency row from the nightly runs in ``data.json``
   (``trend.py``). Without ``--store`` the page says the store was not read.
-* ``brief.json`` -- what the six pages render from: the per-run
+* ``validated.html`` -- **the Validated page**: the newest GA release the
+  validated-capabilities lane graded, its validated cases and each suite
+  case's tallies on it, from data.json's ``validated_capabilities``
+  (``validated_capabilities.py``); without it, "no graded release yet".
+* ``brief.json`` -- what the seven pages render from: the per-run
   classification, the per-case record, the current health verdict, the
   incident history, the recent merges, the release-candidate runs and the
   nights on record. The trend block is ``trend.json`` beside it, polled by
@@ -122,6 +126,7 @@ import yaml
 
 try:
     from . import classify, forge_lane, ghcli, links, nightly, post_health, tiers, trend
+    from . import validated_capabilities as validated_record
     from .health import POOL_BREACH, POOL_STALE, POOL_UNMEASURED
 except ImportError:  # run as a script: python3 scripts/eval_dashboard/render.py
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -133,6 +138,7 @@ except ImportError:  # run as a script: python3 scripts/eval_dashboard/render.py
     import post_health
     import tiers
     import trend
+    import validated_capabilities as validated_record
     from health import POOL_BREACH, POOL_STALE, POOL_UNMEASURED
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -146,7 +152,7 @@ LOGO = HERE / "template" / "logo.jpeg"
 DEFAULT_NOTES = HERE / "case-notes.yaml"
 DEFAULT_EVENTS = HERE / "events.yaml"
 
-# --- the six pages and their data -----------------------------------------
+# --- the seven pages and their data -----------------------------------------
 BRIEF_PAGE = "index.html"
 # The file post_health.run_link points at; one name for it.
 RUN_PAGE = post_health.DASHBOARD_RUN_PAGE
@@ -154,6 +160,12 @@ GRID_PAGE = "grid.html"
 CASES_PAGE = "cases.html"
 NIGHTLY_PAGE = nightly.NIGHTLY_PAGE
 TREND_PAGE = trend.TREND_PAGE
+VALIDATED_PAGE = "validated.html"
+# data.json's validated-capabilities record (collect.py --validated-capabilities), and the key
+# the page does not read: the lane listing a tick compares to decide whether to re-read.
+VALIDATED_FIELD = validated_record.DATA_FIELD
+VALIDATED_INTERNAL_KEYS = (validated_record.FIELD_NEWEST_BUILDS,)
+VALIDATED_LANE_SCHEDULE = validated_record.periodics.VALIDATED_CAPABILITIES_SCHEDULE
 BRIEF_JSON = "brief.json"
 #: The Trend page's block, published on its own: every page polls
 #: brief.json every minute and only trend.html reads the block, which grows
@@ -171,6 +183,7 @@ PAGES = {
     "cases": {"file": CASES_PAGE, "title": "kube-agents · how reliable is each test"},
     "nightly": {"file": NIGHTLY_PAGE, "title": "kube-agents · last night's run"},
     "trend": {"file": TREND_PAGE, "title": "kube-agents · scores over time on main"},
+    "validated": {"file": VALIDATED_PAGE, "title": "kube-agents · validated capabilities"},
 }
 # The object names the pages poll beside their own; the adjudicator job
 # writes both (health-history.jsonl is appended one line per tick).
@@ -1354,6 +1367,14 @@ def pending_builds(data: dict) -> list[dict]:
     return out
 
 
+def validated_document(data: dict) -> dict | None:
+    """The Validated page's record: data.json's field without the lane listing, or None without one."""
+    field = data.get(VALIDATED_FIELD)
+    if not isinstance(field, dict):
+        return None
+    return {key: value for key, value in field.items() if key not in VALIDATED_INTERNAL_KEYS}
+
+
 def brief_document(data: dict, health: dict | None, history: list[dict] | None, merges: list[dict] | None,
                    notes: dict | None = None, events: dict | None = None,
                    admitted: frozenset | None = None, demoted: dict[str, str] | None = None,
@@ -1425,6 +1446,8 @@ def brief_document(data: dict, health: dict | None, history: list[dict] | None, 
         "nightly": nightly.nightly_document(data),
         "lanes": forge_lane.lanes_document(data, now),
         "trend": trend.trend_document(store, data),
+        "validated": validated_document(data),
+        "validated_schedule": VALIDATED_LANE_SCHEDULE,
     }
 
 
@@ -1433,7 +1456,7 @@ def brief_document(data: dict, health: dict | None, history: list[dict] | None, 
 
 
 def render_page(page: str, brief: dict, data: dict, public_url: str | None = None) -> str:
-    """One of the six pages from the shared template, with brief.json (and
+    """One of the seven pages from the shared template, with brief.json (and
     the health verdict, when there is one) inlined as JSON data elements and
     pages.js after them. ``page`` is a PAGES key. The trend block is the
     Trend page's alone: it grows a night's records every night (a quarter
@@ -1449,6 +1472,7 @@ def render_page(page: str, brief: dict, data: dict, public_url: str | None = Non
         "__NAV_CASES__": 'class="on"' if page == "cases" else "",
         "__NAV_NIGHTLY__": 'class="on"' if page == "nightly" else "",
         "__NAV_TREND__": 'class="on"' if page == "trend" else "",
+        "__NAV_VALIDATED__": 'class="on"' if page == "validated" else "",
         # The PR view is a tab only while it is the page being read.
         "__NAV_RUN__": f'<a href="{RUN_PAGE}" class="on">PR view</a>' if page == "run" else "",
         "__BASE__": base_html(public_url),
