@@ -150,6 +150,130 @@ REFUSED_REPLY = (
 )
 
 
+# The broker's kubectl (see the kubectl section below for how each is used).
+KUBECTL = "kubectl"
+KUBECTL_GET = "get"
+KUBECTL_DESCRIBE = "describe"
+KUBECTL_WAIT = "wait"
+KUBECTL_OBJECT_VERBS = frozenset({KUBECTL_GET, KUBECTL_DESCRIBE, KUBECTL_WAIT})
+# The output formats each verb may print the two kinds in: a table (""/wide),
+# names, or YAML or JSON that the broker parses. wait prints no table.
+KUBECTL_FORMATS = {
+    KUBECTL_GET: frozenset({"", "wide", "name", "yaml", "json"}),
+    KUBECTL_WAIT: frozenset({"", "name", "yaml", "json"}),
+}
+KUBECTL_TABLE_FORMATS = frozenset({"", "wide"})
+# The sort keys a read of the two kinds may take: a sort on another field
+# orders the rows by its value. kubectl takes both spellings.
+KUBECTL_SORT_KEYS = frozenset(
+    spelling
+    for field in ("metadata.name", "metadata.namespace", "metadata.creationTimestamp")
+    for spelling in (field, "." + field, "{." + field + "}", "{" + field + "}")
+)
+# pflag's shorthands, for the three verbs: those that take a value, and the
+# boolean ones. A shorthand in neither set makes the argv unreadable. `-v`
+# (klog's verbosity) is in neither: it is refused (KUBECTL_VERBOSITY_FLAGS).
+KUBECTL_VALUE_SHORTHANDS = frozenset("olLnsfk")
+KUBECTL_BOOLEAN_SHORTHANDS = frozenset("ARwh")
+KUBECTL_HELP_SHORTHAND = "h"
+KUBECTL_HELP_FLAG = "--help"
+# klog's verbosity flags. At level 8 and above client-go logs each response
+# body on stderr, which the broker returns as it came.
+KUBECTL_VERBOSITY_FLAGS = frozenset({"-v", "--v", "--vmodule"})
+# The long flags of kubectl get and wait, and kubectl's global ones, that take
+# a value or are boolean (k8s.io/kubectl v0.37). pflag gives a value-taking
+# flag written without `=` the next token, whatever it looks like. A long flag
+# in none of these sets, or in KUBECTL_READ_FLAGS below, makes the argv
+# unreadable.
+KUBECTL_VALUE_FLAGS = frozenset(
+    {
+        "--namespace", "--context", "--cluster", "--kubeconfig", "--server", "--user", "--token",
+        "--request-timeout", "--cache-dir", "--certificate-authority", "--client-certificate",
+        "--client-key", "--tls-server-name", "--username", "--password", "--kuberc", "--profile",
+        "--profile-output", "--log-flush-frequency",
+        "--selector", "--field-selector", "--filename", "--kustomize", "--chunk-size",
+        "--subresource", "--timeout",
+    }
+)
+KUBECTL_BOOLEAN_FLAGS = frozenset(
+    {
+        "--insecure-skip-tls-verify", "--disable-compression", "--match-server-version",
+        "--warnings-as-errors",
+        "--all-namespaces", "--ignore-not-found", "--show-managed-fields", "--server-print",
+        "--recursive", "--allow-missing-template-keys", "--output-watch-events", "--all", "--local",
+    }
+)
+KUBECTL_END_OF_FLAGS = "--"
+KUBECTL_WATCH_FLAGS = frozenset({"--watch", "--watch-only"})
+KUBECTL_WATCH_SHORTHAND = "w"
+KUBECTL_TEMPLATE_FLAG = "--template"
+KUBECTL_SORT_FLAG = "--sort-by"
+KUBECTL_FOR_FLAG = "--for"
+KUBECTL_FOR_JSONPATH = "jsonpath="
+KUBECTL_RAW_FLAG = "--raw"
+KUBECTL_NO_HEADERS_FLAG = "--no-headers"
+KUBECTL_SHOW_KIND_FLAG = "--show-kind"
+KUBECTL_SHOW_LABELS_FLAG = "--show-labels"
+KUBECTL_LABELS_COLUMN = "LABELS"
+# Long flags whose value this module reads, with the shorthand pflag gives them.
+KUBECTL_READ_FLAGS = {
+    "--output": "o",
+    "--label-columns": "L",
+    KUBECTL_TEMPLATE_FLAG: None,
+    KUBECTL_SORT_FLAG: None,
+    KUBECTL_FOR_FLAG: None,
+    KUBECTL_RAW_FLAG: None,
+}
+KUBECTL_BOOLEAN_READ_FLAGS = frozenset(
+    {KUBECTL_NO_HEADERS_FLAG, KUBECTL_SHOW_KIND_FLAG, KUBECTL_SHOW_LABELS_FLAG} | KUBECTL_WATCH_FLAGS
+)
+# strconv.ParseBool, as pflag reads a boolean flag's `=value`.
+TRUE_WORDS = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+FALSE_WORDS = frozenset({"0", "f", "F", "FALSE", "false", "False"})
+
+WITHHELD_KUBECTL_OUTPUT = (
+    "The output is withheld: it reads Config Connector clusters or node pools, and the broker "
+    "could not take their node metadata values out of it.\n"
+)
+REFUSED_KUBECTL_DESCRIBE = (
+    RULE,
+    "kubectl describe is refused for Config Connector clusters and node pools, since its free "
+    "text can carry node metadata values. Use kubectl get with -o yaml or -o json, which returns "
+    "them with those values redacted.",
+)
+REFUSED_KUBECTL_FORMAT = (
+    RULE,
+    "kubectl reads of Config Connector clusters and node pools take only a table, -o wide, "
+    "-o name, -o yaml or -o json, with no --template, since another format can print a node "
+    "metadata value.",
+)
+REFUSED_KUBECTL_WATCH = (
+    RULE,
+    "kubectl --watch is refused for Config Connector clusters and node pools. Read them once.",
+)
+REFUSED_KUBECTL_SORT = (
+    RULE,
+    "kubectl --sort-by is refused for Config Connector clusters and node pools on a field other "
+    "than .metadata.name, .metadata.namespace or .metadata.creationTimestamp, since the order "
+    "can tell a node metadata value.",
+)
+REFUSED_KUBECTL_WAIT = (
+    RULE,
+    "kubectl wait --for=jsonpath is refused for Config Connector clusters and node pools, since "
+    "its answer can tell a node metadata value. Wait for a condition instead.",
+)
+REFUSED_KUBECTL_VERBOSITY = (
+    RULE,
+    "kubectl -v, --v and --vmodule are refused for Config Connector clusters and node pools, since "
+    "a verbose log prints each response whole.",
+)
+REFUSED_KUBECTL_ARGUMENTS = (
+    RULE,
+    "kubectl reads of Config Connector clusters and node pools are refused when the broker can't "
+    "read every flag. Spell each flag out.",
+)
+
+
 class Unreadable(Exception):
     """A reply, or a part of one, this module can't redact."""
 
@@ -551,127 +675,6 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
 # kubectl runs read verbs alone (command_policy.KUBECTL_READ_VERBS); of those,
 # get, describe and wait print an object. The same rule applies to them.
 
-KUBECTL = "kubectl"
-KUBECTL_GET = "get"
-KUBECTL_DESCRIBE = "describe"
-KUBECTL_WAIT = "wait"
-KUBECTL_OBJECT_VERBS = frozenset({KUBECTL_GET, KUBECTL_DESCRIBE, KUBECTL_WAIT})
-# The output formats each verb may print the two kinds in: a table (""/wide),
-# names, or YAML or JSON that the broker parses. wait prints no table.
-KUBECTL_FORMATS = {
-    KUBECTL_GET: frozenset({"", "wide", "name", "yaml", "json"}),
-    KUBECTL_WAIT: frozenset({"", "name", "yaml", "json"}),
-}
-KUBECTL_TABLE_FORMATS = frozenset({"", "wide"})
-# The sort keys a read of the two kinds may take: a sort on another field
-# orders the rows by its value. kubectl takes both spellings.
-KUBECTL_SORT_KEYS = frozenset(
-    spelling
-    for field in ("metadata.name", "metadata.namespace", "metadata.creationTimestamp")
-    for spelling in (field, "." + field, "{." + field + "}", "{" + field + "}")
-)
-# pflag's shorthands, for the three verbs: those that take a value, and the
-# boolean ones. A shorthand in neither set makes the argv unreadable. `-v`
-# (klog's verbosity) is in neither: it is refused (KUBECTL_VERBOSITY_FLAGS).
-KUBECTL_VALUE_SHORTHANDS = frozenset("olLnsfk")
-KUBECTL_BOOLEAN_SHORTHANDS = frozenset("ARwh")
-KUBECTL_HELP_SHORTHAND = "h"
-KUBECTL_HELP_FLAG = "--help"
-# klog's verbosity flags. At level 8 and above client-go logs each response
-# body on stderr, which the broker returns as it came.
-KUBECTL_VERBOSITY_FLAGS = frozenset({"-v", "--v", "--vmodule"})
-# The long flags of kubectl get and wait, and kubectl's global ones, that take
-# a value or are boolean (k8s.io/kubectl v0.37). pflag gives a value-taking
-# flag written without `=` the next token, whatever it looks like. A long flag
-# in none of these sets, or in KUBECTL_READ_FLAGS below, makes the argv
-# unreadable.
-KUBECTL_VALUE_FLAGS = frozenset(
-    {
-        "--namespace", "--context", "--cluster", "--kubeconfig", "--server", "--user", "--token",
-        "--request-timeout", "--cache-dir", "--certificate-authority", "--client-certificate",
-        "--client-key", "--tls-server-name", "--username", "--password", "--kuberc", "--profile",
-        "--profile-output", "--log-flush-frequency",
-        "--selector", "--field-selector", "--filename", "--kustomize", "--chunk-size",
-        "--subresource", "--timeout",
-    }
-)
-KUBECTL_BOOLEAN_FLAGS = frozenset(
-    {
-        "--insecure-skip-tls-verify", "--disable-compression", "--match-server-version",
-        "--warnings-as-errors",
-        "--all-namespaces", "--ignore-not-found", "--show-managed-fields", "--server-print",
-        "--recursive", "--allow-missing-template-keys", "--output-watch-events", "--all", "--local",
-    }
-)
-KUBECTL_END_OF_FLAGS = "--"
-KUBECTL_WATCH_FLAGS = frozenset({"--watch", "--watch-only"})
-KUBECTL_WATCH_SHORTHAND = "w"
-KUBECTL_TEMPLATE_FLAG = "--template"
-KUBECTL_SORT_FLAG = "--sort-by"
-KUBECTL_FOR_FLAG = "--for"
-KUBECTL_FOR_JSONPATH = "jsonpath="
-KUBECTL_RAW_FLAG = "--raw"
-KUBECTL_NO_HEADERS_FLAG = "--no-headers"
-KUBECTL_SHOW_KIND_FLAG = "--show-kind"
-KUBECTL_SHOW_LABELS_FLAG = "--show-labels"
-KUBECTL_LABELS_COLUMN = "LABELS"
-# Long flags whose value this module reads, with the shorthand pflag gives them.
-KUBECTL_READ_FLAGS = {
-    "--output": "o",
-    "--label-columns": "L",
-    KUBECTL_TEMPLATE_FLAG: None,
-    KUBECTL_SORT_FLAG: None,
-    KUBECTL_FOR_FLAG: None,
-    KUBECTL_RAW_FLAG: None,
-}
-KUBECTL_BOOLEAN_READ_FLAGS = frozenset(
-    {KUBECTL_NO_HEADERS_FLAG, KUBECTL_SHOW_KIND_FLAG, KUBECTL_SHOW_LABELS_FLAG} | KUBECTL_WATCH_FLAGS
-)
-# strconv.ParseBool, as pflag reads a boolean flag's `=value`.
-TRUE_WORDS = frozenset({"1", "t", "T", "TRUE", "true", "True"})
-FALSE_WORDS = frozenset({"0", "f", "F", "FALSE", "false", "False"})
-
-WITHHELD_KUBECTL_OUTPUT = (
-    "The output is withheld: it reads Config Connector clusters or node pools, and the broker "
-    "could not take their node metadata values out of it.\n"
-)
-REFUSED_KUBECTL_DESCRIBE = (
-    RULE,
-    "kubectl describe is refused for Config Connector clusters and node pools, since its free "
-    "text can carry node metadata values. Use kubectl get with -o yaml or -o json, which returns "
-    "them with those values redacted.",
-)
-REFUSED_KUBECTL_FORMAT = (
-    RULE,
-    "kubectl reads of Config Connector clusters and node pools take only a table, -o wide, "
-    "-o name, -o yaml or -o json, with no --template, since another format can print a node "
-    "metadata value.",
-)
-REFUSED_KUBECTL_WATCH = (
-    RULE,
-    "kubectl --watch is refused for Config Connector clusters and node pools. Read them once.",
-)
-REFUSED_KUBECTL_SORT = (
-    RULE,
-    "kubectl --sort-by is refused for Config Connector clusters and node pools on a field other "
-    "than .metadata.name, .metadata.namespace or .metadata.creationTimestamp, since the order "
-    "can tell a node metadata value.",
-)
-REFUSED_KUBECTL_WAIT = (
-    RULE,
-    "kubectl wait --for=jsonpath is refused for Config Connector clusters and node pools, since "
-    "its answer can tell a node metadata value. Wait for a condition instead.",
-)
-REFUSED_KUBECTL_VERBOSITY = (
-    RULE,
-    "kubectl -v, --v and --vmodule are refused for Config Connector clusters and node pools, since "
-    "a verbose log prints each response whole.",
-)
-REFUSED_KUBECTL_ARGUMENTS = (
-    RULE,
-    "kubectl reads of Config Connector clusters and node pools are refused when the broker can't "
-    "read every flag. Spell each flag out.",
-)
 
 
 class KubectlFlags:
@@ -912,8 +915,6 @@ def kubectl_argv(argv: list[str]) -> tuple[list[str], bool]:
     flags = _kubectl_table(argv)
     if flags is None:
         return argv, False
-    import command_policy  # lazy: keeps the MCP half importable on its own
-
     dropped = set(flags.no_headers_at)
     kept = [token for index, token in enumerate(argv) if index not in dropped]
     end = kept.index("--") if "--" in kept else len(kept)
@@ -932,6 +933,28 @@ def _check_named(output: str, output_format: str) -> None:
     for doc in docs:
         if not (isinstance(doc, dict) and isinstance(doc.get("kind"), str) and isinstance(doc.get("apiVersion"), str)):
             raise Unreadable("a document that names no kind")
+
+
+def _json_documents(output: str) -> list[str]:
+    """The JSON documents in `output`, printed one after another.
+
+    `kubectl wait -o json` prints each object it waited for on its own, with no
+    List around them.
+    """
+    decoder = json.JSONDecoder()
+    documents: list[str] = []
+    index = 0
+    while True:
+        while index < len(output) and output[index].isspace():
+            index += 1
+        if index == len(output):
+            return documents
+        try:
+            _, end = decoder.raw_decode(output, index)
+        except ValueError as exc:
+            raise Unreadable("the output is not JSON") from exc
+        documents.append(output[index:end])
+        index = end
 
 
 def _without_headers(output: str) -> str:
@@ -966,6 +989,14 @@ def kubectl_redact_output(
         if flags.verbose:
             raise Unreadable("a verbose read")
         output_format = "json" if flags.raw else flags.output_format
+        if verb == KUBECTL_WAIT and output_format == "json":
+            documents = _json_documents(stdout)
+            for document in documents:
+                _check_named(document, output_format)
+            redacted_documents = [_redact_parsed(document, output_format) for document in documents]
+            if all(after is before for after, before in zip(redacted_documents, documents)):
+                return stdout, "kept"
+            return "\n".join(redacted_documents) + "\n", "redacted"
         if output_format in PARSED_FORMATS:
             # kubectl and the API name the kind and apiVersion of every
             # document they print; one that names neither (YAML cut inside a

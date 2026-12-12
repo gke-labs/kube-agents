@@ -456,6 +456,22 @@ class KubectlRedactTest(unittest.TestCase):
         self.assertNotIn(PLANTED, out)
         self.assertEqual(json.loads(out)["items"][2], POD)
 
+    def test_wait_json_with_several_objects_is_read_object_by_object(self):
+        argv = kubectl("wait", "containerclusters", "--all", "-n", "infra", "--for=condition=Ready", "-o", "json")
+        printed = json.dumps(CLUSTER, indent=4) + "\n" + json.dumps(POOL, indent=4) + "\n"
+        out, outcome = ccm.kubectl_redact_output(argv, printed, False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+        documents = [json.loads(document) for document in ccm._json_documents(out)]  # noqa: SLF001 - the reader under test
+        self.assertEqual([document["metadata"]["name"] for document in documents], ["c", "np"])
+        self.assertEqual(set(documents[0]["spec"]["nodeConfig"]["metadata"]), {"startup-script", "k"})
+        others = json.dumps(POD) + "\n" + json.dumps(POD) + "\n"
+        self.assertEqual(ccm.kubectl_redact_output(argv, others, False), (others, "kept"))
+        for broken in (printed + "{", printed + json.dumps({"metadata": {}}), printed.replace("}\n{", "}{\"a\": 1}\n{", 1)):
+            with self.subTest(broken=broken[-40:]):
+                self.assertEqual(ccm.kubectl_redact_output(argv, broken, False),
+                                 (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+
     def test_a_raw_read_is_read_as_json(self):
         listing = {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList",
                    "metadata": {"continue": ""}, "items": [CLUSTER]}
