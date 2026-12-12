@@ -1548,6 +1548,164 @@ def test_the_owned_target_is_what_this_process_spawned() -> None:
             harness._PF_PROCESSES.pop(port, None)
 
 
+class _LiveForward:
+    """Stands in for a ``kubectl port-forward`` this process spawned and that is still running."""
+
+    def poll(self) -> None:
+        return None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+def _no_kubectl(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    spawned: list[list[str]] = []
+
+    def _popen(cmd: list[str], **kwargs: Any) -> None:
+        spawned.append(cmd)
+        raise AssertionError(f"kubectl spawned: {cmd}")
+
+    monkeypatch.setattr(harness.subprocess, "Popen", _popen)
+    return spawned
+
+
+def test_a_listener_this_run_did_not_open_on_the_inject_port_never_sees_the_token(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another session's port-forward on the inject tunnel's port reaches that
+    session's install. With no ``AGENT_INJECT_URL`` naming it, the run refuses
+    it before any request, so this run's bearer token never reaches it."""
+    monkeypatch.delenv("AGENT_INJECT_URL")
+    local_port = stub_gateway.server_address[1]
+    monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(local_port))
+    monkeypatch.setattr(harness, "_gateway_door_target", lambda agent_service, service: f"svc/{service}")
+    spawned = _no_kubectl(monkeypatch)
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+
+    result = KubeAgentsHarness().run("hello")
+
+    assert stub_gateway.seen_authorization == []
+    assert infra(result)
+    assert str(local_port) in result.errors[0]
+    assert "AGENT_INJECT_LOCAL_PORT" in result.errors[0]
+    assert "AGENT_INJECT_URL" in result.errors[0]
+    assert spawned == []
+
+
+def test_a_listener_named_by_the_inject_url_is_still_used(stub_gateway: _StubGatewayServer) -> None:
+    """``AGENT_INJECT_URL`` is how a caller rides a listener on purpose."""
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+
+    result = KubeAgentsHarness().run("hello")
+
+    assert result.output == "done"
+    assert not infra(result)
+
+
+@pytest.mark.parametrize(
+    ("port_env", "url_env", "remote_port"),
+    [
+        ("AGENT_INJECT_LOCAL_PORT", "AGENT_INJECT_URL", harness._INJECT_REMOTE_PORT),
+        ("AGENT_A2A_DOOR_LOCAL_PORT", "AGENT_A2A_DOOR_URL", harness.a2a_door.REMOTE_PORT),
+    ],
+)
+def test_a_token_doors_port_held_by_another_listener_is_refused(
+    monkeypatch: pytest.MonkeyPatch, port_env: str, url_env: str, remote_port: int
+) -> None:
+    spawned = _no_kubectl(monkeypatch)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv(port_env, str(port))
+
+        with pytest.raises(RuntimeError) as refused:
+            harness._ensure_port_forward(port, service="svc/door", remote_port=remote_port)
+
+    assert str(port) in str(refused.value)
+    assert port_env in str(refused.value)
+    assert url_env in str(refused.value)
+    assert spawned == []
+
+
+def test_a_token_doors_port_held_by_this_runs_own_forward_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawned = _no_kubectl(monkeypatch)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(port))
+        with harness._PF_LOCK:
+            harness._PF_PROCESSES[port] = _LiveForward()  # type: ignore[assignment]
+        try:
+            harness._ensure_port_forward(port, service="svc/door", remote_port=harness._INJECT_REMOTE_PORT)
+        finally:
+            with harness._PF_LOCK:
+                harness._PF_PROCESSES.pop(port, None)
+
+    assert spawned == []
+
+
+def test_the_api_port_still_rides_a_listener_it_did_not_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The api port carries no door token, and a relay the caller stands up on
+    it (a sandboxed install) is meant to be ridden."""
+    spawned = _no_kubectl(monkeypatch)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+
+        harness._ensure_port_forward(port)
+
+    assert spawned == []
+
+
+def test_a_tunnel_replaced_mid_run_by_another_listener_gets_no_further_requests(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This run's forward dies mid-task and another listener now holds the
+    port. The respawn refuses it, and the run stops sending its token there:
+    no retried read, and no cancel on the way out."""
+    monkeypatch.delenv("AGENT_INJECT_URL")
+    local_port = stub_gateway.server_address[1]
+    monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(local_port))
+    monkeypatch.setattr(harness, "_gateway_door_target", lambda agent_service, service: f"svc/{service}")
+    spawned = _no_kubectl(monkeypatch)
+    # The run's own forward, live at the start; the respawn tears it down,
+    # and the stub left on the port is then a listener the run did not open.
+    with harness._PF_LOCK:
+        harness._PF_PROCESSES[local_port] = _LiveForward()  # type: ignore[assignment]
+    requests_at_respawn: list[int] = []
+    real_reset = harness._reset_port_forward
+
+    def _reset(port: int, **kwargs: Any) -> None:
+        requests_at_respawn.append(len(stub_gateway.seen_authorization))
+        real_reset(port, **kwargs)
+
+    monkeypatch.setattr(harness, "_reset_port_forward", _reset)
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+    stub_gateway.poll_status = 503
+    stub_gateway.poll_failures = 1
+    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
+
+    try:
+        result = KubeAgentsHarness().run("take your time")
+    finally:
+        with harness._PF_LOCK:
+            harness._PF_PROCESSES.pop(local_port, None)
+
+    assert stub_gateway.failed_polls == 1
+    assert len(requests_at_respawn) == 1
+    assert len(stub_gateway.seen_authorization) == requests_at_respawn[0]
+    assert infra(result)
+    assert "AGENT_INJECT_LOCAL_PORT" in result.errors[0]
+    assert spawned == []
+
+
 class _KubectlReads:
     """A stand-in for ``subprocess.run`` answering the three reads the door
     target takes: the Lease's holder, the door Service's selector, and the
