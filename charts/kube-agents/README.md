@@ -246,6 +246,24 @@ It does not reach cert-manager, which this chart never renders and which
 `operator.webhooks.enabled` requires you to have installed already. Pull that
 one from the mirror through its own chart's values.
 
+### Shipped profile images by digest
+
+A release of the chart records the digest of each shipped profile's persona
+and worker image (`release-digests.yaml`, written by the release stamp in
+`scripts/release/common.sh`). It then renders those images as
+`repository:tag@sha256:<digest>` when the profile keeps the chart's own
+repository and sets no tag, and the image tag in effect
+(`platformAgent.deployment.image.tag`, else the chart's `appVersion`) is the
+chart's `appVersion` exactly. Anything else renders `repository:tag`, as before.
+A chart from a checkout of `main` records no digests. The digests come from that
+file, not from values, so no `--set` can supply one.
+
+Under `global.imageRegistry` the repository is rewritten to the mirror and the
+digest kept. Set `global.imageRegistryKeepsDigest: false` when the mirror's
+copies have other digests. Each `AgentProfile` carries a
+`kubeagents.x-k8s.io/image-pin` annotation saying which images are pinned and
+why the others are not, and the install notes say the same.
+
 ### A2A NATS bus images (`a2aBus.images`)
 
 The operator renders the A2A NATS bus for every install: the nats-server

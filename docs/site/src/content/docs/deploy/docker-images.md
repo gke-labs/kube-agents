@@ -336,6 +336,13 @@ most:
   install pulls; add `build-time` only if you also rebuild from source.
 - `--dry-run` — print the copy plan and copy nothing.
 
+A release chart asks for its shipped profiles' persona and worker images by digest, so the mirror
+must hold byte-for-byte copies of them. `crane` and `skopeo` keep the digest; the `docker`
+fallback does not. For a mirror filled by `docker`, set `global.imageRegistryKeepsDigest: false`
+in the chart's values (through `extra_helm_values` with Terraform) and those images pull by tag.
+The [chart README](https://github.com/gke-labs/kube-agents/blob/main/charts/kube-agents/README.md#shipped-profile-images-by-digest)
+has the conditions.
+
 Destinations are flat, named after the inventory entry's `name`, so
 `quay.io/jetstack/cert-manager-webhook:v1.21.3@sha256:<digest>` lands as
 `<prefix>/cert-manager-webhook:v1.21.3`. The `name`, not the repository's trailing segment —
