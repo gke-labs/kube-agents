@@ -12,10 +12,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nats-io/nats.go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 )
 
 // The console backend: the web console's chat door, over core NATS.
@@ -181,7 +183,20 @@ type ConsoleInFrame struct {
 	// running is steered into it and carries no replyTo; the report is
 	// attached on an opening turn only.
 	ReplyTo string `json:"replyTo,omitempty"`
+	// Token is the ingress gateway's login token the web console read for
+	// the person typing (#9208). With A2A_CONSOLE_IDENTITY_TOKEN set the
+	// gateway verifies it and attributes the turn to that person; a token
+	// it refuses drops the frame with a notice. Without the setting it is
+	// ignored. Never logged.
+	Token string `json:"token,omitempty"`
 }
+
+// consolePersonPrefix marks a console AuthorID that names a verified person,
+// apart from the shared consoleAuthor.
+const consolePersonPrefix = "console-person:"
+
+// consoleIdentityTimeout bounds one token check, a key fetch included.
+const consoleIdentityTimeout = 15 * time.Second
 
 // ConsoleOutFrame is what the gateway publishes back. Edit true means
 // MessageID names a frame already shown and Text replaces it.
@@ -332,6 +347,14 @@ type ConsoleAdapter struct {
 	// repeat across gateway restarts, where a page still holding c-1 from
 	// the last boot would otherwise take a new c-1's edits as its own.
 	bootID string
+	// identity checks the login token a frame carries; nil checks none.
+	identity *identitytoken.Verifier
+}
+
+// SetIdentityVerifier makes the adapter check each frame's login token
+// (#9208). Called before Run.
+func (a *ConsoleAdapter) SetIdentityVerifier(v *identitytoken.Verifier) {
+	a.identity = v
 }
 
 // consolePublishViolationRe pulls the subject out of nats-server's
@@ -577,6 +600,23 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		Conversation: conversation, Kind: "dm", Backend: consoleBackend,
 		AuthorID: consoleAuthor, MessageID: f.MessageID,
 		Profile: f.Addressee, Parameters: f.Parameters, ReplyTo: f.ReplyTo,
+	}
+	// A login token, checked when the gateway checks them: a verified one
+	// makes the turn that person's (and lets it own the conversation,
+	// Gateway.consoleOwnerCheck); a refused one drops the frame, said so,
+	// rather than sending it as the shared console principal.
+	if f.Token != "" && a.identity != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), consoleIdentityTimeout)
+		subject, err := a.identity.Verify(ctx, f.Token)
+		cancel()
+		if err != nil || subject == "" {
+			a.log.Warn("console frame dropped", "reason", "login token", "conversation", conversation, "messageId", f.MessageID, "err", err)
+			// msg, not an empty message: Run posts the notice to
+			// msg.Conversation, as the oversize refusal below does.
+			return msg, "⚠️ your login could not be checked, so this message was not sent; reload the page to sign in again", false
+		}
+		msg.ConsolePerson = subject
+		msg.AuthorID = consolePersonPrefix + subject
 	}
 	if parts[3] == consoleConfirmSuffix {
 		msg.Intent = IntentConfirm

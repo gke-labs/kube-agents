@@ -545,6 +545,64 @@ class WebConsoleBusTokenTest(unittest.TestCase):
         self.assertEqual(mount, {"name": "a2a-bus-token", "mountPath": want_path, "readOnly": True})
 
 
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+class WebConsoleGatewayIdentityTest(unittest.TestCase):
+    """The console's login token setting reaches the A2A gateway (#9208) as
+    spec.integration.console.identityToken, and the console's own env keeps
+    the keys it reads alone."""
+
+    _BASE = [
+        "--set", "webConsole.enabled=true",
+        "--set", "webConsole.gateway.hosts[0]=console.agents.internal.example",
+        "--set", "webConsole.gateway.ingressFrom[0].namespace=istio-ingress",
+        "--set", "webConsole.gateway.gatewayAuthenticates=true",
+        "--set", "webConsole.gateway.identityToken.header=Authorization",
+        "--set", "webConsole.gateway.identityToken.issuer=https://login.example.com",
+        "--set", "webConsole.gateway.identityToken.audiences[0]=kube-agents-console",
+        "--set", "webConsole.gateway.identityToken.jwksUri=https://login.example.com/jwks",
+        "--set", "webConsole.gateway.identityToken.requiredClaims.hd[0]=example.com",
+    ]
+
+    def _cr_and_env(self, *extra):
+        docs = WebConsoleRenderTest()._render(*self._BASE, *extra)
+        cr = next(d for d in docs if d["kind"] == "PlatformAgent")
+        env = WebConsoleRenderTest()._console_env(docs)
+        return cr, json.loads(env["GATEWAY_IDENTITY_TOKEN"])
+
+    def test_the_gateway_gets_the_setting_with_its_own_audience(self) -> None:
+        cr, console = self._cr_and_env(
+            "--set", "webConsole.gateway.identityToken.gatewayAudiences[0]=kube-agents-gateway",
+            "--set", "webConsole.gateway.identityToken.maxLifetimeSeconds=600",
+        )
+        self.assertEqual(
+            cr["spec"]["integration"]["console"]["identityToken"],
+            {
+                "issuer": "https://login.example.com",
+                "audiences": ["kube-agents-gateway"],
+                "jwksUri": "https://login.example.com/jwks",
+                "requiredClaims": [{"name": "hd", "values": ["example.com"]}],
+                "maxLifetimeSeconds": 600,
+            },
+        )
+        self.assertEqual(sorted(console), ["audiences", "header", "issuer", "jwksUri", "requiredClaims"])
+
+    def test_without_a_gateway_audience_the_consoles_audiences_are_used(self) -> None:
+        cr, _ = self._cr_and_env()
+        self.assertEqual(cr["spec"]["integration"]["console"]["identityToken"]["audiences"], ["kube-agents-console"])
+
+    def test_no_listed_host_gives_the_gateway_nothing(self) -> None:
+        docs = WebConsoleRenderTest()._render("--set", "webConsole.enabled=true")
+        cr = next(d for d in docs if d["kind"] == "PlatformAgent")
+        self.assertNotIn("console", (cr["spec"].get("integration") or {}))
+
+    def test_the_cr_field_is_guarded_against_an_older_crd(self) -> None:
+        cr = (REPO_ROOT / "charts" / "kube-agents" / "templates" / "platform-agent-cr.yaml").read_text(encoding="utf-8")
+        self.assertIn(
+            '{{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gateway.identityToken" "path" (list "integration") "field" "console") }}',
+            cr,
+        )
+
+
 GATEWAY_HOST = "console.agents.internal.example"
 GATEWAY_NAMESPACE = "istio-ingress"
 GATEWAY_POD_LABEL = {"kubeagents.x-k8s.io/console-ingress": "true"}

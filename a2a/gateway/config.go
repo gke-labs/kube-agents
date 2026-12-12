@@ -531,6 +531,22 @@ type Config struct {
 	// consumes nothing and competes for nothing.
 	ConsoleDoor bool
 
+	// ConsoleRead (A2A_CONSOLE_READ=true) serves the console read route
+	// (#9208): the web console server's asks for one person's
+	// conversations, a conversation and its transcript. It needs
+	// ConsoleIdentity; without it every ask is refused.
+	ConsoleRead bool
+
+	// ConsoleIdentity (A2A_CONSOLE_IDENTITY_TOKEN, the identityToken setting
+	// less its header, as JSON, plus maxLifetimeSeconds) is how the gateway
+	// checks the ingress login token the web console forwards on a read ask
+	// and a console turn. Nil checks none: reads are refused and console
+	// turns stay the shared principal's.
+	ConsoleIdentity *ConsoleIdentityConfig
+	// ConsoleIdentityErr is why A2A_CONSOLE_IDENTITY_TOKEN was refused, when
+	// it was: the gateway then checks no console login.
+	ConsoleIdentityErr error
+
 	// A2ADoorToken is the bearer token the door requires on every RPC
 	// request (A2A_DOOR_TOKEN); the agent card is the one unauthenticated
 	// route. No unauthenticated mode for the RPCs, for the inject door's
@@ -1325,6 +1341,13 @@ func FromEnv() (*Config, error) {
 	}
 	cfg.A2ADoorListen = strings.TrimSpace(os.Getenv("A2A_DOOR_LISTEN"))
 	cfg.ConsoleDoor = os.Getenv("A2A_CONSOLE_DOOR") == "true"
+	cfg.ConsoleRead = os.Getenv("A2A_CONSOLE_READ") == "true"
+	if raw := strings.TrimSpace(os.Getenv("A2A_CONSOLE_IDENTITY_TOKEN")); raw != "" {
+		// A setting the gateway can't use fails closed and doesn't stop the
+		// gateway: every chat backend rides on it, the console's login is
+		// one feature (ConsoleIdentityErr is logged at start).
+		cfg.ConsoleIdentity, cfg.ConsoleIdentityErr = parseConsoleIdentity(raw)
+	}
 	cfg.A2ADoorToken = strings.TrimSpace(os.Getenv("A2A_DOOR_TOKEN"))
 	cfg.A2ADoorPrincipalMapPath = envOr("A2A_DOOR_PRINCIPAL_MAP", defaultA2ADoorPrincipalMapPath)
 	cfg.A2ADoorPublicURL = strings.TrimSpace(os.Getenv("A2A_DOOR_PUBLIC_URL"))

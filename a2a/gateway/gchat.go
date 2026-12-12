@@ -1787,7 +1787,11 @@ func (g *Gateway) resolvePrincipal(backend, authorID string) string {
 	case a2aEntraBackend:
 		return g.resolveA2AEntraPrincipal(authorID)
 	case consoleBackend:
-		if authorID == consoleAuthor {
+		// The shared console author, or a person the console adapter
+		// verified a login token for (consolePersonPrefix, set only after
+		// the check, #9208): both are frames from the console door, which
+		// only the console principals can publish to.
+		if authorID == consoleAuthor || (strings.HasPrefix(authorID, consolePersonPrefix) && len(authorID) > len(consolePersonPrefix)) {
 			return consolePrincipal
 		}
 		return ""

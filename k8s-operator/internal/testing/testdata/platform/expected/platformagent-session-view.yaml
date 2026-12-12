@@ -3372,7 +3372,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "f80756fd206ca0e6",
+      "version": "151624f0f662d484",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3534,6 +3534,7 @@ data:
               "_INBOX.web-console.>"
             ],
             "subscribe": [
+              "a2a.console.reply.>",
               "_INBOX.web-console.>"
             ]
           }
@@ -3593,7 +3594,8 @@ data:
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
               "$JS.FC.>",
-              "_INBOX.gateway.>"
+              "_INBOX.gateway.>",
+              "a2a.console.reply.>"
             ],
             "subscribe": [
               "a2a.tasks.*.*.events",
@@ -3606,6 +3608,7 @@ data:
               "$KV.people.>",
               "chat.console.*.in",
               "chat.console.*.confirm",
+              "a2a.console.read.>",
               "chat.notify.gchat",
               "chat.notify.slack",
               "chat.notify.teams",
@@ -3670,7 +3673,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: f80756fd206ca0e6
+    kubeagents.x-k8s.io/a2a-authmap-version: 151624f0f662d484
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4222,10 +4225,12 @@ stringData:
           { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
           { stream: "_INBOX.console.>", accounts: [ CONSOLE ] }
           { stream: "_INBOX.console-mcp.>", accounts: [ CONSOLE ] }
+          { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
         ]
         imports [
           { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
           { stream: { account: CONSOLE, subject: "chat.console.*.confirm" } }
+          { stream: { account: CONSOLE, subject: "a2a.console.read.>" } }
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
@@ -4315,7 +4320,8 @@ stringData:
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
                   "$JS.FC.>",
-                  "_INBOX.gateway.>"
+                  "_INBOX.gateway.>",
+                  "a2a.console.reply.>"
                 ]
                 deny = [
                   "$JS.API.*.*.KV_cap",
@@ -4344,6 +4350,7 @@ stringData:
                   "$KV.people.>",
                   "chat.console.*.in",
                   "chat.console.*.confirm",
+                  "a2a.console.read.>",
                   "chat.notify.gchat",
                   "chat.notify.slack",
                   "chat.notify.teams",
@@ -4441,6 +4448,7 @@ stringData:
         exports [
           { stream: "chat.console.*.in", accounts: [ TRUSTED ] }
           { stream: "chat.console.*.confirm", accounts: [ TRUSTED ] }
+          { stream: "a2a.console.read.>", accounts: [ TRUSTED ] }
         ]
         imports [
           { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -4459,6 +4467,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "chat.console.*.out" } }
           { stream: { account: TRUSTED, subject: "_INBOX.console.>" } }
           { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
+          { stream: { account: TRUSTED, subject: "a2a.console.reply.>" } }
         ]
         users [
           # the MCP server (a2a/cmd/mcp): console's read surface and chat.console.*.in,
@@ -4511,7 +4520,7 @@ stringData:
                   "a2a.cap.>",
                   "a2a.dispatch.>",
                   "a2a.stop.>",
-                  "a2a.console.read.>"
+                  "a2a.console.>"
                 ]
               }
             }
@@ -4675,7 +4684,7 @@ stringData:
                   "a2a.cap.>",
                   "a2a.dispatch.>",
                   "a2a.stop.>",
-                  "a2a.console.read.>"
+                  "a2a.console.>"
                 ]
               }
             }

@@ -80,6 +80,9 @@ the text is parsed here and anything else is refused with the reason.
 {{- if $gateway }}
 {{- with $gateway.identityToken }}
 {{- $identityToken = deepCopy . }}
+{{- /* The gateway's own keys (#9208), which the console doesn't read. */}}
+{{- $_ := unset $identityToken "gatewayAudiences" }}
+{{- $_ := unset $identityToken "maxLifetimeSeconds" }}
 {{- if hasKey . "jwks" }}
 {{- if not (kindIs "string" .jwks) }}
 {{- fail "webConsole.gateway.identityToken.jwks must be text: the issuer's key set document as one JSON string, for example jwks: '{\"keys\":[...]}'. Written as YAML, a key's members n and y are read as booleans and the key is lost" }}

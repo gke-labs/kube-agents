@@ -1,0 +1,253 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
+)
+
+// The console read route (#9208): the web console server asks, on
+// a2a.console.read.<op>, for one person's conversations, a conversation's
+// metadata or its transcript, with the ingress login token it read for that
+// person. The gateway checks the token itself and answers only from the
+// conversations that person owns (SessionRecord.Owner), on the reply subject
+// the ask names in a2a.console.reply.>. A refused or unchecked token, an ask naming a conversation someone
+// else owns or none owns, and an ask with no token setting all get a refusal
+// and nothing about any conversation.
+
+const (
+	consoleReadRetry   = 10 * time.Second
+	consoleReadTimeout = 20 * time.Second
+	// consoleReadInFlight bounds the asks handled at once; past it an ask
+	// is answered unavailable rather than queued behind a TASKS read.
+	consoleReadInFlight = 16
+)
+
+var errConsoleReadRefused = errors.New("the server refused the console read subscription (permissions violation)")
+
+// startConsoleReads subscribes to the web console's read asks and answers
+// each on the asker's inbox alone.
+func (g *Gateway) startConsoleReads(ctx context.Context) {
+	var inFlight atomic.Int32
+	denied := make(chan struct{}, 1)
+	remove := g.client.OnAsyncError(func(err error) {
+		if isConsoleReadRefusal(err) {
+			select {
+			case denied <- struct{}{}:
+			default:
+			}
+		}
+	})
+	go func() {
+		defer remove()
+		for {
+			select {
+			case <-denied:
+			default:
+			}
+			sub, err := g.client.SubscribeCore(lib.ConsoleReadWildcard, func(m *nats.Msg) {
+				op, err := lib.ParseConsoleReadSubject(m.Subject)
+				if err != nil || !lib.ValidConsoleReadReplySubject(m.Reply) {
+					g.log.Info("console read ask dropped: unknown op, or a reply subject outside a2a.console.reply.>", "subject", m.Subject)
+					return
+				}
+				if inFlight.Add(1) > consoleReadInFlight {
+					inFlight.Add(-1)
+					g.respondConsoleRead(m, lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway is answering too many console reads; try again"})
+					return
+				}
+				go func(m *nats.Msg) {
+					defer inFlight.Add(-1)
+					actx, cancel := context.WithTimeout(ctx, consoleReadTimeout)
+					defer cancel()
+					g.respondConsoleRead(m, g.handleConsoleRead(actx, op, m.Data))
+				}(m)
+			})
+			if err == nil {
+				select {
+				case <-ctx.Done():
+					sub.Stop()
+					return
+				case <-denied:
+					sub.Stop()
+					err = errConsoleReadRefused
+				}
+			}
+			g.log.Warn("console read subscription failed; retrying", "err", err, "in", consoleReadRetry)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(consoleReadRetry):
+			}
+		}
+	}()
+}
+
+func (g *Gateway) respondConsoleRead(m *nats.Msg, ans lib.ConsoleReadAnswer) {
+	data, err := json.Marshal(ans)
+	if err != nil {
+		g.log.Warn("console read answer not encodable", "err", err)
+		return
+	}
+	if err := m.Respond(data); err != nil {
+		g.log.Warn("console read answer failed", "err", err)
+	}
+}
+
+func isConsoleReadRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	return (errors.Is(err, nats.ErrPermissionViolation) || strings.Contains(text, "Permissions Violation")) &&
+		strings.Contains(text, "Subscription to \""+lib.ConsoleReadWildcard+"\"")
+}
+
+// consoleReader is what handleConsoleRead reads through, so a test can stand
+// in for the registry and TASKS.
+type consoleReader interface {
+	Sessions(ctx context.Context) ([]*SessionRecord, error)
+	Get(ctx context.Context, key string) (*SessionRecord, error)
+	TasksGet(ctx context.Context, addressee, taskID string) (*lib.Task, error)
+}
+
+type gatewayConsoleReader struct{ g *Gateway }
+
+func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, error) {
+	return r.g.reg.Sessions(ctx)
+}
+func (r gatewayConsoleReader) Get(ctx context.Context, key string) (*SessionRecord, error) {
+	return r.g.reg.Get(ctx, key)
+}
+func (r gatewayConsoleReader) TasksGet(ctx context.Context, addressee, taskID string) (*lib.Task, error) {
+	return r.g.client.TasksGet(ctx, addressee, taskID)
+}
+
+func (g *Gateway) handleConsoleRead(ctx context.Context, op string, data []byte) lib.ConsoleReadAnswer {
+	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g}, op, data)
+}
+
+// consoleRead answers one ask. The person is the token's, checked here; the
+// web console's word is never taken for who is asking.
+func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseudonymizer, r consoleReader, op string, data []byte) lib.ConsoleReadAnswer {
+	if identity == nil {
+		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused, Message: "this install checks no console login, so the console reads no conversations"}
+	}
+	ask, err := lib.DecodeConsoleReadAsk(data)
+	if err != nil {
+		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}
+	}
+	subject, err := identity.Verify(ctx, ask.Token)
+	switch {
+	case errors.Is(err, identitytoken.ErrUnchecked):
+		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnchecked, Message: "your login could not be checked; try again"}
+	case err != nil || subject == "":
+		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused, Message: "your login was refused; reload the page to sign in again"}
+	}
+	person := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(ps, consoleBackend, consolePersonPrefix+subject)}
+	notFound := lib.ConsoleReadAnswer{Code: lib.ConsoleReadNotFound, Message: "no such conversation of yours"}
+	unavailable := lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway could not read its conversations; try again"}
+
+	owned := func(rec *SessionRecord) bool {
+		return rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)
+	}
+	switch op {
+	case lib.ConsoleReadConversations:
+		recs, err := r.Sessions(ctx)
+		if err != nil {
+			return unavailable
+		}
+		var out []lib.ConsoleConversation
+		for _, rec := range recs {
+			if owned(rec) {
+				out = append(out, consoleConversationOf(rec))
+			}
+		}
+		slices.SortFunc(out, func(a, b lib.ConsoleConversation) int { return b.LastActivity.Compare(a.LastActivity) })
+		limit := ask.Limit
+		if limit <= 0 || limit > lib.ConsoleReadListMax {
+			limit = lib.ConsoleReadListMax
+		}
+		if len(out) > limit {
+			out = out[:limit]
+		}
+		if out == nil {
+			out = []lib.ConsoleConversation{}
+		}
+		return lib.ConsoleReadAnswer{Conversations: out}
+	case lib.ConsoleReadConversation, lib.ConsoleReadTranscript:
+		if _, ok := consoleConversationToken(ask.Conversation); !ok {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "the ask names no console conversation"}
+		}
+		rec, err := r.Get(ctx, ask.Conversation)
+		if err != nil {
+			return unavailable
+		}
+		if !owned(rec) {
+			return notFound
+		}
+		if op == lib.ConsoleReadConversation {
+			c := consoleConversationOf(rec)
+			return lib.ConsoleReadAnswer{Conversation: &c}
+		}
+		entries := make([]lib.ConsoleTranscriptEntry, 0, len(rec.Tasks))
+		for _, ref := range rec.Tasks {
+			// One entry per turn a person sent: a chain's root. Its children
+			// and the wakes that answer them are the gateway's own; the
+			// turn's answer is the chain's last task's, as the status read
+			// takes it (probeConversation).
+			if !consoleTurnRoot(ref) {
+				continue
+			}
+			read := ref
+			if last, ok := rec.chainLast(ref); ok {
+				read = last
+			}
+			entry := lib.ConsoleTranscriptEntry{TaskID: ref.ID, Asked: ref.StartedAt, Ask: ref.Request}
+			task, err := r.TasksGet(ctx, read.Addressee, read.ID)
+			var a2aErr *lib.A2AError
+			switch {
+			case errors.As(err, &a2aErr) && a2aErr.Code == lib.CodeTaskNotFound:
+				entry.Expired = true
+			case err != nil:
+				return unavailable
+			default:
+				// The answer is the result artifact, as streamed; the
+				// terminal status message is the executor's reason, which
+				// is the gateway's to render and never the answer.
+				entry.State = string(task.State)
+				if res := task.Artifact(lib.ArtifactResult); res != nil {
+					entry.Answer = joinTextParts(res.Parts)
+				}
+			}
+			entries = append(entries, entry)
+		}
+		return lib.ConsoleReadAnswer{Transcript: entries}
+	}
+	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
+}
+
+func consoleConversationOf(rec *SessionRecord) lib.ConsoleConversation {
+	turns := 0
+	for _, ref := range rec.Tasks {
+		if consoleTurnRoot(ref) {
+			turns++
+		}
+	}
+	return lib.ConsoleConversation{Key: rec.Key, LastActivity: rec.LastActivity, Turns: turns}
+}
+
+// consoleTurnRoot reports whether ref is a turn a person sent, not a child
+// the gateway delegated or a wake it started.
+func consoleTurnRoot(ref TaskRef) bool {
+	return ref.Role != taskRoleChild && ref.Role != taskRoleWake
+}

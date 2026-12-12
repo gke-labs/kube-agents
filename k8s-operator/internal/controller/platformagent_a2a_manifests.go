@@ -3115,10 +3115,12 @@ accounts {
       { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console.>", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console-mcp.>", accounts: [ CONSOLE ] }
+      { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
     ]
     imports [
       { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
       { stream: { account: CONSOLE, subject: "chat.console.*.confirm" } }
+      { stream: { account: CONSOLE, subject: "a2a.console.read.>" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
       { stream: { account: APP, subject: "a2a.cap.verify.*" } }
@@ -3139,6 +3141,7 @@ accounts {
     exports [
       { stream: "chat.console.*.in", accounts: [ TRUSTED ] }
       { stream: "chat.console.*.confirm", accounts: [ TRUSTED ] }
+      { stream: "a2a.console.read.>", accounts: [ TRUSTED ] }
     ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -3152,6 +3155,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "chat.console.*.out" } }
       { stream: { account: TRUSTED, subject: "_INBOX.console.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
+      { stream: { account: TRUSTED, subject: "a2a.console.reply.>" } }
     ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountConsole, profiles) + `    ]
@@ -8102,6 +8106,13 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		env = append(env, corev1.EnvVar{Name: a2aPeopleSeenEnvVar, Value: strconv.FormatBool(false)})
 	}
 	env = append(env, a2aWarmSessionsEnv(agent)...)
+	// The console's login token check and the read route it gates (#9208).
+	// A setting that can't be rendered renders nothing, which fails closed;
+	// the reconcile says why in a Warning event
+	// (reasonConsoleIdentityNotRendered).
+	if consoleEnv, _ := a2aConsoleIdentityEnv(agent); consoleEnv != nil {
+		env = append(env, consoleEnv...)
+	}
 	// The Hindsight endpoint, only on an install whose memory provider is
 	// Hindsight-backed (memoryProviderIsHindsightBacked, the chart's own test
 	// for deploying Hindsight): the gateway recalls and retains per-user
@@ -9466,6 +9477,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	dep := buildA2AGatewayDeployment(agent)
 	if err := ctrl.SetControllerReference(agent, dep, r.Scheme); err != nil {
 		return state, err
+	}
+	// A console login token setting the gateway can't use renders nothing
+	// (a2aConsoleIdentityEnv), which fails closed; say why on the CR.
+	if _, why := a2aConsoleIdentityEnv(agent); why != "" {
+		r.recordEvent(agent, corev1.EventTypeWarning, reasonConsoleIdentityNotRendered, why)
 	}
 	// The gateway runs on every next install. With no chat backend it
 	// starts on the console door alone (a2aConsoleDoorEnvVar), so there is

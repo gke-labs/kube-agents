@@ -180,6 +180,13 @@ type SessionRecord struct {
 	// session-routed addressees rotate per incarnation. Bounded; the
 	// stream's retention is the real horizon.
 	Tasks []TaskRef `json:"tasks,omitempty"`
+	// Owner is the person a console conversation belongs to (#9208): the
+	// verified requester of its first turn, written once and never changed.
+	// Only the owner's turns are taken on it, and only the owner reads it
+	// through the console read route. Nil on every other conversation and
+	// on a console conversation opened without a verified login, which the
+	// read route lists to nobody.
+	Owner *TaskRequester `json:"owner,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),

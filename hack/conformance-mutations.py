@@ -6195,7 +6195,7 @@ Mutation(
     Mutation(
         "A3-web-console-bus-reads-the-bus",
         "a2a/authcallout/testdata/rendered-identity-map.json",
-        ('        "subscribe": [\n          "_INBOX.web-console.>"\n', '        "subscribe": [\n          "a2a.>",\n          "_INBOX.web-console.>"\n'),
+        ('        "subscribe": [\n          "a2a.console.reply.>",\n', '        "subscribe": [\n          "a2a.>",\n          "a2a.console.reply.>",\n'),
         "test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone",
         "let the web console server subscribe a2a.>, since the retired console "
         "read the bus directly -- it then reads every task off the bus instead "
@@ -6212,11 +6212,47 @@ Mutation(
     Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ('a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', 'a2aDispatchStopPrefix + ">"}'),
+        ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),
         "test_A3_no_a2a_reader_sees_a_console_read_request",
         "drop the read route from the browsers' deny list, since they never "
         "publish there -- every a2a.> reader, console-mcp included, then "
         "receives each person's login token",
+    ),
+    Mutation(
+        "A3-console-read-any-owner",
+        "a2a/gateway/console_read.go",
+        ("rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)",
+         "rec != nil && rec.Owner != nil && strings.HasPrefix(rec.Key, consoleKeyPrefix)"),
+        "test_A3_a_read_answers_only_from_conversations_the_tokens_person_owns",
+        "read any owned console conversation, since the ask carried a verified "
+        "token -- every signed-in person then lists and reads everyone's",
+    ),
+    Mutation(
+        "A3-console-read-without-a-token-setting",
+        "a2a/gateway/console_read.go",
+        ("\tif identity == nil {\n\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused",
+         "\tif false {\n\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused"),
+        "test_A3_a_read_answers_only_from_conversations_the_tokens_person_owns",
+        "skip the refusal when no token setting exists, since the verifier "
+        "errors anyway -- until a nil verifier is read as one that passes",
+    ),
+    Mutation(
+        "A3-console-owner-takes-an-unverified-turn",
+        "a2a/gateway/gateway.go",
+        ("if person == nil || *person != *rec.Owner {", "if person != nil && *person != *rec.Owner {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "let an unverified frame through on an owned conversation, since it is "
+        "the shared principal -- anyone holding the token then appends to the "
+        "owner's transcript",
+    ),
+    Mutation(
+        "A3-console-owner-claimed-late",
+        "a2a/gateway/gateway.go",
+        ("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil {", "if person != nil {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "set the owner on any verified turn of an unowned conversation -- the "
+        "first person to sign in on an old shared conversation takes its "
+        "history",
     ),
     Mutation(
         "C1-agent-api-door-admits-every-pod",
