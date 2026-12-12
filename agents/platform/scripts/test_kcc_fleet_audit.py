@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -851,6 +852,196 @@ class KccFleetAuditTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_every_read_the_audit_runs_passes_the_broker_kubectl_rule(self) -> None:
+        """No batch or retry the audit runs is refused by the broker's Config Connector rule."""
+        import config_connector_metadata as ccm
+
+        crds = [
+            kcc.CONFIG_CONNECTOR_CRD,
+            kcc.CONFIG_CONNECTOR_CONTEXT_CRD,
+            kcc.CONTAINER_CLUSTERS_CRD,
+            kcc.CONTAINER_NODE_POOLS_CRD,
+            "computeinstances.compute.cnrm.cloud.google.com",
+            *(f"res{i:02d}.sql.cnrm.cloud.google.com" for i in range(40)),
+        ]
+        scopes = {
+            crd: kcc.CRD_SCOPE_CLUSTER if crd == kcc.CONFIG_CONNECTOR_CRD else kcc.CRD_SCOPE_NAMESPACED
+            for crd in crds
+        }
+        two_kinds = {kcc.CONTAINER_CLUSTERS_CRD, kcc.CONTAINER_NODE_POOLS_CRD}
+        for namespace in (None, "infra"):
+            with self.subTest(namespace=namespace):
+                seen: list[list[str]] = []
+
+                def fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+                    seen.append(cmd)
+                    # Every read fails, so each batch is retried one CRD at a time
+                    # and the retries' argv are judged too.
+                    return _completed(1, stderr="forbidden")
+
+                with mock.patch("subprocess.run", side_effect=fake_run):
+                    _items, unread = kcc.collect_kcc_objects(
+                        scopes,
+                        {},
+                        namespace=namespace,
+                        deadline=time.monotonic() + 60,
+                        monotonic_fn=time.monotonic,
+                    )
+                self.assertEqual(set(unread), set(crds))
+                for cmd in seen:
+                    self.assertIsNone(ccm.kubectl_refusal(cmd), cmd)
+                    if kcc.KCC_OBJECT_JSONPATH in cmd:
+                        self.assertFalse(two_kinds & set(cmd[2].split(",")), cmd)
+                json_reads = [cmd for cmd in seen if cmd[-2:] == ["-o", "json"]]
+                self.assertEqual(sorted(cmd[2] for cmd in json_reads), sorted(two_kinds))
+
+    def test_json_read_matches_the_projection_and_survives_the_broker_redaction(self) -> None:
+        """The two kinds' JSON read yields the item dicts the JSONPath read does, before and after the broker redacts it."""
+        import config_connector_metadata as ccm
+
+        planted = "planted-node-metadata-value"
+        group = "container.cnrm.cloud.google.com"
+        resources = {
+            "kind": "APIResourceList",
+            "apiVersion": "v1",
+            "groupVersion": f"{group}/v1beta1",
+            "resources": [
+                {
+                    "name": "containerclusters",
+                    "singularName": "containercluster",
+                    "namespaced": True,
+                    "kind": "ContainerCluster",
+                    "verbs": ["get", "list"],
+                }
+            ],
+        }
+        collection = {
+            "apiVersion": f"{group}/v1beta1",
+            "kind": "ContainerClusterList",
+            "metadata": {},
+            "items": [
+                {
+                    "apiVersion": f"{group}/v1beta1",
+                    "kind": "ContainerCluster",
+                    "metadata": {
+                        "name": "prod",
+                        "namespace": "infra",
+                        "generation": 3,
+                        "annotations": {
+                            "cnrm.cloud.google.com/project-id": "proj",
+                            "kubectl.kubernetes.io/last-applied-configuration": planted,
+                        },
+                    },
+                    "spec": {"nodeConfig": {"metadata": {"startup-key": planted}}, "location": "us-central1"},
+                    "status": {
+                        "observedGeneration": 2,
+                        "conditions": [
+                            {"type": "Ready", "status": "False", "reason": "UpdateFailed", "message": "line 1\nline 2"}
+                        ],
+                    },
+                },
+                {
+                    "apiVersion": f"{group}/v1beta1",
+                    "kind": "ContainerCluster",
+                    "metadata": {"name": "new", "namespace": "dev"},
+                    "spec": {"mode": "odd\tmode"},
+                },
+                {
+                    "apiVersion": f"{group}/v1beta1",
+                    "kind": "ContainerCluster",
+                    "metadata": {"name": "null-status", "namespace": "dev", "generation": None},
+                    "status": None,
+                },
+            ],
+        }
+        payloads = {
+            "/api": {"kind": "APIVersions", "versions": ["v1"], "serverAddressByClientCIDRs": []},
+            "/api/v1": {"kind": "APIResourceList", "groupVersion": "v1", "resources": []},
+            "/apis": {
+                "kind": "APIGroupList",
+                "apiVersion": "v1",
+                "groups": [
+                    {
+                        "name": group,
+                        "versions": [{"groupVersion": f"{group}/v1beta1", "version": "v1beta1"}],
+                        "preferredVersion": {"groupVersion": f"{group}/v1beta1", "version": "v1beta1"},
+                    }
+                ],
+            },
+            f"/apis/{group}/v1beta1": resources,
+            f"/apis/{group}/v1beta1/containerclusters": collection,
+        }
+
+        class FakeKubeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                payload = payloads.get(self.path.split("?", 1)[0])
+                if payload is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), FakeKubeHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            kubectl_bin = shutil.which("kubectl")
+            self.assertIsNotNone(kubectl_bin)
+            server_flags = [f"--server=http://127.0.0.1:{server.server_address[1]}", "--token=test"]
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tempfile.mkdtemp()}
+            self.addCleanup(shutil.rmtree, env["HOME"], True)
+
+            projected_cmd = kcc._build_get_cmd([kcc.CONTAINER_CLUSTERS_CRD], kcc.CRD_SCOPE_NAMESPACED, None)
+            code, projected, err = kcc.run_kubectl_projected([kubectl_bin, *server_flags, *projected_cmd[1:]], env)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(len(projected), 3)
+
+            json_cmd = kcc._build_json_get_cmd(kcc.CONTAINER_CLUSTERS_CRD, None)
+            res = subprocess.run(
+                [kubectl_bin, *server_flags, *json_cmd[1:]],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(planted, res.stdout)
+            self.assertEqual(kcc.parse_json_kcc_items(res.stdout), (0, projected, ""))
+
+            redacted, outcome = ccm.kubectl_redact_output(json_cmd, res.stdout, False)
+            self.assertEqual(outcome, "redacted")
+            self.assertNotIn(planted, redacted)
+            self.assertEqual(kcc.parse_json_kcc_items(redacted), (0, projected, ""))
+            by_name = {row["name"]: row for row in (kcc.evaluate_kcc_item(item) for item in projected)}
+            self.assertEqual(by_name["prod"]["reason"], "UpdateFailed")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_parse_json_kcc_items_fails_closed_on_what_it_cannot_read(self) -> None:
+        for stdout in (
+            "",
+            "not json",
+            "[]",
+            '{"kind": "List"}',
+            '{"items": [1]}',
+            '{"items": [{"kind": "ContainerCluster", "metadata": {}}]}',
+            '{"items": [{"kind": "ContainerCluster", "metadata": {"name": "a", "generation": "3"}}]}',
+            '{"items": [{"kind": "ContainerCluster", "metadata": {"name": "a"}, "status": []}]}',
+        ):
+            with self.subTest(stdout=stdout):
+                code, items, err = kcc.parse_json_kcc_items(stdout)
+                self.assertEqual((code, items), (1, []))
+                self.assertTrue(err)
 
     def test_kubeconfig_current_context_and_unserved_only_summary(self) -> None:
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as kc:
