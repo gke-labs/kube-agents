@@ -407,7 +407,7 @@ func TestTheProjectQueryRendersWholeWithTheCurator(t *testing.T) {
 // project query. With it off the list is exactly the base list, so a
 // curator-off install's rendered bus config, and so its bus, doesn't change.
 func TestNoBrowserReadsAMemorySubject(t *testing.T) {
-	base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">"}
+	base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}
 	subjects := []string{
 		a2aMemoryQuerySubject,
 		"a2a.memory.reply.agent.x",
@@ -449,6 +449,15 @@ func TestNoBrowserReadsAMemorySubject(t *testing.T) {
 				if !denied {
 					t.Errorf("%s may read %s", id.user, subj)
 				}
+			}
+		}
+		// The web console server holds no a2a.> read and isn't on the
+		// shared deny list; it must read no memory subject either.
+		wc := webConsoleBusIdentity(a2aTestAgent(), "kubeagents-system")
+		for _, subj := range subjects {
+			if slices.ContainsFunc(wc.subscribe, func(g string) bool { return subjectMatches(g, subj) }) &&
+				!slices.ContainsFunc(wc.denySubscribe, func(g string) bool { return subjectMatches(g, subj) }) {
+				t.Errorf("%s may read %s", wc.user, subj)
 			}
 		}
 	})
