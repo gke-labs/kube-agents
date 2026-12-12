@@ -35,6 +35,10 @@ readonly SANDBOX_STATEFULSET_SUFFIX="-shell"
 readonly SANDBOX_POD_ORDINAL_SUFFIX="-0"
 readonly SANDBOX_CONTAINER_NAME="shell"
 readonly SANDBOX_PIN_JSON_PATH="/spec/harness/experimental/shellSandbox/image"
+# The pins this script writes: the sandbox repository at a dev tag. The clear
+# mode removes only these, so a pin to a mirror or to the operator's own image,
+# set on purpose, stays.
+readonly DEV_TAG_PREFIX="dev-"
 # How long the operator gets to move the StatefulSet off the pinned image, and
 # the rollout after it.
 readonly SANDBOX_TEMPLATE_WAIT_ATTEMPTS=60
@@ -144,7 +148,7 @@ if [ -z "$HERMES_AGENT_TAG" ]; then
   exit 1
 fi
 
-DEV_TAG="dev-$(date +%Y%m%d-%H%M%S)"
+DEV_TAG="${DEV_TAG_PREFIX}$(date +%Y%m%d-%H%M%S)"
 IMAGE_BASE="$REGION-docker.pkg.dev/$PROJECT_ID/$GCP_ARTIFACT_REGISTRY_REPO_NAME/$IMAGE_NAME"
 IMAGE_URI="$IMAGE_BASE:$DEV_TAG"
 IMAGE_URI_LATEST="$IMAGE_BASE:latest"
@@ -365,6 +369,10 @@ execute_clear_sandbox_pin() {
       print_info "${CR_KIND} '${name}' in '${ns}' pins no shell sandbox image."
       continue
     fi
+    if [[ "$pinned" != */"${SANDBOX_IMAGE_NAME}:${DEV_TAG_PREFIX}"* ]]; then
+      print_info "${CR_KIND} '${name}' in '${ns}' pins '${pinned}', which this script did not write; left in place."
+      continue
+    fi
     print_info "Removing the shell sandbox pin '${pinned}' from ${CR_KIND} '${name}' in '${ns}'..."
     kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type=json \
       -p '[{"op":"remove","path":"'"${SANDBOX_PIN_JSON_PATH}"'"}]' || return 1
@@ -407,6 +415,7 @@ run_step "4. Trigger Redeployment in GKE" verify_redeploy execute_redeploy 0
 echo -e "\n${C_GREEN}${C_BOLD}🚀 Fast iteration update complete for ${SELECTED_AGENT}!${C_RESET}"
 echo -e "  ${C_CYAN}New agent image deployed:${C_RESET} ${IMAGE_URI}"
 echo -e "  ${C_CYAN}New shell sandbox image pinned:${C_RESET} ${SANDBOX_IMAGE_URI}"
+echo -e "  ${C_CYAN}Before handing the install back to a release:${C_RESET} make dev-rebuild-agent ARGS=\"platform --clear-sandbox-pin\""
 echo -e "  ${C_CYAN}New credential proxy image deployed:${C_RESET} ${PROXY_IMAGE_URI}"
 echo -e "  ${C_CYAN}New Hermes bridge image built:${C_RESET} ${BRIDGE_IMAGE_URI}"
 echo ""
