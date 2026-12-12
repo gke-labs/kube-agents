@@ -410,7 +410,9 @@ execute_clear_sandbox_pin() {
 if [ "$CLEAR_SANDBOX_PIN" -eq 1 ]; then
   run_step "1. Connect to Host GKE Cluster" verify_kubeconfig execute_kubeconfig 0
   run_step "2. Clear the Shell Sandbox Pin" verify_clear_sandbox_pin execute_clear_sandbox_pin 0
-  if [ "${SANDBOX_PINS_LEFT:-0}" -gt 0 ]; then
+  if [ "${DRY_RUN:-0}" -eq 1 ]; then
+    echo -e "\n${C_YELLOW}${C_BOLD}Dry run: the shell sandbox pins were not read or changed.${C_RESET}"
+  elif [ "${SANDBOX_PINS_LEFT:-0}" -gt 0 ]; then
     echo -e "\n${C_YELLOW}${C_BOLD}Cleared ${SANDBOX_PINS_CLEARED:-0} shell sandbox pin(s); left ${SANDBOX_PINS_LEFT} that this script did not write (above). Remove those by hand if the install is going back to a release.${C_RESET}"
   else
     echo -e "\n${C_GREEN}${C_BOLD}Cleared ${SANDBOX_PINS_CLEARED:-0} shell sandbox pin(s) for ${SELECTED_AGENT}.${C_RESET}"
