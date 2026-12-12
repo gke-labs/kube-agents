@@ -276,6 +276,13 @@ type LeaseRenewal struct {
 	// still gets a lease-expired terminal, which the fold drops as a write
 	// after the final event.)
 	Final bool `json:"final,omitempty"`
+	// State is the terminal state the worker says it published, on its
+	// final renewal only: the worker's own word, which the dispatcher counts
+	// under a label that says so and nothing else reads (no alert, no gate,
+	// no breaker: docs/designs/profile-pod-telemetry.md, the row "Metrics").
+	// Optional in both directions: a worker that predates it sends none, and
+	// a dispatcher that predates it ignores it, so it is never validated.
+	State TaskState `json:"state,omitempty"`
 }
 
 // Validate reports whether r names a task.
@@ -585,9 +592,10 @@ type DispatchProfile struct {
 	RepositoryReads bool `json:"repositoryReads,omitempty"`
 	// ScriptsOnly, set, makes the profile take script-run tasks alone
 	// (spec.scriptsOnly, #5622): the dispatcher refuses a submission whose
-	// trigger names no script. The gateway refuses the same first, from the
-	// card; this holds one an older gateway sent. An older dispatcher
-	// ignores the field and admits it, as it does today.
+	// trigger names no script and that carries no child script. The
+	// gateway refuses the same first, from the card; this holds one an
+	// older gateway sent. An older dispatcher ignores the field and admits
+	// it, as it does today.
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// JobTemplateRef says which rendering of the profile's own
 	// DispatchJobTemplates in the profile namespace holds its Job template.

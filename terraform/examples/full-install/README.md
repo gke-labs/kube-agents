@@ -91,8 +91,10 @@ install without the interview.
   `model_default_name` overrides the per-provider default model;
   `model_max_tokens` (default `0`, meaning none) sets the output-token budget
   the gateway asks for on a request that names none; `litellm_redaction`
-  (off by default) redacts every request body the gateway forwards to the
-  provider, and `install.sh` sets it from the `LITELLM_REDACTION_*` keys in
+  (on by default) redacts every request body the gateway forwards to the
+  provider (an unset `ip_action` means off, but an install that sets
+  `enabled = true` explicitly keeps IP pseudonymisation unless it sets an
+  action), and `install.sh` sets it from the `LITELLM_REDACTION_*` keys in
   `install.env`; `litellm_budget` (default `{}`, meaning no ceiling) caps what
   the gateway spends per period, and `install.sh` sets it from
   `LITELLM_BUDGET_USD` and `LITELLM_BUDGET_PERIOD` in `install.env`;
@@ -729,7 +731,9 @@ never sees the `helm_release.kube_agents` values, but the composition passes
 (`cert-manager-controller`, `-cainjector`, `-webhook`, `-acmesolver`,
 `-startupapicheck`) are pulled as `<prefix>/<name>:<tag>` — the layout
 `make mirror-images` writes from `images.json`, which carries all five
-entries. Empty leaves them on `quay.io`. `image_pull_secrets` does **not** reach it, so a mirror that needs
+entries. Empty leaves them on `quay.io`, each pulled by the tag and digest `images.json` pins
+(`local.cert_manager_pin_values`) while `cert_manager_version` is the version those pins name;
+at another version, the chart pulls its own tags. `image_pull_secrets` does **not** reach it, so a mirror that needs
 credentials means installing cert-manager yourself (below). Also not covered
 is the chart itself: it is fetched over the network from
 `https://charts.jetstack.io`, which an air-gapped runner cannot

@@ -183,9 +183,28 @@ func TestAStopEndsCanceledWhenTheWorkerEvictsOnTheAbandon(t *testing.T) {
 
 	b.submit("tse", "read", lib.SubmitKindTop, "task-1")
 	waitFor(t, 10*time.Second, "task-1 running", func() bool { return w.startedTask("task-1") })
+	inPayload, err := json.Marshal(lib.StatusUpdate{TaskID: "task-1", ContextID: "ctx-task-1",
+		Status: lib.TaskStatus{State: lib.StateFailed}, Final: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inEnv, err := lib.NewStatusUpdateEnvelope(lib.Party{Session: "gateway"}, "task-1", "ctx-task-1", "corr-task-1", inPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inData, err := json.Marshal(inEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.admin.Publish(lib.TaskInSubject("tse", "task-1"), inData); err != nil {
+		t.Fatal(err)
+	}
 	b.stop("tse", "task-1")
 	waitFor(t, 10*time.Second, "both terminals", func() bool { return len(b.terminalsOf("task-1")) >= 2 })
 	ts := b.terminalsOf("task-1")
+	if len(ts) != 2 {
+		t.Fatalf("%d terminals %+v, want 2 (ignoring .in)", len(ts), ts)
+	}
 	if ts[0].state != lib.StateCanceled || ts[0].class != lib.TaskClassSupervisor {
 		t.Errorf("terminals %+v, want the dispatcher's canceled first, before the worker's eviction", ts)
 	}

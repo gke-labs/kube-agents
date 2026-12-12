@@ -2,8 +2,13 @@
 """Report a newer release of the tool pins of the image Dockerfiles, with a patch file.
 
 The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
-(`deploy/docker/Dockerfile`). Each has three `ARG` lines: a version and the
-sha256 of its download for amd64 and for arm64. For each tool, the report shows:
+(`deploy/docker/Dockerfile`). helm, tofu and gh have three `ARG` lines: a
+version and the sha256 of its download for amd64 and for arm64. gh has a
+fourth: the sha256 of the license text that the image ships, which the build
+reads from the source repository at the tag of the version. yq has two: a
+version and the sum of its Go module (the `h1:` hash of a go.sum line), because
+the image build compiles yq from that module for each arch. For each tool, the
+report shows:
 
 - the pin;
 - the newest patch release on the line of the pin that can move now (`3.22.1`
@@ -25,7 +30,19 @@ Before a pin goes into the patch, the script downloads the release file of each
 arch, computes its sha256, and requires that sum in the checksum file that the
 release publishes. A checksum file has the same origin as its download, so this
 shows a broken download and not a bad release; the cooldown and the person who
-reads the patch are the defence against a bad release.
+reads the patch are the defence against a bad release. The module of yq is
+the same with other names: the script downloads the zip file of the module from
+the Go module proxy, which is the address that the build reads, computes the
+module sum as Go does, and requires that sum in the answer of the Go checksum
+database for the module at that version. The image build does not read that
+database; this read, when a pin moves, is the one comparison with it. The script
+looks for the line of the module in that answer and does not verify the signed
+tree that follows the lines, so the comparison trusts the host and the https
+transport. A license
+text has no published checksum: its sum is the sum of the text at the tag of
+the release, which is the address that the build reads.
+The line changes in the patch only when the text changed, and the person who
+applies the patch reads why.
 
 The release list of a tool is `<tool>.json` in `--releases-dir`: a JSON list
 with `tag_name`, `draft`, `prerelease` and `published_at` for each release, the
@@ -45,10 +62,12 @@ Run: python3 scripts/tool_pin_report.py --releases-dir DIR --patch-output FILE
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import difflib
 import hashlib
 import html
+import io
 import json
 import os
 import re
@@ -56,14 +75,28 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 # How a release file of GitHub is addressed, as the `curl` lines of the Dockerfiles have it.
 GITHUB_DOWNLOAD_URL = "https://github.com/{repo}/releases/download/v{version}/{file}"
+# How the zip file of a Go module at a version is addressed on the Go module proxy, the
+# host that `go mod download` of the Dockerfile reads. `{module}` is escaped before use.
+GO_MODULE_ZIP_URL = "https://proxy.golang.org/{module}/@v/v{version}.zip"
+# How the Go checksum database is asked for the sums of a module at a version. Each line
+# of the answer has the form of a go.sum line; the lines of the signed tree follow them.
+GO_SUM_LOOKUP_URL = "https://sum.golang.org/lookup/{module}@v{version}"
+# One go.sum line: the module, the version, the sum.
+GO_SUM_LINE = "{module} v{version} {sum}"
+# How the license text of a release is addressed, as the `curl` line of the Dockerfile has it.
+GITHUB_LICENSE_URL = "https://raw.githubusercontent.com/{repo}/v{version}/LICENSE"
 # The tools, in the order of the report. `repo` names the release list; `arg` is
-# the prefix of the three ARG names; `file` and `url` are the download of the
-# `curl` line of the Dockerfile; `checksums` is the checksum file that the
-# release publishes, at the same `url` form.
+# the prefix of the ARG names; `file` and `url` are the download of the `curl`
+# line of the Dockerfile; `checksums` is the checksum file that the release
+# publishes, at the same `url` form. A tool that the image build compiles has
+# `module` in place of those three: the path of its Go module. `license`,
+# where a tool has it, is the ARG name of the sha256 of its license text and the
+# address of that text.
 TOOLS = (
     {
         "name": "helm",
@@ -79,10 +112,7 @@ TOOLS = (
         "dockerfile": "deploy/sandbox/Dockerfile",
         "arg": "YQ",
         "repo": "mikefarah/yq",
-        "file": "yq_linux_{arch}",
-        "url": GITHUB_DOWNLOAD_URL,
-        # One line for each file, with one column for each kind of hash.
-        "checksums": "checksums",
+        "module": "github.com/mikefarah/yq/v4",
     },
     {
         "name": "tofu",
@@ -101,15 +131,22 @@ TOOLS = (
         "file": "gh_{version}_linux_{arch}.deb",
         "url": GITHUB_DOWNLOAD_URL,
         "checksums": "gh_{version}_checksums.txt",
+        "license": {"arg": "GH_LICENSE_SHA256", "url": GITHUB_LICENSE_URL},
     },
 )
+# The key of a tool that holds the pin of its license text.
+LICENSE_KEY = "license"
 # The file of `--releases-dir` that holds the release list of a tool.
 RELEASES_FILE = "{tool}.json"
-# The arches that each tool has a sha256 pin for.
+# The arches that a tool with a download for each arch has a sha256 pin for.
 ARCHES = ("amd64", "arm64")
-# The three ARG names of a tool, from its prefix.
+# The key of a tool that holds the path of its Go module, and the key of the
+# one sum of such a tool where the other tools have one for each arch.
+MODULE_KEY = "module"
+# The ARG names of a tool, from its prefix.
 VERSION_ARG = "{arg}_VERSION"
 SHA256_ARG = "{arg}_SHA256_{arch}"
+MODULE_SUM_ARG = "{arg}_MODULE_SUM"
 # One ARG line with a value. `{name}` is escaped before use.
 ARG_LINE = r"^ARG {name}=(.*)$"
 # The days that a release must be old before the report moves a pin to it: the
@@ -126,6 +163,17 @@ VERSION_RE = re.compile(rf"{NUMBER}(?:\.{NUMBER})+")
 TAG_RE = re.compile(rf"v(?P<version>{VERSION_RE.pattern})")
 # A sha256 as the Dockerfiles hold it.
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# The sum of a Go module as a go.sum line and the Dockerfile hold it: the prefix
+# of the hash and a sha256 in base64.
+MODULE_SUM_PREFIX = "h1:"
+MODULE_SUM_RE = re.compile(r"h1:[A-Za-z0-9+/]{43}=")
+# One line of the text that a module sum is the sha256 of: the sha256 of a file and its name.
+MODULE_SUM_FILE_LINE = "{sha256}  {name}\n"
+# The size limit of the files of a module zip, unpacked: the limit of Go itself.
+MAX_MODULE_BYTES = 500 * 1024 * 1024
+# An upper-case letter of a module path, which the proxy has as `!` and the lower-case letter.
+MODULE_UPPER_RE = re.compile(r"[A-Z]")
+MODULE_ESCAPE = "!"
 # The form of `published_at` in the release list (UTC).
 PUBLISHED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # The form of the day on which a release leaves the cooldown (UTC).
@@ -161,10 +209,22 @@ class PinFault(ValueError):
     """A Dockerfile does not hold the ARG lines of a tool as the script reads them."""
 
 
+def sum_keys(tool):
+    """The keys of the sums of a tool: each arch, or MODULE_KEY alone for a tool with a Go module."""
+    return (MODULE_KEY,) if MODULE_KEY in tool else ARCHES
+
+
 def arg_names(tool):
-    """The ARG names of a tool: (the version, the sha256 of each arch in the order of ARCHES)."""
+    """The ARG names of a tool: (the version, the sum of each key of `sum_keys` in that order)."""
     version = VERSION_ARG.format(arg=tool["arg"])
+    if MODULE_KEY in tool:
+        return version, [MODULE_SUM_ARG.format(arg=tool["arg"])]
     return version, [SHA256_ARG.format(arg=tool["arg"], arch=arch.upper()) for arch in ARCHES]
+
+
+def license_arg(tool):
+    """The ARG name of the sha256 of the license text of a tool; None for a tool with none."""
+    return tool[LICENSE_KEY]["arg"] if LICENSE_KEY in tool else None
 
 
 def _arg_line_re(name):
@@ -173,12 +233,12 @@ def _arg_line_re(name):
 
 def load_pins(texts):
     """The version pin of each tool, by name. `texts` holds the text of each Dockerfile by
-    path. Each of the three ARG lines of a tool must be in its Dockerfile one time."""
+    path. Each ARG line of a tool must be in its Dockerfile one time."""
     pins = {}
     for tool in TOOLS:
         version_arg, sha256_args = arg_names(tool)
         values = {}
-        for name in (version_arg, *sha256_args):
+        for name in filter(None, (version_arg, *sha256_args, license_arg(tool))):
             found = _arg_line_re(name).findall(texts[tool["dockerfile"]])
             if len(found) != 1:
                 raise PinFault(f"{tool['dockerfile']} has {len(found)} lines `ARG {name}=<value>`; the report needs one")
@@ -277,7 +337,7 @@ def fetch_https(url, opener=None):
 
 def published_sums(text, file_name):
     """The sums of `file_name` in a checksum file: the other fields of the line that names it.
-    That is one sha256 (helm, tofu, gh) or one sum for each kind of hash (yq)."""
+    That is one sha256 (helm, tofu, gh) or one sum for each kind of hash (a file with more columns)."""
     for line in text.splitlines():
         fields = line.split()
         if file_name in fields:
@@ -285,11 +345,42 @@ def published_sums(text, file_name):
     return []
 
 
+def module_sum(archive):
+    """The sum of a Go module from the bytes of its zip file, as Go computes it (`h1:`): the
+    sha256, in base64, of one line for each file in the order of the names, with the sha256
+    of the file and its name. A zip that cannot be read or is too large raises."""
+    with zipfile.ZipFile(io.BytesIO(archive)) as module:
+        entries = sorted(module.infolist(), key=lambda entry: entry.filename.encode("utf-8"))
+        if sum(entry.file_size for entry in entries) > MAX_MODULE_BYTES:
+            raise ValueError(f"the files of the module are larger than {MAX_MODULE_BYTES} bytes")
+        lines = []
+        for entry in entries:
+            if "\n" in entry.filename:
+                raise ValueError("a file name of the module has a line end")
+            lines.append(MODULE_SUM_FILE_LINE.format(sha256=hashlib.sha256(module.read(entry)).hexdigest(), name=entry.filename))
+    digest = hashlib.sha256("".join(lines).encode("utf-8")).digest()
+    return MODULE_SUM_PREFIX + base64.standard_b64encode(digest).decode("ascii")
+
+
+def _escaped_module(module):
+    return MODULE_UPPER_RE.sub(lambda letter: MODULE_ESCAPE + letter[0].lower(), module)
+
+
 def verified_sums(tool, version, fetch):
     """The sha256 of the download of each arch, computed here from the download and found in
-    the checksum file of the release. A download that fails or a sum that is not there raises."""
+    the checksum file of the release. A download that fails or a sum that is not there raises.
+    For a tool with a Go module it is the one sum of that module, by MODULE_KEY: computed
+    here from the zip file of the module proxy and found in the answer of the checksum database.
+    The signed tree of that answer is not verified: the host and the transport are trusted."""
+    if MODULE_KEY in tool:
+        module = tool[MODULE_KEY]
+        computed = module_sum(fetch(GO_MODULE_ZIP_URL.format(module=_escaped_module(module), version=version)))
+        known = fetch(GO_SUM_LOOKUP_URL.format(module=_escaped_module(module), version=version)).decode("utf-8")
+        if GO_SUM_LINE.format(module=module, version=version, sum=computed) not in known.splitlines():
+            raise ValueError(f"the sum of {module} v{version} ({computed}) is not in the answer of the Go checksum database")
+        return {MODULE_KEY: computed}
     sums = {}
-    # The text of each checksum file by its address: yq, tofu and gh publish one file for the
+    # The text of each checksum file by its address: tofu and gh publish one file for the
     # two arches, and it is fetched one time.
     published = {}
     for arch in ARCHES:
@@ -305,17 +396,32 @@ def verified_sums(tool, version, fetch):
     return sums
 
 
-def pin_values(tool, version, sums):
+def license_sum(tool, version, fetch):
+    """The sha256 of the license text of a tool at the tag of `version`, computed here from
+    the download; None for a tool with no such pin. A download that fails raises."""
+    if LICENSE_KEY not in tool:
+        return None
+    return hashlib.sha256(fetch(tool[LICENSE_KEY]["url"].format(repo=tool["repo"], version=version))).hexdigest()
+
+
+def pin_values(tool, version, sums, license_sha256=None):
     """The new value of each ARG line of a tool, by ARG name. A value of another form raises:
     no text of a release list or of a download goes into a file before this check."""
     version_arg, sha256_args = arg_names(tool)
     if not VERSION_RE.fullmatch(version):
         raise ValueError(f"{version!r} is no version")
     values = {version_arg: version}
-    for name, arch in zip(sha256_args, ARCHES):
-        if not SHA256_RE.fullmatch(sums[arch]):
-            raise ValueError(f"{sums[arch]!r} is no sha256")
-        values[name] = sums[arch]
+    named = dict(zip(sha256_args, (sums[key] for key in sum_keys(tool))))
+    if license_arg(tool):
+        named[license_arg(tool)] = license_sha256
+    module_sum_arg = MODULE_SUM_ARG.format(arg=tool["arg"])
+    for name, value in named.items():
+        if name == module_sum_arg:
+            if not isinstance(value, str) or not MODULE_SUM_RE.fullmatch(value):
+                raise ValueError(f"{value!r} is no module sum")
+        elif not isinstance(value, str) or not SHA256_RE.fullmatch(value):
+            raise ValueError(f"{value!r} is no sha256")
+        values[name] = value
     return values
 
 
@@ -341,7 +447,7 @@ def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
         return row
     if version:
         try:
-            row["move"] = {"version": version, "values": pin_values(tool, version, verified_sums(tool, version, fetch))}
+            row["move"] = {"version": version, "values": pin_values(tool, version, verified_sums(tool, version, fetch), license_sum(tool, version, fetch))}
         except Exception as err:
             row["not_checked"].append(f"{version}: {type(err).__name__}: {err}")
     return row
@@ -349,7 +455,7 @@ def assess(tool, pin, releases_dir, now, skip_cooldown, fetch):
 
 def patch_text(texts, rows):
     """One unified diff over each Dockerfile with a pin that moves, for `git apply` from the
-    repository root; "" when no pin moves. Only the three ARG lines of such a tool change."""
+    repository root; "" when no pin moves. Only the ARG lines of such a tool change."""
     parts = []
     for path, old in texts.items():
         new = old
@@ -410,7 +516,9 @@ def render(rows, skip_cooldown, patch_name):
         "",
         "This report changes no pin. A pin moves only to a patch release on its own line; a newer line "
         f"is for a person. {cooldown} Each sha256 in the patch is computed from the download and is in "
-        "the checksum file of the release. The steps are in `docs/pull-request-workflow.md` (Tool pins).",
+        "the checksum file of the release; the sum of a Go module (yq) is computed from the zip file of "
+        "the Go module proxy and is in the answer of the Go checksum database. The steps are in "
+        "`docs/pull-request-workflow.md` (Tool pins).",
         "",
         "| Tool | Pin | Moves to | In the cooldown | Newer line | Not checked |",
         "| --- | --- | --- | --- | --- | --- |",

@@ -43,6 +43,12 @@ import (
 const (
 	// a2aCuratorEnvVar enables the curator pod under mode next when set to "true".
 	a2aCuratorEnvVar = "A2A_CURATOR"
+	// a2aCuratorAgentEnvVar is set to a2aCuratorAgentEnvValue on the agent container only when the
+	// curator is rendered, the same condition under which the agent's bus identity holds the curator
+	// subjects (a2aAgentIdentity). The scan gate's curator calls key on it, so without the curator
+	// they make no bus call the authmap would refuse (#9190).
+	a2aCuratorAgentEnvVar   = "A2A_CURATOR_ENABLED"
+	a2aCuratorAgentEnvValue = "true"
 
 	a2aCuratorComponent       = "curator"
 	a2aCuratorContainer       = "curator"
@@ -64,8 +70,11 @@ const (
 
 	a2aCuratorHindsightPort = 8888
 
-	a2aCuratorEnvGoMemLimit     = "GOMEMLIMIT"
-	a2aCuratorGoMemLimitPercent = 85
+	a2aCuratorEnvGoMemLimit = "GOMEMLIMIT"
+	// a2aCuratorProjectQueryEnvVar, "true", lets the curator answer the
+	// project memory query (a2a/memory projectQueryEnabled).
+	a2aCuratorProjectQueryEnvVar = "CURATOR_PROJECT_QUERY"
+	a2aCuratorGoMemLimitPercent  = 85
 
 	a2aCuratorReadinessPeriod  = 5
 	a2aCuratorReadinessFailure = 3
@@ -146,6 +155,15 @@ func a2aCuratorBrokerPeers(agent *agentv1alpha1.PlatformAgent) []networkingv1.Ne
 	return []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{
 		MatchLabels: a2aCuratorPodSelector(agent),
 	}}}
+}
+
+// a2aCuratorAgentEnv returns the agent container's curator signal when A2A_CURATOR is enabled, and
+// nothing otherwise.
+func a2aCuratorAgentEnv() []corev1.EnvVar {
+	if !a2aCuratorEnabled() {
+		return nil
+	}
+	return []corev1.EnvVar{{Name: a2aCuratorAgentEnvVar, Value: a2aCuratorAgentEnvValue}}
 }
 
 // a2aCuratorBrokerEnv returns the credential-proxy environment variables conferring the curator role when A2A_CURATOR is enabled.
@@ -249,6 +267,10 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 							{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)},
 							{Name: "LITELLM_BASE_URL", Value: fmt.Sprintf("http://inference-gateway.%s.svc.cluster.local/v1", agent.Namespace)},
 							{Name: a2aCuratorEnvGoMemLimit, Value: a2aCuratorGoMemLimit()},
+							// Rendered with the project query's export and the
+							// curator's publish on its reply subjects, so the
+							// curator subscribes only where it can answer.
+							{Name: a2aCuratorProjectQueryEnvVar, Value: "true"},
 						},
 						Ports: []corev1.ContainerPort{{Name: a2aCuratorPortName, ContainerPort: a2aCuratorStatusPort}},
 						VolumeMounts: []corev1.VolumeMount{
@@ -415,7 +437,8 @@ func (r *PlatformAgentReconciler) a2aCuratorObjects(agent *agentv1alpha1.Platfor
 const (
 	// a2aCuratorGitopsStateVolumeName mounts the project_repos list of the
 	// agent's gitops-state ConfigMap, where the curator learns which
-	// repositories it must never index (curator.go repoIsConfiguredProject).
+	// repositories it indexes into the project bank alone, never the shared
+	// one (curator.go configuredProjectEntry).
 	a2aCuratorGitopsStateVolumeName = "gitops-state"
 	// a2aCuratorGitopsStateMountPath is the curator's defaultPodStateDir.
 	a2aCuratorGitopsStateMountPath = "/etc/gitops"

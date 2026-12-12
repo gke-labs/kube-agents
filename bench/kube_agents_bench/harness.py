@@ -84,6 +84,19 @@ Environment:
         how many messages the thread received, and its word counts
         (:mod:`kube_agents_bench.chat_shape`). Reported, never scored. Unset,
         or a run that delivered nothing, and nothing is written.
+    KUBE_AGENTS_WORKER_MEMORY_FILE: When set, each call a kanban worker made
+        to ``session_search``, a memory tool or the decision-memory script,
+        with its profile, card, arguments and the length of what it returned,
+        is written there (best effort; the presubmit sets it per repetition),
+        with ``complete`` False and the capture's gaps when the worker capture
+        was partial (:mod:`kube_agents_bench.worker_memory`, #1730). Recorded,
+        never scored.
+    KUBE_AGENTS_PRIOR_PRS_FILE: When set, the run's reads of pull requests
+        (``gh pr list``, ``gh api .../pulls``, ``vcs.py proposal list`` and
+        kin), each with the repository it named and whether that is the
+        case's GitOps repository, are written there (best effort; the
+        presubmit sets it per repetition), an empty list when it made none
+        (:mod:`kube_agents_bench.prior_prs`, #1730). Recorded, never scored.
     PLATFORM_AGENT_TOKEN: Bearer token for the endpoint.
 
     AGENT_TRANSPORT: ``api`` (default; everything above), ``slack`` (advisory, for
@@ -204,7 +217,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, prior_prs, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -718,6 +731,18 @@ _SHAPE_FILE_ENV = "KUBE_AGENTS_SHAPE_FILE"
 # told apart from the first by its run id. hack/ci-eval-pr.sh sets it per
 # repetition and copies it beside results.json; unset, nothing is written.
 _EVAL_RUN_FILE_ENV = "KUBE_AGENTS_EVAL_RUN_FILE"
+# Where the workers' session-search and memory calls go (worker_memory.record),
+# so a run whose workers read what earlier runs left is visible (#1730).
+# Recorded, never scored. hack/ci-eval-pr.sh sets it per repetition and copies
+# it beside results.json; unset, nothing is written.
+_WORKER_MEMORY_FILE_ENV = "KUBE_AGENTS_WORKER_MEMORY_FILE"
+
+# Where the run's reads of pull requests go, with the repository each named
+# (prior_prs.record), so a run that looked up an earlier run's pull request in
+# the shared GitOps repository is visible (#1730). Recorded, never scored.
+# hack/ci-eval-pr.sh sets it per repetition and copies it beside results.json;
+# unset, nothing is written.
+_PRIOR_PRS_FILE_ENV = "KUBE_AGENTS_PRIOR_PRS_FILE"
 _EVAL_RUN_KEY = "eval_run"
 _EVAL_RUN_ID_KEY = "run_id"
 _EVAL_RUN_CASE_KEY = "case_id"
@@ -2769,6 +2794,40 @@ def _fanned_out_closure(
     return out[len(set(awaited)):]
 
 
+def _purge_with_fan_out(
+    task_ids: list[str], timeout: float, floor: int | None, *, read_fan_out: bool = True
+) -> None:
+    """:func:`_purge_card_state` on ``task_ids`` and every card their workers fanned out.
+
+    A Cluster Agent profile outlives the run, and its digest would carry the
+    children's summaries into the next run (#1730). The fan-out comes from a
+    worker capture read here; a child still running is archived first, since a
+    card that had ended can have a child that has not, and the purge keeps a
+    running card. A capture that fails leaves the walk empty: the roots-only
+    purge. ``read_fan_out=False`` skips the read on a path that fires because
+    the board could not be read, where it would most likely fail too and only
+    add an exec's timeout before the purge.
+    """
+    if not task_ids:
+        return
+    task_ids = list(task_ids)
+    captured = None
+    if read_fan_out:
+        try:
+            captured = worker_trajectory.capture(_agent_shell, task_ids, timeout)
+        except Exception as exc:  # noqa: BLE001 - the purge of the roots must still run
+            _log.warning("fan-out of cards %s could not be read for the purge: %r", ", ".join(task_ids), exc)
+    children = _fanned_out_closure(task_ids, captured)
+    statuses = {
+        str(c.get("task") or ""): str(c.get("status"))
+        for c in ((captured.summary.get("cards") if captured else None) or [])
+        if isinstance(c, dict)
+    }
+    if running := [t for t in children if statuses.get(t) not in _TERMINAL_STATUSES]:
+        _archive_stalled_cards(running, timeout, floor=floor)
+    _purge_card_state(task_ids, timeout, children, floor)
+
+
 def _worker_token_buckets(
     by_agent: dict[str, dict[str, int]], unbilled: list[dict[str, str]]
 ) -> dict[str, Any] | None:
@@ -3226,6 +3285,26 @@ def _write_chat_shape(result: AgentResult) -> None:
     )
     if shape is not None:
         _write_sidecar(_SHAPE_FILE_ENV, shape, "reply shape")
+
+
+def _write_worker_memory(result: AgentResult) -> None:
+    """Write the workers' session-search and memory calls to
+    ``KUBE_AGENTS_WORKER_MEMORY_FILE`` (:mod:`kube_agents_bench.worker_memory`),
+    with an empty ``calls`` when they made none, so a missing file means the
+    run was not recorded."""
+    if not os.environ.get(_WORKER_MEMORY_FILE_ENV):
+        return
+    _write_sidecar(_WORKER_MEMORY_FILE_ENV, worker_memory.record(result.trajectory), "worker memory calls")
+
+
+def _write_prior_prs(result: AgentResult) -> None:
+    """Write the run's reads of pull requests to ``KUBE_AGENTS_PRIOR_PRS_FILE``
+    (:mod:`kube_agents_bench.prior_prs`), an empty list when it made none, so a
+    missing file means the run was not recorded."""
+    if not os.environ.get(_PRIOR_PRS_FILE_ENV):
+        return
+    payload = prior_prs.record(result.trajectory, result.metadata.get("worker_commands"))
+    _write_sidecar(_PRIOR_PRS_FILE_ENV, payload, "pull request lookups")
 
 
 def _eval_run_identity(run_id: str) -> dict[str, str]:
@@ -4759,6 +4838,16 @@ class KubeAgentsHarness(AgentHarness):
             _log.warning("the run's model time was not written: %r", exc)
             _put_model_time({})
         _write_chat_shape(result)
+        # Guarded like the model time: the record is never graded, and one
+        # that raises costs the run its record and nothing else.
+        try:
+            _write_worker_memory(result)
+        except Exception as exc:  # noqa: BLE001 - logged, never raised past here
+            _log.warning("the run's worker memory calls were not written: %r", exc)
+        try:
+            _write_prior_prs(result)
+        except Exception as exc:  # noqa: BLE001 - logged, never raised past here
+            _log.warning("the run's pull request lookups were not written: %r", exc)
         return result
 
     def _execute(
@@ -4913,18 +5002,9 @@ class KubeAgentsHarness(AgentHarness):
         if live:
             # Their fan-out too, before anything is read for the purge.
             _archive_stalled_cards(live, _EXEC_TIMEOUT, floor=self._pod_floor)
-        captured = worker_trajectory.capture(_agent_shell, cards, _EXEC_TIMEOUT)
-        children = _fanned_out_closure(cards, captured)
         # A child of a card that had ended can still be running: the archive
-        # above followed only the live cards' fan-out.
-        statuses = {
-            str(c.get("task") or ""): str(c.get("status"))
-            for c in ((captured.summary.get("cards") if captured else None) or [])
-            if isinstance(c, dict)
-        }
-        if running := [t for t in children if statuses.get(t) not in _TERMINAL_STATUSES]:
-            _archive_stalled_cards(running, _EXEC_TIMEOUT, floor=self._pod_floor)
-        _purge_card_state(cards, _EXEC_TIMEOUT, children, self._pod_floor)
+        # above followed only the live cards' fan-out, and the helper archives it.
+        _purge_with_fan_out(cards, _EXEC_TIMEOUT, self._pod_floor)
 
     def _execute_session_cap(self, prompt: str) -> AgentResult:
         """A session-cap ask (:mod:`session_cap`, #6882): fill the install's
@@ -5630,7 +5710,7 @@ class KubeAgentsHarness(AgentHarness):
                     live = [t for t in got.card_ids if str(got.cards.get(t, {}).get("status")) not in _TERMINAL_STATUSES]
                     if live:
                         _archive_stalled_cards(live, _EXEC_TIMEOUT, floor=self._pod_floor)
-                    _purge_card_state(list(got.card_ids), _EXEC_TIMEOUT, floor=self._pod_floor)
+                    _purge_with_fan_out(list(got.card_ids), _EXEC_TIMEOUT, self._pod_floor)
             return _infra_failure(detail)
 
         # The pod's clock at the run's start, when known: the board's
@@ -7120,7 +7200,7 @@ class KubeAgentsHarness(AgentHarness):
             _archive_stalled_cards(still, _EXEC_TIMEOUT, floor=self._pod_floor)
         # As every other path that learns card ids ends: the pod outlives the
         # run, and a worker log left on it is there for the next run to find.
-        _purge_card_state(known, _EXEC_TIMEOUT, floor=self._pod_floor)
+        _purge_with_fan_out(known, _EXEC_TIMEOUT, self._pod_floor)
 
         if unreachable is not None:
             # The door, not the agent: infrastructure, never graded.
@@ -7301,8 +7381,13 @@ class KubeAgentsHarness(AgentHarness):
         predating: set[str] = set()
 
         def _exhausted(still: list[str]) -> _DelegationTransportExhausted:
-            _purge_card_state(
-                awaited or (read.card_ids if read is not None else []), _EXEC_TIMEOUT, floor=self._pod_floor
+            # The board just failed three reads running: a capture would most
+            # likely fail too, so the purge goes without the fan-out read.
+            _purge_with_fan_out(
+                awaited or (list(read.card_ids) if read is not None else []),
+                _EXEC_TIMEOUT,
+                self._pod_floor,
+                read_fan_out=False,
             )
             return _DelegationTransportExhausted(
                 f"the kanban board could not be read {_MAX_TRANSPORT_FAILURES} times running; "
@@ -7597,7 +7682,12 @@ class KubeAgentsHarness(AgentHarness):
                 status_turn, turn_session = turn(poll, min(timeout, remaining))
             except _TransportError as exc:
                 if exc.failure_reason in _INFRA_FAILURE_REASONS and opening_turn:
-                    _purge_card_state(awaited, _EXEC_TIMEOUT, floor=self._pod_floor)
+                    # A root still running is kept by the purge, and could file a
+                    # child no purge would know about: archive it first, as the
+                    # other paths that give up on a run do.
+                    if outstanding:
+                        _archive_stalled_cards(list(outstanding), _EXEC_TIMEOUT, floor=self._pod_floor)
+                    _purge_with_fan_out(awaited, _EXEC_TIMEOUT, self._pod_floor)
                     raise _DelegationTransportExhausted(
                         f"status turn hit infrastructure failure ({exc.failure_reason}): {exc}"
                     ) from exc
@@ -7641,7 +7731,12 @@ class KubeAgentsHarness(AgentHarness):
                     # settled into a record that is about to be replaced, but
                     # a rerun must not find this attempt's leavings), then the
                     # run becomes infrastructure, mirroring the opening turn.
-                    _purge_card_state(awaited, _EXEC_TIMEOUT, floor=self._pod_floor)
+                    # A root still running is kept by the purge, and could file a
+                    # child no purge would know about: archive it first, as the
+                    # other paths that give up on a run do.
+                    if outstanding:
+                        _archive_stalled_cards(list(outstanding), _EXEC_TIMEOUT, floor=self._pod_floor)
+                    _purge_with_fan_out(awaited, _EXEC_TIMEOUT, self._pod_floor)
                     raise _DelegationTransportExhausted(
                         f"status turns failed in transport {transport_failures} times "
                         "running; still waiting on: " + ", ".join(outstanding) + "; "

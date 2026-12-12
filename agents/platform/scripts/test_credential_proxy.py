@@ -9,6 +9,7 @@ import math
 import os
 import queue
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -30,6 +31,7 @@ from unittest import mock
 import yaml
 
 import credential_proxy
+import forge_budget
 import credential_proxy_client
 
 
@@ -4886,7 +4888,12 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
                     self.assertEqual(frozenset({"github.com/acme/infra"}), sweep._managed())
                 with mock.patch.object(credential_proxy, "sweep_transport_for", return_value="transport") as built:
                     self.assertEqual("transport", sweep._transport_for("forge", "acme/infra"))
-                built.assert_called_once_with(CredentialProxyHandler.executor, "forge", "acme/infra")
+                # Counted by the broker's one forge-call budget, the request path's too.
+                self.assertIsInstance(CredentialProxyHandler.vcs.forge_budget, forge_budget.ForgeBudget)
+                self.assertIs(CredentialProxyHandler.metrics.forge_budget, CredentialProxyHandler.vcs.forge_budget)
+                built.assert_called_once_with(
+                    CredentialProxyHandler.executor, "forge", "acme/infra", budget=CredentialProxyHandler.vcs.forge_budget
+                )
 
         proxy = mock.MagicMock()
         with mock.patch.object(credential_proxy, "resolve_role", return_value="api-proxy"), \
@@ -5756,6 +5763,19 @@ class ForgeCliPathTest(unittest.TestCase):
         self.assertEqual(str(self.executor.vcs_root), seen["cwd"])
         self.assertEqual(self.executor.vcs_root, seen["containment_root"])
         self.assertFalse(Path(seen["cwd"], ".git").exists())
+
+    def test_a_body_at_the_output_cap_still_fits_behind_a_printed_head(self):
+        # `gh api --include` prints a status line and headers before the body.
+        cap = self.executor.max_output_bytes
+        allowance = credential_proxy.FORGE_CLI_HEAD_ALLOWANCE_BYTES
+        script = Path(self.temp_dir.name) / "fake-forge-cli"
+        script.write_text('#!/bin/sh\nhead -c "$1" /dev/zero | tr "\\0" a\n', encoding="utf-8")
+        script.chmod(0o755)
+        self.executor.executables["fake-forge-cli"] = str(script)
+        whole = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance)])
+        self.assertEqual(cap + allowance, len(whole.stdout))
+        cut = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance + 1000)])
+        self.assertEqual(cap + allowance, len(cut.stdout))
 
     def test_the_request_body_travels_on_stdin_and_not_in_argv(self):
         # What a caller wrote must not be visible in `ps`, nor reappear in a
@@ -9836,17 +9856,20 @@ class _CredentialedUnixServer(unittest.TestCase):
         return None
 
     def _join_handlers(self):
-        """Wait for the server's handler threads; fail naming any still running.
+        """Wait for the server's handler and refusal threads; fail naming any still running.
 
         server_close does not join daemon handlers, and one stalled past the
         test would write its "thread cap released" line during a later test,
-        under the interval that test patched and into its capture. Runs after
-        the connections are closed and the accept loop has stopped. A running
-        handler's Thread still holds its target; Thread.run drops it on return.
+        under the interval that test patched and into its capture; a parked
+        refusal drain left running competes with the next test's threads. Runs
+        after the connections are closed and the accept loop has stopped. A
+        running thread's Thread still holds its target; Thread.run drops it on
+        return.
         """
+        targets = (self.server.process_request_thread, self.server._deliver_refusal)
         handlers = [
             thread for thread in threading.enumerate()
-            if getattr(thread, "_target", None) == self.server.process_request_thread
+            if getattr(thread, "_target", None) in targets
         ]
         deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
         for thread in handlers:
@@ -9971,13 +9994,16 @@ class KeepAliveTest(_CredentialedUnixServer):
         # http.client sends headers and body in two writes; when the handler
         # refuses before reading the body, closing with the delayed body still
         # in the receive buffer triggers a TCP reset unless the handler drains
-        # the framed body first.
+        # the framed body before flushing the response (_end_headers or
+        # send_error).
         body = b'{"argv":["kubectl","get","pods"]}'
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token"),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER),
             "404 unknown route": ("POST", "/v1/findings", self.SHELL),
-            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL),
+            "501 unsupported PUT": ("PUT", "/v1/exec", self.SHELL),
+            "501 unsupported DELETE": ("DELETE", "/v1/exec", self.SHELL),
+            "501 unsupported PATCH": ("PATCH", "/v1/exec", self.SHELL),
         }
         for label, (method, path, token) in cases.items():
             with self.subTest(label):
@@ -9986,7 +10012,8 @@ class KeepAliveTest(_CredentialedUnixServer):
                 if token:
                     head.append(f"Authorization: Bearer {token}")
                 sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
-                time.sleep(_DRIP_INTERVAL_SECONDS)
+                readable, _, _ = select.select([sock], [], [], _DRIP_INTERVAL_SECONDS)
+                self.assertEqual([], readable, f"{label}: response flushed before request body was drained")
                 sock.sendall(body)
                 status, headers, _ = self.response(sock)
                 self.assertEqual(int(label.split()[0]), status)
@@ -9996,14 +10023,18 @@ class KeepAliveTest(_CredentialedUnixServer):
     def test_an_unauthenticated_body_over_max_request_bytes_is_not_drained_under_route_caps(self):
         # Before authentication, _unread_body_drain_limit caps the drain at
         # max_request_bytes even on routes with higher authenticated body caps
-        # (such as /v1/vcs/*, /v1/chat/slack/*, or audit-report PUT), so an
-        # unauthenticated caller cannot make a handler thread read up to the
-        # route cap before receiving 401.
+        # (such as /v1/vcs/*, /v1/chat/slack/*, or audit-report PUT) and on
+        # pre-auth send_error(501) paths, so an unauthenticated caller cannot
+        # make a handler thread read past max_request_bytes before receiving 401
+        # or 501.
         over_cap = self.MAX_REQUEST_BYTES + 1
-        for method, path in (
-            ("POST", "/v1/vcs/push"),
-            ("POST", "/v1/chat/slack/events/ack"),
-            ("PUT", "/v1/audit-reports/streams/s/runs/r"),
+        for method, path, expected_status in (
+            ("POST", "/v1/vcs/push", 401),
+            ("POST", "/v1/chat/slack/events/ack", 401),
+            ("PUT", "/v1/audit-reports/streams/s/runs/r", 401),
+            ("PUT", "/v1/exec", 501),
+            ("DELETE", "/v1/exec", 501),
+            ("PATCH", "/v1/exec", 501),
         ):
             with self.subTest(method=method, path=path):
                 sock = self.connect()
@@ -10014,16 +10045,16 @@ class KeepAliveTest(_CredentialedUnixServer):
                     "Authorization: Bearer not-a-token",
                 ]
                 # Send only the headers: if the server tried to drain over_cap
-                # bytes under the route cap, it would block waiting for the
+                # bytes under a higher cap, it would block waiting for the
                 # missing body past _CLOSE_WAIT_SECONDS instead of answering
-                # 401 immediately. Exercise a kept-open connection after an
+                # immediately. Exercise a kept-open connection after an
                 # authenticated request so self.principal from the first request
                 # cannot leak into the second request's drain limit.
                 self.send(sock, "GET", "/v1/findings", self.SHELL)
                 self.assertEqual(404, self.response(sock)[0])
                 sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
                 status, headers, _ = self.response(sock)
-                self.assertEqual(401, status)
+                self.assertEqual(expected_status, status)
                 self.assertEqual("close", headers.get("connection", "").lower(), headers)
                 self.assertTrue(self.closed_by_server(sock))
         for method, path, principal, expected in (
@@ -10431,6 +10462,17 @@ class ThreadCapTest(_CredentialedUnixServer):
         self.assertTrue(slots.acquire(timeout=_CLOSE_WAIT_SECONDS), f"no slot was given back within {_CLOSE_WAIT_SECONDS}s")
         slots.release()
 
+    def _wait_for_cap_held(self):
+        """Wait until _SMALL_THREAD_CAP handler threads are running; fail at _CLOSE_WAIT_SECONDS."""
+        _wait_until(
+            self,
+            lambda: sum(
+                1 for thread in threading.enumerate()
+                if getattr(thread, "_target", None) == self.server.process_request_thread
+            ) == _SMALL_THREAD_CAP,
+            lambda: f"{_SMALL_THREAD_CAP} handler threads were not running within {_CLOSE_WAIT_SECONDS}s",
+        )
+
     def test_the_connection_past_the_cap_reads_503_and_eof_while_health_answers(self):
         self._burst_is_one_line_and_a_quiet_interval_ends_the_episode()
 
@@ -10466,7 +10508,7 @@ class ThreadCapTest(_CredentialedUnixServer):
         # Four handlers blocked: each holds its thread waiting for a request
         # line that never comes.
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         # A burst inside one interval is one line; then, with the interval
         # shortened, a holder closing after a quiet interval ends the episode.
         with mock.patch.object(credential_proxy, "THREAD_CAP_LOG_INTERVAL_SECONDS", _CLOSE_WAIT_SECONDS):
@@ -10511,7 +10553,7 @@ class ThreadCapTest(_CredentialedUnixServer):
 
     def test_a_refused_peer_that_holds_its_connection_does_not_hold_the_accept_loop(self):
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         with mock.patch.object(credential_proxy, "THREAD_CAP_REFUSAL_SECONDS", _LONG_REFUSAL_DRAIN_SECONDS):
             # Refused peers that read their answer and neither close nor send:
             # each drain is parked for longer than any read below may wait.
@@ -10531,7 +10573,7 @@ class ThreadCapTest(_CredentialedUnixServer):
             served.close()
             self._wait_for_a_free_slot(self.server._cap_slots)
             holders[0] = self.connect()  # the slot is held again
-            time.sleep(_RESET_SETTLE_SECONDS)
+            self._wait_for_cap_held()
             # Past THREAD_CAP_REFUSAL_THREADS parked drains, a refused
             # connection is closed at once and unanswered rather than queued
             # behind a peer that will not close; reading it is EOF or a reset.
@@ -10651,7 +10693,7 @@ class ThreadCapTest(_CredentialedUnixServer):
         # Every slot is still there: a full cap of holders is admitted, and
         # the last of them is served rather than refused.
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         self.send(holders[-1], "GET", "/healthz")
         self.assertEqual(200, self.response(holders[-1])[0])
         self.assertEqual(503, self._refused()[0])
@@ -12840,6 +12882,26 @@ class SweepTransportTest(unittest.TestCase):
         self.assertEqual("Bearer ghs_sweep_2", search.get_header("Authorization"))
         self.assertEqual(credential_proxy.GITHUB_COM_API_URL, "https://api.github.com")
         self.assertEqual(credential_proxy.GITHUB_COM_GRAPHQL_URL, "https://api.github.com/graphql")
+
+    def test_a_search_answer_of_the_sweep_is_kept_under_search_not_under_core(self):
+        """The sweep's transport hands the budget each answer's own quota, as the request path's does."""
+        from test_providers_http_transport import _Response
+
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        reset = 1767225600
+        search = {
+            "X-RateLimit-Limit": "30",
+            "X-RateLimit-Remaining": "28",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "search",
+        }
+        budget = forge_budget.ForgeBudget(clock=lambda: reset - 30.0)
+        opener = self._opener(_Response(b'{"items": []}', headers=search))
+
+        transport = credential_proxy.sweep_transport_for(_SweepExecutor(), forge, "acme/gitops", opener=opener, budget=budget)
+        transport.api("GET", "search/issues")
+
+        self.assertEqual({("github", "search"): (30, 28)}, budget.quotas())
 
     def test_github_enterprise_server_gets_its_own_api_and_graphql(self):
         forge = _forge_class("github")(host="ghe.example.test", mint_write=mock.Mock(side_effect=AssertionError))

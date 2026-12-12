@@ -760,8 +760,11 @@ class HelmHelpersProfileTest(unittest.TestCase):
     def test_the_design_values(self):
         # A script run is one exec with no model turn, bounded by the longest
         # helper script's run (leeway-watch, under 3000 s); each script's own
-        # timeoutSeconds bounds it below that. Pinned here so a change to these
-        # in both values.yaml and the template's defaults is a deliberate one.
+        # timeoutSeconds bounds it below that. Concurrency stays 1: unattended
+        # runs share the install's dispatcher slots (2 at the default
+        # ceiling), so more would let helper scripts starve fleet-audit's
+        # runs. Pinned here so a change to these in both values.yaml and the
+        # template's defaults is a deliberate one.
         spec = _helpers_profile(self, self._render("--set", "profiles.helpers.enabled=true").stdout)["spec"]
         self.assertEqual(spec["harness"]["maxTurns"], 1)
         self.assertEqual(spec["harness"]["model"], "model-default")
@@ -848,9 +851,11 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         spec = found[0]["spec"]
         self.assertEqual(spec["persona"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/persona-helpers-cluster:v2026.12.04")
         self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
-        # The read tier alone, and script runs alone: the gateway refuses a
+        # Read and unattended, and script runs alone: the gateway refuses a
         # prompt task on it, and no chat session sees it as a delegate target.
-        self.assertEqual(spec["allowedTiers"], ["read"])
+        # Unattended lets a scheduled run hand it a child; the CRD refuses
+        # that tier on it without scriptsOnly.
+        self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
         self.assertIs(spec["scriptsOnly"], True)
         # It ships with an empty allowlist.
         self.assertNotIn("scripts", spec)

@@ -45,8 +45,11 @@ func TestACompletedRunWithNoStoredReportIsFailed(t *testing.T) {
 		"an earlier run's": func(id string) (*reportEnvelope, error) {
 			return stampedEnvelope(t, reportStoreWriterSchedule+id+":task-0123456789abcdef", id, now.Add(-24*time.Hour), storedReportJSON), nil
 		},
-		"an empty report": func(id string) (*reportEnvelope, error) {
-			return storedEnvelope(t, id, now, `"report":{"schema":"kube-agents.report/v1","text":"  "}`), nil
+		"another audit's": func(id string) (*reportEnvelope, error) {
+			return stampedEnvelope(t, reportStoreWriterSchedule+id+":"+goodRunTask, "cost-audit", now, storedReportJSON), nil
+		},
+		"the shell's": func(id string) (*reportEnvelope, error) {
+			return stampedEnvelope(t, "shell", id, now, storedReportJSON), nil
 		},
 	}
 	for name, answer := range cases {
@@ -102,6 +105,27 @@ func TestARunIsFailedForNoStoredReportOnlyWhenItIsKnown(t *testing.T) {
 		"no such schedule":  {schedules: settledSource(), answer: missing, text: "Two findings."},
 		"a watch unsynced":  {schedules: unsynced, answer: missing, text: "Two findings."},
 		"no schedule watch": {schedules: nil, answer: missing, text: "Two findings."},
+		// The run's own envelope with no usable chat report: the run stored
+		// what it exists to store, and the result text is posted as before.
+		"the run's envelope, no report object": {
+			schedules: settledSource(storedReportSchedule()),
+			answer:    func(id string) (*reportEnvelope, error) { return storedEnvelope(t, id, time.Now().UTC(), `"x":1`), nil },
+			text:      "Two findings.",
+		},
+		"the run's envelope, another report schema": {
+			schedules: settledSource(storedReportSchedule()),
+			answer: func(id string) (*reportEnvelope, error) {
+				return storedEnvelope(t, id, time.Now().UTC(), `"report":{"schema":"kube-agents.report/v2","text":"v2"}`), nil
+			},
+			text: "Two findings.",
+		},
+		"the run's envelope, an empty report": {
+			schedules: settledSource(storedReportSchedule()),
+			answer: func(id string) (*reportEnvelope, error) {
+				return storedEnvelope(t, id, time.Now().UTC(), `"report":{"schema":"kube-agents.report/v1","text":"  "}`), nil
+			},
+			text: "Two findings.",
+		},
 		"the report stored": {
 			schedules: settledSource(storedReportSchedule()),
 			answer: func(id string) (*reportEnvelope, error) {
@@ -426,5 +450,82 @@ func TestACanaryEnvelopeNoWatchCanCheckIsNoMiss(t *testing.T) {
 		if got, miss := g.storedReportFor(context.Background(), ref, nil); got != nil || miss != "" {
 			t.Errorf("%s: report %+v, miss %q; want neither", name, got, miss)
 		}
+	}
+}
+
+// storeOnlyCanaryEnvelope is testdata/store-only-canary-envelope.json, the
+// envelope audit_report.py's `finish --store-only` writes for the compliance
+// canary: shadow, its stream the canary's, and no chat `report` object, which
+// a shadow run never carries (test_audit_report.py,
+// test_a_shadow_runs_envelope_carries_no_chat_report_to_post). It was written
+// by running that finish through the script's own test harness with
+// PROFILE_TRIGGER_STREAM=compliance-audit-canary; the broker's writer stamp,
+// which the store keeps beside the body, is set here for taskID.
+func storeOnlyCanaryEnvelope(t *testing.T, taskID string) *reportEnvelope {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "store-only-canary-envelope.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := reportEnvelopeOf(t, string(raw))
+	if env.Report != nil || !env.Shadow || env.ShadowStream != canaryStream || env.AuditID != "compliance-audit" {
+		t.Fatalf("the fixture is not a store-only canary envelope: report=%v shadow=%t stream=%q audit=%q", env.Report, env.Shadow, env.ShadowStream, env.AuditID)
+	}
+	env.Writer = reportStoreWriterSchedule + canaryStream + ":" + taskID
+	return env
+}
+
+// TestAStoreOnlyCanaryRunThatStoredItsEnvelopeIsNotFailed: the 12-11 main-c
+// regression. A compliance canary run that finished --store-only stored its
+// envelope, which carries no chat report by design. That is this run's
+// stored report, so no cause is recorded, the status is completed, and the
+// result text is what the record keeps. A canary envelope another run wrote
+// is still a miss.
+func TestAStoreOnlyCanaryRunThatStoredItsEnvelopeIsNotFailed(t *testing.T) {
+	t.Parallel()
+	canary := canaryScheduleView()
+	canary.StoredReportRequired = true
+	ref := TaskRef{ID: goodRunTask, TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: canaryStream}
+
+	g := &Gateway{schedules: settledSource(canary), scheduleClock: time.Now, log: slog.New(slog.DiscardHandler),
+		reportStore: &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return storeOnlyCanaryEnvelope(t, goodRunTask), nil }}}
+	if got, miss := g.storedReportFor(context.Background(), ref, nil); got != nil || miss != "" {
+		t.Fatalf("this run's store-only envelope: report %+v, miss %q; want no report to post and no miss", got, miss)
+	}
+
+	g.reportStore = &fakeReportStore{answer: func(string) (*reportEnvelope, error) {
+		return storeOnlyCanaryEnvelope(t, "task-0123456789abcdef"), nil
+	}}
+	if _, miss := g.storedReportFor(context.Background(), ref, nil); miss != "another run's envelope" {
+		t.Fatalf("an earlier canary run's envelope: miss %q, want another run's envelope", miss)
+	}
+
+	// End to end on the trigger rig: the record has no cause and the status
+	// answers completed.
+	tr := startTriggerRig(t, nil)
+	tr.g.schedules = settledSource(storedReportSchedule())
+	tr.g.reportStore = &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
+		env := storeOnlyCanaryEnvelope(t, goodRunTask)
+		// The rig's built-in is compliance-audit itself, not a canary, so
+		// the envelope is re-pointed at that stream: a live-shaped envelope
+		// with the fixture's body and still no report object. The canary
+		// check itself is covered by the unit half above.
+		env.Shadow, env.ShadowStream, env.AuditID = false, "", id
+		env.Writer = reportStoreWriterSchedule + id + ":" + goodRunTask
+		return env, nil
+	}}
+	s := goodScheduleSubmit()
+	taskID := runScheduled(t, tr, s, "Audit stored.", nil)
+	rep := waitForScheduledReport(t, tr.rig, "compliance-audit", taskID, "the record", func(*ScheduledReport) bool { return true })
+	if rep.Cause != "" || rep.Text != "Audit stored." {
+		t.Fatalf("record = %+v, want no cause and the result text", rep)
+	}
+	var got lib.TriggerStatusReply
+	waitFor(t, "the delivery in the status", func() bool {
+		got = tr.status(t, s, taskID)
+		return got.Delivery != ""
+	})
+	if !got.Terminal || got.State != lib.StateCompleted || got.Reason != "" {
+		t.Fatalf("status = %+v, want terminal and completed", got)
 	}
 }

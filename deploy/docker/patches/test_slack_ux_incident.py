@@ -248,9 +248,8 @@ class RuntimeTest(unittest.TestCase):
 
     def test_an_option_title_keeps_its_in_word_double_markers(self):
         triage = runtime.parse_triage(REPORT.replace("Roll back to 14:02", "Set DB__HOST and DB__PORT"))
-        self.assertEqual(
-            triage["choices"][0][:2], ("Set DB__HOST and DB__PORT", "apply Option A: Set DB__HOST and DB__PORT")
-        )
+        self.assertEqual(triage["choices"][0][:2], ("Set DB__HOST and DB__PORT", "apply Option A"))
+        self.assertEqual(triage["titles"][0], "Set DB__HOST and DB__PORT")
 
     def test_link_labels_are_plain_and_reach_the_fallback_text(self):
         report = REPORT.replace("[GKE Workloads]", "[**GKE Workloads**]")
@@ -307,7 +306,7 @@ class RuntimeTest(unittest.TestCase):
         # The value is the reply a click sends: the call to action's own words.
         self.assertEqual(
             [b.get("value") for b in buttons[:2]],
-            ["apply Option A: Roll back to 14:02", "apply Option B: Restore the secret"],
+            ["apply Option A", "apply Option B"],
         )
         self.assertEqual([b.get("style") for b in buttons], [None, "primary", None, None])
         self.assertEqual([b.get("url") for b in buttons[2:]], [WORKLOADS_URL, LOGS_URL])
@@ -444,7 +443,7 @@ class RuntimeTest(unittest.TestCase):
         button = blocks[1]["elements"][1]
         action = {"action_id": button["action_id"], "text": button["text"], "value": button["value"]}
         self.assertEqual(clicks._shown_text(action), "Restore the secret (recommended)")
-        self.assertEqual(action["value"], "apply Option B: Restore the secret")
+        self.assertEqual(action["value"], "apply Option B")
         answered = clicks.answered_blocks(
             blocks, lambda a: bool(presenter.CHOICE_ACTION_ID_PATTERN.search(a)), "✓ picked"
         )
@@ -470,8 +469,9 @@ class RuntimeTest(unittest.TestCase):
         (kind, chat_id, text, chat, update), = adapter.log
         self.assertEqual((kind, chat_id, update), ("send_chat", CHANNEL, "alert-k8s-evt-0000abcd"), "the key the alert was posted under")
         self.assertEqual(chat["headline"], runtime.parse_triage(REPORT)["headline"])
-        self.assertEqual([c["reply"] for c in chat["choices"]],
-                         [f"{c['text']} — apply Option {letter}" for c, letter in zip(chat["choices"], "AB")])
+        self.assertEqual([c["text"] for c in chat["choices"]], ["Roll back to 14:02", "Restore the secret"])
+        # Each reply names its option and holds no word of the title.
+        self.assertEqual([c["reply"] for c in chat["choices"]], ["apply Option A", "apply Option B"])
         self.assertEqual([c.get("primary", False) for c in chat["choices"]], [False, True])
         self.assertTrue(text.startswith(chat["headline"]))
         self.assertIs(self.wrap(adapter), adapter, "an alert is edited once")
@@ -531,10 +531,11 @@ class RuntimeTest(unittest.TestCase):
         for title in ("Roll back (recommended)", "Roll back (recommended) (recommended)"):
             with self.subTest(title=title):
                 report = REPORT.replace("(Roll back to 14:02)", f"({title})")
-                label, reply, recommended = runtime.parse_triage(report)["choices"][0]
-                self.assertEqual((label, reply, recommended), ("Roll back", "apply Option A: Roll back", False))
-                picked = label.removesuffix(clicks.INCIDENT_RECOMMENDED_SUFFIX)
-                self.assertEqual(clicks._incident_turn(picked, reply), reply)
+                triage = runtime.parse_triage(report)
+                label, reply, recommended = triage["choices"][0]
+                self.assertEqual((label, reply, recommended), ("Roll back", "apply Option A", False))
+                self.assertEqual(triage["titles"][0], "Roll back")
+                self.assertEqual(clicks._incident_turn(reply), reply)
 
     def test_a_stray_heading_between_options_still_shows_every_option(self):
         for cut in ("# undo it with kubectl rollout undo\n", "````\n```\n# undo\n```\n````\n"):
@@ -605,9 +606,16 @@ class RuntimeTest(unittest.TestCase):
         self.deliver(adapter, result=SINGLE)
         _headline, actions, fold = adapter.log[0][1]["blocks"]
         self.assertEqual([b["text"]["text"] for b in actions["elements"]], ["Lower the node pool max"])
-        self.assertEqual(actions["elements"][0]["value"], "apply: Lower the node pool max")
+        self.assertEqual(actions["elements"][0]["value"], "apply")
         self.assertEqual(actions["elements"][0]["style"], "primary")
         self.assertEqual(fold["title"]["text"], "why · what the fix does")
+
+    def test_an_option_with_a_lower_case_letter_gets_no_button(self):
+        # A button's reply is one of the fixed set: a letter in lower case names no option.
+        triage = runtime.parse_triage(REPORT.replace("Option B", "Option b"))
+        self.assertEqual([reply for _label, reply, _recommended in triage["choices"]], ["apply Option A"])
+        self.assertEqual(runtime.SINGLE_REPLY, "apply")
+        self.assertEqual(runtime.OPTION_REPLY.format(letter="B"), "apply Option B")
 
     def test_a_report_with_no_parseable_option_keeps_the_reply(self):
         adapter = _Adapter()
@@ -617,11 +625,11 @@ class RuntimeTest(unittest.TestCase):
 
     def test_a_title_with_parentheses_is_kept_whole(self):
         triage = runtime.parse_triage(REPORT.replace("Restore the secret", "Scale to 4 (from 2)"))
-        self.assertEqual(
-            triage["choices"][1], ("Scale to 4 (from 2) (recommended)", "apply Option B: Scale to 4 (from 2)", True)
-        )
+        self.assertEqual(triage["choices"][1], ("Scale to 4 (from 2) (recommended)", "apply Option B", True))
+        self.assertEqual(triage["titles"][1], "Scale to 4 (from 2)")
         single = runtime.parse_triage(SINGLE.replace("Lower the node pool max", "Cap at 4 (was 8)"))
-        self.assertEqual(single["choices"], [("Cap at 4 (was 8)", "apply: Cap at 4 (was 8)", True)])
+        self.assertEqual(single["choices"], [("Cap at 4 (was 8)", "apply", True)])
+        self.assertEqual(single["titles"], ["Cap at 4 (was 8)"])
 
     def test_only_the_links_line_becomes_buttons(self):
         prose = REPORT.replace(
@@ -644,7 +652,7 @@ class RuntimeTest(unittest.TestCase):
         )
         triage = runtime.parse_triage(fenced)
         self.assertEqual([reply for _label, reply, _rec in triage["choices"]],
-                         ["apply Option A: Roll back to 14:02", "apply Option B: Restore the secret"])
+                         ["apply Option A", "apply Option B"])
         self.assertEqual(len(triage["links"]), 2)
 
     def test_a_fenced_option_shape_is_not_an_option(self):
@@ -653,7 +661,7 @@ class RuntimeTest(unittest.TestCase):
             "## What to do\n\n```\n- **Option A (<Action Title>):** <what it does>\n```\n",
         )
         triage = runtime.parse_triage(quoted)
-        self.assertEqual(triage["choices"][0][1], "apply Option A: Roll back to 14:02")
+        self.assertEqual(triage["choices"][0][1], "apply Option A")
 
     def test_a_link_with_userinfo_gets_no_button(self):
         spoofed = "https://console.cloud.google.com@evil.example/"
@@ -736,13 +744,55 @@ class RuntimeTest(unittest.TestCase):
             self.assertLessEqual(len(button["text"]["text"]), presenter.BUTTON_TEXT_MAX)
         # The recommended title is clipped, not its suffix.
         self.assertTrue(blocks[1]["elements"][1]["text"]["text"].endswith("… (recommended)"))
-        self.assertEqual(blocks[1]["elements"][1]["value"], "apply Option B: " + long_title)
+        # The value names the option alone: no word of a title rides in it.
+        self.assertEqual(blocks[1]["elements"][1]["value"], "apply Option B")
+
+    def test_a_buttons_value_holds_no_word_of_the_report(self):
+        for report in (REPORT, SINGLE, DRIFT):
+            with self.subTest(report=report[:40]):
+                triage = runtime.parse_triage(report)
+                for laid_out in (triage, runtime.drift_triage(triage, report)):
+                    values = [b["value"] for b in runtime.blocks_triage(laid_out, [])[1]["elements"] if "value" in b]
+                    self.assertTrue(values)
+                    for value in values:
+                        self.assertRegex(value, r"\Aapply( Option [A-Z])?\Z")
+                self.assertEqual(len(triage["titles"]), len(triage["choices"]))
+
+    def test_the_titles_follow_the_choices_an_opening_pull_request_leaves(self):
+        open_pr_report = REPORT.replace(
+            "- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, "
+            "or name one directly with **'apply Option A'** / **'apply Option B'**.",
+            "- **To authorize:** a GitOps Pull Request for the recommended fix is being opened automatically, "
+            "or reply **'apply Option A'** / **'apply Option B'** to open a Pull Request for a different option.",
+        )
+        triage = runtime.parse_triage(open_pr_report)
+        self.assertEqual(triage["choices"], [("Roll back to 14:02", "apply Option A", False)])
+        self.assertEqual(triage["titles"], ["Roll back to 14:02"])
+        # The first option removed: the title that stays is the second one's, not the first by position.
+        first_recommended = runtime.parse_triage(open_pr_report.replace("Recommended: Option B", "Recommended: Option A"))
+        self.assertEqual(first_recommended["choices"], [("Restore the secret", "apply Option B", False)])
+        self.assertEqual(first_recommended["titles"], ["Restore the secret"])
+        self.assertIn("apply Option B: Restore the secret", runtime.fallback_text(first_recommended))
+        self.assertNotIn("Roll back to 14:02", runtime.fallback_text(first_recommended).split("\n")[-1])
+        # The single fix removed: no choice and no title.
+        single = runtime.parse_triage(SINGLE.replace(
+            "reply **'apply'** to open a GitOps Pull Request with this fix",
+            "a GitOps Pull Request for this fix is being opened automatically",
+        ))
+        self.assertEqual((single["choices"], single["titles"]), ([], []))
 
     def test_the_fallback_text_offers_the_replies(self):
         text = runtime.fallback_text(runtime.parse_triage(REPORT))
         self.assertIn("apply Option A: Roll back to 14:02", text)
         self.assertIn("apply Option B: Restore the secret", text)
         self.assertNotIn("(recommended)", text)
+
+    def test_the_fallback_text_offers_a_title_whole_that_its_button_clips(self):
+        long_title = "Roll back checkout-gateway to the last revision that served without OOMKills in prod"
+        triage = runtime.parse_triage(REPORT.replace("Restore the secret", long_title))
+        self.assertTrue(triage["choices"][1][0].endswith("…" + runtime.RECOMMENDED_SUFFIX))
+        self.assertEqual(triage["titles"][1], long_title)
+        self.assertIn(f"apply Option B: {long_title}", runtime.fallback_text(triage))
 
     def test_open_pull_request_omits_the_recommended_choice_button(self):
         open_pr_report = REPORT.replace(
@@ -754,7 +804,7 @@ class RuntimeTest(unittest.TestCase):
         triage = runtime.parse_triage(open_pr_report)
         self.assertEqual(
             triage["choices"],
-            [("Roll back to 14:02", "apply Option A: Roll back to 14:02", False)],
+            [("Roll back to 14:02", "apply Option A", False)],
         )
         self.assertEqual(triage["fold_title"], runtime.FOLD_TITLE_OPTIONS)
         adapter = _Adapter()
@@ -828,7 +878,7 @@ class RuntimeTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     runtime.parse_triage(rendered_report)["choices"],
-                    [("Roll back to 14:02", "apply Option A: Roll back to 14:02", False)],
+                    [("Roll back to 14:02", "apply Option A", False)],
                 )
                 runtime._edited.clear()
                 adapter_rendered = _Adapter()
@@ -860,7 +910,7 @@ class RuntimeTest(unittest.TestCase):
                 underscored_open_pr = open_pr_report.replace("- ✅ **Recommended: Option B**", recommended_line)
                 self.assertEqual(
                     runtime.parse_triage(underscored_open_pr)["choices"],
-                    [("Roll back to 14:02", "apply Option A: Roll back to 14:02", False)],
+                    [("Roll back to 14:02", "apply Option A", False)],
                 )
                 runtime._edited.clear()
                 adapter_underscored = _Adapter()
@@ -963,8 +1013,8 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(triage["detail"], DRIFT_DETAIL)
         self.assertEqual(triage["fold_title"], "diff")
         self.assertEqual(triage["choices"], [
-            ("Put Git's version back", "apply Option A: Put Git's version back", True),
-            ("Keep it · update Git", "apply Option B: Keep it · update Git", False),
+            ("Put Git's version back", "apply Option A", True),
+            ("Keep it · update Git", "apply Option B", False),
         ])
 
     def test_a_detail_stops_at_a_list_or_fence_under_the_sentence(self):
@@ -1065,6 +1115,34 @@ class ApplierTest(unittest.TestCase):
         applier.apply(self.root)
         with self.assertRaises(SystemExit):
             applier.apply(self.root)
+
+
+class ApplyTableButtonsTest(unittest.TestCase):
+    """The option buttons the A2A gateway's apply matcher is tested on are ones the presenter makes."""
+
+    def test_every_button_reply_for_a_table_report_is_a_recorded_row(self):
+        # incident_context's apply table, which a2a/lib/incidentapply_test.go
+        # also reads: rows marked `gateway` stand for an option led by its label,
+        # as the text fallback offers it, so each offer the presenter builds for
+        # a report there must be one, and each button's reply, the fixed option
+        # reply, must be a recorded row too.
+        import chat_message
+
+        table = json.loads((HERE.parents[2] / "agents" / "platform" / "plugins" / "incident_context"
+                            / "testdata" / "apply_cases.json").read_text(encoding="utf-8"))
+        recorded = {(case["report"], case["text"]) for case in table["cases"] if case.get("gateway", case["hook"])}
+        buttons = 0
+        for name, report in table["reports"].items():
+            triage = runtime.parse_triage(report)
+            chat = chat_message.triage_message(triage, report) if triage else None
+            for choice in (chat or {}).get("choices", []):
+                buttons += 1
+                offer = chat_message.TRIAGE_OFFER.format(label=choice["text"], reply=choice["reply"])
+                with self.subTest(report=name, reply=choice["reply"]):
+                    self.assertIn((name, choice["reply"]), recorded)
+                    self.assertIn(offer, chat_message.triage_text(triage, report).split("\n"))
+                    self.assertIn((name, offer), recorded)
+        self.assertGreaterEqual(buttons, 6, "the table's reports no longer make the buttons it is meant to cover")
 
 
 if __name__ == "__main__":

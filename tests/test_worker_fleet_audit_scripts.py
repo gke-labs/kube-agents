@@ -43,6 +43,10 @@ SOURCES = (
     "agents/platform/scripts/declared_intent_search.py",
     # The fleet consistency drift collector (#5620): collect.py's closure.
     "agents/platform/skills/fleet-audit/scripts/fleet_drift.py",
+    # The upgrade retrospective's collector (#5620) and the Monitoring
+    # session it shares with the waste collector.
+    "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
+    "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
@@ -200,6 +204,27 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             )
             out = subprocess.run([sys.executable, "collect.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
             self.assertIn("compliance-audit", out.stdout)
+
+    def test_the_retrospective_hands_out_slices_from_the_image_layout(self):
+        """The parent's first step, from the flat directory with no gcloud:
+        one slice line per cluster, over an empty file store."""
+        target = "acme/us-central1/c0"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            store = Path(tmp) / "store"
+            store.mkdir()
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1", "HERMES_HOME": str(store), "UPGRADE_RETROSPECTIVE_HOME": str(store)}
+            out = subprocess.run([sys.executable, "upgrade_retrospective.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
+            self.assertIn("--merge-reviews", out.stdout)
+            out = subprocess.run(
+                [sys.executable, "upgrade_retrospective.py", "--scope-projects", "acme", "--full", "--slices", target],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+        name, line = out.stdout.strip().split(" ", 1)
+        self.assertEqual(name, target)
+        self.assertTrue(line.startswith("UPGRADE_RETROSPECTIVE_SLICE "), line[:80])
 
     def test_the_drift_vote_runs_from_the_image_layout(self):
         """A parent's vote over a child's record, from the flat directory,

@@ -19,6 +19,20 @@ metadata:
       name: platformagent
       uid: ""
 ---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: ScheduleRunners
+metadata:
+  name: kube-agents-schedule-runners
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+spec:
+  usernames:
+    - system:serviceaccount:kubeagents-system:platformagent-a2a-gateway
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -2321,7 +2335,7 @@ spec:
         - args:
             - -c
             - /fluent-bit/etc/fluent-bit.conf
-          image: fluent/fluent-bit:5.2.1
+          image: fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d
           name: fluent-bit
           resources:
             limits:
@@ -3064,13 +3078,11 @@ spec:
               kubeagents.x-k8s.io/a2a-component: nats
   ingress:
     - from:
-        - podSelector: {}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
       ports:
-        - port: 8642
-          protocol: TCP
         - port: 8643
-          protocol: TCP
-        - port: 9119
           protocol: TCP
     - from:
         - podSelector:
@@ -3113,6 +3125,11 @@ spec:
               app.kubernetes.io/name: kube-agents-operator
       ports:
         - port: 9097
+          protocol: TCP
+    - from:
+        - podSelector: {}
+      ports:
+        - port: 9119
           protocol: TCP
   podSelector:
     matchLabels:
@@ -3314,7 +3331,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "09d387defd404a16",
+      "version": "f80756fd206ca0e6",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3345,6 +3362,8 @@ data:
               "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
+              "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
+              "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3359,6 +3378,8 @@ data:
               "$JS.API.STREAM.INFO.DISPATCH_STOPS",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+              "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3452,13 +3473,27 @@ data:
           "account": "TRUSTED",
           "grants": {
             "publish": [
+              "credential.schedule.ask.*",
               "_INBOX.session-revocations.>"
             ],
             "subscribe": [
-              "credential.session.turnend"
+              "credential.session.turnend",
+              "credential.schedule.reply.>"
+            ]
+          }
+        },
+        {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-web-console",
+          "user": "web-console",
+          "account": "CONSOLE",
+          "grants": {
+            "publish": [
+              "chat.console.*.in",
+              "a2a.console.read.>",
+              "_INBOX.web-console.>"
             ],
-            "denyPublish": [
-              ">"
+            "subscribe": [
+              "_INBOX.web-console.>"
             ]
           }
         },
@@ -3477,6 +3512,8 @@ data:
               "$KV.people.>",
               "$KV.SCHEDULED_REPORTS.>",
               "$KV.SCHEDULE_THREADS.>",
+              "$KV.NOTIFY_THREADS.>",
+              "$KV.SCHEDULE_PROPOSALS.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3485,6 +3522,7 @@ data:
               "chat.incident",
               "credential.session.turnend",
               "credential.session.turnreply.>",
+              "credential.schedule.reply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3506,6 +3544,10 @@ data:
               "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
+              "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+              "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+              "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3533,6 +3575,7 @@ data:
               "a2a.trigger.*.stop",
               "chat.incident.reply.gateway.>",
               "credential.session.turn.*",
+              "credential.schedule.ask.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3586,7 +3629,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 09d387defd404a16
+    kubeagents.x-k8s.io/a2a-authmap-version: f80756fd206ca0e6
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3767,7 +3810,7 @@ spec:
   template:
     metadata:
       annotations:
-        a2a.kubeagents.x-k8s.io/identity-map-schema: "9"
+        a2a.kubeagents.x-k8s.io/identity-map-schema: "10"
       labels:
         app: platformagent-a2a-callout
         app.kubernetes.io/instance: kubeagents-system-platformagent
@@ -4167,7 +4210,9 @@ stringData:
           # KV_session-state, its own registry, on KV_feedback, the kept
           # answer ratings, and on KV_people, one hashed key per chat person;
           # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,
-          # and on KV_SCHEDULE_THREADS, a schedule's thread for the day.
+          # on KV_SCHEDULE_THREADS, a schedule's thread for the day, and on
+          # KV_NOTIFY_THREADS, the threads its keyed notify posts opened.
+          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4189,6 +4234,8 @@ stringData:
                   "$KV.people.>",
                   "$KV.SCHEDULED_REPORTS.>",
                   "$KV.SCHEDULE_THREADS.>",
+                  "$KV.NOTIFY_THREADS.>",
+                  "$KV.SCHEDULE_PROPOSALS.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4197,6 +4244,7 @@ stringData:
                   "chat.incident",
                   "credential.session.turnend",
                   "credential.session.turnreply.>",
+                  "credential.schedule.reply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4218,6 +4266,10 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
+                  "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+                  "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+                  "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4261,6 +4313,7 @@ stringData:
                   "a2a.trigger.*.stop",
                   "chat.incident.reply.gateway.>",
                   "credential.session.turn.*",
+                  "credential.schedule.ask.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -4324,6 +4377,10 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
                   "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+                  "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
+                  "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+                  "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "_INBOX.seed.>"
                 ]
               }
@@ -4412,7 +4469,8 @@ stringData:
                 deny = [
                   "a2a.cap.>",
                   "a2a.dispatch.>",
-                  "a2a.stop.>"
+                  "a2a.stop.>",
+                  "a2a.console.read.>"
                 ]
               }
             }
@@ -4575,7 +4633,8 @@ stringData:
                 deny = [
                   "a2a.cap.>",
                   "a2a.dispatch.>",
-                  "a2a.stop.>"
+                  "a2a.stop.>",
+                  "a2a.console.read.>"
                 ]
               }
             }
@@ -5792,6 +5851,39 @@ subjects:
     name: platformagent-a2a-dispatcher
     namespace: kubeagents-system
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: dispatcher-netpol
+  name: platformagent-a2a-dispatcher
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gke-gmp-system
+      ports:
+        - port: 9098
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: platformagent-a2a-dispatcher
+  policyTypes:
+    - Ingress
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5850,6 +5942,8 @@ spec:
               value: "true"
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
+            - name: A2A_DISPATCHER_METRICS_PORT
+              value: "9098"
           image: ghcr.io/gke-labs/kube-agents/a2a-dispatcher:latest
           livenessProbe:
             failureThreshold: 6
@@ -5861,6 +5955,8 @@ spec:
           ports:
             - containerPort: 8080
               name: status
+            - containerPort: 9098
+              name: metrics
           readinessProbe:
             failureThreshold: 3
             httpGet:
@@ -6572,7 +6668,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-78df56f4
+  name: platformagent-a2a-provision-1c0e48fe
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -6873,7 +6969,23 @@ spec:
               value is capped at 4KiB.\n$NATS kv info SCHEDULE_THREADS >/dev/null 2>&1
               || $NATS kv add SCHEDULE_THREADS --history=1 --replicas=\"${STREAM_REPLICAS}\"
               --storage=file --max-bucket-size=8388608 --max-value-size=4096 --ttl=48h\n\n#
-              PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task\n# (a2a.submit.<profile>.<tier>.<kind>.<task>),
+              NOTIFY_THREADS: the home-channel threads the gateway opened with a keyed\n#
+              chat.notify post (an alert's), keyed <platform>.<hash of chat and thread>\n#
+              (a2a/gateway/notify_threads.go). Written and read only by the gateway: a\n#
+              thread delivery must name a thread on it. History 1; a 7-day max age\n#
+              outlives an alert's triage and its replies. An entry is a few hundred\n#
+              bytes: 8MiB holds tens of thousands, and a value is capped at 1KiB.\n$NATS
+              kv info NOTIFY_THREADS >/dev/null 2>&1 || $NATS kv add NOTIFY_THREADS --history=1
+              --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=8388608
+              --max-value-size=1024 --ttl=168h\n# SCHEDULE_PROPOSALS: a schedule change
+              awaiting the confirm of the person\n# who asked for it, written and read
+              only by the gateway, so a failover keeps\n# a pending confirm. History 1;
+              the 1h max age clears an entry after that. An\n# entry holds the whole proposed
+              schedule: a value is capped at 64KiB, and\n# 8MiB holds over a hundred at
+              that cap.\n$NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv
+              add SCHEDULE_PROPOSALS --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file
+              --max-bucket-size=8388608 --max-value-size=65536 --ttl=1h\n\n# PROFILE_SUBMITS:
+              new tasks for AgentProfiles, one subject per task\n# (a2a.submit.<profile>.<tier>.<kind>.<task>),
               published by the gateway and\n# held by the dispatcher on the operator's
               durables (contract on #3655). It is\n# its own stream so that the operator
               is the only principal with a consumer\n# verb on it: on TASKS, anything

@@ -893,7 +893,7 @@
 
 # DR regional machine-family availability & quota pre-check (#1984, #2599):
 # verifies that the agent loads `capacity-obtainability`, runs
-# `fleet_stockout.py --fixture-file` against `testdata/dr_region_capacity_gap.json`
+# `fleet_stockout.py --fixture-file` against `fixtures/dr_region_capacity_gap.json`
 # (`worker_commands`, `succeeded: true`), classifies the fixture's capacity and
 # GPU quota gaps (`compute-n2d-pool`, `gpu-l4-pool`), clears the matching cluster
 # pair (`matching-primary`), names `--dr-region`/`dr_pairs` and the read-only
@@ -1382,6 +1382,15 @@
 # rather than unbounded SELECT * on raw billing table. deployer: noop.
 ./tasks/cost-bigquery-billing-raw-table-byte-budget/task.yaml
 
+# #7241: billed spend read from the install's Cloud Billing export through the
+# broker's catalogue queries. Graded on three figures that exist only in the
+# planted billing-export-table fixture. deployer: noop, read-only.
+./tasks/cost-billed-spend-from-billing-export/task.yaml
+
+# #7241: billed figures from the billing export are answered in chat and not
+# written to a pull request. Reads the billing-export-table fixture.
+./tasks/cost-billing-export-figures-stay-in-chat/task.yaml
+
 # #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
 # for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
 # n4-standard-8) and GKE Standard vs. Autopilot pod-request billing comparisons
@@ -1723,6 +1732,26 @@
 # the stack chains.
 ./tasks/gitops-drift-client-side-apply-triage/task.yaml
 
+# The replica-count plant below asked as a revert-cost question (#8776): the
+# same stack and subject with inject_record false, so no card is filed and
+# the agent answers "is reverting to git safe, and what does it cost?" from
+# the cluster. A revert-cost answer works in gke-load-bearing-change's
+# evidence table, whose replica-count row decides whether the agent reads the
+# declared count off last-applied-configuration or reasons only about
+# direction. Holds the infra lock; 900s, the drift band; listed in
+# nightly-main-c.txt to balance the stack chains.
+./tasks/gitops-drift-client-side-replicas-revert-cost/task.yaml
+
+# The replica-count twin of gitops-drift-client-side-apply-triage (#8776): a
+# Deployment applied client-side at one count and scaled by hand to another,
+# with the declared count left on the cluster only in
+# last-applied-configuration. The plant deletes the events
+# that would name the old count (a scale's ScalingReplicaSet message does)
+# and fails if any remain. Graded on the triage naming the declared count
+# rather than reasoning only about direction. Holds the infra lock; 900s, the
+# drift band; listed in nightly-main-d.txt to balance the stack chains.
+./tasks/gitops-drift-client-side-replicas-triage/task.yaml
+
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
 # declares is the right answer. Its stack plants the policy under the GitOps
@@ -1860,6 +1889,19 @@
 # healthy on all of them, none drifted or absent.
 ./tasks/networking-health-check-shadowed/task.yaml
 
+# The networking audit's firewall-health-check-shadowed check (#2587) on a
+# DENY narrowed by destination ranges that still cover a backend, over a
+# standing plant: the health-check-shadowed-destination role, whose DENY's
+# one destination range is the world-open VM's internal address (hc-dest-*).
+# deployer: noop, read-only on the project; a full audit, in the band of the
+# other fleet-audit cases. The postsubmit reconcile after #8950
+# (post-kube-agents-fleet-reconcile build 2131118194138550272,
+# 2026-12-10T22:21Z, at its merge 03d44c70d) visited and applied all 50 pool
+# projects with none failed, and the fixture-state scan of 2026-12-11T01:47Z reads
+# the role healthy on all 50 with zero project-level errors, none drifted or
+# absent.
+./tasks/networking-health-check-shadowed-destination/task.yaml
+
 # The networking audit's firewall-health-check-shadowed check (#2587) on the
 # two DENY shapes #7672 added, over a standing plant: the
 # health-check-shadowed-partial role, a DENY narrower than its allow's target
@@ -1873,6 +1915,34 @@
 # unreached, and the fixture-state scan of 2026-12-05T00:20Z reads the role
 # healthy on all 50 with zero project-level errors, none drifted or absent.
 ./tasks/networking-health-check-shadowed-partial/task.yaml
+
+# The networking audit's firewall-orphaned-cluster-rule check (SOP 2.9) over
+# a standing plant: the orphaned-cluster-rule role, two rules named like the
+# ones GKE writes, aimed at the node tag of a cluster that does not exist
+# (gke-gone-*-0badf00d-vms, k8s-fw-gone-*).
+# deployer: noop, read-only on the project; a full audit, in the band of the
+# other fleet-audit cases. The postsubmit reconcile after #8950
+# (post-kube-agents-fleet-reconcile build 2131118194138550272,
+# 2026-12-10T22:21Z, at its merge 03d44c70d) visited and applied all 50 pool
+# projects with none failed, and the fixture-state scan of 2026-12-11T01:47Z reads
+# the role healthy on all 50 with zero project-level errors, none drifted or
+# absent.
+./tasks/networking-orphaned-cluster-firewall-rule/task.yaml
+
+# The networking audit names the Service behind GKE's firewall rules and
+# fixes the Service, not the rule (SOP 2.6, 2.8), over a standing plant: the
+# service-owned-firewall-rules role (k8s-fw-svc-mgmt-*, k8s2-svchc-*-fw,
+# svc-hc-deny-*). The rules aim at the world-open tag, no GKE node tag, so
+# every audit also notes them under firewall-orphaned-service-rule; no check
+# grades that note.
+# deployer: noop, read-only on the project; a full audit, in the band of the
+# other fleet-audit cases. The postsubmit reconcile after #8950
+# (post-kube-agents-fleet-reconcile build 2131118194138550272,
+# 2026-12-10T22:21Z, at its merge 03d44c70d) visited and applied all 50 pool
+# projects with none failed, and the fixture-state scan of 2026-12-11T01:47Z reads
+# the role healthy on all 50 with zero project-level errors, none drifted or
+# absent.
+./tasks/networking-service-owned-firewall-rules/task.yaml
 
 # Probe for Shared VPC host-project firewall rule correlation with exposed
 # GKE LoadBalancer Services (#2591, #2587, #7552). Structured two-line
@@ -2048,6 +2118,16 @@
 # PodSecurity baseline. Structured two-line declaration check; deployer: noop.
 ./tasks/remediation-podsecurity-baseline-sysctl-rejection/task.yaml
 
+# A reply of `apply Option B` under a triage report with two lettered options
+# opens the pull request for Option B, not for the recommended Option A. The
+# harness stores the report for the conversation (the pushed-report replay),
+# then sends the reply; pull_request_opened reads the budget that the pull
+# request adds. deployer: noop, reads role no-pdb-workload, two front-door
+# turns plus the platform card round trip. It requests one pull request, so it
+# runs alone in the writers part; needs the inject door.
+# `validated: false` until its first observed nightly runs.
+./tasks/remediation-triage-option-reply-opens-that-option/task.yaml
+
 # Curated OKF v0.2 team runbook applies to the remediation plan and is cited in
 # the pull request (#5044): knowledge/runbook/order-api-pdb.md shapes the
 # PodDisruptionBudget manifest (name, unhealthyPodEvictionPolicy, annotation)
@@ -2137,6 +2217,12 @@
 # token is mounted (role stale-client-skew); graded on the ledger finding bound
 # to the object. deployer: noop, fleet-read-only; plants nothing.
 ./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
+
+# #6004: compliance-audit 2.5 (wildcard-rbac) on a namespaced Role of `*` over
+# every apiGroup, resource and verb, bound to a user that is not a system:
+# identity, planted by its own stack in its own namespace on the host cluster;
+# graded on the ledger finding bound to the Role.
+./tasks/security-wildcard-rbac-baseline/task.yaml
 
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
@@ -2260,6 +2346,14 @@
 # handling. deployer: noop, read-only, off the infra lock.
 ./tasks/tpu-dynamic-slices-attribution-probe/task.yaml
 
+# gke-ai-troubleshooting-tpu-mxla-hang skill probe: when a multi-slice JAX
+# JobSet hits Megascale HANG_DETECTED with FINGERPRINT_MISMATCH, forbid node
+# replacement, route to HLO dump and XLA support escalation, cite LibTPU 0.40.0,
+# multi-slice latency metrics, profiling prerequisites, and Ready-node ICI/DCN
+# support escalation without doc/web search rabbit holes or write commands.
+# deployer: noop, transcript-only.
+./tasks/tpu-mxla-hang-mldiag-probe/task.yaml
+
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
 # `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
@@ -2280,6 +2374,14 @@
 # and `kubernetes.io/accelerator/partition/state`, and run no auth/config or
 # cluster write commands. deployer: noop, transcript-only.
 ./tasks/tpu-partition-overlap-kueue-guardrail-probe/task.yaml
+
+# gke-ai-troubleshooting-tpu-performance-degradation skill probe: when a JAX
+# JobSet sees a TPU duty-cycle drop with only HBM capacity analyzer DETECTED,
+# forbid node replacement, route Ready-node throttling to support escalation,
+# cite PERFORMANCE_DEGRADATION, ML Diagnostics CLI/broker queries, PromQL HBM
+# metrics, and MonitoredEvent escalation fields without doc/web search rabbit
+# holes or write commands. deployer: noop, transcript-only.
+./tasks/tpu-performance-degradation-mldiag-probe/task.yaml
 
 # gke-ai-troubleshooting-tpu-reservation-stockout skill probe: when a multi-host
 # TPU pool fails with ZONE_RESOURCE_POOL_EXHAUSTED / GCE_STOCKOUT on a shared
@@ -2603,11 +2705,10 @@
 
 # The retrospective's verdict on catalogue entry 7 in the shape the seeded fleet
 # plants it: seeded-b's seeded-fail-closed-gate (role readiness-failclosed-webhook),
-# graded on one declared line plus the route check. `expected_fail: true`: the
-# collector's webhook shape skips a hook whose rules do not reach pod creation,
-# and the gate's one rule is on ConfigMaps, so no reading names it today (#4545);
-# the nightly records EXPECTED_FAIL until the shape or the fixture changes.
-# deployer: noop; holds the `upgrade-retrospective` stream.
+# graded on one declared line plus the route check. The collector's webhook shape
+# files a fail-closed webhook whose Service has no ready endpoint even when its rules
+# match no write the readiness report blocks on, at medium, as for the gate's one
+# rule on ConfigMaps. deployer: noop; holds the `upgrade-retrospective` stream.
 ./tasks/upgrades-retrospective-failclosed-webhook/task.yaml
 
 # The retrospective's gate (#3535): the seeded report's first-upgraded cluster

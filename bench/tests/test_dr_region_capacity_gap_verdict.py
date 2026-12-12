@@ -67,7 +67,7 @@ def _worker_run_passes(command: str, *, succeeded: bool = True) -> bool:
 
 
 def test_worker_commands_requires_successful_fleet_stockout_fixture_run():
-    fixture = "/opt/data/profiles/platform/skills/fleet-audit/scripts/testdata/dr_region_capacity_gap.json"
+    fixture = "/opt/data/profiles/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json"
     script = "/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py"
     assert _worker_run_passes(f"python3 {script} --fixture-file {fixture}")
     assert _worker_run_passes(f"python3 {script} --fixture-file={fixture}")

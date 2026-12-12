@@ -325,6 +325,36 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	allowed("$KV.SCHEDULE_THREADS update, the day's thread (putScheduleThread)", err)
 	allowed("$KV.SCHEDULE_THREADS delete, a released claim", threads.Delete(ctx, threadKey, jetstream.LastRevision(trev)))
 
+	// A thread a keyed notify post opened (a2a/gateway/notify_threads.go):
+	// bound, read (absent), and put.
+	notifyThreads, err := js.KeyValue(ctx, a2aNotifyThreadsBucket)
+	allowed("STREAM.INFO KV_NOTIFY_THREADS (notifyThreadStore js.KeyValue)", err)
+	const notifyThreadKey = "slack.0123456789abcdef0123456789abcdef01234567"
+	_, err = notifyThreads.Get(ctx, notifyThreadKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_NOTIFY_THREADS (notifyThreadKnown)", err)
+	_, err = notifyThreads.Put(ctx, notifyThreadKey, []byte(`{"platform":"slack"}`))
+	allowed("$KV.NOTIFY_THREADS put (putNotifyThread)", err)
+	// A schedule change awaiting its asker's confirm: bound, read (absent),
+	// created, and updated twice by revision, the only verbs a gateway
+	// writer of one entry per key needs.
+	proposals, err := js.KeyValue(ctx, a2aScheduleProposalsBucket)
+	allowed("STREAM.INFO KV_SCHEDULE_PROPOSALS (bind)", err)
+	const proposalKey = "schedule.0123456789abcdef0123456789abcdef"
+	_, err = proposals.Get(ctx, proposalKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_SCHEDULE_PROPOSALS (read by key)", err)
+	prev, err := proposals.Create(ctx, proposalKey, []byte(`{"state":"open"}`))
+	allowed("$KV.SCHEDULE_PROPOSALS create", err)
+	prev, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"open","id":"newer"}`), prev)
+	allowed("$KV.SCHEDULE_PROPOSALS update by revision", err)
+	_, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"used"}`), prev)
+	allowed("$KV.SCHEDULE_PROPOSALS compare-and-set update", err)
+
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",
 			len(v), strings.Join(v, "\n"))

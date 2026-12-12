@@ -557,6 +557,9 @@ The rollback rule:
   No step before the rollback is necessary for the task claim.
 - `kubectl get teambindings -A` lists each binding, before and after the rollback. The objects
   stay, and the next upgrade to B uses them again as they are.
+- Proposed: a binding that the chart renders from the value `teamBindings` is an object of the
+  Helm release. A rollback to a chart from before the key, an uninstall, and an entry that
+  leaves the values delete it.
 - The rollback applies the older CRDs, and the API server then drops the mark of each bound
   profile. Such a profile stays a plain profile with no cluster parameter, and its tasks get no
   target. After the next upgrade to B the chart sets the mark again for a profile that it
@@ -579,6 +582,7 @@ The rollback rule:
 | The dispatcher's Deployment and the task-signing key                          | The minter of each credential                                                                                                                                            | The operator's ServiceAccount                                                                                    | None                                                                                                                                                                                                        |
 | The gateway's Deployment                                                      | The component that checks a task against the bindings and grants it                                                                                                      | The operator's ServiceAccount                                                                                    | None                                                                                                                                                                                                        |
 | The Deployment of `kube-proxy`                                                | The gate's identity map and its signing keys; the proxy's mode                                                                                                           | The operator's ServiceAccount                                                                                    | None. The operator renders it again                                                                                                                                                                         |
+| The `<agent>-profile-identities` Secret                                       | The identity map of the broker, its exec tier and `kube-proxy`                                                                                                           | The operator's ServiceAccount, and a principal with write on Secrets of the install's namespace                  | None. The operator renders it again. Such a principal can also write the task-signing key beside it                                                                                                         |
 | The PlatformAgent                                                             | `spec.deployment.image` chooses the broker's image                                                                                                                       | The operator's ServiceAccount. The ServiceAccount of the chart's web console has `get` and `patch`               | A validating webhook, where the install turns it on. A policy holds the web console to three keys of `spec.integration`, only where the policy renders                                                      |
 | The operator's Deployment                                                     | The image values for the broker, the gateway, the dispatcher and the proxy                                                                                               | Helm, and a principal with write on Deployments                                                                  | None                                                                                                                                                                                                        |
 | The profile namespace                                                         | The pods, the ServiceAccounts, and the NetworkPolicy that row 5 rests on                                                                                                 | The operator's Role there                                                                                        | A policy holds a Job of the dispatcher to the operator's template, only where the `admissionPolicy` gate renders it                                                                                         |
@@ -623,6 +627,17 @@ The rollback rule:
 - The text's own note on that point, not a part of the decision: with no principal of the
   install, the policy refuses each create and each change of a binding, and each write to a
   bound profile but those writes of the two.
+- Proposed, for a binding that the chart renders from the value `teamBindings`: Helm is a
+  writer of such a binding, as the principal that applies the chart, and the table above has
+  no row for the value. The chart's render check reads the install's list alone, so it
+  refuses also where the policy does not render. The chart renders a binding with no gate on
+  the served kind and none on `platformAgent.enabled`: a `helm upgrade` by hand with an entry,
+  on an install that has no CRD of the kind, fails on the unknown kind. A name that is listed
+  twice fails the render. Where the policy renders, the API server checks a write of a
+  rendered binding against the list that the policy in the cluster has at that time, so the
+  chart's texts say: name the principals in one upgrade, and add the entries in the next one.
+  With Helm 3.22, one upgrade that brings the first name and an entry together creates the
+  binding ahead of the change of the policy, fails there, and leaves the empty list.
 - That policy does not cover the other objects of the table, and the security page says so.
 - The task claim needs the policy of the chart's web console where that console is on: its
   `patch` reaches the image field. The policy of the web console needs the `admissionPolicy`
@@ -692,7 +707,9 @@ The first three items are the three checks of "Done when" 9.
   table of [The request rule](#the-request-rule) that start with "Proposed" (row 4); the bullet
   of [What the teams share](#what-the-teams-share) that starts with "Proposed" (row 8); the line
   of [The profile and the binding](#the-profile-and-the-binding) on a Tier of the mode
-  `unattended` under another name (row 1).
+  `unattended` under another name (row 1); the bullet of
+  [Who can change the bound](#who-can-change-the-bound) and the bullet of the rollback rule that
+  start with "Proposed" (row 7).
 
 ## Options for the task bound
 

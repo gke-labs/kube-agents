@@ -353,6 +353,19 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			}
 		}
 	}
+	// A thread delivery posts into a thread the gateway opened, and only
+	// from a source the install trusts for it (notify_threads.go). Checked
+	// after the key's own run is answered: a retry of a run already started
+	// gets its task, whatever the home channel, the source list or the
+	// thread's record say now. A pending run publishes the delivery pinned
+	// at its first submission, which took this check, so its retry's own
+	// delivery needs none; a pending run recorded before the delivery was
+	// pinned publishes the retry's, so that retry takes it.
+	if pending := rec.triggerRun(s.IdempotencyKey); s.Delivery.Mode == lib.ScheduleDeliveryThread && (pending == nil || pending.Delivery == nil) {
+		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+	}
 	// The tier the run goes at: unattended for a built-in schedule or an
 	// event, and for a user schedule (#5624) its creator's, resolved now by
 	// the lookup that person's own turn takes (tierFor), never unattended.
@@ -514,7 +527,8 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			ScheduledRun: claims.ScheduledRun,
 		})
 		if err == nil {
-			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger, Request: triggerRunRequest(s, route)}
+			delivery := s.Delivery
+			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger, Delivery: &delivery, Request: triggerRunRequest(s, route)}
 			if user {
 				run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)
 			}
@@ -583,9 +597,13 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		requester = *run.Creator
 	}
 	now := time.Now()
-	// The trigger's delivery, one copy that the conversation and the run's
-	// entry both point at.
+	// The run's delivery, one copy that the conversation and the run's
+	// entry both point at: the one pinned when the run was minted, or, on a
+	// run recorded before Delivery was kept, the submission's.
 	delivery := s.Delivery
+	if run.Delivery != nil {
+		delivery = *run.Delivery
+	}
 	// The run's entry on the record, written below. A run of a profile whose
 	// card says it delegates carries the profiles the delegation would
 	// accept from this entry and the width (profileTargetsParts, #6789), as
@@ -615,7 +633,11 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// worker to apply below its own (#8121).
 	taskRoute := *route
 	taskRoute.MaxTurns = s.MaxTurns
-	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, g.profileTargetsParts(rec, entry, taskID)...)
+	extra := g.profileTargetsParts(rec, entry, taskID)
+	// A run of the project planner (its tick) carries the project records
+	// its prompt recalls, as a turn's task does (project_recall.go).
+	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)...)
+	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
 	}
@@ -631,7 +653,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 
 	// Registered where the relay looks before the publish, as startTask
 	// does, so the executor's first event finds its conversation.
-	prevActive, prevTasks := rec.ActiveTask, rec.Tasks
+	prevActive, prevTasks, prevDelivery := rec.ActiveTask, rec.Tasks, rec.Delivery
 	rec.Delivery = &delivery
 	rec.ActiveTask = &ActiveTask{TaskID: taskID, CorrelationID: run.CorrelationID, Ask: truncateRunes(s.Prompt, askCap),
 		SubmittedAt: now, Capability: run.Capability}
@@ -663,7 +685,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		delete(g.relays, taskID)
 		g.mu.Unlock()
 		// The run stays recorded, pending, for the retry to publish.
-		rec.ActiveTask, rec.Tasks = prevActive, prevTasks
+		rec.ActiveTask, rec.Tasks, rec.Delivery = prevActive, prevTasks, prevDelivery
 		if err := g.reg.Put(ctx, rec); err != nil {
 			g.log.Error("trigger record restore failed", "conversation", rec.Key, "taskId", taskID, "err", err)
 		}
@@ -944,8 +966,10 @@ func triggerConversationKey(source string, s lib.ScheduleRef) string {
 // unpostableTrigger reports whether conversation is a trigger's own, which
 // no chat backend owns: the relay posts nothing there (a backend handed the
 // key would refuse it, or worse, read it as one of its own). A schedule's
-// result goes to the home channel, or nowhere, by the record's Delivery
-// (deliverScheduledReport, from relayTerminal).
+// result goes to the home channel, to its schedule's destination, into a
+// thread the gateway opened in the home channel, or nowhere, by the record's
+// Delivery and the operator's destinations table (deliverScheduledReport,
+// from relayTerminal).
 func (g *Gateway) unpostableTrigger(conversation string) bool {
 	if !strings.HasPrefix(conversation, triggerConversationPrefix) {
 		return false

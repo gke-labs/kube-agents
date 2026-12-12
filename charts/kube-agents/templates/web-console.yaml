@@ -134,13 +134,16 @@ spec:
       {{- with (include "kube-agents.imagePullSecrets" .) }}
       {{- . | nindent 6 }}
       {{- end }}
-      {{- if .Values.webConsole.environment.enabled }}
-      serviceAccountName: {{ .Release.Name }}-web-console
-      automountServiceAccountToken: true
-      {{- else }}
-      serviceAccountName: "default"
-      automountServiceAccountToken: false
+      {{- with (include "kube-agents.podScheduling" .Values.webConsole) }}
+      {{- . | nindent 6 }}
       {{- end }}
+      {{- /* The console's own ServiceAccount, named from the agent so the
+             operator keys the console's bus principal on it (#9208). The
+             default token mounts only for the environment page's API reads;
+             the bus token below is a separate projection the API server
+             won't accept. */}}
+      serviceAccountName: {{ .Values.platformAgent.name }}-web-console
+      automountServiceAccountToken: {{ .Values.webConsole.environment.enabled }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -297,6 +300,21 @@ spec:
             {{- toYaml .Values.webConsole.resources | nindent 12 }}
           securityContext:
             {{- toYaml .Values.webConsole.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: a2a-bus-token
+              mountPath: /var/run/secrets/a2a-bus
+              readOnly: true
+      volumes:
+        {{- /* The console's bus token (#9208): audience a2a-bus, which only the
+               bus's auth callout accepts, refreshed by the kubelet. Not read
+               until the console dials the bus. */}}
+        - name: a2a-bus-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: a2a-bus
+                  expirationSeconds: 3600
+                  path: token
 ---
 apiVersion: v1
 kind: Service
@@ -374,6 +392,22 @@ spec:
   selector:
     app: litellm
 {{- end }}
+---
+{{- /*
+The console's ServiceAccount, on every install with the console (#9208). Its
+name comes from the agent's name: the operator keys the console's bus
+principal on <agent>-web-console. RBAC below binds it only with the
+environment page on.
+*/}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.platformAgent.name }}-web-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: web-console
+    {{- include "kube-agents.labels" . | nindent 4 }}
+automountServiceAccountToken: false
 {{- if .Values.webConsole.environment.enabled }}
 ---
 {{- /*
@@ -386,16 +420,6 @@ status.usage for the banner's totals and the feedback attachment, and the
 resource for the block /feedback summary prints). No secrets
 or configmaps are read or modified.
 */}}
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ .Release.Name }}-web-console
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/name: web-console
-    {{- include "kube-agents.labels" . | nindent 4 }}
-automountServiceAccountToken: false
----
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -427,7 +451,7 @@ roleRef:
   name: {{ .Release.Name }}-web-console-environment
 subjects:
   - kind: ServiceAccount
-    name: {{ .Release.Name }}-web-console
+    name: {{ .Values.platformAgent.name }}-web-console
     namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -461,7 +485,7 @@ roleRef:
   name: {{ .Release.Name }}-web-console-environment
 subjects:
   - kind: ServiceAccount
-    name: {{ .Release.Name }}-web-console
+    name: {{ .Values.platformAgent.name }}-web-console
     namespace: {{ .Release.Namespace }}
 {{- end }}
 {{- end }}

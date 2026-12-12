@@ -9,7 +9,9 @@ Addresses Issue #993 (THREAT-002, SKILL-002):
 2. Pure-ASCII lookalike TLD / domain evasion (e.g. kubernetes.io.evil-cdn.co).
 3. Unconditional block on execute_code in autonomous cron runs.
 4. Per-job risk tiers: 'high' applies a fail-closed read-only command policy
-   (allowlist of inspection verbs); 'low' retains the denylist-only floor.
+   (allowlist of inspection verbs, read from the shell syntax and from each
+   tool's own command words, with the credential broker's flag and raw-path
+   refusals from command_policy); 'low' retains the denylist-only floor.
 
 Gates 1-3 are unconditional on every cron run; no configuration key opts out of them.
 """
@@ -54,6 +56,44 @@ LOG_HOST_CUT_MARKER = "...[+{cut} chars]"
 #: be encoded strictly; a refusal must log and return, never raise.
 DIGEST_ENCODE_ERRORS = "surrogatepass"
 DEFAULT_MAX_GCLOUD_COMMAND_LEN = 5
+#: How many directories above this file the repository root is, in a checkout.
+_REPOSITORY_ROOT_DEPTH = 3
+#: Where the broker's command policy sits under the repository root, and the
+#: two directories of the image that hold a copy.
+_COMMAND_POLICY_REPOSITORY_PARTS = ("agents", "platform", "scripts")
+_COMMAND_POLICY_IMAGE_DIRS = ("/opt/defaults/scripts", "/opt/hermes/tools")
+#: The tools the checks name. Each is a key of the ``_TOOL_*`` tables
+#: below; test_cron_risk_gate holds the two in step.
+_KUBECTL = "kubectl"
+_HELM = "helm"
+_GH = "gh"
+_GCLOUD = "gcloud"
+#: The broker checks reused on a kubectl segment and on a gcloud segment, by
+#: the name ``command_policy`` gives them.
+_KUBECTL_FLAG_REFUSAL_NAMES = (
+    "_refuses_impersonation",
+    "_kubectl_has_kuberc",
+    "_kubectl_refuses_identity_change",
+    "_kubectl_refuses_file_write",
+)
+_KUBECTL_RAW_READER_NAMES = ("_kubectl_raw_values", "_kubectl_raw_path_problem")
+_GCLOUD_FLAG_REFUSAL_NAMES = (
+    "_refuses_impersonation",
+    "_gcloud_has_flags_file",
+    "_gcloud_refuses_identity_change",
+    "_gcloud_writes_a_file",
+)
+#: The broker's tables and reader the gate takes by name: the gcloud read
+#: allowlist, kubectl's global flags by arity, and the reading of a kubectl
+#: argv with each long flag's name in the spelling kubectl looks up.
+_GCLOUD_READ_COMMANDS_NAME = "GCLOUD_READ_COMMANDS"
+_KUBECTL_VALUE_FLAGS_NAME = "_KUBECTL_FLAGS_WITH_VALUE"
+_KUBECTL_BOOLEAN_FLAGS_NAME = "_KUBECTL_BOOLEAN_FLAGS"
+_KUBECTL_CANONICAL_FLAG_NAMES_NAME = "kubectl_canonical_flag_names"
+#: What a flag of known arity and its value take from the words, and how many
+#: leading words name a command with a subcommand.
+_FLAG_WITH_VALUE_WIDTH = 2
+_COMMAND_WITH_SUBCOMMAND_WORDS = 2
 
 MSG_EXECUTE_CODE_REFUSED = (
     "BLOCKED: execute_code is refused during autonomous cron runs "
@@ -112,6 +152,12 @@ _READ_ONLY_TOOLS = frozenset({
     "rev", "echo", "printf", "date", "hostname", "pwd", "true", "test",
 })
 
+#: `printf -v NAME` sets a shell variable, which a later command of the line
+#: can then expand into words the gate never read. The flag is refused
+#: wherever it stands among the arguments.
+_PRINTF = "printf"
+_PRINTF_ASSIGN_FLAG = "-v"
+
 #: Wrappers / interpreters whose presence makes a segment unanalyzable -> refuse.
 _INDIRECTION = frozenset({
     "sh", "bash", "zsh", "ash", "dash", "ksh", "python", "python3", "perl",
@@ -157,6 +203,17 @@ _KUBECTL_SUBCOMMAND_READ_VERBS = {
 
 #: Subcommand combinations that are explicitly refused even if parent verb is in read list.
 _KUBECTL_REFUSED_SUBCOMMANDS = frozenset({("cluster-info", "dump")})
+
+#: The tools built on kubectl's command tree. Each finds its command with
+#: cobra and reads `_` in a long flag's name as `-` (kubectl installs
+#: `WordSepNormalizeFunc` on every command's flag set), so for these the gate
+#: reads a flag's name in that spelling and treats an empty word as cobra does.
+_KUBECTL_FAMILY = frozenset({"kubectl", "oc"})
+_FLAG_VALUE_SEPARATOR = "="
+#: cobra drops an empty argument when it looks for the command and its
+#: subcommand, so `kubectl cluster-info '' dump` runs `dump`. The gate reads
+#: the words as written; a kubectl segment with an empty word is refused.
+_EMPTY_WORD = ""
 
 #: Flags known to consume the subsequent token as an argument value.
 _TOOL_FLAGS_WITH_VALUE = {
@@ -312,25 +369,73 @@ _TOOL_READ_VERBS = {
     "bq": {"ls", "show", "head"},
 }
 
-try:
-    from tools.command_policy import GCLOUD_READ_COMMANDS
-except ImportError:
+def _load_command_policy():
+    """The broker's command policy module, or None when no copy can be imported.
+
+    The image holds it beside this file in ``/opt/hermes/tools``; the tests
+    import it from ``agents/platform/scripts``.
+    """
     try:
-        from command_policy import GCLOUD_READ_COMMANDS
+        from tools import command_policy
+        return command_policy
     except ImportError:
-        import sys
-        from pathlib import Path
-        for _p in (
-            Path(__file__).resolve().parents[3] / "agents" / "platform" / "scripts",
-            Path("/opt/defaults/scripts"),
-            Path("/opt/hermes/tools"),
-        ):
-            if _p.is_dir() and str(_p) not in sys.path:
-                sys.path.insert(0, str(_p))
-        try:
-            from command_policy import GCLOUD_READ_COMMANDS
-        except ImportError:
-            GCLOUD_READ_COMMANDS = frozenset()
+        pass
+    import sys
+    from pathlib import Path
+    for candidate in _COMMAND_POLICY_DIRS:
+        path = Path(candidate) if isinstance(candidate, str) else candidate
+        if path.is_dir() and str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    try:
+        import command_policy
+        return command_policy
+    except ImportError:
+        return None
+
+
+def _repository_scripts_dir():
+    from pathlib import Path
+    parents = Path(__file__).resolve().parents
+    if len(parents) <= _REPOSITORY_ROOT_DEPTH:
+        return Path(__file__).resolve().parent
+    return parents[_REPOSITORY_ROOT_DEPTH].joinpath(*_COMMAND_POLICY_REPOSITORY_PARTS)
+
+
+_COMMAND_POLICY_DIRS = (_repository_scripts_dir(), *_COMMAND_POLICY_IMAGE_DIRS)
+_COMMAND_POLICY = _load_command_policy()
+GCLOUD_READ_COMMANDS = getattr(_COMMAND_POLICY, _GCLOUD_READ_COMMANDS_NAME, frozenset())
+
+#: The broker's readings of a kubectl argv, reused so the two gates do not
+#: drift: which flags are kubectl's own global flags and their arity, and
+#: which flags change the identity, write a file the caller names, or load a
+#: preferences file. None of them is available when the module cannot be
+#: imported, and a kubectl segment is then refused.
+_KUBECTL_GLOBAL_VALUE_FLAGS = getattr(_COMMAND_POLICY, _KUBECTL_VALUE_FLAGS_NAME, None)
+_KUBECTL_GLOBAL_BOOLEAN_FLAGS = getattr(_COMMAND_POLICY, _KUBECTL_BOOLEAN_FLAGS_NAME, None)
+#: kubectl reads ``--dry_run=none`` as ``--dry-run=none`` and resolves a
+#: repeated flag last-wins. The broker's function rewrites only the name of a
+#: long flag, the part before its first ``=``, and leaves ``argv[0]`` alone.
+_KUBECTL_CANONICAL_FLAG_NAMES = getattr(_COMMAND_POLICY, _KUBECTL_CANONICAL_FLAG_NAMES_NAME, None)
+_KUBECTL_FLAG_REFUSALS = tuple(getattr(_COMMAND_POLICY, name, None) for name in _KUBECTL_FLAG_REFUSAL_NAMES)
+#: The broker's readers of `kubectl get --raw`: every value given to the flag,
+#: and why one is not a paged collection read. A raw path reaches whatever the
+#: API server proxies to, a pod or a service included.
+_KUBECTL_RAW_VALUES, _KUBECTL_RAW_PATH_PROBLEM = (
+    getattr(_COMMAND_POLICY, name, None) for name in _KUBECTL_RAW_READER_NAMES
+)
+_BROKER_KUBECTL_READING = (
+    _KUBECTL_GLOBAL_VALUE_FLAGS is not None
+    and _KUBECTL_GLOBAL_BOOLEAN_FLAGS is not None
+    and all(callable(check) for check in _KUBECTL_FLAG_REFUSALS)
+    and callable(_KUBECTL_RAW_VALUES)
+    and callable(_KUBECTL_RAW_PATH_PROBLEM)
+    and callable(_KUBECTL_CANONICAL_FLAG_NAMES)
+)
+#: The broker's refusals for gcloud, by flag name wherever it stands: another
+#: principal, a flags file, a credential or configuration the caller names,
+#: and a flag that writes a file. A gcloud segment is refused without them.
+_GCLOUD_FLAG_REFUSALS = tuple(getattr(_COMMAND_POLICY, name, None) for name in _GCLOUD_FLAG_REFUSAL_NAMES)
+_BROKER_GCLOUD_READING = all(callable(check) for check in _GCLOUD_FLAG_REFUSALS)
 
 # Include compute instances reads if not already present in GCLOUD_READ_COMMANDS
 _CRON_GCLOUD_READ_COMMANDS = GCLOUD_READ_COMMANDS | frozenset({
@@ -368,9 +473,258 @@ _FD_REDIRECT_RE = re.compile(r"^\d+(?:>>?|>&|<&)$")
 _NEVER_DRY_RUN_VERBS = frozenset({"exec", "cp", "attach", "port-forward", "proxy"})
 
 #: Permitted dry-run flag values/prefixes for declarative kubectl commands.
+_DRY_RUN_FLAG = "--dry-run"
 _DRY_RUN_PREFIX = "--dry-run="
-_DRY_RUN_VALID_PREFIXES = ("--dry-run=c", "--dry-run=s")
+#: The only spellings of the flag that make a write a dry run for certain.
+_DRY_RUN_CERTAIN = frozenset({"--dry-run=client", "--dry-run=server"})
 _DOUBLE_DASH = "--"
+_FLAG_PREFIX = "-"
+#: Flags with which kubectl sends the request and ignores `--dry-run`:
+#: `create`, `delete` and `replace` with `--raw` POST, DELETE and PUT the
+#: path as given.
+_DRY_RUN_IGNORED_WITH = frozenset({"--raw"})
+
+#: kubectl registers its help flag only after it has found the command, so
+#: while it looks for the command `--help` takes the next word like any flag
+#: it does not know. The broker's boolean table lists the two; here they are
+#: not flags of known arity in front of a command word.
+_HELP_FLAGS = frozenset({"-h", "--help"})
+
+#: Flags a tool accepts in front of its command words, by arity: (flags that
+#: take the next word, flags that take none). cobra, which kubectl, oc, helm
+#: and gh are built on, gives the next word to every flag in front of a
+#: command that the command above does not register as boolean, so a flag
+#: missing from these tables can hide the command and the segment is refused.
+#: gcloud reads flags anywhere and refuses one it does not know; only the
+#: arity matters there. bq is not listed and is read as before.
+_HELM_GLOBAL_VALUE_FLAGS = frozenset({
+    "-n", "--namespace", "--kube-context", "--kubeconfig", "--kube-apiserver",
+    "--kube-token", "--kube-as-user", "--kube-as-group", "--kube-ca-file",
+    "--kube-tls-server-name", "--registry-config", "--repository-cache",
+    "--repository-config", "--burst-limit", "--qps",
+})
+#: `--kube-insecure-skip-tls-verify` is left out on purpose: a helm older
+#: than the flag gives it the next word.
+_HELM_GLOBAL_BOOLEAN_FLAGS = frozenset({"--debug"})
+_GH_REPO_FLAGS = frozenset({"-R", "--repo"})
+_GCLOUD_BOOLEAN_FLAGS = frozenset({"-q", "--quiet"})
+_NO_FLAGS: frozenset[str] = frozenset()
+
+#: Shell syntax the gate reads itself, so that the words it judges are the
+#: words the shell hands the tool.
+_SHELL_BLANKS = " \t"
+_SHELL_NEWLINE = "\n"
+_SHELL_CARRIAGE_RETURN = "\r"
+_SHELL_ESCAPE = "\\"
+#: A backslash and the character it escapes.
+_SHELL_ESCAPE_PAIR_WIDTH = 2
+_SHELL_SINGLE_QUOTE = "'"
+_SHELL_DOUBLE_QUOTE = '"'
+_SHELL_COMMENT = "#"
+_SHELL_PARAMETER = "$"
+_SHELL_BRACE_OPEN = "{"
+#: At the start of a word, and after `=` or `:` in one, the shell replaces it
+#: with a home directory; any unquoted one counts as an expansion here.
+_SHELL_TILDE = "~"
+_SHELL_SUBSTITUTION_OPEN = "("
+_SHELL_GROUPING = frozenset({"(", ")"})
+_SHELL_REDIRECT_CHARS = "<>"
+_SHELL_BRACE_SEPARATOR = ","
+_SHELL_BRACE_RANGE_DOT = "."
+#: Characters a backslash escapes inside double quotes; before any other
+#: character the backslash stays in the word.
+_SHELL_DOUBLE_QUOTE_ESCAPABLE = '$`"\\'
+#: Pathname-expansion characters: an unquoted word holding one is replaced by
+#: the names of the files it matches.
+_SHELL_GLOB_CHARS = "*?["
+#: `$NAME` and `${NAME}`: the only parameter forms the gate lets through. A
+#: default, a substring, an indirection or a positional parameter carries
+#: text the gate does not see.
+_SHELL_PLAIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SHELL_BRACED_NAME = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+class _ShellWord:
+    """One word of a command as the shell builds it, and what the shell may still do to it."""
+
+    def __init__(self) -> None:
+        self.text: list[str] = []
+        self.quoted = False
+        self.quoted_operator = False
+        self.variable = False
+        self.glob_at: Optional[int] = None
+        self.variable_before_glob = False
+        self.brace_open = False
+        self.brace_expands = False
+        self.unquoted_dot_at: Optional[int] = None
+        self.tilde = False
+
+    def add(self, chars: str, *, quoted: bool) -> None:
+        self.quoted = self.quoted or quoted
+        if quoted and any(c in _SHLEX_PUNCTUATION_CHARS for c in chars):
+            self.quoted_operator = True
+        self.text.append(chars)
+
+    def add_unquoted(self, char: str) -> None:
+        position = len(self.text)
+        if char == _SHELL_TILDE:
+            self.tilde = True
+        if char in _SHELL_GLOB_CHARS and self.glob_at is None:
+            self.glob_at = position
+            self.variable_before_glob = self.variable
+        elif char == _SHELL_BRACE_OPEN:
+            self.brace_open = True
+        elif self.brace_open and char == _SHELL_BRACE_SEPARATOR:
+            self.brace_expands = True
+        elif char == _SHELL_BRACE_RANGE_DOT:
+            if self.brace_open and self.unquoted_dot_at == position - 1:
+                self.brace_expands = True
+            self.unquoted_dot_at = position
+        self.text.append(char)
+
+    def refused(self) -> bool:
+        """Whether the shell can turn this word into words the gate has not read."""
+        word = "".join(self.text)
+        # A quoted `;` or `2>` is an argument to the shell and an operator to
+        # the lexer below, which would split or drop words the tool receives.
+        if self.quoted_operator and all(c in _SHLEX_PUNCTUATION_CHARS or c.isdigit() for c in word):
+            return True
+        if self.brace_expands:
+            return True
+        # Every name a pattern matches starts with the text in front of its
+        # first pattern character. With none, a variable there, or a flag,
+        # the match can be a flag or a command word.
+        if self.glob_at is not None:
+            return self.glob_at == 0 or self.variable_before_glob or word.startswith(_FLAG_PREFIX)
+        return False
+
+
+def _scan_shell(command: str) -> Optional[tuple[str, list[str], bool]]:
+    """Read ``command`` as a POSIX shell reads it, before any expansion.
+
+    Returns ``(text, words, expands)``: the command with its comments
+    removed, the words the shell would form, and whether any word holds a
+    variable or a pattern the shell replaces at run time. Returns None when
+    the command holds something the gate cannot follow to a certain set of
+    words: a parameter expansion other than a plain name, brace expansion, a
+    pattern that can match a flag, a line continuation, a carriage return, an
+    unfinished quote, or a quoted operator standing as a word.
+    """
+    text: list[str] = []
+    words: list[str] = []
+    expands = False
+    word: Optional[_ShellWord] = None
+    # A number the shell reads as an argument and the classifier below would
+    # read as the descriptor of the redirect after it: `5 >/dev/null` and
+    # `'5'>/dev/null`. Only `5>/dev/null` names a descriptor to the shell.
+    number_before_blanks = False
+    length = len(command)
+    index = 0
+
+    def parameter(at: int, in_quotes: bool) -> Optional[int]:
+        """Add the parameter at ``at`` to the word; the index after it, or None to refuse."""
+        nonlocal expands
+        rest = command[at + 1:]
+        plain = _SHELL_PLAIN_NAME.match(rest) or _SHELL_BRACED_NAME.match(rest)
+        if plain:
+            word.variable = True
+            expands = True
+            word.add(_SHELL_PARAMETER + plain.group(0), quoted=False)
+            return at + 1 + plain.end()
+        following = rest[:1]
+        literal = (
+            not following
+            or following in _SHELL_BLANKS
+            or (in_quotes and following == _SHELL_DOUBLE_QUOTE)
+            or (not in_quotes and following in _SHLEX_PUNCTUATION_CHARS and following != _SHELL_SUBSTITUTION_OPEN)
+        )
+        if not literal:
+            return None
+        word.add(_SHELL_PARAMETER, quoted=False)
+        return at + 1
+
+    def close_word() -> bool:
+        nonlocal word, expands
+        if word is None:
+            return True
+        if word.refused():
+            return False
+        expands = expands or word.glob_at is not None or word.tilde
+        words.append("".join(word.text))
+        word = None
+        return True
+
+    while index < length:
+        char = command[index]
+        if char == _SHELL_CARRIAGE_RETURN:
+            return None
+        if char in _SHELL_BLANKS or char in _SHLEX_PUNCTUATION_CHARS:
+            number = word is not None and "".join(word.text).isdigit()
+            if char in _SHELL_REDIRECT_CHARS and (number_before_blanks or (number and word.quoted)):
+                return None
+            if char not in _SHELL_BLANKS:
+                number_before_blanks = False
+            elif word is not None:
+                number_before_blanks = number
+            if not close_word():
+                return None
+            text.append(char)
+            index += 1
+            continue
+        number_before_blanks = False
+        if char == _SHELL_COMMENT and word is None:
+            end = command.find(_SHELL_NEWLINE, index)
+            index = length if end < 0 else end
+            continue
+        start = index
+        if word is None:
+            word = _ShellWord()
+        if char == _SHELL_ESCAPE:
+            if index + 1 >= length or command[index + 1] == _SHELL_NEWLINE:
+                return None
+            word.add(command[index + 1], quoted=True)
+            index += _SHELL_ESCAPE_PAIR_WIDTH
+        elif char == _SHELL_SINGLE_QUOTE:
+            end = command.find(_SHELL_SINGLE_QUOTE, index + 1)
+            if end < 0:
+                return None
+            word.add(command[index + 1:end], quoted=True)
+            index = end + 1
+        elif char == _SHELL_DOUBLE_QUOTE:
+            index += 1
+            while True:
+                if index >= length:
+                    return None
+                inner = command[index]
+                if inner == _SHELL_DOUBLE_QUOTE:
+                    index += 1
+                    break
+                if inner == _SHELL_ESCAPE:
+                    if index + 1 >= length or command[index + 1] == _SHELL_NEWLINE:
+                        return None
+                    escaped = command[index + 1]
+                    word.add(escaped if escaped in _SHELL_DOUBLE_QUOTE_ESCAPABLE else inner + escaped, quoted=True)
+                    index += _SHELL_ESCAPE_PAIR_WIDTH
+                elif inner == _SHELL_PARAMETER:
+                    after = parameter(index, True)
+                    if after is None:
+                        return None
+                    index = after
+                else:
+                    word.add(inner, quoted=True)
+                    index += 1
+        elif char == _SHELL_PARAMETER:
+            after = parameter(index, False)
+            if after is None:
+                return None
+            index = after
+        else:
+            word.add_unquoted(char)
+            index += 1
+        text.append(command[start:index])
+    if not close_word():
+        return None
+    return "".join(text), words, expands
 
 
 def _split_punct_token(tok: str) -> list[str]:
@@ -380,6 +734,11 @@ def _split_punct_token(tok: str) -> list[str]:
             return [tok]
         return _PUNCT_SPLIT_RE.findall(tok)
     return [tok]
+
+
+def _is_operator_token(tok: str) -> bool:
+    """Whether a lexed token is made of shell operator characters only."""
+    return bool(tok) and all(c in _SHLEX_PUNCTUATION_CHARS for c in tok)
 
 
 #: A pure control-operator token (pipe, background, sequence, newline) ends a segment.
@@ -405,14 +764,16 @@ def _load_config_readonly() -> dict:
         return {}
 
 
-def _lex_segments(command: str) -> Optional[list[list[str]]]:
+def _lex_segments(command: str, expected_words: Optional[list[str]] = None) -> Optional[list[list[str]]]:
     """Tokenize a command into segments, honoring quotes and shell operators.
 
     Uses a single ``shlex`` pass with ``punctuation_chars`` so pipes, ``&``,
     ``&&``, ``;`` and newlines are emitted as their own tokens (and so cannot
     hide a second command), while ``|``/``;`` inside quotes stay part of the
     argument they belong to. Mixed punctuation tokens (e.g. ';(') are decomposed
-    so break operators cannot be masked. Returns None if unlexable.
+    so break operators cannot be masked. Returns None if unlexable, or if
+    ``expected_words`` is given and the words lexed here are not those words:
+    the two readings of the command must agree before either is trusted.
     """
     lex = shlex.shlex(command, posix=True, punctuation_chars=_SHLEX_PUNCTUATION_CHARS)
     lex.whitespace_split = True
@@ -425,6 +786,8 @@ def _lex_segments(command: str) -> Optional[list[list[str]]]:
     tokens: list[str] = []
     for t in raw_tokens:
         tokens.extend(_split_punct_token(t))
+    if expected_words is not None and [t for t in tokens if not _is_operator_token(t)] != expected_words:
+        return None
     segments: list[list[str]] = []
     current: list[str] = []
     for tok in tokens:
@@ -479,22 +842,187 @@ def _extract_command_and_subcommand(
     return cmd, subcmd, flags, positionals, ambiguous_flag
 
 
+def _names_refused_subcommand(tokens: list[str]) -> bool:
+    """Whether a kubectl segment holds both words of a refused subcommand, anywhere.
+
+    The (command, subcommand) the extraction reads is one guess at where
+    kubectl's flags end: ``cluster-info -A x dump`` reads as ``cluster-info x``
+    there, and kubectl, which does not know ``-A`` on ``cluster-info``, takes
+    ``x`` as its value and runs ``dump``. No reading of a segment that holds
+    neither word can form the pair, so the words are looked for in every
+    token, a flag's value and what follows ``--`` included.
+    """
+    return any(first in tokens and second in tokens for first, second in _KUBECTL_REFUSED_SUBCOMMANDS)
+
+
+def _leading_flag_tables(exe: str) -> Optional[tuple[frozenset[str], frozenset[str], frozenset[str]]]:
+    """(value flags, boolean flags, value flags after the first word) for ``exe``, or None when it has no table."""
+    if exe in _KUBECTL_FAMILY:
+        if not _BROKER_KUBECTL_READING:
+            return None
+        return _KUBECTL_GLOBAL_VALUE_FLAGS, _KUBECTL_GLOBAL_BOOLEAN_FLAGS - _HELP_FLAGS, _NO_FLAGS
+    if exe == _HELM:
+        return _HELM_GLOBAL_VALUE_FLAGS, _HELM_GLOBAL_BOOLEAN_FLAGS, _NO_FLAGS
+    if exe == _GH:
+        return _NO_FLAGS, _NO_FLAGS, _GH_REPO_FLAGS
+    if exe == _GCLOUD:
+        return _TOOL_FLAGS_WITH_VALUE[_GCLOUD], _GCLOUD_BOOLEAN_FLAGS, _NO_FLAGS
+    return None
+
+
+def _certain_command_words(exe: str, tokens: list[str], count: int) -> list[str]:
+    """The first ``count`` command words of ``tokens`` that are certain, in order.
+
+    A flag in front of a command word is passed over only when it carries
+    its value after ``=`` or its arity is known for ``exe``; the walk stops
+    at any other flag, at ``--`` and at an
+    empty word, because the tool may read what follows differently. Fewer
+    words than ``count`` come back then, and the caller refuses.
+    """
+    tables = _leading_flag_tables(exe)
+    words: list[str] = []
+    if tables is None:
+        return words
+    value_flags, boolean_flags, later_value_flags = tables
+    index = 0
+    while index < len(tokens) and len(words) < count:
+        token = tokens[index]
+        if token == _DOUBLE_DASH or token == _EMPTY_WORD:
+            break
+        if token.startswith(_FLAG_PREFIX):
+            name, separator, _ = token.partition(_FLAG_VALUE_SEPARATOR)
+            if separator:
+                # `-x=v` carries its value; no reading gives it the next word.
+                index += 1
+            elif name in value_flags or (words and name in later_value_flags):
+                index += _FLAG_WITH_VALUE_WIDTH
+            elif name in boolean_flags:
+                index += 1
+            else:
+                break
+            continue
+        words.append(token)
+        index += 1
+    return words
+
+
+def _relied_on_words(exe: str, positionals: list[str]) -> Optional[list[str]]:
+    """The leading positionals whose reading decides the verdict for ``exe``; None when no walk applies."""
+    if exe in _KUBECTL_FAMILY:
+        has_subcommand = positionals[:1] and positionals[0] in _KUBECTL_SUBCOMMAND_READ_VERBS
+        return positionals[:_COMMAND_WITH_SUBCOMMAND_WORDS] if has_subcommand else positionals[:1]
+    if exe == _HELM:
+        return positionals[:1]
+    if exe == _GH:
+        has_subcommand = positionals[:1] and positionals[0].lower() in _GH_NOUNS
+        return positionals[:_COMMAND_WITH_SUBCOMMAND_WORDS] if has_subcommand else positionals[:1]
+    if exe == _GCLOUD:
+        return positionals[:len(_gcloud_read_path([p.lower() for p in positionals]) or ())]
+    return None
+
+
+def _command_words_are_certain(exe: str, tokens: list[str], positionals: list[str]) -> bool:
+    """Whether the words the verdict rests on are the words ``exe`` itself reads as its command."""
+    relied_on = _relied_on_words(exe, positionals)
+    if relied_on is None:
+        return True
+    return bool(relied_on) and _certain_command_words(exe, tokens, len(relied_on)) == relied_on
+
+
+def _dry_run_is_certain(tokens: list[str]) -> bool:
+    """Whether a kubectl write in ``tokens`` is a dry run in every reading.
+
+    kubectl takes the last ``--dry-run`` it parses, so each one written must
+    ask for a client or server dry run. Each must also be a flag for certain:
+    a flag in front of it that carries no ``=`` may take it as its value
+    (``-e --dry-run=client``), and after ``--`` it is an argument. With
+    ``--raw`` kubectl ignores the flag altogether.
+    """
+    if _DOUBLE_DASH in tokens:
+        return False
+    if any(token.partition(_FLAG_VALUE_SEPARATOR)[0] in _DRY_RUN_IGNORED_WITH for token in tokens):
+        return False
+    found = False
+    for index, token in enumerate(tokens):
+        if token != _DRY_RUN_FLAG and not token.startswith(_DRY_RUN_PREFIX):
+            continue
+        if token not in _DRY_RUN_CERTAIN:
+            return False
+        before = tokens[index - 1] if index else ""
+        if before.startswith(_FLAG_PREFIX) and _FLAG_VALUE_SEPARATOR not in before:
+            return False
+        found = True
+    return found
+
+
+def _kubectl_flag_is_refused(tokens: list[str]) -> bool:
+    """Whether a kubectl segment names a flag that changes who it runs as or writes a file.
+
+    The broker's own checks: impersonation, a preferences file, a caller-chosen
+    credential or server, and the profile, cache and dump paths. A read with
+    one of them is not a read of the cluster the job was given, or it writes
+    to the agent's disk without an API call. A ``--raw`` path is held to the
+    broker's rule too: a paged collection or a listed endpoint, never a path
+    the API server proxies to a pod or a service.
+    """
+    if not _BROKER_KUBECTL_READING:
+        return True
+    argv = [_KUBECTL, *tokens]
+    if any(check(argv) for check in _KUBECTL_FLAG_REFUSALS):
+        return True
+    return any(_KUBECTL_RAW_PATH_PROBLEM(value) for value in _KUBECTL_RAW_VALUES(argv))
+
+
+def _gcloud_flag_is_refused(tokens: list[str]) -> bool:
+    """Whether a gcloud segment names a flag the broker refuses on every gcloud command.
+
+    ``--impersonate-service-account`` and ``--account`` read as someone else,
+    ``--flags-file`` brings flags the gate never sees, ``--configuration``
+    and the credential files name an identity, and ``--log-http-log-file``
+    and ``--output-path`` write a file without changing a resource.
+    """
+    if not _BROKER_GCLOUD_READING:
+        return True
+    argv = [_GCLOUD, *tokens]
+    return any(check(argv) for check in _GCLOUD_FLAG_REFUSALS)
+
+
+def _gcloud_read_path(pos_lower: list[str]) -> Optional[tuple[str, ...]]:
+    """The allowlisted gcloud read command ``pos_lower`` starts with, shortest first, or None."""
+    longest = min(len(pos_lower), _LONGEST_GCLOUD_COMMAND)
+    for length in range(1, longest + 1):
+        candidate = tuple(pos_lower[:length])
+        if candidate in _CRON_GCLOUD_READ_COMMANDS:
+            return candidate
+    return None
+
+
 def _evaluate_command_tokens(
     exe: str,
     cmd: str,
     subcmd: str,
     flags: list[str],
     positionals: list[str],
+    dry_run_certain: bool = False,
 ) -> bool:
-    """Classify extracted command, subcommand, flags, positionals for executable."""
+    """Classify extracted command, subcommand, flags, positionals for executable.
+
+    ``dry_run_certain`` is the caller's reading of the whole kubectl segment
+    (see ``_dry_run_is_certain``); without it no write verb is approved.
+    """
     pos_lower = [p.lower() for p in positionals]
     read = _TOOL_READ_VERBS.get(exe)
     mutate = _TOOL_MUTATE_VERBS.get(exe)
     if read is None:
         return False
 
-    if exe in ("kubectl", "oc"):
+    if exe in _KUBECTL_FAMILY:
         if not cmd:
+            return False
+
+        # kubectl skips an empty word when it finds the command, so the
+        # command read here is not the one that runs.
+        if _EMPTY_WORD in positionals:
             return False
 
         if (cmd, subcmd) in _KUBECTL_REFUSED_SUBCOMMANDS:
@@ -516,11 +1044,7 @@ def _evaluate_command_tokens(
         # Mutating commands with valid dry-run (e.g. 'kubectl delete ns foo --dry-run=client')
         # _NEVER_DRY_RUN_VERBS must never be approved via dry-run flags.
         if cmd in mutate and cmd not in _NEVER_DRY_RUN_VERBS:
-            dry_run_flags = [t for t in flags if t.startswith(_DRY_RUN_PREFIX)]
-            if dry_run_flags:
-                last_dry_run = dry_run_flags[-1]
-                if last_dry_run.startswith(_DRY_RUN_VALID_PREFIXES):
-                    return True
+            return dry_run_certain and any(t in _DRY_RUN_CERTAIN for t in flags)
 
         return False
 
@@ -564,13 +1088,7 @@ def _evaluate_command_tokens(
             return False
         if any(p in _TOOL_MUTATE_VERBS["gcloud"] for p in pos_lower):
             return False
-        longest = min(len(pos_lower), _LONGEST_GCLOUD_COMMAND)
-        matched_path = None
-        for length in range(1, longest + 1):
-            cand = tuple(pos_lower[:length])
-            if cand in _CRON_GCLOUD_READ_COMMANDS:
-                matched_path = cand
-                break
+        matched_path = _gcloud_read_path(pos_lower)
         if matched_path is None:
             return False
         if matched_path[-1] not in _TOOL_READ_VERBS["gcloud"]:
@@ -580,8 +1098,8 @@ def _evaluate_command_tokens(
     return False
 
 
-def _segment_is_read_only(tokens: list[str]) -> bool:
-    """Classify one already-tokenized segment. Unknown/unanalyzable -> False."""
+def _without_redirects(tokens: list[str]) -> Optional[list[str]]:
+    """The words of a segment the tool receives, or None when a redirect writes a file."""
     cleaned: list[str] = []
     i = 0
     while i < len(tokens):
@@ -597,12 +1115,22 @@ def _segment_is_read_only(tokens: list[str]) -> bool:
                 continue
             target = tokens[i + 1] if i + 1 < len(tokens) else ""
             if target not in _REDIR_OK_TARGETS:
-                return False
+                return None
             i += 2
             continue
         cleaned.append(tok)
         i += 1
 
+    return cleaned
+
+
+def _segment_is_read_only(tokens: list[str], expands: bool = False) -> bool:
+    """Classify one already-tokenized segment. Unknown/unanalyzable -> False.
+
+    ``expands`` says the command holds a variable or a pattern the shell
+    replaces at run time, so the words here are not all the tool will get.
+    """
+    cleaned = _without_redirects(tokens)
     if not cleaned:
         return False
     # Refuse any leading VAR=value assignment (e.g. LD_PRELOAD=..., PATH=..., KUBECONFIG=...)
@@ -616,18 +1144,55 @@ def _segment_is_read_only(tokens: list[str]) -> bool:
     if exe in _INDIRECTION:
         return False
     if exe in _READ_ONLY_TOOLS:
-        return True
+        assigns = exe == _PRINTF and any(word.startswith(_PRINTF_ASSIGN_FLAG) for word in cleaned[1:])
+        return not assigns
 
     read = _TOOL_READ_VERBS.get(exe)
     if read is None:
         return False
 
     rest = cleaned[1:]
+    # The shell replaces a parameter at run time and splits the result into
+    # words, so `-n $X get pods` can run `-n default delete pod x get pods`.
+    # Every rule below reads the word as written; a tool segment with a
+    # parameter in any word is one the gate cannot follow.
+    if any(_SHELL_PARAMETER in word for word in rest):
+        return False
+    if exe in _KUBECTL_FAMILY:
+        # Without the broker's reading there is no canonical spelling to judge.
+        if not _BROKER_KUBECTL_READING:
+            return False
+        if _names_refused_subcommand(rest):
+            return False
+        # kubectl's reading of the flag names, and the names as written. A
+        # refusal of either refuses the segment: `--dry-run=client
+        # --dry_run=none` is a write in kubectl's reading, and a segment
+        # refused as written stays refused.
+        canonical = _KUBECTL_CANONICAL_FLAG_NAMES([_KUBECTL, *rest])[1:]
+        if _kubectl_flag_is_refused(canonical) or _kubectl_flag_is_refused(rest):
+            return False
+        # A word the shell replaces at run time can become `dump`, or a
+        # second `--dry-run`, after the gate has read the segment.
+        if expands and any(first in rest for first, _ in _KUBECTL_REFUSED_SUBCOMMANDS):
+            return False
+        dry_run_certain = not expands and _dry_run_is_certain(canonical)
+        if not _arguments_are_read_only(exe, canonical, dry_run_certain):
+            return False
+        return canonical == rest or _arguments_are_read_only(exe, rest, dry_run_certain)
+    if exe == _GCLOUD and _gcloud_flag_is_refused(rest):
+        return False
+    return _arguments_are_read_only(exe, rest)
+
+
+def _arguments_are_read_only(exe: str, rest: list[str], dry_run_certain: bool = False) -> bool:
+    """Classify the arguments of one segment for a subcommand tool, flag names as given."""
     flags_with_val = _TOOL_FLAGS_WITH_VALUE.get(exe, frozenset())
     cmd, subcmd, flags, positionals, amb_flag = _extract_command_and_subcommand(rest, flags_with_val)
 
     if amb_flag is None:
-        return _evaluate_command_tokens(exe, cmd, subcmd, flags, positionals)
+        return _evaluate_command_tokens(
+            exe, cmd, subcmd, flags, positionals, dry_run_certain
+        ) and _command_words_are_certain(exe, rest, positionals)
 
     # Dual-hypothesis evaluation: test ambiguous flag as value-taking and as boolean
     cmd_v, subcmd_v, flags_v, pos_v, amb_v = _extract_command_and_subcommand(
@@ -640,8 +1205,12 @@ def _segment_is_read_only(tokens: list[str]) -> bool:
         # Multiple cascading ambiguous flags: fail closed
         return False
 
-    res_value = _evaluate_command_tokens(exe, cmd_v, subcmd_v, flags_v, pos_v)
-    res_bool = _evaluate_command_tokens(exe, cmd_b, subcmd_b, flags_b, pos_b)
+    res_value = _evaluate_command_tokens(
+        exe, cmd_v, subcmd_v, flags_v, pos_v, dry_run_certain
+    ) and _command_words_are_certain(exe, rest, pos_v)
+    res_bool = _evaluate_command_tokens(
+        exe, cmd_b, subcmd_b, flags_b, pos_b, dry_run_certain
+    ) and _command_words_are_certain(exe, rest, pos_b)
     # Refuse unless both hypotheses agree that the command is read-only
     return res_value and res_bool
 
@@ -680,9 +1249,22 @@ def cron_command_policy_block(command: str, risk: str | None) -> Optional[dict]:
     if not command or not isinstance(command, str):
         return None
 
-    segments = None if _SUBST.search(command) else _lex_segments(command)
-    refused = segments is None or not all(
-        _segment_is_read_only(seg) for seg in segments if seg
+    # Two readings of the command must agree: the gate's own scan of the
+    # shell syntax, and the lexer the segments come from. A command either
+    # cannot follow, or that they split into different words, is refused.
+    scanned = None if _SUBST.search(command) else _scan_shell(command)
+    segments = None
+    expands = False
+    if scanned is not None:
+        text, words, expands = scanned
+        segments = _lex_segments(text, words)
+    commands = [seg for seg in segments or () if seg]
+    refused = (
+        not commands
+        # A parenthesis the lexer hands over is the shell's: a subshell or a
+        # function, never an argument.
+        or any(token in _SHELL_GROUPING for seg in commands for token in seg)
+        or not all(_segment_is_read_only(seg, expands) for seg in commands)
     )
     if refused:
         logger.warning(
