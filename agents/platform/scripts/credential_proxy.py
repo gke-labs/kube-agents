@@ -24385,6 +24385,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # under, and never part of whether the verb is allowed.
                     with self._forge_job():
                         result = route(payload)
+                except vcs_broker.ProposalOpenedNotDraft as exc:
+                    # Refused, and the proposal is open on the forge all the
+                    # same: the task owns it and the write is logged, as on a
+                    # create that was answered. No claim token: it is not announced.
+                    if role == CALLER_ROLE_PROFILE and verb == PROPOSAL_CREATE_VERB:
+                        self._record_task_proposal(principal, exc.created, task_key)
+                    self._log_profile_write(principal, verb, exc.created, task_key)
+                    raise
                 except BaseException:
                     if fresh_branch is not None:
                         # The publish that would have made the branch failed;
