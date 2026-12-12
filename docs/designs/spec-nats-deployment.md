@@ -97,7 +97,7 @@ held by it only when it is False, not while it is Unknown (as without the export
 record naming a version no hop or running image has holds the bus unless every server runs it,
 when the walk takes the next step. A StatefulSet image newer than the record doesn't decide where
 the walk starts; the servers do. A server that answers with a version above the record raises
-the record, which the operator never lowers. Any change of the bus image waits for every server
+the record, which the operator lowers only to a version a server ran (amended 12/11, below). Any change of the bus image waits for every server
 to answer, except a roll back to the recorded version. That repair goes ahead unless an
 unanswering server started on an image above the record (or one with no version tag or a
 pre-release tag), its pod is missing or can't be read, or no server can be listed. The image must
