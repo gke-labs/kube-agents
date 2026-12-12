@@ -119,9 +119,11 @@ Environment:
         ``<AGENT_SERVICE_NAME>-a2a-inject``, which is what the operator
         renders under its eval flag).
     AGENT_INJECT_LOCAL_PORT: Local side of that port-forward (default
-        ``28099``). The remote side is always the Service's 8099.
+        ``28099``). The remote side is always the Service's 8099. A listener
+        already on the port that this process did not spawn is refused: the
+        door's token would go to whatever install it reaches.
     AGENT_INJECT_URL: A gateway base URL to use instead of spawning a
-        port-forward.
+        port-forward; the way to use a listener you opened yourself.
     AGENT_GATEWAY_LEASE: The gateway's Lease (default
         ``<AGENT_SERVICE_NAME>-a2a-gateway``). When it names a holder, the
         tunnel forwards to that pod rather than the Service, and finds the
@@ -164,8 +166,9 @@ Environment:
         waits for its task's terminal before the run is infrastructure and
         the task is cancelled; ``AGENT_INJECT_TIMEOUT``'s value when unset.
         The door's token is ``AGENT_A2A_DOOR_TOKEN``, its tunnel port
-        ``AGENT_A2A_DOOR_LOCAL_PORT``, and ``AGENT_A2A_DOOR_URL`` names a door
-        to call without a tunnel.
+        ``AGENT_A2A_DOOR_LOCAL_PORT`` (refused when a listener this process
+        did not spawn holds it), and ``AGENT_A2A_DOOR_URL`` names a door to
+        call without a tunnel.
 
     The conversation key and the backend message id are not configurable.
     Both are ``<run>/<case>/<rep>``: the run id is a ``devops-bench-<hex>``
