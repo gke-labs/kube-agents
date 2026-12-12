@@ -891,7 +891,13 @@ class TestJwtOverlap(unittest.TestCase):
                 self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
 
     def test_overlaps_are_read_in_linear_time(self):
-        for text in ((self.SHORT * 200_000) + "end", ("eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ") * 200_000):
+        for text in (
+            (self.SHORT * 200_000) + "end",
+            ("eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ") * 200_000,
+            # One last part full of `eyJ`s that start nothing: each start is
+            # skipped past, not stepped over one character at a time.
+            "eyJ" + "A" * 12 + "." + "B" * 12 + "." + "eyJ" * 200_000 + ".x",
+        ):
             with self.subTest(text=text[:20]):
                 start = time.perf_counter()
                 AuditRedactor._mask_jwts(text)

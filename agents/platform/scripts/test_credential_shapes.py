@@ -811,6 +811,7 @@ class JwtOverlapTest(unittest.TestCase):
         for text in (
             f"x {self._short(12)}eyJ" + "R" * 12 + "." + "P" * 12 + ".SSSS-eyJ" + "T" * 12 + ".UUUUUUU",
             f"x {self._short(12)}eyJ" + "T" * 12 + ".UUUU",
+            f"x {self._short(12)}eyJ" + "R" * 12 + "." + "P" * 12 + ".SS",
         ):
             with self.subTest(text=text[-20:]):
                 redacted, _ = cs.redact_tool_output_counted(text)
@@ -841,6 +842,9 @@ class JwtOverlapTest(unittest.TestCase):
         for text in (
             ("eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-") * 200_000 + "end",
             ("eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ") * 200_000,
+            # One last part full of `eyJ`s that start nothing: each start is
+            # skipped past, not stepped over one character at a time.
+            "eyJ" + "A" * 12 + "." + "B" * 12 + "." + "eyJ" * 200_000 + ".x",
         ):
             with self.subTest(text=text[:20]):
                 self.assertTrue(finishes_within(8.0, shape.subn, cs.REDACTED, text), "not linear")
