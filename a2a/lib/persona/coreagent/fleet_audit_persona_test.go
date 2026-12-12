@@ -137,85 +137,12 @@ func TestTheFleetAuditPersonaSkillHoldsOnlyPinnedFiles(t *testing.T) {
 	}
 }
 
-// fleetAuditRenderedDir is where a profile pod finds the persona's rendered
-// files (worker-adapter's coreAgentProfilePersonaDir, the operator's
-// coreAgentPersonaPath). The worker's own directory is /scratch, so a
-// relative path in the persona's text names a file that isn't there. A
-// read_file of a path under it is outside the workspace, which the harness
-// allows only because the persona grants the shell
-// (TestTheFleetAuditPersonaRendersWhole holds that grant).
-const fleetAuditRenderedDir = "/var/lib/agent-persona"
-
-var (
-	inlineCodeRE        = regexp.MustCompile("`[^`]*`")
-	markdownLinkRE      = regexp.MustCompile(`\]\(\s*<?([^)\s>]+)`)
-	linkDefinitionRE    = regexp.MustCompile(`^\s*\[[^\]]+\]:\s*<?([^\s>]+)`)
-	renderedPersonaPath = regexp.MustCompile(regexp.QuoteMeta(fleetAuditRenderedDir) + `/[A-Za-z0-9_./-]*[A-Za-z0-9_-]`)
-	skillResourcePrefix = regexp.MustCompile(`^(references|assets|scripts)/`)
-)
-
 // Every file the persona's rendered text points at resolves where a profile
 // worker reads it (#8843): a parent whose first read failed on a relative
-// link left its prompt's steps and never delegated. So, in the instructions
-// and every skill's markdown: no relative link or link definition; a path
-// under the rendered persona names a file the rendering writes; and a skill
-// file named by its path within the skill is one load_skill_resource serves
-// (references/, assets/ or scripts/), named for that tool on the same line.
+// link left its prompt's steps and never delegated. The rule is
+// assertPersonaFileReferencesResolve, shared with the cluster persona.
 func TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
-	p := load(t, fleetAuditPersonaDir)
-	out := renderShipped(t, p)
-	rendered := map[string]bool{}
-	for _, f := range out.Files {
-		rendered[f.Path] = true
-	}
-	skillFiles := map[string][]string{}
-	for _, s := range p.Skills {
-		for _, f := range s.Files {
-			skillFiles[s.Name] = append(skillFiles[s.Name], f.Path)
-		}
-	}
-	for _, f := range out.Files {
-		if !persona.IsMarkdown(f.Path) {
-			continue
-		}
-		var own []string
-		if rest, ok := strings.CutPrefix(f.Path, persona.SkillsDir+"/"); ok {
-			own = skillFiles[strings.SplitN(rest, "/", 2)[0]]
-		}
-		for i, line := range strings.Split(string(f.Data), "\n") {
-			// A code span becomes a placeholder, not nothing, so a backticked
-			// link label ([`reporting.md`]: ...) keeps the label a definition needs.
-			prose := inlineCodeRE.ReplaceAllString(line, "code")
-			var targets []string
-			for _, m := range markdownLinkRE.FindAllStringSubmatch(prose, -1) {
-				targets = append(targets, m[1])
-			}
-			if m := linkDefinitionRE.FindStringSubmatch(prose); m != nil {
-				targets = append(targets, m[1])
-			}
-			for _, target := range targets {
-				if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "#") {
-					continue
-				}
-				t.Errorf("%s:%d: relative link %q: the worker's directory isn't the skill's, so name the file for load_skill_resource or by its path under %s", f.Path, i+1, target, fleetAuditRenderedDir)
-			}
-			for _, ref := range renderedPersonaPath.FindAllString(line, -1) {
-				if !rendered[strings.TrimPrefix(ref, fleetAuditRenderedDir+"/")] {
-					t.Errorf("%s:%d: %s names no file the rendering writes", f.Path, i+1, ref)
-				}
-			}
-			for _, file := range own {
-				for _, form := range []string{"`" + file + "`", "`./" + file + "`", "`" + file + "#"} {
-					if !strings.Contains(line, form) {
-						continue
-					}
-					if !skillResourcePrefix.MatchString(file) || !strings.Contains(line, "load_skill_resource") {
-						t.Errorf("%s:%d: `%s` is a path within the skill, which read_file resolves against the worker's directory: name it by its path under %s, or, for a file under references/, assets/ or scripts/, for load_skill_resource on the same line", f.Path, i+1, file, fleetAuditRenderedDir)
-					}
-				}
-			}
-		}
-	}
+	assertPersonaFileReferencesResolve(t, fleetAuditPersonaDir)
 }
 
 // The parent delegates before it reads (#8843, #7966): a parent that opened
