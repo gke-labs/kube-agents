@@ -1182,7 +1182,7 @@ class ShippedDownloadsRetryTest(unittest.TestCase):
         self.assertGreaterEqual(
             len(fetches),
             6,
-            "expected at least the apt key, gh, yq, helm, ci-env helm and shellcheck "
+            "expected at least the apt key, gh, uv, helm, ci-env helm and shellcheck "
             "fetches; a walk finding fewer is matching the wrong shape",
         )
         exempt = [number for number, _, piped in fetches if piped]
@@ -1276,7 +1276,7 @@ class ShippedGitHubReleaseRetryTest(unittest.TestCase):
         self.assertGreaterEqual(
             len(found),
             4,
-            "expected at least the gh, yq, leeway and OpenTofu downloads; a walk "
+            "expected at least the gh, uv, leeway and OpenTofu downloads; a walk "
             "finding fewer is matching the wrong shape",
         )
 

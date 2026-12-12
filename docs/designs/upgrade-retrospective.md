@@ -452,7 +452,9 @@ Each has one read that decides it and a set of reads that feed it:
   (the window's anchors). A failure there is the check unevaluated with the read in
   `limitations`, and the cluster's gate `pending`.
 - Info alone, no limitation: the server config (the next upgrade) and the storage, webhook and
-  endpoint-slice lists (the risks table); a failure there is a "Reads that failed" line.
+  endpoint-slice lists (the risks table); a failure there is a "Reads that failed" line. The
+  webhook list also counts as failed when it returned a configuration and the readiness module
+  that entry 7 grades it with does not import.
 
 The rules for a failed read follow from the map. A deciding read that ran and failed, in a review
 or in a re-check, puts its checks in `checks_unevaluated[]` with the read, names the read in
@@ -1207,7 +1209,7 @@ comes from the collector's JSON, which keeps the per-cluster data and the same t
   lines (`<cluster>/<object>: entry <n>`), red on `main` where the report does not exist, green
   three times on the branch; one case for the on-demand route, a generic question ("did anything
   break in the last upgrades") that must be answered from the report; registered in the nightly
-  roster. The gate and the families add two cases on a recorded-weeks report the stack `bench/tf/prebuilt/upgrade-retro-recorded-weeks` seeds in the store (the collector's own rendering of a synthetic run, pinned to the renderer by a unit test): the per-cluster gate line (`upgrades-retrospective-log-volume-gate`) and the rollout orchestration SOP's family line (`upgrades-rollout-family-held-by-canary-gate`); a third case grades the precheck's line against a standing RolloutSequence (`upgrades-readiness-rollout-sequence-precheck`, parked until the pool projects carry the fixture); the six after-upgrade cases (entries 7, 10, 14, 15, 16, 18) grade the report's lines for the seeded shapes, four of them `expected_fail` until the collector carries a shape for their entry or the fixture's webhook gate reaches pod creation. The out-of-the-box path (collector alone, no model) is a test, not an
+  roster. The gate and the families add two cases on a recorded-weeks report the stack `bench/tf/prebuilt/upgrade-retro-recorded-weeks` seeds in the store (the collector's own rendering of a synthetic run, pinned to the renderer by a unit test): the per-cluster gate line (`upgrades-retrospective-log-volume-gate`) and the rollout orchestration SOP's family line (`upgrades-rollout-family-held-by-canary-gate`); a third case grades the precheck's line against a standing RolloutSequence (`upgrades-readiness-rollout-sequence-precheck`, parked until the pool projects carry the fixture); the six after-upgrade cases (entries 7, 10, 14, 15, 16, 18) grade the report's lines for the seeded shapes, and a case whose entry the collector has no shape for is marked `expected_fail` until it has one. The out-of-the-box path (collector alone, no model) is a test, not an
   eval.
 - **Live.** The first run on a dev install: the first-run stage producing the baseline report; a
   weekend tick after an upgrade producing an incident with all four parts; a guard appearing in the

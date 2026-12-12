@@ -774,6 +774,16 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		"$JS.FC.>",
 		"_INBOX.gateway.>",
 	)
+	// The project memory query (a2a/gateway/project_recall.go): the
+	// gateway asks it for a task it submits to the named project planner,
+	// and its reply comes back on _INBOX.gateway.> (subscribed below) through
+	// the service import. Only while the curator answers it
+	// (a2aMemoryProjectImportLines) and a planner is named, so an install
+	// that names none renders the grants it had. No other principal holds
+	// it: the gateway is the subject's one asker.
+	if gatewayAsksProjectMemory(agent) {
+		publish = append(publish, a2aMemoryProjectSubject)
+	}
 
 	id := a2aIdentity{
 		user:    a2aGatewayUser,

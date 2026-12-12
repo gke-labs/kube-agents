@@ -50,8 +50,9 @@ RUN CGO_ENABLED=0 GOOS=linux \
 COPY agents/cluster/skills/ /skills/
 RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
-# The license and NOTICE of each Go module in the two binaries, and this
-# repository's LICENSE, for the image to ship (hack/licenses/notices.sh). The
+# The license of each Go module in the two binaries, with the other license
+# and notice files beside it, and this repository's LICENSE, for the image to
+# ship (hack/licenses/notices.sh). The
 # build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE

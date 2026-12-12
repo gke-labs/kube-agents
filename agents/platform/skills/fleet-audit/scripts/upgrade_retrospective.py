@@ -942,15 +942,43 @@ CUDA_IMAGE_PIN_RE = re.compile(r"cuda[:/_-]?(\d+\.\d+)", re.I)
 CUDA_ENV_NAME_MARKER = "CUDA"
 VERSION_IN_TEXT_RE = re.compile(r"\d+\.\d+")
 WEBHOOK_FAIL_CLOSED = "Fail"
-# Kubernetes' default admission timeout; a webhook at or above it with no
-# namespaceSelector is the catalogue's full shape, below it a lesser one.
+# Kubernetes' default admission timeout; a webhook at or above it can be the
+# catalogue's full shape, one below it is a lesser one.
 WEBHOOK_DEFAULT_TIMEOUT_S = 10
 WEBHOOK_LONG_TIMEOUT_S = 10
-# A webhook stops a drain only if its rules reach pod creation: core group,
-# `pods` (or a wildcard), operation CREATE (or a wildcard); no rules match nothing.
-WEBHOOK_POD_GROUPS = ("", "*")
-WEBHOOK_POD_RESOURCES = ("pods", "*", "*/*", "pods/*")
-WEBHOOK_POD_OPERATIONS = ("CREATE", "*")
+# A dead hook's blocking writes are the writes the readiness report grades it
+# `blocked` on, read from the fleet-upgrade-verification skill's
+# `upgrade_readiness.py`, their one home, loaded through `collect.py`'s
+# `_upgrade_readiness`, as `grade_webhooks` reads them: a write a node drain or
+# a node join makes (`UPGRADE_PATH_TARGETS`, the node upgrade's path, matched
+# by `upgrade_path_matches`); a bootstrap RBAC write a new master's start-up
+# reconciles (`CONTROL_PLANE_CLUSTER_WRITES` whatever the namespaceSelector
+# says, and `CONTROL_PLANE_KUBE_SYSTEM_WRITES` in a namespace the selector
+# admits, matched by `kube_system_write_matches`); and, on a control plane at
+# GKE 1.35 or later and outside a GKE add-on's own configuration, a system CRD
+# write (`system_crd_write_matches`). This collector reads no Namespace object
+# and no target version, so a namespace is judged on its default labels and
+# the system CRD writes on the control plane's version alone, as the readiness
+# report judges a namespace it did not read and a cluster with no target. A
+# hook with a blocking write stops the upgrade entry 7 describes, and only
+# such a hook gets high, on the catalogue's full shape; its evidence names the
+# writes, whole labels within the excerpt and the rest counted. A fail-closed
+# webhook whose Service has no ready endpoint refuses every write its rules
+# match, and the catalogue's before-shape names no rules, so any other hook
+# with rules gets medium, its evidence ending in `WEBHOOK_OFF_PATH_EVIDENCE`,
+# which names the node upgrade and holds of every hook it ends. A hook with no
+# rules matches nothing. A GKE add-on's own configuration
+# (`is_gke_managed_webhook` there) is filed for a blocking write alone: the
+# add-on manager restores it, so the entry's mitigation cannot hold, and with
+# no blocking write it blocks no upgrade. A readiness module that does not
+# import makes the webhooks read a failed one (`_webhook_read_error`), which
+# costs Info alone.
+WEBHOOKS_READ = "webhooks"
+READINESS_IMPORT_FAILED_TEXT = "could not import the readiness module entry 7 grades with ({error})"
+WEBHOOK_OFF_PATH_EVIDENCE = "; its rules match no write a node upgrade makes"
+WEBHOOK_PATH_EVIDENCE = "; its rules match {writes}"
+WEBHOOK_MORE_WRITES = " and {count} more"
+WEBHOOK_WRITE_COUNT = "{count} write(s) an upgrade makes"
 WEBHOOK_CONFIGURATION_KINDS = ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration")
 ENDPOINTSLICE_SERVICE_LABEL = "kubernetes.io/service-name"
 SINGLE_REPLICA = 1
@@ -2513,6 +2541,25 @@ def checks_run(commands_by_read: dict[str, str], fallback: str | None = None, fa
     return out
 
 
+def _webhook_read_error(name: str, items: list[dict]) -> str | None:
+    """Why a webhooks read that answered cannot be graded, or None: entry 7
+    grades the configurations with the readiness module, and when it does not
+    import, the read counts as failed. A failed webhooks read costs Info alone
+    (`INFO_ONLY_READS`): it is a "Reads that failed" line, a risks table that
+    found no shape names entry 7 among the checks its failed reads left
+    undone, and entry 7's guards are held, as `collect.py` leaves its webhook
+    check unevaluated. A read that returned no configuration needs no module."""
+    if name != WEBHOOKS_READ or not items:
+        return None
+    try:
+        from collect import _upgrade_readiness  # noqa: PLC0415 -- the one loader for the readiness module, in collect.py
+
+        _upgrade_readiness()
+    except ImportError as exc:
+        return READINESS_IMPORT_FAILED_TEXT.format(error=exc)
+    return None
+
+
 def read_cluster(kubeconfig: Path, *, run: RunFn) -> tuple[dict[str, list], list[str]]:
     """The four lists, each `[]` when its read failed, plus the failures."""
     env = {**os.environ, "KUBECONFIG": str(kubeconfig)}
@@ -2520,6 +2567,7 @@ def read_cluster(kubeconfig: Path, *, run: RunFn) -> tuple[dict[str, list], list
     errors: list[str] = []
     for name, kinds, query in KUBECTL_READS:
         items, error = paged_json(kinds, query, run=run, timeout=KUBECTL_TIMEOUT_S, env=env)
+        error = error or _webhook_read_error(name, items)
         if error:
             errors.append(f"{name}: {error}")
             out[name] = []
@@ -4666,21 +4714,42 @@ def _ready_services(endpointslices: list[dict]) -> set[tuple[str, str]]:
     return ready
 
 
-def _rules_reach_pod_creation(hook: dict) -> bool:
-    for rule in hook.get("rules") or []:
-        groups = rule.get("apiGroups") or []
-        resources = rule.get("resources") or []
-        operations = rule.get("operations") or []
-        if any(g in WEBHOOK_POD_GROUPS for g in groups) and any(r in WEBHOOK_POD_RESOURCES for r in resources) and any(o in WEBHOOK_POD_OPERATIONS for o in operations):
-            return True
-    return False
+def _named_writes(writes: list[str], room: int, separator: str) -> str:
+    """`writes` as whole labels in at most `room` characters, the rest
+    counted: `_shape` cuts evidence at `MESSAGE_EXCERPT_CHARS`, and a label
+    cut mid-word names no write."""
+    for shown in range(len(writes), 0, -1):
+        hidden = len(writes) - shown
+        text = separator.join(writes[:shown]) + (WEBHOOK_MORE_WRITES.format(count=hidden) if hidden else "")
+        if len(text) <= room:
+            return text
+    return WEBHOOK_WRITE_COUNT.format(count=len(writes))
 
 
-def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None) -> list[dict]:
-    """Entry 7: a fail-closed webhook whose Service has no ready endpoint.
-    Without the endpoint read the check cannot run and reports nothing."""
-    if endpointslices is None:
+def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, control_plane: str = "") -> list[dict]:
+    """Entry 7: a fail-closed webhook whose Service has no ready endpoint,
+    whatever its rules reach. One shape per configuration, filed on its most
+    severe such hook: high before medium, then a hook with a blocking write
+    before one without, then the first in the configuration. A hook with no
+    rules matches no request and is skipped, and so is a hook of GKE's own
+    add-on configuration with no blocking write. `control_plane` is the
+    cluster's `currentMasterVersion`, which decides whether the system CRD
+    writes are blocking. Without the endpoint read the check cannot run and
+    reports nothing."""
+    if endpointslices is None or not webhooks:
         return []
+    from collect import _upgrade_readiness  # noqa: PLC0415 -- the one loader for the readiness module, in collect.py
+
+    readiness = _upgrade_readiness()
+    system_crd_writes_apply = readiness.gke_system_crd_applies(parse_version(control_plane), None)
+    # Admission applies no namespaceSelector to a cluster-scoped write (a
+    # node's, a CSR's, a volume attachment's, a ClusterRole's, a CRD's), so no
+    # selector exempts one. The set is the readiness module's own rows, each
+    # in the label its matcher writes, and, per hook, the system CRD writes
+    # its rules can match at the cluster scope (scope Cluster, or `*` or none
+    # on a wildcard resource).
+    cluster_scoped_writes = {readiness.UPGRADE_PATH_LABEL.format(operation=operation, resource=resource) for _, _, resource, operation, scope in readiness.GRADED_TARGETS if scope == readiness.SCOPE_CLUSTER}
+    cluster_scoped_writes |= {readiness.SYSTEM_CRD_MATCH_LABEL.format(operation=operation, resource=resource, group=group) for group, _, resource, operation, scope in readiness.SYSTEM_CRD_CLUSTER_WRITES if scope == readiness.SCOPE_CLUSTER}
     ready = _ready_services(endpointslices)
     out = []
     for config in webhooks:
@@ -4688,18 +4757,45 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None) -> l
             continue
         meta = config.get("metadata") or {}
         obj = _object_of("", config["kind"], meta.get("name", ""))
+        addon = readiness.is_gke_managed_webhook(config)
+        dead = []
         for hook in config.get("webhooks") or []:
             service = ((hook.get("clientConfig") or {}).get("service")) or {}
-            if hook.get("failurePolicy") != WEBHOOK_FAIL_CLOSED or not service.get("name") or not _rules_reach_pod_creation(hook):
+            if hook.get("failurePolicy") != WEBHOOK_FAIL_CLOSED or not service.get("name") or not hook.get("rules") or (service.get("namespace", ""), service["name"]) in ready:
                 continue
-            if (service.get("namespace", ""), service["name"]) not in ready:
-                # The catalogue's full shape also has a long timeout and no
-                # namespaceSelector exempting kube-system; short of that it
-                # is a lesser risk.
-                timeout = hook.get("timeoutSeconds") or WEBHOOK_DEFAULT_TIMEOUT_S
-                full = timeout >= WEBHOOK_LONG_TIMEOUT_S and not hook.get("namespaceSelector")
-                out.append(_shape(obj, ENTRY_WEBHOOK, HIGH if full else MEDIUM, f"webhook {hook.get('name')} failurePolicy {WEBHOOK_FAIL_CLOSED}, timeout {timeout}s{'' if hook.get('namespaceSelector') else ', no namespaceSelector'}; Service {service.get('namespace', '')}/{service['name']} has no ready endpoint", f"webhook {hook.get('name')}"))
-                break
+            blocking = readiness.upgrade_path_matches(hook) + readiness.kube_system_write_matches(hook)
+            cluster_scoped = cluster_scoped_writes
+            if system_crd_writes_apply and not addon:
+                blocking += readiness.system_crd_write_matches(hook)
+                # `*` and an absent scope match cluster-scoped writes too, but
+                # the matcher can't tell a cluster-scoped gke.io kind from a
+                # namespaced one, so such a rule counts only on a wildcard
+                # resource, which reaches the cluster-scoped kinds; it is
+                # pinned to the cluster scope so only those match. The matcher
+                # drops it behind a selector that leaves out kube-system, so
+                # its cluster-scoped writes join the blocking writes here as
+                # well: no selector exempts them.
+                cluster_rules = [{**rule, "scope": readiness.SCOPE_CLUSTER} for rule in hook["rules"] if isinstance(rule, dict) and (rule.get("scope") == readiness.SCOPE_CLUSTER or (not rule.get("scope") or rule.get("scope") == readiness.SCOPE_ANY) and any(isinstance(spec, str) and spec.split("/")[0] == readiness.WILDCARD for spec in rule.get("resources") or []))]
+                pinned = readiness.system_crd_write_matches({**hook, "rules": cluster_rules})
+                blocking += [label for label in pinned if label not in blocking]
+                cluster_scoped = cluster_scoped | set(pinned)
+            if addon and not blocking:
+                continue
+            # High for the catalogue's full shape on a blocking write: a long
+            # timeout and no namespaceSelector that can exempt kube-system. Any
+            # selector is read as exempting it from a namespaced write. Short of
+            # any of these it is a lesser risk.
+            timeout = hook.get("timeoutSeconds") or WEBHOOK_DEFAULT_TIMEOUT_S
+            exempt = bool(hook.get("namespaceSelector")) and not (set(blocking) & cluster_scoped)
+            full = bool(blocking) and timeout >= WEBHOOK_LONG_TIMEOUT_S and not exempt
+            dead.append(((full, bool(blocking)), hook, service, timeout, blocking))
+        if dead:
+            # `max` keeps the first of equal ranks.
+            (full, _), hook, service, timeout, blocking = max(dead, key=lambda candidate: candidate[0])
+            head = f"webhook {hook.get('name')} failurePolicy {WEBHOOK_FAIL_CLOSED}, timeout {timeout}s{'' if hook.get('namespaceSelector') else ', no namespaceSelector'}; Service {service.get('namespace', '')}/{service['name']} has no ready endpoint"
+            room = MESSAGE_EXCERPT_CHARS - len(head) - len(WEBHOOK_PATH_EVIDENCE.format(writes=""))
+            reach = WEBHOOK_PATH_EVIDENCE.format(writes=_named_writes(blocking, room, readiness.LIST_SEPARATOR)) if blocking else WEBHOOK_OFF_PATH_EVIDENCE
+            out.append(_shape(obj, ENTRY_WEBHOOK, HIGH if full else MEDIUM, head + reach, f"webhook {hook.get('name')}"))
     return out
 
 
@@ -4786,7 +4882,7 @@ def collect_risks(cluster: dict, reads: dict[str, list]) -> tuple[list[dict], in
         shapes += runtime_shapes(obj, spec, sorted(pools_of.get(obj["object"], ())), cluster)
     shapes += budget_shapes(reads.get("pdbs") or [], workloads, pods)
     shapes += storage_shapes(reads.get("storage") or [], cluster)
-    shapes += webhook_shapes(reads.get("webhooks") or [], reads.get("endpointslices") if "endpointslices" in reads else None)
+    shapes += webhook_shapes(reads.get("webhooks") or [], reads.get("endpointslices") if "endpointslices" in reads else None, cluster.get("currentMasterVersion") or "")
     managed_agents: set[str] = set()
     kept = []
     for shape in shapes:
@@ -5023,6 +5119,7 @@ def recheck_cluster(key: str, cluster: dict, cluster_guards: list[dict], *, run:
         if name not in needed:
             continue
         items, read_error = paged_json(kinds, query, run=run, timeout=KUBECTL_TIMEOUT_S, env=env)
+        read_error = read_error or _webhook_read_error(name, items)
         if read_error:
             result["errors"].append(f"{name}: {read_error}")
             result["failed_reads"].append(name)
