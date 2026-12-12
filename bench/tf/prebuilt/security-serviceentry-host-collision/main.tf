@@ -88,7 +88,8 @@ locals {
 # No script hash among the triggers: replacing this resource alone would have
 # the plant's pre-clear delete the CRD, and with it the ServiceEntries the
 # plant modules hold, which nothing replaces. Every trigger here is one the
-# modules carry too, so whatever replaces the CRD replaces them after it.
+# modules carry too, so a trigger change that replaces the CRD replaces them
+# after it (an explicit -replace or taint of this resource alone still does not).
 resource "null_resource" "crd" {
   triggers = {
     stack         = local.stack
