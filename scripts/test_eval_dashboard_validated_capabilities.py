@@ -667,11 +667,15 @@ class ValidatedPageTest(unittest.TestCase):
                 with self.subTest(case=cells[0][1], column=column):
                     self.assertRegex(cells[column][0], r'class="[^"]*\bvcase\b')
 
-    def test_the_lede_states_the_weekly_cadence(self):
+    def test_the_lede_states_both_weekly_runs(self):
+        # Each run grades the newest GA release at its time, so Sunday is a run of its own, not a backup.
         text = self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY)
-        for words in ("once a week", "Saturday", "14:00 UTC", "Sunday", "next scheduled run"):
+        for words in ("Saturday and Sunday", "14:00 UTC", "each time the newest GA release", "next scheduled run"):
             with self.subTest(words=words):
                 self.assertIn(words.lower(), text.lower())
+        for words in ("once a week", "backup"):
+            with self.subTest(absent=words):
+                self.assertNotIn(words, text.lower())
 
     def test_the_next_scheduled_run_is_the_next_saturday_or_sunday_at_14_utc(self):
         for now, expected, other in ((FRIDAY_EARLY, SATURDAY_RUN_ET, SUNDAY_RUN_ET),
@@ -698,13 +702,16 @@ class ValidatedPageTest(unittest.TestCase):
     def test_the_cadence_is_read_from_the_brief_not_written_into_the_page(self):
         with mock.patch.object(render, "VALIDATED_LANE_SCHEDULE", {"weekdays_utc": [3, 4], "hour_utc": 9}):
             text = self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY)
-        for words in ("Wednesday", "09:00 UTC", "Thursday"):
-            with self.subTest(words=words):
-                self.assertIn(words, text)
+        self.assertIn("Wednesday and Thursday at 09:00 UTC", text)
         self.assertNotIn("Saturday", text)
         # Fri 06:00Z: the next run is Wed 09:00Z, 4:00 AM ET.
         tail = text[text.lower().index("next scheduled run"):]
         self.assertIn("Wed 4:00 AM ET", tail[:300])
+
+    def test_three_scheduled_days_read_as_a_list(self):
+        with mock.patch.object(render, "VALIDATED_LANE_SCHEDULE", {"weekdays_utc": [1, 3, 5], "hour_utc": 14}):
+            text = self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY)
+        self.assertIn("Monday, Wednesday and Friday at 14:00 UTC", text)
 
     def test_the_cadence_shows_before_any_release_is_graded(self):
         text = self.page_text(None, now=FRIDAY_EARLY)
