@@ -1105,9 +1105,12 @@ Layout:
   `web-console`, in `CONSOLE`, keyed on the console pod's ServiceAccount
   (`<agent>-web-console`) with a projected `a2a-bus` token: no password. It publishes
   `chat.console.*.in` and `a2a.console.read.>` (the gateway's console read route) and its own
-  inbox, and subscribes only to its inbox. The callout now mints into `CONSOLE` for
-  non-narrowed entries. Every principal that reads `a2a.>` is denied `a2a.console.read.>`,
-  because a read request carries the asking person's login token.
+  inbox, and subscribes to the route's answers (`a2a.console.reply.>`) and its inbox. CONSOLE
+  exports the asks to TRUSTED, where only the gateway subscribes them, and TRUSTED exports the
+  answers to CONSOLE, where only the web console reads them: no principal names another's
+  inbox. The callout now mints into `CONSOLE` for non-narrowed entries. Every principal that
+  reads `a2a.>` is denied `a2a.console.>`, because an ask carries the asking person's login
+  token and an answer that person's conversations.
 
 - **The notify route.** The agent's proactive posts to the chat home channel, and a
   kanban card's report back to the gateway conversation it was filed in
