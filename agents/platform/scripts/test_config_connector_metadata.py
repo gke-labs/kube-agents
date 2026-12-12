@@ -1,6 +1,7 @@
 """config_connector_metadata: the gke k8s-resource reads of Config Connector clusters and node pools."""
 
 import json
+from pathlib import Path
 import unittest
 
 import yaml
@@ -754,6 +755,180 @@ class KubectlPrinterTablesTest(unittest.TestCase):
         argv, table = KUBECTL_PRINTER_TABLES["default"]
         bad = table.replace("DependencyNotReady   3m", "DependencyNotReady   3m x", 1)
         self.assertEqual(ccm.kubectl_redact_output(argv, bad, False), (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+
+
+RECORD = Path(__file__).resolve().parents[3] / "k8s-api-proxy" / "pkg" / "k8sapiproxy" / "testdata" / "kcc-instance-metadata.json"
+JSONPATH = "jsonpath={.items[*].metadata.name}"
+
+
+def planted_object(group, kind, paths, value=PLANTED):
+    """An object of kind with value at each of its metadata paths, under the key `k`."""
+    obj = {"apiVersion": f"{group}/v1beta1", "kind": kind, "metadata": {"name": "o", "namespace": "infra"}}
+    for path, shape in paths:
+        node = obj
+        steps = path.split(".")
+        for step in steps[:-1]:
+            if step.endswith(ccm.EACH_ITEM):
+                item = {}
+                node.setdefault(step[: -len(ccm.EACH_ITEM)], []).append(item)
+                node = item
+            else:
+                node = node.setdefault(step, {})
+        leaf = {ccm.SHAPE_MAP: {"k": value}, ccm.SHAPE_PAIRS: [{"key": "k", "value": value}],
+                ccm.SHAPE_STRING: value}[shape]
+        node[steps[-1]] = leaf
+    return obj
+
+
+class AllKindsTest(unittest.TestCase):
+    """#9201: every kind in the instance metadata table, and the other kinds of their groups."""
+
+    def test_the_tables_are_the_reviewed_record(self):
+        record = json.loads(RECORD.read_text(encoding="utf-8"))
+        self.assertEqual(
+            ccm.METADATA_KINDS,
+            {(k["group"], k["kind"]): (k["resource"], tuple((p["path"], p["shape"]) for p in k["paths"]))
+             for k in record["kinds"]},
+        )
+        uncovered = {}
+        for k in record["uncovered_kinds"]:
+            uncovered.setdefault(k["group"], []).append((k["kind"], k["resource"], tuple(k["short_names"])))
+        self.assertEqual({g: set(v) for g, v in ccm.UNCOVERED_KINDS.items()}, {g: set(v) for g, v in uncovered.items()})
+
+    def test_every_word_for_every_kind_reaches_it(self):
+        for (group, kind), (plural, _paths) in ccm.METADATA_KINDS.items():
+            singular = kind.lower()
+            for word in (kind, singular, plural, "gcp" + singular, "gcp" + plural, f"{plural}.{group}",
+                         f"{singular}.v1beta1.{group}", f"{plural}.{group}/o", f"pods,{plural}", plural.upper()):
+                with self.subTest(word=word):
+                    self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": word})))
+                    self.assertEqual(ccm.kubectl_refusal(kubectl("get", word, "-o", JSONPATH)),
+                                     ccm.REFUSED_KUBECTL_FORMAT)
+            with self.subTest(raw=plural):
+                self.assertTrue(ccm.kubectl_reaches(kubectl("get", "--raw", f"/apis/{group}/v1beta1/{plural}")))
+                self.assertTrue(ccm.kubectl_reaches(
+                    kubectl("get", "--raw", f"/apis/{group}/v1/namespaces/infra/{plural}?limit=5")))
+
+    def test_the_other_kinds_of_the_groups_pass_by_every_name(self):
+        for group, kinds in ccm.UNCOVERED_KINDS.items():
+            for kind, plural, short_names in kinds:
+                for word in (kind.lower(), plural, f"{plural}.{group}", f"{kind.lower()}.v1beta1.{group}/o",
+                             *short_names):
+                    with self.subTest(word=word):
+                        self.assertFalse(ccm.reaches_by_arguments(ccm._arguments({"resourceType": word})))
+                        self.assertIsNone(ccm.kubectl_refusal(kubectl("get", word, "-A", "-o", JSONPATH)))
+                with self.subTest(raw=plural):
+                    self.assertFalse(ccm.kubectl_reaches(
+                        kubectl("get", "--raw", f"/apis/{group}/v1beta1/{plural}?limit=5")))
+
+    def test_a_word_in_a_group_of_the_kinds_that_names_no_known_kind_reaches(self):
+        for argv in (
+            kubectl("get", "computenewthings.compute.cnrm.cloud.google.com", "-o", JSONPATH),
+            kubectl("get", "computedisks.compute.cnrm.cloud.google.com,x.compute.cnrm.cloud.google.com"),
+            kubectl("get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/computenewthings"),
+            # Discovery, and a dot segment kubectl cleans away before it sends the path.
+            kubectl("get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1"),
+            kubectl("get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/computedisks/../computeinstances"),
+            kubectl("get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/./computeinstances"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(ccm.kubectl_reaches(argv))
+        self.assertTrue(ccm.reaches_by_arguments(
+            ccm._arguments({"resourceType": "computenewthings.compute.cnrm.cloud.google.com"})))
+        doc = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeNewThing",
+               "metadata": {"name": "o"}, "spec": {"metadata": {"k": PLANTED}}}
+        self.assertEqual(
+            ccm.kubectl_redact_output(kubectl("get", "computenewthings.compute.cnrm.cloud.google.com", "-o", "json"),
+                                      json.dumps(doc), False),
+            (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+        )
+
+    def test_every_kinds_values_are_redacted_in_yaml_and_json(self):
+        for (group, kind), (plural, paths) in ccm.METADATA_KINDS.items():
+            obj = planted_object(group, kind, paths)
+            for output_format, text in (("yaml", yaml.safe_dump(obj)), ("json", json.dumps(obj))):
+                with self.subTest(kind=kind, output_format=output_format):
+                    out, outcome = ccm.kubectl_redact_output(kubectl("get", plural, "-o", output_format), text, False)
+                    self.assertEqual(outcome, "redacted")
+                    self.assertNotIn(PLANTED, out)
+                    self.assertIn(ccm.REDACTED, out)
+                    if any(shape != ccm.SHAPE_STRING for _path, shape in paths):
+                        parsed = yaml.safe_load(out) if output_format == "yaml" else json.loads(out)
+                        self.assertIn('"k"', json.dumps(parsed))
+
+    def test_a_file_or_kustomize_source_reaches(self):
+        for argv in (kubectl("get", "-f", "objects.yaml", "-o", JSONPATH),
+                     kubectl("get", "--filename=objects.yaml", "-o", JSONPATH),
+                     kubectl("get", "-k", "dir", "-o", JSONPATH),
+                     kubectl("get", "-Af", "objects.yaml", "-o", JSONPATH)):
+            with self.subTest(argv=argv):
+                self.assertEqual(ccm.kubectl_refusal(argv), ccm.REFUSED_KUBECTL_FORMAT)
+
+    def test_a_flags_value_is_not_a_resource_word(self):
+        for argv in (kubectl("get", "pods", "-n", "gcp", "-o", JSONPATH),
+                     kubectl("get", "pods", "--namespace", "all", "-o", JSONPATH),
+                     kubectl("get", "pods", "-l", "gcp", "-o", JSONPATH),
+                     kubectl("get", "pods", "-o", "jsonpath={.items[*].metadata.name} \u2192 {.kind}"),
+                     kubectl("describe", "pods", "-n", "gcp")):
+            with self.subTest(argv=argv):
+                self.assertFalse(ccm.kubectl_reaches(argv))
+                self.assertIsNone(ccm.kubectl_refusal(argv))
+        argv = kubectl("get", "pods", "-n", "gcp", "--no-headers")
+        self.assertEqual(ccm.kubectl_argv(argv), (argv, False))
+        rows = "web-1   1/1   Running   0   1d\n"
+        self.assertEqual(ccm.kubectl_redact_output(argv, rows, False, False), (rows, None))
+
+    def test_label_columns_are_judged_after_the_printer_columns_in_order(self):
+        argv = kubectl("get", "containerclusters", "-L", "team,startup", "--show-labels")
+        good = ("NAME   AGE   READY   STATUS     STATUS AGE   TEAM   STARTUP   LABELS\n"
+                "c      1d    True    UpToDate   1d           a      b         x=y\n")
+        self.assertEqual(ccm.kubectl_redact_output(argv, good, False), (good, "kept"))
+        for header, row in (
+            # A printer column the CRD adds later, named like a label column.
+            ("NAME   STARTUP   AGE   READY   STATUS     STATUS AGE   TEAM   STARTUP   LABELS",
+             "c      v         1d    True    UpToDate   1d           a      b         x=y"),
+            ("NAME   AGE   READY   STATUS     STATUS AGE   STARTUP   TEAM   LABELS",
+             "c      1d    True    UpToDate   1d           b         a      x=y"),
+            ("NAME   AGE   READY   STATUS     STATUS AGE   TEAM   STARTUP   STARTUP   LABELS",
+             "c      1d    True    UpToDate   1d           a      b         v         x=y"),
+            ("NAME   AGE   READY   STATUS     STATUS AGE   LABELS   TEAM   STARTUP",
+             "c      1d    True    UpToDate   1d           x=y      a      b"),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(ccm.kubectl_redact_output(argv, f"{header}\n{row}\n", False),
+                                 (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+        age = kubectl("get", "containerclusters", "-L", "age")
+        table = ("NAME   AGE   READY   STATUS     STATUS AGE   AGE\n"
+                 "c      1d    True    UpToDate   1d           x\n")
+        self.assertEqual(ccm.kubectl_redact_output(age, table, False), (table, "kept"))
+
+    def test_json_or_yaml_naming_a_group_is_redacted_whatever_the_word(self):
+        obj = planted_object(*next(iter(ccm.METADATA_KINDS.items()))[0],
+                             next(iter(ccm.METADATA_KINDS.values()))[1])
+        for output_format, text in (("yaml", yaml.safe_dump(obj)), ("json", json.dumps(obj))):
+            for argv in (kubectl("get", "ccx", "-o", output_format),
+                         kubectl("wait", "ccx/o", "--for=condition=Ready", "-o", output_format)):
+                with self.subTest(argv=argv):
+                    self.assertFalse(ccm.kubectl_reaches(argv))
+                    out, outcome = ccm.kubectl_redact_output(argv, text, False)
+                    self.assertEqual(outcome, "redacted")
+                    self.assertNotIn(PLANTED, out)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "ccx", "-o", "yaml"), "x: [\n", True),
+                         ("x: [\n", None))
+        pods = yaml.safe_dump(POD)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "pods", "-o", "yaml"), pods, False), (pods, None))
+        crd = yaml.safe_dump({"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+                              "metadata": {"name": "computeinstances.compute.cnrm.cloud.google.com"}})
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "crd", "-o", "yaml"), crd, False), (crd, "kept"))
+        self.assertEqual(
+            ccm.kubectl_redact_output(kubectl("get", "crd", "-o", "yaml"), crd.replace("kind:", "kind: ["), False),
+            (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+        )
+
+    def test_a_bare_merge_key_value_is_read_as_a_string(self):
+        out = ("apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Pod\n  metadata:\n"
+               "    name: web\n    annotations:\n      example.com/note: <<\n")
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "all", "-o", "yaml"), out, False), (out, "kept"))
 
 if __name__ == "__main__":
     unittest.main()

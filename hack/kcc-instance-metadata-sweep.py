@@ -127,6 +127,38 @@ def uncovered_kinds(crd_dir: Path, record: dict[str, Any]) -> list[dict[str, Any
     return sorted(found, key=lambda kind: (kind["group"], kind["kind"]))
 
 
+# The category every Config Connector CRD carries, which the broker's word
+# list holds as `gcp`, and the prefix of each short name.
+KCC_CATEGORY = "gcp"
+
+
+def covered_names_drift(crd_dir: Path, record: dict[str, Any]) -> list[str]:
+    """A line for each of the record's kinds whose CRD names it by a word the
+    broker's word list doesn't derive (config_connector_metadata.RESOURCE_TYPES:
+    the kind in lower case, the plural, `gcp` before either, and `gcp`)."""
+    covered = {(kind["group"], kind["kind"]): kind["resource"] for kind in record["kinds"]}
+    lines = []
+    for crd_file in sorted(crd_dir.glob("*.yaml")):
+        for doc in yaml.safe_load_all(crd_file.read_text(encoding="utf-8")):
+            if not isinstance(doc, dict) or doc.get("kind") != "CustomResourceDefinition":
+                continue
+            spec = doc["spec"]
+            names = spec["names"]
+            key = (spec["group"], names["kind"])
+            if key not in covered:
+                continue
+            singular = names["kind"].lower()
+            words = {singular, names["plural"], KCC_CATEGORY + singular, KCC_CATEGORY + names["plural"]}
+            odd = sorted(
+                ({names.get("singular") or singular, *(names.get("shortNames") or [])} - words)
+                | (set(names.get("categories") or []) - {KCC_CATEGORY})
+                | ({names["plural"]} - {covered[key]})
+            )
+            if odd:
+                lines.append(f"names: {names['kind']}\t{spec['group']}\t{' '.join(odd)}")
+    return lines
+
+
 def unaccounted(found: list[tuple[str, str, str, str, str]], record: dict[str, Any]) -> list[str]:
     """The candidates the record neither covers nor reviewed, one line each."""
     covered = {
@@ -170,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             print("\t".join(row))
         return 0
     record = json.loads(args.check.read_text(encoding="utf-8"))
-    lines = unaccounted(found, record)
+    lines = unaccounted(found, record) + covered_names_drift(args.crd_dir, record)
     want = uncovered_kinds(args.crd_dir, record)
     have = record.get("uncovered_kinds", [])
     lines += sorted(

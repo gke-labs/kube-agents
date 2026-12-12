@@ -15,14 +15,18 @@ SWEEP = REPO / "hack" / "kcc-instance-metadata-sweep.py"
 RECORD = REPO / "k8s-api-proxy" / "pkg" / "k8sapiproxy" / "testdata" / "kcc-instance-metadata.json"
 
 
-def crd(kind: str, group: str, spec: dict, served: bool = True) -> str:
-    """A minimal CRD document whose one version's spec schema is spec."""
+def crd(kind: str, group: str, spec: dict, served: bool = True, names: dict | None = None) -> str:
+    """A minimal CRD document whose one version's spec schema is spec, named as Config Connector names its CRDs."""
+    singular = kind.lower()
     return json.dumps({
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
         "spec": {
             "group": group,
-            "names": {"kind": kind},
+            "names": names or {
+                "kind": kind, "singular": singular, "plural": singular + "s",
+                "shortNames": ["gcp" + singular, "gcp" + singular + "s"], "categories": ["gcp"],
+            },
             "versions": [{
                 "name": "v1beta1",
                 "served": served,
@@ -83,6 +87,46 @@ class SweepTest(unittest.TestCase):
             record.write_text(json.dumps(data), encoding="utf-8")
             out = self.run_sweep(files, "--check", str(record))
             self.assertEqual((0, ""), (out.returncode, out.stdout))
+
+    def test_check_reports_other_kinds_of_the_groups_and_names_the_broker_doesnt_derive(self) -> None:
+        group = "compute.cnrm.cloud.google.com"
+        files = {
+            "a.yaml": crd("ComputeProjectMetadata", group, {"metadata": STRING_MAP}),
+            "b.yaml": crd("ComputeDisk", group, {"size": {"type": "integer"}}),
+            "c.yaml": crd("StorageBucket", "storage.cnrm.cloud.google.com", {"location": {"type": "string"}}),
+        }
+        disk = {"group": group, "kind": "ComputeDisk", "resource": "computedisks",
+                "short_names": ["gcpcomputedisk", "gcpcomputedisks"]}
+        with TemporaryDirectory() as tmp:
+            record = Path(tmp) / "record.json"
+            data = {
+                "kcc_commit": "0" * 40,
+                "kinds": [{"group": group, "kind": "ComputeProjectMetadata",
+                           "resource": "computeprojectmetadatas", "paths": [{"path": "spec.metadata", "shape": "map"}]}],
+                "reviewed_not_instance_metadata": [],
+            }
+            record.write_text(json.dumps(data), encoding="utf-8")
+            out = self.run_sweep(files, "--check", str(record))
+            self.assertEqual(1, out.returncode, out.stdout)
+            self.assertIn("uncovered_kinds: missing", out.stdout)
+            self.assertIn('"ComputeDisk"', out.stdout)
+            self.assertNotIn("StorageBucket", out.stdout)
+            out = self.run_sweep(files, "--uncovered", str(record))
+            self.assertEqual([disk], json.loads(out.stdout))
+
+            data["uncovered_kinds"] = [disk]
+            record.write_text(json.dumps(data), encoding="utf-8")
+            out = self.run_sweep(files, "--check", str(record))
+            self.assertEqual((0, ""), (out.returncode, out.stdout))
+
+            files["a.yaml"] = crd("ComputeProjectMetadata", group, {"metadata": STRING_MAP}, names={
+                "kind": "ComputeProjectMetadata", "plural": "computeprojectmetadatas",
+                "shortNames": ["gcpcomputeprojectmetadata", "cpm"], "categories": ["gcp", "all"]})
+            out = self.run_sweep(files, "--check", str(record))
+            self.assertEqual(1, out.returncode, out.stdout)
+            self.assertEqual(
+                ["names: ComputeProjectMetadata\tcompute.cnrm.cloud.google.com\tall cpm"], out.stdout.splitlines(),
+            )
 
     def test_a_directory_with_no_crds_is_an_error(self) -> None:
         self.assertEqual(2, self.run_sweep({"x.yaml": "kind: ConfigMap\n"}).returncode)

@@ -1047,6 +1047,83 @@ class ExecConfigConnectorTest(unittest.TestCase):
             self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
 
 
+    def as_profile(self, argv):
+        """The route's answer to a profile task's argv: the role that runs kubectl on /v1/exec."""
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-profile", uid="u", groups=(),
+            role=credential_proxy.CALLER_ROLE_PROFILE,
+            task_target=credential_proxy.ClusterTarget(project="proj-a", location="us-central1", cluster="c1"),
+        )
+        kubeconfig = Path(self.temp_dir.name) / "kubeconfig"
+        kubeconfig.write_text("", encoding="utf-8")
+        with mock.patch.object(CommandExecutor, "_resolve_kubeconfig", return_value=kubeconfig):
+            return self.exec_as(credential_proxy.CALLER_ROLE_PROFILE, argv, principal=principal)
+
+    def test_bytes_written_counts_what_comes_back_not_the_value_it_replaced(self):
+        written = set()
+        for value in ("short", "a-much-longer-planted-value-of-forty-chars"):
+            self.recorded(self.CLUSTER.replace(self.VALUE, value))
+            status, body = self.as_profile(["kubectl", "get", "containercluster", "c", "-o", "yaml"])
+            self.assertEqual(200, status, body)
+            self.assertNotIn(value, body["stdout"])
+            self.assertEqual(len(body["stdout"].encode("utf-8")), body["bytesWritten"])
+            written.add(body["bytesWritten"])
+        self.assertEqual(1, len(written))
+
+    def test_a_profile_tasks_refused_format_in_the_confined_spelling_is_refused_before_it_runs(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "get", "containerclusters", "--output=jsonpath={.spec}"],
+                     ["kubectl", "get", "computeinstances", "-A", "--output=custom-columns=M:.spec.metadata"]):
+            with self.subTest(argv=argv):
+                status, body = self.as_profile(argv)
+                self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
+                self.assertFalse(ran.exists())
+
+    def test_the_kcc_audits_reads_run_for_a_profile_task(self):
+        import kcc_fleet_audit
+
+        page = json.dumps({
+            "apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList", "metadata": {},
+            "items": [{"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                       "metadata": {"name": "vm", "namespace": "infra"},
+                       "spec": {"metadata": [{"key": "startup-script", "value": self.VALUE}]}}],
+        })
+        self.recorded(page)
+        raw = kcc_fleet_audit._build_raw_page_cmd(
+            "computeinstances.compute.cnrm.cloud.google.com", kcc_fleet_audit.CRD_SCOPE_NAMESPACED, "v1beta1",
+            None, kcc_fleet_audit.RAW_PAGE_LIMIT, "eyJ0b2tlbiI6MX0=",
+        )
+        status, body = self.as_profile(raw)
+        self.assertEqual(200, status, body)
+        self.assertNotIn(self.VALUE, body["stdout"])
+        code, items, _err = kcc_fleet_audit.parse_json_kcc_items(body["stdout"])
+        self.assertEqual((0, ["vm"]), (code, [item["metadata"]["name"] for item in items]))
+        args = self.recorded("")
+        batch = kcc_fleet_audit._build_get_cmd(
+            ["computedisks.compute.cnrm.cloud.google.com", "computenetworks.compute.cnrm.cloud.google.com",
+             "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com"],
+            kcc_fleet_audit.CRD_SCOPE_NAMESPACED, None,
+        )
+        status, body = self.as_profile(batch)
+        self.assertEqual(200, status, body)
+        self.assertIn(kcc_fleet_audit.KCC_OBJECT_JSONPATH, args.read_text(encoding="utf-8"))
+        for word in ("infra", "gcp"):
+            with self.subTest(namespace=word):
+                self.recorded(f"namespace/{word}\n")
+                status, body = self.as_profile(
+                    ["kubectl", "get", "namespace", word, "-o", kcc_fleet_audit.NAMESPACE_CHECK_OUTPUT])
+                self.assertEqual((200, f"namespace/{word}\n"), (status, body["stdout"]), body)
+
+    def test_a_namespace_named_like_a_kind_word_is_not_a_kind(self):
+        rows = "web-1   1/1   Running   0   1d\n"
+        args = self.recorded(rows)
+        status, body = self.as_profile(["kubectl", "get", "pods", "-n", "gcp", "--no-headers"])
+        self.assertEqual((200, rows), (status, body["stdout"]), body)
+        ran = args.read_text(encoding="utf-8").split("\n")
+        self.assertIn("--no-headers", ran)
+        self.assertNotIn("--show-kind", ran)
+
 class ExecResponseRedactionTest(unittest.TestCase):
     """`exec_response` and `redact_tool_output`, without a command behind them."""
 
