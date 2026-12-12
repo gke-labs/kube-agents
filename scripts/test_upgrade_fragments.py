@@ -6,6 +6,7 @@ site's renderer, on the small git repository the check's tests build.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -31,33 +32,20 @@ INERT_PATHS_LINE = "readonly REVALIDATION_INERT_PATHS="
 BASE_REF = "refs/remotes/origin/main"
 
 
-def fragment_text(change: str, meets: str = "x", origin: str | None = None) -> str:
-    text = f'change: "{change}"\nmeets: "{meets}"\n'
-    return text + (f'origin: "{origin}"\n' if origin else "")
+def fragment_text(change: str, meets: str = "x") -> str:
+    return f'change: "{change}"\nmeets: "{meets}"\n'
 
 
-def write_fragment(repo: Repo, slug: str, change: str, meets: str = "x", origin: str | None = None) -> Path:
+def write_fragment(repo: Repo, slug: str, change: str, meets: str = "x", extra: str = "") -> Path:
     path = repo.root / FRAGMENTS / f"{slug}.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(fragment_text(change, meets, origin), encoding="utf-8")
+    path.write_text(fragment_text(change, meets) + extra, encoding="utf-8")
     return path
 
 
 def drop_row(repo: Repo, change: str) -> None:
     repo.rows = [r for r in repo.rows if f"| {change} |" not in r]
     repo.write_page()
-
-
-def in_repo(repo: Repo, call):
-    """`call()` run in-process with `repo` as the working directory, the check's caches cleared after."""
-    before = os.getcwd()
-    os.chdir(repo.root)
-    try:
-        return call()
-    finally:
-        os.chdir(before)
-        for cached in (check.tag_changes, check.row_commits, check.page_diff):
-            cached.cache_clear()
 
 
 def staged(repo: Repo) -> str:
@@ -112,6 +100,37 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("warning:", err)
 
+    def test_the_grace_for_a_fresh_release_applies_to_a_push_alone(self):
+        """A release tagged under 48 hours ago contains the fragment: a push warns while the relabel is in
+        review, but a pull request or merge group that edits the fragment fails, and one that leaves it alone
+        gets the untouched warning, not the grace."""
+        added = self.add_fragment("change-f", "change f")
+        self.repo.git("tag", "-a", "1.0.0", "-m", "1.0.0", at=int(time.time()) - FRESH_TAG_AGE)
+        code, err = self.repo.check(GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 0)
+        self.assertIn("the release job's relabel pull request is expected", err)
+        write_fragment(self.repo, "change-f", "change f", meets="reworded")
+        self.repo.commit("docs: edit f", code=False)
+        event = Path(self.tmp.name) / "event.json"
+        for name, payload in (("pull_request", {"pull_request": {"base": {"sha": added}}}),
+                              ("merge_group", {"merge_group": {"base_sha": added}})):
+            with self.subTest(event=name, fragment="edited"):
+                event.write_text(json.dumps(payload), encoding="utf-8")
+                code, err = self.repo.check(GITHUB_EVENT_NAME=name, GITHUB_EVENT_PATH=str(event))
+                self.assertEqual(code, 1)
+                self.assertNotIn("warning:", err)
+                self.assertIn('the fragment "change f" is still pending, but 1.0.0 contains', err)
+        edited = self.repo.git("rev-parse", "HEAD").strip()
+        self.repo.commit("feat: other code")
+        for name, payload in (("pull_request", {"pull_request": {"base": {"sha": edited}}}),
+                              ("merge_group", {"merge_group": {"base_sha": edited}})):
+            with self.subTest(event=name, fragment="left alone"):
+                event.write_text(json.dumps(payload), encoding="utf-8")
+                code, err = self.repo.check(GITHUB_EVENT_NAME=name, GITHUB_EVENT_PATH=str(event))
+                self.assertEqual(code, 0)
+                self.assertIn("this change does not edit these fragments", err)
+                self.assertNotIn("the release job's relabel pull request is expected", err)
+
     def test_a_fragment_cherry_picked_into_a_release_fails_and_names_it(self):
         base = self.repo.commit("feat: before the branch point")
         self.add_fragment("change-p", "change p")
@@ -123,30 +142,14 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("but 1.0.0 contains its change text in its own tree", err)
 
-    def test_origin_counts_a_migrated_fragment_as_shipped_by_a_release_cut_before_the_migration(self):
-        """THE transition case: a row added as `pending` to the table, a release cut from a candidate that
-        predates the migration (it holds the row commit, not the migration commit), and main where the row
-        is now a fragment whose origin is the row commit. The check must treat the fragment as shipped by
-        that release; without origin it would wait for a release that contains the migration."""
-        origin = self.repo.commit("feat: m", row=row("pending", "change m"))
-        self.repo.tag("staging_2612040000_abc1234")
-        drop_row(self.repo, "change m")
-        write_fragment(self.repo, "change-m", "change m", origin=origin)
-        migration = self.repo.commit("docs: move the pending rows to fragments", code=False)
-        self.repo.tag("1.0.0", origin)  # cut from the pre-migration candidate
-        self.assertFalse(self.repo.git("tag", "--contains", migration).strip())
-        code, err = self.repo.check(GITHUB_EVENT_NAME="push")
-        self.assertEqual(code, 1)
-        self.assertIn(f'the fragment "change m" is still pending, but 1.0.0 contains {origin[:12]}, its origin', err)
-
-    def test_without_origin_a_migrated_fragment_still_counts_by_the_releases_own_table(self):
-        origin = self.repo.commit("feat: m", row=row("pending", "change m"))
+    def test_a_fragment_counts_as_shipped_by_a_release_whose_own_table_holds_its_text(self):
+        """A release whose tree holds the change text as a table row (an older table, where unshipped rows
+        said `pending`) contains the fragment, though it lacks the commit that added the fragment."""
+        row_commit = self.repo.commit("feat: m", row=row("pending", "change m"))
         drop_row(self.repo, "change m")
         write_fragment(self.repo, "change-m", "change m")
-        self.repo.commit("docs: move the pending rows to fragments", code=False)
-        self.repo.tag("1.0.0", origin)
-        # The release's own table holds the row's text, so the fragment counts by the release's tree, not
-        # by a commit.
+        self.repo.commit("docs: the row as a fragment", code=False)
+        self.repo.tag("1.0.0", row_commit)
         code, err = self.repo.check(GITHUB_EVENT_NAME="push")
         self.assertEqual(code, 1)
         self.assertIn("1.0.0 contains its change text in its own tree", err)
@@ -175,22 +178,9 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
         self.assertEqual(relabel(self.repo), (0, "", ""))
 
-    def test_moving_a_pending_row_a_candidate_contains_into_a_fragment_passes_and_deleting_it_fails(self):
-        """The migration to fragments: the row's text is kept in a fragment, so the removal rule passes it;
-        deleting the row outright still fails."""
-        origin = self.repo.commit("feat: q", row=row("pending", "change q"))
-        self.repo.tag("staging_2611100000_abc1234")
-        self.repo.git("update-ref", BASE_REF, "HEAD")
-        drop_row(self.repo, "change q")
-        code, err = self.repo.check()
-        self.assertEqual(code, 1)
-        self.assertIn('removes the pending row "change q", which the release candidate', err)
-        write_fragment(self.repo, "change-q", "change q", origin=origin)
-        self.assertEqual(self.repo.check(), (0, ""))
-
     def test_whitespace_does_not_hide_a_duplicate_or_a_shipped_text(self):
         self.assertEqual(check.text_key("#12:  a   change "), "a change")
-        self.repo.commit("feat: d", row=row("pending", "change  d"))
+        self.repo.commit("feat: d", row=row("9.9.9", "change  d"))  # no 9.9.9 tag: the label isn't read
         write_fragment(self.repo, "change-d", "change d")
         code, err = self.repo.check(GITHUB_EVENT_NAME="push")
         self.assertEqual(code, 1)
@@ -199,7 +189,7 @@ class FragmentCheckTest(unittest.TestCase):
     def test_a_number_prefix_is_kept_in_what_is_written_and_ignored_in_comparisons(self):
         rows, _ = render.rendered({f"{FRAGMENTS}/a.yaml": fragment_text("#1234: change n")})
         self.assertEqual(rows, "| pending | #1234: change n | x |\n")
-        self.repo.commit("feat: n", row=row("pending", "change n"))
+        self.repo.commit("feat: n", row=row("9.9.9", "change n"))
         write_fragment(self.repo, "change-n", "#1234: change n")
         code, err = self.repo.check(GITHUB_EVENT_NAME="push")
         self.assertEqual(code, 1)
@@ -226,6 +216,56 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertIn('removes the fragment "change q", which the release candidate staging_2611100000_abc1234 '
                       "already contains", err)
 
+    def _removed_fragment(self) -> tuple[int, str]:
+        """Remove the fragment "change q", with origin/main at the commit that has it."""
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        (self.repo.root / FRAGMENTS / "change-q.yaml").unlink()
+        return self.repo.check()
+
+    def test_a_candidate_a_release_contains_gives_the_release_message(self):
+        self.add_fragment("change-q", "change q")
+        self.repo.tag("staging_2611100000_abc1234")
+        self.repo.tag("1.0.0")
+        code, err = self._removed_fragment()
+        self.assertEqual(code, 1)
+        self.assertIn('removes the fragment "change q", which 1.0.0 already contains', err)
+        self.assertNotIn("release candidate", err)
+
+    def test_removing_a_fragment_no_candidate_contains_passes(self):
+        self.repo.tag("staging_2611100000_abc1234")  # cut before the fragment was written
+        self.add_fragment("change-q", "change q")
+        self.assertEqual(self._removed_fragment(), (0, ""))
+
+    def test_a_tag_that_only_looks_like_a_candidate_is_ignored(self):
+        self.add_fragment("change-q", "change q")
+        self.repo.tag("staging_manual")  # matches the glob, not the pipeline's shape
+        self.assertEqual(self._removed_fragment(), (0, ""))
+
+    def test_a_candidate_tag_off_main_is_ignored(self):
+        base = self.repo.commit("feat: before the branch point")
+        self.add_fragment("change-q", "change q")
+        self.repo.git("checkout", "-q", "-b", "elsewhere", base)
+        self.add_fragment("change-q", "change q")
+        self.repo.tag("staging_2611100000_abc1234")  # not on main: not a candidate the pipeline made
+        self.repo.git("checkout", "-q", "main")
+        self.assertEqual(self._removed_fragment(), (0, ""))
+
+    def test_a_released_candidate_that_held_an_earlier_copy_of_the_fragment_is_not_open(self):
+        self.add_fragment("change-q", "change q")
+        self.repo.tag("staging_2611100000_abc1234")  # holds the fragment, and 1.0.0 ships it below
+        (self.repo.root / FRAGMENTS / "change-q.yaml").unlink()
+        self.repo.commit("revert: q")
+        self.repo.tag("1.0.0")  # contains the candidate, but not the fragment
+        self.add_fragment("change-q", "change q")
+        self.assertEqual(self._removed_fragment(), (0, ""))
+
+    def test_a_push_does_not_read_a_removed_fragment(self):
+        self.add_fragment("change-q", "change q")
+        self.repo.tag("1.0.0")
+        (self.repo.root / FRAGMENTS / "change-q.yaml").unlink()
+        self.repo.commit("docs: drop q", code=False)
+        self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))  # the stated limit: no base
+
     def test_removing_an_unshipped_fragment_passes(self):
         self.add_fragment("change-q", "change q")
         self.repo.git("update-ref", BASE_REF, "HEAD")
@@ -233,7 +273,7 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertEqual(self.repo.check(), (0, ""))
 
     def test_a_change_text_the_table_already_has_fails(self):
-        self.repo.commit("feat: d", row=row("pending", "change d"))
+        self.repo.commit("feat: d", row=row("9.9.9", "change d"))
         write_fragment(self.repo, "change-d", "change d")
         code, err = self.repo.check(GITHUB_EVENT_NAME="push")
         self.assertEqual(code, 1)
@@ -282,31 +322,49 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('this change removes the fragment "change b", which 1.0.0 already contains', err)
 
-    def test_a_fragment_moved_into_the_table_does_not_excuse_removing_a_shipped_pending_row(self):
-        self.repo.commit("feat: p", row=row("pending", "change p"))
-        self.add_fragment("change-a", "change a")
+    def test_one_recorded_reword_excuses_one_removed_fragment(self):
+        write_fragment(self.repo, "change-e", "change e")
+        write_fragment(self.repo, "change-f", "change f")
+        shipped = self.repo.commit("feat: e and f")
         self.repo.tag("1.0.0")
         self.repo.git("update-ref", BASE_REF, "HEAD")
-        self.move_into_table("change-a", "change a", "1.0.0")
-        drop_row(self.repo, "change p")
-        code, err = self.repo.check()
-        self.assertEqual(code, 1)
-        self.assertIn('this change removes the pending row "change p", which 1.0.0 already contains', err)
-
-    def test_one_recorded_reword_excuses_one_removal_across_rows_and_fragments(self):
-        shipped = self.repo.commit("feat: p", row=row("pending", "change p"))
-        self.add_fragment("change-f", "change f")
-        self.repo.tag("1.0.0")
-        self.repo.git("update-ref", BASE_REF, "HEAD")
-        drop_row(self.repo, "change p")
+        (self.repo.root / FRAGMENTS / "change-e.yaml").unlink()
         (self.repo.root / FRAGMENTS / "change-f.yaml").unlink()
-        self.repo.rows.insert(0, row("1.0.0", "change r, reworded"))
+        self.repo.rows.insert(0, row("1.0.0", "change e, reworded"))
         self.repo.write_page()
-        self.repo.trace(f"{shipped} change r, reworded")
+        self.repo.trace(f"{shipped} change e, reworded")
         code, err = self.repo.check()
         self.assertEqual(code, 1)
         self.assertEqual(err.count("this change removes the"), 1, err)
         self.assertIn('removes the fragment "change f"', err)
+
+    def test_an_untraced_row_of_that_release_does_not_excuse_a_removal(self):
+        """Only a row with a trace entry is a recorded reword. A new row labelled with the release that passes
+        the label check another way (the release's own table holds it) excuses no removed fragment."""
+        base = self.add_fragment("change-q", "change q")
+        self.repo.git("checkout", "-q", "-b", "release", base)
+        self.repo.commit("docs: r on the release branch", row=row("1.0.0", "change r"), code=False)
+        self.repo.tag("1.0.0")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        (self.repo.root / FRAGMENTS / "change-q.yaml").unlink()
+        self.repo.write_page()  # the row "change r", labelled 1.0.0, with no trace entry
+        code, err = self.repo.check()
+        self.assertEqual(code, 1)
+        self.assertNotIn('"change r" is labelled', err)  # the row itself passes
+        self.assertIn('this change removes the fragment "change q", which 1.0.0 already contains', err)
+
+    def test_a_recorded_reword_labelled_with_a_later_release_does_not_excuse_a_removal(self):
+        shipped = self.add_fragment("change-q", "change q")
+        self.repo.tag("1.0.0")
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        (self.repo.root / FRAGMENTS / "change-q.yaml").unlink()
+        self.repo.rows.insert(0, row("2.0.0", "change q2"))  # no tag yet, so the release-row check reads nothing
+        self.repo.write_page()
+        self.repo.trace(f"{shipped} change q2")
+        code, err = self.repo.check()
+        self.assertEqual(code, 1)
+        self.assertIn('this change removes the fragment "change q", which 1.0.0 already contains', err)
 
     def test_malformed_fragments_are_reported(self):
         long = " ".join(["word"] * (check.CELL_WORD_LIMIT + 1))
@@ -317,7 +375,8 @@ class FragmentCheckTest(unittest.TestCase):
             "missing.yaml": ('change: "c"\n', "`meets` is missing or not text"),
             "long.yaml": (fragment_text("c", long), f"`meets` is {check.CELL_WORD_LIMIT + 1} words"),
             "pipe.yaml": (fragment_text("a | b"), "`change` holds a `|`"),
-            "short-origin.yaml": (fragment_text("c", origin="abc123"), "`origin` is the full 40-character commit"),
+            "origin.yaml": (fragment_text("c") + f'origin: "{"a" * 40}"\n',
+                            "`origin` is no longer used; a fragment's adding commit is its origin"),
             "list.yaml": ("- c\n", "a fragment is a YAML mapping"),
             "broken.yaml": ('change: "c\n', "not valid YAML"),
         }
@@ -326,8 +385,8 @@ class FragmentCheckTest(unittest.TestCase):
                 fragment, problems = check.parse_fragment(f"{FRAGMENTS}/{name}", text)
                 self.assertIsNone(fragment)
                 self.assertTrue(any(expected in problem for problem in problems), problems)
-        fragment, problems = check.parse_fragment(f"{FRAGMENTS}/good-1.yaml", fragment_text("c", "m", "a" * 40))
-        self.assertEqual((fragment, problems), (check.Fragment(f"{FRAGMENTS}/good-1.yaml", "c", "m", "a" * 40), []))
+        fragment, problems = check.parse_fragment(f"{FRAGMENTS}/good-1.yaml", fragment_text("c", "m"))
+        self.assertEqual((fragment, problems), (check.Fragment(f"{FRAGMENTS}/good-1.yaml", "c", "m"), []))
 
     def test_a_malformed_fragment_fails_the_check_and_the_readme_is_not_one(self):
         (self.repo.root / FRAGMENTS).mkdir(parents=True)
@@ -339,17 +398,22 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertIn(f"{FRAGMENTS}/bad.yaml: unknown key extra", err)
         self.assertNotIn("README", err)
 
-    def test_an_origin_outside_this_history_fails(self):
-        write_fragment(self.repo, "change-o", "change o", origin="b" * 40)
-        self.repo.commit("feat: o")
+    def test_an_origin_key_fails_even_naming_a_commit_in_this_history(self):
+        """`origin` was for the one-time move of `pending` table rows into fragments; a fragment's adding
+        commit is now its only origin, so the key fails however well-formed it is."""
+        shipped = self.repo.commit("feat: o")
+        write_fragment(self.repo, "change-o", "change o", extra=f'origin: "{shipped}"\n')
+        self.repo.commit("docs: o", code=False)
         code, err = self.repo.check(GITHUB_EVENT_NAME="push")
         self.assertEqual(code, 1)
-        self.assertIn(f"its origin {'b' * 40} is not a commit in this history", err)
+        self.assertIn(f"{FRAGMENTS}/change-o.yaml: `origin` is no longer used; a fragment's adding commit is its "
+                      "origin, so remove the key", err)
+        self.assertNotIn("unknown key", err)
+        self.assertEqual(relabel(self.repo), (0, "", ""))  # nor does the relabel move it
 
     def test_a_repo_with_no_fragment_checks_as_before(self):
         """The README alone, or no directory at all, changes nothing: the same failure, word for word."""
-        self.repo.commit("feat: p", row=row("pending", "change p"))
-        self.repo.tag("1.0.0")
+        self.repo.mislabel()
         before = self.repo.check(GITHUB_EVENT_NAME="push")
         self.assertEqual(before[0], 1)
         (self.repo.root / FRAGMENTS).mkdir(parents=True)
@@ -370,26 +434,6 @@ class FragmentRelabelTest(unittest.TestCase):
         lines = [line for line in page(self.repo).splitlines() if line.startswith("| ") and line.endswith(" |")]
         return [(line.split("|")[1].strip(), line.split("|")[2].strip()) for line in lines[2:]]
 
-    def test_relabel_against_a_release_cut_before_the_migration_moves_the_fragment_by_its_origin(self):
-        """The relabel half of THE transition case: the release holds the row commit (origin) but not the
-        migration commit; the fragment is still moved under that release and traced to its origin."""
-        origin = self.repo.commit("feat: m", row=row("pending", "change m"))
-        drop_row(self.repo, "change m")
-        write_fragment(self.repo, "change-m", "change m", meets="what it meets", origin=origin)
-        self.repo.commit("docs: move the pending rows to fragments", code=False)
-        self.repo.tag("1.0.0", origin)
-        # By its origin, not only by the release's own table, which also holds the row's text.
-        self.assertEqual(in_repo(self.repo, lambda: check.fragment_release(check.fragments()[0][0],
-                                                                           check.release_tags())), ("1.0.0", True))
-        code, out, err = relabel(self.repo)
-        self.assertEqual((code, out, err), (0, "1.0.0\tchange m\n", ""))
-        self.assertIn("| 1.0.0 | change m | what it meets |", page(self.repo))
-        self.assertFalse((self.repo.root / FRAGMENTS / "change-m.yaml").exists())
-        self.assertTrue((self.repo.root / TRACES).read_text(encoding="utf-8").endswith(f"{origin} change m\n"))
-        self.assertIn(f"D\t{FRAGMENTS}/change-m.yaml", staged(self.repo))
-        self.repo.commit("docs: relabel", code=False)
-        self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
-
     def test_relabel_against_a_release_cut_after_the_migration_moves_only_what_it_contains(self):
         write_fragment(self.repo, "change-f", "change f")
         shipped = self.repo.commit("feat: f")
@@ -409,7 +453,7 @@ class FragmentRelabelTest(unittest.TestCase):
         self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
 
     def test_relabel_with_table_rows_and_fragments_together_keeps_newest_first(self):
-        self.repo.commit("feat: a", row=row("pending", "change a"))
+        self.repo.commit("feat: a", row=row("1.0.0", "change a"))
         write_fragment(self.repo, "change-z", "change z")
         write_fragment(self.repo, "change-b", "change b")
         self.repo.commit("feat: b and z")
@@ -417,14 +461,13 @@ class FragmentRelabelTest(unittest.TestCase):
         write_fragment(self.repo, "change-c", "change c")
         self.repo.commit("feat: c")
         self.repo.tag("1.1.0")
-        self.repo.commit("feat: d", row=row("pending", "change d"))
         write_fragment(self.repo, "change-e", "change e")
         self.repo.commit("feat: e")
         code, out, err = relabel(self.repo)
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, "1.0.0\tchange a\n1.0.0\tchange b\n1.1.0\tchange c\n1.0.0\tchange z\n")
-        self.assertEqual(self.table(), [("pending", "change d"), ("1.1.0", "change c"), ("1.0.0", "change b"),
-                                        ("1.0.0", "change z"), ("1.0.0", "change a"), ("0.9.0", "an old change")])
+        self.assertEqual(out, "1.0.0\tchange b\n1.1.0\tchange c\n1.0.0\tchange z\n")
+        self.assertEqual(self.table(), [("1.1.0", "change c"), ("1.0.0", "change b"), ("1.0.0", "change z"),
+                                        ("1.0.0", "change a"), ("0.9.0", "an old change")])
         self.assertEqual(sorted(p.name for p in (self.repo.root / FRAGMENTS).iterdir()), ["change-e.yaml"])
         self.repo.commit("docs: relabel", code=False)
         self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
@@ -464,7 +507,6 @@ class FragmentRelabelTest(unittest.TestCase):
     def test_every_path_the_relabel_changes_skips_the_smoke_and_revalidation(self):
         """A relabel pull request must merge inside the 48-hour window, so nothing it writes may need the
         smoke test: the merge gate's skip list and the revalidation's inert paths cover all of it."""
-        self.repo.commit("feat: p", row=row("pending", "change p"))
         write_fragment(self.repo, "change-f", "change f")
         self.repo.commit("feat: f")
         self.repo.tag("1.0.0")

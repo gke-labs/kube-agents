@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -232,13 +233,53 @@ func TestAFinalRacingAReadoptionReachesTheHold(t *testing.T) {
 	d.mu.Lock()
 	d.active[h.key()] = h
 	d.mu.Unlock()
-	d.renewOrphan("tse", "read", "tse-0", key, lib.LeaseRenewal{TaskID: "task-1", Final: true}, true)
+	d.renewOrphan("tse", "read", "tse-0", key, lib.LeaseRenewal{TaskID: "task-1", Final: true, State: lib.StateFailed}, true)
 	select {
 	case r := <-h.renewals:
 		if !r.final || r.pod != "tse-0" {
 			t.Errorf("the hold got %+v, want tse-0's final", r)
 		}
+		if r.state != lib.StateFailed {
+			t.Errorf("the hold got state %q, want the worker's failed", r.state)
+		}
 	case <-time.After(2 * time.Second):
 		t.Errorf("the final never reached the hold that re-adopted the task (released: %v)", d.released)
+	}
+}
+
+// A final renewal heard while no hold had its task keeps the state it named,
+// and the re-adoption that settles the task counts that state, not
+// unstated: a dispatcher restart does not cost the worker's word.
+func TestAFinalHeardBeforeReadoptionKeepsItsState(t *testing.T) {
+	b := newBus(t, "tse-0")
+	ti := oneProfile("tse", 2, "tse-0")
+	d, err := New(testConfig(), b.connect("dispatcher"), ti.src, ti.pool, &fakeVerifier{}, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := lib.ProfileLeaseKey("tse", "read", "tse-0", "task-1")
+	now := time.Now()
+	rec := lib.LeaseRecord{TaskID: "task-1", Pod: "tse-0", Kind: lib.SubmitKindTop,
+		ConfirmedAt: now.Add(-time.Minute), RenewedAt: now, ExpiresAt: now.Add(time.Hour)}
+	raw, _ := json.Marshal(rec)
+	if _, err := b.js.Publish(b.ctx, "$KV."+lib.ProfileLeaseBucket+"."+key, raw); err != nil {
+		t.Fatal(err)
+	}
+	// No hold: the final is remembered with its state.
+	d.renewOrphan("tse", "read", "tse-0", key, lib.LeaseRenewal{TaskID: "task-1", Final: true, State: lib.StateFailed}, true)
+	d.mu.Lock()
+	got := d.released[key]
+	d.mu.Unlock()
+	if got.at.IsZero() || got.state != lib.StateFailed {
+		t.Fatalf("released[%s] = %+v, want the final with state failed", key, got)
+	}
+	snap := ti.src.Config()
+	hk := holdKey{"tse", "read", lib.SubmitKindTop, "task-1"}
+	d.adopt(context.Background(), quietLog(), &stubDelivery{}, snap, snap.Profiles[0], hk, rec, key)
+	if n := workerStatesOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, "failed"); n != 1 {
+		t.Errorf("worker_state failed = %v, want 1", n)
+	}
+	if n := workerStatesOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, workerStateUnstated); n != 0 {
+		t.Errorf("worker_state unstated = %v, want 0: the state was heard", n)
 	}
 }

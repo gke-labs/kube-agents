@@ -26,6 +26,9 @@ SCRIPTS = Path(__file__).resolve().parent
 # outside `providers` from importing a provider's own modules.
 GitHubForge = next(forge for forge in providers.AVAILABLE if forge.name == "github")
 RAW_READ_FLAG = "--allow-escape-sequences"
+# What every `gh api` call ends with: the answer's head, where the quota is
+# reported (test_providers_cli_headers.py).
+HEADERS_FLAG = "--include"
 DIFF_MEDIA_TYPE = "application/vnd.github.v3.diff"
 REPO_ROOT = SCRIPTS.parents[2]
 DOCKERFILE = REPO_ROOT / "deploy" / "docker" / "Dockerfile"
@@ -52,7 +55,9 @@ class Recorder:
 
 def transport_for(forge, recorder):
     """The CLI transport as `VcsBroker._transport` builds it for a forge."""
-    return providers.CliTransport(recorder, forge.cli, forge.error_overrides, forge.cli_raw_read_args)
+    return providers.CliTransport(
+        recorder, forge.cli, forge.error_overrides, forge.cli_raw_read_args, headers_args=forge.cli_headers_args
+    )
 
 
 class GitHubRawReadTest(unittest.TestCase):
@@ -61,7 +66,7 @@ class GitHubRawReadTest(unittest.TestCase):
         text = transport_for(GitHubForge(), recorder).api("GET", PATH, raw=DIFF_MEDIA_TYPE)
         self.assertEqual(
             recorder.calls,
-            [["gh", "api", "--method", "GET", PATH, "-H", f"Accept: {DIFF_MEDIA_TYPE}", RAW_READ_FLAG]],
+            [["gh", "api", "--method", "GET", PATH, "-H", f"Accept: {DIFF_MEDIA_TYPE}", RAW_READ_FLAG, HEADERS_FLAG]],
         )
         # The body is the caller's as the forge sent it, escape bytes included.
         self.assertEqual(text, recorder.text)
@@ -77,9 +82,9 @@ class GitHubRawReadTest(unittest.TestCase):
         self.assertEqual(
             recorder.calls,
             [
-                ["gh", "api", "--method", "GET", PATH],
-                ["gh", "api", "--method", "GET", "repos/acme/infra/issues?state=open"],
-                ["gh", "api", "--method", "POST", "repos/acme/infra/issues", "--input", "-"],
+                ["gh", "api", "--method", "GET", PATH, HEADERS_FLAG],
+                ["gh", "api", "--method", "GET", "repos/acme/infra/issues?state=open", HEADERS_FLAG],
+                ["gh", "api", "--method", "POST", "repos/acme/infra/issues", "--input", "-", HEADERS_FLAG],
                 ["gh", "auth", "status"],
             ],
         )

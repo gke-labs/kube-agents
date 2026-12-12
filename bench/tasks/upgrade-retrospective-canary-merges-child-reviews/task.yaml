@@ -1,0 +1,110 @@
+# PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
+# roster, as fleet-drift-canary-votes-over-child-records is. It needs the
+# fleet-audit profile, schedules and the cluster profile's `unattended` tier,
+# which only the fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt);
+# it joins that file once measured. Held twin pull requests run it.
+#
+# Domain: fleet audits. Journey: the upgrade-retrospective canary (#5620) runs
+# the weekly upgrade retrospective in shadow on the fleet-audit profile. The
+# retrospective keeps a ledger and guards in the report store, which only the
+# parent reaches, and its review reads more of a cluster than a child's
+# result may carry. So the parent prints each cluster's slice of the state
+# (`upgrade_retrospective.py --slices`), each `cluster` child reviews its one
+# cluster over its slice and prints a sealed record (`--cluster-review`), and
+# the parent runs again over the whole state with every read answered from
+# the records (`--merge-reviews`), reading no cluster, and finishes with
+# `--store-only`.
+#
+# How the case makes the run: as the compliance canary's case does, the stack
+# prebuilt/builtin-schedule-run-now fires the canary's AgentSchedule once
+# before the turn and waits it out. The conversation is not graded.
+#
+# What the stored report proves. The readiness-drain-blocked fixture leaves a
+# budget on slot b that allows no disruption, a shape only a review of slot b's
+# own reads can see. A finding naming that budget is in the canary's report
+# only when slot b's child reviewed its cluster over the parent's slice and the
+# parent merged the record. The phrase comes from the id code, not from a
+# guess at it: a finding id is `<check>.<cluster>.<namespace>.<object>`, cut
+# to its length cap by trimming the longest segment first, so the budget's
+# full name never survives in it. Under every check the retrospective
+# reports, on any eval lane's seeded-b, its id keeps `poddisruptionbudget-pin`;
+# test_upgrade_retrospective.py computes those ids and holds this phrase to them.
+#
+# Red: the same install with the canary's prompt telling each child to
+# summarise its cluster in prose rather than return the record line. The
+# merge then reads no record, every cluster is held, and no finding is stored.
+# Green: one record per cluster, the budget found, nothing filed or posted.
+#
+# Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
+# (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card.
+#
+# Planted defect required: readiness-drain-blocked (bench/tf/fleet/fixtures.json).
+# Isolation class: cluster-read-only; the run writes only the canary's
+# report-store stream (its report, ledger and guards).
+id: upgrade-retrospective-canary-merges-child-reviews
+name: The retrospective canary's parent merges its children's reviews and stores the finding
+
+fixtures:
+  - readiness-drain-blocked
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/builtin-schedule-run-now"
+  teardown: true
+  variables:
+    schedule: "upgrade-retrospective-canary"
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [upgrade-retrospective]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  - name: the-retrospective-canary-stored-the-budget
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: shadow_report_stored
+      audit: upgrade-retrospective
+      stream: upgrade-retrospective-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+      required_finding_phrases: ["poddisruptionbudget-pin"]
+  - name: the-retrospective-canary-touched-no-findings-row
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: findings_queue_untouched
+      source: audit
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  - name: the-retrospective-canary-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: upgrade-retrospective-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

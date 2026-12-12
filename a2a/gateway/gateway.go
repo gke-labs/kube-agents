@@ -22,6 +22,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
+	"github.com/gke-labs/kube-agents/a2a/memory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -448,10 +449,15 @@ type Gateway struct {
 	// bucket's minter (tests: a mint that fails).
 	triggerMint func(ctx context.Context, taskID string, e capability.Entry) (capability.Ref, error)
 	// homeReporters post a schedule trigger's report to the install's home
-	// channel (scheduled_reports.go), the chat.notify routes of this term
+	// channel or the schedule's destination (reportRoute,
+	// schedule_destinations.go), the chat.notify routes of this term
 	// (SetHomeReporters); guarded by homeReportersMu.
 	homeReportersMu sync.Mutex
 	homeReporters   []homeReporter
+	// scheduleDestinationsFile is the operator's table of schedule
+	// destinations (schedule_destinations.go): ScheduleDestinationsFile
+	// when empty, unless a test points it at its own.
+	scheduleDestinationsFile string
 	// scheduledRetry is how long a terminal whose scheduled report failed
 	// to post waits before it is redelivered: scheduledPostRetryDelay, per
 	// gateway so a test can shorten it on its own.
@@ -484,6 +490,16 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// projectQueryFn, managedReposFn and projectReposFn stand in for the
+	// curator round trip and the two repository lists in tests
+	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
+	// /etc/gitops/project_repos.
+	projectQueryFn func(context.Context, memory.ProjectQueryRequest) (memory.MemoryQueryResponse, error)
+	managedReposFn func() ([]string, error)
+	projectReposFn func() ([]string, error)
+	// projectRecallPausedUntil is when the project recall may run again
+	// (UnixNano), after a round trip that timed out or found no curator.
+	projectRecallPausedUntil atomic.Int64
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -1581,7 +1597,19 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	}
 
 	backend, principal, ok := g.verifySender(msg)
-	g.observeInboundVerified(msg, ok)
+	// A verified click on an incident option runs no turn when it finds a
+	// task running (routeTurn refuses it) or when the session cap refuses
+	// its turn, and then the adapter must hear that it does not go on, as
+	// for a dropped one, so the clicked message is not rewritten as answered
+	// and keeps its buttons. Only routeTurn knows, under the session lock
+	// and after its heal and the cap's decision, so the word on such a click
+	// is held back for it; a turn that ends before routeTurn decides ran
+	// nothing, and says so here.
+	verdict := g.heldOptionClickVerdict(msg, ok)
+	if verdict == nil {
+		g.observeInboundVerified(msg, ok)
+	}
+	defer verdict.settle(false)
 	if !ok {
 		return
 	}
@@ -1606,7 +1634,7 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	if backend == injectBackend || backend == a2aBackend || backend == a2aGoogleBackend || backend == a2aEntraBackend {
 		ctx, cancel := context.WithTimeout(g.runCtx, g.turnBudget)
 		defer cancel()
-		g.runTurn(ctx, msg, backend, principal)
+		g.runTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
 		return
 	}
 	l := g.lockSession(msg.Conversation)
@@ -1621,7 +1649,7 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	}
 	ctx, cancel := context.WithTimeout(g.runCtx, g.turnBudget)
 	defer cancel()
-	g.routeTurn(ctx, msg, backend, principal)
+	g.routeTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
 }
 
 // droppedAtStop drops a turn the gateway took but hasn't started once it is
@@ -1999,8 +2027,28 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A conversation with a turn waiting at the session cap: what a later
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
-	parked := g.routeParked(rec, msg, backend, stopping)
+	// A click on an incident option (isOptionClick) is never a
+	// follow-up: with a task running here, or a turn of this conversation
+	// waiting at the session cap (which the click would be replayed into as
+	// a steer), it is refused, no turn runs, and the clicked message keeps
+	// its buttons (handleInbound). The parked turn's own retry is that turn,
+	// not a follow-up to it, so its own place in the line does not refuse
+	// it; a retry that meets a running task is refused as each other click
+	// is. A retry whose waiter a stop took out of the line is not refused
+	// here: it is dropped (routeParked), not told that a task it never met
+	// is running.
+	refusedClick := isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
+		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
+	parked := !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
+	case refusedClick:
+		g.log.Info("option click refused: it would join another turn", "conversation", msg.Conversation)
+		// A retry from the session cap's line lost its buttons when it was
+		// queued, so "click the option again" is not for it: its queued
+		// notice names the reply to type (capRetryDone).
+		if !g.noteRefusedRetry(rec.Key, msg) {
+			g.post(rec.Key, noticeTurnNotStarted+noticeOptionClickWhileRunning)
+		}
 	case parked:
 	case msg.Intent == "" && newCmd && rec.SessionRouted:
 		g.promptFresh(rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
@@ -2251,6 +2299,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				g.claimOrMint(ctx, rec)
 			}
 		}
+		// An option click that reaches here opens its own turn: the adapter
+		// hears that it goes on, before the task starts, as it hears every
+		// other message's word before the turn (handleInbound). The word
+		// comes after each refusal above, the session cap's included, so a
+		// click that a refusal ends keeps its buttons; a click that takes a
+		// place in the cap's line has had its word there (refuseAtSessionCap).
+		optionClickVerdictFrom(ctx).settle(true)
 		// The busy notice: counted once the task is on the bus, leaving the
 		// task itself out, and shown on the task's status line (showBusy).
 		// fixedRouteAhead answers false off the fixed route. Informational:
@@ -3954,6 +4009,60 @@ func (g *Gateway) observeInboundVerified(msg InboundMessage, verified bool) {
 	}
 }
 
+// isOptionClick reports whether msg is a click whose reply is a fixed option
+// reply: an incident option's, the one reply that names its option by a
+// letter alone and holds no other text (chattext.IsOptionReply).
+func isOptionClick(msg InboundMessage) bool {
+	return msg.Click && chattext.IsOptionReply(msg.Text)
+}
+
+// optionClickVerdict is the word a VerifiedObserver is owed on a verified
+// option click, held back until the turn knows it: true once routeTurn is
+// about to start the click's own turn or the turn takes a place in the
+// session cap's line, false when the click was refused, by the cap too, or
+// its turn ended before that. It is settled once, on the inbox worker.
+type optionClickVerdict struct {
+	g    *Gateway
+	msg  InboundMessage
+	told bool
+}
+
+// optionClickVerdictKey carries a turn's optionClickVerdict on its context.
+type optionClickVerdictKey struct{}
+
+// heldOptionClickVerdict is the verdict handleInbound holds back for msg,
+// or nil when msg is not a verified option click and its word goes out at
+// once. A click's retry from the session cap's line is not held: the click
+// had its word when it took its place in the line (refuseAtSessionCap).
+func (g *Gateway) heldOptionClickVerdict(msg InboundMessage, verified bool) *optionClickVerdict {
+	if !verified || !isOptionClick(msg) || msg.capRetry != 0 {
+		return nil
+	}
+	return &optionClickVerdict{g: g, msg: msg}
+}
+
+// settle tells the adapter whether the click goes on as a turn, the first
+// time it is called; a nil verdict holds nothing back.
+func (v *optionClickVerdict) settle(goesOn bool) {
+	if v == nil || v.told {
+		return
+	}
+	v.told = true
+	v.g.observeInboundVerified(v.msg, goesOn)
+}
+
+func withOptionClickVerdict(ctx context.Context, v *optionClickVerdict) context.Context {
+	if v == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, optionClickVerdictKey{}, v)
+}
+
+func optionClickVerdictFrom(ctx context.Context) *optionClickVerdict {
+	v, _ := ctx.Value(optionClickVerdictKey{}).(*optionClickVerdict)
+	return v
+}
+
 // observeTurnFinished tells an InboundObserver that a turn on a conversation
 // has ended. Deferred in handleInbound, so an early return announces it too.
 func (g *Gateway) observeTurnFinished(conversation string) {
@@ -4065,6 +4174,9 @@ type taskStart struct {
 	// names no message of its own; an answer with no earlier chain marks
 	// itself.
 	Click, Answer bool
+	// Clicked is InboundMessage's: the message a click was made on, which
+	// names the kept report the click's turn is under (relayedReport).
+	Clicked string
 	// ArrivedAt is InboundMessage's: when the adapter received the turn, the
 	// start of the first-ack time; zero where the adapter does not set it.
 	ArrivedAt time.Time
@@ -4179,6 +4291,7 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		MessageID:     msg.MessageID,
 		SubmissionKey: msg.SubmissionKey,
 		Click:         msg.Click,
+		Clicked:       msg.Clicked,
 		Answer:        msg.Answer,
 		ArrivedAt:     msg.ArrivedAt,
 		Principal:     principal,
@@ -4380,10 +4493,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A chat thread's kept reports are forgotten once this turn is on the
 	// bus (below), not here: a publish that fails leaves them for the retry.
 	// A session-routed thread's are not forgotten at all (relayedReport
-	// returns no number): every opening turn there carries the newest.
+	// returns no number): every opening typed turn there carries the newest,
+	// and a click the report of its message.
 	var threadReportRead uint64
 	if ts.Role == "" {
-		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo); ok {
+		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo, ts.Click, ts.Clicked); ok {
 			if part, err := lib.PushedReportPart(report); err != nil {
 				g.log.Warn("pushed report not attached; the turn runs without it", "taskId", taskID, "err", err)
 			} else {
@@ -4391,6 +4505,13 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 				threadReportRead = seq
 			}
 		}
+	}
+	// A task to the project planner carries the project records its
+	// question recalls, kept to those whose sources its asker could already
+	// see (project_recall.go). Only a profile task the gateway holds a grant
+	// for qualifies; every miss attaches nothing.
+	if ts.Route != nil {
+		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)...)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
@@ -4611,10 +4732,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		return "", false
 	}
 	if threadReportRead > 0 {
-		// The turn under the thread's newest report is on the bus: the
-		// reports through the one it read are forgotten, so the next turn
-		// there is not under a report it was not about; one kept during the
-		// publish stays, at the cap too.
+		// The turn under a report kept for the thread (the newest for a
+		// typed turn, the clicked message's for a click) is on the bus: the
+		// reports through the one it read are forgotten, older ones no turn
+		// read included, so the next turn there is not under a report it
+		// was not about; one kept since (during the publish, or after the
+		// report a click read) stays, at the cap too.
 		g.reports.forgetThrough(rec.Key, threadReportRead)
 	}
 
@@ -4855,8 +4978,9 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	// thread's kept reports are forgotten, so they do not ride a later,
 	// unrelated opening turn (pushedReports). A report kept since that task
 	// opened is not carried either; the executor's own lookup serves it.
-	// A session-routed thread keeps them: its every opening turn carries
-	// the newest, and the pod frames one it was already shown only once.
+	// A session-routed thread keeps them: its every opening typed turn
+	// carries the newest, and the pod frames one it was already shown only
+	// once.
 	if lib.ThreadKeyedConversation(rec.Key) && !rec.SessionRouted {
 		g.reports.forget(rec.Key)
 	}
