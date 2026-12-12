@@ -528,7 +528,7 @@ Additive, optional, and safe to omit — consumers must default them.
   `{case, validated, declared_gap, scored, passes, fails, safety_violations, partial_passes, unscored}`,
   with `validated` from `validated_capabilities_list.is_validated` and
   `validated[]` the ids it lists. `newest_builds` maps each lane job to the
-  newest build id the last read listed (`{}` after a failed listing, so the next good one re-reads); `parts` maps each lane job to the release its newest graded build names (`null` for none), and the page names a job whose part is on another release. A tick reads the lane in full only when `newest_builds` changes, when the bar changes, or `RETRY_AFTER` (1 h) after a failed read. A failed read
+  newest build id the last read listed (`{}` after a failed listing, so the next good one re-reads); `parts` maps each lane job to the release its newest graded build names (`null` for none), and the page names a job whose newest graded build is on another release. A tick reads the lane in full only when `newest_builds` changes, when the bar changes, or `RETRY_AFTER` (1 h) after a failed read. A failed read
   keeps the last good release and sets `error` and `error_at`; with none,
   `release` is `null`. Times are ISO 8601 UTC. The counts are maintainer-only:
   this file lives in the private dashboard bucket.
@@ -1637,7 +1637,7 @@ projects{project: n}, runs}`: the last build counted, each project's
 consecutive failed checks (dropped at zero; every count cleared by a clean
 build) and the run's; a failed build is a note only once the run's count
 reaches the job's threshold (two consecutive checks for the sweep, the first
-failure for the validated-capabilities slices and the replay lane, and for the reconciles
+failure for the validated-capabilities jobs and the replay lane, and for the reconciles
 the first failure that owes a hand step, otherwise a project at `PERSISTENT_AFTER`
 consecutive runs: [`ci-health.md`](../../docs/ci-health.md), "The watched
 periodics"), and the poster treats a told job as recovered only

@@ -282,6 +282,11 @@ EVAL_GRADING_LOG="${ARTIFACT_DIR}/${EVAL_GRADING_LOG_FILE}"
 readonly EVAL_GRADING_LOG
 # The suite's markdown verdict table, written beside the grading log.
 readonly EVAL_VERDICT_MARKDOWN_FILE="eval-verdict.md"
+# Written beside them when the fan-out launches its first unit: a build that
+# carries it began grading, so a build without a verdict and without it died
+# before grading (a lease, a deploy) rather than being cut mid-grading. The
+# Validated Capabilities page's reader tells the two apart by it.
+readonly EVAL_GRADING_STARTED_FILE="grading-started.json"
 
 # Every matrix runs through the gateway's inject door
 # (docs/designs/eval-next-transport.md): the harness's transport switch, and
@@ -4097,7 +4102,7 @@ done
 # name. The suite may be empty between the tier landing and its first case,
 # so the empty read is refused only when this tier is the one running.
 # `suite_part: N` in a task file (N from 1, the bare line) puts the
-# case in section N, one periodic each (EVAL_VALIDATED_CAPABILITIES_PART below); a
+# case in section N, which EVAL_VALIDATED_CAPABILITIES_PART below can select; a
 # case without the line is part 1. scripts/eval_rosters.py reads the same
 # two lines (VALIDATED_CAPABILITIES_SUITE_LINE_RE, VALIDATED_CAPABILITIES_PART_LINE_RE); the
 # two must stay twins.
@@ -4443,9 +4448,8 @@ esac
 # Which section of the validated-capabilities suite this run takes (the cases whose
 # task file carries `suite_part: N`; none means part 1), applied
 # to TASKS here, before the exclusions and TASK_NAMES are built from it, so
-# the suite can run as one periodic per section on one leased project each: a
-# week's worth of runs at three repetitions is longer than any single job
-# here. "all", the default, is the whole suite. A part outside the
+# one section can run alone; the lane's periodics all run "all", the
+# default, which is the whole suite. A part outside the
 # validated-capabilities tier would be a typo that silently ran the wrong matrix, so
 # it stops the job, as does any value that is not "all" or a whole number.
 EVAL_VALIDATED_CAPABILITIES_PART="${EVAL_VALIDATED_CAPABILITIES_PART:-all}"
@@ -7401,11 +7405,20 @@ while IFS= read -r SCOPE_LINE; do
 done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
+# write_grading_started: EVAL_GRADING_STARTED_FILE, when the fan-out launches its
+# first unit: the time, the cases in the matrix and the repetitions each.
+write_grading_started() {
+  printf '{"started_at": "%s", "cases": %s, "repetitions": %s}\n' \
+    "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" "${EVAL_REPETITIONS}" \
+    > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}"
+}
+
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
 # The cards fence_live_cards may archive are the ones filed from here on (the
 # board's created_at, which the gateway pod stamps); the install's own earlier
 # cards are left alone.
 EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"
+write_grading_started
 run_replay_lane_live_arm
 # The deferred units number themselves past every unit the main shell launches (run_deferred_units).
 DEFERRED_UNIT_SEQ_BASE=$((${UNIT_SEQ:-0} + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL))
