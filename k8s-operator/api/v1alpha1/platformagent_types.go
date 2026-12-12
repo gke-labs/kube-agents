@@ -482,6 +482,55 @@ type PlatformAgentIntegrationSpec struct {
 	// cost queries against the install's Cloud Billing export.
 	// +optional
 	BillingExport *BillingExportSpec `json:"billingExport,omitempty"`
+
+	// A2ADoor configures the gateway's A2A door, the ingress for callers that
+	// speak the A2A protocol. Whether an install has the door at all is set
+	// where the operator is deployed, not here; on an install without it these
+	// settings are ignored.
+	// +optional
+	A2ADoor *A2ADoorSpec `json:"a2aDoor,omitempty"`
+}
+
+// A2ADoorSpec configures the A2A door.
+type A2ADoorSpec struct {
+	// DelegateAllowedUsers lists the door callers whose sessions may delegate:
+	// to the platform agent, or to any AgentProfile their tier admits. Each
+	// door class has a list of its own, and a class with no entries here has
+	// no list, so none of its callers may delegate, unlike a chat backend,
+	// where no list means everyone it admits. The eval class's callers name
+	// themselves under the door's shared bearer token, so listing one lets
+	// anyone holding that token delegate.
+	// +listType=map
+	// +listMapKey=backend
+	// +listMapKey=user
+	// At most 200 entries, so each class's list fits the one environment
+	// variable the gateway reads it from.
+	// +kubebuilder:validation:MaxItems=200
+	// +optional
+	DelegateAllowedUsers []A2ADoorCaller `json:"delegateAllowedUsers,omitempty"`
+}
+
+// A2ADoorCaller names one caller of one A2A door class.
+type A2ADoorCaller struct {
+	// Backend is the door class the caller comes in through: a2a (the eval
+	// class, a bearer token and the door's principal map), a2a-google (a
+	// developer signed in with Google) or a2a-entra (a person signed in with
+	// Microsoft Entra ID). The operator doesn't arm the two sign-in classes
+	// yet, so their entries only take effect on a gateway where they are set
+	// up by hand.
+	// +kubebuilder:validation:Enum=a2a;a2a-google;a2a-entra
+	// +required
+	Backend string `json:"backend"`
+
+	// User is the caller's id in that class: the caller name on a2a (its
+	// principal-map key without the a2a: prefix), the email on a2a-google and
+	// the object id on a2a-entra, each spelled as the caller's token carries
+	// it.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^[^,\s]+$`
+	// +required
+	User string `json:"user"`
 }
 
 // GoogleChatSpec contains the configuration for the Google Chat integration,
