@@ -154,6 +154,34 @@ ALERT_VALUE_REFERENCE = '[see "{key}" in the alert data block below]'
 NO_TEMPLATE_PROMPT = "Pub/Sub notification on route '{route}':\n\n{reference}"
 ALERT_BLOCK_SEPARATOR = "\n\n"
 
+# A route names the sender of its alerts in the key `sender`, or it is a route that the
+# product ships (docs/designs/inbound-alert-webhook.md, sections 4 and 7). A sender name
+# is a DNS-1123 label of 40 characters at most. In this release a route with no sender
+# still runs, and the adapter warns for it at startup; a later release starts no run for
+# such a route. A value that is not a sender name counts as no sender.
+ROUTE_SENDER_KEY = "sender"
+MAX_SENDER_NAME_CHARS = 40
+SENDER_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+# The routes that the product ships, by the name of the route. The list is fixed here: no
+# setting of an install adds a name to it. The match is by the name only, so a route that
+# an admin creates under a name of the list counts as a route of the product. Today the
+# list holds the route of the stockout investigator
+# (agentplugins/gke-stockout-investigator/templates/agentplugin.yaml and
+# charts/kube-agents/templates/plugins.yaml).
+FIRST_PARTY_ROUTES = frozenset({"gke_stockout_alerts"})
+NO_SENDER_WARNING = (
+    "PubSub: route '%s' names no sender. It still runs in this release. A later release "
+    "starts no run for a route that names no sender. Before that upgrade, add "
+    "`sender: <name>` to the route (a DNS-1123 label of at most %d characters), or remove "
+    "the route."
+)
+INVALID_SENDER_WARNING = (
+    "PubSub: route '%s' has a `sender` that is not a DNS-1123 label of at most %d "
+    "characters, so it counts as a route with no sender. It still runs in this release. A "
+    "later release starts no run for it. Before that upgrade, change the name, or remove "
+    "the route."
+)
+
 # Hermes asks every platform plugin whether its dependencies are present. This one
 # speaks HTTP to the broker with the standard library and needs nothing installed.
 def check_requirements() -> bool:
@@ -172,6 +200,15 @@ from gateway.platforms.base import (
 )
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
+
+def is_sender_name(value: Any) -> bool:
+    """Whether `value` is a sender name: a DNS-1123 label of MAX_SENDER_NAME_CHARS at most."""
+    return (
+        isinstance(value, str)
+        and len(value) <= MAX_SENDER_NAME_CHARS
+        and SENDER_NAME_RE.fullmatch(value) is not None
+    )
+
 
 def _get_nested_value(payload: Any, path: str) -> Any:
     parts = path.split(".")
@@ -674,6 +711,7 @@ class PubSubAdapter(BasePlatformAdapter):
         started = 0
         for name, sub_cfg in self._subscriptions_config.items():
             self._warn_on_inert_config(name, sub_cfg)
+            self._warn_on_route_sender(name, sub_cfg)
             subscription_path = self._resolve_subscription_path(name, sub_cfg, project_id)
             if not subscription_path:
                 logger.error("PubSub: Route '%s' skipped: it names no subscription this adapter can pull; the line above says why", name)
@@ -709,6 +747,20 @@ class PubSubAdapter(BasePlatformAdapter):
                 "so this gateway never sees one go missing. Drop the setting, or use "
                 "dispatch: api if the guard is what you want.", name,
             )
+
+    def _warn_on_route_sender(self, name: str, sub_cfg: dict) -> None:
+        """Say at startup when a route names no sender and is not a route of the product.
+
+        Nothing stops in this release. The warning names the route and the step of the
+        admin, because a later release starts no run for such a route.
+        """
+        if name in FIRST_PARTY_ROUTES:
+            return
+        sender = sub_cfg.get(ROUTE_SENDER_KEY)
+        if sender is None or sender == "":
+            logger.warning(NO_SENDER_WARNING, name, MAX_SENDER_NAME_CHARS)
+        elif not is_sender_name(sender):
+            logger.warning(INVALID_SENDER_WARNING, name, MAX_SENDER_NAME_CHARS)
 
     async def disconnect(self) -> None:
         """Stop every pull thread and forget the relay."""
