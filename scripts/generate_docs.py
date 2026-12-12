@@ -146,7 +146,7 @@ GITHUB_BLOB = "https://github.com/gke-labs/kube-agents/blob/main"
 CRD_API_DIR = REPO / "k8s-operator/api/v1alpha1"
 CRD_DOCS_GENERATOR = REPO / "scripts/gen_crd_docs.go"
 GO_BINARY = "go"
-GO_RUN_ENV = {"GOTOOLCHAIN": "local"}
+GO_RUN_ENV = {"GOTOOLCHAIN": "local", "GO111MODULE": "off"}
 OPERATOR_DOCS_DIR = REPO / "docs/site/src/content/docs/operator"
 CRD_KINDS: dict[str, Path] = {
     "PlatformAgent": OPERATOR_DOCS_DIR / "platformagent-fields.md",

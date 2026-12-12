@@ -588,13 +588,15 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy
+GOSEC_UNEXCLUDED_MODULES := . a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
 	@echo "==> gosec ($(GOSEC_PIN_MODULE))"; cd "$(GOSEC_PIN_MODULE)" && "$(GOSEC_BIN)" -exclude=$(GOSEC_OPERATOR_EXCLUDE) ./...
 	@for m in $(GOSEC_UNEXCLUDED_MODULES); do \
-		echo "==> gosec ($$m)"; (cd "$$m" && "$(GOSEC_BIN)" ./...) || exit 1; \
+		echo "==> gosec ($$m)"; \
+		if [ "$$m" = "." ]; then "$(GOSEC_BIN)" ./pkg/fleetcache/... || exit 1; \
+		else (cd "$$m" && "$(GOSEC_BIN)" ./...) || exit 1; fi; \
 	done
 
 # One command for "is this branch landable": everything a PR must pass, ordered
@@ -607,6 +609,9 @@ gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the sca
 # verify stays offline-runnable; the bench suite gates in CI (bench-tests job)
 # and runs locally with `make test-bench`.
 verify: ## Run everything a PR must pass offline: go build, go vet, go test, python tests, the conformance suite, the Terraform module tests. gosec is separate (`make gosec`); the bench suite needs network; run `make test-bench` separately.
+	@echo "==> go build (fleet-cache)"; go build ./...
+	@echo "==> go vet (fleet-cache)";   go vet ./...
+	@echo "==> go test (fleet-cache)";  go test ./...
 	@echo "==> go build"; cd k8s-operator && go build ./...
 	@echo "==> go vet";   cd k8s-operator && go vet ./...
 	@echo "==> go test";  cd k8s-operator && go test ./...

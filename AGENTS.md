@@ -7,27 +7,29 @@ The Kubernetes Agentic Harness (`kube-agents`): agent configurations, personas a
 ## Repository Layout
 
 - `agents/`: Source of truth for agent blueprints (personas and skills).
-  - `chat/`: The Planning Agent front door: the `default` Hermes profile that receives chat ingress, plans the work, and delegates each piece to a specialist.
+  - `chat/`: Planning Agent front door: the `default` Hermes profile receiving chat ingress, planning work, and delegating each piece to a specialist.
   - `platform/`: Configuration for the Platform Agent, scaffolded at pod startup into the `platform` profile.
-  - `cluster/`: The Cluster Agent profile _template_ (persona, scoped config, runtime-debugging skills), which the Platform Agent scaffolds into per-cluster Hermes profiles at runtime; not deployed directly.
-  - `contributor/`: The contributor-agent protocol: the claim/PR/review/escalation loop for external bots (e.g. Kyber, Codebot Robot) coordinating over GitHub alone. Not a runtime blueprint; not shipped.
-- `.agents/skills/`: Repository-level skills, not shipped in the agent images: review skills (adversarial, security, docs-drift, chat UX, skill quality) run against pull requests and clusters, `review-preflight` runs the pre-PR set in a context that did not write the change, the `install-`/`uninstall-`/`upgrade-kube-agents` lifecycle skills drive the installer scripts, and `edit-mirrored-skill` edits mirrored `gke-*` skills.
+  - `cluster/`: Cluster Agent profile _template_ (persona, scoped config, runtime-debugging skills), scaffolded into per-cluster Hermes profiles at runtime; not deployed directly.
+  - `contributor/`: Contributor-agent protocol: claim/PR/review/escalation loop for external bots (e.g. Kyber, Codebot Robot) over GitHub. Not a runtime blueprint; not shipped.
+- `.agents/skills/`: Repository-level skills, not shipped in agent images: review skills (adversarial, security, docs-drift, chat UX, skill quality) run against pull requests and clusters, `review-preflight` runs the pre-PR set in a clean context, the `install-`/`uninstall-`/`upgrade-kube-agents` lifecycle skills drive installer scripts, and `edit-mirrored-skill` edits mirrored `gke-*` skills.
 - `.agents/rules/`: Repository-level rules, one file per family: code (`core_engineering.md`), workflows (`github_actions.md`), pre-PR passes (`pre_pr_review.md`), eval-driven development (`eval_driven_development.md`), docs (`documentation.md`), chat UX (`chat_ux.md`), public posts (`public_surfaces.md`), new pins (`dependency_pins.md`).
 - `a2a/`: bus Go module: wire library, `a2a` topics CLI (`docs/designs/spec-a2a-payloads.md`), gateway, auth-callout, `memory/` (OKF Curator), `persona/` (bus content), `lib/persona/` (persona format).
+- `api/`: OpenAPI wire contracts (`api/fleetcache/v1/`).
+- `pkg/`: Fleet Cache Go packages (`pkg/fleetcache/`).
 - `kube-proxy/`: `kube-proxy` image binary.
 - `charts/`: Canonical Helm chart (`kube-agents`) deploying the operator and profiles.
-- `terraform/`: Reusable Terraform modules (`gke-cluster`, `kube-agents-iam`, `kube-agents-scope-resolver`, `chat-pubsub`, `github-minter`, `gke-backup-plan`, `drift-pubsub`), plus `examples/full-install/`, the single-apply composition that installs the Helm chart on top.
+- `terraform/`: Reusable Terraform modules (`gke-cluster`, `kube-agents-iam`, `kube-agents-scope-resolver`, `chat-pubsub`, `github-minter`, `gke-backup-plan`, `drift-pubsub`), plus `examples/full-install/`, the single-apply composition installing the Helm chart on top.
 - `deploy/`: Dockerfile, Kustomize bases, shared runtime assets.
 - `docs/`: Documentation.
-  - `site/`: The published site (Astro + Starlight), the canonical home for user-facing docs.
-  - `architecture/`: The end-state specification (`01`–`09`): the target, not what ships today.
+  - `site/`: Published site (Astro + Starlight), canonical home for user-facing docs.
+  - `architecture/`: End-state specification (`01`–`09`): the target, not what ships today.
   - `designs/`: Per-feature design documents.
 - `k8s-operator/`: Go/Kubebuilder operator reconciling `PlatformAgent` resources.
 - `scripts/`: Repository tooling: `installer/` (shared by the front doors), `dev/`, `release/`.
 - `examples/`: LiteLLM provider configs, vLLM serving, inference replay.
 - `bench/`: Evaluation harness running [kubernetes-sigs/devops-bench](https://github.com/kubernetes-sigs/devops-bench) against the Platform Agent.
-- `images.json`: Every container image an install pulls, with its upstream reference and pin;
-  read by `make mirror-images`, the kustomize deploy targets and the docs generator.
+- `images.json`: Every container image an install pulls, with upstream reference and pin;
+  read by `make mirror-images`, kustomize deploy targets, and the docs generator.
 
 ## Where Tests Go
 

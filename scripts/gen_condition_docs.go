@@ -1,3 +1,5 @@
+//go:build ignore
+
 // gen_condition_docs reads the PlatformAgent conditions table the operator
 // keeps in k8s-operator/internal/controller/condition_docs.go and prints it as
 // JSON for scripts/generate_docs.py, which renders the CRD reference page's
