@@ -1445,7 +1445,9 @@ in the private dashboard bucket; nothing public carries them, and the record
 holds no model, latency, token or cost field.
 
 A full lane read copies every build of the release, so a tick lists each lane
-job's newest build and reads the lane in full only when one changed. The fetch refuses a release whose builds have
+job's newest build and reads the lane in full only when one changed or the
+bar did. When the two lane jobs last graded different releases, the page names
+the job whose cases on the newest release are missing. The fetch refuses a release whose builds have
 not all run to their end (`validated_capabilities_list` reads a cut or running
 build as one that may hide a safety violation). A refused or failed read keeps
 the last good release on the page with the error above it, and is retried an

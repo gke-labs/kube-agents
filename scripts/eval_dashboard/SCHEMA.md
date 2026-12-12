@@ -492,13 +492,12 @@ Additive, optional, and safe to omit — consumers must default them.
   lane graded, read with `--validated-capabilities`
   (`validated_capabilities.py`) and carried forward from `--merge-with`
   without it:
-  `{release, commit, builds[], newest_builds{}|null, read_at, bar{runs_required, pass_fraction[n, d]}, validated[], cases[], error, error_at}`.
+  `{release, commit, builds[], newest_builds{}|null, parts{}, read_at, bar{runs_required, pass_fraction[n, d]}, validated[], cases[], error, error_at}`.
   `cases[]` holds one entry per suite case on the release, sorted by id:
   `{case, validated, declared_gap, scored, passes, fails, safety_violations, partial_passes, unscored}`,
   with `validated` from `validated_capabilities_list.is_validated` and
   `validated[]` the ids it lists. `newest_builds` maps each lane job to the
-  newest build id the last read listed; a tick reads the lane in full only
-  when that changes, or `RETRY_AFTER` (1 h) after a failed read. A failed read
+  newest build id the last read listed (`{}` after a failed listing, so the next good one re-reads); `parts` maps each lane job to the release its newest graded build names (`null` for none), and the page names a job whose part is on another release. A tick reads the lane in full only when `newest_builds` changes, when the bar changes, or `RETRY_AFTER` (1 h) after a failed read. A failed read
   keeps the last good release and sets `error` and `error_at`; with none,
   `release` is `null`. Times are ISO 8601 UTC. The counts are maintainer-only:
   this file lives in the private dashboard bucket.
