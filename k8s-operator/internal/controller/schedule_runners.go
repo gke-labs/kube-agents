@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -29,20 +30,21 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 // The AgentSchedule creator admission policy's param (#9233). Each namespace
 // that holds a PlatformAgent carries one ScheduleRunners object, named
-// agentv1alpha1.ScheduleRunnersName, listing that namespace's A2A gateway
-// ServiceAccounts. The policy (from the release after this one) lets those
-// usernames set a creator's schedule's run-now, so a person's run from chat,
-// which the gateway relays as its own ServiceAccount, is admitted there and
-// nowhere else. The operator writes it first, before any schedule reconcile
-// reads it, and is the only writer: no aggregated role grants the kind, so a
-// namespace admin can't list another identity.
+// agentv1alpha1.ScheduleRunnersName, listing that namespace's active agent's
+// A2A gateway ServiceAccount (scheduleRunnersFor). The policy lets that
+// username run a creator's schedule now, stamp a creator on create, and
+// change a creator's schedule's spec with its creator unchanged, so the
+// schedule tool's writes, which the gateway makes as its own ServiceAccount
+// for a person whose credential it verified, are admitted there and nowhere
+// else. The operator writes it first, before any schedule reconcile reads it,
+// and is the only writer: no aggregated role grants the kind, so a namespace
+// admin can't list another identity.
 //
 // +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=schedulerunners,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=schedulerunners,verbs=create;update;patch;delete,namespace=kubeagents-system
@@ -147,21 +149,87 @@ func runnersAgentIsOlder(a, b *agentv1alpha1.PlatformAgent) bool {
 // gateway whose agent left.
 func (r *PlatformAgentReconciler) reconcileScheduleRunners(ctx context.Context, namespace string) error {
 	err := r.writeScheduleRunners(ctx, namespace)
-	switch {
-	case meta.IsNoMatchError(err):
-		// The ScheduleRunners CRD isn't served yet: a chart upgrade that left
-		// crds/ unapplied. Nothing reads the param in this release, and the
-		// creator policy's check reads a missing one as not in place, so the
-		// pass goes on; upgrade.sh applies crds/ first.
-		logf.FromContext(ctx).Info("the ScheduleRunners CRD is not served; apply charts/kube-agents/crds/", "namespace", namespace)
-		return nil
-	case apierrors.IsForbidden(err):
-		// The operator's role is behind its image (RBAC skew, #1009): the
-		// same reasoning, and the RBAC self-check reports the missing grant.
-		logf.FromContext(ctx).Info("the operator may not read or write ScheduleRunners yet; its ClusterRole is behind this image", "namespace", namespace, "error", err.Error())
-		return nil
+	if reason, message := scheduleRunnersBlocked(err, namespace); reason != "" {
+		return &scheduleRunnersBlockedError{reason: reason, message: message, err: err}
 	}
 	return err
+}
+
+// scheduleRunnersBlockedError is a list write the operator can't make for a
+// reason a person must fix: the kind isn't served (its CRD not applied) or
+// the operator's role lacks the grant. Reconcile reports it on the
+// ScheduleRunnersWritten condition and carries on; deletion logs it and
+// carries on, so neither blocks a pass.
+type scheduleRunnersBlockedError struct {
+	reason, message string
+	err             error
+}
+
+func (e *scheduleRunnersBlockedError) Error() string { return e.message + ": " + e.err.Error() }
+func (e *scheduleRunnersBlockedError) Unwrap() error { return e.err }
+
+const (
+	// scheduleRunnersCondition is False while the operator can't write the
+	// namespace's ScheduleRunners, removed once it can.
+	scheduleRunnersCondition = "ScheduleRunnersWritten"
+	// scheduleRunnersReasonCRDNotServed: the ScheduleRunners kind isn't
+	// served (charts/kube-agents/crds/ not applied; Helm never upgrades it).
+	scheduleRunnersReasonCRDNotServed = "CRDNotServed"
+	// scheduleRunnersReasonForbidden: the operator's role may not read or
+	// write ScheduleRunners (its ClusterRole behind this image).
+	scheduleRunnersReasonForbidden = "Forbidden"
+)
+
+// scheduleRunnersBlocked is the condition reason and message for err, a list
+// write's error, or "" when err is nil or another failure (an error for a
+// requeue).
+func scheduleRunnersBlocked(err error, namespace string) (string, string) {
+	switch {
+	case err == nil:
+		return "", ""
+	case meta.IsNoMatchError(err):
+		return scheduleRunnersReasonCRDNotServed, "the ScheduleRunners CRD is not served, so the operator can't write namespace " + namespace +
+			"'s kube-agents-schedule-runners: apply charts/kube-agents/crds/ (upgrade.sh does; a plain helm upgrade never upgrades crds/). " +
+			"Until then the chart renders the AgentSchedule creator policy without its param, so running a schedule from chat and stamping a confirmed schedule's creator are off"
+	case apierrors.IsForbidden(err):
+		return scheduleRunnersReasonForbidden, "the operator's role may not read or write ScheduleRunners in namespace " + namespace +
+			" (its ClusterRole is behind this image; apply the chart's RBAC, or upgrade.sh): the creator policy reads no list here as not in place, so no user schedule is admitted and the A2A gateway's schedule writes are refused"
+	}
+	return "", ""
+}
+
+// syncScheduleRunners runs reconcileScheduleRunners for agent's namespace and
+// writes the ScheduleRunnersWritten condition from it: False with the reason
+// while the list can't be written for want of the CRD or the grant (a
+// Warning event once it is first stored), removed once it is written. Any
+// other failure is returned, for a requeue.
+func (r *PlatformAgentReconciler) syncScheduleRunners(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	err := r.reconcileScheduleRunners(ctx, agent.Namespace)
+	var blocked *scheduleRunnersBlockedError
+	if !errors.As(err, &blocked) {
+		if err != nil {
+			return err
+		}
+		if meta.RemoveStatusCondition(&agent.Status.Conditions, scheduleRunnersCondition) {
+			return r.Status().Update(ctx, agent)
+		}
+		return nil
+	}
+	prior := meta.FindStatusCondition(agent.Status.Conditions, scheduleRunnersCondition)
+	first := prior == nil || prior.Reason != blocked.reason || prior.Message != blocked.message
+	if !meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+		Type: scheduleRunnersCondition, Status: metav1.ConditionFalse, Reason: blocked.reason,
+		Message: blocked.message, ObservedGeneration: agent.Generation,
+	}) {
+		return nil
+	}
+	if err := r.Status().Update(ctx, agent); err != nil {
+		return err
+	}
+	if first {
+		r.recordEvent(agent, "Warning", blocked.reason, blocked.message)
+	}
+	return nil
 }
 
 func (r *PlatformAgentReconciler) writeScheduleRunners(ctx context.Context, namespace string) error {
@@ -225,10 +293,10 @@ func ownersEqual(a, b []metav1.OwnerReference) bool {
 }
 
 // scheduleRunnersInPlace is why namespace's ScheduleRunners doesn't list
-// exactly the active agent's gateway username there (scheduleRunnersFor), or "". Missing,
-// unreadable or naming any other set is not in place: the creator policy's
-// run-now exemption reads it, so a list a namespace admin could have edited
-// must never be trusted.
+// exactly the active agent's gateway username there (scheduleRunnersFor), or
+// "". Missing, unreadable or naming anyone else is not in place: the creator
+// policy's gateway alternatives read it, so a list a namespace admin could
+// have edited must never be trusted.
 func scheduleRunnersInPlace(ctx context.Context, reader client.Reader, namespace string) (string, error) {
 	want, _, err := scheduleRunnersFor(ctx, reader, namespace)
 	if err != nil {

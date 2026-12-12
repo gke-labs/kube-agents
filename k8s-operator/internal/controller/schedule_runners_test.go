@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -446,34 +447,63 @@ func (c forbiddenRunners) Create(ctx context.Context, obj client.Object, opts ..
 }
 
 // A role behind the image (Forbidden on the list) or a CRD not yet applied
-// (no kind match) fails neither a pass nor a deletion: nothing reads the list
-// in this release, and the next release's check reads a missing one as not in
-// place.
-func TestAListTheOperatorCantReachFailsNoPass(t *testing.T) {
+// (no kind match) fails no pass: it is reported on the PlatformAgent's
+// ScheduleRunnersWritten condition, False with a reason and a message naming
+// the CRD or the RBAC, with a Warning event, and the condition goes once the
+// list is written.
+func TestAListTheOperatorCantReachIsReportedNotFailed(t *testing.T) {
 	const ns = "kubeagents-system"
-	a := testAgent(ns, "platform-agent")
-	objs := append([]client.Object{a}, renderedGateway(a)...)
 	for _, tc := range []struct {
-		name string
-		c    func(client.Client) client.Client
+		name, reason, names string
+		c                   func(client.Client) client.Client
 	}{
-		{"forbidden", func(c client.Client) client.Client { return forbiddenRunners{Client: c} }},
-		{"kind not served", func(c client.Client) client.Client { return noMatchRunners{Client: c} }},
+		{"forbidden", scheduleRunnersReasonForbidden, "ClusterRole", func(c client.Client) client.Client { return forbiddenRunners{Client: c} }},
+		{"kind not served", scheduleRunnersReasonCRDNotServed, "charts/kube-agents/crds/", func(c client.Client) client.Client { return noMatchRunners{Client: c} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := tc.c(fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build())
-			r := &PlatformAgentReconciler{Client: c, APIReader: c}
-			if err := r.reconcileScheduleRunners(context.Background(), ns); err != nil {
+			a := testAgent(ns, "platform-agent")
+			objs := append([]client.Object{a}, renderedGateway(a)...)
+			base := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).WithStatusSubresource(a).Build()
+			rec := record.NewFakeRecorder(4)
+			r := &PlatformAgentReconciler{Client: tc.c(base), APIReader: tc.c(base), Recorder: rec}
+			if err := r.syncScheduleRunners(context.Background(), a); err != nil {
 				t.Fatalf("a pass: %v, want it to go on", err)
+			}
+			cond := meta.FindStatusCondition(a.Status.Conditions, scheduleRunnersCondition)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != tc.reason || !strings.Contains(cond.Message, tc.names) {
+				t.Fatalf("condition %+v, want False/%s naming %q", cond, tc.reason, tc.names)
+			}
+			select {
+			case ev := <-rec.Events:
+				if !strings.Contains(ev, tc.reason) {
+					t.Fatalf("event %q, want %s", ev, tc.reason)
+				}
+			default:
+				t.Fatal("no Warning event")
+			}
+			// The deletion path logs it and goes on: reconcileScheduleRunners
+			// returns it as a blocked write, never a bare error.
+			var blocked *scheduleRunnersBlockedError
+			if err := r.reconcileScheduleRunners(context.Background(), ns); !errors.As(err, &blocked) {
+				t.Fatalf("reconcileScheduleRunners: %v, want a blocked write", err)
+			}
+			// Fixed: the condition goes.
+			r.Client, r.APIReader = base, base
+			if err := r.syncScheduleRunners(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			if cond := meta.FindStatusCondition(a.Status.Conditions, scheduleRunnersCondition); cond != nil {
+				t.Fatalf("condition %+v stayed after the list was written", cond)
 			}
 		})
 	}
 }
 
-// The writer lists every live agent's rendered A2A gateway, sorted, owned by
-// each agent (none a controller), and follows agents arriving and leaving;
-// an agent with no rendered gateway leaves an empty list; with no agent left
-// it deletes the list. An agent on its way out is dropped at once.
+// The writer lists the active agent's rendered A2A gateway, owned by every
+// PlatformAgent object in the namespace (none a controller), and follows
+// agents arriving and leaving; an agent with no rendered gateway leaves an
+// empty list; the list stays, empty, while any agent object exists, and goes
+// with the last. An agent on its way out is dropped from the names at once.
 func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 	const ns = "kubeagents-system"
 	ctx := context.Background()

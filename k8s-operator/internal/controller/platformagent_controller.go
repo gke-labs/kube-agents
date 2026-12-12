@@ -1349,7 +1349,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// (schedule_runners.go), before any step that can fail or park the pass:
 	// a schedule reconcile reads it, and must not find a list that left out a
 	// gateway, or kept one whose agent is gone.
-	if err := r.reconcileScheduleRunners(ctx, instance.Namespace); err != nil {
+	if err := r.syncScheduleRunners(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -2225,7 +2225,13 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		// first (its deletion timestamp leaves it out), so no run-now
 		// exemption outlives the agent; the last agent's pass deletes it.
 		if err := r.reconcileScheduleRunners(ctx, agent.Namespace); err != nil {
-			return ctrl.Result{}, err
+			// The CRD unserved or the grant missing never holds a deletion:
+			// there is no list to keep in place.
+			var blocked *scheduleRunnersBlockedError
+			if !goerrors.As(err, &blocked) {
+				return ctrl.Result{}, err
+			}
+			logf.FromContext(ctx).Error(err, "the ScheduleRunners list can't be written; deletion carries on")
 		}
 		// The self-check stops probing this agent's namespace and its profile
 		// namespace: once the agent is gone their RoleBindings may go too, and
