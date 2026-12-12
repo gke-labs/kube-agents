@@ -1185,12 +1185,13 @@ RUN cd /opt/hermes && \
 # One patch for the kanban notifier's terminal-event path, because clipping the
 # handoff, delivering `result`, and deciding whether to wake the creator are
 # three edits to the same few lines of what is now
-# gateway/kanban_watchers_notifier.py. One applier owns all five anchors in
+# gateway/kanban_watchers_notifier.py. One applier owns all six anchors in
 # that file -- the handoff, the wake set, the incident row (which shared the
 # wake anchor until upstream split the per-event send loop from the wake step),
-# the completion message, and the wake step's outcome -- plus an unchanged pin
-# on the `self.platform_str` binding the completion message reads, so an
-# upstream edit that breaks one fails one build step that names it.
+# the completion message, the wake step's outcome, and the blocked-card wake
+# reason -- plus an unchanged pin on the `self.platform_str` binding the
+# completion message reads, so an upstream edit that breaks one fails one build
+# step that names it.
 #   * Clip: upstream hard-slices the handoff at 200/160 characters and discards
 #     every line after the first, which delivered a severed GitHub link -- a
 #     ledger URL cut to ".../is" -- on 2026-08-03. Both slices are swapped for a
@@ -1226,6 +1227,12 @@ RUN cd /opt/hermes && \
 #     drops it once the wake is admitted for its kind, and posts it if the wake
 #     raises or never asked for the kind, so a failed wake does not by itself
 #     leave the failure untold (the module's section 6 lists what still does).
+#   * Block reason: upstream's `build_wake_text` drops the `reason` payload of
+#     `blocked` and `block_loop_detected` events, so non-push adapters (such as
+#     `api_server` / Web Console) received a blocked notification with no
+#     explanation. `append_block_reason` appends `\nReason: <reason>` (clipped
+#     with `clip_handoff` at 800 chars, keeping the start) ahead of the wake
+#     guidance footer.
 #
 # The wake edit is now three greps rather than one because v2026.8.13 gave the
 # subscription its own `delivery_mode`, so the patched line is a parenthesized

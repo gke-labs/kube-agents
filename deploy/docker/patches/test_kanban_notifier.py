@@ -26,6 +26,9 @@ from pathlib import Path
 from unittest import mock
 
 from apply_kanban_notifier import (
+    BLOCK_REASON_ANCHOR,
+    BLOCK_REASON_CALL,
+    BLOCK_REASON_PATCHED,
     COMPLETION_ANCHOR,
     COMPLETION_CALL,
     COMPLETION_PATCHED,
@@ -48,7 +51,11 @@ from apply_kanban_notifier import (
 from apply_kanban_progress_lines import SEND_ANCHOR, SEND_PATCHED
 from kanban_handoff_clip import DEFAULT_LIMIT, ELLIPSIS, clip_handoff
 from kanban_notifier import (
+    BLOCK_REASON_MAX_CHARS,
+    BLOCK_REASON_PREFIX,
+    BLOCK_REASON_WAKE_KINDS,
     COMPLETION_HEAD,
+    append_block_reason,
     chat_ux_on,
     gateway_serves,
     DEFAULT_WAKE_KINDS,
@@ -1987,7 +1994,7 @@ class HeldFailureLinesTest(unittest.TestCase):
 # =============================================================================
 
 # gateway/kanban_watchers_notifier.py reduced to the lines the patch rewrites,
-# kept at their real nesting because all five anchors are indentation-
+# kept at their real nesting because all six anchors are indentation-
 # sensitive: ``_fmt_completed`` is module-level, ``build_wake_text``,
 # ``_send_pings`` and ``deliver`` are methods of ``_KanbanNotification``.
 # ``deliver``'s wake step is upstream's verbatim, and ``_send_pings`` keeps the
@@ -1999,6 +2006,10 @@ class HeldFailureLinesTest(unittest.TestCase):
 # wake text's parts by it.
 UPSTREAM_NOTIFIER = '''\
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
+
+
+def t(key, **kw):
+    return key
 
 
 def _first_line(text, limit):
@@ -2031,6 +2042,8 @@ class _KanbanNotification:
         self.wake_agent = mode in ("notify+wake", "wake")
         self.send_passive = mode != "wake"
         self.wake_kinds = set()
+        self.wake_review_detail = None
+        self.synth = ""
         self.platform_str = (sub["platform"] or "").lower()
 
     def build_wake_text(self) -> None:
@@ -2038,6 +2051,10 @@ class _KanbanNotification:
         self.wake_kinds = {ev.kind for ev in self.d["events"] if ev.kind in _WAKE_KINDS} if self.wake_agent else set()
         if not self.wake_kinds:
             return
+        synth = ""
+        if self.wake_review_detail:
+            synth += "\\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
+        self.synth = synth + "\\n\\n" + t("gateway.kanban.wake.guidance")
 
     async def _send_pings(self) -> bool:
         for ev in self.d["events"]:
@@ -2093,6 +2110,7 @@ WAKE_DRIFT = ("if ev.kind in _WAKE_KINDS}", "if ev.kind in _WAKE_KINDS and ev}")
 INCIDENT_DRIFT = ("                self.clear_failures()\n", "                self.clear_failures()  # noqa\n")
 COMPLETION_DRIFT = ("done — {n.title}{handoff}", "done: {n.title}{handoff}")
 TELL_DRIFT = ("            except WakeNotAccepted:\n", "            except WakeNotAccepted as _e:\n")
+BLOCK_REASON_DRIFT = ("if self.wake_review_detail:\n", "if self.wake_review_detail is not None:\n")
 
 
 def patch_tree(source):
@@ -2130,8 +2148,15 @@ def method_source(source, name):
 
 
 class ApplyTest(unittest.TestCase):
-    def test_all_five_anchors_match_upstream_exactly_once(self):
-        for anchor in (HANDOFF_ANCHOR, WAKE_ANCHOR, INCIDENT_ANCHOR, COMPLETION_ANCHOR, TELL_ANCHOR):
+    def test_all_six_anchors_match_upstream_exactly_once(self):
+        for anchor in (
+            HANDOFF_ANCHOR,
+            WAKE_ANCHOR,
+            INCIDENT_ANCHOR,
+            COMPLETION_ANCHOR,
+            TELL_ANCHOR,
+            BLOCK_REASON_ANCHOR,
+        ):
             self.assertEqual(UPSTREAM_NOTIFIER.count(anchor), 1, anchor)
 
     def test_only_the_completion_anchor_holds_the_message_line(self):
@@ -2198,6 +2223,7 @@ class ApplyTest(unittest.TestCase):
         patched = patch_tree(UPSTREAM_NOTIFIER)
         self.assertIn("from gateway.kanban_notifier import", patched)
         for name in (
+            "append_block_reason as _kanban_append_block_reason",
             "clip_handoff as _clip_handoff",
             "completion_text as _kanban_completion_text",
             "handoff_with_result as _kanban_handoff_with_result",
@@ -2343,6 +2369,20 @@ class ApplyTest(unittest.TestCase):
         self.assertIn("found 0", str(ctx.exception))
         self.assertIn("held failure lines", str(ctx.exception))
 
+    def test_a_drifted_block_reason_anchor_fails_loudly(self):
+        with self.assertRaises(SystemExit) as ctx:
+            patch_tree(UPSTREAM_NOTIFIER.replace(*BLOCK_REASON_DRIFT))
+        self.assertIn("found 0", str(ctx.exception))
+        self.assertIn("block reason", str(ctx.exception))
+
+    def test_block_reason_lands_before_wake_guidance_footer(self):
+        build_wake = method_source(patch_tree(UPSTREAM_NOTIFIER), "build_wake_text")
+        self.assertEqual(build_wake.count(BLOCK_REASON_CALL.strip()), 1)
+        self.assertLess(
+            build_wake.index(BLOCK_REASON_CALL.strip()),
+            build_wake.index('t("gateway.kanban.wake.guidance")'),
+        )
+
     def test_the_held_lines_are_settled_on_every_wake_outcome_but_admission_retry(self):
         deliver = method_source(patch_tree(UPSTREAM_NOTIFIER), "deliver")
         self.assertEqual(deliver.count(TELL_NONE.strip()), 2)
@@ -2418,7 +2458,7 @@ class MinimalDiffTest(unittest.TestCase):
     still be pinned is that the patch is *only* its named blocks: the lines
     removed from upstream are the two hard slices, the wake-set comprehension
     and the completion message's return, and the lines added are the
-    replacements those five anchors spell out plus the trailer. Anything else — a "while I was in there" — shows
+    replacements those six anchors spell out plus the trailer. Anything else — a "while I was in there" — shows
     up here as an unexplained line, which is what a behaviour change wearing a
     refactor's clothes looks like.
     """
@@ -2444,6 +2484,7 @@ class MinimalDiffTest(unittest.TestCase):
             (INCIDENT_ANCHOR, INCIDENT_PATCHED),
             (COMPLETION_ANCHOR, COMPLETION_PATCHED),
             (TELL_ANCHOR, TELL_PATCHED),
+            (BLOCK_REASON_ANCHOR, BLOCK_REASON_PATCHED),
         ):
             expected += _diff_lines(anchor, patched)[1]
         expected += TRAILER.splitlines()
@@ -2865,6 +2906,65 @@ class VerifierSendAnchorTest(unittest.TestCase):
             "without a presence check, a moved anchor is reported as a "
             "wrong-order bug that does not exist",
         )
+
+
+class AppendBlockReasonTest(unittest.TestCase):
+    def _ev(self, kind, payload=None):
+        return types.SimpleNamespace(kind=kind, payload=payload)
+
+    def test_appends_reason_for_blocked_and_block_loop_detected(self):
+        for kind in BLOCK_REASON_WAKE_KINDS:
+            with self.subTest(kind=kind):
+                ev = self._ev(kind, {"reason": "NO_REGISTERED_REPO: repo missing"})
+                got = append_block_reason([ev], {kind}, "[kanban] Task t_1 blocked.")
+                self.assertEqual(
+                    got,
+                    f"[kanban] Task t_1 blocked.\n{BLOCK_REASON_PREFIX}NO_REGISTERED_REPO: repo missing",
+                )
+
+    def test_reads_json_string_payload(self):
+        ev = self._ev("blocked", json.dumps({"reason": "needs cluster name"}))
+        got = append_block_reason([ev], {"blocked"}, "hdr")
+        self.assertEqual(got, f"hdr\n{BLOCK_REASON_PREFIX}needs cluster name")
+
+    def test_uses_newest_blocked_event_reason(self):
+        events = [
+            self._ev("blocked", {"reason": "older reason"}),
+            self._ev("commented", {"reason": "ignored comment"}),
+            self._ev("blocked", {"reason": "newer reason"}),
+        ]
+        got = append_block_reason(events, {"blocked"}, "hdr")
+        self.assertEqual(got, f"hdr\n{BLOCK_REASON_PREFIX}newer reason")
+
+    def test_leaves_non_blocked_wake_unchanged(self):
+        ev = self._ev("blocked", {"reason": "should not append"})
+        self.assertEqual(append_block_reason([ev], {"completed"}, "hdr"), "hdr")
+
+    def test_idempotent_when_reason_line_already_present(self):
+        ev = self._ev("blocked", {"reason": "new reason"})
+        existing = f"hdr\n{BLOCK_REASON_PREFIX}already there"
+        self.assertEqual(append_block_reason([ev], {"blocked"}, existing), existing)
+
+    def test_clips_long_reason_preserving_the_start_at_word_boundary(self):
+        prefix = "NO_REGISTERED_REPO: fact and remedy first. "
+        ev = self._ev("blocked", {"reason": prefix + ("word " * (BLOCK_REASON_MAX_CHARS // 4))})
+        got = append_block_reason([ev], {"blocked"}, "hdr")
+        body = got.split(f"\n{BLOCK_REASON_PREFIX}", 1)[1]
+        self.assertTrue(body.startswith(prefix))
+        self.assertTrue(body.endswith(ELLIPSIS))
+        self.assertLessEqual(len(body), BLOCK_REASON_MAX_CHARS)
+        # Small positive limit still clips safely instead of returning unclipped text.
+        tiny = append_block_reason([self._ev("blocked", {"reason": "abcdef"})], {"blocked"}, "hdr", limit=2)
+        self.assertEqual(tiny, f"hdr\n{BLOCK_REASON_PREFIX}ab")
+
+    def test_empty_missing_or_malformed_payload_is_fail_soft(self):
+        for payload in (None, {}, {"reason": ""}, {"reason": "   "}, {"reason": 123}, "not-json"):
+            with self.subTest(payload=payload):
+                ev = self._ev("blocked", payload)
+                self.assertEqual(append_block_reason([ev], {"blocked"}, "hdr"), "hdr")
+        self.assertEqual(append_block_reason(None, {"blocked"}, "hdr"), "hdr")
+        self.assertEqual(append_block_reason([object()], {"blocked"}, "hdr"), "hdr")
+        self.assertEqual(append_block_reason([], {"blocked"}, None), "")
 
 
 if __name__ == "__main__":
