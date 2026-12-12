@@ -259,8 +259,9 @@ trigger. The readers accept it; resolving it against a profile allowlist, and wr
 changes. Only that tier carries one, and a hop carries it unchanged, as it does `profile`. A
 `read` profile grant may instead bind a `childScript` (#8282): the one entry of the child profile's
 `spec.scripts` a script child may run. It never sits beside a `trigger` or `interactive`, and a hop
-carries it unchanged. A delegation's child is a fresh root, so it never inherits one; nothing mints
-it yet. The
+carries it unchanged. A delegation's child is a fresh root, so it never inherits one. The gateway
+mints it only on a script child that a scheduled script run asks for, naming a script the
+child profile's card lists, and writes the same script into the child's authority block. The
 dispatcher asks the verb `profile.run` with request fields of its own: `profile`, `tier`, an
 optional `trigger` (the one the submission claims) and the run claims the submission's
 `authority.runClaims` names (`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway
@@ -277,7 +278,7 @@ must also be the grant's scope exactly, so that a cluster's grant gives a task n
 the grant itself does not name. The verifier also reads an
 optional `childScript` request field, which the dispatcher sends only from a child submission's
 authority block. It must equal the grant's the same way, with no downgrade, so a grant binding a
-child script is refused until something writes that block key. A permit that compared a named child script says so
+child script is refused unless the block names the same script. A permit that compared a named child script says so
 (`childScriptChecked`), and a caller puts the script on a credential only then, since a verifier
 from before the claim permits without comparing it. It answers
 yes or no, and on a

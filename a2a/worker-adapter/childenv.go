@@ -128,6 +128,9 @@ var (
 		// read by the fleet-audit skill's report_status.py and the fleet
 		// scope arguments (fleet_scope_args.py)
 		"FLEET_AUDIT_REPORT_STORE", "KUBEAGENTS_SCOPE_DECLARED",
+		// read by the fleet-audit skill's upgrade_retrospective.py: its
+		// store directory's override, a path like FLEET_AUDIT_REPORTS_DIR
+		"UPGRADE_RETROSPECTIVE_HOME",
 		// read by credential_proxy_client.kubeconfig_dir and the fleet-audit
 		// collectors: the per-cluster kubeconfig directory, on a profile
 		// worker's scratch mount

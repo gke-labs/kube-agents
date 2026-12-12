@@ -507,6 +507,9 @@ resends.
   broker, so it holds across the broker's pods and across restarts. The list is free to read, and
   an identity that may create jobs may list its own with no further permission; both were
   observed.
+- A list that says it skipped a location is not a total: the jobs there would read as nothing
+  billed. The broker refuses the request as an upstream failure that says so, sends no dry run and
+  creates no job.
 - The broker keeps the last total for a short time, so most requests make no extra call. The
   budget can therefore be overshot by what runs within that time: at most the per-query limit times
   the number of queries in flight.
@@ -805,6 +808,7 @@ partitioning and its totals against an invoice.
 | The install gave the platform service account a BigQuery write role                                                      | The role watch reports it in chat if the role is on the management project or a project in scope; otherwise nothing visible | The catalogue and the dry run; layer 3 is gone                                                                                           |
 | A table is not in the setting's location                                                                                 | BigQuery's error, passed through                                                                                            | Nothing needed                                                                                                                           |
 | A binding is missing, or the API is not enabled                                                                          | A 403 from the broker that names the missing role, with BigQuery's own text                                                 | Nothing needed                                                                                                                           |
+| BigQuery's job list says it skipped a location                                                                           | A 502 that says the list skipped a location; no dry run and no job                                                          | The day's total is never taken from a partial list                                                                                       |
 | A wait for the job gets no answer from BigQuery                                                                          | A 502 or 504 that says the job was asked to stop and may still be billed; the broker asks BigQuery to cancel the job        | The cancel request                                                                                                                       |
 | The query does not finish within the request's deadline                                                                  | A timeout; the broker asks BigQuery to cancel the job, which may still finish and be billed                                 | The deadline                                                                                                                             |
 | A page of rows is larger than the response cap                                                                           | On the `POST`, the job id with no rows; on the results route, a failure for that page, and the helper asks for fewer rows   | The cap fails closed                                                                                                                     |
@@ -901,8 +905,8 @@ field.
 
 **Conformance (`tests/conformance/`).** Rows that hold the read to the catalogue: no caller text
 reaches the statement, the dry-run checks hold, and the results route checks the job. Mutations
-that let a caller string into the statement, remove the statement-type check, remove the table
-check and remove the job check must each go red. The row that holds the relay to the shell role
+that let a caller string into the statement, build the dry run apart from the job, remove the
+statement-type check, remove the table check and remove the job check must each go red. The row that holds the relay to the shell role
 stays as it is.
 
 **Eval.** Two new cases for the changed skill text. One is a question that needs billed spend,

@@ -121,6 +121,7 @@ rules:
     resources:
       - agentplugins
       - agentschedules
+      - schedulerunners
       - tiers
     verbs:
       - get
@@ -345,6 +346,7 @@ rules:
     resources:
       - agentschedules
       - dispatchjobtemplates
+      - schedulerunners
     verbs:
       - create
       - delete

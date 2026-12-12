@@ -22,3 +22,6 @@ fleet-audit-unfinished-run-reported
 # Added 2026-12-04 when the case joined the nightly (#6004), priced at the
 # audit band (900s): the shortest chain then.
 security-image-floating-tag-baseline
+# Added with the case (#8776), priced at the 900s drift band: the shortest
+# chain then (main-b and main-d tied; main-d has fewer lines).
+gitops-drift-client-side-replicas-triage

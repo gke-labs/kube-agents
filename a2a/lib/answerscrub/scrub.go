@@ -11,7 +11,6 @@ import (
 	"maps"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -400,7 +399,14 @@ func (s *Seen) Clear() int {
 }
 
 // Redact replaces every tracked value in text with the marker, the longest
-// first where two overlap.
+// first where two overlap: read left to right, the longest tracked value
+// that starts at a position is replaced and the read resumes after it, as
+// strings.Replacer does with the values ordered longest first. A tracked
+// value whose run (wrappedRunBytes, read forward from the value's end) ends
+// in a joiner followed at once by a line break and a wrapped rest, by the
+// rule the wrap pass reads one with (wrappedRestEnd), is replaced with the
+// run's tail and the rest as one marker, as the wrap pass replaces the same
+// text when nothing is tracked.
 func (s *Seen) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
@@ -409,12 +415,150 @@ func (s *Seen) Redact(text string) string {
 	if len(vals) == 0 {
 		return text
 	}
-	sort.SliceStable(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
-	pairs := make([]string, 0, 2*len(vals))
-	for _, v := range vals {
-		pairs = append(pairs, v, Redacted)
+	var sb strings.Builder
+	last, taken := 0, 0 // last: text before it is read; taken: text before it is written or replaced
+	var runs runEnd
+	newValueTrie(vals).eachMatch(text, func(start, end int) {
+		if start > taken {
+			sb.WriteString(text[max(last, taken):start])
+		}
+		last = end
+		if start >= taken {
+			sb.WriteString(Redacted)
+		}
+		if end > taken {
+			taken = end
+			// The head is the value and the rest of its run: a value may
+			// be tracked without a trailing dot, or sit inside a longer
+			// token.
+			head := runs.end(text, end)
+			if rest := wrappedRestEnd(text, head); rest > head {
+				taken = rest
+			}
+		}
+	})
+	if len(text) > taken {
+		sb.WriteString(text[max(last, taken):])
 	}
-	return strings.NewReplacer(pairs...).Replace(text)
+	return sb.String()
+}
+
+// valueTrie is a radix trie over a set of values: each node holds the bytes
+// its values share past its parent's edge, and an edge per next byte. It
+// has at most two nodes per value and refers to the values' own bytes, so
+// it costs memory in the number of values, and finding the longest value
+// at a position reads at most that value's length.
+type valueTrie struct{ nodes []trieNode }
+
+type trieNode struct {
+	prefix string // bytes after the parent's edge byte, common to the node's values
+	term   bool   // a value ends after prefix
+	edges  []byte // the next byte of each child, ascending
+	kids   []int  // the child at each edge
+}
+
+// newValueTrie builds the trie over vals; empty values are left out.
+func newValueTrie(vals []string) *valueTrie {
+	sorted := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if v != "" {
+			sorted = append(sorted, v)
+		}
+	}
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	t := &valueTrie{}
+	if len(sorted) > 0 {
+		t.build(sorted, 0)
+	}
+	return t
+}
+
+// build adds the node for vals (sorted, distinct, non-empty past depth
+// unless one ends there) whose first depth bytes are already read, and
+// returns its index.
+func (t *valueTrie) build(vals []string, depth int) int {
+	first, lastV := vals[0], vals[len(vals)-1]
+	cp := depth
+	for cp < len(first) && cp < len(lastV) && first[cp] == lastV[cp] {
+		cp++
+	}
+	id := len(t.nodes)
+	t.nodes = append(t.nodes, trieNode{prefix: first[depth:cp]})
+	if len(first) == cp {
+		t.nodes[id].term = true
+		vals = vals[1:]
+	}
+	for len(vals) > 0 {
+		c := vals[0][cp]
+		n := 1
+		for n < len(vals) && vals[n][cp] == c {
+			n++
+		}
+		kid := t.build(vals[:n], cp+1)
+		t.nodes[id].edges = append(t.nodes[id].edges, c)
+		t.nodes[id].kids = append(t.nodes[id].kids, kid)
+		vals = vals[n:]
+	}
+	return id
+}
+
+// longestAt is the end of the longest value that text[p:] starts with, or
+// -1.
+func (t *valueTrie) longestAt(text string, p int) int {
+	if len(t.nodes) == 0 {
+		return -1
+	}
+	best, n := -1, &t.nodes[0]
+	for {
+		if !strings.HasPrefix(text[p:], n.prefix) {
+			return best
+		}
+		p += len(n.prefix)
+		if n.term {
+			best = p
+		}
+		if p == len(text) {
+			return best
+		}
+		k, ok := slices.BinarySearch(n.edges, text[p])
+		if !ok {
+			return best
+		}
+		n = &t.nodes[n.kids[k]]
+		p++
+	}
+}
+
+// eachMatch calls fn with the start and end of each match in text, left to
+// right: at each position the longest value there, the read resuming after
+// it; no two matches overlap.
+func (t *valueTrie) eachMatch(text string, fn func(start, end int)) {
+	for p := 0; p < len(text); {
+		if end := t.longestAt(text, p); end > p {
+			fn(p, end)
+			p = end
+			continue
+		}
+		p++
+	}
+}
+
+// runEnd finds where the run of wrappedRunBytes starting at an offset of a
+// text ends, remembering the last run it read: matches in order inside one
+// long run then read it once, not once each.
+type runEnd struct{ from, to int }
+
+func (r *runEnd) end(text string, at int) int {
+	if r.to > 0 && at >= r.from && at <= r.to {
+		return r.to
+	}
+	to := at
+	for to < len(text) && wrappedRunByte[text[to]] {
+		to++
+	}
+	r.from, r.to = at, to
+	return to
 }
 
 // Scrub is what of an answer goes on TASKS: the task's seen

@@ -50,9 +50,15 @@ for a slot, the fingerprint of the answer it points at; under `produced`,
 per fingerprint, the answers (alternates) this call confirmed and so this
 night's graded runs gave; and under `produced_counts`, for every alternate
 the build has confirmed so far, how many of its producing requests were
-attributed to graded runs (run_attribution.Attribution.graded_count). The
-replay lane reads these to fetch exactly the answers recent nightlies
-produced and to weigh them (fetch_cache.py), and to compare verdicts
+attributed to graded runs (run_attribution.Attribution.graded_count); and
+under `root_counts`, the same counts summed by conversation root: the root of
+an alternate's key is its recorded request's settings hash and first message
+(the saved entry's `diag_settings_hash` and `diag_message_hashes[0]`, or
+`message_hashes[0]` in an entry saved before the diagnosis hashes), so a
+change to an agent's system prompt, tool schemas or request settings between
+two nights shows as a root one night has and the other lacks. The replay lane reads these to fetch
+exactly the answers recent nightlies produced, to weigh them, and to decide
+whether two nights may pool (fetch_cache.py), and to compare verdicts
 (lane_report.py).
 
 Every object is written once (`gcloud storage cp --no-clobber`, and the
@@ -133,6 +139,22 @@ RECORD_PRODUCED = "produced"
 # lane serves a key's answers in proportion to these (fetch_cache.py); a record
 # written before it has none, and each answer it produced counts once.
 RECORD_PRODUCED_COUNTS = "produced_counts"
+# Per normalizer version, per conversation root (ROOT_RE), how many times this
+# build's graded runs produced an alternate whose key starts from that root:
+# RECORD_PRODUCED_COUNTS summed by root, counted again on every call, so the
+# newest record holds the fullest count. The lane compares two nights' roots
+# to decide whether they pool (fetch_cache.py); a record written before it
+# has none, and the lane then pools as it did before.
+RECORD_ROOT_COUNTS = "root_counts"
+# A root is `<diag_settings_hash>-<diag_message_hashes[0]>` of the saved entry:
+# the request settings (tools, model, LiteLLM setup) and the first (system)
+# message, each normalized on its own (diagnosis.py), so neither drifts with
+# the rest of the conversation. The key's `message_hashes[0]` shares one
+# placeholder mapping with the tools and later messages, so the same system
+# prompt can hash differently from one request to the next; it stands in only
+# for an entry saved before `diag_message_hashes`.
+ROOT_SEPARATOR = "-"
+ROOT_RE = re.compile(rf"^{HEX}{re.escape(ROOT_SEPARATOR)}{HEX}\Z")
 # The recording job: its Prow job name, the install mode it graded (next; a
 # record written before every install ran the A2A stack may read today), its
 # forge (github when EVAL_FORGE is unset) and the commit its checkout was at
@@ -216,6 +238,21 @@ def produced(names: Iterable[str]) -> Dict[str, List[str]]:
         if parts is not None:
             out.setdefault(parts[0], []).append(parts[1])
     return {fingerprint: sorted(answers) for fingerprint, answers in sorted(out.items())}
+
+
+def entry_root(entry: Dict[str, object]) -> str:
+    """A saved entry's conversation root (RECORD_ROOT_COUNTS), or empty when the entry lacks either hash.
+
+    The first message's hash is `diag_message_hashes[0]`; `message_hashes[0]`
+    only when the entry has no `diag_message_hashes` (saved before them).
+    """
+    settings = entry.get(replay_cache.ENTRY_DIAG_SETTINGS_HASH)
+    hashes = entry.get(replay_cache.ENTRY_DIAG_MESSAGE_HASHES)
+    if hashes is None:
+        hashes = entry.get(replay_cache.ENTRY_MESSAGE_HASHES)
+    first = hashes[0] if isinstance(hashes, list) and hashes else None
+    root = f"{settings}{ROOT_SEPARATOR}{first}" if isinstance(settings, str) and isinstance(first, str) else ""
+    return root if ROOT_RE.match(root) else ""
 
 
 def read_json(path: str):
@@ -322,6 +359,9 @@ class State:
     done: Set[Tuple[str, str]] = field(default_factory=set)
     # (version, fingerprint) with an answer, in either layout, in the bucket.
     answered: Set[Tuple[str, str]] = field(default_factory=set)
+    # (version, fingerprint) -> its conversation root (entry_root), for every
+    # alternate read and published: RECORD_ROOT_COUNTS on every later call.
+    roots: Dict[Tuple[str, str], str] = field(default_factory=dict)
 
     def add_done(self, version: str, name: str) -> None:
         self.done.add((version, name))
@@ -389,6 +429,7 @@ def select(keep_dir: str, verdicts_dir: str, final: bool, state: Optional[State]
                     selection.add(version, sub, name, path)
                     if parts is not None:
                         selection.set_count(version, parts, attribution.graded_count(producers[parts]))
+                        state.roots.setdefault((version, fingerprint), entry_root(entry))
         for sub in (VARIANTS, MESSAGES):
             for name, path in pod_files(pod_dir, sub):
                 if (version, name) not in state.done:
@@ -475,6 +516,7 @@ class Publisher:
                                      for version, objects in confirmed.items()},
                     RECORD_PRODUCED: {version: produced(objects) for version, objects in confirmed.items()},
                     RECORD_PRODUCED_COUNTS: self._produced_counts(selection),
+                    RECORD_ROOT_COUNTS: self._root_counts(selection),
                 }, handle, sort_keys=True)
             dest = f"gs://{self.bucket}/{CACHE_ROOT}/{BUILDS_DIR}/{self.build}/{name}"
             if self.run("publish_record", ["gcloud", "storage", "cp", "--no-clobber", path, dest],
@@ -496,6 +538,18 @@ class Publisher:
                     name = f"{ALTS}/{fingerprint}{VARIANT_SEPARATOR}{answer}{JSON_SUFFIX}"
                     if (version, name) in self.state.done:
                         out.setdefault(version, {}).setdefault(fingerprint, {})[answer] = count
+        return out
+
+    def _root_counts(self, selection: Selection) -> Dict[str, Dict[str, int]]:
+        """RECORD_ROOT_COUNTS: RECORD_PRODUCED_COUNTS summed by each key's root; roots that sum to 0, or keys with none, left out."""
+        out: Dict[str, Dict[str, int]] = {}
+        for version, keys in self._produced_counts(selection).items():
+            for fingerprint, answers in keys.items():
+                root = self.state.roots.get((version, fingerprint), "")
+                total = sum(answers.values())
+                if root and total:
+                    roots = out.setdefault(version, {})
+                    roots[root] = roots.get(root, 0) + total
         return out
 
     def publish(self, final: bool = False) -> Dict[str, object]:

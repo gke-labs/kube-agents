@@ -1669,6 +1669,9 @@ CAPABILITY_VERBS_KEY = "verbs"
 CAPABILITY_LABELS_KEY = "labels"
 # The broker's refusal of a label field on a forge with no labels.
 LABELS_UNSUPPORTED_CODE = "LABELS_UNSUPPORTED"
+# The broker's refusal of a `proposal-create` in draft mode whose proposal the
+# forge opened ready for review (`vcs_broker.DRAFT_NOT_MADE_CODE`).
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
 # The JSON line's and the envelope's key for why a store-ledger run could not
 # list its remediation proposals, and so ran with remediation off.
 REMEDIATION_REFUSED_KEY = "remediation_refused"
@@ -3359,9 +3362,10 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 # one-file pull request, for a person who knows to add the selector to it.
 #
 # The stockout collector also sets `reserved-pool` on a §3.10(d) finding, a
-# node pool whose named reservation is in none of its zones. Each fix creates
+# node pool whose named reservation is in none of its zones, and on a §3.11
+# finding for `scale.up.error.reservation.not.found`. Each fix creates
 # a reservation, which is billed from the moment it exists, or replaces the
-# pool. The SOP has that finding published as `manual`, and the marker keeps a
+# pool. The SOP has each finding published as `manual`, and the marker keeps a
 # `manifest` the model wrote anyway out of the sweep.
 #
 # The cost collector sets `autopilot-bumped` on a sizing finding (§3.1, §3.12)
@@ -18553,6 +18557,11 @@ def open_remediation_pr(
             # without this every later run is refused the same way. Adopt it --
             # but only one this install opened: a person who opened their own
             # pull request from the branch wrote its title and description.
+            # Never the one the broker's draft-mode refusal just reported: this
+            # create opened it, and adopting it would pass the refusal off as a
+            # remediation pull request.
+            if _LAST_REFUSAL.get(repo) == DRAFT_NOT_MADE_CODE:
+                raise
             existing = open_proposal_on(repo, branch)
             if existing is None:
                 raise

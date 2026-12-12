@@ -15,12 +15,20 @@ refuses a module whose go line is newer than itself. `go mod edit -go` and
 `go mod tidy` leave a toolchain line alone, so a go line raised by hand past it
 breaks every Go job in CI while the floor still holds.
 
+The image builds do not read go.mod for their Go: they take the `golang` builder
+tag of images.json and run with GOTOOLCHAIN=local. When that tag names a patch
+(`1.27.5-alpine`), it names the Go the toolchain lines select, so a Go bump that
+moves one side only fails here and the images and CI do not build on two Go
+patches. A tag that names a minor (`1.27-alpine`) gives the newest patch and is
+not compared.
+
 Run:
   python3 -m unittest discover -s tests -p 'test_go_toolchain_floor.py' -v
 """
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import unittest
@@ -36,6 +44,12 @@ OPERATOR_GO_MOD = "k8s-operator/go.mod"
 TOOLCHAIN_LINE = re.compile(r"^toolchain\s+go(\S+)", re.MULTILINE)
 GO_LINE = re.compile(r"^go\s+(\S+)", re.MULTILINE)
 RELEASE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
+IMAGE_INVENTORY = "images.json"
+# The inventory entry of the Go builder image that every Go builder stage starts from.
+GO_BUILDER_IMAGE = "golang"
+# The Go of a builder tag that names a patch (`1.27.5-alpine`, `1.27.5`); a tag
+# that names a minor (`1.27-alpine`) does not match.
+BUILDER_PATCH_TAG = re.compile(r"^(\d+\.\d+\.\d+)(?:-\S+)?$")
 
 
 def _go_mods() -> list[str]:
@@ -55,6 +69,20 @@ def _line(pattern: re.Pattern[str], text: str) -> str:
 def _selected(text: str) -> str:
     """The Go setup-go installs for a go.mod: its toolchain line, else its go line."""
     return _line(TOOLCHAIN_LINE, text) or _line(GO_LINE, text)
+
+
+def _builder_patch(tag: str) -> str:
+    """The Go a builder tag pins, or "" when the tag names no patch."""
+    match = BUILDER_PATCH_TAG.match(tag)
+    return match.group(1) if match else ""
+
+
+def _builder_tag() -> str:
+    images = json.loads((REPO_ROOT / IMAGE_INVENTORY).read_text())["images"]
+    tags = [image["tag"] for image in images if image["name"] == GO_BUILDER_IMAGE]
+    if len(tags) != 1:
+        raise AssertionError(f"{IMAGE_INVENTORY} has {len(tags)} entries named {GO_BUILDER_IMAGE}, not one")
+    return tags[0]
 
 
 def _release(version: str) -> tuple[int, int, int] | None:
@@ -112,6 +140,28 @@ class GoToolchainFloorTest(unittest.TestCase):
                     f"line to at least go{go} (go mod edit -toolchain=go{go}), or drop it "
                     "(go mod edit -toolchain=none).",
                 )
+
+    def test_a_builder_tag_that_names_a_patch_names_the_selected_go(self):
+        tag = _builder_tag()
+        pinned = _builder_patch(tag)
+        if not pinned:
+            self.skipTest(f"the {GO_BUILDER_IMAGE} tag {tag} names no patch, so the registry chooses it")
+        for name, version in self.selected.items():
+            with self.subTest(go_mod=name):
+                self.assertEqual(
+                    version,
+                    pinned,
+                    f"{name} selects Go {version}, and the {GO_BUILDER_IMAGE} tag of {IMAGE_INVENTORY} is {tag}: "
+                    "CI and the release binaries would build with one Go patch and the images with another. "
+                    "Move the toolchain lines, that tag and each GOLANG_VERSION default together.",
+                )
+
+    def test_a_builder_tag_is_read_as_a_patch_or_not_at_all(self):
+        self.assertEqual(_builder_patch("1.27.5-alpine"), "1.27.5")
+        self.assertEqual(_builder_patch("1.27.10"), "1.27.10")
+        self.assertEqual(_builder_patch("1.27-alpine"), "")
+        self.assertEqual(_builder_patch("1.28rc1-alpine"), "")
+        self.assertEqual(_builder_patch("alpine"), "")
 
     def test_selection_matches_setup_go(self):
         # setup-go's parseGoVersionFile: the toolchain line wins over the go line.

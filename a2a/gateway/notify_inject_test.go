@@ -274,7 +274,7 @@ func TestAnInjectReplyNamingTheRootCarriesTheKeptReport(t *testing.T) {
 	t.Parallel()
 	r := startInjectRig(t)
 	const report = "card report: np-quartz-7 is at 92%"
-	r.g.reports.put(injectKeyPrefix+"eval-reply-1", "task-root", report)
+	r.g.reports.put(injectKeyPrefix+"eval-reply-1", "task-root", "", report)
 	parts := injectTurnParts(t, r, injectRequest{Conversation: "eval-reply-1", Author: injectTestAuthor,
 		Text: "and the other pool?", ReplyTo: "task-root"})
 	got, found, err := lib.PushedReportOf(parts)
@@ -291,7 +291,7 @@ func TestAnInjectReplyNamingTheRootCarriesTheKeptReport(t *testing.T) {
 func TestAnInjectTurnWithoutReplyToCarriesNoKeptReport(t *testing.T) {
 	t.Parallel()
 	r := startInjectRig(t)
-	r.g.reports.put(injectKeyPrefix+"eval-reply-2", "task-root", "card report")
+	r.g.reports.put(injectKeyPrefix+"eval-reply-2", "task-root", "", "card report")
 	parts := injectTurnParts(t, r, injectRequest{Conversation: "eval-reply-2", Author: injectTestAuthor, Text: "and the other pool?"})
 	if _, found, _ := lib.PushedReportOf(parts); found {
 		t.Fatal("a turn naming no task carried the kept report")
@@ -306,7 +306,7 @@ func TestAnInjectTurnWithoutReplyToCarriesNoKeptReport(t *testing.T) {
 func TestTheInjectDoorRefusesAMalformedReplyTo(t *testing.T) {
 	t.Parallel()
 	r := startInjectRig(t)
-	r.g.reports.put(injectKeyPrefix+"eval-reply-3", "task-root", "card report")
+	r.g.reports.put(injectKeyPrefix+"eval-reply-3", "task-root", "", "card report")
 	for _, bad := range []string{"task.>", "Task-Root", "task root", strings.Repeat("t", 64)} {
 		status, _ := r.postInject(t, injectRequest{Conversation: "eval-reply-3", Author: injectTestAuthor, Text: "x", ReplyTo: bad})
 		if status != http.StatusBadRequest {
@@ -327,7 +327,7 @@ func TestAnInjectReplyCannotReachAnotherConversationsKeptReport(t *testing.T) {
 	t.Parallel()
 	r := startInjectRig(t)
 	const secret = "conversation B's report: the token is in vault-7"
-	r.g.reports.put(injectKeyPrefix+"eval-conv-b", "task-b", secret)
+	r.g.reports.put(injectKeyPrefix+"eval-conv-b", "task-b", "", secret)
 	parts := injectTurnParts(t, r, injectRequest{Conversation: "eval-conv-a", Author: injectTestAuthor,
 		Text: "what did the card say?", ReplyTo: "task-b"})
 	if got, found, _ := lib.PushedReportOf(parts); found {

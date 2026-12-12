@@ -1,0 +1,22 @@
+# npm packages an image ships that carry no license file in their own
+# directory, and the file the image ships for each instead. Read by
+# hack/licenses/npm_notices.py, with the rules of python-notice-exceptions.txt:
+# a line holds for one version, and the build fails on a line that is stale.
+#
+#   <package>@<version> <path of the file to ship>
+#
+# The paths here are files of the mcp-remote build
+# (deploy/docker/Dockerfile, mcp-remote-builder). Each block says what its
+# file is: a license text, or a license statement where no text exists.
+
+# License text. Each of the two has the MIT license in full in its README, and
+# ships no other file with it.
+cookie-signature@1.0.7 /opt/mcp-remote/node_modules/cookie-signature/Readme.md
+data-uri-to-buffer@4.0.1 /opt/mcp-remote/node_modules/data-uri-to-buffer/README.md
+
+# License statement, not a license text. Its package.json and its README name
+# the MIT license, and neither holds the text of it or a copyright line. The
+# project publishes no license text, in the package or in its repository
+# (https://github.com/geelen/strict-url-sanitise). The image ships the README
+# as the only statement there is; it has no MIT text of this package to ship.
+strict-url-sanitise@0.0.1 /opt/mcp-remote/node_modules/strict-url-sanitise/README.md

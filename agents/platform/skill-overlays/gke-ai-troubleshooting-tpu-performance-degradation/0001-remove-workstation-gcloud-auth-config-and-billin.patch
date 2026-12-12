@@ -1,0 +1,27 @@
+Subject: Remove workstation gcloud auth, config, and billing prerequisites
+
+Why: upstream prerequisites tell a workstation user to run gcloud billing projects describe, gcloud auth login, and gcloud config set project, which the read-only credential broker refuses and must not be executed by the platform agent.
+Local-Issue: #6971
+Eval-Case: tpu-performance-degradation-mldiag-probe
+Retire-When: never; the credential broker is this repository's
+
+diff --git a/SKILL.md b/SKILL.md
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -44,12 +44,11 @@ and append `agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-performance-degra
+ - **Tools**: Install the
+   [Google Cloud SDK](https://cloud.google.com/sdk/docs/install) (`gcloud` with
+   `alpha` component for `gcloud alpha mldiagnostics`) and `kubectl`.
+-- **Cloud Billing & Project Configuration**: Verify an active billing account is
+-  linked (`gcloud billing projects describe {project_id}`), authenticate
+-  (`gcloud auth login`), set the target project (`gcloud config set project
+-  {project_id}`), and ensure `container.googleapis.com`,
++- **Cloud Project & APIs**: Ensure `container.googleapis.com`,
+   `monitoring.googleapis.com`, and `hypercomputecluster.googleapis.com` are
+-  enabled.
++  enabled on `{project_id}` (the credential broker manages authentication and
++  project scope; do not run `gcloud auth`, `gcloud config`, or
++  `gcloud billing`).
+ - **Supported workloads and GKE versions**: Google Cloud ML Diagnostics only
+   supports JAX on TPUs (see
+   [ML Diagnostics platform](https://docs.cloud.google.com/tpu/docs/ml-diagnostics/overview.md.txt)).

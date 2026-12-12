@@ -1,0 +1,322 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// Operator container names (#9120).
+//
+// The operator renders its own init containers and containers in the agent
+// Pod beside the ones a CR declares on spec.deployment.initContainers and
+// spec.deployment.sidecars. Init containers and containers share one name
+// space in a Pod, so a CR entry under one of the operator's names on either
+// list is two containers of one name, which the API server refuses, wedging
+// every reconcile of the CR. The operator keeps the name: the render leaves
+// the CR's entry out, and ContainersDropped names it.
+//
+// Two kinds of name:
+//
+//   - The fixed ones, operatorContainerNames, rendered in every chat shape
+//     (TestEveryOperatorContainerNameIsListed), the dashboard only while it
+//     is enabled and the bridge only when the CR declares none. The webhook
+//     refuses a CR entry under any of them, with a ratchet for one the
+//     stored object already has. The one exception is a sidecar named
+//     hermes-bridge: that is how a CR declares its own bridge, and the
+//     operator renders none beside it (a2aBridgeDeclared). The render
+//     leaves an entry out only where the operator renders that container
+//     (operatorContainerRendered).
+//   - An AgentPlugin's staging init container, buildPluginStagingContainerName,
+//     rendered only when image volumes are unsupported and only for the
+//     plugins attached. The webhook sees neither, so only the render drops
+//     these, on the pass's plugin list and image-volume answer
+//     (pluginStaging).
+
+const (
+	sandboxCredentialCleanupContainerName = "sandbox-credential-cleanup" // #nosec G101 -- container name, not a credential
+	shellSandboxClientKeyContainerName    = "sandbox-ssh-key"
+	dashboardContainerName                = "platform-agent-dashboard"
+	fluentBitContainerName                = "fluent-bit"
+
+	containersDroppedConditionType = "ContainersDropped"
+	containersDroppedReason        = "OperatorContainerEntryDropped"
+	// containersDroppedEntryFormat names one entry: field, index and name.
+	containersDroppedEntryFormat = "%s[%d] %q"
+	// containersDroppedStagingEntryFormat names one entry under a plugin's
+	// staging container name, and the plugin.
+	containersDroppedStagingEntryFormat = "%s[%d] %q (the staging init container of AgentPlugin %q)"
+	// containersDroppedStagingBridgeEntryFormat is that entry for a sidecar
+	// the bridge readers take as the declared bridge: they have no plugin list
+	// (keptCRSidecars), so the operator renders no bridge of its own, and the
+	// agent runs without one until the sidecar is renamed.
+	containersDroppedStagingBridgeEntryFormat = "%s[%d] %q (the staging init container of AgentPlugin %q; it is the declared bridge, so the agent Pod runs without a bridge)"
+	containersDroppedMessageFormat            = "Entries under the name of a container the operator renders into the agent Pod " +
+		"are left out of the Pod template it renders: %s. A second container under one of those names is refused by " +
+		"the API server. Rename them to clear this condition."
+)
+
+// operatorContainerNames is every container the operator renders into the
+// agent Pod under a fixed name, init containers and containers both.
+var operatorContainerNames = []string{
+	sandboxCredentialCleanupContainerName,
+	shellSandboxClientKeyContainerName,
+	agentAPIAuthContainerName,
+	a2aAgentContainerName,
+	dashboardContainerName,
+	fluentBitContainerName,
+	a2aBridgeContainerName,
+}
+
+// OperatorContainerNameReserved reports whether a CR container under this
+// name, on the sidecars list when sidecar is true and on initContainers
+// otherwise, takes one of the operator's fixed container names. The webhook
+// reads it too.
+func OperatorContainerNameReserved(name string, sidecar bool) bool {
+	if sidecar && name == a2aBridgeContainerName {
+		return false
+	}
+	for _, n := range operatorContainerNames {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// pluginStaging is the staging init container names the render gives the
+// pass's attached plugins, each mapped to its plugin's name: empty when image
+// volumes are supported, since then nothing is staged. known is false when
+// the caller has either the plugin list or the image-volume answer missing:
+// see containersDroppedStatusUnknown.
+type pluginStaging struct {
+	byContainer map[string]string
+	known       bool
+}
+
+// noPluginStaging is a known, empty set.
+var noPluginStaging = pluginStaging{known: true}
+
+// attachedPluginStaging is the render's staging names for these plugins:
+// the ones it keeps, and only when it stages at all.
+func attachedPluginStaging(plugins []*agentv1alpha1.AgentPlugin, imageVolumeSupported bool) pluginStaging {
+	if imageVolumeSupported {
+		return noPluginStaging
+	}
+	byContainer := map[string]string{}
+	for _, p := range filterValidAgentPlugins(plugins) {
+		byContainer[buildPluginStagingContainerName(p.Name)] = p.Name
+	}
+	return pluginStaging{byContainer: byContainer, known: true}
+}
+
+// imageVolumeSupportKey carries the pass's image-volume answer on its
+// context. Reconcile resolves it once, next to the plugin list, and both the
+// render and the status writers read it from there, so the writers report
+// the drop the render made: the resolver caches only an answer discovery
+// gave, and a second call could get another one.
+type imageVolumeSupportKey struct{}
+
+func withImageVolumeSupport(ctx context.Context, supported bool) context.Context {
+	return context.WithValue(ctx, imageVolumeSupportKey{}, supported)
+}
+
+func imageVolumeSupportFrom(ctx context.Context) (supported, ok bool) {
+	supported, ok = ctx.Value(imageVolumeSupportKey{}).(bool)
+	return supported, ok
+}
+
+// attachedPluginStagingFrom is the pass's pluginStaging, unknown unless the
+// context carries both the plugin list and the image-volume answer.
+func attachedPluginStagingFrom(ctx context.Context) pluginStaging {
+	plugins, ok := attachedPluginsFrom(ctx)
+	if !ok {
+		return pluginStaging{}
+	}
+	supported, ok := imageVolumeSupportFrom(ctx)
+	if !ok {
+		return pluginStaging{}
+	}
+	return attachedPluginStaging(plugins, supported)
+}
+
+// operatorContainerRendered reports whether the operator renders a container
+// under this fixed name into this agent's Pod, so that a CR entry under it on
+// that list collides. Two of the names are conditional: the dashboard renders
+// only while enabled, and the operator renders no bridge beside a declared
+// one, so an init container named hermes-bridge collides only when no
+// sidecar is the declared bridge. The webhook refuses every fixed name
+// whatever the spec says, since a later edit could turn either on; the
+// render and ContainersDropped leave out only an entry that collides, so a
+// CR that reconciled keeps its container.
+func operatorContainerRendered(agent *agentv1alpha1.PlatformAgent, name string, sidecar bool) bool {
+	if !OperatorContainerNameReserved(name, sidecar) {
+		return false
+	}
+	switch name {
+	case dashboardContainerName:
+		return isDashboardEnabled(agent)
+	case a2aBridgeContainerName:
+		return !a2aBridgeDeclared(agent)
+	}
+	return true
+}
+
+// crContainerDropped reports whether the render leaves out this CR container:
+// under a fixed operator name the operator renders for this agent, or under
+// the staging name of a plugin it stages.
+func crContainerDropped(agent *agentv1alpha1.PlatformAgent, c corev1.Container, sidecar bool, ps pluginStaging) bool {
+	if operatorContainerRendered(agent, c.Name, sidecar) {
+		return true
+	}
+	_, staged := ps.byContainer[c.Name]
+	return staged
+}
+
+// keptCRContainers is the list without the entries crContainerDropped leaves
+// out. The input is not modified.
+func keptCRContainers(agent *agentv1alpha1.PlatformAgent, containers []corev1.Container, sidecar bool, ps pluginStaging) []corev1.Container {
+	var kept []corev1.Container
+	for _, c := range containers {
+		if !crContainerDropped(agent, c, sidecar, ps) {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
+// keptCRSidecars is the CR's sidecars without those under a fixed operator
+// name: what the bridge readers count. A sidecar under a plugin's staging
+// name is not taken out here, since those readers have no plugin list. One
+// that is also a bridge is still taken as the declared bridge, so where the
+// render drops it the Pod has no bridge at all; ContainersDropped says so
+// (containersDroppedStagingBridgeEntryFormat).
+func keptCRSidecars(agent *agentv1alpha1.PlatformAgent) []corev1.Container {
+	if agent == nil || agent.Spec.Deployment == nil {
+		return nil
+	}
+	return keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, noPluginStaging)
+}
+
+// containersDroppedEntries names, field and index, each CR container the
+// render leaves out. The same predicate as the render, read back against the
+// spec.
+func containersDroppedEntries(agent *agentv1alpha1.PlatformAgent, ps pluginStaging) []string {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	var entries []string
+	for _, list := range []struct {
+		field      string
+		containers []corev1.Container
+		sidecar    bool
+	}{
+		{initContainersField, agent.Spec.Deployment.InitContainers, false},
+		{sidecarsField, agent.Spec.Deployment.Sidecars, true},
+	} {
+		for i, c := range list.containers {
+			if operatorContainerRendered(agent, c.Name, list.sidecar) {
+				entries = append(entries, fmt.Sprintf(containersDroppedEntryFormat, list.field, i, c.Name))
+			} else if plugin, ok := ps.byContainer[c.Name]; ok {
+				format := containersDroppedStagingEntryFormat
+				if list.sidecar && a2aIsBridgeSidecar(c) {
+					format = containersDroppedStagingBridgeEntryFormat
+				}
+				entries = append(entries, fmt.Sprintf(format, list.field, i, c.Name, plugin))
+			}
+		}
+	}
+	return entries
+}
+
+// containersDroppedMessage is the ContainersDropped condition's message, or
+// "" when the render leaves no CR container out and the condition is to be
+// absent.
+func containersDroppedMessage(agent *agentv1alpha1.PlatformAgent, ps pluginStaging) string {
+	entries := containersDroppedEntries(agent, ps)
+	if len(entries) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(containersDroppedMessageFormat, hostPathDroppedEntryList(entries))
+}
+
+// containersDroppedStatusUnknown reports whether ContainersDropped cannot be
+// decided without the pass's plugin list or image-volume answer: the caller
+// lacks one, and the spec carries a container named like a staging container.
+// The writers then leave the condition as it stands, on the terms
+// pluginVolumeStatusUnknown gives for VolumesDropped.
+func containersDroppedStatusUnknown(agent *agentv1alpha1.PlatformAgent, ps pluginStaging) bool {
+	if ps.known || agent.Spec.Deployment == nil {
+		return false
+	}
+	for _, list := range [][]corev1.Container{agent.Spec.Deployment.InitContainers, agent.Spec.Deployment.Sidecars} {
+		for _, c := range list {
+			if strings.HasPrefix(c.Name, pluginStagingContainerPrefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// containersDroppedConditionCurrent reports whether the ContainersDropped
+// condition already says msg, where "" means absent. Both status writers gate
+// their write on it, as they do on hostPathDroppedConditionCurrent.
+func containersDroppedConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string, ps pluginStaging) bool {
+	if containersDroppedStatusUnknown(agent, ps) {
+		return true
+	}
+	existing := meta.FindStatusCondition(agent.Status.Conditions, containersDroppedConditionType)
+	if msg == "" {
+		return existing == nil
+	}
+	return existing != nil && existing.Status == metav1.ConditionTrue &&
+		existing.Reason == containersDroppedReason && existing.Message == msg
+}
+
+// setContainersDroppedCondition writes the ContainersDropped condition, or
+// removes it when msg is "". The caller does the API write. With ps unknown
+// it leaves the condition alone, on the terms
+// containersDroppedConditionCurrent gives.
+func setContainersDroppedCondition(agent *agentv1alpha1.PlatformAgent, msg string, now metav1.Time, ps pluginStaging) {
+	if containersDroppedStatusUnknown(agent, ps) {
+		return
+	}
+	if msg == "" {
+		meta.RemoveStatusCondition(&agent.Status.Conditions, containersDroppedConditionType)
+		return
+	}
+	meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+		Type:               containersDroppedConditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             containersDroppedReason,
+		Message:            msg,
+		ObservedGeneration: agent.Generation,
+		LastTransitionTime: now,
+	})
+}
+
+// isOperatorStagingContainer reports whether a pod's init container is the
+// staging container the operator renders for this plugin: its name, a mount
+// of the plugin's volume, and the staging command copying into that mount
+// (buildPluginStagingInitContainer). detectPluginFailures reads only those,
+// so a CR init container under the same name is not reported on the plugin.
+// The image is not compared: an admission policy may rewrite it (a mirror, a
+// digest pin), and the operator's container is still the plugin's.
+func isOperatorStagingContainer(c corev1.Container, plugin *agentv1alpha1.AgentPlugin) bool {
+	if c.Name != buildPluginStagingContainerName(plugin.Name) || len(c.Command) != 3 || c.Command[0] != "/bin/sh" || c.Command[1] != "-c" {
+		return false
+	}
+	for _, m := range c.VolumeMounts {
+		if m.Name == buildPluginVolumeName(plugin.Name) && strings.HasPrefix(c.Command[2], "mkdir -p "+m.MountPath+" && ") {
+			return true
+		}
+	}
+	return false
+}

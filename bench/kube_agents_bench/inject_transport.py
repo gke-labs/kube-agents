@@ -211,6 +211,10 @@ ENTRY_ANSWER_TO_FIELD = "answerTo"
 # landing between one task's marker and the next is not graded as the answer.
 ENTRY_REPORT_FIELD = "report"
 ENTRY_REPLY_TO_FIELD = "replyTo"
+#: A post entry's mark that it continues the message posted just before it:
+#: a chunk after the first of one long message (gateway InjectEntry.Continues,
+#: #9076).
+ENTRY_CONTINUES_FIELD = "continues"
 
 # Trajectory entry names this transport records. The relay never posts
 # `activity` artifacts to a conversation (they are debug and audit views), so
@@ -497,8 +501,9 @@ REASON_BUS_SUBSCRIBE_FAILED = "bus-subscribe-failed"
 # The hermes turn gave up on the model provider's rate limit or billing (its
 # retries exhausted the 429 window; exit 75, EX_TEMPFAIL, the code Hermes
 # reserves for both, or the API server's X-Hermes-Failure-Reason header), or
-# the API server refused the turn at its concurrent-run cap. A quota storm is
-# the install's, not the persona's: the turn never got an answer to grade.
+# the API server still refused the turn at its concurrent-run cap once the
+# bridge's retry ran out, or answered any other 429. A quota storm is the install's, not the persona's:
+# the turn never got an answer to grade.
 REASON_HERMES_RATE_LIMITED = "hermes-rate-limited"
 # The bridge's api executor got no response from the pod's Hermes API server:
 # the connection was still refused after the bridge's startup retry window,
@@ -506,8 +511,9 @@ REASON_HERMES_RATE_LIMITED = "hermes-rate-limited"
 # nothing to grade.
 REASON_HERMES_API_UNREACHABLE = "hermes-api-unreachable"
 # The API server refused the request with a 4xx other than 429 (a wrong key, a
-# missing route, a malformed body): it answers before any agent runs, so the
-# prompt never reached the persona.
+# missing route, a malformed body), or with its gateway drain's 503 once the
+# bridge's retry ran out: it answers before any agent runs, so the prompt
+# never reached the persona.
 REASON_HERMES_API_REFUSED = "hermes-api-refused"
 # The task waited out its deadline behind an earlier turn in the same session
 # and was never sent: the persona never saw the prompt.
@@ -533,7 +539,8 @@ INFRASTRUCTURE_REASONS = frozenset(
 )
 # The persona's reasons, graded: the hermes turn exited non-zero, or ran past
 # the bridge's own deadline; under the api executor, the API server answered
-# with a 5xx or a failed 200, an unparseable completion, a body that broke
+# with a 5xx other than its drain's refusal or a failed 200, an unparseable
+# completion, a body that broke
 # off mid-read, or a body over the bridge's read cap -- the turn's own failure, as a non-zero exit is for the subprocess, and
 # under the cli executor a child's stdout over the same cap. On
 # either executor, an answer the bridge withheld because it was the model's own
@@ -1278,8 +1285,24 @@ class Fold:
     def shown_posts(self) -> list[str]:
         """The texts of :attr:`shown`, one per post, in order: a relayed
         child's answer is posts of its own, which the session's answer only
-        quotes inside its own (``harness._session_child_sections``)."""
-        return [post["text"] for post in self.window_posts if post["messageId"] not in self.edited]
+        quotes inside its own (``harness._session_child_sections``).
+
+        A post that starts a new message, after a post that ended without a
+        line break, carries one at its start, so the join keeps the two
+        messages on separate lines, as a chat shows them (#9076). A post the
+        door marked as continuing the one before (a chunk after the first of
+        one long message, ``continues``) carries none, so the join rebuilds
+        that message byte for byte, as the gateway split it."""
+        texts: list[str] = []
+        for post in self.window_posts:
+            if post["messageId"] in self.edited:
+                continue
+            text = post["text"]
+            if (texts and not post.get("continues") and texts[-1] and not texts[-1].endswith("\n")
+                    and text and not text.startswith("\n")):
+                text = "\n" + text
+            texts.append(text)
+        return texts
 
     @property
     def answer_chat(self) -> dict[str, Any] | None:
@@ -1447,7 +1470,8 @@ class Fold:
         elif kind == ENTRY_POST:
             self.posts.append(
                 {"messageId": entry_message_id, "text": text, "inWindow": self.in_window,
-                 "seq": entry["seq"], "recovered": entry.get("recovered") is True}
+                 "seq": entry["seq"], "recovered": entry.get("recovered") is True,
+                 "continues": entry.get(ENTRY_CONTINUES_FIELD) is True}
             )
             self._record(EVENT_ENTRY_POST, {"messageId": entry_message_id}, text)
         elif kind == ENTRY_EDIT:
@@ -1724,10 +1748,34 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Called with the port of every request that names one, before it is sent;
+# returns why it must not go, or None. The harness sets it so that a tunnel
+# port another process has taken over gets no request carrying the door's
+# bearer token.
+PORT_GUARD: Callable[[int], str | None] | None = None
+
+
+class _PortGuard(urllib.request.BaseHandler):
+    """Refuses a request ``PORT_GUARD`` names before anything is sent.
+
+    The refusal is a ``URLError``, so callers classify it as they do a
+    connection that never opened.
+    """
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        guard = PORT_GUARD
+        port = urllib.parse.urlsplit(request.full_url).port
+        if guard is not None and port:
+            reason = guard(port)
+            if reason:
+                raise urllib.error.URLError(reason)
+        return request
+
+
 # ProxyHandler({}): the destination is always a loopback port-forward, and
 # urllib would otherwise honour http_proxy with no bypass for it. Same
 # reasoning as the harness's own opener.
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), _PortGuard)
 
 
 def _retry_after(exc: urllib.error.HTTPError) -> float | None:

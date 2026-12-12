@@ -189,6 +189,26 @@ func (s *sideDoorAdapter) Post(conversation, text string) (string, error) {
 	return s.primary.Post(conversation, text)
 }
 
+// PostContinuation passes a continuation post (ContinuationPoster) to the
+// ingress that owns the conversation, as Post does: as a continuation where
+// that ingress records one, the inject door, and as a plain post otherwise
+// (#9076).
+func (s *sideDoorAdapter) PostContinuation(conversation, text string) (string, error) {
+	if door := s.doorFor(conversation); door != nil {
+		if cp, ok := door.(ContinuationPoster); ok {
+			return cp.PostContinuation(conversation, text)
+		}
+		return door.Post(conversation, text)
+	}
+	if s.primary == nil {
+		return "", fmt.Errorf("no ingress owns conversation %q", conversation)
+	}
+	if cp, ok := s.primary.(ContinuationPoster); ok {
+		return cp.PostContinuation(conversation, text)
+	}
+	return s.primary.Post(conversation, text)
+}
+
 func (s *sideDoorAdapter) Edit(conversation, messageID, text string) error {
 	if door := s.doorFor(conversation); door != nil {
 		return door.Edit(conversation, messageID, text)

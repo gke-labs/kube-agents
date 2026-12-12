@@ -100,6 +100,11 @@ type ProfileWorkerConfig struct {
 	// content manifest (lib.EnvPersonaIntegrity). A manifest that is
 	// present is checked either way.
 	RequirePersonaIntegrity bool
+	// HarnessPersonaDir is the persona as the harness reads it, rendered by
+	// the operator's init container (/var/lib/agent-persona for core-agent):
+	// the paths the persona's text points the model at. Empty when the
+	// harness reads none.
+	HarnessPersonaDir string
 	// Harness is the persona adapter to render with (persona.CoreAgent).
 	Harness persona.Harness
 	// Workdir is the harness's working directory, the workspace a
@@ -621,7 +626,7 @@ func (w *profileWorker) hold(ctx context.Context, m lib.DispatchMessage, origin 
 			case <-renewCtx.Done():
 				return
 			case <-t.C:
-				w.renew(m.TaskID, false)
+				w.renew(m.TaskID, false, "")
 			}
 		}
 	}()
@@ -636,10 +641,20 @@ func (h *held) endRedialHold() {
 	}
 }
 
-func (w *profileWorker) renew(task string, final bool) {
-	if err := w.publish(lib.DispatchLeaseSubject(w.cfg.Profile, w.pw.Tier, w.cfg.PodName), lib.LeaseRenewal{TaskID: task, Final: final}); err != nil {
+// renew sends a renewal; a final one carries the terminal state the worker
+// published (LeaseRenewal.State), "" on every other.
+func (w *profileWorker) renew(task string, final bool, state lib.TaskState) {
+	if err := w.publish(lib.DispatchLeaseSubject(w.cfg.Profile, w.pw.Tier, w.cfg.PodName), lib.LeaseRenewal{TaskID: task, Final: final, State: state}); err != nil {
 		w.cfg.Logger.Warn("lease renewal not sent", "task", task, "final", final, "err", err)
 	}
+}
+
+// toolLines is a task's per-tool log settings: the persona's skill names,
+// and the roots a failed read's path is written under: the workspace first
+// (what a relative path is read against), then the persona as the harness
+// reads it and as it is mounted.
+func (w *profileWorker) toolLines() *ToolLines {
+	return &ToolLines{Skills: w.skills, PathRoots: []string{w.pw.Workdir, w.pw.HarnessPersonaDir, w.pw.PersonaDir}}
 }
 
 func (w *profileWorker) publish(subject string, v any) error {
@@ -661,7 +676,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	// A copy: this task's additions must not land in the worker's slice.
 	cfg.HarnessEnv = append([]string(nil), w.cfg.HarnessEnv...)
 	// A profile task's tool calls go on the worker's log (toollog.go).
-	cfg.ToolLines = &ToolLines{Skills: w.skills}
+	cfg.ToolLines = w.toolLines()
 	cfg.VerbatimResults = verbatimFor(h.offer.Kind, w.cfg.VerbatimResults)
 	h.done = make(chan turnOutcome, 1)
 	if h.taskCredential == "" {
@@ -924,7 +939,7 @@ func (w *profileWorker) finish(h *held, out turnOutcome) error {
 	// Renewals stop before the final one, so Final is the last word.
 	h.stopRenew()
 	<-h.renewDone
-	w.renew(h.offer.TaskID, true)
+	w.renew(h.offer.TaskID, true, out.res.State)
 	err := w.b.nc.Flush()
 	if err != nil {
 		w.cfg.Logger.Warn("flushing the final renewal", "task", h.offer.TaskID, "err", err)

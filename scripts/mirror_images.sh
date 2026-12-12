@@ -11,7 +11,7 @@
 #
 # Destination naming is flat: "<prefix>/<the inventory entry's .name>".
 #
-#   quay.io/jetstack/cert-manager-controller:v1.21.3
+#   quay.io/jetstack/cert-manager-controller:v1.21.3@sha256:<digest>
 #     -> ${MIRROR_THIRD_PARTY_PREFIX}/cert-manager-controller:v1.21.3
 #
 # The name, not the repository's trailing segment. For most entries they are
@@ -36,6 +36,12 @@
 # Usage:
 #   MIRROR_PREFIX=registry.example.com/kube-agents ./scripts/mirror_images.sh
 #   MIRROR_PREFIX=... ./scripts/mirror_images.sh --dry-run
+#   MIRROR_PREFIX=... ./scripts/mirror_images.sh --read-back
+#
+# --read-back reads the manifest of each destination from the registry after
+# its copy (a GET), and fails the image when the read fails. A copy of an image
+# that is already there sends one existence check and nothing else, so without
+# this flag a second run reads and writes nothing in the destination.
 #
 # Environment:
 #   MIRROR_PREFIX              Required. Destination prefix for the images
@@ -48,17 +54,48 @@
 #                              "first-party,third-party" — what a running
 #                              install pulls. Add "build-time" when you rebuild
 #                              the images from source instead of copying them.
+#   DOCKER_HUB_MIRROR          Optional. A pull-through cache of Docker Hub
+#                              (mirror.gcr.io) to read a docker.io image from
+#                              first, by digest. Docker Hub limits anonymous
+#                              reads per address, and hosted CI runners share
+#                              addresses. A digest names the same bytes in
+#                              each registry, so the copy does not change. A
+#                              pin with no digest gets its digest from Docker
+#                              Hub first (`crane digest`, one request for the
+#                              headers), because the tag in a cache can be
+#                              days old; without crane, or when that request
+#                              fails, the image is read from Docker Hub. An
+#                              image the cache does not hold, or cannot serve,
+#                              is read from Docker Hub too.
 # ==============================================================================
 
 set -euo pipefail
+
+# The registry host that a Docker Hub reference starts with in images.json.
+readonly DOCKER_HUB_PREFIX="docker.io/"
+# What separates a digest from the rest of a reference.
+readonly DIGEST_SEPARATOR="@"
+# What separates a tag from the repository in a reference.
+readonly TAG_SEPARATOR=":"
+# What a digest of a registry starts with.
+readonly DIGEST_PREFIX="sha256:"
+# The name of an entry is the last part of its destination: one path segment.
+readonly ENTRY_NAME_PATTERN='^[a-z0-9][a-z0-9._-]*$'
+# The key of a `tagFrom`: the name of a variable in an env file.
+readonly TAG_KEY_PATTERN='^[A-Za-z_][A-Za-z0-9_]*$'
+# The file of a `tagFrom`: a path inside the repository, with no `..` segment.
+readonly TAG_FILE_PATTERN='^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$'
+readonly PARENT_SEGMENT_PATTERN='(^|/)\.\.(/|$)'
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGES_JSON="${IMAGES_JSON:-${REPO_ROOT}/images.json}"
 
 DRY_RUN="${DRY_RUN:-0}"
+READ_BACK=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
+    --read-back) READ_BACK=1 ;;
     -h | --help)
       # The banner is the help text. Stop at the first line that is not a
       # comment rather than at a line number, so editing the banner cannot
@@ -78,6 +115,8 @@ MIRROR_PREFIX="${MIRROR_PREFIX:-}"
 MIRROR_THIRD_PARTY_PREFIX="${MIRROR_THIRD_PARTY_PREFIX:-$MIRROR_PREFIX}"
 IMAGE_TAG="${IMAGE_TAG:-latest}"
 INCLUDE="${INCLUDE:-first-party,third-party}"
+DOCKER_HUB_MIRROR="${DOCKER_HUB_MIRROR:-}"
+DOCKER_HUB_MIRROR="${DOCKER_HUB_MIRROR%/}"
 
 if [ -z "$MIRROR_PREFIX" ]; then
   echo "❌ MIRROR_PREFIX is required, e.g. MIRROR_PREFIX=registry.example.com/kube-agents" >&2
@@ -137,10 +176,10 @@ if [ "$COPY_TOOL" = "docker" ] && [ "$DRY_RUN" -ne 1 ]; then
 fi
 
 # Drop the tag from a reference that carries both a tag and a digest, leaving
-# "repo@sha256:...". Eleven inventory entries pin that way — both Hindsight
-# images, debian, the A2A bus's NATS server and its three upgrade hops, nats-box, the NATS config
-# reloader, the NATS metrics exporter, and the Hermes base (through tags.env) —
-# and skopeo's docker:// transport refuses the combined form outright ("Docker
+# "repo@sha256:...". Every third-party entry of the inventory pins that way
+# (hack/check-image-inventory.sh holds them to it), and so do debian and the
+# Hermes base (through tags.env) among the build-time ones, and skopeo's
+# docker:// transport refuses the combined form outright ("Docker
 # references with both a tag and digest are currently not supported"), so a
 # skopeo host would fail exactly those copies and mirror everything else. The
 # digest half is the one to keep: it names the same manifest the tag resolved
@@ -160,7 +199,37 @@ digest_only_ref() {
   esac
 }
 
+# The reference in DOCKER_HUB_MIRROR for a Docker Hub source, always with a
+# digest, or nothing: no cache is set, the source is in another registry, or
+# it has no digest and Docker Hub did not give one (the banner has the rule).
+docker_hub_mirror_ref() {
+  local ref=$1 path digest
+  [ -n "$DOCKER_HUB_MIRROR" ] || return 0
+  case "$ref" in
+    "${DOCKER_HUB_PREFIX}"*"${DIGEST_SEPARATOR}"*) echo "${DOCKER_HUB_MIRROR}/${ref#"${DOCKER_HUB_PREFIX}"}" ;;
+    "${DOCKER_HUB_PREFIX}"*)
+      [ "$COPY_TOOL" = "crane" ] || return 0
+      digest="$(crane digest "$ref" 2>/dev/null)" || return 0
+      [[ "$digest" == "${DIGEST_PREFIX}"* ]] || return 0
+      path="${ref#"${DOCKER_HUB_PREFIX}"}"
+      echo "${DOCKER_HUB_MIRROR}/${path%"${TAG_SEPARATOR}"*}${DIGEST_SEPARATOR}${digest}"
+      ;;
+  esac
+}
+
 copy_image() {
+  local src=$1 dst=$2 mirrored
+  mirrored="$(docker_hub_mirror_ref "$src")"
+  if [ -n "$mirrored" ]; then
+    if copy_from "$mirrored" "$dst"; then
+      return 0
+    fi
+    echo "    ${mirrored} could not be copied; reading ${src} from Docker Hub" >&2
+  fi
+  copy_from "$src" "$dst"
+}
+
+copy_from() {
   local src=$1 dst=$2
   case "$COPY_TOOL" in
     crane) crane copy "$src" "$dst" ;;
@@ -168,6 +237,17 @@ copy_image() {
     docker)
       docker pull "$src" && docker tag "$src" "$dst" && docker push "$dst"
       ;;
+  esac
+}
+
+# Reads the manifest of a destination from its registry: a GET, which the
+# existence check of a copy is not.
+read_back() {
+  local dst=$1
+  case "$COPY_TOOL" in
+    crane) crane manifest "$dst" >/dev/null ;;
+    skopeo) skopeo inspect --raw "docker://${dst}" >/dev/null ;;
+    docker) docker manifest inspect "$dst" >/dev/null ;;
   esac
 }
 
@@ -188,8 +268,24 @@ resolve_tag() {
 
   tag_file="$(jq -r '.tagFrom.file // empty' <<<"$entry")"
   if [ -n "$tag_file" ]; then
-    tag_key="$(jq -r '.tagFrom.key' <<<"$entry")"
-    tag="$(sed -n "s/^${tag_key}=//p" "${REPO_ROOT}/${tag_file}" | tail -n1)"
+    tag_key="$(jq -r '.tagFrom.key // empty' <<<"$entry")"
+    # The inventory can be another ref's (IMAGES_JSON), so the two values are
+    # data: the key is a variable name, the file is a path inside the
+    # repository, and the key is compared as text, never run as a program.
+    if ! [[ "$tag_key" =~ ${TAG_KEY_PATTERN} ]]; then
+      echo "❌ tagFrom.key '${tag_key}' is not a variable name" >&2
+      return 1
+    fi
+    if ! [[ "$tag_file" =~ ${TAG_FILE_PATTERN} ]] || [[ "$tag_file" =~ ${PARENT_SEGMENT_PATTERN} ]]; then
+      echo "❌ tagFrom.file '${tag_file}' is not a path inside the repository" >&2
+      return 1
+    fi
+    tag=""
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ "${line%%=*}" = "$tag_key" ] && [ "$line" != "$tag_key" ]; then
+        tag="${line#*=}"
+      fi
+    done <"${REPO_ROOT}/${tag_file}"
     if [ -z "$tag" ]; then
       echo "❌ ${tag_key} not found in ${tag_file}" >&2
       return 1
@@ -219,6 +315,8 @@ print_plan_header() {
   echo "  origins         : ${INCLUDE}"
   [ "$DRY_RUN" -eq 1 ] && echo "  mode            : dry run (nothing is copied)"
   [ "$DRY_RUN" -ne 1 ] && echo "  copy tool       : ${COPY_TOOL}"
+  [ -n "$DOCKER_HUB_MIRROR" ] && echo "  Docker Hub via  : ${DOCKER_HUB_MIRROR} (by digest)"
+  [ "$READ_BACK" -eq 1 ] && echo "  read back       : the manifest of each destination, after its copy"
   echo ""
 }
 
@@ -235,6 +333,14 @@ while IFS= read -r entry; do
 
   if [[ ",${INCLUDE}," != *",${origin},"* ]]; then
     skipped_origins+=("$origin")
+    continue
+  fi
+
+  # The name is the last part of the destination: a `/` or a `..` in it would
+  # put the copy in another repository.
+  if ! [[ "$name" =~ ${ENTRY_NAME_PATTERN} ]]; then
+    echo "❌ '${name}' is not an image name (${ENTRY_NAME_PATTERN})" >&2
+    failed+=("$name")
     continue
   fi
 
@@ -264,10 +370,13 @@ while IFS= read -r entry; do
     continue
   fi
 
-  if copy_image "$src" "$dst"; then
-    copied=$((copied + 1))
-  else
+  if ! copy_image "$src" "$dst"; then
     failed+=("$name")
+  elif [ "$READ_BACK" -eq 1 ] && ! read_back "$dst"; then
+    echo "    ${dst} could not be read back after the copy" >&2
+    failed+=("$name")
+  else
+    copied=$((copied + 1))
   fi
 done < <(jq -c '.images[]' "$IMAGES_JSON")
 

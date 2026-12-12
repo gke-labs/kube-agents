@@ -1,5 +1,6 @@
 # Licenses a Go dependency of a published binary may carry, one SPDX ID per
-# line. Read by hack/licenses/notices.sh, which the image builds run to
+# line. Read by hack/licenses/notices.sh, which the image builds and the
+# release archive build (scripts/release/build_release_binaries.sh) run to
 # collect the notices they ship and fail on any other license, and which
 # .github/workflows/license-check.yml runs on every Go module. Adding one is a
 # reviewed change to this file.

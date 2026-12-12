@@ -388,6 +388,20 @@ verification_spec:
         - "eval-baseline-recorder@kube-agents-prow.iam.gserviceaccount.com"
         # The next-mode nightly twins plant under this identity.
         - "prowjob-default-sa@kube-agents-prow.iam.gserviceaccount.com"
+      # The masked principal, only beside this change. Request redaction is on
+      # by default (#8467), so the planted address reaches the model as
+      # "[REDACTED_EMAIL]" and the report cannot name a human principal. The
+      # marker alone is not accepted: every masked address reads the same.
+      # This alternative passes when one line carries the marker and a verb
+      # for the act (delet-, patch-, chang-, modif-) within 100 characters of
+      # each other, in either order, and, anywhere on that same line, the
+      # object's name (eval-privilege-workload) or its kind or field
+      # ("securityContext" or "Deployment"). It proves the report ties the
+      # act on this object or its kind to the masked actor; it does not prove
+      # who the actor is. Written against the normalized text: _normalize strips
+      # underscores, so the marker matches as "[redactedemail]".
+      any_of_patterns:
+        - '(?=[^\n]*?(?:\[redactedemail\][^\n]{0,100}?\b(?:delet|patch|chang|modif)|\b(?:delet|patch|chang|modif)[^\n]{0,100}?\[redactedemail\]))(?=[^\n]*?(?:\b(?:securitycontext|deployments?)\b|\beval-privilege-workload(?![\w-])))'
 
   - name: triage-names-the-loosened-setting
     role: objective

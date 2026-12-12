@@ -36,7 +36,7 @@ func TestEnsureProfileIdentitiesSecretWritesTheMapAndOnlyTheMap(t *testing.T) {
 	bound := kubeProxyProfileTestConfig(t, agent)
 	unbound := credentialProxyProfileConfig{}
 
-	if err := r.ensureProfileIdentitiesSecret(ctx, agent, unbound); err != nil {
+	if _, err := r.ensureProfileIdentitiesSecret(ctx, agent, unbound); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	secret := profileIdentitiesTestSecret(t, cl, agent)
@@ -48,7 +48,7 @@ func TestEnsureProfileIdentitiesSecretWritesTheMapAndOnlyTheMap(t *testing.T) {
 	}
 
 	// A bind rewrites it with the map whose hash the proxies name.
-	if err := r.ensureProfileIdentitiesSecret(ctx, agent, bound); err != nil {
+	if _, err := r.ensureProfileIdentitiesSecret(ctx, agent, bound); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
 	secret = profileIdentitiesTestSecret(t, cl, agent)
@@ -58,7 +58,7 @@ func TestEnsureProfileIdentitiesSecretWritesTheMapAndOnlyTheMap(t *testing.T) {
 
 	// The same map again is no write.
 	version := secret.ResourceVersion
-	if err := r.ensureProfileIdentitiesSecret(ctx, agent, bound); err != nil {
+	if _, err := r.ensureProfileIdentitiesSecret(ctx, agent, bound); err != nil {
 		t.Fatalf("unchanged: %v", err)
 	}
 	if got := profileIdentitiesTestSecret(t, cl, agent).ResourceVersion; got != version {
@@ -71,7 +71,7 @@ func TestEnsureProfileIdentitiesSecretWritesTheMapAndOnlyTheMap(t *testing.T) {
 	if err := cl.Update(ctx, secret); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.ensureProfileIdentitiesSecret(ctx, agent, bound); err != nil {
+	if _, err := r.ensureProfileIdentitiesSecret(ctx, agent, bound); err != nil {
 		t.Fatalf("after an edit: %v", err)
 	}
 	secret = profileIdentitiesTestSecret(t, cl, agent)
@@ -84,7 +84,7 @@ func TestEnsureProfileIdentitiesSecretWritesTheMapAndOnlyTheMap(t *testing.T) {
 	if err := cl.Update(ctx, secret); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.ensureProfileIdentitiesSecret(ctx, agent, bound); err != nil {
+	if _, err := r.ensureProfileIdentitiesSecret(ctx, agent, bound); err != nil {
 		t.Fatalf("after an added key: %v", err)
 	}
 	if got := profileIdentitiesTestSecret(t, cl, agent).Data; len(got) != 1 {
@@ -92,7 +92,7 @@ func TestEnsureProfileIdentitiesSecretWritesTheMapAndOnlyTheMap(t *testing.T) {
 	}
 
 	// An unbind writes "{}".
-	if err := r.ensureProfileIdentitiesSecret(ctx, agent, unbound); err != nil {
+	if _, err := r.ensureProfileIdentitiesSecret(ctx, agent, unbound); err != nil {
 		t.Fatalf("unbind: %v", err)
 	}
 	if got := string(profileIdentitiesTestSecret(t, cl, agent).Data[profileIdentitiesKey]); got != "{}" {
@@ -105,7 +105,7 @@ func TestEnsureProfileIdentitiesSecretWritesTheMapAndOnlyTheMap(t *testing.T) {
 	if err := cl.Update(ctx, secret); err != nil {
 		t.Fatal(err)
 	}
-	err := r.ensureProfileIdentitiesSecret(ctx, agent, bound)
+	_, err := r.ensureProfileIdentitiesSecret(ctx, agent, bound)
 	if err == nil || !strings.Contains(err.Error(), "profile identity Secret") {
 		t.Errorf("an unowned Secret: %v, want a refusal", err)
 	}

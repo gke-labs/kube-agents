@@ -12,6 +12,8 @@ only, in the keys the shell reads; the pause waits only on a fresh, low
 reading, caps its wait, never fails the unit, and sits before the unit's locks.
 """
 
+import email
+import http.server
 import io
 import json
 import os
@@ -20,8 +22,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
 from tests.testing.common import get_isolated_test_env
@@ -33,6 +37,13 @@ import ci_minter_budget as budget  # noqa: E402
 
 _TOKEN = "ghs_metadata_only_secret"
 _JWT = "jwt.header.sig"
+_GCLOUD_TOKEN = "ya29.gcloud-access"
+
+
+def _parts(headers, body):
+    """The upload's two JSON parts (the object's metadata, the document)."""
+    message = email.message_from_bytes(b"Content-Type: " + headers["Content-Type"].encode() + b"\r\n\r\n" + body)
+    return [json.loads(part.get_payload()) for part in message.get_payload()]
 
 
 def _text():
@@ -76,22 +87,28 @@ class PublisherTest(unittest.TestCase):
     # One row: every project on minter App 1, as before the pool was sharded.
     APPS = [("4675512", "155534965", "1")]
 
-    def _run(self, fake, duration=0, interval=60, publish="gs://bucket/evals/minter-budget.json", jwt=None, gcloud_rc=0, apps=None):
+    def _run(self, fake, duration=0, interval=60, publish="gs://bucket/evals/minter-budget.json", jwt=None, gcloud_rc=0, apps=None, upload_fault=None, gcloud_stdout=None):
         gcloud_calls = []
 
         def runner(argv, **kwargs):
             gcloud_calls.append(list(argv))
-            if argv[:3] == ["gcloud", "storage", "cp"]:
-                self.published.append(json.loads(pathlib.Path(argv[-2]).read_text()))
-            return subprocess.CompletedProcess(argv, gcloud_rc, b"", b"denied" if gcloud_rc else b"")
+            stdout = _GCLOUD_TOKEN.encode() + b"\n" if gcloud_stdout is None else gcloud_stdout
+            return subprocess.CompletedProcess(argv, gcloud_rc, b"" if gcloud_rc else stdout, b"denied" if gcloud_rc else b"")
+
+        def upload(url, headers, body):
+            self.uploads.append((url, headers, body))
+            if upload_fault:
+                raise upload_fault
+            self.published.append(_parts(headers, body)[1])
 
         self.published = []
+        self.uploads = []
         clock = [1_900_000_000.0]
         args = mock.Mock(app_id=None, publish=publish, duration=duration, interval=interval)
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(budget.sweep, "api", fake.api), mock.patch.object(
             budget.sweep, "app_jwt", jwt or (lambda app_id, project, runner, key_version="1": _JWT)
-        ), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), mock.patch.dict(
+        ), mock.patch.object(budget, "upload", upload), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), mock.patch.dict(
             "os.environ", {"ARTIFACTS": self.artifacts}
         ):
             published, self.unread = budget.run(
@@ -128,7 +145,7 @@ class PublisherTest(unittest.TestCase):
         fake = FakeGitHub()
         _, out, err, gcloud_calls = self._run(fake, duration=60)
         artifact = pathlib.Path(self.artifacts, budget.ARTIFACT_FILE).read_text()
-        for secret in (_TOKEN, _JWT):
+        for secret in (_TOKEN, _JWT, _GCLOUD_TOKEN):
             for where in (out, err, artifact, json.dumps(self.published), json.dumps(gcloud_calls)):
                 self.assertNotIn(secret, where)
 
@@ -154,13 +171,87 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(5, len(self.published))
         self.assertIn("minter budget: App 4675512: 13800 of 15000 left on installation 4242 (1200 used)", out)
 
-    def test_published_without_cache(self):
+    def test_published_without_cache_in_one_upload_and_no_lookup(self):
+        """The publisher's grant is on the one object's name: any gcloud
+        storage command looks the destination up first and is refused while
+        the object does not exist, so the write is one insert call."""
         fake = FakeGitHub()
         _, _, _, gcloud_calls = self._run(fake)
-        cp = [c for c in gcloud_calls if c[:3] == ["gcloud", "storage", "cp"]]
-        self.assertEqual(1, len(cp))
-        self.assertIn("--cache-control=no-cache", cp[0])
-        self.assertEqual("gs://bucket/evals/minter-budget.json", cp[0][-1])
+        self.assertEqual([["gcloud", "auth", "print-access-token"]], gcloud_calls)
+        self.assertEqual(1, len(self.uploads))
+        url, headers, body = self.uploads[0]
+        self.assertEqual("https://storage.googleapis.com/upload/storage/v1/b/bucket/o?uploadType=multipart", url)
+        self.assertEqual("Bearer " + _GCLOUD_TOKEN, headers["Authorization"])
+        metadata, document = _parts(headers, body)
+        self.assertEqual({"name": "evals/minter-budget.json", "cacheControl": "no-cache", "contentType": "application/json"}, metadata)
+        # Cloud Storage answers 400 when a part's Content-Type differs from
+        # the metadata's contentType, a charset parameter included.
+        message = email.message_from_bytes(b"Content-Type: " + headers["Content-Type"].encode() + b"\r\n\r\n" + body)
+        self.assertEqual([metadata["contentType"]] * 2, [part["Content-Type"] for part in message.get_payload()])
+        self.assertEqual(self.published[0], document)
+
+    def test_a_refused_upload_is_no_reading_and_says_why_without_the_token(self):
+        fake = FakeGitHub()
+        refusal = urllib.error.HTTPError("https://storage.googleapis.com/", 403, "Forbidden", {}, io.BytesIO(b"does not have storage.objects.create access"))
+        published, out, err, _ = self._run(fake, upload_fault=refusal)
+        self.assertEqual(0, published)
+        self.assertIn("reading not published: Cloud Storage refused the write of gs://bucket/evals/minter-budget.json: HTTP 403", err)
+        self.assertIn("storage.objects.create", err)
+        self.assertNotIn(_GCLOUD_TOKEN, out + err)
+
+    def test_gcloud_output_that_is_not_one_token_is_no_reading_and_is_not_printed(self):
+        """http.client refuses a header value with a newline in an error that
+        quotes it; that error must never be reached."""
+        for stdout in (b"WARNING: something\n" + _GCLOUD_TOKEN.encode() + b"\n", b"", b"\xff\n", "ya29.\u00e9\n".encode()):
+            with self.subTest(stdout=stdout):
+                fake = FakeGitHub()
+                published, out, err, _ = self._run(fake, gcloud_stdout=stdout)
+                self.assertEqual(0, published)
+                self.assertEqual([], self.uploads)
+                self.assertIn("reading not published: gcloud could not write gs://bucket/evals/minter-budget.json: its access token output is not one token", err)
+                self.assertNotIn(_GCLOUD_TOKEN, out + err)
+
+    def test_an_unreachable_cloud_storage_is_no_reading_and_names_the_target(self):
+        fake = FakeGitHub()
+        published, _, err, _ = self._run(fake, upload_fault=urllib.error.URLError("Connection refused"))
+        self.assertEqual(0, published)
+        self.assertIn("reading not published: Cloud Storage was not reached to write gs://bucket/evals/minter-budget.json", err)
+
+    def test_the_upload_is_one_post_and_a_refusal_keeps_its_answer(self):
+        """upload() itself, against a server on loopback."""
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, self.headers["Authorization"], body))
+                refused = self.path.startswith("/refused")
+                self.send_response(403 if refused else 200)
+                self.end_headers()
+                self.wfile.write(b"no storage.objects.create" if refused else b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = "http://127.0.0.1:%d" % server.server_address[1]
+            budget.upload(base + "/ok", {"Authorization": "Bearer t"}, b"body")
+            self.assertEqual([("/ok", "Bearer t", b"body")], seen)
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                budget.upload(base + "/refused", {"Authorization": "Bearer t"}, b"body")
+            self.assertEqual(403, refused.exception.code)
+            self.assertEqual(b"no storage.objects.create", refused.exception.read())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_a_target_that_is_not_an_object_is_refused_before_any_call(self):
+        for target in ("bucket/evals/minter-budget.json", "gs://bucket", "gs://bucket/"):
+            with self.assertRaises(budget.BudgetError):
+                budget.publish({}, target, runner=None)
 
     def test_a_key_that_will_not_sign_moves_to_the_next_project(self):
         fake = FakeGitHub()
@@ -196,7 +287,7 @@ class PublisherTest(unittest.TestCase):
         ), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
             published, _ = budget.run(args, runner=runner, sleep=lambda s: None, now=lambda: 0.0, mapping=self.MAPPING, apps=self.APPS)
         self.assertEqual(0, published)
-        self.assertIn("did not finish writing", err.getvalue())
+        self.assertIn("gcloud did not give an access token to write gs://b/o.json", err.getvalue())
         self.assertEqual(("DELETE", "/installation/token"), fake.calls[-1][:2])
 
     def test_error_paths_print_no_credential(self):

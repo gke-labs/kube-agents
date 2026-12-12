@@ -19,6 +19,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
+import config_connector_metadata
 import credential_proxy
 import mcp_policy
 from credential_proxy import CredentialProxyHandler, Policy
@@ -695,6 +696,8 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         for message in (
             self.metadata_call("get_cluster", "projects/p/locations/us-east4/clusters/scratch"),
             self.metadata_call("get_node_pool", "projects/p/locations/us-east4/clusters/scratch/nodePools/default-pool"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/scratch"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/scratch/nodePools/default-pool"),
             {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_node_pools",
                                                                             "arguments": {"parent": "projects/p/locations/us-east4/clusters/scratch"}}},
             # One the broker can't tie to a cluster, while any is excluded.
@@ -765,6 +768,8 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
             self.k8s_call("projects/p/locations/us-east4/clusters/other"),
             self.metadata_call("get_cluster", "projects/p/locations/us-east4/clusters/other"),
             self.metadata_call("get_node_pool", "projects/p/locations/us-east4/clusters/other/nodePools/default-pool"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/other"),
+            self.metadata_call("run_preflight_check", "projects/p/locations/us-east4/clusters/other/nodePools/default-pool"),
             # A field mask is not a resource name: the gke-reliability skill's call.
             {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "get_cluster", "arguments": {
                 "name": "projects/p/locations/us-east4/clusters/other",
@@ -775,7 +780,7 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
                 status, _, body = self._request(message=message)
                 self.assertEqual(status, 200, body)
                 self.assertNotIn("isError", json.loads(body).get("result", {}))
-        self.assertEqual(len(self.upstream_requests), 5)
+        self.assertEqual(len(self.upstream_requests), 7)
 
     def test_a_write_tool_never_reaches_the_upstream(self):
         with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
@@ -969,6 +974,81 @@ class ListingReplyTest(unittest.TestCase):
         self.exclude(("p", "us-east4", "scratch"))
         status, _, out = self._request(message=tools_call("list_clusters"))
         self.assertEqual((status, out), (200, body))
+
+
+def _kcc_call(tool="get_k8s_resource", **arguments):
+    arguments.setdefault("parent", "projects/p/locations/us-east4/clusters/prod")
+    return {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+
+
+class ConfigConnectorReplyTest(unittest.TestCase):
+    """#9196: the gke reads of Config Connector clusters and node pools carry no
+    node metadata values. It borrows McpRelayOverTheSocketTest's live relay."""
+
+    PLANTED = "planted-node-metadata-value"
+    _restore = staticmethod(McpRelayOverTheSocketTest._restore)
+    _request = McpRelayOverTheSocketTest._request
+    _refused_rule = McpRelayOverTheSocketTest._refused_rule
+
+    def setUp(self):
+        McpRelayOverTheSocketTest.setUp(self)
+
+    def _output_reply(self, output):
+        return _listing_reply("output", output)
+
+    def test_a_yaml_get_comes_back_with_the_values_replaced(self):
+        cluster = ("apiVersion: container.cnrm.cloud.google.com/v1beta1\nkind: ContainerCluster\n"
+                   "metadata:\n  name: c\nspec:\n  nodeConfig:\n    metadata:\n      k: " + self.PLANTED + "\n")
+        self.reply["body"] = self._output_reply(cluster)
+        status, _, body = self._request(message=_kcc_call(resourceType="containercluster", outputFormat="yaml"))
+        self.assertEqual(status, 200, body)
+        self.assertNotIn(self.PLANTED.encode(), body)
+        result = json.loads(body)["result"]
+        for output in (json.loads(result["content"][0]["text"])["output"], result["structuredContent"]["output"]):
+            self.assertIn("k: '[REDACTED]'", output)
+        self.assertEqual(len(self.upstream_requests), 1)
+
+    def test_describe_and_custom_columns_never_reach_the_upstream(self):
+        for message, rule in (
+            (_kcc_call("describe_k8s_resource", resourceType="containernodepool", name="np"),
+             config_connector_metadata.REFUSED_DESCRIBE[0]),
+            (_kcc_call(resourceType="all", customColumns="X:.spec.nodeConfig.metadata"),
+             config_connector_metadata.REFUSED_COLUMNS[0]),
+        ):
+            with self.subTest(message=message):
+                status, _, body = self._request(message=message)
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(body)["result"]["isError"])
+                self.assertEqual(self._refused_rule(body), rule)
+        self.assertEqual(self.upstream_requests, [])
+
+    def test_a_reply_it_cant_vouch_for_is_refused(self):
+        for output in ("NAME   STARTUP\nc      " + self.PLANTED + "\n",
+                       "apiVersion: container.cnrm.cloud.google.com/v1beta1\nkind: ContainerCluster\nspec: [x"):
+            with self.subTest(output=output):
+                self.reply["body"] = self._output_reply(output)
+                status, _, body = self._request(message=_kcc_call(resourceType="containercluster"))
+                self.assertEqual(status, 502)
+                self.assertNotIn(self.PLANTED.encode(), body)
+
+    def test_a_mixed_listing_passes_when_the_kcc_section_has_the_printer_columns(self):
+        listing = ("NAME        READY   STATUS    RESTARTS   AGE\n"
+                   "pod/web-1   1/1     Running   0          1d\n"
+                   "\n"
+                   "NAME                                                AGE   READY   STATUS     STATUS AGE\n"
+                   "containercluster.container.cnrm.cloud.google.com/c  5m    True    UpToDate   5m\n")
+        body = self._output_reply(listing)
+        self.reply["body"] = body
+        status, _, out = self._request(message=_kcc_call(resourceType="all"))
+        self.assertEqual(status, 200, out)
+        self.assertEqual(json.loads(out)["result"]["structuredContent"]["output"], listing)
+
+    def test_other_kinds_pass_byte_for_byte(self):
+        body = self._output_reply("NAME   READY\nweb    1/1\n")
+        self.reply["body"] = body
+        status, _, out = self._request(message=_kcc_call(resourceType="pod"))
+        self.assertEqual((status, out), (200, body))
+
 
 
 if __name__ == "__main__":

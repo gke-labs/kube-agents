@@ -136,7 +136,7 @@ func batchChildName(ref TaskRef) string {
 // that failed, timed out or was stopped is listed with that outcome, never
 // left out. Then the cards note when a child handed work to cards, the
 // question guide when one asked, and the reply guide, as wakeText closes.
-func batchWakeText(ask string, kids []TaskRef, fullAnswer, cards, mayDelegate bool) string {
+func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, mayDelegate bool) string {
 	slices.SortStableFunc(kids, func(a, b TaskRef) int { return a.BatchIndex - b.BatchIndex })
 	var lines []string
 	if ask = strings.TrimSpace(ask); ask != "" {
@@ -167,7 +167,7 @@ func batchWakeText(ask string, kids []TaskRef, fullAnswer, cards, mayDelegate bo
 	if asked {
 		lines = append(lines, wakeBatchQuestionGuide)
 	}
-	lines = append(lines, wakeReplyGuideFor(fullAnswer, mayDelegate))
+	lines = append(lines, wakeReplyGuideFor(audience, mayDelegate))
 	return strings.Join(lines, "\n")
 }
 
@@ -275,18 +275,18 @@ func (g *Gateway) wakeBatch(ctx context.Context, rec *SessionRecord, parent, las
 	if !ok {
 		return false, why, false
 	}
-	full, cards := wakeToDoor(&parentRef), false
+	unposted, cards := false, false
 	var steered TaskRef
 	steered.carrySteerAuthors(parentRef)
 	for _, k := range kids {
 		steered.carrySteerAuthors(k)
 		if k.BatchEnd != nil {
-			full = full || k.BatchEnd.Unposted
+			unposted = unposted || k.BatchEnd.Unposted
 			cards = cards || k.BatchEnd.Cards
 		}
 	}
 	mayDelegate := g.wakeMayDelegate(parentRef, last, cards)
-	text := batchWakeText(parentRef.Request, kids, full, cards, mayDelegate)
+	text := batchWakeText(parentRef.Request, kids, wakeAudienceOf(&parentRef, unposted), cards, mayDelegate)
 	woken, why = g.startWake(ctx, rec, last, parentRef, authority, steered, text, mayDelegate, log)
 	if woken {
 		// The wake carries the results now, and the record outlives the

@@ -569,7 +569,8 @@ those). It's never shared with dev installs or customer installs, because the sa
 details about our test clusters.
 
 **The proxy has to remove secrets itself.** It sees every request before anything is cleaned up.
-LiteLLM does have a redaction plugin, but it's off by default and CI doesn't turn it on. So before
+LiteLLM does have a redaction plugin, on by default since #8467, but it masks credential patterns
+and e-mail addresses only, and rewrites only the request. So before
 the proxy stores anything, it runs the same cleanup that `worker_trajectory.py` already uses (the
 install's `AuditRedactor`, then the rules in `worker_transcript.py`). That cleanup already runs on the
 full tool output in today's eval records, but only the first 2,000 characters of each result are
@@ -634,9 +635,9 @@ which need checking before we build:
 - A staging bucket where builds can add files but not overwrite them, with each build also saving a
   list of what it wrote for the copy job to check.
 
-Pull requests read the shared cache through a dedicated account that can only read that one bucket.
-Its key ends up inside the eval cluster, where a pull request's code could use it, but all it can do
-is read.
+Pull requests read the shared cache as the Prow runner, which needs a read grant on that one bucket
+and nothing more there; that grant is not made yet. A pull request's code runs as the same account, so it could read the cache
+too, but all the grant lets it do is read.
 
 ```mermaid
 flowchart LR
@@ -674,7 +675,7 @@ Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its pr
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
 proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
-off by default and changes no mode. No job sets it yet, and the cache fetch and collector still run from the pull request's checkout, so both need the same pinning before replay can start.
+off by default and changes no mode by itself. Under `EVAL_REPLAY_PRESUBMIT`, which needs it, the cache fetch and the collector run from the base too (`prepare_replay_presubmit_cache` in `hack/ci-env.sh`). No job sets it yet.
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on
@@ -842,7 +843,9 @@ The lane loads only answers that a graded run of a night inside its 30-hour wind
 (older-layout answers aside). A night's record lists the answers its graded runs gave, so an older
 object that a later night only found already in the bucket never comes in on that night's record.
 The record also counts how many requests from graded runs got each answer, and the lane adds the
-counts of the nights in its window.
+counts of the nights in its window, except that a night that ran most of the anchor night's shards
+but lacks a conversation root the anchor night has (a prompt changed between them) gives, at a key the anchor produced, only the answers the
+anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
 
 ### Prompts change often
 
@@ -852,7 +855,8 @@ request from the affected agents miss. If only the nightly saved answers, the ca
 date for most of the day. The merge copy fixes that: the pull request that changed the prompt has
 already run the affected cases on the new prompt, so its answers go into the cache the moment it
 merges, and the pull requests after it get hits. The nightly fills in cases no recent pull request
-ran.
+ran. Until the merge copy exists, the lane keeps a run on the newest night's recorded chain when two
+nights' prompts differ, rather than drawing an older night's answer that leads off it.
 
 ### How we keep testing the model's randomness
 
@@ -914,7 +918,10 @@ before stage 3 of the rollout (turning replay on):
   original run. So the eval record's token numbers, and rung 3's check that the run really called a
   model, both act as if the model was called. To show real savings per run, we match the proxy's log
   to runs the same way as above (card and task IDs) and add the replayed-token count to each run's
-  record afterwards.
+  record afterwards. Done for record and replay runs: each one's record carries its served and live
+  prompt tokens, matched by cards, then the `eval_run` tag, then the conversation, or says why it
+  has none; a shadow-mode run gets no counts
+  ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#in-ci)).
 
 ## Rollout
 
@@ -1029,8 +1036,8 @@ before stage 3 of the rollout (turning replay on):
    into the same pool project as a running nightly can reach the nightly's proxy, or the LiteLLM
    behind it, with the Prow runner's `roles/container.admin`, and the nightly then publishes what
    they hold ("Who can write to the cache" names this). That doesn't matter while the lane only
-   measures. It must be closed before replay gates anything (stage 3), for example by recording
-   only on projects no presubmit can lease. The periodic's Prow job, in `oss-test-infra`, runs daily
+   measures. For presubmit replay (stage 3) it is accepted for the initial cases and tracked by
+   #9151; recording only on projects no presubmit can lease would close it. The periodic's Prow job, in `oss-test-infra`, runs daily
    ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md), "The replay lane"). **Not
    built:** the merge copy job and a pull request's own saved answers. The estimate the decision rests on
    combines both: what replay saves per conversation (this lane) times how often pull request
@@ -1040,6 +1047,8 @@ before stage 3 of the rollout (turning replay on):
    match the live ones, the collision report
    from shadow mode has been reviewed, the eval crew has decided the three gate questions above, and
    #1730 is fixed (or they're happy with stripping the recent-work section from the key).
+   The switch a presubmit job turns it on with, case by case, is `EVAL_REPLAY_PRESUBMIT`
+   ([Replay in presubmits](../../hack/replay-proxy/README.md#replay-in-presubmits)).
 4. **Look at polling.** If shadow mode shows most of the remaining misses come from the `sleep 60`
    polling loop, fix the polling rather than the cache.
 
@@ -1062,9 +1071,9 @@ rest live, and compare the two groups.
 Our staged plan answers the same questions without touching anyone's pull request until we know:
 shadow mode measures how often pull requests could hit, at no risk; the replay lane replays the nightly's own recordings of the same cases on the code that recorded them, which is the like-for-like comparison an A/B test
 can't give; and only then do presubmits turn on. Its weakness is that the lane isn't real pull
-request traffic, and stage 3 turns replay on for everyone at once. If we want a ramp at stage 3, we
-would turn replay on case by case rather than by coin flip: the same cases replay for every pull
-request, so the gate stays fair, and we add cases as each one's lane results hold up.
+request traffic. Stage 3 ramps case by case rather than by coin flip: `hack/eval/replay-presubmit-cases.txt`
+lists the cases that replay, the same cases replay for every pull request, so the gate stays fair,
+and cases are added as each one's lane results hold up.
 
 ## Open questions
 

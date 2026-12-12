@@ -94,7 +94,11 @@
 {{- end }}
 {{- end }}
 {{- $redaction := .Values.litellm.redaction | default dict }}
-{{- $redactionEnabled := $redaction.enabled | default false }}
+{{- /*
+  On unless the operator sets it false (#8467). hasKey, not `default`:
+  `default` treats an explicit false as empty and would turn it back on.
+*/}}
+{{- $redactionEnabled := ternary $redaction.enabled true (hasKey $redaction "enabled") }}
 {{- /*
   The redaction rule file and the two Python modules that consume it, rendered
   only when the feature is on, so with it off the ConfigMap and the checksum
@@ -106,6 +110,7 @@
 {{- $redactionConfig := "" }}
 {{- $redactorSource := "" }}
 {{- $redactionCallbackSource := "" }}
+{{- $traceRedactionConfig := "" }}
 {{- if $redactionEnabled }}
 {{- $ip := $redaction.ip | default dict }}
 {{- /*
@@ -116,7 +121,17 @@
 {{- if and (hasKey $ip "action") (not (kindIs "string" $ip.action)) }}
 {{- fail (printf "litellm.redaction.ip.action must be a string, got %v; YAML reads a bare off/yes/no as a boolean, so quote it: action: \"off\"" $ip.action) }}
 {{- end }}
-{{- $ipAction := $ip.action | default "pseudonym" }}
+{{- /*
+  Unset follows how redaction got switched on (#8467). With enabled left at
+  the chart default it means "off": the request hook and the agent pod's rule
+  file redact credential patterns only, and the trace log keeps
+  pseudonymising IPs through $traceRedactionConfig below, as it did before
+  the default changed. With enabled set true explicitly it means "pseudonym",
+  what an install that opted in got before the default changed. An explicit
+  ip.action always wins.
+*/}}
+{{- $ipDefaultOff := and (not (hasKey $ip "action")) (not (hasKey $redaction "enabled")) }}
+{{- $ipAction := $ip.action | default (ternary "off" "pseudonym" $ipDefaultOff) }}
 {{- if not (has $ipAction (list "mask" "pseudonym" "off")) }}
 {{- fail (printf "litellm.redaction.ip.action %q is not one of mask, pseudonym, off" $ipAction) }}
 {{- end }}
@@ -145,6 +160,9 @@
 {{- end }}
 {{- end }}
 {{- $redactionConfig = toYaml (dict "ip" (dict "action" $ipAction "allowCidrs" ($ip.allowCidrs | default list)) "rules" $rules) }}
+{{- if $ipDefaultOff }}
+{{- $traceRedactionConfig = toYaml (dict "ip" (dict "action" "pseudonym" "allowCidrs" ($ip.allowCidrs | default list)) "rules" $rules) }}
+{{- end }}
 {{- $redactorSource = .Files.Get "files/redactor.py" }}
 {{- $redactionCallbackSource = .Files.Get "files/litellm_redaction_callback.py" }}
 {{- if or (empty $redactorSource) (empty $redactionCallbackSource) }}
@@ -264,6 +282,9 @@
 {{- $traceLogEnabled := default false .Values.litellm.traceLogEnabled }}
 {{- $traceLogPath := .Values.litellm.traceLogPath | default "/tmp/litellm_traces.jsonl" }}
 {{- $traceLogSource := "" }}
+{{- if not $traceLogEnabled }}
+{{- $traceRedactionConfig = "" }}
+{{- end }}
 {{- if $traceLogEnabled }}
 {{- /*
   Normalise, then compare: a path that clean rewrites (a `.` or `..`
@@ -311,7 +332,7 @@
   while those hooks are not shipped. The slot count reaches the pod as an env
   var, which rolls it by itself.
 */}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
+{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $traceRedactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
 {{- /*
   The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
   is). On, it and the LiteLLM pods are told apart by one label key with two
@@ -342,6 +363,10 @@ data:
   {{- if $redactionEnabled }}
   redaction.yaml: |
     {{- $redactionConfig | nindent 4 }}
+  {{- if $traceRedactionConfig }}
+  trace-redaction.yaml: |
+    {{- $traceRedactionConfig | nindent 4 }}
+  {{- end }}
   redactor.py: |
     {{- $redactorSource | nindent 4 }}
   litellm_redaction_callback.py: |
@@ -435,6 +460,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replicaCount "selectorLabels" "app: litellm")) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.litellm) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- /* Point at "default" when not on vertex_ai: omitting the field lets
              Helm's three-way merge drop serviceAccountName on a switch away from
              vertex_ai while Kubernetes back-fills it from the deprecated
@@ -478,7 +506,7 @@ spec:
         # this container's log; model calls through the proxy then fail on its
         # certificate.
         - name: outbound-ca-trust
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           command:
             - sh
@@ -518,7 +546,7 @@ spec:
       {{- end }}
       containers:
         - name: litellm-container
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           args: ["--config", "/app/config.yaml", "--port", "8080"]
           securityContext:
@@ -657,6 +685,12 @@ spec:
             - name: KUBE_AGENTS_REDACTION_CONFIG
               value: /app/redaction.yaml
             {{- end }}
+            {{- if $traceRedactionConfig }}
+            # The trace log's own rule file: the request hook's rules with IP
+            # literals still pseudonymised, while ip.action is unset.
+            - name: KUBE_AGENTS_TRACE_REDACTION_CONFIG
+              value: /app/trace-redaction.yaml
+            {{- end }}
             {{- if or $redactionEnabled $traceLogEnabled }}
             # Salts the [rule:<hex>] pseudonyms. Optional: without it the
             # redactor warns and uses a per-pod salt, so tokens still redact
@@ -758,6 +792,11 @@ spec:
             - name: config-volume
               mountPath: /app/litellm_redaction_callback.py
               subPath: litellm_redaction_callback.py
+            {{- if $traceRedactionConfig }}
+            - name: config-volume
+              mountPath: /app/trace-redaction.yaml
+              subPath: trace-redaction.yaml
+            {{- end }}
             {{- else if $traceLogEnabled }}
             - name: config-volume
               mountPath: /app/redactor.py
@@ -971,6 +1010,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replayShadow.replicaCount "selectorLabels" (include "kube-agents.replayShadowSelectorLabels" .))) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" $replayShadow) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       serviceAccountName: "default"
       # The proxy calls no Kubernetes API.
       automountServiceAccountToken: false
@@ -1022,7 +1064,7 @@ spec:
             - name: REPLAY_LITELLM_CONFIG_CHECKSUM
               value: {{ $checksumInput | sha256sum | quote }}
             - name: REPLAY_LITELLM_IMAGE
-              value: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+              value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
             - name: REPLAY_JOB_KIND
               value: {{ $replayShadowJob.kind | default "" | quote }}
             - name: REPLAY_JOB_PROJECT
@@ -1041,6 +1083,10 @@ spec:
             # Replay mode refuses to start without it (hack/replay-proxy/README.md, "Modes").
             - name: REPLAY_ALLOW_SERVE
               value: "yes"
+            {{- with $replayShadow.serveCases }}
+            - name: REPLAY_SERVE_CASES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
           ports:
             - containerPort: 8080

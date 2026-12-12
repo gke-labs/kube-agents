@@ -13,7 +13,10 @@ import (
 // adapter"). The button is an Action.Submit (teams_chat.go), so the press
 // arrives as a message whose value is the button's data: the reply the
 // choice stands for is the turn's text, exactly as if the presser had typed
-// it, and the gateway checks the presser as it checks a typer.
+// it, and the gateway checks the presser as it checks a typer. An incident
+// option that an earlier release drew still sends its label ahead of its
+// fixed option reply, and its turn is that reply alone
+// (chattext.CutLedOptionReply).
 //
 // Teams acknowledges a Submit with nothing and leaves the buttons pressable
 // for everyone, so the adapter keeps the bookkeeping the Google Chat
@@ -74,6 +77,10 @@ type teamsQuestion struct {
 	conversation string
 	asks         bool
 	choices      []string
+	// gateway is a card whose choices are the gateway's to answer
+	// (chatmsg.Choice.Gateway): a press on it is the gateway's even when its
+	// data lost its mark.
+	gateway bool
 }
 
 // teamsPendingAnswer is a press, or a typed reply to an open question,
@@ -174,7 +181,8 @@ func (a *TeamsAdapter) trackQuestion(id, conversation string, m *chatmsg.Message
 	for i, c := range m.Choices {
 		labels[i] = c.Text
 	}
-	q := teamsQuestion{conversation: conversation, asks: asksQuestion(m.Choices), choices: labels}
+	q := teamsQuestion{conversation: conversation, asks: asksQuestion(m.Choices), choices: labels,
+		gateway: chatmsg.MessageGatewayOwned(m)}
 	ux.questions[id] = q
 	remember(&ux.questionsOrder, id, func(k string) { ux.dropQuestionLocked(k) })
 	switch {
@@ -296,6 +304,9 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 	if reply == "" {
 		return InboundMessage{}, "choice press carries no reply"
 	}
+	// A button drawn before an incident option's reply named the option
+	// alone still sends its label ahead of the reply; the turn is the reply.
+	reply = chattext.CutLedOptionReply(reply, press.Label)
 	pressed := strings.TrimSpace(act.ReplyToID)
 	if pressed == "" {
 		return InboundMessage{}, "choice press names no message"
@@ -305,6 +316,26 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 		return InboundMessage{}, "duplicate delivery of " + act.ID
 	}
 	turn := gchatClickID(pressed, act.ID)
+	a.mu.Lock()
+	recorded := a.uxLocked().questions[pressed].gateway
+	a.mu.Unlock()
+	if press.Gateway || recorded {
+		// The gateway's to answer (#8959), by the button's mark or by the
+		// adapter's record of the card (so a press whose mark was stripped
+		// is the gateway's too): the presser's message alone. No claim, so
+		// the next press is a turn too; nothing waits on the verdict, so the
+		// card is never drawn answered here. The data is the press's, so
+		// this is never authority: the gateway decides who may answer, and
+		// edits the message itself.
+		return InboundMessage{
+			Conversation: teamsConversationID(conversation),
+			Kind:         kind,
+			AuthorID:     author,
+			MessageID:    turn,
+			Text:         reply,
+			Click:        true,
+		}, ""
+	}
 	a.mu.Lock()
 	ux := a.uxLocked()
 	if ux.answered[pressed] {
@@ -322,6 +353,7 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 		MessageID:    turn,
 		Text:         reply,
 		Click:        true,
+		Clicked:      pressed,
 	}
 	label := press.Label
 	q, asked := ux.questions[pressed]

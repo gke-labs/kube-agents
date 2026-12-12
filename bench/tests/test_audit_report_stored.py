@@ -737,6 +737,29 @@ def test_forbidden_text_is_searched_in_the_values_as_they_are_stored(root, forbi
     assert _verify_finding(forbidden_text=[forbidden]).status == status
 
 
+@pytest.mark.parametrize(
+    ("required", "action", "status"),
+    [
+        ("loadBalancerSourceRanges", "Set the Service's loadBalancerSourceRanges.", "pass"),
+        ("loadBalancerSourceRanges", "Enable authorized networks.", "fail"),
+        # A key name of the stored finding is not its text.
+        ("action", "Enable authorized networks.", "fail"),
+    ],
+    ids=["held", "missing", "the-key-action"],
+)
+def test_required_text_is_searched_in_the_finding_it_names(root, required, action, status):
+    _store_finding(root, action=action, note=f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges>")
+    result = _verify_finding(required_text=[required])
+    assert result.status == status
+    if status == "fail":
+        assert "does not hold" in result.reason
+
+
+def test_an_empty_required_text_entry_is_refused_at_load():
+    with pytest.raises(ValueError, match="empty entry"):
+        _verify_finding(required_text=["loadBalancerSourceRanges", ""])
+
+
 def test_a_run_that_did_not_file_the_finding_fails(root):
     _store_finding(root, fid="authorized-networks.acme-us-central1-a-seeded-a._.cluster-seeded-a")
     result = _verify_finding(remediation_kind="gcloud")

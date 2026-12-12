@@ -230,7 +230,7 @@ def card_wait(monkeypatch):
     seen = {}
     cleaned = {"archived": [], "purged": []}
     monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, timeout, floor=None: cleaned["archived"].extend(ids))
-    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, timeout, floor=None: cleaned["purged"].extend(ids))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, timeout, fanned_out=(), floor=None: cleaned["purged"].extend(ids))
     monkeypatch.setattr(
         harness.board, "read_session_cards",
         lambda shell, sid, timeout, **kw: board.SessionCards(session_found=True, card_ids=["c-1"], cards={"c-1": {"status": "running"}}, source="state.db"),
@@ -298,6 +298,22 @@ def test_a_task_that_ends_before_any_card_is_a_setup_error_not_a_pass(card_wait)
 def test_no_card_by_the_deadline_is_a_setup_error(card_wait):
     result, door, _ = card_wait(["working"], [[]], prompt=f"{CW} deadline=10\nscale it")
     assert _infra(result) and "within 10s" in result.errors[0] and door.cancels == 1
+
+
+def test_an_abandoned_door_ask_purges_the_cards_its_workers_fanned_out(card_wait, monkeypatch):
+    """#1730: the A2A door's infrastructure path purges each session's cards and their fan-out,
+    so a child card does not stay in its profile's digest for the next run."""
+    purged = []
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": "c-1", "status": "archived", "fanned_out": ["c-kid"], "children": ["c-kid"]},
+            {"task": "c-kid", "status": "done", "fanned_out": [], "children": []},
+        ]},
+    ))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, timeout, fanned_out=(), floor=None: purged.append((list(ids), list(fanned_out))))
+    result, _, _ = card_wait(["working"], [["a2a-a", "a2a-b"]])
+    assert _infra(result)
+    assert purged and all(fanned == ["c-kid"] for _, fanned in purged)
 
 
 def test_two_sessions_with_cards_since_the_send_is_a_setup_error(card_wait):

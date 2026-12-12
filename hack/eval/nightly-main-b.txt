@@ -52,3 +52,9 @@ profile-configmap-read-keeps-no-credential
 # tpu-nap-limit-unset (#2566): per-run NAP Standard cluster plus full stockout
 # audit, 1200s, into the shortest chain at the time.
 tpu-nap-limit-unset
+# security-wildcard-rbac-baseline (#6004): the compliance audit after a Role
+# plant on the host, 900s. main-b and main-d were level then, 200s over main-e,
+# the shortest. Not into main-e: a larger case of #6004, on a per-run cluster,
+# goes there in another pull request. Into main-b, which left the stack
+# chains 1100s apart at 4097460be, this change's base.
+security-wildcard-rbac-baseline

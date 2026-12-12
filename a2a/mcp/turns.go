@@ -618,13 +618,17 @@ func (c *Conversations) runningTask(token string) (TaskRef, bool) {
 }
 
 type taskStepState struct {
-	mu                   sync.Mutex
-	active               atomic.Bool
-	ref                  TaskRef
-	token                string
-	alias                string
-	byToken              bool
-	notices              []string
+	mu      sync.Mutex
+	active  atomic.Bool
+	ref     TaskRef
+	token   string
+	alias   string
+	byToken bool
+	notices []string
+	// statusSeen is, per task, the newest status write (Events.statusSeq)
+	// already shown on a step, so a status line or late notice is shown
+	// once (statusNotices).
+	statusSeen           map[string]uint64
 	startedAt            time.Time
 	prevReportedSteps    int
 	lastReportedSteps    int
@@ -1213,7 +1217,12 @@ type TurnResult struct {
 // applies (a2a/gateway/gateway.go's command switch, which the console page's
 // turnFate mirrors too): settled turns are answered with a notice and open no
 // task; any other turn opens or steers one under one of texts, the text as
-// sent or, for a delegate turn, its stripped rest.
+// sent or, for a delegate turn, its stripped rest. A bare "/new" (or
+// "/reset") is read as a task, conservatively: on the session route the
+// gateway answers it with a notice and opens none, but off it the platform
+// front door takes it as a turn, and the route isn't known here. Waiting for
+// a task that never opens ends in the "no task yet" note; the other mistake
+// would drop a task the platform did open.
 func turnFate(text string) (settled bool, texts []string) {
 	t := strings.TrimSpace(text)
 	// A bare /feedback and /feedback summary are answered in place, as
@@ -2035,6 +2044,66 @@ func (b *NATSBus) WaitForTurn(ctx context.Context, w *turnWatch, root TaskRef, w
 // WaitForTurnStep advances a streaming turn by one or more live steps (or waits
 // up to a short step window for the next step or task completion) and returns a
 // TurnStepOutcome suitable for FormatTurnCustomToolEnvelope.
+// statusNoticesLocked is what the gateway has written about the turn's
+// tasks (its root and the tasks it follows) since the last step showed it
+// (#9081): a task's status line, as an edit last rewrote it, when it opens
+// as the gateway's waiting and warning lines do (waitingLine), in the
+// gateway's own words, and each plain notice that names the task. Only a
+// top-level profile task's line names its task on the wire, so that is the
+// one line learned (Events.noteNoticeLocked); a delegated child's line
+// reaches the console as a plain frame and isn't tied to the child. The gateway shows those as edits of the line, and posts
+// some well after the turn was sent, so the send-time notices never carry
+// them. A line that says working or done repeats what the steps report and
+// is left out. Each is shown once; the caller holds st.mu.
+func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string {
+	if b.events == nil {
+		return nil
+	}
+	tasks := append([]TaskRef{root}, st.syncFollowedTasksLocked()...)
+	if st.statusSeen == nil {
+		st.statusSeen = map[string]uint64{}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, ref := range tasks {
+		if ref.TaskID == "" || seen[ref.TaskID] {
+			continue
+		}
+		seen[ref.TaskID] = true
+		line, lineSeq, notices := b.events.taskStatus(st.token, ref.TaskID)
+		if st.token == "" {
+			// A step state made for a task by id alone (a streamed get
+			// with no turn behind it) knows no conversation: read the
+			// task's own.
+			line, lineSeq, notices = b.events.taskStatusAnywhere(ref.TaskID)
+		}
+		shown := st.statusSeen[ref.TaskID]
+		newest := shown
+		if line != "" && lineSeq > shown && waitingLine(line) {
+			out = append(out, line)
+		}
+		newest = max(newest, lineSeq)
+		for _, n := range notices {
+			if n.seq > shown {
+				out = append(out, n.text)
+			}
+			newest = max(newest, n.seq)
+		}
+		st.statusSeen[ref.TaskID] = newest
+	}
+	return out
+}
+
+// waitingLine reports whether a status line is one the steps don't already
+// say: the gateway's queue notices open with "⏳" (queued, the dispatcher's
+// hold, waiting) and the grace closes such a line with "⚠️", as the
+// gateway's other warnings on a line open (spec-chatops-gateway.md, the
+// at-limit notice and the grace rule). Working and done lines open with
+// other marks.
+func waitingLine(text string) bool {
+	return strings.HasPrefix(text, "⏳") || strings.HasPrefix(text, "⚠️")
+}
+
 func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *turnWatch, root TaskRef, wait time.Duration) (TurnStepOutcome, error) {
 	if convs == nil {
 		convs = NewConversations()
@@ -2205,6 +2274,9 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 	if prevSteps == 0 && len(st.notices) > 0 {
 		notices = slices.Clone(st.notices)
 	}
+	// What the gateway wrote about the turn's tasks since: a status line
+	// that says the task is waiting, and notices that name it (#9081).
+	notices = append(notices, b.statusNoticesLocked(st, root)...)
 
 	st.prevReportedSteps = prevSteps
 	st.lastReportedSteps = nextSteps

@@ -731,6 +731,11 @@ def authorization_headers() -> dict[str, str]:
 # (credential_proxy.TASK_CREDENTIAL_HEADER).
 TASK_TOKEN_FILE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
+# The header a `/v1/vcs/*` request names its job in, for the broker's
+# forge-call budget (forge_budget.JOB_HEADER): a job that walks the repository
+# list names itself and gives way when the forge's quota runs short. A request
+# that names none is treated as work someone is waiting on. It grants nothing.
+FORGE_JOB_HEADER = "X-Kube-Agents-Forge-Job"
 # The broker's own ceiling on the value (task_credential.MAX_TOKEN_BYTES).
 MAX_TASK_CREDENTIAL_BYTES = 8192
 _TASK_CREDENTIAL_SHAPE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
@@ -779,6 +784,12 @@ SCHEDULE_ROUTE = "/v1/mcp/schedule"
 # the version-control read verbs alone, the only routes the broker admits it
 # on (credential_proxy.REPO_READ_VCS_VERBS, held equal by a test).
 VCS_ROUTE = "/v1/vcs/"
+# A report credential is sent on those read verbs too: the broker admits it
+# there only for a schedule its table lists (credential_proxy.
+# REPORT_VCS_READ_SCHEDULES, I-145), and the client can't see that table, so
+# it sends the credential and the broker decides. For a schedule it doesn't
+# list, the request is refused as it was when sent with no task credential.
+REPORT_TIER = "unattended"
 REPO_READ_VCS_VERBS = frozenset({
     "identity",
     "clone",
@@ -834,6 +845,12 @@ def _repo_read_path(path: str) -> bool:
     return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in REPO_READ_VCS_VERBS
 
 
+def _is_report_credential(nats: dict) -> bool:
+    # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
+    # repository read (a claims-only credential carries no trigger).
+    return isinstance(nats.get("trigger"), dict) and nats.get("tier") == REPORT_TIER and nats.get("repo_read") is not True
+
+
 def _audit_reports_path(path: str) -> bool:
     path = urllib.parse.urlsplit(path).path
     return path == AUDIT_REPORTS_ROUTE or path.startswith(AUDIT_REPORTS_ROUTE + "/")
@@ -847,9 +864,11 @@ def _schedule_path(path: str) -> bool:
 def task_credential_headers(path: str) -> dict[str, str]:
     """The task credential header for a broker request to `path`, or nothing.
 
-    A report credential is sent only on the audit-report routes, the only
-    ones the broker admits it on: on any other call the task goes without
-    it and keeps the local-only commands a task with no credential gets.
+    A report credential is sent only on the audit-report routes and the
+    version-control read verbs, the only ones the broker may admit it on
+    (the read verbs only for a schedule its table lists): on any other call
+    the task goes without it and keeps the local-only commands a task with
+    no credential gets.
     A repository-read credential (``repo_read`` true) is sent only on the
     version-control read verbs, for the same reason. A claims-only
     credential is sent on the audit-report routes too, and on the schedule
@@ -883,7 +902,7 @@ def task_credential_headers(path: str) -> dict[str, str]:
         elif _is_claims_only(nats):
             allowed = _audit_reports_path(path) or _schedule_path(path)
         else:
-            allowed = _audit_reports_path(path)
+            allowed = _audit_reports_path(path) or (_is_report_credential(nats) and _repo_read_path(path))
         if not allowed:
             return {}
     return {TASK_CREDENTIAL_HEADER: token}
@@ -2921,8 +2940,12 @@ def vcs_call(
     sleep_fn=time.sleep,
     clock=time.monotonic,
     rng=random,
+    job: str = "",
 ) -> dict:
     """One `POST /v1/vcs/<verb>`, sent again after an admission refusal.
+
+    `job` names the caller's job to the broker's forge-call budget
+    (`FORGE_JOB_HEADER`); empty sends no name.
 
     Every `/v1/vcs/*` call stands alone and holds nothing across a session.
     Public, because the version-control skill is the caller and it lives
@@ -2944,7 +2967,7 @@ def vcs_call(
     attempts_made = 0
     while True:
         try:
-            return _vcs_call_once(endpoint, verb, payload)
+            return _vcs_call_once(endpoint, verb, payload, job)
         except WorkspaceRequestError as exc:
             if not vcs_refusal_retryable(exc.status, exc.headers, exc.json_body):
                 raise
@@ -2960,10 +2983,12 @@ def vcs_call(
             sleep_fn(delay)
 
 
-def _vcs_call_once(endpoint: str, verb: str, payload: dict) -> dict:
+def _vcs_call_once(endpoint: str, verb: str, payload: dict, job: str = "") -> dict:
     """One attempt of `vcs_call`."""
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     headers = {"Content-Type": "application/json"}
+    if job:
+        headers[FORGE_JOB_HEADER] = job
     # Same credential and same opener as `execute`: these routes spend the
     # broker's forge credential, so a cross-Pod call without the header earns a
     # 401, and the stock opener would put a total socket timeout on a clone

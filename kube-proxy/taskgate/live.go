@@ -32,9 +32,10 @@ const (
 	IdentitiesFileEnv = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE" // #nosec G101 -- an environment variable name
 
 	// IdentitiesSHA256Env, when set beside IdentitiesFileEnv, is the hex SHA-256 the file
-	// must have to be loaded. The operator renders it from the map it wrote, so a file
-	// edited in place of the operator's fails the check and the gate keeps the map it runs
-	// with, as for any bad file, until the operator writes its own back.
+	// must have to be loaded. The operator renders it, from the map it wrote, only on a
+	// proxy in rollout fallback (one it can't confirm from its replicas' gauges). There a
+	// file edited in place of the operator's fails the check and the gate keeps the map it
+	// runs with, as for any bad file, until the operator writes its own back.
 	IdentitiesSHA256Env = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256" // #nosec G101 -- an environment variable name
 
 	// DefaultIdentitiesCheckInterval is how often the file is checked for a change.

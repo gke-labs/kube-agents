@@ -2929,8 +2929,11 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             self._board(cards=[("t-label", "a2a-elsewhere", self.FIX_URL)], subs=[("t-label", "C1", "1700.1")])
             self.assertEqual(self._inject("threadfix-api-6cfdb6b98b-bbbbb")["status"], "injected")
 
-    def _apply_in_thread(self, session, thread_id):
-        """Route `session` to Slack thread C1/`thread_id`, store its report and an `apply` there; returns the apply's time."""
+    def _apply_in_thread(self, session, thread_id, card=None):
+        """Route `session` to Slack thread C1/`thread_id`, store its report and an `apply` there; returns the apply's time.
+
+        `card` is the (card_chat_id, card_thread_id) the A2A gateway's bridge sends with it, if any.
+        """
         import sqlite3
         with sqlite3.connect(temp_db_path) as conn, conn:
             conn.execute(
@@ -2940,10 +2943,10 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             conn.execute(
                 "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES ('C1', ?, 'report')", (thread_id,)
             )
-        self.assertEqual(
-            self.client.post("/v1/incidents/apply", json={"chat_id": "C1", "thread_id": thread_id}).json(),
-            {"status": "recorded"},
-        )
+        body = {"chat_id": "C1", "thread_id": thread_id}
+        if card:
+            body.update(card_chat_id=card[0], card_thread_id=card[1])
+        self.assertEqual(self.client.post("/v1/incidents/apply", json=body).json(), {"status": "recorded"})
         with sqlite3.connect(temp_db_path) as conn:
             return conn.execute(
                 "SELECT MAX(applied_at) FROM incident_applies WHERE chat_id = 'C1' AND thread_id = ?", (thread_id,)
@@ -2965,6 +2968,48 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             reply = self._inject("applyfix-api-6cfdb6b98b-bbbbb")
         self.assertEqual(reply, {"status": "folded", "duplicate_of": str(anchor_id), "pull_request": self.FIX_URL})
         remind.assert_called_once_with(session, "applyfix-api", "BackOff", self.FIX_URL)
+
+    def test_the_card_an_apply_through_the_a2a_gateway_files_holds(self):
+        # #4381: a card filed in an A2A turn is subscribed to that turn's
+        # session and conversation key, not to the incident's thread, so the
+        # hold finds it by the address the bridge recorded with the apply.
+        assignee = session_kv_server.INCIDENT_PR_ASSIGNEE
+        card = ("a2a-ctx-apply", "slack:C1/1700.5")
+        with patch.object(session_kv_server, "INCIDENT_WORKLOAD_DEDUP_SECONDS", self.WINDOW), \
+                patch.object(session_kv_server, "_proposal_state", return_value="open"), \
+                patch.object(session_kv_server, "_remind_fix_pull_request") as remind:
+            anchor_id, session = self._first_incident("a2aapply-api-6cfdb6b98b-aaaaa")
+            applied_at = self._apply_in_thread(session, "1700.5", card=card)
+            self._board(
+                cards=[("t-a2a", card[0], self.FIX_URL, assignee, applied_at + 60)],
+                subs=[("t-a2a", *card)],
+            )
+            reply = self._inject("a2aapply-api-6cfdb6b98b-bbbbb")
+        self.assertEqual(reply, {"status": "folded", "duplicate_of": str(anchor_id), "pull_request": self.FIX_URL})
+        remind.assert_called_once_with(session, "a2aapply-api", "BackOff", self.FIX_URL)
+
+    def test_an_a2a_card_does_not_hold_for_an_apply_recorded_without_its_address(self):
+        # The control, and the bug as it stood: the apply alone, at the
+        # incident's thread, cannot reach a card subscribed elsewhere.
+        assignee = session_kv_server.INCIDENT_PR_ASSIGNEE
+        with patch.object(session_kv_server, "INCIDENT_WORKLOAD_DEDUP_SECONDS", self.WINDOW), \
+                patch.object(session_kv_server, "_proposal_state", return_value="open"):
+            _anchor, session = self._first_incident("a2anocard-api-6cfdb6b98b-aaaaa")
+            applied_at = self._apply_in_thread(session, "1700.6")
+            self._board(
+                cards=[("t-a2a", "a2a-ctx-apply", self.FIX_URL, assignee, applied_at + 60)],
+                subs=[("t-a2a", "a2a-ctx-apply", "slack:C1/1700.6")],
+            )
+            self.assertEqual(self._inject("a2anocard-api-6cfdb6b98b-bbbbb")["status"], "injected")
+
+    def test_an_apply_names_its_card_address_whole_or_not_at_all(self):
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES ('C1', '1700.7', 'report')")
+        for half in ({"card_chat_id": "a2a-x"}, {"card_thread_id": "slack:C1/1700.7"}):
+            with self.subTest(half=half):
+                response = self.client.post("/v1/incidents/apply", json={"chat_id": "C1", "thread_id": "1700.7", **half})
+                self.assertEqual(response.status_code, 400)
 
     def test_only_the_first_fix_card_after_an_apply_counts(self):
         # A later card in the thread is something else asked there.
@@ -16138,6 +16183,33 @@ def closing_state(path):
 
     conn = sqlite3.connect(path, isolation_level=None)
     return closing(conn)
+
+
+class TestIncidentAppliesMigration(unittest.TestCase):
+    """#4381: incident_applies gains the fix card's subscription in place."""
+
+    def test_a_table_from_before_the_card_columns_gains_them_and_its_rows_still_match_the_thread(self):
+        import sqlite3
+        path = os.path.join(tempfile.mkdtemp(), "old.db")
+        with sqlite3.connect(path) as conn:
+            conn.execute(
+                "CREATE TABLE incident_applies (chat_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
+                "applied_at REAL NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            )
+            conn.execute("INSERT INTO incident_applies (chat_id, thread_id, applied_at) VALUES ('C1', '1700.9', 1000.0)")
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", path):
+            session_kv_server.init_db()
+            session_kv_server.init_db()  # and again, as a restart does
+            with sqlite3.connect(path) as conn:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(incident_applies)")}
+                conn.execute(
+                    "INSERT OR REPLACE INTO session_metadata (session_id, metadata) VALUES ('sess-old', ?)",
+                    (json.dumps({"platform": "slack", "chat_id": "C1", "thread_id": "1700.9"}),),
+                )
+            self.assertLessEqual(set(session_kv_server.INCIDENT_APPLY_CARD_COLUMNS), columns)
+            self.assertEqual(
+                session_kv_server._incident_apply_times("sess-old"), ("C1", "1700.9", [(1000.0, None, None)])
+            )
 
 
 class TestKeptRefusals(unittest.TestCase):
