@@ -54,6 +54,7 @@ import (
 	"time"
 	"unicode"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -7339,15 +7340,16 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 	// reconciler that submits them (AgentSchedulesEnabled), so the grant
 	// never outlives its caller. A Role, so no other namespace's schedules.
 	//
-	// Update and delete for the schedule tool's writer (cron epic #4685,
-	// piece 4; a2a/gateway/schedule_writer.go), which acts as this account
-	// on a person's own schedules: pause and resume (spec.suspend), run (the
-	// run-now annotation), and delete. Never create, and never the status.
-	// The creator admission policy (kube-agents-agentschedule-creator) still
-	// refuses this account a run-now on a schedule that names a creator, as
-	// it refuses everyone but the operator and an admin, so run is refused at
-	// admission until the policy gains an exemption for the writer. Rendered while the gateway mints run
-	// claims and the broker can relay a call (scheduleWriterRendered).
+	// Create, update and delete for the schedule tool's writer (cron epic
+	// #4685, piece 4; a2a/gateway/schedule_writer.go and schedule_confirm.go),
+	// which acts as this account on a person's own schedules: a create or an
+	// update the person confirmed, pause and resume (spec.suspend), and
+	// delete. Never the status. The creator admission policy
+	// (kube-agents-agentschedule-creator) lets this account, while the
+	// namespace's ScheduleRunners lists it, stamp a creator on create and
+	// change a creator's schedule's spec only with the creator unchanged
+	// (#9233). Rendered while the gateway mints run claims and the broker
+	// can relay a call (scheduleWriterRendered).
 	if AgentSchedulesEnabled() {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups: []string{agentv1alpha1.GroupVersion.Group},
@@ -7358,7 +7360,7 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			role.Rules = append(role.Rules, rbacv1.PolicyRule{
 				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
 				Resources: []string{"agentschedules"},
-				Verbs:     []string{"update", "delete"},
+				Verbs:     []string{"create", "update", "delete"},
 			})
 		}
 	}
@@ -9482,6 +9484,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// negative that gatewayHeld's requeue clears.
 	dep := buildA2AGatewayDeployment(agent)
 	withA2AGatewayTaskSigningKeys(agent, dep, taskSigningKey.Public)
+	withA2AGatewayCreatorPolicyUID(agent, dep, r.agentScheduleCreatorPolicyUID(ctx, agent))
 	if err := ctrl.SetControllerReference(agent, dep, r.Scheme); err != nil {
 		return state, err
 	}
@@ -10731,6 +10734,46 @@ func scheduleWriterRendered(agent *agentv1alpha1.PlatformAgent) bool {
 // half only, as the callout and the broker get it. Off, or with no key, the
 // gateway gets nothing, renders the Deployment it had, and verifies session
 // turn credentials alone.
+// a2aGatewayCreatorPolicyUIDEnvVar is the gateway's copy of the AgentSchedule
+// creator admission policy's uid (a2a/gateway/config.go, EnvCreatorPolicyUID).
+const a2aGatewayCreatorPolicyUIDEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY_UID"
+
+// agentScheduleCreatorPolicyUID is the live creator admission policy's uid,
+// for the schedule tool's writer to stamp as a creator's provenance, or ""
+// when the writer isn't rendered, the chart didn't render the policy, or the
+// policy can't be read. The gateway then refuses create and update, as it
+// does with no confirm: a stamp under no live uid would read NeedsAdoption.
+// The operator reads the policy by name already (creatorPolicyInPlace), so
+// the gateway is handed the uid rather than a grant on the cluster-scoped
+// policy. A reinstall that recreates the policy changes the uid, and with it
+// the gateway's template, so the gateway rolls onto the new one.
+func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(ctx context.Context, agent *agentv1alpha1.PlatformAgent) string {
+	if !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) || !agentScheduleCreatorPolicySignalled() {
+		return ""
+	}
+	var policy admissionregistrationv1.ValidatingAdmissionPolicy
+	if err := r.a2aReader().Get(ctx, types.NamespacedName{Name: agentScheduleCreatorPolicyName}, &policy); err != nil {
+		logf.FromContext(ctx).V(1).Info("the schedule writer gets no creator policy uid", "policy", agentScheduleCreatorPolicyName, "err", err)
+		return ""
+	}
+	return string(policy.UID)
+}
+
+// withA2AGatewayCreatorPolicyUID renders uid on the gateway, while the
+// schedule writer is rendered and the uid is known.
+func withA2AGatewayCreatorPolicyUID(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment, uid string) {
+	if uid == "" || !scheduleWriterRendered(agent) {
+		return
+	}
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		if c.Name != a2aGatewayContainerName {
+			continue
+		}
+		c.Env = append(c.Env, corev1.EnvVar{Name: a2aGatewayCreatorPolicyUIDEnvVar, Value: uid})
+	}
+}
+
 func withA2AGatewayTaskSigningKeys(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment, public string) {
 	if public == "" || !scheduleWriterRendered(agent) {
 		return

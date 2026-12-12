@@ -249,6 +249,20 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "another-policy-uid"
 	}), setRefusal, "the gateway moving a schedule's provenance by an update")
 
+	// The schedule tool's confirmed create and update, in the exact shape the
+	// gateway's commit writes (a2a/gateway/schedule_confirm.go): no origin
+	// label, the three creator keys from the record, the content fields; then
+	// an update of the content with every creator key kept.
+	hookShape := schedule(ns, "hook-created", stamped())
+	hookShape.Labels = nil
+	hookShape.Spec.Delivery = agentv1alpha1.AgentScheduleDelivery{Mode: "chat"}
+	hookShape.Spec.Parameters = map[string]string{"cluster": "prod"}
+	allowed(gateway.Create(ctx, hookShape), "the gateway's confirmed create, as the commit writes it")
+	allowed(update(gateway, ns, "hook-created", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "A confirmed new prompt."
+		s.Spec.Delivery.Mode = "local"
+	}), "the gateway's confirmed update, with the creator kept")
+
 	// The gateway can't adopt: adding a creator to a creatorless schedule on
 	// UPDATE is refused.
 	allowed(writer.Create(ctx, schedule(ns, "plain", nil)), "a writer's schedule with no creator")
