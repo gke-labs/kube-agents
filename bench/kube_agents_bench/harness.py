@@ -383,6 +383,14 @@ _INJECT_DEFAULT_LOCAL_PORT = 28099
 # door asks (#2478), well away from the door's own 8098 and from the inject
 # tunnel's.
 _A2A_DOOR_DEFAULT_LOCAL_PORT = 28098
+# Each token door's tunnel port: the variable naming it, its default, and the
+# variable that names a listener the caller opened on purpose. A listener
+# this process did not spawn on one of these ports is refused, because the
+# door's bearer token would go to whatever install it reaches.
+_TOKEN_DOOR_PORTS = (
+    ("AGENT_INJECT_LOCAL_PORT", _INJECT_DEFAULT_LOCAL_PORT, "AGENT_INJECT_URL"),
+    ("AGENT_A2A_DOOR_LOCAL_PORT", _A2A_DOOR_DEFAULT_LOCAL_PORT, "AGENT_A2A_DOOR_URL"),
+)
 #: The longest a door ask waits between reads of its task.
 _A2A_DOOR_ASK_POLL_CEILING = 5.0
 # The trajectory entries a card-wait run or a door ask records for the door:
@@ -888,6 +896,34 @@ def _port_open(port: int, host: str = "127.0.0.1") -> bool:
         return False
 
 
+class _ForeignListener(RuntimeError):
+    """A token door's local port is held by a listener this process did not spawn."""
+
+
+def _refuse_foreign_listener(local_port: int) -> None:
+    """Raise :class:`_ForeignListener` when ``local_port`` is a token door's
+    port and this process owns no live forward on it.
+
+    Another session's ``kubectl port-forward`` on the same port reaches its
+    own install, and riding it would hand this run's door token to that
+    install's door.
+    """
+    with _PF_LOCK:
+        proc = _PF_PROCESSES.get(local_port)
+    if proc is not None and proc.poll() is None:
+        return
+    for port_env, default, url_env in _TOKEN_DOOR_PORTS:
+        try:
+            port = int(os.environ.get(port_env) or default)
+        except ValueError:
+            continue
+        if port == local_port:
+            raise _ForeignListener(
+                f"port {local_port} already has a listener this run did not open (another session's "
+                f"port-forward?); set {port_env} to a free port, or {url_env} to use that listener on purpose"
+            )
+
+
 @atexit.register
 def _cleanup_port_forwards() -> None:
     """Terminate every port-forward this process spawned."""
@@ -1141,16 +1177,20 @@ def _ensure_port_forward(
     """Start a background ``kubectl port-forward`` if the port is closed.
 
     An already-open port is a no-op: the harness never assumes it owns the
-    transport. Serialised per port, so different ports establish in parallel.
+    transport. A token door's port is the exception (:func:`_refuse_foreign_listener`).
+    Serialised per port, so different ports establish in parallel.
     ``service`` and ``remote_port`` default to the agent's HTTP endpoint; the
     inject transport forwards the gateway's inject Service instead.
 
     Raises:
+        _ForeignListener: A token door's port is held by a listener this
+            process did not spawn.
         RuntimeError: The forward could not be spawned, exited, or did not open
             the port in time.
     """
     with _port_establishment_lock(local_port):
         if _port_open(local_port):
+            _refuse_foreign_listener(local_port)
             return
 
         with _PF_LOCK:
@@ -3934,6 +3974,8 @@ def _transport_retrying(
             _wait_retry_after(exc)
             try:
                 respawn(reset=True, after_standby=exc.retry_after is not None)
+            except _ForeignListener as pf_exc:
+                raise inject.InjectUnavailable(str(pf_exc), retryable=False) from pf_exc
             except RuntimeError as pf_exc:
                 _log.warning("inject: port-forward respawn failed before retry: %s", pf_exc)
 
@@ -4687,6 +4729,8 @@ def _a2a_door_client(
                 if not exc.retryable:
                     raise _TransportError(f"A2A door {what}: {exc}") from None
                 last = exc
+            except _ForeignListener as exc:
+                raise _TransportError(f"A2A door {what}: {exc}") from None
             except RuntimeError as exc:  # a tunnel that won't come up
                 last = exc
             _log.warning("A2A door %s failed (%d/%d): %s", what, attempt, _MAX_TRANSPORT_FAILURES, last)
@@ -6844,6 +6888,8 @@ class KubeAgentsHarness(AgentHarness):
                     _wait_retry_after(exc)
                     try:
                         _tunnel(reset=True, after_standby=exc.retry_after is not None)
+                    except _ForeignListener as pf_exc:
+                        raise _TransportError(f"the stop could not reach the gateway: {pf_exc}") from pf_exc
                     except RuntimeError as pf_exc:
                         _log.warning("inject: port-forward respawn failed before retry: %s", pf_exc)
             if started:
@@ -7715,6 +7761,11 @@ class KubeAgentsHarness(AgentHarness):
                     if exc.retryable:
                         try:
                             reset()
+                        except _ForeignListener as pf_exc:
+                            if outstanding:
+                                _archive_stalled_cards(list(outstanding), _EXEC_TIMEOUT, floor=self._pod_floor)
+                            _purge_with_fan_out(awaited, _EXEC_TIMEOUT, self._pod_floor)
+                            raise _DelegationTransportExhausted(str(pf_exc)) from pf_exc
                         except RuntimeError as pf_exc:
                             # Counted, not raised: a forward that will not
                             # come back is the same outage, and the ceiling
