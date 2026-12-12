@@ -580,7 +580,7 @@ class SubnetCapacityTest(unittest.TestCase):
         self.assertEqual(
             finding["evidence"]["command"],
             "gcloud container clusters list --project=p1 "
-            "'--format=json(name,id,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig,nodePoolAutoConfig)'",
+            "'--format=json(name,id,location,network,subnetwork,networkConfig,privateClusterConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig,nodePoolAutoConfig)'",
         )
         # 1 - 0.9 is 0.0999... in floating point; it reads as the 10% the excerpt implies.
         self.assertEqual(finding["title"], "Pod range pods-a of subnet gke in us-central1 has 10% available")
@@ -1974,11 +1974,17 @@ PROJECT_SLUGS = [
     "firewall-health-check-shadowed",
     "firewall-orphaned-cluster-rule",
     "firewall-orphaned-service-rule",
+    "firewall-default-deny-missing-gke-rules",
 ]
-# Every project check but the add-on check, which the clusters read alone
-# feeds.
-NOT_DNS_CACHE_SLUGS = [slug for slug in PROJECT_SLUGS if slug != "missing-nodelocal-dnscache"]
-# Every project check but the two the clusters read feeds.
+# Every project check but the two cluster checks (`missing-nodelocal-dnscache`
+# and `firewall-default-deny-missing-gke-rules`), which are not applicable when
+# the Kubernetes Engine API is off.
+NOT_DNS_CACHE_SLUGS = [
+    slug
+    for slug in PROJECT_SLUGS
+    if slug not in ("missing-nodelocal-dnscache", "firewall-default-deny-missing-gke-rules")
+]
+# Every project check but the three the clusters read feeds.
 NOT_CLUSTER_SLUGS = [slug for slug in NOT_DNS_CACHE_SLUGS if slug != "firewall-orphaned-cluster-rule"]
 
 
@@ -2529,21 +2535,27 @@ class ProjectTargetTest(unittest.TestCase):
             [c["check"] for c in entry["commands"]],
             ["psc-routing-deadlock", "mtu-packet-fragmentation", "cloud-armor-false-positive",
              "firewall-world-open-ingress", "missing-nodelocal-dnscache", "firewall-health-check-shadowed",
-             "firewall-orphaned-cluster-rule", "firewall-orphaned-service-rule"],
+             "firewall-orphaned-cluster-rule", "firewall-orphaned-service-rule",
+             "firewall-default-deny-missing-gke-rules"],
         )
         self.assertEqual(
             sorted(c["check"] for c in entry["candidates"]),
             ["firewall-world-open-ingress", "psc-routing-deadlock"],
         )
 
-    def test_a_firewall_read_failure_lists_only_the_four_firewall_checks(self):
-        """The four firewall checks read `firewall-rules list`; a failed read
+    def test_a_firewall_read_failure_lists_only_the_five_firewall_checks(self):
+        """The five firewall checks read `firewall-rules list`; a failed read
         costs them and nothing else."""
         entry = self.collect(**{"firewall-rules list": (1, "PERMISSION_DENIED compute.firewalls.list")})
         self.assertEqual(
             unevaluated_slugs(entry),
-            ["firewall-world-open-ingress", "firewall-health-check-shadowed", "firewall-orphaned-cluster-rule",
-             "firewall-orphaned-service-rule"],
+            [
+                "firewall-world-open-ingress",
+                "firewall-health-check-shadowed",
+                "firewall-orphaned-cluster-rule",
+                "firewall-orphaned-service-rule",
+                "firewall-default-deny-missing-gke-rules",
+            ],
         )
         self.assertEqual(len(entry["commands"]), 5)
 
@@ -2647,15 +2659,26 @@ class NodeLocalDnsCacheTest(unittest.TestCase):
     def test_a_project_with_the_kubernetes_engine_api_off_owes_no_add_on_check(self):
         entry = self.collect(**{"clusters list": (1, self.GKE_API_OFF)})
         self.assertEqual(entry["outcome"], "collected")
-        self.assertEqual([d["check"] for d in entry["checks_not_applicable"]], ["missing-nodelocal-dnscache"])
+        self.assertEqual(
+            [d["check"] for d in entry["checks_not_applicable"]],
+            ["missing-nodelocal-dnscache", "firewall-default-deny-missing-gke-rules"],
+        )
         self.assertEqual([c["check"] for c in entry["commands"]], NOT_DNS_CACHE_SLUGS)
         self.assertEqual(unevaluated_slugs(entry), [])
 
-    def test_a_failed_clusters_read_costs_the_two_checks_it_feeds(self):
+    def test_a_failed_clusters_read_costs_the_three_checks_it_feeds(self):
         entry = self.collect(**{"clusters list": (1, "PERMISSION_DENIED container.clusters.list")})
-        self.assertEqual(unevaluated_slugs(entry), ["missing-nodelocal-dnscache", "firewall-orphaned-cluster-rule"])
+        self.assertEqual(
+            unevaluated_slugs(entry),
+            [
+                "missing-nodelocal-dnscache",
+                "firewall-orphaned-cluster-rule",
+                "firewall-default-deny-missing-gke-rules",
+            ],
+        )
         self.assertEqual([c["check"] for c in entry["commands"]], NOT_CLUSTER_SLUGS)
         self.assertIn("missing-nodelocal-dnscache could not be evaluated", entry["limitations"])
+        self.assertIn("firewall-default-deny-missing-gke-rules could not be evaluated", entry["limitations"])
 
     def test_a_partial_listing_and_a_cluster_with_no_add_ons_are_limitations(self):
         warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
@@ -2723,10 +2746,10 @@ class FirewallReadNarrowingTest(unittest.TestCase):
         commands = networking_audit.project_commands("p1")
         self.assertEqual(
             {
-                "routers": "--format=json(name,region,nats)",
+                "routers": "--format=json(name,region,network,nats)",
                 "networks": "--format=json(name,selfLink,mtu,peerings)",
                 "security_policies": "--format=json(name,rules)",
-                "backend_services": "--format=json(name,securityPolicy)",
+                "backend_services": "--format=json(name,network,securityPolicy)",
                 "forwarding_rules": "--format=json",
                 "firewall_rules": "--format=json",
                 "xpn_status": "--format=json(xpnProjectStatus)",
@@ -2874,7 +2897,11 @@ class ManifestComposesWithAuditReportTest(unittest.TestCase):
         off = [{"name": "seeded-c", "location": "us-central1-a", "addonsConfig": {}}]
         for answer, objects, not_applicable in (
             (off, ["Cluster/us-central1-a/seeded-c"], []),
-            ((1, NodeLocalDnsCacheTest.GKE_API_OFF), [], ["missing-nodelocal-dnscache"]),
+            (
+                (1, NodeLocalDnsCacheTest.GKE_API_OFF),
+                [],
+                ["missing-nodelocal-dnscache", "firewall-default-deny-missing-gke-rules"],
+            ),
         ):
             with self.subTest(not_applicable=not_applicable):
                 answers = project_answers(**{"clusters list": answer})
@@ -3779,7 +3806,6 @@ class HealthCheckShadowedCollectTest(unittest.TestCase):
             networking_audit.hc_shadow_limitation(["deny-web (shadowing allow-hc)"]),
             self.fleet_target().get("limitations", []),
         )
-
 
 
 class SharedVpcNetworkHostTest(unittest.TestCase):
@@ -5257,6 +5283,1121 @@ class OrphanedServiceRuleFleetTest(unittest.TestCase):
         # Deleting the rule is this check's fix, so the carry rule that
         # refuses a delete of a Service's rule does not judge it.
         self.assertNotIn(na.SERVICE_RULE_CHECK_SLUG, audit_report.SERVICE_OWNED_RULE_CHECKS)
+
+
+MASTER_CIDR = "172.16.0.0/28"
+
+
+def private_cluster(
+    name="priv-c",
+    location="us-central1-a",
+    network=NETWORK,
+    master_cidr=MASTER_CIDR,
+    private_nodes=True,
+    **extra,
+):
+    return {
+        "name": name,
+        "location": location,
+        "network": network,
+        "networkConfig": {"network": network},
+        "privateClusterConfig": {
+            "enablePrivateNodes": private_nodes,
+            "masterIpv4CidrBlock": master_cidr,
+        },
+        "addonsConfig": {"dnsCacheConfig": {"enabled": True}},
+        **extra,
+    }
+
+
+def default_deny_ingress(name="deny-all-ingress", priority=65534, network=NETWORK, **extra):
+    rule = {
+        "name": name,
+        "network": network,
+        "direction": "INGRESS",
+        "priority": priority,
+        "sourceRanges": ["0.0.0.0/0"],
+        "denied": [{"IPProtocol": "all"}],
+    }
+    rule.update(extra)
+    return rule
+
+
+def default_deny_egress(name="deny-all-egress", priority=65534, network=NETWORK, **extra):
+    rule = {
+        "name": name,
+        "network": network,
+        "direction": "EGRESS",
+        "priority": priority,
+        "destinationRanges": ["0.0.0.0/0"],
+        "denied": [{"IPProtocol": "all"}],
+    }
+    rule.update(extra)
+    return rule
+
+
+def control_plane_allow(
+    name="allow-master",
+    ports=("443", "8443", "9443", "10250"),
+    priority=1000,
+    network=NETWORK,
+    source=MASTER_CIDR,
+    **extra,
+):
+    rule = {
+        "name": name,
+        "network": network,
+        "direction": "INGRESS",
+        "priority": priority,
+        "sourceRanges": [source],
+        "allowed": [{"IPProtocol": "tcp", "ports": list(ports)}],
+    }
+    rule.update(extra)
+    return rule
+
+
+def vip_egress_allow(
+    name="allow-google-apis",
+    cidr="199.36.153.8/30",
+    ports=("443",),
+    priority=1000,
+    network=NETWORK,
+    **extra,
+):
+    rule = {
+        "name": name,
+        "network": network,
+        "direction": "EGRESS",
+        "priority": priority,
+        "destinationRanges": [cidr],
+        "allowed": [{"IPProtocol": "tcp", "ports": list(ports)}],
+    }
+    rule.update(extra)
+    return rule
+
+
+class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
+    """SOP 2.9: `firewall-default-deny-missing-gke-rules`."""
+
+    def test_open_vpc_without_deny_rules_is_clean(self):
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [], "p1"), [])
+
+    def test_flags_missing_control_plane_ingress_ports_under_default_deny(self):
+        hits = na.check_default_deny_gke_rules([private_cluster()], [default_deny_ingress()], "p1")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], "Cluster/us-central1-a/priv-c")
+        excerpt = hits[0]["excerpt"]
+        self.assertIn(f"control-plane ingress from masterIpv4CidrBlock {MASTER_CIDR}", excerpt)
+        self.assertIn("tcp:443, tcp:8443, tcp:9443, tcp:10250", excerpt)
+        self.assertIn("deny-all-ingress (priority 65534)", excerpt)
+        self.assertIn(na.FIREWALL_POLICY_BLIND_SPOT, excerpt)
+
+    def test_partial_control_plane_allow_reports_only_the_missing_webhook_ports(self):
+        """GKE's default master rule opens 443 and 10250; custom admission
+        webhooks on 8443 and 9443 still fail under a default-deny ingress rule."""
+        partial_allow = control_plane_allow(ports=("443", "10250"), priority=1000)
+        hits = na.check_default_deny_gke_rules([private_cluster()], [default_deny_ingress(), partial_allow], "p1")
+        self.assertEqual(len(hits), 1)
+        self.assertIn("on tcp:8443, tcp:9443 is blocked", hits[0]["excerpt"])
+        self.assertNotIn("tcp:10250", hits[0]["excerpt"])
+
+    def test_higher_priority_control_plane_allow_clears_ingress(self):
+        rules = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], rules, "p1"), [])
+
+        # Split across two higher-priority allow rules (kubelet + webhooks).
+        split_allows = [
+            control_plane_allow(name="allow-kubelet", ports=("443", "10250"), priority=1000),
+            control_plane_allow(name="allow-webhooks", ports=("8443", "9443"), priority=1000),
+        ]
+        self.assertEqual(
+            na.check_default_deny_gke_rules([private_cluster()], [default_deny_ingress(), *split_allows], "p1"),
+            [],
+        )
+
+    def test_equal_or_lower_priority_control_plane_allow_stays_flagged(self):
+        """In GCP a DENY wins a tie at equal priority."""
+        for allow_prio in (1000, 1100):
+            with self.subTest(allow_priority=allow_prio):
+                rules = [default_deny_ingress(priority=1000), control_plane_allow(priority=allow_prio)]
+                hits = na.check_default_deny_gke_rules([private_cluster()], rules, "p1")
+                self.assertEqual(len(hits), 1)
+
+    def test_health_check_ingress_is_omitted_without_an_active_load_balancer(self):
+        """Without a forwarding rule or backend service on the network, missing
+        health-check allows are not flagged."""
+        rules = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], rules, "p1"), [])
+        # A PSC service-attachment forwarding rule is not a load balancer.
+        psc_rule = {
+            "name": "psc-ep",
+            "target": "projects/p1/regions/us-central1/serviceAttachments/sa-1",
+            "pscConnectionStatus": "ACCEPTED",
+        }
+        self.assertEqual(
+            na.check_default_deny_gke_rules([private_cluster()], rules, "p1", forwarding_rules=[psc_rule]),
+            [],
+        )
+
+    def test_health_check_ingress_is_flagged_when_forwarding_rule_or_backend_service_exists(self):
+        rules = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        for label, kwargs in (
+            ("forwarding_rule", {"forwarding_rules": [passthrough()]}),
+            ("backend_service", {"backend_services": [{"name": "web-bs", "network": NETWORK}]}),
+        ):
+            with self.subTest(label):
+                hits = na.check_default_deny_gke_rules([private_cluster()], rules, "p1", **kwargs)
+                self.assertEqual(len(hits), 1)
+                self.assertIn("health-check ingress from 35.191.0.0/16, 130.211.0.0/22", hits[0]["excerpt"])
+
+        # Allowing only one of the two probe ranges leaves the other flagged.
+        one_range = hc_allow(sourceRanges=["35.191.0.0/16"], priority=1000)
+        hits = na.check_default_deny_gke_rules(
+            [private_cluster()], [*rules, one_range], "p1", forwarding_rules=[passthrough()]
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("health-check ingress from 130.211.0.0/22", hits[0]["excerpt"])
+        self.assertNotIn("35.191.0.0/16", hits[0]["excerpt"])
+
+        # Allowing both probe ranges above the deny clears the check.
+        both_ranges = hc_allow(priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()], [*rules, both_ranges], "p1", forwarding_rules=[passthrough()]
+            ),
+            [],
+        )
+
+    def test_narrow_management_or_gke_lb_ip_deny_does_not_trigger_health_check_or_node_deny(self):
+        """A deny of tcp:22 or tcp:10255, or a /32 GKE LB IP deny, is not a
+        default-deny blocking node health checks."""
+        deny_ssh = default_deny_ingress(name="deny-ssh", denied=[{"IPProtocol": "tcp", "ports": ["22"]}])
+        deny_exkubelet = default_deny_ingress(name="gke-exkubelet", denied=[{"IPProtocol": "tcp", "ports": ["10255"]}])
+        gke_lb_deny = default_deny_ingress(name="k8s-fw-deny", destinationRanges=["198.51.100.20/32"])
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [deny_ssh, deny_exkubelet, gke_lb_deny],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
+    def test_egress_default_deny_flags_private_cluster_without_cloud_nat_or_vip_allow(self):
+        hits = na.check_default_deny_gke_rules([private_cluster()], [default_deny_egress()], "p1")
+        self.assertEqual(len(hits), 1)
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("Google API VIP egress to 199.36.153.8/30 or 199.36.153.4/30 on tcp:443", excerpt)
+        self.assertIn("deny-all-egress (priority 65534)", excerpt)
+        self.assertIn("without a higher-priority allow or regional Cloud NAT in us-central1", excerpt)
+
+    def test_pga_or_restricted_vip_allow_above_egress_deny_clears_egress(self):
+        for vip in ("199.36.153.8/30", "199.36.153.4/30"):
+            with self.subTest(vip=vip):
+                rules = [default_deny_egress(priority=65534), vip_egress_allow(cidr=vip, priority=1000)]
+                self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], rules, "p1"), [])
+
+        # Tie or lower-priority VIP allow stays flagged.
+        for allow_prio in (1000, 1200):
+            with self.subTest(allow_priority=allow_prio):
+                rules = [default_deny_egress(priority=1000), vip_egress_allow(priority=allow_prio)]
+                self.assertEqual(len(na.check_default_deny_gke_rules([private_cluster()], rules, "p1")), 1)
+
+        # An egress deny targeting only one VIP /30 leaves the other VIP /30 open
+        # through GCP's implied egress allow and does not flag the cluster.
+        only_pga_deny = default_deny_egress(name="deny-pga-only", destinationRanges=["199.36.153.8/30"])
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [only_pga_deny], "p1"), [])
+        only_restricted_deny = default_deny_egress(
+            name="deny-restricted-only", destinationRanges=["199.36.153.4/30"]
+        )
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [only_restricted_deny], "p1"), [])
+        # Denying both VIP ranges separately without a higher-priority allow flags the cluster.
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([private_cluster()], [only_pga_deny, only_restricted_deny], "p1")),
+            1,
+        )
+
+    def test_regional_cloud_nat_or_public_nodes_exempts_vip_egress(self):
+        # Public-node cluster (`enablePrivateNodes: False`) is not flagged for VIP egress.
+        pub = private_cluster(private_nodes=False)
+        self.assertEqual(na.check_default_deny_gke_rules([pub], [default_deny_egress()], "p1"), [])
+
+        # Regional Cloud NAT in the cluster's region on the cluster's network clears VIP egress.
+        nat_router = {
+            "name": "nat-r",
+            "region": "projects/p1/regions/us-central1",
+            "network": NETWORK,
+            "nats": [{"name": "nat-gw"}],
+        }
+        self.assertEqual(
+            na.check_default_deny_gke_rules([private_cluster()], [default_deny_egress()], "p1", routers=[nat_router]),
+            [],
+        )
+
+        # Cloud NAT in a different region, on another network, or a BGP-only router does not clear VIP egress.
+        other_region = {**nat_router, "region": "projects/p1/regions/us-east1"}
+        other_net = {**nat_router, "network": OTHER_NETWORK}
+        bgp_only = {**nat_router, "nats": []}
+        for label, router in (("other_region", other_region), ("other_net", other_net), ("bgp_only", bgp_only)):
+            with self.subTest(label):
+                self.assertEqual(
+                    len(
+                        na.check_default_deny_gke_rules(
+                            [private_cluster()], [default_deny_egress()], "p1", routers=[router]
+                        )
+                    ),
+                    1,
+                )
+
+    def test_node_tags_and_service_accounts_scope_allows_and_denies(self):
+        # An allow targeting the cluster's GKE node tag prefix (`gke-<cluster>-...`) clears the deny.
+        gke_tag_allow = control_plane_allow(targetTags=["gke-priv-c-1234-node"], priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules([private_cluster()], [default_deny_ingress(), gke_tag_allow], "p1"),
+            [],
+        )
+
+        # An allow targeting another cluster's tag or a bastion tag does not clear the deny.
+        wrong_tag_allow = control_plane_allow(targetTags=["gke-other-cluster-node"], priority=1000)
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([private_cluster()], [default_deny_ingress(), wrong_tag_allow], "p1")),
+            1,
+        )
+
+        # A sibling cluster whose name starts with `<cluster>-` (`priv-c-staging`)
+        # does not match `priv-c`'s GKE auto-generated node tag prefix.
+        sibling_tag_allow = control_plane_allow(targetTags=["gke-priv-c-staging-1a2b3c4d-node"], priority=1000)
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([private_cluster()], [default_deny_ingress(), sibling_tag_allow], "p1")),
+            1,
+        )
+        sibling_tag_deny = default_deny_ingress(targetTags=["gke-priv-c-staging-1a2b3c4d-node"])
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [sibling_tag_deny], "p1"), [])
+
+        # A custom node pool tag or service account on the cluster matches an allow carrying it,
+        # and GKE's auto-generated `gke-<cluster>-<hash>-node` tag still matches a pool that also
+        # carries custom network tags.
+        custom_cluster = private_cluster(
+            nodePools=[{"name": "pool-1", "config": {"tags": ["custom-node"], "serviceAccount": "nodes@p1.iam.gserviceaccount.com"}}]
+        )
+        tag_allow = control_plane_allow(targetTags=["custom-node"], priority=1000)
+        sa_allow = control_plane_allow(targetServiceAccounts=["nodes@p1.iam.gserviceaccount.com"], priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules([custom_cluster], [default_deny_ingress(), tag_allow], "p1"), []
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules([custom_cluster], [default_deny_ingress(), sa_allow], "p1"), []
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules([custom_cluster], [default_deny_ingress(), gke_tag_allow], "p1"), []
+        )
+        gke_tag_deny = default_deny_ingress(targetTags=["gke-priv-c-1234-node"])
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([custom_cluster], [gke_tag_deny], "p1")), 1
+        )
+        # Generic `gke-node` fallback applies only when a pool has no explicit tags in the listing.
+        generic_tag_allow = control_plane_allow(targetTags=["gke-node"], priority=1000)
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([custom_cluster], [default_deny_ingress(), generic_tag_allow], "p1")),
+            1,
+        )
+
+        # A deny targeting only a non-cluster tag (`bastion`) does not block the cluster.
+        bastion_deny = default_deny_ingress(targetTags=["bastion"])
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [bastion_deny], "p1"), [])
+
+    def test_multi_pool_cluster_remains_flagged_when_allow_covers_only_one_pool(self):
+        """An allow targeting only pool-a's tag or service account leaves pool-b
+        blocked under a VPC-wide deny rule."""
+        multi_pool = private_cluster(
+            nodePools=[
+                {"name": "pool-a", "config": {"tags": ["pool-a-tag"], "serviceAccount": "sa-a@p1.iam.gserviceaccount.com"}},
+                {"name": "pool-b", "config": {"tags": ["pool-b-tag"], "serviceAccount": "sa-b@p1.iam.gserviceaccount.com"}},
+            ]
+        )
+        allow_a_only = control_plane_allow(targetTags=["pool-a-tag"], priority=1000)
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([multi_pool], [default_deny_ingress(), allow_a_only], "p1")),
+            1,
+        )
+        allow_b_also = control_plane_allow(name="allow-master-b", targetTags=["pool-b-tag"], priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules([multi_pool], [default_deny_ingress(), allow_a_only, allow_b_also], "p1"),
+            [],
+        )
+
+    def test_load_balancers_and_routers_without_network_do_not_bleed_onto_non_default_vpc(self):
+        """An external forwarding rule, backend service, or router without
+        `network` belongs to the `default` VPC, never to an isolated custom VPC
+        in the same project."""
+        isolated_cluster = private_cluster(
+            network=OTHER_NETWORK,
+            subnetwork="projects/p1/regions/us-central1/subnetworks/isolated-sub",
+        )
+        deny_in = default_deny_ingress(network=OTHER_NETWORK)
+        cp_allow = control_plane_allow(network=OTHER_NETWORK, priority=1000)
+        # External LB without `network` or `subnetwork`, internal LB on `default-sub`,
+        # and backend service without `network` do not trigger health-check ingress on `isolated`.
+        ext_lb = passthrough()
+        other_sub_lb = passthrough(
+            name="ilb-default",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/default-sub",
+        )
+        default_bs = {"name": "default-bs"}
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [isolated_cluster],
+                [deny_in, cp_allow],
+                "p1",
+                forwarding_rules=[ext_lb, other_sub_lb],
+                backend_services=[default_bs],
+            ),
+            [],
+        )
+        # An internal LB on the cluster's own `isolated-sub` subnet DOES trigger health-check ingress.
+        isolated_sub_lb = passthrough(
+            name="ilb-isolated",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/isolated-sub",
+        )
+        hits = na.check_default_deny_gke_rules(
+            [isolated_cluster],
+            [deny_in, cp_allow],
+            "p1",
+            forwarding_rules=[isolated_sub_lb],
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("ilb-isolated", hits[0]["excerpt"])
+
+        # A router without `network` does not satisfy Cloud NAT for `isolated`.
+        networkless_router = {
+            "name": "default-nat-r",
+            "region": "projects/p1/regions/us-central1",
+            "nats": [{"name": "nat-gw"}],
+        }
+        deny_out = default_deny_egress(network=OTHER_NETWORK)
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [isolated_cluster], [deny_out], "p1", routers=[networkless_router]
+                )
+            ),
+            1,
+        )
+
+    def test_cluster_network_inferred_from_subnetwork_when_network_omitted(self):
+        sub_only_cluster = {
+            "name": "sub-c",
+            "location": "us-central1-a",
+            "subnetwork": "projects/p1/regions/us-central1/subnetworks/isolated",
+            "privateClusterConfig": {"enablePrivateNodes": True, "masterIpv4CidrBlock": MASTER_CIDR},
+        }
+        self.assertEqual(
+            na._cluster_network_key(sub_only_cluster, "p1"),
+            "projects/p1/global/networks/isolated",
+        )
+
+    def test_health_check_port_coverage_rejects_udp_deny_ssh_allow_and_narrow_world_allow(self):
+        base_rules = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        # A UDP-only deny on the probe ranges does not block TCP health checks.
+        udp_probe_deny = {
+            "name": "deny-hc-udp",
+            "network": NETWORK,
+            "direction": "INGRESS",
+            "priority": 900,
+            "sourceRanges": list(HC_RANGES),
+            "denied": [{"IPProtocol": "udp"}],
+        }
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [control_plane_allow(priority=1000), udp_probe_deny],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+        # An allow from the probe ranges on tcp:22 only does not clear a TCP default-deny.
+        ssh_probe_allow = hc_allow(name="allow-hc-ssh", ports=("22",), priority=1000)
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [private_cluster()],
+                    [*base_rules, ssh_probe_allow],
+                    "p1",
+                    forwarding_rules=[passthrough()],
+                )
+            ),
+            1,
+        )
+        # A world-open allow on tcp:80 alone does not clear a blanket TCP deny that still blocks 10256 and NodePorts.
+        world_port_80 = world_open(name="allow-http", ports=("80",), priority=1000)
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [private_cluster()],
+                    [*base_rules, world_port_80],
+                    "p1",
+                    forwarding_rules=[passthrough()],
+                )
+            ),
+            1,
+        )
+        # A narrow higher-priority deny on tcp:8080 cleared by an allow on tcp:8080
+        # does not mask a lower-priority blanket default-deny.
+        deny_8080 = default_deny_ingress(
+            name="deny-8080",
+            priority=500,
+            denied=[{"IPProtocol": "tcp", "ports": ["8080"]}],
+        )
+        allow_8080 = world_open(name="allow-8080", ports=("8080",), priority=400)
+        hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [*base_rules, deny_8080, allow_8080],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("deny-all-ingress (priority 65534)", hits[0]["excerpt"])
+        self.assertNotIn("deny-8080", hits[0]["excerpt"])
+        # An explicit probe-range allow on one health-check port (tcp:80) does not clear
+        # an explicit probe-range deny on a different health-check port (tcp:10256) or a
+        # blanket default-deny.
+        deny_10256 = {
+            "name": "deny-hc-10256",
+            "network": NETWORK,
+            "direction": "INGRESS",
+            "priority": 1000,
+            "sourceRanges": list(HC_RANGES),
+            "denied": [{"IPProtocol": "tcp", "ports": ["10256"]}],
+        }
+        allow_hc_80 = hc_allow(name="allow-hc-80", ports=("80",), priority=900)
+        hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [control_plane_allow(priority=1000), deny_10256, allow_hc_80],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("deny-hc-10256 (priority 1000)", hits[0]["excerpt"])
+        allow_hc_10256 = hc_allow(name="allow-hc-10256", ports=("10256",), priority=900)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [control_plane_allow(priority=1000), deny_10256, allow_hc_10256],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
+    def test_split_cidr_allows_and_partial_cidr_denies_across_all_three_arms(self):
+        """Split higher-priority allow rules whose CIDRs collapse to the
+        required range clear the deny, incomplete split allows remain flagged,
+        and a deny overlapping only part of a required range is caught."""
+        # 1. Control-plane ingress (`172.16.0.0/28` split into two `/29` blocks).
+        cp_half_1 = control_plane_allow(name="allow-cp-1", source="172.16.0.0/29", priority=1000)
+        cp_half_2 = control_plane_allow(name="allow-cp-2", source="172.16.0.8/29", priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [default_deny_ingress(priority=65534), cp_half_1, cp_half_2],
+                "p1",
+            ),
+            [],
+        )
+        # Only one `/29` allow leaves the other half of `172.16.0.0/28` blocked.
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [private_cluster()],
+                    [default_deny_ingress(priority=65534), cp_half_1],
+                    "p1",
+                )
+            ),
+            1,
+        )
+        # A partial deny on `172.16.0.0/29` overlaps `172.16.0.0/28` and is flagged.
+        partial_cp_deny = default_deny_ingress(
+            name="deny-cp-half",
+            priority=1000,
+            sourceRanges=["172.16.0.0/29"],
+        )
+        cp_hits = na.check_default_deny_gke_rules([private_cluster()], [partial_cp_deny], "p1")
+        self.assertEqual(len(cp_hits), 1)
+        self.assertIn("deny-cp-half (priority 1000)", cp_hits[0]["excerpt"])
+
+        # 2. Health-check ingress (`130.211.0.0/22` split into two `/23` blocks).
+        hc_35 = hc_allow(name="allow-hc-35", sourceRanges=["35.191.0.0/16"], priority=1000)
+        hc_130_1 = hc_allow(name="allow-hc-130-1", sourceRanges=["130.211.0.0/23"], priority=1000)
+        hc_130_2 = hc_allow(name="allow-hc-130-2", sourceRanges=["130.211.2.0/23"], priority=1000)
+        base_cp = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [*base_cp, hc_35, hc_130_1, hc_130_2],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+        # Missing the second `/23` of `130.211.0.0/22` keeps `130.211.0.0/22` flagged.
+        partial_hc_allow_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [*base_cp, hc_35, hc_130_1],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(partial_hc_allow_hits), 1)
+        self.assertIn("health-check ingress from 130.211.0.0/22", partial_hc_allow_hits[0]["excerpt"])
+        # A partial deny on `130.211.0.0/23` overlaps `130.211.0.0/22` and is flagged.
+        partial_hc_deny = default_deny_ingress(
+            name="deny-hc-half",
+            priority=1000,
+            sourceRanges=["130.211.0.0/23"],
+            denied=[{"IPProtocol": "tcp", "ports": ["80"]}],
+        )
+        hc_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [control_plane_allow(priority=1000), partial_hc_deny],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hc_hits), 1)
+        self.assertIn("deny-hc-half (priority 1000)", hc_hits[0]["excerpt"])
+
+        # 3. Google API VIP egress (`199.36.153.8/30` split across four `/32` rules).
+        pga_32_allows = [
+            vip_egress_allow(name=f"allow-pga-{octet}", cidr=f"199.36.153.{octet}/32", priority=1000)
+            for octet in (8, 9, 10, 11)
+        ]
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [default_deny_egress(priority=65534), *pga_32_allows],
+                "p1",
+            ),
+            [],
+        )
+        # Three of the four `/32` rules leave `199.36.153.11/32` blocked.
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [private_cluster()],
+                    [default_deny_egress(priority=65534), *pga_32_allows[:3]],
+                    "p1",
+                )
+            ),
+            1,
+        )
+        # Partial egress denies overlapping part of each VIP `/30` are caught.
+        partial_pga_deny = default_deny_egress(
+            name="deny-pga-half",
+            priority=1000,
+            destinationRanges=["199.36.153.8/31"],
+        )
+        partial_restricted_deny = default_deny_egress(
+            name="deny-restricted-half",
+            priority=1000,
+            destinationRanges=["199.36.153.4/31"],
+        )
+        vip_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [partial_pga_deny, partial_restricted_deny],
+            "p1",
+        )
+        self.assertEqual(len(vip_hits), 1)
+        self.assertIn("deny-pga-half (priority 1000)", vip_hits[0]["excerpt"])
+        self.assertIn("deny-restricted-half (priority 1000)", vip_hits[0]["excerpt"])
+
+        # 4. A higher-priority partial-CIDR deny cleared by an equally narrow
+        # allow above it does not cause a false positive when a lower-priority
+        # full-CIDR allow covers the blanket deny below, and does not mask the
+        # lower-priority blanket deny when the full-CIDR allow is absent.
+        cp_allow_narrow_400 = control_plane_allow(name="allow-cp-narrow", source="172.16.0.0/29", priority=400)
+        cp_deny_narrow_500 = default_deny_ingress(
+            name="deny-cp-narrow", priority=500, sourceRanges=["172.16.0.0/29"]
+        )
+        cp_allow_full_1000 = control_plane_allow(name="allow-cp-full", source="172.16.0.0/28", priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [cp_allow_narrow_400, cp_deny_narrow_500, cp_allow_full_1000, default_deny_ingress(priority=65534)],
+                "p1",
+            ),
+            [],
+        )
+        layered_cp_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [cp_allow_narrow_400, cp_deny_narrow_500, default_deny_ingress(priority=65534)],
+            "p1",
+        )
+        self.assertEqual(len(layered_cp_hits), 1)
+        self.assertIn("deny-all-ingress (priority 65534)", layered_cp_hits[0]["excerpt"])
+        self.assertNotIn("deny-cp-narrow", layered_cp_hits[0]["excerpt"])
+
+        # Same layered partial-deny behavior on health-check ingress and VIP egress.
+        hc_allow_narrow_400 = hc_allow(name="allow-hc-narrow", sourceRanges=["130.211.0.0/23"], priority=400)
+        hc_deny_narrow_500 = default_deny_ingress(
+            name="deny-hc-narrow",
+            priority=500,
+            sourceRanges=["130.211.0.0/23"],
+            denied=[{"IPProtocol": "tcp", "ports": ["80"]}],
+        )
+        hc_allow_full_1000 = hc_allow(name="allow-hc-full", priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [*base_cp, hc_allow_narrow_400, hc_deny_narrow_500, hc_allow_full_1000],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+        layered_hc_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [*base_cp, hc_allow_narrow_400, hc_deny_narrow_500, hc_35],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(layered_hc_hits), 1)
+        self.assertIn("deny-all-ingress (priority 65534)", layered_hc_hits[0]["excerpt"])
+        self.assertNotIn("deny-hc-narrow", layered_hc_hits[0]["excerpt"])
+
+        vip_allow_narrow_400 = vip_egress_allow(name="allow-pga-narrow", cidr="199.36.153.8/31", priority=400)
+        vip_deny_narrow_500 = default_deny_egress(
+            name="deny-pga-narrow", priority=500, destinationRanges=["199.36.153.8/31"]
+        )
+        vip_allow_full_1000 = vip_egress_allow(name="allow-pga-full", cidr="199.36.153.8/30", priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [vip_allow_narrow_400, vip_deny_narrow_500, vip_allow_full_1000, default_deny_egress(priority=65534)],
+                "p1",
+            ),
+            [],
+        )
+        layered_vip_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [vip_allow_narrow_400, vip_deny_narrow_500, default_deny_egress(priority=65534)],
+            "p1",
+        )
+        self.assertEqual(len(layered_vip_hits), 1)
+        self.assertIn("deny-all-egress (priority 65534)", layered_vip_hits[0]["excerpt"])
+        self.assertNotIn("deny-pga-narrow", layered_vip_hits[0]["excerpt"])
+
+    def test_health_check_split_allows_on_disjoint_ports_and_probe_family_denies(self):
+        """Split probe-range allows opening different ports across `/23` halves
+        of `130.211.0.0/22` stay flagged because no single health-check port is
+        open across the entire probe range, while a deny naming probe ranges on
+        `all` protocols is cleared by an allow opening every standard GKE
+        health-check and NodePort TCP port (`80,443,8080,10256,30000-32767`)."""
+        base_cp = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        hc_35 = hc_allow(name="allow-hc-35", sourceRanges=["35.191.0.0/16"], priority=1000)
+        # Half of 130.211.0.0/22 opened on tcp:80 and the other half on tcp:10256.
+        hc_130_port80 = hc_allow(
+            name="allow-hc-130-80", sourceRanges=["130.211.0.0/23"], ports=("80",), priority=1000
+        )
+        hc_130_port10256 = hc_allow(
+            name="allow-hc-130-10256", sourceRanges=["130.211.2.0/23"], ports=("10256",), priority=1000
+        )
+        disjoint_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [*base_cp, hc_35, hc_130_port80, hc_130_port10256],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(disjoint_hits), 1)
+        self.assertIn("health-check ingress from 130.211.0.0/22", disjoint_hits[0]["excerpt"])
+
+        # A deny naming the probe ranges on `all` protocols is cleared when
+        # higher-priority allows open all standard GKE health-check and NodePort
+        # TCP ports (`80`, `443`, `8080`, `10256`, `30000-32767`), without
+        # demanding non-health-check TCP ports 1-65535.
+        probe_deny_all = default_deny_ingress(
+            name="deny-probes-all",
+            priority=5000,
+            sourceRanges=list(HC_RANGES),
+            denied=[{"IPProtocol": "all"}],
+        )
+        probe_allow_hc_ports = hc_allow(
+            name="allow-probes-hc-ports",
+            ports=("80", "443", "8080", "10256", "30000-32767"),
+            priority=1000,
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [control_plane_allow(priority=1000), probe_deny_all, probe_allow_hc_ports],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
+        # Adding an unrelated `HEALTH_CHECK_NETWORKS` range (`209.85.152.0/22`)
+        # to a blanket `0.0.0.0/0` deny does not disable the single-port
+        # explicit health-check allow shortcut for `35.191.0.0/16` and
+        # `130.211.0.0/22`.
+        blanket_plus_other_hc = default_deny_ingress(
+            name="deny-all-plus-legacy-hc",
+            priority=65534,
+            sourceRanges=["0.0.0.0/0", "209.85.152.0/22"],
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [control_plane_allow(priority=1000), blanket_plus_other_hc, hc_allow(ports=("10256",), priority=1000)],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
+
+class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
+    def setUp(self):
+        networking_audit.PROJECT_NUMBERS.clear()
+        self.addCleanup(networking_audit.PROJECT_NUMBERS.clear)
+        self.addCleanup(networking_audit.FIREWALL_READS.clear)
+        self.addCleanup(networking_audit.DEFAULT_DENY_READS.clear)
+
+    def test_single_project_target_emits_cluster_candidate_with_all_three_families(self):
+        answers = project_answers(**{
+            "clusters list": [private_cluster()],
+            "firewall-rules list": [default_deny_ingress(), default_deny_egress()],
+            "forwarding-rules list": [passthrough()],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        found = [c for c in entry["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["object"], "Cluster/us-central1-a/priv-c")
+        self.assertEqual(found[0]["severity"], "major")
+        self.assertIn("control-plane ingress", found[0]["excerpt"])
+        self.assertIn("health-check ingress", found[0]["excerpt"])
+        self.assertIn("Google API VIP egress", found[0]["excerpt"])
+        self.assertIn("gcloud compute firewall-rules list --project=p1", found[0]["command"])
+        self.assertIn("gcloud container clusters list --project=p1", found[0]["command"])
+        self.assertIn("gcloud compute routers list --project=p1", found[0]["command"])
+        self.assertIn("gcloud compute forwarding-rules list --project=p1", found[0]["command"])
+
+    def test_shared_vpc_correlates_service_project_cluster_with_host_firewalls_and_routers(self):
+        """A service-project cluster on a Shared VPC host network evaluates
+        against the host's firewall rules and Cloud NAT routers."""
+        svc_cluster = private_cluster(name="svc-priv", network=HOST_NETWORK)
+        host_deny_in = default_deny_ingress(name="host-deny-in", network=HOST_NETWORK)
+        host_deny_out = default_deny_egress(name="host-deny-out", network=HOST_NETWORK)
+        per_project = {
+            "host": project_answers(**{"firewall-rules list": [host_deny_in, host_deny_out]}),
+            "svc": project_answers(**{
+                "clusters list": [svc_cluster],
+                "backend-services list": [{"name": "svc-bs", "network": HOST_NETWORK}],
+            }),
+        }
+        with patch.object(networking_audit, "get_target_projects", return_value=["host", "svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        found = [c for c in by_name["project/svc"]["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"]
+        self.assertEqual([c["object"] for c in found], ["Cluster/us-central1-a/svc-priv"])
+        self.assertIn("host-deny-in", found[0]["excerpt"])
+        self.assertIn("host-deny-out", found[0]["excerpt"])
+        self.assertIn("svc-bs", found[0]["excerpt"])
+        self.assertIn("gcloud compute firewall-rules list --project=host", found[0]["command"])
+        self.assertIn("gcloud container clusters list --project=svc", found[0]["command"])
+        self.assertIn("gcloud compute backend-services list --project=svc", found[0]["command"])
+
+        # Adding a regional Cloud NAT router on the host VPC and higher-priority
+        # allows on the host VPC clears the service project cluster.
+        host_nat = {
+            "name": "host-nat-r",
+            "region": "projects/host/regions/us-central1",
+            "network": HOST_NETWORK,
+            "nats": [{"name": "host-nat"}],
+        }
+        host_cp_allow = control_plane_allow(network=HOST_NETWORK, priority=1000)
+        host_hc_allow = hc_allow(network=HOST_NETWORK, priority=1000)
+        per_project["host"] = project_answers(**{
+            "firewall-rules list": [host_deny_in, host_deny_out, host_cp_allow, host_hc_allow],
+            "routers list": [host_nat],
+        })
+        with patch.object(networking_audit, "get_target_projects", return_value=["host", "svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        found = [c for c in by_name["project/svc"]["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"]
+        self.assertEqual(found, [])
+
+    def test_failed_routers_or_lb_reads_record_limitations_and_suppress_false_vip_egress(self):
+        """When `routers list` fails, VIP egress is not guessed as missing Cloud
+        NAT and the target records `DEFAULT_DENY_ROUTERS_UNREAD_LIMITATION`; when
+        `security-policies list` fails, `default_deny_gke` still reads
+        `backend-services list`."""
+        answers = project_answers(**{
+            "clusters list": [private_cluster()],
+            "firewall-rules list": [default_deny_ingress(), control_plane_allow(priority=1000), default_deny_egress()],
+            "routers list": (1, "ERROR: PERMISSION_DENIED compute.routers.list"),
+            "security-policies list": (1, "ERROR: PERMISSION_DENIED compute.securityPolicies.list"),
+            "backend-services list": [{"name": "web-bs", "network": NETWORK}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertIn(networking_audit.DEFAULT_DENY_ROUTERS_UNREAD_LIMITATION, entry["limitations"])
+        found = [c for c in entry["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"]
+        self.assertEqual(len(found), 1)
+        self.assertIn("health-check ingress", found[0]["excerpt"])
+        self.assertNotIn("Google API VIP egress", found[0]["excerpt"])
+        dd_cmd = next(c for c in entry["commands"] if c["check"] == "firewall-default-deny-missing-gke-rules")
+        self.assertEqual(dd_cmd["command"].count("gcloud compute firewall-rules list"), 1)
+        self.assertIn("gcloud compute backend-services list --project=p1", dd_cmd["command"])
+
+    def test_fallback_backend_services_read_preserves_elapsed_duration_in_manifest(self):
+        """When `armor()` fails on `security-policies list` and `default_deny_gke`
+        runs the fallback `backend-services list` read, the elapsed duration of
+        that gated read is preserved on the check's `commands` record."""
+        answers = project_answers(**{
+            "clusters list": [private_cluster()],
+            "firewall-rules list": [default_deny_ingress()],
+            "security-policies list": (1, "ERROR: PERMISSION_DENIED compute.securityPolicies.list"),
+            "backend-services list": [{"name": "web-bs", "network": NETWORK}],
+        })
+        real_read = networking_audit.read_gcloud_json
+
+        def timed_read(cmd, warnings=None):
+            parsed, error, stdout, _seconds = real_read(cmd, warnings)
+            elapsed = 1.25 if "backend-services" in cmd else 0.1
+            return parsed, error, stdout, elapsed
+
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch.object(networking_audit, "read_gcloud_json", side_effect=timed_read), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        dd_cmd = next(c for c in entry["commands"] if c["check"] == "firewall-default-deny-missing-gke-rules")
+        self.assertEqual(dd_cmd["duration_s"], 1.25)
+
+    def test_shared_vpc_failed_host_reads_record_fleet_limitation_even_when_instances_failed(self):
+        """When the host project's `firewall-rules list` or `routers list` fails,
+        a service project records `FLEET_DEFAULT_DENY_UNREAD_LIMITATION` in its
+        `limitations` even if its own `instances list` also failed."""
+        svc_cluster = private_cluster(name="svc-priv", network=HOST_NETWORK)
+        per_project = {
+            "host": project_answers(**{"firewall-rules list": (1, "ERROR: PERMISSION_DENIED")}),
+            "svc": project_answers(**{
+                "clusters list": [svc_cluster],
+                "instances list": (1, "ERROR: PERMISSION_DENIED"),
+            }),
+        }
+        with patch.object(networking_audit, "get_target_projects", return_value=["host", "svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        svc_entry = {e["name"]: e for e in manifest["clusters"]}["project/svc"]
+        self.assertIn(
+            "firewall-default-deny-missing-gke-rules measured these clusters without the firewall, router, or load-balancer reads of 1 other project(s) whose reads failed: host",
+            svc_entry["limitations"],
+        )
+
+    def test_unattributed_external_load_balancers_on_custom_vpc_record_limitation(self):
+        """When forwarding rules or backend services omit `network` and
+        `subnetwork` (as external load balancers do) alongside a non-`default`
+        VPC cluster where health-check probes are blocked and no attributed load
+        balancer exists on the network, the project target records
+        `DEFAULT_DENY_UNATTRIBUTED_LB_LIMITATION`; when probes are not blocked
+        (only a non-health-check deny or outranked by higher-priority probe
+        allows) or an attributed load balancer already exists, the limitation is
+        not recorded."""
+        isolated_cluster = private_cluster(
+            name="custom-priv",
+            network=OTHER_NETWORK,
+            subnetwork="projects/p1/regions/us-central1/subnetworks/isolated-sub",
+        )
+        answers = project_answers(**{
+            "clusters list": [isolated_cluster],
+            "firewall-rules list": [
+                default_deny_ingress(network=OTHER_NETWORK),
+                control_plane_allow(network=OTHER_NETWORK, priority=1000),
+            ],
+            "forwarding-rules list": [passthrough(name="ext-fr")],
+            "backend-services list": [{"name": "ext-bs"}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertEqual(
+            [c for c in entry["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"],
+            [],
+        )
+        self.assertIn(
+            "firewall-default-deny-missing-gke-rules could not attribute 2 forwarding rule(s) or backend service(s) without `network` or `subnetwork` to non-`default` VPC cluster(s) (us-central1-a/custom-priv), so confirm external load-balancer health-check coverage by hand: ext-bs, ext-fr",
+            entry["limitations"],
+        )
+
+        # Case 1: Only a non-health-check INGRESS deny (e.g. GKE's exkubelet on tcp:10255) -> no limitation.
+        exkubelet_only = project_answers(**{
+            "clusters list": [isolated_cluster],
+            "firewall-rules list": [
+                default_deny_ingress(
+                    name="gke-exkubelet",
+                    network=OTHER_NETWORK,
+                    denied=[{"IPProtocol": "tcp", "ports": ["10255"]}],
+                ),
+            ],
+            "forwarding-rules list": [passthrough(name="ext-fr")],
+            "backend-services list": [{"name": "ext-bs"}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": exkubelet_only})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertNotIn("could not attribute", entry.get("limitations", ""))
+
+        # Case 2: Default-deny is outranked by higher-priority probe allows -> no limitation.
+        outranked = project_answers(**{
+            "clusters list": [isolated_cluster],
+            "firewall-rules list": [
+                default_deny_ingress(network=OTHER_NETWORK),
+                control_plane_allow(network=OTHER_NETWORK, priority=1000),
+                hc_allow(network=OTHER_NETWORK, priority=1000),
+            ],
+            "forwarding-rules list": [passthrough(name="ext-fr")],
+            "backend-services list": [{"name": "ext-bs"}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": outranked})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertNotIn("could not attribute", entry.get("limitations", ""))
+
+        # Case 3: An attributed load balancer already exists on the network -> finding emitted, no limitation.
+        attributed = project_answers(**{
+            "clusters list": [isolated_cluster],
+            "firewall-rules list": [
+                default_deny_ingress(network=OTHER_NETWORK),
+                control_plane_allow(network=OTHER_NETWORK, priority=1000),
+            ],
+            "forwarding-rules list": [
+                passthrough(name="ext-fr"),
+                passthrough(
+                    name="ilb-isolated",
+                    subnetwork="projects/p1/regions/us-central1/subnetworks/isolated-sub",
+                ),
+            ],
+            "backend-services list": [{"name": "ext-bs"}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": attributed})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertEqual(
+            len([c for c in entry["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"]),
+            1,
+        )
+        self.assertNotIn("could not attribute", entry.get("limitations", ""))
+
+    def test_ingress_destination_ranges_on_disjoint_subnet_neither_clear_nor_flag_cluster(self):
+        """An INGRESS allow or deny whose `destinationRanges` name a
+        multi-address subnet disjoint from the cluster's node subnet CIDR is
+        neither credited as clearing a default-deny nor blamed as blocking the
+        cluster, while a rule whose `destinationRanges` overlap the cluster's
+        node subnet CIDR still matches."""
+        cluster_with_cidr = private_cluster(
+            name="priv-c",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/gke-sub",
+            ipAllocationPolicy={"nodeIpv4CidrBlock": "10.128.0.0/20"},
+        )
+        # 1. A probe allow aimed at a disjoint subnet (198.51.100.0/24) does not
+        # clear a VPC-wide default-deny for the cluster on 10.128.0.0/20.
+        disjoint_hc_allow = hc_allow(
+            name="allow-hc-other-subnet",
+            priority=900,
+            destinationRanges=["198.51.100.0/24"],
+        )
+        hits = na.check_default_deny_gke_rules(
+            [cluster_with_cidr],
+            [default_deny_ingress(), control_plane_allow(priority=900), disjoint_hc_allow],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("health-check ingress", hits[0]["excerpt"])
+
+        # 2. A deny aimed at a disjoint subnet (198.51.100.0/24) does not flag
+        # the cluster on 10.128.0.0/20.
+        disjoint_deny = default_deny_ingress(
+            name="deny-other-subnet",
+            destinationRanges=["198.51.100.0/24"],
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [cluster_with_cidr],
+                [disjoint_deny],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
+        # 3. A probe allow whose `destinationRanges` cover the cluster's node
+        # subnet CIDR (learned from `subnet_cidrs`) clears the default-deny.
+        matching_hc_allow = hc_allow(
+            name="allow-hc-node-subnet",
+            priority=900,
+            destinationRanges=["10.128.0.0/20"],
+        )
+        cluster_from_subnet_map = private_cluster(
+            name="priv-c",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/gke-sub",
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [cluster_from_subnet_map],
+                [default_deny_ingress(), control_plane_allow(priority=900), matching_hc_allow],
+                "p1",
+                forwarding_rules=[passthrough()],
+                subnet_cidrs={("p1", "us-central1", "gke-sub"): na.ipaddress.ip_network("10.128.0.0/20")},
+            ),
+            [],
+        )
+
+    def test_fleet_pass_drops_stale_single_project_unattributed_lb_limitation_when_instances_failed(self):
+        """When `instances list` fails in a service project (`svc not in FIREWALL_READS`),
+        `collect_project_target` records a single-project unattributed-LB
+        limitation; if the fleet pass later finds an attributed load balancer on
+        the Shared VPC host or a higher-priority allow in the host project, the
+        stale single-project unattributed-LB limitation is removed from
+        `entry["limitations"]`."""
+        svc_cluster = private_cluster(
+            name="svc-priv",
+            network=HOST_NETWORK,
+            subnetwork="projects/host/regions/us-central1/subnetworks/shared-sub",
+        )
+        per_project = {
+            "host": project_answers(**{
+                "firewall-rules list": [
+                    default_deny_ingress(network=HOST_NETWORK),
+                    control_plane_allow(network=HOST_NETWORK, priority=900),
+                    hc_allow(network=HOST_NETWORK, priority=900),
+                ],
+                "forwarding-rules list": [passthrough(name="host-lb", network=HOST_NETWORK)],
+            }),
+            "svc": project_answers(**{
+                "clusters list": [svc_cluster],
+                "firewall-rules list": [
+                    default_deny_ingress(network=HOST_NETWORK),
+                    control_plane_allow(network=HOST_NETWORK, priority=900),
+                ],
+                "forwarding-rules list": [passthrough(name="svc-ext-fr")],
+                "instances list": (1, "ERROR: PERMISSION_DENIED compute.instances.list"),
+            }),
+        }
+        with patch.object(networking_audit, "get_target_projects", return_value=["host", "svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        svc_entry = {e["name"]: e for e in manifest["clusters"]}["project/svc"]
+        self.assertNotIn("could not attribute", svc_entry.get("limitations", ""))
 
 
 if __name__ == "__main__":

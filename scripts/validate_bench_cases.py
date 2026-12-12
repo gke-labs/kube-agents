@@ -531,6 +531,13 @@ FIXTURE_NOT_READY = {
         "#5190: needs recommender.googleapis.com enabled, roles/recommender.viewer bound on "
         "every pool project, and an active google.container.DiagnosisInsight on the seeded fleet"
     ),
+    # Parked until a closed-VPC private-cluster fixture with default-deny
+    # ingress and egress rules is planted across the pool projects (#5737),
+    # after which a follow-up moves it to nightly-cases.txt.
+    "networking-default-deny-missing-gke-rules": (
+        "#5737: needs default-deny-missing-gke-rules (a closed-VPC private cluster with default-deny "
+        "ingress/egress firewall rules and no regional Cloud NAT) planted on the pool projects"
+    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.

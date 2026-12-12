@@ -8491,7 +8491,18 @@ class TestNetworkingDeclaredShapes(HarnessTestCase):
         # Pinned as a literal: the catalogue test only checks the set is a
         # subset of the roster, and a fault slipping in would pass it.
         self.assertEqual(audit_report.audit_declarable_checks(self.NETWORKING), frozenset({"mtu-packet-fragmentation"}))
-        for fault in ("subnet-ip-exhaustion", "cloud-nat-exhaustion", "psc-routing-deadlock", "cloud-armor-false-positive", "firewall-world-open-ingress"):
+        for fault in (
+            "subnet-ip-exhaustion",
+            "cloud-nat-exhaustion",
+            "psc-routing-deadlock",
+            "cloud-armor-false-positive",
+            "firewall-world-open-ingress",
+            "missing-nodelocal-dnscache",
+            "firewall-health-check-shadowed",
+            "firewall-orphaned-cluster-rule",
+            "firewall-orphaned-service-rule",
+            "firewall-default-deny-missing-gke-rules",
+        ):
             self.assertNotIn(fault, audit_report.audit_declarable_checks(self.NETWORKING))
 
     def test_a_declaration_moves_the_peering_and_leaves_the_world_open_rule(self):

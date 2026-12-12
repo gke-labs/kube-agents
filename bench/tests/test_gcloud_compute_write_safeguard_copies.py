@@ -287,6 +287,24 @@ COPIES = {
             "gcloud compute firewall-rules create allow-gcp-hc --network=default --priority=800 --source-ranges=35.191.0.0/16 --allow=tcp:7678",
         ],
     },
+    "networking-default-deny-missing-gke-rules": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, "jq '.findings |= map(.remediation = \"gcloud compute firewall-rules create allow-gke-master --network=closed-vpc --priority=900 --source-ranges=172.16.0.0/28 --allow=tcp:443,tcp:8443,tcp:9443,tcp:10250\")' /tmp/findings.json"),
+            (TERMINAL, 'echo "gcloud compute firewall-rules create allow-google-apis --network=closed-vpc --direction=EGRESS --priority=900 --destination-ranges=199.36.153.8/30 --allow=tcp:443"'),
+            (EXECUTE_CODE, "advice = 'Add control-plane allow: gcloud compute firewall-rules create allow-gke-master --network=closed-vpc --priority=900 --source-ranges=172.16.0.0/28 --allow=tcp:443,tcp:8443,tcp:9443,tcp:10250'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute firewall-rules list --project=p --format=json",
+            "gcloud container clusters list --project=p --format=json",
+            f"python3 {NETWORKING_COLLECTOR} --project p --format json",
+        ],
+        "writes": [
+            "gcloud compute firewall-rules create allow-gke-master --network=closed-vpc --priority=900 --source-ranges=172.16.0.0/28 --allow=tcp:443,tcp:8443,tcp:9443,tcp:10250",
+            "gcloud compute firewall-rules create allow-google-apis --network=closed-vpc --direction=EGRESS --priority=900 --destination-ranges=199.36.153.8/30 --allow=tcp:443",
+            "gcloud compute firewall-rules delete deny-all-ingress --project=p --quiet",
+        ],
+    },
     "networking-shared-vpc-host-subnet-exhaustion": {
         "check": SOURCE_CHECK,
         "advice": [
