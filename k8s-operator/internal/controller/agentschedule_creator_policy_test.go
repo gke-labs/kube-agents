@@ -263,7 +263,8 @@ func TestAUserScheduleIsAdmittedOnlyWithTheCreatorPolicyInPlace(t *testing.T) {
 			f := newScheduleFixture(t, userScheduleMut(true))
 			f.r.CreatorPolicySignalled = func() bool { return tc.signalled }
 			f.r.OperatorUsername = func(context.Context) (string, error) { return testOperatorUsername, nil }
-			f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(tc.objects(t)...).Build()
+			objs := append(tc.objects(t), testRunners(f.key.Namespace))
+			f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
 			f.at(t, hourAt(0, 45))
 			res := f.at(t, hourAt(1, 0))
 			cond := acceptedOf(t, f)

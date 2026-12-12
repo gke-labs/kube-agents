@@ -32,14 +32,17 @@ import (
 )
 
 // TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow runs the
-// next release's creator policy (ScheduleRunners as its param, #9233) in a
+// shipped creator policy (ScheduleRunners as its param, #9233) in a
 // real API server, with the operator writing each namespace's list first.
 //
 //   - The namespace's gateway may set a creator's schedule's run-now, by a
 //     change to run-now alone; another writer, a name-alike ServiceAccount
 //     and another namespace's gateway may not.
-//   - The creator rules still hold for the gateway: it can't set or change a
-//     creator, or change a creator's schedule's spec.
+//   - The creator stamp: the namespace's gateway may set a creator and its
+//     provenance on CREATE, and change a creator's schedule's spec while every
+//     creator key stays as it was; it can't change or drop a creator on
+//     UPDATE. Anyone else, another namespace's gateway included, may do none
+//     of it. A stale provenance is admitted but never counts (NeedsAdoption).
 //   - Deny without a param: a namespace with no PlatformAgent (no list) has
 //     every AgentSchedule write refused, the operator's own included: the API
 //     server looks the param up before it evaluates the match condition that
@@ -118,7 +121,7 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		withGateway(n)
 	}
 
-	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyRunnersFile)
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
 	// As the API server stores them, the operator reads the runners shape as
 	// in place in a namespace whose list it wrote.
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
@@ -147,7 +150,7 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
 		return ann
 	}
-	const setRefusal, specRefusal, runNowRefusal = "only the operator may set or change",
+	const setRefusal, specRefusal, runNowRefusal = "may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend",
 		"must remove its kubeagents.x-k8s.io/created-by-backend",
 		"may add or change kubeagents.x-k8s.io/run-now"
 	refusedWith := func(err error, want, what string) {
@@ -224,8 +227,62 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
 		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "g5"
 		s.Spec.Prompt = "Do something else as them."
-	}), specRefusal, "the gateway changing the spec with a run-now")
-	refusedWith(gateway.Create(ctx, schedule(ns, "gw-forged", stamped())), setRefusal, "the gateway creating a schedule with a creator")
+	}), runNowRefusal, "the gateway changing the spec with a run-now")
+
+	// The creator stamp on CREATE: this namespace's gateway alone.
+	allowed(gateway.Create(ctx, schedule(ns, "gw-created", stamped())), "this namespace's gateway creating a schedule with a creator")
+	refusedWith(writer.Create(ctx, schedule(ns, "w-created", stamped())), setRefusal, "a writer creating a schedule with a creator")
+	refusedWith(nameAlike.Create(ctx, schedule(ns, "n-created", stamped())), setRefusal, "a name-alike creating a schedule with a creator")
+	refusedWith(otherGateway.Create(ctx, schedule(ns, "o-created", stamped())), setRefusal, "another namespace's gateway creating a schedule with a creator here")
+	withRunNow := stamped()
+	withRunNow[agentv1alpha1.AgentScheduleRunNowAnnotation] = "c1"
+	refusedWith(gateway.Create(ctx, schedule(ns, "gw-create-run", withRunNow)), runNowRefusal, "the gateway creating a creator's schedule that already asks to run now")
+	refusedWith(update(gateway, ns, "gw-created", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "another-policy-uid"
+	}), setRefusal, "the gateway moving a schedule's provenance by an update")
+
+	// A spec change on UPDATE: this namespace's gateway, with every creator
+	// key exactly as it was.
+	allowed(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Run the audit, then summarize."
+		delete(s.Annotations, agentv1alpha1.AgentScheduleRunNowAnnotation)
+	}), "this namespace's gateway changing a creator's schedule's spec with the creator unchanged")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Run it as someone else."
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "hmac:ffffffffffffffffffffffffffffffff"
+	}), setRefusal, "the gateway changing the spec and the creator's subject")
+	refusedWith(update(gateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Run it with half a creator."
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
+	}), specRefusal, "the gateway changing the spec and dropping one creator key")
+	refusedWith(update(writer, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "A writer's change." }),
+		specRefusal, "a writer changing a creator's schedule's spec with the creator unchanged")
+	refusedWith(update(otherGateway, ns, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "Another namespace's change." }),
+		specRefusal, "another namespace's gateway changing a creator's schedule's spec here")
+
+	// A stale provenance: admission bounds who may stamp a creator, not which
+	// stamps count. The API server admits this namespace's gateway's create
+	// with a provenance that isn't the live policy's uid; the reconciler
+	// reads it NeedsAdoption and the submitter never submits it.
+	staleAnn := stamped()
+	staleAnn[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "a-stale-policy-uid"
+	allowed(gateway.Create(ctx, schedule(ns, "gw-stale", staleAnn)), "this namespace's gateway creating a schedule with a stale provenance")
+	var stored agentv1alpha1.AgentSchedule
+	if err := admin.Get(ctx, client.ObjectKey{Namespace: ns, Name: "gw-stale"}, &stored); err != nil {
+		t.Fatal(err)
+	}
+	staleFixture := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Annotations = stored.Annotations
+	})
+	staleFixture.at(t, hourAt(0, 45))
+	staleFixture.at(t, hourAt(1, 0))
+	if cond := acceptedOf(t, staleFixture); cond == nil || cond.Reason != agentScheduleReasonNeedsAdoption {
+		t.Errorf("the gateway's stale-provenance schedule reads Accepted = %+v, want NeedsAdoption", cond)
+	}
+	if n := len(staleFixture.gw.sends); n != 0 {
+		t.Errorf("the gateway's stale-provenance schedule was submitted %d times, want never", n)
+	}
 
 	// Deny without a param: a namespace with no PlatformAgent.
 	waitEnforced(fresh)
@@ -335,7 +392,7 @@ func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
 		}},
 	})
 	// The N+2 chart's policy, with no list in the namespace.
-	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyRunnersFile)
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
 
 	operator := impersonatedClientWith(t, cfg, scheme, ns, operatorSA)
 	writer := impersonatedClientWith(t, cfg, scheme, ns, writerSA)
