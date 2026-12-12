@@ -121,6 +121,10 @@ FLAKY_CHECK_EXCLUDED_WORKFLOWS = (
     # plane and seeds a cluster, gates nothing, and a red there is the
     # fixture not running, reported by its own job and artifact.
     "Scale Lane",
+    # A trial of a runner pool, not a check on the tree: it gates nothing,
+    # and a red that a re-run turns green is the pool, which the trial is
+    # there to show.
+    "Self-hosted runner trial",
 )
 SCRIPTS_DIR = REPO_ROOT / "agents" / "platform" / "scripts"
 REPO_SCRIPTS = REPO_ROOT / "scripts"

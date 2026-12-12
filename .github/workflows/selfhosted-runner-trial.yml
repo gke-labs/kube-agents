@@ -1,0 +1,143 @@
+name: Self-hosted runner trial
+
+# A trial of the self-hosted runner pool behind the label
+# `selfhosted-ubuntu-latest`: the steps of kube-proxy-test.yml's `test` job, run
+# once on the hosted `ubuntu-latest` and once on the pool, side by side, so the
+# two legs of one run compare on the same commit. That job is the copy because
+# it needs no cluster and no credentials, and because it is not a required
+# check: nothing here renames or replaces it, and kube-proxy-test.yml still
+# decides the module. The gosec step is left out: gosec runs in the module
+# checks alone (tests/test_gosec_in_module_checks.py).
+#
+# The pool leg shares nothing with the hosted jobs: the Go cache is off, so a
+# pool host never writes a cache that kube-proxy-test.yml restores and each
+# leg's time is a cold one, and the checkout leaves no token in the workspace.
+#
+# The `python` job is the second copy: the five shards of python-tests.yml's
+# `test-shard` job, on `ubuntu-24.04` (that job's runner) and on the pool. It
+# runs the same `make coverage` command with the same shard numbers, and
+# uploads no coverage: python-tests.yml still decides the sweep. With the pip
+# and Go caches off, the times here are colder than a run of the real check.
+#
+# It starts by hand, or on a pull request that changes this file. No other pull
+# request runs it, so a pool that is slow or down holds up nobody else's
+# change. Not a required check. Remove the file when the trial ends.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/selfhosted-runner-trial.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: kube-proxy tests on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      # Each leg runs to its end: a red on the pool must not cancel the hosted
+      # leg it is compared with.
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, selfhosted-ubuntu-latest]
+    defaults:
+      run:
+        working-directory: kube-proxy
+
+    steps:
+      - name: Describe the runner
+        working-directory: ${{ runner.temp }}
+        run: |
+          echo "runner: ${RUNNER_NAME} (${RUNNER_OS}/${RUNNER_ARCH}, ${RUNNER_ENVIRONMENT})"
+          echo "cores: $(nproc)"
+          grep MemTotal /proc/meminfo
+          df -h "${GITHUB_WORKSPACE}" | tail -n 1
+          uname -srm
+          # go test -race needs cgo: a pool image with no C compiler fails the
+          # Test step for that reason, not for the pool's health.
+          for tool in git gcc; do command -v "${tool}" || echo "${tool}: missing"; done
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "kube-proxy/go.mod"
+          cache: false
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+  python:
+    name: Python shard ${{ matrix.shard }}/5 on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, selfhosted-ubuntu-latest]
+        shard: [1, 2, 3, 4, 5]
+
+    env:
+      # As in python-tests.yml: no test falls back to the runner's home.
+      HERMES_HOME: ${{ github.workspace }}/.hermes-home
+
+    steps:
+      - name: Describe the runner
+        run: |
+          echo "runner: ${RUNNER_NAME} (${RUNNER_OS}/${RUNNER_ARCH}, ${RUNNER_ENVIRONMENT})"
+          echo "cores: $(nproc)"
+          grep MemTotal /proc/meminfo
+          df -h "${GITHUB_WORKSPACE}" | tail -n 1
+          uname -srm
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: k8s-operator/go.mod
+          cache: false
+
+      - name: Download the operator module's dependencies
+        working-directory: k8s-operator
+        run: go mod download
+
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.2.3
+
+      - name: Install the third-party imports the modules under test need
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements-test.txt
+
+      - name: Run Python unit tests under coverage
+        env:
+          PYTHON_TEST_SHARD: ${{ matrix.shard }}/5
+        run: make coverage COVERAGE_SKIP_GO=1 COVERAGE_STRICT=1
