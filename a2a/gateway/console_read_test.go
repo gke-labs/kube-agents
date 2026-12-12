@@ -289,9 +289,45 @@ func TestAVerifiedConsoleTurnOwnsItsConversationThroughTheTurnPath(t *testing.T)
 		}
 		return false
 	})
+	// The refusal stops the turn: nothing of bob's reaches the bus, not as a
+	// new task and not steered into alice's running one. Bounded: the turn
+	// would carry on in the same routeTurn call that posted the notice.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, e := range streamEnvelopes(t, r.url, "a2a.tasks.>") {
+			if raw, _ := json.Marshal(e.env); bytes.Contains(raw, []byte("hello from bob")) {
+				t.Fatalf("bob's refused turn reached the bus on %s", e.subject)
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 	rec, err := r.g.reg.Get(ctx, conv)
 	if err != nil || rec == nil || *rec.Owner != alice || len(rec.Tasks) != 1 {
 		t.Fatalf("after bob's turn: owner %v, tasks %d (err %v); want alice and one task", rec.Owner, len(rec.Tasks), err)
+	}
+}
+
+// The read route answers only on a2a.console.reply.>: an ask naming any other
+// reply subject, one the gateway also publishes to among them, is dropped, so
+// an asker can't point answers at another listener.
+func TestAConsoleReadAskNamingAnotherReplySubjectIsDropped(t *testing.T) {
+	for _, reply := range []string{"chat.console.abc.out", "_INBOX.web-console.x", "a2a.console.reply.", "a2a.console.reply.*", "a2a.console.reply.>", "a2a.console.read.x", ""} {
+		if lib.ValidConsoleReadReplySubject(reply) {
+			t.Errorf("reply subject %q accepted", reply)
+		}
+	}
+	for _, reply := range []string{"a2a.console.reply.r1", "a2a.console.reply.abc.def"} {
+		if !lib.ValidConsoleReadReplySubject(reply) {
+			t.Errorf("reply subject %q refused", reply)
+		}
+	}
+	for subject, want := range map[string]bool{
+		"a2a.console.read.conversations": true, "a2a.console.read.transcript": true,
+		"a2a.console.read.other": false, "a2a.console.read.conversations.x": false, "a2a.console.reply.r1": false,
+	} {
+		if _, err := lib.ParseConsoleReadSubject(subject); (err == nil) != want {
+			t.Errorf("ParseConsoleReadSubject(%q) err=%v, want ok=%v", subject, err, want)
+		}
 	}
 }
 

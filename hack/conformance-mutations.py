@@ -6477,6 +6477,15 @@ Mutation(
         "owner's transcript",
     ),
     Mutation(
+        "A3-console-owner-refusal-carries-on",
+        "a2a/gateway/gateway.go",
+        ("\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", "\t\t\tg.post(rec.Key, notice)\n"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "post the refusal and let the turn carry on, since the person was told "
+        "-- the non-owner's text then reaches the agent and the owner's "
+        "transcript",
+    ),
+    Mutation(
         "A3-console-owner-claimed-late",
         "a2a/gateway/gateway.go",
         ("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil {", "if person != nil {"),
