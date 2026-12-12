@@ -55,6 +55,7 @@ for the harness), so devops-bench discovers them without a fork.
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import http.client
 import itertools
@@ -11681,6 +11682,44 @@ class StoredFindingCheck(BaseModel):
 # audit_report.py's envelope key for what a run recorded it did not cover: a
 # list of strings, a withheld posture among them.
 _COVERAGE_GAPS_KEY = "coverage_gaps"
+# How many of an envelope's finding ids a miss names in its reason. A miss says
+# what the document did hold, so a case writer can tell a misspelt phrase, an
+# id the audit shortened, and a finding that never came apart without the
+# stored document, which a run's artifacts don't keep. Capped so a large
+# report doesn't swamp the reason; the count says how many were left out.
+STORED_IDS_LISTED = 20
+# The shortest shared run that makes an id a near miss of a missed phrase's part
+# (a shorter part counts whole): long enough that a check slug alone doesn't qualify.
+NEAR_MISS_RUN = 12
+
+
+def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
+    """What a miss's reason appends: the envelope's finding ids, the first STORED_IDS_LISTED of them.
+
+    Ids that share a long run of characters with the dot-separated parts of the
+    ``missed`` phrases or fragments come first, scored by the runs of every part
+    they share added up, so the near miss (a misspelt id, or one the audit
+    shortened past the phrase) is in the list whatever its place in the
+    document: it shares the resource's part as well as the check's, where
+    another finding of the same check shares only the check's. The rest keep
+    their stored order.
+    """
+    if not ids:
+        return " (its document holds no finding)"
+    parts = [part for phrase in missed for part in str(phrase).split(".") if part]
+
+    def shared(fid: str) -> int:
+        total = 0
+        for part in parts:
+            run = difflib.SequenceMatcher(None, part, fid, autojunk=False).find_longest_match(0, len(part), 0, len(fid)).size
+            if run >= min(len(part), NEAR_MISS_RUN):
+                total += run
+        return total
+
+    ordered = sorted(ids, key=shared, reverse=True)
+    shown = ", ".join(fid or "<no id>" for fid in ordered[:STORED_IDS_LISTED])
+    more = f", and {len(ids) - STORED_IDS_LISTED} more, {len(ids)} in all" if len(ids) > STORED_IDS_LISTED else ""
+    return f" (its finding ids: {shown}{more})"
 
 
 def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
@@ -11893,7 +11932,10 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     + ", ".join(f"{key} is {actual!r}, not {expected[key]!r}" for key, actual in wrong.items())
                 )
             elif missing:
-                failures.append(f"{envelope.get('repo')}: no finding in its document has an id containing {missing}")
+                failures.append(
+                    f"{envelope.get('repo')}: no finding in its document has an id containing {missing}"
+                    + stored_ids_note(ids, missing)
+                )
             elif present:
                 failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
             elif unevidenced:
@@ -11994,7 +12036,9 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
         if not self.finding:
             return ""
         if not envelope.get(_LISTED_FINDINGS_KEY):
-            return f"no finding in its document has an id containing every one of {self.finding.id_contains}"
+            return f"no finding in its document has an id containing every one of {self.finding.id_contains}" + stored_ids_note(
+                [str(fid) for fid in envelope.get("finding_ids") or []], self.finding.id_contains
+            )
         return " | ".join(
             f"{finding.get('id')}: {'; '.join(problems)}"
             for finding in envelope[_LISTED_FINDINGS_KEY]
