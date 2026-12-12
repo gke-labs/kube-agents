@@ -4469,9 +4469,19 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         # A label column is judged after the printer columns, in the order asked:
         # it can't stand in for a printer column the CRD adds later.
         labels = ["kubectl", "get", "containerclusters", "-L", "startup", "--show-kind"]
-        table = ("NAME                                                 STARTUP   AGE   READY   STATUS     STATUS AGE   STARTUP\n"
-                 "containercluster.container.cnrm.cloud.google.com/x   " + self.PLANTED + "   5m    True    UpToDate   5m           v\n")
-        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"), ccm.kubectl_redact_output(labels, table, False))
+
+        def printed(header: list[str], row: list[str]) -> str:
+            # As kubectl's printer pads it: each column as wide as its widest cell, three spaces apart.
+            widths = [max(len(a), len(b)) for a, b in zip(header, row)]
+            return "".join("   ".join(cell.ljust(w) for cell, w in zip(line, widths)).rstrip() + "\n" for line in (header, row))
+
+        name = "containercluster.container.cnrm.cloud.google.com/x"
+        in_place = printed(["NAME", "AGE", "READY", "STATUS", "STATUS AGE", "STARTUP"],
+                           [name, "5m", "True", "UpToDate", "5m", "v"])
+        self.assertEqual((in_place, "kept"), ccm.kubectl_redact_output(labels, in_place, False))
+        moved = printed(["NAME", "STARTUP", "AGE", "READY", "STATUS", "STATUS AGE", "STARTUP"],
+                        [name, self.PLANTED, "5m", "True", "UpToDate", "5m", "v"])
+        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"), ccm.kubectl_redact_output(labels, moved, False))
 
     def test_A3_the_exec_route_applies_the_rule_for_every_caller(self) -> None:
         source = h.text("credential_proxy")
