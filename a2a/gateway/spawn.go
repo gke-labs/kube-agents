@@ -1281,6 +1281,11 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		g.capKeepOrGiveUp(own, &after)
 		return true
 	case parkable && g.capPark(rec.Key, parked, &after):
+		// An option click that waits in the line goes on as a turn once a
+		// slot frees, so the adapter hears it now. Each refusal of this
+		// check leaves the word to the turn's end, which says that the
+		// click does not go on (handleInbound).
+		optionClickVerdictFrom(ctx).settle(true)
 		return true
 	}
 	g.log.Warn("session cap: delegation refused", "conversation", rec.Key, "live", live, "cap", g.cfg.MaxSessions)

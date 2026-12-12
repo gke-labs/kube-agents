@@ -23,6 +23,7 @@ const (
 
 	a2aBusVersionReasonCurrent    = "Current"             // True: the bus is on the operator's version
 	a2aBusVersionReasonStepping   = "Stepping"            // False: the walk is under way
+	a2aBusVersionReasonRollPaused = "RollPaused"          // False: the operator paused the bus roll and can't yet release it (#8688)
 	a2aBusVersionReasonHopStuck   = "HopStuck"            // False: a hop hasn't passed its gate in a2aBusWalkStuckAfter
 	a2aBusVersionReasonPinned     = "Pinned"              // True: A2A_NATS_IMAGE sets another version; not walked
 	a2aBusVersionReasonBelowFloor = "BelowSupportedFloor" // False: pinned below a2aBusSupportedFloor
@@ -426,6 +427,11 @@ func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent 
 		// Every server took the new revision; the StatefulSet controller
 		// completes the roll only once each is Ready.
 		msg += " (it completes once every server on the new revision is Ready)"
+	}
+	if a2aBusRollFrozen(sts) {
+		// The operator paused this roll itself while the version guard holds
+		// (#8688); A2ABusImageHeld says why.
+		msg += "; the operator has paused that roll over an image that would move a server unsafely (A2ABusImageHeld, or A2ABusServerVersion RollPaused, says why)"
 	}
 	return msg, fmt.Sprintf("%d/%s", sts.Generation, st.UpdateRevision)
 }

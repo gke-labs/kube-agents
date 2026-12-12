@@ -141,8 +141,11 @@ cannot be caught this way: it is a valid label value that matches no cluster.
 ## The auto-merge labels
 
 With the switch `practice` or `on`, each time the fleet audit opens or refreshes a pull request for a
-`no-pdb` fix, kube-agents' credential broker judges it. When all of these hold it adds a label,
-`kube-agents:would-auto-merge` under `practice` and `kube-agents:auto-merge` under `on`:
+`no-pdb` fix, kube-agents' credential broker judges it. A pull request from the branch
+`platform-agent/schedule` or one below it, the branches kept for scheduled work, gets no label, and
+neither does one whose head branch the forge does not name. For each other pull request, when all
+of these hold it adds a label, `kube-agents:would-auto-merge` under `practice` and
+`kube-agents:auto-merge` under `on`:
 
 1. The pull request is open and was opened by kube-agents.
 2. It adds one file and changes nothing else, and that file is, byte for byte, the
@@ -173,7 +176,8 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
    guard-check error) may match the changed files. When all hold, it records a green
    `kube-agents/auto-merge` commit status on the head SHA (`on`) and applies
    `kube-agents:would-auto-merge` (`practice`) or `kube-agents:auto-merge` (`on`, when the autonomy
-   dial allows auto-merge).
+   dial allows auto-merge). A pull request from `platform-agent/schedule` or a branch below it, or
+   one whose head branch the forge does not name, gets its `risk:` label and neither of these.
 
    If a Decision Memory finding or guard-check error holds back an eligible pull request under `on`,
    the pull request still opens without an auto-merge label. A finding posts a `pending`
