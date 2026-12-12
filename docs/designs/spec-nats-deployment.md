@@ -173,7 +173,9 @@ after a rollback, rolls every server to the version already recorded and a perso
 StatefulSet back to an older image by hand, the record is lowered after the roll forward, and the
 hold that would report that downgrade doesn't appear. A pinned image that won't pull leaves its
 pod's server unread, so the record isn't lowered and the bus stays held, as before: set the
-StatefulSet's server image back by hand, and once that server answers, the record lowers itself.
+StatefulSet's server image back by hand and delete the pod stuck on the pinned image (an
+OrderedReady StatefulSet doesn't replace it on its own), and once that server answers, the record
+lowers itself.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
