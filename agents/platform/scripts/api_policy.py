@@ -181,6 +181,10 @@ class ApiRoute:
     # For an API_BODY_METHOD route: what is wrong with the request's parsed JSON
     # body, or None when the broker may forward it. Never echoes caller text.
     body: Callable[[object], str | None] | None = None
+    # Google API partial-response `fields` selector enforced on the upstream
+    # query when set, matching `project` so oversized unprojected payloads
+    # (such as GKE `nodePools`) never cross the broker's response cap.
+    upstream_fields: str | None = None
 
 
 def check_logging_entries_list(body: object) -> str | None:
@@ -224,6 +228,8 @@ def check_logging_entries_list(body: object) -> str | None:
 # is left behind, `masterAuth` included: control-plane auth material stays out of the
 # relay, the boundary the watcher route draws (watcher_policy.project_cluster).
 GKE_CLUSTER_FIELDS = ("name", "location", "status", "id")
+GKE_CLUSTER_GET_UPSTREAM_FIELDS = ",".join(GKE_CLUSTER_FIELDS)
+GKE_CLUSTER_LIST_UPSTREAM_FIELDS = f"clusters({GKE_CLUSTER_GET_UPSTREAM_FIELDS}),missingZones"
 
 
 def _cluster_row(cluster) -> dict | None:
@@ -333,6 +339,7 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/clusters$"),
         GKE_CLUSTER_LIST_RULE,
         project_gke_cluster_list,
+        upstream_fields=GKE_CLUSTER_LIST_UPSTREAM_FIELDS,
     ),
     ApiRoute(
         "container.googleapis.com",
@@ -340,6 +347,7 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/clusters/{GKE_CLUSTER}$"),
         GKE_CLUSTER_GET_RULE,
         project_gke_cluster,
+        upstream_fields=GKE_CLUSTER_GET_UPSTREAM_FIELDS,
     ),
     # One project's log entries, for the code-owned `gcloud logging read` callers
     # (fleet_stockout.py, compute_fleet_audit.py, the readiness report's audit_log.py): the same read
@@ -520,6 +528,10 @@ def _validate_routes(routes: tuple[ApiRoute, ...]) -> None:
         seen.add(route.rule_id)
         if route.project is not None and not callable(route.project):
             raise TypeError(f"{where}: project must be callable or None")
+        if route.upstream_fields is not None and (
+            not isinstance(route.upstream_fields, str) or not route.upstream_fields.strip()
+        ):
+            raise ValueError(f"{where}: upstream_fields must be a non-empty str or None")
 
 
 _validate_routes(API_READ_ROUTES)
@@ -527,6 +539,11 @@ _validate_routes(API_READ_ROUTES)
 # Every host the table names, for the "known host, unknown path" answer.
 _ROUTED_HOSTS = frozenset(route.host for route in API_READ_ROUTES)
 _PROJECTIONS = {route.rule_id: route.project for route in API_READ_ROUTES}
+_UPSTREAM_FIELDS = {
+    route.rule_id: route.upstream_fields
+    for route in API_READ_ROUTES
+    if route.upstream_fields is not None
+}
 _BODY_CHECKS = {route.rule_id: route.body for route in API_READ_ROUTES if route.body is not None}
 
 
@@ -538,6 +555,11 @@ def response_projection(rule_id: str) -> Callable[[bytes], bytes | None] | None:
 def runs_in_broker(rule_id: str) -> bool:
     """Whether the allowed route `rule_id` is answered by the broker's own sequence, not forwarded."""
     return rule_id in BILLING_RULES
+
+
+def upstream_fields(rule_id: str) -> str | None:
+    """The Google API `fields` selector the broker enforces upstream for `rule_id`, if any."""
+    return _UPSTREAM_FIELDS.get(rule_id)
 
 
 def carries_body(rule_id: str) -> bool:

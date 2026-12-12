@@ -306,6 +306,16 @@ CLUSTER_FIELDS = frozenset(
     {"name", "location", "status", "endpoint", "controlPlaneEndpointsConfig", "autopilot", "currentNodeCount"}
 )
 CLUSTER_MASTER_AUTH_FIELDS = frozenset({"clusterCaCertificate"})
+# Google API partial-response `fields` selectors matching `project_cluster` and
+# `watcher_cluster_address`, so high node-pool clusters stay far under the
+# broker's 8 MiB response cap and `masterAuth.clientKey` is never sent over the
+# wire.
+GKE_CLUSTER_UPSTREAM_FIELDS = ",".join(
+    (*sorted(CLUSTER_FIELDS), *(f"masterAuth/{f}" for f in sorted(CLUSTER_MASTER_AUTH_FIELDS)))
+)
+WATCHER_ENDPOINT_UPSTREAM_FIELDS = (
+    "endpoint,controlPlaneEndpointsConfig,masterAuth/clusterCaCertificate"
+)
 
 
 def project_pod_metadata(body: bytes) -> bytes | None:

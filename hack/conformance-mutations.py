@@ -2017,8 +2017,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-strip-reads-one-letter-case",
         "agents/platform/scripts/credential_proxy.py",
-        ('    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS\n',
-         '    return api_relay_query_key(pair) in API_RELAY_STRIPPED_QUERY_KEYS\n'),
+        ('            if decoded_key.lower() not in keys:\n',
+         '            if decoded_key not in keys:\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "compare a query key in the letter case of the caller, so `KEY=` "
         "reaches the upstream beside the broker's credential",
@@ -2026,8 +2026,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-strip-splits-at-the-ampersand-only",
         "agents/platform/scripts/credential_proxy.py",
-        ('        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]\n',
-         '        staying = [] if _is_stripped_query_key(pair) else [pair]\n'),
+        ('        for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR):\n',
+         '        for piece in [pair]:\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "read one key in each `&` pair, so a credential key behind a `;` "
         "stays in the query that the relay forwards",
