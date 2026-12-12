@@ -356,7 +356,8 @@ paths:
   Amended 12/11 (#9356): the interactive reserve is `max(1, ceiling / 3)` rounded to the
   nearest, not up. Rounded up, both reserves took a slot at ceilings 7, 10, 13 and so on, so
   raising the ceiling from 6 to 7 cut the shared slots from 2 to 1. Rounded, the shared slots
-  never fall as the ceiling rises, and only ceilings 1 and 2 leave a reserve short.
+  never fall as the ceiling rises, and with the default child reserve only ceilings 1 and 2
+  leave a reserve short.
 - ~~Each durable counts against the TASKS consumer budget (#2077), so that formula includes
   them.~~ Amended 10/28: the durables live on `PROFILE_SUBMITS`, whose `max_consumers` is
   their allowance (64, so 16 profiles with both tiers). They take no TASKS slot.

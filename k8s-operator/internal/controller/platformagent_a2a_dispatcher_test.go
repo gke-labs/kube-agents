@@ -473,7 +473,7 @@ func TestTheProfileDurablesTakeNoTasksSlot(t *testing.T) {
 // for top-level unattended work, child first, and nothing at a ceiling of 1.
 func TestTheDispatchReservesLeaveASlotForEveryKind(t *testing.T) {
 	for ceiling, want := range map[int][2]int{
-		1: {0, 0}, 2: {1, 0}, 3: {1, 1}, 4: {2, 1}, 6: {2, 2}, 7: {3, 2}, 9: {3, 3}, 10: {4, 3},
+		1: {0, 0}, 2: {1, 0}, 3: {1, 1}, 4: {2, 1}, 5: {2, 2}, 6: {2, 2}, 7: {3, 2}, 8: {3, 3}, 9: {3, 3}, 10: {4, 3}, 11: {4, 4},
 	} {
 		agent := profileTunedAgent(ptr.To(ceiling), nil)
 		child, interactive := dispatchReserves(agent, ceiling)
@@ -529,6 +529,15 @@ func TestASmallCeilingWarnsWhichReserveIsShort(t *testing.T) {
 				t.Errorf("ceiling %d: warning %q doesn't say %q", ceiling, msg, w)
 			}
 		}
+	}
+	// The advice follows the CR's child reserve, not the default's: at
+	// ceiling 3 a child reserve of 2 leaves the interactive reserve short,
+	// and 4 is the smallest ceiling that honours both.
+	short := profileTunedAgent(ptr.To(3), nil)
+	short.Spec.Harness.Tuning.Profiles.ChildReserve = ptr.To(2)
+	child, interactive := dispatchReserves(short, 3)
+	if msg := dispatchReservesShortfall(short, 3, child, interactive); !strings.Contains(msg, "interactive reserve is 0 of 1") || !strings.Contains(msg, "at least 4") {
+		t.Errorf("ceiling 3, childReserve 2: warning %q", msg)
 	}
 	withDispatcher(t)
 	agent := profileTunedAgent(ptr.To(2), nil)
