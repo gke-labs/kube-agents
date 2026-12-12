@@ -80,6 +80,10 @@ NO_CHAT_ROUTE_JOIN = "; "
 ORIGIN_KEY = "origin"
 ORIGIN_PLATFORM_KEY = "origin_platform"
 ORIGINS = ("chat", "console", "api", "event", "drift", "audit", "scheduled", "issue", "other")
+POST_MERGE_OUTCOME_VERIFIED_DEPLOYED = "verified_deployed"
+POST_MERGE_OUTCOME_DEPLOY_FAILED = "deploy_failed"
+POST_MERGE_VERIFIED_RAW_OUTCOMES = ("verified_fixed", "verified_healthy")
+POST_MERGE_FAILED_RAW_OUTCOMES = ("still_broken", "not_applied")
 ORIGIN_OTHER = "other"
 ORIGIN_EVENT = "event"
 ORIGIN_DRIFT = "drift"
@@ -2232,6 +2236,10 @@ def init_db() -> None:
                 except sqlite3.OperationalError as exc:
                     if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
                         raise
+            if "outcome" in existing_pm_cols:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_post_merge_records_outcome ON post_merge_records (outcome)"
+                )
             # One-time stamp tickets for a card's board origin; spent or
             # expired rows are removed by `cleanup_old_records`.
             conn.execute(
@@ -9469,6 +9477,29 @@ def get_proposals_opened_counts() -> Dict[str, Dict[str, int]]:
     for origin in ORIGINS:
         if not counts[origin]:
             counts[origin][""] = 0
+    return counts
+
+
+@app.get("/v1/post-merge/outcomes/counts", dependencies=[Depends(verify_api_key)])
+def get_post_merge_outcome_counts() -> Dict[str, int]:
+    """Counts of terminal post-merge deploy verification outcomes from ``post_merge_records``.
+
+    Groups ``verified_fixed`` and ``verified_healthy`` under ``verified_deployed``,
+    and ``still_broken`` and ``not_applied`` under ``deploy_failed``.
+    """
+    counts: Dict[str, int] = {
+        POST_MERGE_OUTCOME_VERIFIED_DEPLOYED: 0,
+        POST_MERGE_OUTCOME_DEPLOY_FAILED: 0,
+    }
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        rows = conn.execute(
+            "SELECT outcome, COUNT(*) FROM post_merge_records WHERE outcome IS NOT NULL GROUP BY 1"
+        ).fetchall()
+    for outcome, n in rows:
+        if outcome in POST_MERGE_VERIFIED_RAW_OUTCOMES:
+            counts[POST_MERGE_OUTCOME_VERIFIED_DEPLOYED] += n
+        elif outcome in POST_MERGE_FAILED_RAW_OUTCOMES:
+            counts[POST_MERGE_OUTCOME_DEPLOY_FAILED] += n
     return counts
 
 

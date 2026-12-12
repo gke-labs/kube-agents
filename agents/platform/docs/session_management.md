@@ -428,7 +428,7 @@ removes it once it is older than `STAMP_TICKET_TTL_SECONDS` (300). The card's st
 #### `post_merge_records`
 
 ```sql
-CREATE TABLE post_merge_records(    -- POST /v1/post-merge/records
+CREATE TABLE post_merge_records(    -- POST /v1/post-merge/records, GET /v1/post-merge/outcomes/counts
   url TEXT PRIMARY KEY,
   repo TEXT, number INTEGER, kind TEXT,
   finding_id TEXT, project TEXT, location TEXT, cluster TEXT, namespace TEXT, object TEXT,

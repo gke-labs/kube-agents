@@ -1230,5 +1230,18 @@ class NegativeFeedbackTest(unittest.TestCase):
         self.assertEqual(frozenset(), metrics.slack_bot_user_ids())
 
 
+class PostMergeOutcomesGaugeTest(unittest.TestCase):
+    def test_renders_verified_deployed_and_deploy_failed(self):
+        class _FakeGauge(metrics.PostMergeOutcomesGauge):
+            def _read(self):
+                return {"verified_deployed": 4, "deploy_failed": 1}
+
+        registry = metrics.ChatMetrics(post_merge_outcomes=_FakeGauge())
+        exposition = registry.render()
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"} 4', exposition)
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"} 1', exposition)
+        self.assertIn('kubeagents_remediations_post_merge_outcomes_read_age_seconds 0.000', exposition)
+
+
 if __name__ == "__main__":
     unittest.main()

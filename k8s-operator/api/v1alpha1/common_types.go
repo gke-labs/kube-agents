@@ -3726,6 +3726,22 @@ type AgentUsageStatus struct {
 	// +optional
 	RemediationsMergedTotal *int64 `json:"remediationsMergedTotal,omitempty"`
 
+	// RemediationsVerifiedDeployedTotal is the count of merged remediation PRs
+	// that post_merge_check verified as applied and healthy on the target cluster
+	// (post_merge_records outcomes verified_fixed and verified_healthy), read from
+	// kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"}.
+	// Does not move LastActiveTime.
+	// +optional
+	RemediationsVerifiedDeployedTotal *int64 `json:"remediationsVerifiedDeployedTotal,omitempty"`
+
+	// RemediationsDeployFailedTotal is the count of merged remediation PRs whose
+	// post-merge deploy verification failed or did not apply before the deadline
+	// (post_merge_records outcomes still_broken and not_applied), read from
+	// kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"}.
+	// Does not move LastActiveTime.
+	// +optional
+	RemediationsDeployFailedTotal *int64 `json:"remediationsDeployFailedTotal,omitempty"`
+
 	// RemediationsOpen is the forge's count now of this install's proposals
 	// that are open: kubeagents_vcs_proposals under state open. Part of the
 	// outcomes reading, absent on the same terms as RemediationsMergedTotal.

@@ -14163,6 +14163,15 @@ spec:
                         move LastActiveTime: a close is not the agent at work.
                       format: int64
                       type: integer
+                    remediationsDeployFailedTotal:
+                      description: |-
+                        RemediationsDeployFailedTotal is the count of merged remediation PRs whose
+                        post-merge deploy verification failed or did not apply before the deadline
+                        (post_merge_records outcomes still_broken and not_applied), read from
+                        kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"}.
+                        Does not move LastActiveTime.
+                      format: int64
+                      type: integer
                     remediationsMergedTotal:
                       description: |-
                         RemediationsMergedTotal is the forge's count now of the proposals this
@@ -14198,6 +14207,15 @@ spec:
                         monotonic the same way as
                         ToolExecutionsTotal; a proposal the forge refused or that failed is not
                         counted. Moves LastActiveTime.
+                      format: int64
+                      type: integer
+                    remediationsVerifiedDeployedTotal:
+                      description: |-
+                        RemediationsVerifiedDeployedTotal is the count of merged remediation PRs
+                        that post_merge_check verified as applied and healthy on the target cluster
+                        (post_merge_records outcomes verified_fixed and verified_healthy), read from
+                        kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"}.
+                        Does not move LastActiveTime.
                       format: int64
                       type: integer
                     sessionsTotal:

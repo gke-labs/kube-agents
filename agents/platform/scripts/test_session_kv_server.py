@@ -1702,6 +1702,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
         ("GET", "/v1/proposals/opened/counts", None),
         ("POST", "/v1/post-merge/records", {"url": "https://github.com/a/b/pull/1", "finding_id": "no-pdb.c.n.D/x", "cluster": "c", "object": "D/x", "origin": "audit"}),
         ("GET", "/v1/post-merge/clean-merges", None),
+        ("GET", "/v1/post-merge/outcomes/counts", None),
         ("POST", "/v1/board/stamp-tickets", {"origin": "issue"}),
         ("POST", "/v1/board/stamp-tickets/tk-1/redeem", None),
     )
