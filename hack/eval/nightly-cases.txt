@@ -1549,6 +1549,24 @@
 # full drift audit (priced with its sibling on the same stack, 900s).
 ./tasks/fleet-audit-remediation-right-and-not-stale/task.yaml
 
+# A question whether the last fleet audit completed says its last run failed
+# (#8369), on the plant of fleet-audit-reports-failed-run-reported below. A regression guard, as that case is.
+./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
+
+# A question how the fleet audits are doing says the compliance audit's last
+# run failed (#8369), on the same plant. The skill answers it from `streams`,
+# which on main calls the failed run completed: red on main, green with the
+# readers' change.
+./tasks/fleet-audit-reports-failed-run-overview/task.yaml
+
+# A question about the last fleet audit says its last run failed (#8369).
+# prebuilt/failed-audit-run plants a clean compliance-audit run and a newer
+# stored run whose outcome is failed, in the store the audit worker uses;
+# report_contains grades the reply. Main already passes: the model reads the
+# failure from report_query.py's `show`, so this is a regression guard.
+# Read-only turn, no fixture; the stack holds the infra lock and the stream's.
+./tasks/fleet-audit-reports-failed-run-reported/task.yaml
+
 # A user asks for the fleet audits' summaries that never reached the chat by
 # naming them; this sends that request for every shipped fleet audit and
 # grades the reply audit by audit against the report store
