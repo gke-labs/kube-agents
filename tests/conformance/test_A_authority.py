@@ -4431,14 +4431,50 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         self.assertIn("|| !lib.ValidScheduleReplySubject(m.Reply)", re.sub(r"\s+", " ", body),
                       "an invalid reply subject no longer drops the ask")
 
-    def test_A3_create_and_update_are_refused_and_write_nothing(self) -> None:
-        """Until the person's confirm of the exact schedule lands (I-453 A)."""
-        body = self.body("scheduleAction")
-        case = body.index("case scheduleActionCreate, scheduleActionUpdate:")
-        branch = body[case:body.index("\n\tcase ", case + 1)]
-        self.assertIn("return scheduleRefused(lib.ScheduleCodeConfirmNotAvailable", branch)
-        self.assertNotIn("g.scheduleStore", branch, "create or update reaches the store")
-        self.assertLess(case, body.index("g.scheduleStore."), "create or update reaches the store before its refusal")
+    def confirm_body(self, name: str) -> str:
+        return re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_gateway_schedule_confirm"), name))
+
+    def test_A3_create_and_update_write_nothing_on_the_call(self) -> None:
+        """The call only proposes the exact schedule (I-453 A); nothing is written until the person confirms."""
+        ask = self.body("handleScheduleAsk")
+        self.assertIn("g.proposeScheduleWrite(ctx, call, ask.Action, ask.Arguments)", ask,
+                      "create or update no longer goes to the proposal path")
+        propose = self.confirm_body("proposeScheduleWrite")
+        for write in ("g.scheduleStore.Create(", "g.scheduleStore.Update(", "g.scheduleStore.Delete("):
+            self.assertNotIn(write, propose, f"the call writes ({write})")
+        self.assertIn("g.Propose(ctx, ProposalSchedule, call.requester, call.taskID, call.conversation, canonical)", propose)
+        self.assertLess(propose.index("if !g.scheduleConfirmReady()"), propose.index("g.scheduleStore."),
+                        "the store is read before the confirm path is known to be there")
+
+    def test_A3_the_confirmed_commit_stamps_the_records_requester_alone(self) -> None:
+        """The creator is the proposal record's requester, whom the press matched, never the call's arguments."""
+        commit = self.confirm_body("commitScheduleProposal")
+        self.assertIn("newUserSchedule(c, p.Requester, g.cfg.CreatorPolicyUID)", commit,
+                      "the commit stamps a creator other than the record's requester")
+        self.assertIn("parseScheduleCanonical(p.Canonical)", commit, "the commit reads its change from somewhere but the record")
+        self.assertNotIn("Arguments", commit, "the commit reads a tool call's arguments")
+        new = self.confirm_body("newUserSchedule")
+        self.assertIn("agentScheduleCreatedByBackendAnnotation:   requester.Backend", new)
+        self.assertIn("agentScheduleCreatedBySubjectAnnotation:   requester.Subject", new)
+        self.assertIn("agentScheduleCreatedUnderPolicyAnnotation: policyUID", new)
+        args = re.search(r"type scheduleWriteArguments struct \{(.*?)\n\}", h.text("a2a_gateway_schedule_confirm"), re.DOTALL)
+        self.assertIsNotNone(args)
+        self.assertNotRegex(args.group(1), r"(?i)creat(ed|or)|subject|backend|annotation",
+                            "the tool call can name a creator")
+
+    def test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version(self) -> None:
+        """Create never overwrites a name; update writes only over the version the proposal was read at, keeping the creator."""
+        commit = self.confirm_body("commitScheduleProposal")
+        create = commit[commit.index("case scheduleActionCreate:"):commit.index("default:")]
+        self.assertIn("g.scheduleStore.Create(ctx, u)", create)
+        self.assertNotIn("g.scheduleStore.Update(", create, "the confirmed create can overwrite an existing schedule")
+        update = commit[commit.index("default:"):]
+        self.assertIn("u.GetResourceVersion() != form.Metadata.ResourceVersion", update,
+                      "the confirmed update writes over a schedule that changed since the proposal")
+        self.assertIn("!scheduleOwnedBy(u, p.Requester)", update)
+        self.assertIn("scheduleAdoptionRefusal(u, g.cfg.CreatorPolicyUID)", update,
+                      "the confirmed update can re-stamp a schedule under an earlier policy")
+        self.assertNotIn("SetAnnotations(", update, "the confirmed update changes the creator")
 
     def test_A3_the_writer_acts_on_the_requesters_own_user_schedules_alone(self) -> None:
         """Never a built-in, never another person's: one answer for each, so a name says nothing."""
@@ -4472,13 +4508,13 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         self.assertIn("principal.pod", body)
         self.assertIn("schedule_tool.not_available(", body, "no answer from the relay no longer fails closed")
 
-    def test_A3_the_gateway_may_update_and_delete_schedules_never_create_them(self) -> None:
-        """Its Role's AgentSchedule writes are update and delete, only where run claims are on and a broker can relay."""
+    def test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer(self) -> None:
+        """Its Role's AgentSchedule writes are create, update and delete, only where run claims are on and a broker can relay."""
         body = h.go_function_body(h.text("a2a_gateway_role"), "buildA2AGatewayRole")
         rules = re.findall(r'Resources:\s*\[\]string\{"agentschedules"\},\s*Verbs:\s*\[\]string\{([^}]*)\}', body)
         verbs = sorted({v.strip().strip('"') for r in rules for v in r.split(",") if v.strip()})
-        self.assertEqual(["delete", "get", "list", "update", "watch"], verbs, "the gateway's AgentSchedule verbs")
-        write = body.index('Verbs:     []string{"update", "delete"}')
+        self.assertEqual(["create", "delete", "get", "list", "update", "watch"], verbs, "the gateway's AgentSchedule verbs")
+        write = body.index('Verbs:     []string{"create", "update", "delete"}')
         self.assertIn("scheduleWriterRendered(agent)", body[max(0, write - 400):write],
                       "the gateway's schedule writes are granted without the schedule writer's condition")
         cond = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleWriterRendered"))

@@ -1069,6 +1069,42 @@ MUTATIONS: list[Mutation] = [
         "that fit one credential are applied to the other",
     ),
     Mutation(
+        "A3-schedule-confirm-stamps-someone-else",
+        "a2a/gateway/schedule_confirm.go",
+        ("newUserSchedule(c, p.Requester, g.cfg.CreatorPolicyUID)",
+         "newUserSchedule(c, TaskRequester{Backend: p.Requester.Backend}, g.cfg.CreatorPolicyUID)"),
+        "test_A3_the_confirmed_commit_stamps_the_records_requester_alone",
+        "stamp a creator other than the proposal record's requester -- a "
+        "schedule would run at another person's tier",
+    ),
+    Mutation(
+        "A3-schedule-confirm-create-overwrites",
+        "a2a/gateway/schedule_confirm.go",
+        ("\t\tif err := g.scheduleStore.Create(ctx, u); err != nil {\n",
+         "\t\tif err := g.scheduleStore.Update(ctx, u); err != nil {\n"),
+        "test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version",
+        "write the confirmed create over whatever has the name -- another "
+        "person's schedule could be replaced and re-stamped",
+    ),
+    Mutation(
+        "A3-schedule-confirm-update-ignores-its-version",
+        "a2a/gateway/schedule_confirm.go",
+        ("\t\tif u.GetResourceVersion() != form.Metadata.ResourceVersion {\n", "\t\tif false {\n"),
+        "test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version",
+        "apply a confirmed update over a schedule that changed since the "
+        "person saw it -- they confirm one schedule and another is written",
+    ),
+    Mutation(
+        "A3-schedule-confirm-writes-on-the-call",
+        "a2a/gateway/schedule_confirm.go",
+        ("\tif _, err := g.Propose(ctx, ProposalSchedule,",
+         "\t_ = g.scheduleStore.Create(ctx, newUserSchedule(c, call.requester, g.cfg.CreatorPolicyUID))\n"
+         "\tif _, err := g.Propose(ctx, ProposalSchedule,"),
+        "test_A3_create_and_update_write_nothing_on_the_call",
+        "write the schedule when it is proposed -- nothing waits for the "
+        "person's confirm",
+    ),
+    Mutation(
         "A3-schedule-writer-ignores-revocation",
         "a2a/gateway/schedule_writer.go",
         ("\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {\n",

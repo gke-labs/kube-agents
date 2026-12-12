@@ -842,6 +842,18 @@ SOURCES: dict[str, Source] = {
             "type scheduleArguments struct",
         ),
     ),
+    # The schedule tool's create and update on the gateway: proposed on the
+    # call, committed on the person's confirm from the proposal record alone.
+    "a2a_gateway_schedule_confirm": Source(
+        "a2a/gateway/schedule_confirm.go",
+        (
+            "func (g *Gateway) proposeScheduleWrite(",
+            "func (g *Gateway) commitScheduleProposal(",
+            "func newUserSchedule(",
+            "func scheduleAdoptionRefusal(",
+            "type scheduleWriteArguments struct",
+        ),
+    ),
     # The gateway's Role, whose AgentSchedule grant the writer acts under.
     "a2a_gateway_role": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
