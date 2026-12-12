@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 const testCreatorPolicyUID = "policy-uid-live"
@@ -117,7 +120,7 @@ func TestScheduleCommit_StampsTheRecordsRequesterAlone(t *testing.T) {
 			Name string `json:"name"`
 		}{Name: "fleet-audit"},
 	})
-	canonical, err := canonicalSchedule(scheduleActionCreate, c, 0)
+	canonical, err := canonicalSchedule(scheduleActionCreate, c, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,9 +303,9 @@ func TestScheduleContent_NormalizesAndRefuses(t *testing.T) {
 		}
 	}
 	a, _ := canonicalSchedule(scheduleActionCreate, scheduleContent{Name: "n", Schedule: "0 9 * * *", Prompt: "p", Profile: "x",
-		Parameters: map[string]string{"b": "2", "a": "1"}}, 0)
+		Parameters: map[string]string{"b": "2", "a": "1"}}, 0, "")
 	b, _ := canonicalSchedule(scheduleActionCreate, scheduleContent{Name: "n", Schedule: "0 9 * * *", Prompt: "p", Profile: "x",
-		Parameters: map[string]string{"a": "1", "b": "2"}}, 0)
+		Parameters: map[string]string{"a": "1", "b": "2"}}, 0, "")
 	if string(a) != string(b) {
 		t.Error("the same content gave two canonical forms")
 	}
@@ -311,6 +314,9 @@ func TestScheduleContent_NormalizesAndRefuses(t *testing.T) {
 	}
 	if _, err := parseScheduleCanonical([]byte(`{"version":1,"action":"update","metadata":{"name":"n"},"spec":{"schedule":"s","prompt":"p","profileRef":{"name":"x"}}}`)); err == nil {
 		t.Error("an update with no version was read")
+	}
+	if _, err := parseScheduleCanonical([]byte(`{"version":1,"action":"update","metadata":{"name":"n","generation":1},"spec":{"schedule":"s","prompt":"p","profileRef":{"name":"x"}}}`)); err == nil {
+		t.Error("an update with no schedule ID was read")
 	}
 	labels := scheduleProposalLabels(a)
 	if labels.Keys["spec.parameters.a"] == "" || labels.Keys["spec.parameters.b"] == "" {
@@ -365,7 +371,7 @@ func TestScheduleCommit_ConcurrentCreatesHoldTheCap(t *testing.T) {
 				Name string `json:"name"`
 			}{Name: "fleet-audit"},
 		})
-		canonical, err := canonicalSchedule(scheduleActionCreate, c, 0)
+		canonical, err := canonicalSchedule(scheduleActionCreate, c, 0, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -391,4 +397,79 @@ func TestScheduleCommit_ConcurrentCreatesHoldTheCap(t *testing.T) {
 	if n != ScheduleCapPerRequester {
 		t.Fatalf("%d schedules after three concurrent confirms, want the cap, %d", n, ScheduleCapPerRequester)
 	}
+}
+
+// An update proposal is pinned to the schedule it was read from: a schedule
+// deleted and created again under the name, even at the same generation and
+// with the same creator, doesn't take the old confirm.
+func TestScheduleUpdate_ARecreatedScheduleDoesntTakeAnOldConfirm(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	own := liveOwnSchedule("mine", mine)
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-recreate", "chat-otter-0311", own)
+	if ans := r.callWith(t, "update", map[string]any{"name": "mine", "prompt": "new"}); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("update = %+v", ans)
+	}
+	p := r.openProposal(t)
+	again := liveOwnSchedule("mine", mine)
+	again.SetUID("uid-mine-recreated")
+	r.store.mu.Lock()
+	r.store.items["mine"] = again
+	r.store.mu.Unlock()
+	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done || !strings.Contains(out.Line, "deleted and created again") {
+		t.Fatalf("commit over a recreated schedule = %+v, want refused", out)
+	}
+}
+
+// An update whose schedule stopped being the person's between the proposal
+// and the confirm is refused.
+func TestScheduleUpdate_OwnershipLostBeforeTheConfirmIsRefused(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-lost", "chat-otter-0312", liveOwnSchedule("mine", mine))
+	if ans := r.callWith(t, "update", map[string]any{"name": "mine", "prompt": "new"}); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("update = %+v", ans)
+	}
+	p := r.openProposal(t)
+	r.store.mu.Lock()
+	cur := r.store.items["mine"]
+	a := cur.GetAnnotations()
+	a[agentScheduleCreatedBySubjectAnnotation] = otherRequester.Subject
+	cur.SetAnnotations(a)
+	r.store.mu.Unlock()
+	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done {
+		t.Fatalf("commit after ownership moved = %+v, want refused", out)
+	}
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("a refused commit wrote %v", w)
+	}
+}
+
+// An update error says which kind it was: a conflict asks again, a refusal
+// says the cluster refused it.
+func TestScheduleUpdate_AnUpdateErrorSaysWhichKind(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-errkind", "chat-otter-0313", liveOwnSchedule("mine", mine))
+	if ans := r.callWith(t, "update", map[string]any{"name": "mine", "prompt": "new"}); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("update = %+v", ans)
+	}
+	p := r.openProposal(t)
+	r.store.updateErr = apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, "mine", errors.New("denied by policy"))
+	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done || !strings.Contains(out.Line, "the cluster refused") {
+		t.Fatalf("a refused update = %+v", out)
+	}
+	r.store.updateErr = errConflict
+	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done || !strings.Contains(out.Line, "changed after it was proposed") {
+		t.Fatalf("a conflicting update = %+v", out)
+	}
+}
+
+// liveOwnSchedule is name, the person's own, stamped under the live policy.
+func liveOwnSchedule(name string, owner TaskRequester) *unstructured.Unstructured {
+	u := schedule(name, &owner, false)
+	a := u.GetAnnotations()
+	a[agentScheduleCreatedUnderPolicyAnnotation] = testCreatorPolicyUID
+	u.SetAnnotations(a)
+	return u
 }

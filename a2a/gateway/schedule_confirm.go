@@ -69,6 +69,9 @@ type scheduleCanonicalMeta struct {
 	// and would void nearly every confirm; the generation moves only when
 	// the spec does.
 	Generation int64 `json:"generation,omitempty"`
+	// UID is the schedule an update was read from, so a schedule deleted
+	// and created again under the name is not the one confirmed.
+	UID string `json:"uid,omitempty"`
 }
 
 type scheduleCanonicalSpec struct {
@@ -247,11 +250,11 @@ func applyScheduleArguments(base scheduleContent, args scheduleWriteArguments) s
 
 // canonicalSchedule is c's canonical bytes for action, with the spec
 // generation an update was read at.
-func canonicalSchedule(action string, c scheduleContent, generation int64) ([]byte, error) {
+func canonicalSchedule(action string, c scheduleContent, generation int64, uid string) ([]byte, error) {
 	form := scheduleCanonical{
 		Version:  scheduleCanonicalVersion,
 		Action:   action,
-		Metadata: scheduleCanonicalMeta{Name: c.Name, Generation: generation},
+		Metadata: scheduleCanonicalMeta{Name: c.Name, Generation: generation, UID: uid},
 		Spec: scheduleCanonicalSpec{
 			Schedule:   c.Schedule,
 			Prompt:     c.Prompt,
@@ -283,8 +286,8 @@ func parseScheduleCanonical(raw []byte) (scheduleCanonical, error) {
 	if form.Action != scheduleActionCreate && form.Action != scheduleActionUpdate {
 		return form, fmt.Errorf("the proposal's change is %q, not create or update", form.Action)
 	}
-	if form.Action == scheduleActionUpdate && form.Metadata.Generation <= 0 {
-		return form, errors.New("the proposal's update names no version it was read at")
+	if form.Action == scheduleActionUpdate && (form.Metadata.Generation <= 0 || form.Metadata.UID == "") {
+		return form, errors.New("the proposal's update names no schedule and version it was read at")
 	}
 	return form, nil
 }
@@ -310,6 +313,7 @@ func scheduleProposalLabels(canonical []byte) ProposalLabels {
 		"action":                        "Change",
 		"metadata.name":                 "Name",
 		"metadata.generation":           "Version it was read at",
+		"metadata.uid":                  "Schedule ID",
 		"spec.schedule":                 "When (cron, UTC)",
 		"spec.prompt":                   "Prompt each run is given",
 		"spec.profileRef.name":          "AgentProfile",
@@ -388,6 +392,7 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 	}
 	var base scheduleContent
 	var generation int64
+	var uid string
 	switch action {
 	case scheduleActionCreate:
 		if reason := scheduleCapRefusal(items, call.requester); reason != "" {
@@ -406,8 +411,8 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 			return scheduleRefused(lib.ScheduleCodeRefused, reason)
 		}
 		base = contentFromSchedule(u)
-		generation = u.GetGeneration()
-		if generation <= 0 {
+		generation, uid = u.GetGeneration(), string(u.GetUID())
+		if generation <= 0 || uid == "" {
 			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule's version could not be read; nothing was proposed")
 		}
 	}
@@ -425,7 +430,7 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 			}
 		}
 	}
-	canonical, err := canonicalSchedule(action, c, generation)
+	canonical, err := canonicalSchedule(action, c, generation, uid)
 	if err != nil {
 		return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be put into its confirm form")
 	}
@@ -513,6 +518,9 @@ func (g *Gateway) commitScheduleProposal(ctx context.Context, p Proposal) Commit
 		if err != nil || u == nil || !scheduleOwnedBy(u, p.Requester) {
 			return CommitOutcome{Line: notDone + "no schedule of yours has that name now."}
 		}
+		if string(u.GetUID()) != form.Metadata.UID {
+			return CommitOutcome{Line: notDone + "the schedule was deleted and created again after it was proposed; ask again."}
+		}
 		if u.GetGeneration() != form.Metadata.Generation {
 			return CommitOutcome{Line: notDone + "the schedule changed after it was proposed; ask again."}
 		}
@@ -521,7 +529,15 @@ func (g *Gateway) commitScheduleProposal(ctx context.Context, p Proposal) Commit
 		}
 		setScheduleContent(u, c)
 		if err := g.scheduleStore.Update(ctx, u); err != nil {
-			return CommitOutcome{Line: notDone + "the schedule changed after it was proposed; ask again."}
+			g.log.Warn("schedule update failed", "proposal", p.ID, "name", c.Name, "err", err)
+			switch {
+			case apierrors.IsConflict(err) || apierrors.IsNotFound(err):
+				return CommitOutcome{Line: notDone + "the schedule changed after it was proposed; ask again."}
+			case apierrors.IsForbidden(err) || apierrors.IsInvalid(err):
+				return CommitOutcome{Line: notDone + "the cluster refused the change."}
+			default:
+				return CommitOutcome{Line: notDone + "the schedule could not be written."}
+			}
 		}
 		g.log.Info("schedule changed from a confirmed proposal", "proposal", p.ID, "name", c.Name, "requester", p.Requester.Subject, "backend", p.Requester.Backend)
 		return CommitOutcome{Done: true, Line: fmt.Sprintf("✅ Changed schedule %s.", c.Name)}
