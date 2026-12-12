@@ -1556,6 +1556,9 @@ _MAX_SILENT_TURNS = 3
 # abandoned. An idle keepalive dropping between turns is not a broken agent, and
 # retrying costs one poll interval against the whole delegated result.
 _MAX_TRANSPORT_FAILURES = 3
+# The pause before retrying a turn on a listener AGENT_URL names, where no
+# tunnel reset stands between attempts to give the relay time to recover.
+_AGENT_URL_RETRY_PAUSE = 2.0
 
 
 def _predates_run(created_at: int | None, floor: int | None) -> bool:
@@ -6103,6 +6106,7 @@ class KubeAgentsHarness(AgentHarness):
                         f"running; last failure: {exc}{tunnel_log}"
                     )
                 if not own_tunnel:
+                    time.sleep(_AGENT_URL_RETRY_PAUSE)
                     continue
                 try:
                     _reset_port_forward(local_port)
