@@ -151,8 +151,10 @@ type notifyFeedbackTarget interface {
 // conversation (Gateway.reports): under the root of the task it reported
 // on for a console post, under the key alone (root "") for a post into a
 // chat thread, so a reply under it can carry the report to the executor.
+// message is the id of the post the report landed as, which a click on one
+// of that post's buttons names.
 type notifyReportKeeper interface {
-	KeepReport(conversation, root, text string)
+	KeepReport(conversation, root, message, text string)
 }
 
 // notifyPostFeedback is the optional extension NotifyConversations
@@ -232,7 +234,13 @@ type Notifier struct {
 	// word, so a home shared or archived after it was learned receives no
 	// post; a check that cannot be made posts as before.
 	homeVerify func(ctx context.Context, home string) (refused string, err error)
-	poster     notifyPoster
+	// destinationVerify, when set, checks a schedule's destination before
+	// each post to it (schedule_destinations.go, checkDestination), and
+	// destinationUnchecked marks a backend with no such check (Teams). A
+	// route with neither posts to no destination.
+	destinationVerify    func(ctx context.Context, channel string) (refused string, err error)
+	destinationUnchecked bool
+	poster               notifyPoster
 	// backend names the route's backend on the posts it keeps
 	// (notify_refused.go): lib's NotifyPlatform name.
 	backend string
@@ -349,7 +357,7 @@ func NewTeamsNotifier(poster notifyPoster, home string, log *slog.Logger) (*Noti
 		log = slog.Default()
 	}
 	n := &Notifier{subject: lib.NotifySubjectTeams, home: home, poster: poster, log: log,
-		convPrefix: teamsKeyPrefix, backend: lib.NotifyPlatformTeams}
+		convPrefix: teamsKeyPrefix, backend: lib.NotifyPlatformTeams, destinationUnchecked: true}
 	n.threadOK = teamsThreadInHome
 	return n, nil
 }
@@ -504,6 +512,10 @@ type notifyJob struct {
 	// postConsole resolved it for the frame; "" when it named none. reply
 	// keeps the post under it.
 	rootTask string
+	// destination marks a scheduled report's post to its schedule's
+	// destination (postDestinationReport): home is then that channel, which
+	// passes checkDestination and not the home channel's check.
+	destination bool
 	// failed, when set, is handed the error behind a refusal just before the
 	// job is answered, so a requester in this process (postHomeReport) can
 	// read the error's type; the answer itself carries only its text.
@@ -536,9 +548,11 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 	// reply_to alone cannot tell them apart); into a chat thread
 	// (lib.ThreadKeyedConversation), under the key alone, for the next
 	// human turn there to take once, since a thread reply names no task.
+	// It is kept with the id of the post it landed as, for a click on one
+	// of that post's buttons, which is under that report alone.
 	if r.Error == "" && r.MessageID != "" && job.req.Report && (job.rootTask != "" || lib.ThreadKeyedConversation(job.req.Conversation)) {
 		if keeper, ok := n.conv.(notifyReportKeeper); ok {
-			keeper.KeepReport(job.req.Conversation, job.rootTask, job.req.Text)
+			keeper.KeepReport(job.req.Conversation, job.rootTask, r.MessageID, job.req.Text)
 		}
 	}
 	// After the answer, so the requester does not wait on the session lock,
@@ -891,7 +905,10 @@ func (n *Notifier) post(job notifyJob) {
 			return
 		}
 	}
-	if job.req.Conversation == "" && n.home == "" && job.home != "" && n.homeVerify != nil {
+	if job.destination && !n.checkDestination(job) {
+		return
+	}
+	if !job.destination && job.req.Conversation == "" && n.home == "" && job.home != "" && n.homeVerify != nil {
 		// One check per job, on the worker, for a home the file named: the
 		// CR's value is the install's word and is not checked.
 		ctx, cancel := context.WithTimeout(context.Background(), notifyHomeCheckTimeout)
@@ -958,7 +975,7 @@ func (n *Notifier) post(job notifyJob) {
 		}
 		if err != nil {
 			hint := ""
-			if job.req.Conversation == "" {
+			if job.req.Conversation == "" && !job.destination {
 				hint = n.homePostHint(err)
 			}
 			n.log.Error("notify post failed", "home", job.home, "thread", thread, "chunk", i+1, "err", err, "hint", hint)
@@ -1717,17 +1734,18 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 	return root
 }
 
-// KeepReport keeps a report the route posted into a conversation, under
-// the root of the task it reported on, or under the conversation alone
-// when root is "" (notifyReportKeeper).
-func (c gatewayConversations) KeepReport(conversation, root, text string) {
-	c.g.reports.put(conversation, root, text)
+// KeepReport keeps a report the route posted into a conversation as
+// message, under the root of the task it reported on, or under the
+// conversation alone when root is "" (notifyReportKeeper).
+func (c gatewayConversations) KeepReport(conversation, root, message, text string) {
+	c.g.reports.put(conversation, root, message, text)
 }
 
 // KeepPlantedReport keeps a report the inject door's plant route planted,
 // under the root it minted, in the plant route's own cache (ReportKeeper).
 func (c gatewayConversations) KeepPlantedReport(conversation, root, text string) {
-	c.g.planted.put(conversation, root, text)
+	// A planted report is no chat post: no message id, so no click names it.
+	c.g.planted.put(conversation, root, "", text)
 }
 
 func (c gatewayConversations) Post(conversation, text string) (string, error) {
