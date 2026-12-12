@@ -2547,7 +2547,20 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// A console client is told the task handed work to cards, as the
 		// relay tells it (relayTerminal): the fold read here carries the
 		// handoff too, so a heal-found end is not the one path without it.
+		// The terminal's mark, or the default, as relayTerminal draws it.
+		var terminal chatmsg.Reading
+		if task.FinalMessage != nil {
+			terminal = g.readChat(rec.Key, active.TaskID, chatmsg.Terminal, task.FinalMessage.Parts)
+		}
 		if isConsoleConversation(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
+			root, _ := rec.observedAs(active.TaskID)
+			rec.markCardsPending(root)
+		}
+		// A HandOffObserver (the inject door) takes the mark for either sign
+		// of cards, the hand-off artifact or a terminal mark that leaves
+		// them running, as the relay does.
+		if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) &&
+			(cardsPending(task.State, terminal) || handedOff(task.State, foldHandedOff(task))) {
 			root, _ := rec.observedAs(active.TaskID)
 			rec.markCardsPending(root)
 		}
@@ -2557,11 +2570,6 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// observeChildEnd.
 		g.observeEnded(rec, active.TaskID, task.State, source, finalMessageText(task))
 		rec.MarkTerminalObserved(active.TaskID)
-		// The terminal's mark, or the default, as relayTerminal draws it.
-		var terminal chatmsg.Reading
-		if task.FinalMessage != nil {
-			terminal = g.readChat(rec.Key, active.TaskID, chatmsg.Terminal, task.FinalMessage.Parts)
-		}
 		g.terminalMark(rec, active.TaskID, task.State, terminal)
 		healed, healedSource, healedTask, healedTerminal = true, source, task, terminal
 	case noFirstEventPastGrace(active, isTaskNotFound(err), g.cfg.FirstEventGrace, time.Now()):
@@ -3611,10 +3619,25 @@ func (g *Gateway) observeTaskTerminal(rec *SessionRecord, taskID string, state l
 	if g.spawner != nil {
 		g.kickCapQueue()
 	}
+	// A console chain's mark is the console frame's (consoleFrame takes it);
+	// any other conversation's goes to a HandOffObserver, the inject door,
+	// ahead of the terminal it rides on, and is taken here once.
+	if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) && rec.takeCardsPending(taskID) {
+		if observer, ok := g.adapter.(HandOffObserver); ok {
+			observer.TaskHandedOff(rec.Key, taskID)
+		}
+	}
 	if observer, ok := g.adapter.(TaskObserver); ok {
 		observer.TaskTerminal(rec.Key, taskID, state, source, reason)
 	}
 	g.consoleFrame(rec, taskID, state, source, reason)
+}
+
+// observesHandOffs is whether conversation's backend is a HandOffObserver
+// that takes the hand-off mark.
+func (g *Gateway) observesHandOffs(conversation string) bool {
+	observer, ok := g.adapter.(HandOffObserver)
+	return ok && observer.ObservesHandOffs(conversation)
 }
 
 // consoleFrame publishes a console conversation's terminal frame for the end

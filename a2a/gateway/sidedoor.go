@@ -405,6 +405,28 @@ func (s *sideDoorAdapter) TaskStarted(conversation, taskID string) {
 	}
 }
 
+// handOffObserverFor is the HandOffObserver that owns conversation: its door
+// when it is one, else the primary backend, when either implements it.
+func (s *sideDoorAdapter) handOffObserverFor(conversation string) (HandOffObserver, bool) {
+	if door := s.doorFor(conversation); door != nil {
+		observer, ok := door.(HandOffObserver)
+		return observer, ok
+	}
+	observer, ok := s.primary.(HandOffObserver)
+	return observer, ok
+}
+
+func (s *sideDoorAdapter) ObservesHandOffs(conversation string) bool {
+	observer, ok := s.handOffObserverFor(conversation)
+	return ok && observer.ObservesHandOffs(conversation)
+}
+
+func (s *sideDoorAdapter) TaskHandedOff(conversation, taskID string) {
+	if observer, ok := s.handOffObserverFor(conversation); ok {
+		observer.TaskHandedOff(conversation, taskID)
+	}
+}
+
 func (s *sideDoorAdapter) TaskTerminal(conversation, taskID string, state lib.TaskState, source TerminalSource, reason string) {
 	if door := s.doorFor(conversation); door != nil {
 		door.TaskTerminal(conversation, taskID, state, source, reason)

@@ -543,6 +543,9 @@ func (g *Gateway) healBatchChild(ctx context.Context, rec *SessionRecord, kid Ta
 			if isConsoleConversation(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
 				rec.markCardsPending(kid.rootID())
 			}
+			if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) {
+				rec.markCardsPending(kid.rootID())
+			}
 		}
 		_, result, reason := healedChildOutcome(task)
 		text := reason

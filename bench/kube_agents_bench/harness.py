@@ -439,6 +439,9 @@ _INJECT_STATUS_TURN_SUFFIX = "/status-"
 # reads both headers back; change them together.
 _RESULT_SECTION = "Result of delegated task {tid}:\n{text}"
 _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
+# A hand-off turn's acknowledgement under its own header, behind the delivered
+# sections (_lift_handoff_ack), so no section parser reads it as a report.
+_ACK_SECTION = chat_shape.ACK_HEADER_PREFIX + "{tid}:\n{text}"
 # What the gateway's relay and chunker add to a session child's posts
 # (a2a/gateway relay.go, text.go): the mark ahead of a question posted to the
 # room, the fence that closes a chunk cut inside a fenced block (the next
@@ -1535,6 +1538,7 @@ _RELAYED_SECTION_PREFIXES = (
 # skipped, is the body it attributes.
 _DELIVERED_HEADER_LINE = re.compile(
     r"(?:\A|\n)(?P<header>(?:Result of delegated task \S+|Question from delegated task \S+"
+    r"|Acknowledgement from delegating task \S+"
     r"|Artifact [^\n]* produced by delegated task \S+):)[ \t]*\n"
 )
 
@@ -1831,6 +1835,54 @@ def _lift_posts(text: str, posts: list[str], lifted: set[int]) -> str:
             current += post
     stretches.append(current)
     return "\n\n".join(part.strip() for part in stretches if part.strip())
+
+
+def _lift_handoff_ack(result: AgentResult, fold: inject.Fold, *, profile: bool) -> None:
+    """Grade a platform turn's hand-off acknowledgement as progress, behind the report.
+
+    The door is driven as Discord is, and on Discord, as on Slack, a turn that
+    hands the ask to kanban cards posts its acknowledgement ("reviewing
+    inference-gpu.") and the card's report follows. That is what the person
+    reads, and it stays; but left ahead of the delivered report, the
+    acknowledgement is graded as the answer's opening. With the door's
+    hand-off mark on the turn's terminal (:attr:`inject.Fold.handed_to_cards`)
+    and a card's result delivered under its header, the turn's own text moves
+    behind the delivered sections: the graded text opens on the report, and
+    nothing the turn said is dropped, since the mark says the turn filed cards,
+    not that it said nothing else (a turn can answer and file a card).
+
+    The turn's text goes under its own header (``_ACK_SECTION``), so the
+    report's section ends where it did and no parser reads the acknowledgement
+    as part of it: it counts as a message the thread received, never as a
+    result or the answer.
+
+    With no mark (a door older than it, or a turn that filed none), a chain
+    that did not complete, or no result delivered (a card that never
+    reported, or one that paused on a question), nothing changes: a turn whose card never reported is graded on
+    its own text and fails a check that wants the report's answer. The session
+    route and a profile-addressed turn have their own folds and are left to
+    them. Text whose part ahead of the sections is not the turn's posts joined
+    (a deliverable adopted from the stream) is left as it is.
+    """
+    if not fold.handed_to_cards or fold.terminal != inject.STATE_COMPLETED or fold.route == inject.ROUTE_SESSION or profile:
+        return
+    own = "".join(fold.shown_posts).strip()
+    if not own:
+        return
+
+    def behind(text: str) -> str:
+        first = _DELIVERED_HEADER_LINE.search(text)
+        if first is None or text[: first.start()].strip() != own:
+            return text
+        delivered = text[first.start() :].strip()
+        if not any(m.group("header").startswith(chat_shape.RESULT_HEADER_PREFIX) for m in _DELIVERED_HEADER_LINE.finditer(delivered)):
+            return text
+        return f"{delivered}\n\n" + _ACK_SECTION.format(tid=fold.task_id, text=own)
+
+    result.output = behind(str(result.output or ""))
+    final = str(result.metadata.get("final_message") or "")
+    if final:
+        result.metadata["final_message"] = behind(final)
 
 
 def _one_space(text: str) -> str:
@@ -7053,6 +7105,9 @@ class KubeAgentsHarness(AgentHarness):
                     return _infra_failure(str(exc))
             if not folds:
                 _fold_children(cards_found=False)
+            # A platform turn that handed the ask to cards: its own text goes
+            # behind a delivered report (#8908).
+            _lift_handoff_ack(result, exchange.fold, profile=target is not None)
             if folds[0] or covered:
                 return result
             turns = 0
@@ -7106,6 +7161,9 @@ class KubeAgentsHarness(AgentHarness):
                 )
             except _DelegationTransportExhausted as exc:
                 return _infra_failure(str(exc))
+            # The status-turn wait delivers its results here, after the lift
+            # above found none to open on.
+            _lift_handoff_ack(result, exchange.fold, profile=target is not None)
         return result
 
     def _stop_after_first_card(

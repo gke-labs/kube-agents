@@ -48,9 +48,14 @@ _FLAGS = (OPENS_ON_VERDICT, APOLOGY)
 # one was sent. verifiers.py reads the same two names.
 DELIVERED_HEADER = re.compile(
     r"^(?:Result of delegated task \S+|Question from delegated task \S+"
+    r"|Acknowledgement from delegating task \S+"
     r"|Artifact [^\n]* produced by delegated task \S+):\n",
     re.MULTILINE,
 )
+# A hand-off turn's own acknowledgement, moved behind the delivered sections
+# (harness._lift_handoff_ack): a message the thread received, so it counts as
+# one, but never a result or the answer.
+ACK_HEADER_PREFIX = "Acknowledgement from delegating task "
 RESULT_HEADER_PREFIX = "Result of delegated task "
 _QUESTION_HEADER_PREFIX = "Question from delegated task "
 _ARTIFACT_HEADER_PREFIX = "Artifact "
