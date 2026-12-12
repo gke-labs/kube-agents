@@ -409,6 +409,33 @@ class ParserTest(unittest.TestCase):
         self.assertTrue(eval_rosters.blocking_roster())
 
 
+class ReplayPresubmitCasesTest(unittest.TestCase):
+    """hack/eval/replay-presubmit-cases.txt: what EVAL_REPLAY_PRESUBMIT=true replays, read from the base.
+
+    hack/ci-env.sh refuses an entry that is not a case id, not a presubmit case
+    or listed twice, at deploy time, on every pull request with the switch on;
+    this holds the same on main, so a list that would stop those runs never
+    merges."""
+
+    def test_every_listed_case_is_a_presubmit_case_listed_once(self):
+        listed = eval_rosters.replay_presubmit_cases()
+        presubmit = set(eval_rosters.presubmit_cases())
+        for case in listed:
+            with self.subTest(case=case):
+                self.assertIn(case, presubmit)
+        self.assertEqual(len(listed), len(set(listed)), "a case is listed once")
+
+    def test_the_file_reads_one_case_id_per_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "replay-presubmit-cases.txt")
+            path.write_text("# header\n\n  a-probe  \nb.probe_2 # note\n")
+            self.assertEqual(eval_rosters.replay_presubmit_cases(path), ["a-probe", "b.probe_2"])
+            for bad in ("./tasks/a-probe/task.yaml", "a probe", "-a-probe", "a/b", "a" * 81):
+                with self.subTest(entry=bad), self.assertRaises(ValueError):
+                    path.write_text(f"a-probe\n{bad}\n")
+                    eval_rosters.replay_presubmit_cases(path)
+
+
 def write_tasks(root: pathlib.Path, tasks: dict[str, str]) -> pathlib.Path:
     """Scratch task files under `root`/<case>/task.yaml."""
     for case, body in tasks.items():
@@ -947,6 +974,10 @@ INJECT_LANE_REQUESTING = [
     # objective's pull_request_opened leaf allows one.
     "platform-agent-pdb-pull-request",
     "rca-remediation-pr",
+    # remediation-triage-option-reply-opens-that-option: a reply of
+    # `apply Option B` under a stored triage report opens the pull request
+    # for that option; its pull_request_opened leaf allows one.
+    "remediation-triage-option-reply-opens-that-option",
     # runbook-lookup-applies-and-cites-pr: follows the active runbook in
     # knowledge/runbook/order-api-pdb.md and submits the PDB pull request
     # citing the runbook (#5044); its pull_request_opened leaf allows one.

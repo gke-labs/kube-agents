@@ -102,9 +102,14 @@ func TestParseIdentityMapRejectsMapsItCannotServe(t *testing.T) {
 			want: `must land in account "APP"`,
 		},
 		{
-			name: "an entry in the console account",
-			raw:  `{"version":"v1","identities":[{"serviceAccount":"system:serviceaccount:ns:a","user":"a","account":"CONSOLE","grants":{"publish":["x.>"],"subscribe":["s.>"]}}]}`,
+			name: "an entry in the system account",
+			raw:  `{"version":"v1","identities":[{"serviceAccount":"system:serviceaccount:ns:a","user":"a","account":"SYS","grants":{"publish":["x.>"],"subscribe":["s.>"]}}]}`,
 			want: "will not mint into",
+		},
+		{
+			name: "a narrowed entry in the console account",
+			raw:  `{"version":"v1","identities":[{"serviceAccount":"system:serviceaccount:ns:a","user":"a","account":"CONSOLE","narrowing":"pod"}]}`,
+			want: `must land in account "APP"`,
 		},
 		{
 			name: "no grants at all",

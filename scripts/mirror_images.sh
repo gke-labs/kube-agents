@@ -11,7 +11,7 @@
 #
 # Destination naming is flat: "<prefix>/<the inventory entry's .name>".
 #
-#   quay.io/jetstack/cert-manager-controller:v1.21.3
+#   quay.io/jetstack/cert-manager-controller:v1.21.3@sha256:<digest>
 #     -> ${MIRROR_THIRD_PARTY_PREFIX}/cert-manager-controller:v1.21.3
 #
 # The name, not the repository's trailing segment. For most entries they are
@@ -176,10 +176,10 @@ if [ "$COPY_TOOL" = "docker" ] && [ "$DRY_RUN" -ne 1 ]; then
 fi
 
 # Drop the tag from a reference that carries both a tag and a digest, leaving
-# "repo@sha256:...". Eleven inventory entries pin that way — both Hindsight
-# images, debian, the A2A bus's NATS server and its three upgrade hops, nats-box, the NATS config
-# reloader, the NATS metrics exporter, and the Hermes base (through tags.env) —
-# and skopeo's docker:// transport refuses the combined form outright ("Docker
+# "repo@sha256:...". Every third-party entry of the inventory pins that way
+# (hack/check-image-inventory.sh holds them to it), and so do debian and the
+# Hermes base (through tags.env) among the build-time ones, and skopeo's
+# docker:// transport refuses the combined form outright ("Docker
 # references with both a tag and digest are currently not supported"), so a
 # skopeo host would fail exactly those copies and mirror everything else. The
 # digest half is the one to keep: it names the same manifest the tag resolved
