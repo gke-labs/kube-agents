@@ -109,10 +109,9 @@ func TestScheduleCreate_ProposesThenTheConfirmCreatesItStampedFromTheRecord(t *t
 	}
 }
 
-// The commit takes the creator from the record, whatever else the record's
-// change says: a proposal whose requester is another person stamps that
-// person, never the caller who happens to be serving.
-func TestScheduleCommit_StampsTheRecordsRequesterAlone(t *testing.T) {
+// The commit stamps the requester the record names: a record whose
+// requester is another person stamps that person, subject and backend both.
+func TestScheduleCommit_StampsTheRequesterTheRecordNames(t *testing.T) {
 	t.Parallel()
 	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-record", "chat-otter-0302")
 	c := applyScheduleArguments(scheduleContent{Name: "theirs-new"}, scheduleWriteArguments{
@@ -339,7 +338,14 @@ func TestScheduleCreate_ThePersonsPressCreatesIt(t *testing.T) {
 			Text: proposalConfirmPrefix + p.ID, Click: true, Viewer: "viewer-" + author, GatewayPressOn: p.MessageID}
 	}
 	press("1002", "press-other")
-	time.Sleep(300 * time.Millisecond)
+	waitFor(t, "the bystander told privately the press isn't theirs", func() bool {
+		for _, m := range r.adapter.privatePosts() {
+			if m.Text == proposalNotYoursNotice {
+				return true
+			}
+		}
+		return false
+	})
 	if w := r.store.written(); len(w) != 0 {
 		t.Fatalf("another person's press wrote %v", w)
 	}
@@ -472,4 +478,59 @@ func liveOwnSchedule(name string, owner TaskRequester) *unstructured.Unstructure
 	a[agentScheduleCreatedUnderPolicyAnnotation] = testCreatorPolicyUID
 	u.SetAnnotations(a)
 	return u
+}
+
+// A re-election that registers again before the earlier lease's end is
+// seen keeps the kind: only the registration still current is removed.
+func TestScheduleProposals_AQuickReelectionKeepsTheKind(t *testing.T) {
+	t.Parallel()
+	r := startScheduleRig(t, "discord:g1/t-confirm-reelect", "chat-otter-0314")
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
+	first, cancelFirst := context.WithCancel(context.Background())
+	r.g.registerScheduleProposals(first)
+	second, cancelSecond := context.WithCancel(context.Background())
+	defer cancelSecond()
+	r.g.registerScheduleProposals(second)
+	cancelFirst()
+	time.Sleep(100 * time.Millisecond)
+	if !r.g.scheduleConfirmReady() {
+		t.Fatal("the earlier lease's end removed the current registration")
+	}
+}
+
+// scheduleConfirmAllowedOn holds the one choice of where a schedule may be
+// confirmed. Today every conversation may, the A2A door's included; this
+// test names the function so a change there is a change here.
+func TestScheduleConfirmAllowedOn_EveryConversationToday(t *testing.T) {
+	t.Parallel()
+	for _, conversation := range []string{"discord:g1/t", "slack:C1/1.2", "a2a:caller/ctx-1", "inject:i-1"} {
+		if ok, line := scheduleConfirmAllowedOn(conversation); !ok || line != "" {
+			t.Errorf("scheduleConfirmAllowedOn(%q) = %v, %q; today every conversation may confirm", conversation, ok, line)
+		}
+	}
+}
+
+// The API server defaults what it stores (an empty delivery object, say):
+// a confirmed update over such a schedule still applies, and writes only the
+// fields the person set.
+func TestScheduleUpdate_AppliesOverAServerDefaultedSchedule(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	own := liveOwnSchedule("mine", mine)
+	_ = unstructured.SetNestedMap(own.Object, map[string]any{}, "spec", "delivery")
+	_ = unstructured.SetNestedField(own.Object, "Forbid", "spec", "concurrencyPolicy")
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-defaulted", "chat-otter-0315", own)
+	if ans := r.callWith(t, "update", map[string]any{"name": "mine", "prompt": "new"}); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("update = %+v", ans)
+	}
+	if out := r.g.commitScheduleProposal(context.Background(), r.openProposal(t)); !out.Done {
+		t.Fatalf("commit over a defaulted schedule = %+v", out)
+	}
+	u, _ := r.store.Get(context.Background(), "mine")
+	if p, _, _ := unstructured.NestedString(u.Object, "spec", "concurrencyPolicy"); p != "Forbid" {
+		t.Error("the update dropped a field the person doesn't set")
+	}
+	if got, _, _ := unstructured.NestedString(u.Object, "spec", "prompt"); got != "new" {
+		t.Errorf("prompt = %q", got)
+	}
 }
