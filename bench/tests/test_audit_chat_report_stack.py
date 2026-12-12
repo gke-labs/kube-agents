@@ -401,6 +401,9 @@ class CaseTest(unittest.TestCase):
             if yaml.safe_load(case.read_text(encoding="utf-8"))["infrastructure"].get("variables", {}).get(_AI_MODEL_PLANT)
         }
         self.assertEqual(on, {_AI_SECURITY_CASE})
+        main = _MAIN_TF.read_text(encoding="utf-8")
+        self.assertRegex(main, re.escape("count") + r"\s*=\s*" + re.escape("var.ai_model_defects") + r"\s*\?\s*1\s*:\s*0")
+        self.assertRegex(main, r"depends_on\s*=\s*\[\s*" + re.escape("module.ai_model_defects") + r"\s*\]")
 
     def test_the_ai_security_case_reads_the_workload_the_plant_writes(self):
         # The plant is ai-model-defects' workload, in the namespace the case
