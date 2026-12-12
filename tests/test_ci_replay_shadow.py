@@ -1720,6 +1720,11 @@ class PreparePresubmitCacheTest(_LifecycleBase):
         fetch = textwrap.dedent(f"""\
             import os, sys
             open({str(self.calls)!r}, "a").write("fetch WHOSE " + " ".join(sys.argv[1:]) + "\\n")
+            if os.environ.get("FAKE_FETCH_PARTIAL"):
+                # A download cut off part way: one answer under --dest, then the exit code.
+                dest = os.path.join(sys.argv[sys.argv.index("--dest") + 1], "alts", "fp")
+                os.makedirs(dest, exist_ok=True)
+                open(os.path.join(dest, "answer.json"), "w").write("{{}}")
             sys.exit(int(os.environ.get("FAKE_FETCH_RC", "0")))
         """)
         seed = textwrap.dedent(f"""\
@@ -1803,6 +1808,14 @@ class PreparePresubmitCacheTest(_LifecycleBase):
         self.assertIn("every request goes live", proc.stderr)
         self.assertIn("list_failed_permission_denied", proc.stderr, "the missing read grant is named")
 
+    def test_a_fetch_that_fails_part_way_leaves_nothing_to_seed(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1", FAKE_FETCH_PARTIAL="1")
+        fetch = calls[0].split()[2:]
+        self.assertEqual(values["seed-dir"], dict(zip(fetch, fetch[1:]))["--dest"])
+        self.assertEqual(os.listdir(values["seed-dir"]), [], "the partial download is not left for the collector")
+        self.assertEqual([c.split()[0] for c in calls], ["fetch"], "nothing is seeded now")
+        self.assertIn("every request goes live", proc.stderr)
+
     def test_a_seed_that_fails_warns_and_the_collector_seeds_later(self):
         proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_SEED_RC="1")
         self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
@@ -1838,6 +1851,11 @@ class PreparePresubmitEmptyListTest(PreparePresubmitCacheTest):
     def test_a_fetch_that_fails_runs_live_with_a_warning(self):
         proc, calls, _ = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1")
         self.assertEqual(calls, [], "nothing is fetched, so nothing can fail")
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_fetch_that_fails_part_way_leaves_nothing_to_seed(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1", FAKE_FETCH_PARTIAL="1")
+        self.assertEqual((calls, values["seed-dir"]), ([], ""), "nothing is fetched, so no directory is left")
         self.assertNotIn("WARNING", proc.stderr)
 
     def test_a_seed_that_fails_warns_and_the_collector_seeds_later(self):
