@@ -621,7 +621,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 		}
 		ctx = context.WithValue(ctx, secretRedactionKey{}, plan)
 	}
-	// Config Connector's GKE cluster and node pool objects carry the customer's node metadata
+	// The Config Connector kinds in kccMetadataKinds carry the customer's VM metadata
 	// (nodemetadata.go); under the same policy switch their values are redacted.
 	if h.policy.RedactSecrets && isKCCNodeMetadataResource(info) {
 		ctx = context.WithValue(ctx, nodeMetadataRedactionKey{}, rewriteNodeMetadataRequest(out.Header, info))

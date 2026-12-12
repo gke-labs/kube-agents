@@ -205,7 +205,7 @@ stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt 
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
 since even a dry-run patch can reveal a value. For the same reason, `update` and `patch` on
-Config Connector `containerclusters` and `containernodepools` are refused too. Redaction covers what the Secrets API returns, not
+the Config Connector kinds that hold VM metadata are refused too. Redaction covers what the Secrets API returns, not
 what a workload prints: in `read-write`, a pod that echoes a Secret exposes it through its log.
 To redact, the handler asks the API server for a Secret's metadata only (or the `Table` kubectl
 requests), then rebuilds the Secret the caller asked for with each value replaced by base64 of

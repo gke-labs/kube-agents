@@ -1,0 +1,426 @@
+{
+  "kcc_commit": "b434036a95bbce0315e51e2e5ea4c27acd8f94e4",
+  "kinds": [
+    {
+      "group": "container.cnrm.cloud.google.com",
+      "kind": "ContainerCluster",
+      "resource": "containerclusters",
+      "paths": [
+        {
+          "path": "spec.nodeConfig.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "container.cnrm.cloud.google.com",
+      "kind": "ContainerNodePool",
+      "resource": "containernodepools",
+      "paths": [
+        {
+          "path": "spec.nodeConfig.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstance",
+      "resource": "computeinstances",
+      "paths": [
+        {
+          "path": "spec.metadata",
+          "shape": "pairs"
+        },
+        {
+          "path": "spec.metadataStartupScript",
+          "shape": "string"
+        }
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceTemplate",
+      "resource": "computeinstancetemplates",
+      "paths": [
+        {
+          "path": "spec.metadata",
+          "shape": "pairs"
+        },
+        {
+          "path": "spec.metadataStartupScript",
+          "shape": "string"
+        }
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeProjectMetadata",
+      "resource": "computeprojectmetadatas",
+      "paths": [
+        {
+          "path": "spec.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceSetting",
+      "resource": "computeinstancesettings",
+      "paths": [
+        {
+          "path": "spec.metadata.items",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputePerInstanceConfig",
+      "resource": "computeperinstanceconfigs",
+      "paths": [
+        {
+          "path": "spec.preservedState.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionPerInstanceConfig",
+      "resource": "computeregionperinstanceconfigs",
+      "paths": [
+        {
+          "path": "spec.preservedState.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocCluster",
+      "resource": "dataprocclusters",
+      "paths": [
+        {
+          "path": "spec.config.gceClusterConfig.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocWorkflowTemplate",
+      "resource": "dataprocworkflowtemplates",
+      "paths": [
+        {
+          "path": "spec.placement.managedCluster.config.gceClusterConfig.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebookInstance",
+      "resource": "notebookinstances",
+      "paths": [
+        {
+          "path": "spec.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebookInstanceV2",
+      "resource": "notebookinstancev2s",
+      "paths": [
+        {
+          "path": "spec.gceSetup.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebooksRuntime",
+      "resource": "notebooksruntimes",
+      "paths": [
+        {
+          "path": "spec.virtualMachine.virtualMachineConfig.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "tpu.cnrm.cloud.google.com",
+      "kind": "TPUVirtualMachine",
+      "resource": "tpuvirtualmachines",
+      "paths": [
+        {
+          "path": "spec.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "tpu.cnrm.cloud.google.com",
+      "kind": "TPUQueuedResource",
+      "resource": "tpuqueuedresources",
+      "paths": [
+        {
+          "path": "spec.tpu.nodeSpec[].node.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationMigratingVM",
+      "resource": "vmmigrationmigratingvms",
+      "paths": [
+        {
+          "path": "spec.computeEngineTargetDefaults.metadata",
+          "shape": "map"
+        },
+        {
+          "path": "status.observedState.recentCloneJobs[].computeEngineTargetDetails.metadata",
+          "shape": "map"
+        },
+        {
+          "path": "status.observedState.recentCutoverJobs[].computeEngineTargetDetails.metadata",
+          "shape": "map"
+        }
+      ]
+    },
+    {
+      "group": "hypercomputecluster.cnrm.cloud.google.com",
+      "kind": "HypercomputeClusterCluster",
+      "resource": "hypercomputeclusterclusters",
+      "paths": [
+        {
+          "path": "spec.orchestrator.slurm.loginNodes.startupScript",
+          "shape": "string"
+        },
+        {
+          "path": "spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript",
+          "shape": "string"
+        }
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformNotebookRuntimeTemplate",
+      "resource": "aiplatformnotebookruntimetemplates",
+      "paths": [
+        {
+          "path": "spec.softwareConfig.postStartupScriptConfig.postStartupScript",
+          "shape": "string"
+        }
+      ]
+    }
+  ],
+  "reviewed_not_instance_metadata": [
+    "AIPlatformArtifact aiplatform spec.metadata",
+    "AIPlatformBatchPredictionJob aiplatform spec.explanationSpec.metadata",
+    "AIPlatformBatchPredictionJob aiplatform spec.unmanagedContainerModel.containerSpec.startupProbe",
+    "AIPlatformCachedContent aiplatform spec.contents[].parts[].videoMetadata",
+    "AIPlatformCachedContent aiplatform spec.systemInstruction.parts[].videoMetadata",
+    "AIPlatformCachedContent aiplatform status.observedState.usageMetadata",
+    "AIPlatformContext aiplatform spec.metadata",
+    "AIPlatformExecution aiplatform spec.metadata",
+    "AIPlatformFeatureView aiplatform status.observedState.bigtableMetadata",
+    "AIPlatformModel aiplatform spec.containerSpec.startupProbe",
+    "AIPlatformModel aiplatform spec.explanationSpec.metadata",
+    "AIPlatformModel aiplatform spec.metadata",
+    "AIPlatformModelDeploymentMonitoringJob aiplatform status.observedState.latestMonitoringPipelineMetadata",
+    "AIPlatformModelMonitor aiplatform spec.explanationSpec.metadata",
+    "AIPlatformNotebookRuntimeTemplate aiplatform spec.softwareConfig.postStartupScriptConfig",
+    "AIPlatformNotebookRuntimeTemplate aiplatform spec.softwareConfig.postStartupScriptConfig.postStartupScriptBehavior",
+    "AIPlatformNotebookRuntimeTemplate aiplatform spec.softwareConfig.postStartupScriptConfig.postStartupScriptURL",
+    "AIPlatformPipelineJob aiplatform status.observedState.jobDetail.pipelineContext.metadata",
+    "AIPlatformPipelineJob aiplatform status.observedState.jobDetail.pipelineRunContext.metadata",
+    "AIPlatformPipelineJob aiplatform status.observedState.jobDetail.taskDetails[].execution.metadata",
+    "AIPlatformPipelineJob aiplatform status.observedState.templateMetadata",
+    "AIPlatformSchedule aiplatform status.observedState.createPipelineJobRequest.pipelineJob.jobDetail.pipelineContext.metadata",
+    "AIPlatformSchedule aiplatform status.observedState.createPipelineJobRequest.pipelineJob.jobDetail.pipelineRunContext.metadata",
+    "AIPlatformSchedule aiplatform status.observedState.createPipelineJobRequest.pipelineJob.jobDetail.taskDetails[].execution.metadata",
+    "AIPlatformSchedule aiplatform status.observedState.createPipelineJobRequest.pipelineJob.templateMetadata",
+    "APIHubAPI apihub status.observedState.sourceMetadata",
+    "APIHubVersion apihub status.observedState.sourceMetadata",
+    "AgentRegistrySkill agentregistry status.observedState.frontmatter.metadata",
+    "AutoMLDataset automl spec.imageClassificationDatasetMetadata",
+    "AutoMLDataset automl spec.imageObjectDetectionDatasetMetadata",
+    "AutoMLDataset automl spec.textClassificationDatasetMetadata",
+    "AutoMLDataset automl spec.textExtractionDatasetMetadata",
+    "AutoMLDataset automl spec.textSentimentDatasetMetadata",
+    "AutoMLDataset automl spec.translationDatasetMetadata",
+    "BatchJob batch spec.allocationPolicy.instances[].instanceTemplate",
+    "BigQueryTable bigquery spec.externalDataConfiguration.objectMetadata",
+    "CCInsightsConversation contactcenterinsights spec.callMetadata",
+    "CCInsightsConversation contactcenterinsights spec.qualityMetadata",
+    "CCInsightsConversation contactcenterinsights status.observedState.latestSummary.metadata",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].articleSuggestion.metadata",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].conversationSummarizationSuggestion.metadata",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].faqAnswer.metadata",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].smartComposeSuggestion.metadata",
+    "CCInsightsConversation contactcenterinsights status.observedState.runtimeAnnotations[].smartReply.metadata",
+    "CCInsightsConversation contactcenterinsights status.observedState.transcript.transcriptSegments[].dialogflowSegmentMetadata",
+    "CCInsightsQaQuestion contactcenterinsights spec.tuningMetadata",
+    "CESApp ces spec.metadata",
+    "ChronicleRule chronicle status.observedState.metadata",
+    "CloudDeployRelease clouddeploy status.observedState.targetRenders{}.metadata",
+    "CloudDeployRollout clouddeploy status.observedState.metadata",
+    "CloudIOTDevice cloudiot spec.metadata",
+    "CloudSecurityComplianceFrameworkDeployment cloudsecuritycompliance spec.cloudControlMetadata",
+    "CloudSecurityComplianceFrameworkDeployment cloudsecuritycompliance status.observedState.ccDeployments[].cloudControlMetadata",
+    "CloudSecurityComplianceFrameworkDeployment cloudsecuritycompliance status.observedState.ccGroupDeployments[].ccDeployments[].cloudControlMetadata",
+    "ComputeFirewall compute spec.logConfig.metadata",
+    "ComputeInstanceSetting compute spec.metadata",
+    "ComputeRolloutPlan compute spec.waves[].validation.timeBasedValidationMetadata",
+    "ComputeSubnetwork compute spec.logConfig.metadata",
+    "ContainerCluster container spec.nodeConfig.workloadMetadataConfig.nodeMetadata",
+    "ContainerNodePool container spec.nodeConfig.workloadMetadataConfig.nodeMetadata",
+    "ContentWarehouseDocumentSchema contentwarehouse spec.propertyDefinitions[].isMetadata",
+    "DataLabelingEvaluationJob datalabeling spec.evaluationJobConfig.inputConfig.classificationMetadata",
+    "DataLabelingEvaluationJob datalabeling spec.evaluationJobConfig.inputConfig.textMetadata",
+    "DataformConfig dataform status.observedState.internalMetadata",
+    "DataformFolder dataform status.observedState.internalMetadata",
+    "DataformReleaseConfig dataform status.observedState.internalMetadata",
+    "DataformTeamFolder dataform status.observedState.internalMetadata",
+    "DataformWorkflowConfig dataform status.observedState.internalMetadata",
+    "DataformWorkspace dataform status.observedState.internalMetadata",
+    "DataformWorkspace dataform status.observedState.privateResourceMetadata",
+    "DataplexEnvironment dataplex spec.sessionSpec.enableFastStartup",
+    "DataprocCluster dataproc spec.config.gceClusterConfig",
+    "DataprocNodeGroup dataproc spec.nodeGroupConfig.startupConfig",
+    "DataprocWorkflowTemplate dataproc spec.placement.managedCluster.config.gceClusterConfig",
+    "DesignCenterApplication designcenter status.observedState.deploymentGroupMetadata",
+    "DesignCenterApplication designcenter status.observedState.deploymentMetadata",
+    "DesignCenterApplication designcenter status.observedState.templateMetadata",
+    "DesignCenterApplication designcenter status.observedState.templateMetadata.uiMetadata",
+    "DesignCenterApplicationTemplate designcenter status.observedState.templateMetadata",
+    "DesignCenterApplicationTemplate designcenter status.observedState.templateMetadata.uiMetadata",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.helmChartMetadata",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.inferredMetadata",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.inferredMetadata.templateMetadata",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.inferredMetadata.templateMetadata.uiMetadata",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.templateMetadata",
+    "DesignCenterCatalogTemplateRevision designcenter status.observedState.templateMetadata.uiMetadata",
+    "DialogflowCXFlow dialogflowcx spec.eventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowCXFlow dialogflowcx spec.eventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowCXFlow dialogflowcx spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowCXFlow dialogflowcx spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowCXPage dialogflowcx spec.entryFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowCXPage dialogflowcx spec.entryFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowCXPage dialogflowcx spec.eventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowCXPage dialogflowcx spec.eventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowCXPage dialogflowcx spec.form.parameters[].fillBehavior.initialPromptFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowCXPage dialogflowcx spec.form.parameters[].fillBehavior.initialPromptFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowCXPage dialogflowcx spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowCXPage dialogflowcx spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowCXPage dialogflowcx spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowCXPage dialogflowcx spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowConversationModel dialogflow spec.articleSuggestionModelMetadata",
+    "DialogflowConversationModel dialogflow spec.smartReplyModelMetadata",
+    "DialogflowFlow dialogflow spec.eventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowFlow dialogflow spec.eventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowFlow dialogflow spec.eventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowFlow dialogflow spec.eventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowFlow dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowFlow dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowFlow dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowFlow dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowFlow dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowFlow dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowFlow dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowFlow dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.entryFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.entryFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.entryFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.entryFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.eventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.eventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.eventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.eventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.initialPromptFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.initialPromptFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.initialPromptFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.initialPromptFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.form.parameters[].fillBehavior.repromptEventHandlers[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.knowledgeConnectorSettings.triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowPage dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowPage dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowPlaybook dialogflow spec.handlers[].eventHandler.fulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowPlaybook dialogflow spec.handlers[].eventHandler.fulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowPlaybook dialogflow spec.handlers[].eventHandler.fulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowPlaybook dialogflow spec.handlers[].eventHandler.fulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowPlaybook dialogflow spec.handlers[].lifecycleHandler.fulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowPlaybook dialogflow spec.handlers[].lifecycleHandler.fulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowPlaybook dialogflow spec.handlers[].lifecycleHandler.fulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowPlaybook dialogflow spec.handlers[].lifecycleHandler.fulfillment.messages[].liveAgentHandoff.metadata",
+    "DialogflowTransitionRouteGroup dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.conversationSuccess.metadata",
+    "DialogflowTransitionRouteGroup dialogflow spec.transitionRoutes[].triggerFulfillment.conditionalCases[].cases[].caseContent[].message.liveAgentHandoff.metadata",
+    "DialogflowTransitionRouteGroup dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].conversationSuccess.metadata",
+    "DialogflowTransitionRouteGroup dialogflow spec.transitionRoutes[].triggerFulfillment.messages[].liveAgentHandoff.metadata",
+    "DiscoveryEngineConversation discoveryengine spec.messages[].reply.summary.summaryWithMetadata",
+    "DiscoveryEngineConversation discoveryengine spec.messages[].reply.summary.summaryWithMetadata.citationMetadata",
+    "DiscoveryEngineDataConnector discoveryengine spec.dataConnector.metadata",
+    "DiscoveryEngineSession discoveryengine status.observedState.turns[].detailedAnswer.references[].chunkInfo.documentMetadata",
+    "DiscoveryEngineSession discoveryengine status.observedState.turns[].detailedAssistAnswer.replies[].groundedContent.textGroundingMetadata",
+    "DiscoveryEngineSession discoveryengine status.observedState.turns[].detailedAssistAnswer.replies[].groundedContent.textGroundingMetadata.references[].documentMetadata",
+    "DiscoveryEngineWidgetConfig discoveryengine status.observedState.collectionComponents[].metadata",
+    "DocumentAIProcessorVersion documentai status.observedState.document_schema.metadata",
+    "GKEBackupBackup gkebackup status.observedState.clusterMetadata",
+    "GKEHubMembership gkehub status.endpoint.kubernetesMetadata",
+    "LoggingLogMetric logging spec.metricDescriptor.metadata",
+    "ManagedKafkaConsumerGroup managedkafka status.observedState.topics{}.partitions[].metadata",
+    "ModelArmorFloorSetting modelarmor spec.floorSettingMetadata",
+    "ModelArmorTemplate modelarmor spec.templateMetadata",
+    "MonitoringMetricDescriptor monitoring spec.metadata",
+    "NetworkConnectivityServiceConnectionMap networkconnectivity spec.consumerPSCConfigs[].producerInstanceMetadata",
+    "NetworkConnectivityServiceConnectionMap networkconnectivity status.observedState.consumerPSCConnections[].errorInfo.metadata",
+    "NetworkConnectivityServiceConnectionMap networkconnectivity status.observedState.consumerPSCConnections[].producerInstanceMetadata",
+    "NetworkConnectivityServiceConnectionPolicy networkconnectivity status.observedState.pscConnections[].errorInfo.metadata",
+    "NetworkManagementVPCFlowLogsConfig networkmanagement spec.metadata",
+    "NetworkServicesAuthzExtension networkservices spec.metadata",
+    "NetworkServicesLBEdgeExtension networkservices spec.extensionChains[].extensions[].metadata",
+    "NetworkServicesLBRouteExtension networkservices spec.extensionChains[].extensions[].metadata",
+    "NetworkServicesLBRouteExtension networkservices spec.metadata",
+    "NetworkServicesLBTrafficExtension networkservices spec.extensionChains[].extensions[].metadata",
+    "NetworkServicesLBTrafficExtension networkservices spec.metadata",
+    "NotebookInstance notebooks spec.postStartupScript",
+    "NotebooksEnvironment notebooks spec.postStartupScript",
+    "NotebooksRuntime notebooks spec.softwareConfig.postStartupScript",
+    "NotebooksRuntime notebooks spec.softwareConfig.postStartupScriptBehavior",
+    "PubSubSubscription pubsub spec.bigqueryConfig.writeMetadata",
+    "PubSubSubscription pubsub spec.cloudStorageConfig.avroConfig.writeMetadata",
+    "PubSubSubscription pubsub spec.pushConfig.noWrapper.writeMetadata",
+    "RunInstance run spec.containers[].resources.startupCPUBoost",
+    "RunInstance run spec.containers[].startupProbe",
+    "RunJob run spec.template.template.containers[].startupProbe",
+    "RunService run spec.template.containers[].resources.startupCpuBoost",
+    "RunService run spec.template.containers[].startupProbe",
+    "RunWorkerPool run spec.template.containers[].resources.startupCPUBoost",
+    "RunWorkerPool run spec.template.containers[].startupProbe",
+    "VertexAIIndex vertexai spec.metadata",
+    "VertexAITrainingPipeline aiplatform spec.modelToUpload.containerSpec.startupProbe",
+    "VertexAITrainingPipeline aiplatform spec.modelToUpload.explanationSpec.metadata",
+    "VertexAITrainingPipeline aiplatform spec.modelToUpload.metadata",
+    "VertexAITrainingPipeline aiplatform status.observedState.trainingTaskMetadata",
+    "VertexAITuningJob aiplatform status.observedState.tuningDataStats.supervisedTuningDataStats.userDatasetExamples[].parts[].videoMetadata",
+    "VisionAIApplication visionai spec.applicationConfigs.nodes[].nodeConfig.vertexCustomConfig.attachApplicationMetadata"
+  ],
+  "notes": {
+    "NetworkConnectivityServiceConnectionMap networkconnectivity spec.consumerPSCConfigs[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain.",
+    "NetworkConnectivityServiceConnectionMap networkconnectivity status.observedState.consumerPSCConnections[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain."
+  }
+}

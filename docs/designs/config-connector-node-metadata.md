@@ -1,26 +1,30 @@
 # Config Connector node metadata: what a read returns
 
-**Status:** the rule below is in effect in kube-proxy, the broker's MCP relay and the broker's own
-`kubectl`.
+**Status:** the rule below is in effect in kube-proxy for every kind in the table, and in the broker's
+MCP relay and the broker's own `kubectl` for `ContainerCluster` and `ContainerNodePool`.
 
 ## Context
 
-Config Connector manages GKE clusters and node pools as Kubernetes objects: `ContainerCluster` and
-`ContainerNodePool` in the `container.cnrm.cloud.google.com` group. Both carry the node metadata
-the customer sets on the cluster's nodes, at `spec.nodeConfig.metadata`, as a map of string to
-string. We treat those values the way the GKE API path already treats the same field
-(`gcloud container clusters describe` and the gke MCP cluster and node-pool tools): keys are
-shown, values aren't.
+Config Connector manages Google Cloud resources as Kubernetes objects. Several of its kinds carry
+the metadata the customer sets on Compute Engine VMs, startup scripts included: GKE clusters and
+node pools (`ContainerCluster` and `ContainerNodePool`, at `spec.nodeConfig.metadata`), VM
+instances and templates, Dataproc clusters, Notebooks and TPU VMs, among others. We treat those
+values the way the GKE API path already treats the node metadata field (`gcloud container clusters
+describe` and the gke MCP cluster and node-pool tools): keys are shown, values aren't.
 
-This document is the one statement of the rule. Each read path that can return these objects
-applies it, and points here rather than restating it.
+This document is the one statement of the rule. Each read path applies it to the kinds listed for
+it under "Where it applies", and points here rather than restating it.
 
 ## The rule
 
-For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
+For a read of one of the kinds below, at any version:
 
-- Each value under `spec.nodeConfig.metadata` becomes `[REDACTED]`. Every key stays, so an
-  agent can still see which keys are set.
+- Each metadata value at the kind's paths becomes `[REDACTED]`. A path holds one of three shapes:
+  - a map of key to value (`spec.nodeConfig.metadata`): every key stays;
+  - a list of key/value pairs (`ComputeInstance`'s `spec.metadata`): every `key` stays. A pair
+    with any field other than `key` and `value` is refused;
+  - a script (`spec.metadataStartupScript`): the whole string becomes `[REDACTED]`.
+- A path step marked `[]` is each item of a list. A null item at such a step is skipped.
 - Every annotation value becomes `[REDACTED]`, and every annotation key stays, except for the
   Config Connector settings listed below. Any annotation can hold a copy of the object, eg
   `kubectl.kubernetes.io/last-applied-configuration`, another deploy tool's record of what it
@@ -39,48 +43,82 @@ For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
   `"true (node metadata values are redacted by the credential proxy)"`.
 - Nothing else in the object changes.
 
+| Kind                                | Group                                       | Paths                                                                                                                                                                                                     |
+| ----------------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ContainerCluster`                  | `container.cnrm.cloud.google.com`           | `spec.nodeConfig.metadata`                                                                                                                                                                                |
+| `ContainerNodePool`                 | `container.cnrm.cloud.google.com`           | `spec.nodeConfig.metadata`                                                                                                                                                                                |
+| `ComputeInstance`                   | `compute.cnrm.cloud.google.com`             | `spec.metadata` (pairs), `spec.metadataStartupScript` (script)                                                                                                                                            |
+| `ComputeInstanceTemplate`           | `compute.cnrm.cloud.google.com`             | `spec.metadata` (pairs), `spec.metadataStartupScript` (script)                                                                                                                                            |
+| `ComputeProjectMetadata`            | `compute.cnrm.cloud.google.com`             | `spec.metadata`                                                                                                                                                                                           |
+| `ComputeInstanceSetting`            | `compute.cnrm.cloud.google.com`             | `spec.metadata.items`                                                                                                                                                                                     |
+| `ComputePerInstanceConfig`          | `compute.cnrm.cloud.google.com`             | `spec.preservedState.metadata`                                                                                                                                                                            |
+| `ComputeRegionPerInstanceConfig`    | `compute.cnrm.cloud.google.com`             | `spec.preservedState.metadata`                                                                                                                                                                            |
+| `DataprocCluster`                   | `dataproc.cnrm.cloud.google.com`            | `spec.config.gceClusterConfig.metadata`                                                                                                                                                                   |
+| `DataprocWorkflowTemplate`          | `dataproc.cnrm.cloud.google.com`            | `spec.placement.managedCluster.config.gceClusterConfig.metadata`                                                                                                                                          |
+| `NotebookInstance`                  | `notebooks.cnrm.cloud.google.com`           | `spec.metadata`                                                                                                                                                                                           |
+| `NotebookInstanceV2`                | `notebooks.cnrm.cloud.google.com`           | `spec.gceSetup.metadata`                                                                                                                                                                                  |
+| `NotebooksRuntime`                  | `notebooks.cnrm.cloud.google.com`           | `spec.virtualMachine.virtualMachineConfig.metadata`                                                                                                                                                       |
+| `TPUVirtualMachine`                 | `tpu.cnrm.cloud.google.com`                 | `spec.metadata`                                                                                                                                                                                           |
+| `TPUQueuedResource`                 | `tpu.cnrm.cloud.google.com`                 | `spec.tpu.nodeSpec[].node.metadata`                                                                                                                                                                       |
+| `VMMigrationMigratingVM`            | `vmmigration.cnrm.cloud.google.com`         | `spec.computeEngineTargetDefaults.metadata`, `status.observedState.recentCloneJobs[].computeEngineTargetDetails.metadata`, `status.observedState.recentCutoverJobs[].computeEngineTargetDetails.metadata` |
+| `HypercomputeClusterCluster`        | `hypercomputecluster.cnrm.cloud.google.com` | `spec.orchestrator.slurm.loginNodes.startupScript` (script), `spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript` (script)                                                                  |
+| `AIPlatformNotebookRuntimeTemplate` | `aiplatform.cnrm.cloud.google.com`          | `spec.softwareConfig.postStartupScriptConfig.postStartupScript` (script)                                                                                                                                  |
+
+A path not marked otherwise is a map.
+
 It covers every response that carries one of these objects: get, list, watch events, the `status`
 subresource, a Table row's embedded object, and a delete's answer. A PartialObjectMetadata
 response carries no spec, so only the annotation step applies.
 
-Update and patch on these two kinds, and on their subresources, are refused, dry run or not.
-A write answers with the stored object, and a JSON patch can copy a metadata value into a field
-the rule keeps. The Secret redaction refuses the same two verbs for the same reason. Changes to
-these objects go through the customer's GitOps repo, not through `kubectl`.
+Update and patch on these kinds, and on their subresources, are refused, dry run or not. A write
+answers with the stored object, and a JSON patch can copy a metadata value into a field the rule
+keeps. The Secret redaction refuses the same two verbs for the same reason. Changes to these
+objects go through the customer's GitOps repo, not through `kubectl`.
 
-A Table of either kind may have only the API server's Name column and the CRDs' printer columns
+A Table of these kinds may have only the API server's Name column and the CRDs' printer columns
 (Age, Ready, Status, Status Age), none of which reads spec. A Table with any other column is
-refused, so a printer column added to the CRD later can't carry a value in a cell. The broker's
-paths read the printed table, so they also allow kubectl's `NAMESPACE` column (and, on the
-broker's `kubectl`, the label columns), and each row's cells must sit under those columns, one
-word each.
+refused, so a printer column added to the CRD later can't carry a value in a cell. Each row may
+have no more cells than the Table has columns. The broker's paths read the printed table, so they
+also allow kubectl's `NAMESPACE` column (and, on the broker's `kubectl`, the label columns), and
+each row's cells must sit under those columns, one word each.
 
 A reply the path can't read is refused, not passed through. That means a body that isn't JSON,
-an object of some other kind, or a `spec`, `nodeConfig` or `metadata` of the wrong type. kube-proxy
+an object of some other kind, or any step on a metadata path of the wrong type. kube-proxy
 answers with a 502 Status (a watch ends with an ERROR event), as its Secret redaction does.
 
-The broker's `kubectl` can't redact every form a read takes, so on these two kinds it refuses
-`describe`, output formats other than a table, `name`, `yaml`, `json` and (for `get`) `wide`,
-watches, `--sort-by` on a field other than name, namespace or creation time, `wait --for=jsonpath`,
-the verbosity flags `-v` and `--vmodule` (a verbose log prints each response whole), and arguments
-it can't read. A read counts as one of these two kinds when a word in it that isn't a flag names
-either kind, `gcp` or `all`, or when any word names their group, so a few reads of other objects
-are refused too. It reads the arguments as kubectl's flag parser does, so the token after a flag that
-takes a value is that flag's value. A help request passes, since kubectl then reads nothing. A raw
-read of their collections, which the broker's raw path rule admits for Config Connector groups,
-is parsed as JSON and redacted, and must name its kind. Output it can't read, or that
-was cut short, is withheld: the command's output is replaced by a note.
+The broker's `kubectl` can't redact every form a read takes, so on `ContainerCluster` and
+`ContainerNodePool` it refuses `describe`, output formats other than a table, `name`, `yaml`, `json`
+and (for `get`) `wide`, watches, `--sort-by` on a field other than name, namespace or creation time,
+`wait --for=jsonpath`, the verbosity flags `-v` and `--vmodule` (a verbose log prints each response
+whole), and arguments it can't read. A read counts as one of these two kinds when a word in it that
+isn't a flag names either kind, `gcp` or `all`, or when any word names their group, so a few reads of
+other objects are refused too. It reads the arguments as kubectl's flag parser does, so the token
+after a flag that takes a value is that flag's value. A help request passes, since kubectl then reads
+nothing. A raw read of their collections, which the broker's raw path rule admits for Config
+Connector groups, is parsed as JSON and redacted, and must name its kind. Output it can't read, or
+that was cut short, is withheld: the command's output is replaced by a note.
 
-The rule is a list of two kinds. It is not a walk of every custom resource, and other Config
-Connector kinds pass unchanged.
+The rule is a list of kinds.
+
+### How the list was made
+
+The list comes from a review of every CRD in Config Connector at commit
+`b434036a95bbce0315e51e2e5ea4c27acd8f94e4`. Every field at any depth of a served version whose name
+is `metadata`, ends in `metadata`, starts with `metadataFrom`, contains `startup`, or is
+`instanceTemplate` or `gceClusterConfig` was a candidate. Each was judged. The ones that hold VM metadata are the table above. The
+others, and why, are in `k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json`, which
+kube-proxy's tests hold the table to.
+
+To review a newer Config Connector, run `hack/kcc-instance-metadata-sweep.py` on a checkout of it
+with `--check` against that file. It prints each candidate the record doesn't account for.
 
 ## Where it applies
 
-| Path             | Callers                                                             | Where                                                                                                                          |
-| ---------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| kube-proxy       | `kubectl` in the shell sandbox and session pods                     | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on unless `KUBE_PROXY_REDACT_SECRETS` is false (the operator sets it to true) |
-| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds   | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
-| broker `kubectl` | every caller of `/v1/exec`, a profile worker's `kubectl` among them | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's exec route for every caller                     |
+| Path             | Callers                                                             | Kinds                                      | Where                                                                                                                          |
+| ---------------- | ------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| kube-proxy       | `kubectl` in the shell sandbox and session pods                     | every kind in the table                    | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on unless `KUBE_PROXY_REDACT_SECRETS` is false (the operator sets it to true) |
+| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds   | `ContainerCluster` and `ContainerNodePool` | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
+| broker `kubectl` | every caller of `/v1/exec`, a profile worker's `kubectl` among them | `ContainerCluster` and `ContainerNodePool` | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's exec route for every caller                     |
 
 kube-proxy asks the API server for JSON on these resources, with no content encoding. The
 caller keeps the view it asked for (a Table, PartialObjectMetadata or the object), always in its
