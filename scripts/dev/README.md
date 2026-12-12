@@ -8,7 +8,7 @@ shared helpers two of them source live in the sibling [`../installer/`](../insta
 | Script                                     | What it does                                                                            |
 | ------------------------------------------ | --------------------------------------------------------------------------------------- |
 | `audit_canary_compare.py`                  | Compares each recent canary run of a fleet audit with the live run beside it, read-only |
-| `check_image_override.py`                  | Checks that the images an agent image override points the operator at exist (see below) |
+| `check_image_override.py`                  | Checks the images an agent image override or a sandbox pin needs exist (see below)      |
 | `dev_rebuild_agent.sh`                     | Rebuilds the agent, its two sidecars and the shell sandbox, and redeploys (see below)   |
 | `measure_kubectl_admission_overhead.sh`    | Times kubectl with and without its wrapper inside a pod; prints p50 and p95 (see below) |
 | `profile_kubectl_costs.py`                 | Profiles each fleet-wide `kubectl get` and writes `deploy/sandbox/kubectl-costs.json`   |
@@ -28,8 +28,8 @@ the `PlatformAgent` (the same registry path and tag): `platform-agent`, `credent
 `spec.harness.experimental.shellSandbox.image`, because the agent runs skill scripts in the sandbox
 from that image's copy of the skills. The pin outlives operator and agent upgrades, and the operator reports
 `ShellSandboxPinned` while it differs from the operator's own image, so returning the install to a
-release starts with `make dev-rebuild-agent ARGS="platform --clear-sandbox-pin"`, which removes the pins it wrote (the sandbox repository at a `dev-` tag) from every
-`PlatformAgent`, leaves any other pin in place, waits for the
+release starts with `make dev-rebuild-agent ARGS="platform --clear-sandbox-pin"`, which removes every pin of the shape it writes (an `agent-sandbox` image at a `dev-` tag,
+in any registry) from every `PlatformAgent`, warns about and leaves any other pin, waits for the
 `<agent>-shell` StatefulSet to roll off the pinned image, and reads back the image its pod runs.
 `kube-proxy` and the `a2a-*` images follow the operator's image, so a rebuild does not move them.
 Before it patches the `PlatformAgent` it runs `check_image_override.py` and stops if a derived

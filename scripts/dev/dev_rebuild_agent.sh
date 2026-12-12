@@ -35,9 +35,9 @@ readonly SANDBOX_STATEFULSET_SUFFIX="-shell"
 readonly SANDBOX_POD_ORDINAL_SUFFIX="-0"
 readonly SANDBOX_CONTAINER_NAME="shell"
 readonly SANDBOX_PIN_JSON_PATH="/spec/harness/experimental/shellSandbox/image"
-# The pins this script writes: the sandbox repository at a dev tag. The clear
-# mode removes only these, so a pin to a mirror or to the operator's own image,
-# set on purpose, stays.
+# The shape of the pins this script writes: an agent-sandbox image, in any
+# registry, at a dev tag. The clear mode removes only pins of this shape, so a
+# pin of another shape that the rebuild did not overwrite stays.
 readonly DEV_TAG_PREFIX="dev-"
 # How long the operator gets to move the StatefulSet off the pinned image, and
 # the rollout after it.
@@ -360,6 +360,8 @@ execute_clear_sandbox_pin() {
   local instances
   instances=$(kubectl get "${CR_RESOURCE}" -A -o jsonpath='{range .items[*]}{.metadata.namespace}:{.metadata.name}:{.spec.harness.experimental.shellSandbox.image}{"\n"}{end}') || return 1
   local inst ns rest name pinned sts template image attempt
+  SANDBOX_PINS_CLEARED=0
+  SANDBOX_PINS_LEFT=0
   for inst in $instances; do
     ns="${inst%%:*}"
     rest="${inst#*:}"
@@ -370,7 +372,8 @@ execute_clear_sandbox_pin() {
       continue
     fi
     if [[ "$pinned" != */"${SANDBOX_IMAGE_NAME}:${DEV_TAG_PREFIX}"* ]]; then
-      print_info "${CR_KIND} '${name}' in '${ns}' pins '${pinned}', which this script did not write; left in place."
+      print_warning "${CR_KIND} '${name}' in '${ns}' pins '${pinned}', which is not a pin this script writes; left in place."
+      SANDBOX_PINS_LEFT=$((SANDBOX_PINS_LEFT + 1))
       continue
     fi
     print_info "Removing the shell sandbox pin '${pinned}' from ${CR_KIND} '${name}' in '${ns}'..."
@@ -396,6 +399,7 @@ execute_clear_sandbox_pin() {
       return 1
     fi
     print_success "Shell sandbox of '${name}' in '${ns}' runs the operator's image '${image}'."
+    SANDBOX_PINS_CLEARED=$((SANDBOX_PINS_CLEARED + 1))
   done
 }
 
@@ -403,7 +407,11 @@ execute_clear_sandbox_pin() {
 if [ "$CLEAR_SANDBOX_PIN" -eq 1 ]; then
   run_step "1. Connect to Host GKE Cluster" verify_kubeconfig execute_kubeconfig 0
   run_step "2. Clear the Shell Sandbox Pin" verify_clear_sandbox_pin execute_clear_sandbox_pin 0
-  echo -e "\n${C_GREEN}${C_BOLD}Shell sandbox pin cleared for ${SELECTED_AGENT}.${C_RESET}"
+  if [ "${SANDBOX_PINS_LEFT:-0}" -gt 0 ]; then
+    echo -e "\n${C_YELLOW}${C_BOLD}Cleared ${SANDBOX_PINS_CLEARED:-0} shell sandbox pin(s); left ${SANDBOX_PINS_LEFT} that this script did not write (above). Remove those by hand if the install is going back to a release.${C_RESET}"
+  else
+    echo -e "\n${C_GREEN}${C_BOLD}Cleared ${SANDBOX_PINS_CLEARED:-0} shell sandbox pin(s) for ${SELECTED_AGENT}.${C_RESET}"
+  fi
   exit 0
 fi
 

@@ -272,7 +272,8 @@ next manifest are never patched back, so compare the live `PlatformAgent` spec w
 (`spec.harness.experimental.shellSandbox.image`, which `scripts/dev/dev_rebuild_agent.sh` sets) is
 in neither manifest on a stock install, so an upgrade or rollback leaves it, and the sandbox stays
 on the dev build while the agent moves on; clear it with `dev_rebuild_agent.sh
---clear-sandbox-pin` as part of the restore.
+--clear-sandbox-pin` as part of the restore. That clears the `agent-sandbox:dev-*` pins the rebuild
+writes and warns about any other pin, which it leaves.
 
 ## Limits
 
