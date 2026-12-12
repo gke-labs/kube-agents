@@ -18,7 +18,7 @@
 # gcr.io/distroless/static, not static-debian12, which is a different
 # repository and therefore a different pin.
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static
 ARG DISTROLESS_VERSION=nonroot
 
@@ -43,7 +43,8 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/verifier ./cmd/verifier
 # license and NOTICE of each Go module in the image's binaries, Go's own, and
 # this repository's LICENSE (a2a/LICENSE, a copy of the root one that
 # tests/test_license_notices.py holds identical), as hack/licenses/notices.sh
-# writes them for the images built from the repository root.
+# writes them for the images built from the repository root, without the
+# other license and notice files that the script adds.
 RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/verifier \
       --allowed_licenses="$GO_LICENSES_ALLOWED" --ignore github.com/gke-labs/kube-agents/ \
  && CGO_ENABLED=0 GOOS=linux go-licenses save ./cmd/verifier \

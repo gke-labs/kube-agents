@@ -202,7 +202,7 @@
       "name": "litellm",
       "origin": "third-party",
       "repository": "ghcr.io/berriai/litellm",
-      "tag": "v1.108.18",
+      "tag": "v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080",
       "override": "LITELLM_IMAGE",
       "pulledBy": "The LiteLLM gateway, from either the chart or the kustomize integration.",
       "description": "The model gateway the agent's baked default endpoint points at."
@@ -211,7 +211,7 @@
       "name": "fluent-bit",
       "origin": "third-party",
       "repository": "docker.io/fluent/fluent-bit",
-      "tag": "5.2.1",
+      "tag": "5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d",
       "override": "FLUENT_BIT_IMAGE",
       "pulledBy": "The logging sidecar the operator injects into every agent pod.",
       "description": "Ships agent container logs off the pod."
@@ -283,7 +283,7 @@
       "name": "github-token-minter-server",
       "origin": "third-party",
       "repository": "us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server",
-      "tag": "v2.7.1-amd64",
+      "tag": "v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e",
       "override": "GITHUB_MINTER_IMAGE",
       "pulledBy": "The optional GitHub integration.",
       "description": "Mints short-lived GitHub App tokens for the GitOps workflow."
@@ -310,7 +310,7 @@
       "name": "cert-manager-controller",
       "origin": "third-party",
       "repository": "quay.io/jetstack/cert-manager-controller",
-      "tag": "v1.21.3",
+      "tag": "v1.21.3@sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc",
       "pulledBy": "cert-manager, installed by the full-install composition unless enable_cert_manager is false.",
       "description": "Issues the webhook serving certificates the operator's webhooks need."
     },
@@ -318,7 +318,7 @@
       "name": "cert-manager-cainjector",
       "origin": "third-party",
       "repository": "quay.io/jetstack/cert-manager-cainjector",
-      "tag": "v1.21.3",
+      "tag": "v1.21.3@sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f",
       "pulledBy": "cert-manager, installed by the full-install composition unless enable_cert_manager is false.",
       "description": "Injects CA bundles into webhook configurations."
     },
@@ -326,7 +326,7 @@
       "name": "cert-manager-webhook",
       "origin": "third-party",
       "repository": "quay.io/jetstack/cert-manager-webhook",
-      "tag": "v1.21.3",
+      "tag": "v1.21.3@sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458",
       "pulledBy": "cert-manager, installed by the full-install composition unless enable_cert_manager is false.",
       "description": "cert-manager's own admission webhook."
     },
@@ -334,7 +334,7 @@
       "name": "cert-manager-acmesolver",
       "origin": "third-party",
       "repository": "quay.io/jetstack/cert-manager-acmesolver",
-      "tag": "v1.21.3",
+      "tag": "v1.21.3@sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7",
       "pulledBy": "cert-manager's controller, via its --acme-http01-solver-image flag. Never pulled by kube-agents itself; the copy exists so a mirrored cert-manager install can point the flag at it.",
       "description": "Solver pod cert-manager runs for ACME HTTP-01 challenges."
     },
@@ -342,7 +342,7 @@
       "name": "cert-manager-startupapicheck",
       "origin": "third-party",
       "repository": "quay.io/jetstack/cert-manager-startupapicheck",
-      "tag": "v1.21.3",
+      "tag": "v1.21.3@sha256:1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1",
       "pulledBy": "cert-manager, installed by the full-install composition unless enable_cert_manager is false. Runs once per install as a post-install hook Job.",
       "description": "One-shot check that the cert-manager API is actually serving before the install is declared done."
     },
@@ -371,9 +371,9 @@
       "name": "golang",
       "origin": "build-time",
       "repository": "docker.io/library/golang",
-      "tag": "1.27-alpine",
+      "tag": "1.27.5-alpine",
       "buildArg": "GOLANG_IMAGE",
-      "pulledBy": "deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages, and deploy/sandbox/Dockerfile (yq-builder stage).",
+      "pulledBy": "deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools and hack/ghes-proxy/Dockerfile builder stages, and deploy/sandbox/Dockerfile (yq-builder stage).",
       "description": "Go toolchain for the operator, kube-proxy, k8s-api-proxy, and k8s-event-watcher builds, and for the yq binary of the agent sandbox, which is compiled from source."
     },
     {

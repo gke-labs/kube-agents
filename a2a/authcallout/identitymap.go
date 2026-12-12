@@ -26,20 +26,25 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
-// AccountControl and AccountApp are the two NATS accounts the callout will
-// issue a user into: control-plane writers in TRUSTED and runtime workloads in
-// APP. Session and profile workers' narrowed identities are minted only into
+// AccountControl, AccountApp and AccountConsole are the NATS accounts the
+// callout will issue a user into: control-plane writers in TRUSTED, runtime
+// workloads in APP, and the web console server in CONSOLE. Session and profile workers' narrowed identities are minted only into
 // AccountApp, and the dispatcher's (NarrowingDispatcher) only into
 // AccountControl.
 const (
 	AccountControl = "TRUSTED"
 	AccountApp     = "APP"
+	// AccountConsole holds the console-side principals. The browser's
+	// credentials there are static; the web console server's is a callout
+	// principal keyed on the console pod's ServiceAccount (#9208), and
+	// never a narrowed one (narrowed entries land in APP or TRUSTED).
+	AccountConsole = "CONSOLE"
 )
 
 // mintableAccounts is every NATS account the callout will issue a user into.
 //
 // Anything outside this list - $SYS above all - is refused at parse time.
-var mintableAccounts = []string{AccountControl, AccountApp}
+var mintableAccounts = []string{AccountControl, AccountApp, AccountConsole}
 
 const (
 	// ServiceAccountPrefix is how the Kubernetes TokenReview API spells a

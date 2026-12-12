@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import http.server
+import json
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -841,3 +844,57 @@ def test_an_attached_line_for_another_task_does_not_count(monkeypatch):
     transport, _ = _plant_transport(monkeypatch, reads=[{}])
     turn = planted_report.PlantedTurn(result=_result("a"), conversation="inject:c", task_id="task-reply", answer="a")
     assert transport.report_attached(turn) is False
+
+
+class _RecordingListener(http.server.BaseHTTPRequestHandler):
+    authorizations: list[str] = []
+
+    def do_GET(self) -> None:  # noqa: N802
+        type(self).authorizations.append(self.headers.get("Authorization", ""))
+        out = json.dumps({"entries": []}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+def test_a_restart_whose_door_port_another_listener_holds_is_unavailable_at_once(monkeypatch):
+    """After the roll the tunnel is respawned; a listener this run did not
+    open on the door's port is refused at once rather than read with the
+    token or waited on for the door-back window."""
+    _RecordingListener.authorizations = []
+    listener = http.server.HTTPServer(("127.0.0.1", 0), _RecordingListener)
+    threading.Thread(target=listener.serve_forever, daemon=True).start()
+    monkeypatch.delenv("AGENT_INJECT_URL", raising=False)
+    monkeypatch.setenv("AGENT_INJECT_TOKEN", "inject-token")
+    monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(listener.server_port))
+    monkeypatch.setattr(harness, "_gateway_door_target", lambda agent_service, service: f"svc/{service}")
+    monkeypatch.setattr(harness.gateway_restart, "restart", lambda *a, **kw: {"rolled": True})
+
+    def _no_kubectl(cmd, **kwargs):
+        raise AssertionError(f"kubectl spawned: {cmd}")
+
+    monkeypatch.setattr(harness.subprocess, "Popen", _no_kubectl)
+    now = [0.0]
+    slept: list[float] = []
+
+    def _sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    t = harness._InjectPlantTransport(
+        harness.KubeAgentsHarness(), "run-1", "case-1", "1", sleep=_sleep, clock=lambda: now[0]
+    )
+    try:
+        with pytest.raises(planted_report.PlantUnavailable):
+            t.restart_gateway("inject:c")
+    finally:
+        listener.shutdown()
+        listener.server_close()
+
+    assert _RecordingListener.authorizations == []
+    assert slept == []

@@ -506,7 +506,7 @@ spec:
         # this container's log; model calls through the proxy then fail on its
         # certificate.
         - name: outbound-ca-trust
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           command:
             - sh
@@ -546,7 +546,7 @@ spec:
       {{- end }}
       containers:
         - name: litellm-container
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           args: ["--config", "/app/config.yaml", "--port", "8080"]
           securityContext:
@@ -1064,7 +1064,7 @@ spec:
             - name: REPLAY_LITELLM_CONFIG_CHECKSUM
               value: {{ $checksumInput | sha256sum | quote }}
             - name: REPLAY_LITELLM_IMAGE
-              value: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+              value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
             - name: REPLAY_JOB_KIND
               value: {{ $replayShadowJob.kind | default "" | quote }}
             - name: REPLAY_JOB_PROJECT

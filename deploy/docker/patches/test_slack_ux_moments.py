@@ -463,6 +463,33 @@ class PrEventTest(unittest.TestCase):
         self.assertTrue(content.startswith("I opened PR #99 in fleet-config and it auto-merged."))
         self.assertEqual(chat["headline"], "I opened PR #99 in fleet-config and it auto-merged.")
 
+    def test_a_draft_pr_event_says_draft_on_slack_and_chat_notify(self):
+        draft_event = {**self.EVENT, "state": "open", "draft": True}
+        headline = "I opened draft PR #99 in fleet-config. It's yours to review and mark ready."
+        adapter = _Adapter()
+        self.assertTrue(_run(runtime.pr_event(adapter, SUB, draft_event, self.NOTE)))
+        self.assertEqual(adapter.posts[0]["blocks"][0]["text"]["text"], f"*{headline}*")
+
+        runtime._announced.clear()
+        sent = []
+
+        class StandIn:
+            async def send_chat(self, chat_id, content, chat, update="", metadata=None):
+                sent.append((content, chat))
+                return SimpleNamespace(success=True)
+
+        self.assertTrue(_run(runtime.pr_event(StandIn(), SUB, draft_event, self.NOTE)))
+        (content, chat), = sent
+        self.assertTrue(content.startswith(headline))
+        self.assertEqual(chat["headline"], headline)
+
+        for not_true in (False, "true", 1, None):
+            with self.subTest(draft=not_true):
+                runtime._announced.clear()
+                adapter = _Adapter()
+                self.assertTrue(_run(runtime.pr_event(adapter, SUB, {**self.EVENT, "draft": not_true}, self.NOTE)))
+                self.assertIn("I opened PR #99 in fleet-config. It's yours to review.", adapter.posts[0]["text"])
+
     def test_open_or_non_string_state_falls_back_to_review_headline(self):
         for state in ("open", "", None, 42):
             with self.subTest(state=state):

@@ -3,7 +3,7 @@
 # a full reference rather than a shared prefix. Defaults are upstream, so an
 # ordinary build is unchanged.
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static
 ARG DISTROLESS_VERSION=nonroot
 
@@ -54,7 +54,8 @@ RUN if [ -n "$PREBUILT_BINARY" ] && [ -f "${TARGETPLATFORM}/${PREBUILT_BINARY}" 
 # The build fails on a dependency whose license is not allowed; then the license
 # and NOTICE of each Go module in the manager, Go's own, and this repository's LICENSE (k8s-operator/LICENSE, a copy of the root one that
 # tests/test_license_notices.py holds identical), as hack/licenses/notices.sh
-# writes them for the images built from the repository root.
+# writes them for the images built from the repository root, without the
+# other license and notice files that the script adds.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go-licenses check ./cmd \
       --allowed_licenses="$GO_LICENSES_ALLOWED" --ignore github.com/gke-labs/kube-agents/ \
  && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go-licenses save ./cmd \

@@ -13,6 +13,9 @@ BAD_SKILLS := $(wildcard agents/*/defaults/skills/*)
 # GOLANG_VERSION is the one tag among them: a mirrored golang copy is frozen at
 # one patch, and the builder stages run with GOTOOLCHAIN=local, so when a `go`
 # directive moves past that patch, a rebuild needs a tag that names a newer one.
+# The default tag names a patch, so a mirror needs a fresh
+# `make mirror-images INCLUDE=build-time` after a Go bump, and a build with an
+# older GOLANG_VERSION does not have the fixes of that patch.
 # Each list holds it where its Dockerfile declares the arg. It counts from the
 # make command line only: the golang image exports an environment variable of
 # the same name (a bare version, no `-alpine`), and a build inside such a
@@ -1080,7 +1083,7 @@ docs-check-prose: ## Fail when a published site page's prose is out of step with
 docs-check-context-budget:
 	@python3 scripts/check_context_budget.py
 
-docs-check-upgrade-releases: ## Fail when an upgrade-table row names a tagged release that does not contain the commit that added it (or the one docs/upgrade-table-traces.txt names), or says pending after a release contains it, or sits out of newest-first order, and hold each docs/upgrade-pending/ fragment to the same rule (needs the full history and the release tags).
+docs-check-upgrade-releases: ## Fail when an upgrade-table row is labelled pending (an unshipped change is a docs/upgrade-pending/ fragment), names a tagged release that does not contain the commit that added it (or the one docs/upgrade-table-traces.txt names), or sits out of newest-first order; and when a fragment is malformed, duplicates another change text, or is in a release (after 48 hours, on a push to main) (needs the full history and the release tags).
 	@python3 scripts/check_upgrade_table_releases.py
 
 docs-check-pr-template: ## Fail when a section of .github/PULL_REQUEST_TEMPLATE.md tells the author to delete it, opens with a condition and names no one-line answer for the rest, or holds a comment the description readers split on (why: .agents/rules/pre_pr_review.md).

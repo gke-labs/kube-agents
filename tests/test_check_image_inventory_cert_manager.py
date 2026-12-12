@@ -45,6 +45,7 @@ _CALL_SITE_PATTERN = r"^check_cert_manager_version$"
 
 _VERSION = "v1.21.3"
 _OTHER_VERSION = "v1.21.2"
+_DIGEST = "sha256:" + "a" * 64
 _CERT_MANAGER_NAMES = ("cert-manager-controller", "cert-manager-webhook")
 _UNRELATED_IMAGE = {"name": "busybox", "tag": "1.37"}
 
@@ -103,6 +104,20 @@ class CheckCertManagerVersionTest(unittest.TestCase):
         result = _run_check(_variables_tf(_default(_VERSION)), _example(_VERSION), self._all_at(_VERSION))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
+
+    def test_a_pin_by_tag_and_digest_is_compared_on_its_tag(self):
+        """images.json pins each entry as tag@sha256:<digest>, and the chart
+        version is the tag half alone."""
+        pinned = self._all_at(f"{_VERSION}@{_DIGEST}")
+        with self.subTest(default=_VERSION):
+            result = _run_check(_variables_tf(_default(_VERSION)), _example(_VERSION), pinned)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+        with self.subTest(default=_OTHER_VERSION):
+            result = _run_check(_variables_tf(_default(_OTHER_VERSION)), _example(_OTHER_VERSION), pinned)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            for name in _CERT_MANAGER_NAMES:
+                self.assertIn(f"pins '{name}' at '{_VERSION}@{_DIGEST}'", result.stderr)
 
     def test_terraform_default_behind_the_inventory_fails_per_entry(self):
         result = _run_check(

@@ -27,6 +27,9 @@ type mapper struct {
 	answered map[string]bool
 	usage    coreagentwire.Usage
 	final    string
+	// reads is the class of each failed read_file call, which the
+	// read-failure plugin records before the call's result reaches here.
+	reads *readFailures
 }
 
 func newMapper(emit func(coreagentwire.Event)) *mapper {
@@ -66,7 +69,13 @@ func (m *mapper) observe(ev *session.Event) {
 			m.answered[id] = true
 			out, _ := json.Marshal(p.FunctionResponse.Response)
 			_, failed := p.FunctionResponse.Response["error"]
-			m.emit(coreagentwire.Event{Type: coreagentwire.TypeToolResult, ID: id, Tool: p.FunctionResponse.Name, Text: string(out), Failed: failed})
+			// Taken whatever the result, so a class never outlives its call.
+			class := m.reads.take(id)
+			ev := coreagentwire.Event{Type: coreagentwire.TypeToolResult, ID: id, Tool: p.FunctionResponse.Name, Text: string(out), Failed: failed}
+			if failed && p.FunctionResponse.Name == readFileTool {
+				ev.ErrorClass = class
+			}
+			m.emit(ev)
 		case p.Text != "":
 			kind := coreagentwire.TypeText
 			if p.Thought {
