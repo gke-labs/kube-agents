@@ -14137,8 +14137,11 @@ class TestEvidenceCommandsArePasteable(unittest.TestCase):
 
 class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
     """§2.14 sets itself aside where a group binding covers ServiceAccounts,
-    and the manifest has to say so: a cluster where the check did not run
-    and a clean cluster must not read the same."""
+    and the manifest has to say so in the cluster's notes: a cluster where
+    the check held back and a clean cluster must not read the same. The
+    grant is a lasting posture, so it is no coverage gap: 2.14 stays in
+    `commands`, the run is not partial for it, and an open 2.14 finding on
+    the cluster resolves."""
 
     SLUG = "unbound-sa-automount"
     # The four bindings Kubernetes ships to every-principal groups.
@@ -14156,6 +14159,18 @@ class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
         pod["spec"]["serviceAccountName"] = "api-sa"
         return pod
 
+    @staticmethod
+    def broad(name):
+        binding = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
+        binding["metadata"]["name"] = name
+        return binding
+
+    @staticmethod
+    def namespace_grant(ns, name):
+        binding = role_binding("ClusterRole", "view", [subject("Group", f"system:serviceaccounts:{ns}")], ns=ns)
+        binding["metadata"]["name"] = name
+        return binding
+
     def run_cluster(self, namespaces, extra_bindings=()):
         rbac = []
         for role, group in self.BASELINE:
@@ -14172,92 +14187,95 @@ class TestUnboundSaSetAsideIsRecorded(unittest.TestCase):
         self.assertEqual(result["outcome"], "collected", result.get("error"))
         return result
 
-    def unevaluated(self, result):
-        return {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+    def assert_no_gap(self, result):
+        """2.14 ran as far as the cluster lets it: no gap, so findings resolve."""
+        self.assertNotIn(self.SLUG, {e["check"] for e in result.get("checks_unevaluated") or []})
+        self.assertNotIn(self.SLUG, {e["check"] for e in result.get("checks_not_applicable") or []})
+        self.assertFalse(result.get("limitations"))
+        self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
 
     def flagged_namespaces(self, result):
         return {c["namespace"] for c in result["candidates"] if c["check"] == self.SLUG}
 
-    def test_a_broad_binding_records_the_check_unevaluated_and_names_the_binding(self):
-        broad = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
-        broad["metadata"]["name"] = "browse-all"
-        result = self.run_cluster(["shop"], [broad])
-        self.assertIn(self.SLUG, self.unevaluated(result))
-        self.assertIn("browse-all", self.unevaluated(result)[self.SLUG])
-        self.assertNotIn(self.SLUG, {e["check"] for e in result.get("checks_not_applicable") or []})
-        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+    def test_a_broad_binding_is_noted_with_the_binding_and_the_workload_it_hid(self):
+        result = self.run_cluster(["shop"], [self.broad("browse-all")])
         self.assertEqual(self.flagged_namespaces(result), set())
+        self.assert_no_gap(result)
+        notes = result.get("notes") or ""
+        self.assertIn(self.SLUG, notes)
+        self.assertIn("ClusterRoleBinding/browse-all", notes)
+        self.assertIn("1 workload", notes)
+        self.assertIn("Pod/shop/app", notes)
 
-    def test_the_drafted_report_names_the_set_aside_check_and_the_binding(self):
+    def test_the_published_document_carries_the_note_and_no_gap(self):
         # What a run publishes: `draft` builds the document from the manifest
-        # and `finish` reports the cluster's gap from its `limitations`.
-        broad = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
-        broad["metadata"]["name"] = "browse-all"
-        result = self.run_cluster(["shop"], [broad])
+        # and `finish` reports a gap only from the manifest's gap fields.
+        result = self.run_cluster(["shop"], [self.broad("browse-all")])
         manifest = {"version": 1, "audit": "compliance-audit", "clusters": [result]}
         draft = audit_report.draft_findings(manifest, "compliance-audit")
         for finding in draft["findings"]:
             finding["recommendation"] = {"action": "a", "rationale": "r", "risk": "k"}
         validated = audit_report.validate_findings(copy.deepcopy(draft), "compliance-audit")
         audit_report.cross_check_manifest(validated, manifest)
-        gaps = audit_report.coverage_gaps(validated)
-        self.assertTrue(
-            any(self.SLUG in gap and "browse-all" in gap for gap in gaps),
-            gaps,
-        )
+        audit_report.adopt_collector_notes(validated, manifest)
+        self.assertEqual(audit_report.coverage_gaps(validated), [])
+        notes = [entry["note"] for entry in audit_report.scope_note_entries(validated)]
+        self.assertTrue(any(self.SLUG in n and "browse-all" in n for n in notes), notes)
 
-    def test_a_namespace_group_grant_is_named_and_the_rest_of_the_cluster_still_runs(self):
-        grant = role_binding("ClusterRole", "view", [subject("Group", "system:serviceaccounts:storefront")], ns="storefront")
-        grant["metadata"]["name"] = "catalog-readers"
-        result = self.run_cluster(["storefront", "billing"], [grant])
+    def test_a_namespace_group_grant_is_noted_and_the_rest_of_the_cluster_still_runs(self):
+        result = self.run_cluster(["storefront", "billing"], [self.namespace_grant("storefront", "catalog-readers")])
         self.assertEqual(self.flagged_namespaces(result), {"billing"})
-        self.assertNotIn(self.SLUG, self.unevaluated(result))
-        self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
-        limitations = result.get("limitations") or ""
-        self.assertIn("namespace storefront", limitations)
+        self.assert_no_gap(result)
+        notes = result.get("notes") or ""
+        self.assertIn(self.SLUG, notes)
+        self.assertIn("namespace storefront", notes)
         # A RoleBinding's name is unique only within its namespace.
-        self.assertIn("RoleBinding/storefront/catalog-readers", limitations)
+        self.assertIn("RoleBinding/storefront/catalog-readers", notes)
+        self.assertIn("Pod/storefront/app", notes)
+        # billing's workload was reported, not hidden.
+        self.assertNotIn("Pod/billing/app", notes)
 
-    def test_a_namespace_group_grant_over_no_reported_workload_records_nothing(self):
-        grant = role_binding("ClusterRole", "view", [subject("Group", "system:serviceaccounts:storefront")], ns="storefront")
-        grant["metadata"]["name"] = "catalog-readers"
-        result = self.run_cluster(["billing"], [grant])
+    def test_a_namespace_group_grant_over_no_reported_workload_writes_no_note(self):
+        result = self.run_cluster(["billing"], [self.namespace_grant("storefront", "catalog-readers")])
         self.assertEqual(self.flagged_namespaces(result), {"billing"})
-        self.assertFalse(result.get("limitations"))
+        self.assert_no_gap(result)
+        self.assertFalse(result.get("notes"))
 
-    def test_a_reason_names_five_broad_bindings_then_counts_the_rest(self):
-        bindings = []
-        for i in range(1, 7):
-            broad = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
-            broad["metadata"]["name"] = f"browse-{i}"
-            bindings.append(broad)
-        reason = self.unevaluated(self.run_cluster(["shop"], bindings))[self.SLUG]
+    def test_a_note_names_five_broad_bindings_then_counts_the_rest(self):
+        result = self.run_cluster(["shop"], [self.broad(f"browse-{i}") for i in range(1, 7)])
+        notes = result.get("notes") or ""
         for i in range(1, 6):
-            self.assertIn(f"ClusterRoleBinding/browse-{i}", reason)
-        self.assertNotIn("browse-6", reason)
-        self.assertIn("and 1 more", reason)
+            self.assertIn(f"ClusterRoleBinding/browse-{i}", notes)
+        self.assertNotIn("browse-6", notes)
+        self.assertIn("and 1 more", notes)
 
-    def test_a_broad_binding_that_hides_no_workload_records_nothing(self):
+    def test_a_note_names_five_hidden_workloads_then_counts_the_rest(self):
+        result = self.run_cluster([f"shop-{i}" for i in range(1, 7)], [self.broad("browse-all")])
+        notes = result.get("notes") or ""
+        self.assertIn("6 workloads", notes)
+        for i in range(1, 6):
+            self.assertIn(f"Pod/shop-{i}/app", notes)
+        self.assertNotIn("Pod/shop-6/app", notes)
+        self.assertIn("and 1 more", notes)
+
+    def test_a_broad_binding_that_hides_no_workload_writes_no_note(self):
         # The only named-account workload has its token off, so 2.14 had
         # nothing to file and the grant cost it nothing.
-        broad = role_binding("ClusterRole", "view", [subject("Group", "system:authenticated")])
-        broad["metadata"]["name"] = "browse-all"
         pod = self.unbound_pod("shop")
         pod["spec"]["automountServiceAccountToken"] = False
         result = TestComplianceCollectCluster().run_with(
             workload_items=[pod],
-            rbac_items=[broad],
+            rbac_items=[self.broad("browse-all")],
             sa_items=[default_sa("shop", automount=False), TestUnboundSaAutomount.sa("api-sa", ns="shop")],
         )
         self.assertEqual(result["outcome"], "collected", result.get("error"))
-        self.assertNotIn(self.SLUG, self.unevaluated(result))
-        self.assertFalse(result.get("limitations"))
-        self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assert_no_gap(result)
+        self.assertFalse(result.get("notes"))
 
-    def test_only_the_baseline_bindings_record_nothing_and_the_check_fires(self):
+    def test_only_the_baseline_bindings_write_no_note_and_the_check_fires(self):
         result = self.run_cluster(["shop"])
-        self.assertNotIn(self.SLUG, self.unevaluated(result))
-        self.assertFalse(result.get("limitations"))
+        self.assert_no_gap(result)
+        self.assertFalse(result.get("notes"))
         self.assertEqual(self.flagged_namespaces(result), {"shop"})
 
 
