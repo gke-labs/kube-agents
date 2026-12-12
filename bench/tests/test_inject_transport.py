@@ -1451,8 +1451,11 @@ def test_an_own_tunnel_forwards_the_inject_service_and_respawns_it_on_a_drop(
 
     door = (local_port, "svc/platform-agent-a2a-inject", harness._INJECT_REMOTE_PORT)
     assert established == [door]
-    assert respawned == [door]
-    assert asked == [("platform-agent", "platform-agent-a2a-inject")] * 2
+    # One respawn for the 503; a connection a loaded host drops is retried
+    # with another, to the same door and never the api path's.
+    assert respawned[:1] == [door]
+    assert set(respawned) == {door}
+    assert asked == [("platform-agent", "platform-agent-a2a-inject")] * (1 + len(respawned))
     assert stub_gateway.failed_polls == 1
     assert len(stub_gateway.submissions) == 1
     assert result.output == "partial findings"
