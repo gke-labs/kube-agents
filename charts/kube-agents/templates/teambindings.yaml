@@ -1,0 +1,51 @@
+{{- /*
+The TeamBindings of the install (teamBindings): one TeamBinding per entry, in
+the release namespace, with the entry's members and clusters as the values
+give them (docs/designs/profile-namespace-bound.md, row 7). The values schema
+bounds each entry with the limits of the kind's CRD in this chart; the API
+server applies the rules of the kind.
+
+The chart refuses to render with an entry while
+admissionPolicy.teamBindingPrincipals names no principal. Where the policy of
+templates/teambinding-admission-policy.yaml is in force, an empty list refuses
+each create and each change of a binding, also the one of the principal that
+applies this chart. The check reads this release's list alone, and it does not
+read if the policy renders. A name that is listed twice is refused here, where
+the message can say why.
+
+The labels of a binding do not change with the chart version or the app
+version, so another version of the chart renders the same binding for the
+same entry.
+
+No gate on the kind: a `helm upgrade` with an entry on an install whose API
+server does not serve the TeamBinding kind fails on the unknown kind; apply
+crds/ first. Each document opens with its own separator on its own line, so
+two entries never run together.
+*/}}
+{{- if .Values.teamBindings }}
+{{- if not .Values.admissionPolicy.teamBindingPrincipals }}
+{{- fail "teamBindings has an entry, but admissionPolicy.teamBindingPrincipals names no principal. The chart renders a TeamBinding only for an install that names who may write one. Set admissionPolicy.teamBindingPrincipals to the user names that may create or change a TeamBinding; where the admission policy of the kind is in force, the list must name the principal that applies this chart (kubectl auth whoami prints the user name of kubectl's credential)." }}
+{{- end }}
+{{- $seen := dict -}}
+{{- range $entry := .Values.teamBindings }}
+{{- if hasKey $seen $entry.name }}
+{{- fail (printf "teamBindings: the name %q is listed twice" $entry.name) }}
+{{- end }}
+{{- $_ := set $seen $entry.name true }}
+---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: TeamBinding
+metadata:
+  name: {{ $entry.name | quote }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  members:
+    {{- toYaml $entry.members | nindent 4 }}
+  clusters:
+    {{- toYaml $entry.clusters | nindent 4 }}
+{{- end }}
+{{- end }}

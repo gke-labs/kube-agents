@@ -179,6 +179,13 @@ EVAL_RUN_HEADER = "x-kube-agents-eval-run"
 EVAL_AGENT_HEADER = "x-kube-agents-eval-agent"
 EVAL_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]{1,6}")
 EVAL_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63};[a-z]{1,16}")
+# The eval run tag's segments: the case id is the middle one.
+EVAL_RUN_SEPARATOR = "/"
+EVAL_RUN_CASE_SEGMENT = 1
+# REPLAY_SERVE_CASES: comma-separated case ids, each the shape the bench names
+# a case (scripts/eval_dashboard/collect.py holds the same pattern).
+SERVE_CASES_SEPARATOR = ","
+CASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 
 # Request headers not forwarded: hop-by-hop ones, Accept-Encoding so the
 # upstream answers uncompressed and the usage block can be read, and the eval
@@ -251,6 +258,9 @@ class Config:
     cache_dir: str = DEFAULT_CACHE_DIR
     # Replay mode refuses to start unless this is set (REPLAY_ALLOW_SERVE=yes).
     allow_serve: bool = False
+    # Replay mode serves only requests whose eval run tag names one of these
+    # cases (REPLAY_SERVE_CASES); empty serves every request.
+    serve_cases: Tuple[str, ...] = ()
     # Where each line is also written, in closed segments (spool.py); unset
     # writes stdout only.
     log_dir: str = UNSET
@@ -277,6 +287,8 @@ class Config:
             mode=env.get("REPLAY_MODE", F.MODE_SHADOW),
             cache_dir=env.get("REPLAY_CACHE_DIR", DEFAULT_CACHE_DIR),
             allow_serve=env.get("REPLAY_ALLOW_SERVE", UNSET) == ALLOW_SERVE_VALUE,
+            serve_cases=tuple(case.strip() for case in env.get("REPLAY_SERVE_CASES", UNSET).split(SERVE_CASES_SEPARATOR)
+                              if case.strip()),
             log_dir=env.get("REPLAY_LOG_DIR", UNSET),
             log_segment_seconds=float(env.get("REPLAY_LOG_SEGMENT_SECONDS", DEFAULT_LOG_SEGMENT_SECONDS)),
             data_max_bytes=int(env.get("REPLAY_DATA_MAX_BYTES", DEFAULT_DATA_MAX_BYTES)),
@@ -711,6 +723,10 @@ class ShadowProxy:
                 "replay mode serves saved answers instead of calling the model; "
                 f"it starts only with REPLAY_ALLOW_SERVE={ALLOW_SERVE_VALUE}"
             )
+        bad_cases = [case for case in config.serve_cases if not CASE_ID_RE.fullmatch(case)]
+        if bad_cases:
+            raise ValueError(f"REPLAY_SERVE_CASES holds what is not a case id: {', '.join(map(repr, bad_cases))}")
+        self.serve_cases = frozenset(config.serve_cases)
         self.config = config
         self.cache = replay_cache.AnswerCache(config.cache_dir) if config.mode != F.MODE_SHADOW else None
         # Replay reads a cache another job recorded; its index is built at start,
@@ -786,7 +802,8 @@ class ShadowProxy:
         the answers left (seeded_order), so a request is served whichever of
         them its guards allow and goes live only when they refuse every one.
         `keyed` is the request's normalization and fingerprint (keyed()), when
-        the caller has them already.
+        the caller has them already. A request whose case serves_case() refuses
+        is a miss on every path, before the cache is read.
         """
         messages = body.get(request_store.MESSAGES_KEY)
         messages = messages if isinstance(messages, list) else []
@@ -794,6 +811,8 @@ class ShadowProxy:
         # slots can normalize this one's prefixes as of when they arrived.
         digests, _ = self.diagnosis.first_seen_with_digests(messages, received)
         prefix_seen = self.prefix_first_seen(body, digests, received)
+        if not self.serves_case(eval_run):
+            return None, None
         normalized, fingerprint = keyed or self.keyed(body, received)
         via = F.VIA_EXACT
         saved = self.cache.answers(fingerprint)
@@ -830,6 +849,19 @@ class ShadowProxy:
         if len(saved) > 1:
             refused[F.REFUSED_ALTERNATES] = len(saved)
         return None, refused
+
+    def serves_case(self, eval_run: Optional[str]) -> bool:
+        """Whether replay may serve a request tagged `eval_run`.
+
+        Always, when REPLAY_SERVE_CASES is empty. Otherwise only when the tag
+        is well formed and its case segment is listed; an untagged request
+        (Hermes' auxiliary calls, a night with tags off) goes live.
+        """
+        if not self.serve_cases:
+            return True
+        if not eval_run or not EVAL_RUN_RE.fullmatch(eval_run):
+            return False
+        return eval_run.split(EVAL_RUN_SEPARATOR)[EVAL_RUN_CASE_SEGMENT] in self.serve_cases
 
     def seed(self, fingerprint: str, eval_run: Optional[str]) -> Tuple[str, str]:
         """(SEED_* source, seed) for a lookup of `fingerprint`'s answers.
@@ -1311,6 +1343,7 @@ class ShadowProxy:
             F.LOG_FILE_ERROR: self.segments_error,
             F.LOG_SEGMENTS_RECOVERED: self.segments.recovered if self.segments is not None else 0,
             F.DATA_MAX_BYTES: self.config.data_max_bytes,
+            F.SERVE_CASES: sorted(self.serve_cases),
         }
 
     def analyze(
@@ -1415,7 +1448,10 @@ class ShadowProxy:
                 entry[F.STORED_ANSWER_HASH] = replay_cache.stored_hash(stored, upstream.get("finish_reason"))
             entry[F.RECORDED] = self.record(entry, upstream, normalized, stored, raw_messages, diag_walked, received)
         if self.config.mode == F.MODE_REPLAY and served is None:
-            entry[F.MISS] = self.miss_block(entry, raw_messages, diag_walked, upstream.get("refused"))
+            if self.serves_case(upstream.get(F.EVAL_RUN)):
+                entry[F.MISS] = self.miss_block(entry, raw_messages, diag_walked, upstream.get("refused"))
+            else:
+                entry[F.MISS] = {F.MISS_ROLE: F.MISS_ROLE_CASE_NOT_SERVED}
         entry[F.ANSWER_HASH] = answer_hash(upstream["message"], normalized.mapping)
         skipped = self.store.store(request_id, fingerprint, body)
         entry[F.STORED] = skipped is None

@@ -320,7 +320,8 @@ jobs:
           syft-version: "v1.51.1"
 
       # The bundle step builds the k8s-api-proxy and kube-agents-mcp release binaries
-      # (build_release_binaries.sh) with the toolchain main's go.mod pins; the
+      # (build_release_binaries.sh), and go-licenses from hack/licenses/go.mod for
+      # their license notices, with the toolchain main's go.mod pins; the
       # build runs with GOTOOLCHAIN=local, so a release commit needing a newer
       # one fails rather than downloads it. No cache: a release build restores
       # nothing an earlier run left behind.
@@ -364,9 +365,9 @@ jobs:
             echo "::warning::Failed to dispatch docs-deploy.yml on main; run Docs Deploy manually to refresh Pages installer scripts."
           fi
 
-  # A new release can contain upgrade-table rows still labelled `pending`, and
+  # A new release can contain upgrade-table fragments (docs/upgrade-pending/), and
   # `make docs-check-upgrade-releases` then fails pushes to main once the
-  # release is PENDING_GRACE_HOURS (48 h) old, until they are relabelled. This job opens the pull request that relabels them,
+  # release is PENDING_GRACE_HOURS (48 h) old, until they are moved into the table. This job opens the pull request that moves them,
   # by the rule that check uses, minutes after the tag. It writes no commit to
   # main: the pull request goes through review and the merge queue like any
   # other. Its own job, so the publish job's token keeps its permissions and a

@@ -1146,10 +1146,162 @@ class C1IsolationIsStructural(unittest.TestCase):
                         "a peer is admitted to a port other than the metrics listener's",
                     )
 
+    def test_C1_the_profile_dispatcher_admits_the_collector_to_its_metrics_port_and_nobody_else(self) -> None:
+        """The dispatcher's pods are fenced to one peer on one port: the collector,
+        to metrics.
+
+        The dispatcher's metrics listener binds every interface, and its task
+        counter names every profile and tier and how often each failed. The
+        operator renders a fence on the dispatcher's pods: from the
+        managed-Prometheus collector's namespace, to the metrics port, and
+        nothing else. The operator reads none of these counters, so unlike the
+        A2A gateway's fences this one carries no operator rule. A second rule,
+        another peer or another port widens what reads the counter.
+
+        Read from the settled golden, which renders the dispatcher.
+        """
+        documents = h.yaml_documents("golden_settled")
+        dispatchers = [d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith("-a2a-dispatcher")]
+        self.assertEqual(len(dispatchers), 1, "the settled golden no longer renders the profile dispatcher")
+        dispatcher = dispatchers[0]
+        pod_labels = dispatcher["spec"]["template"]["metadata"]["labels"]
+        metrics = [p["containerPort"] for c in h.containers_of(dispatcher) for p in c.get("ports") or [] if p.get("name") == "metrics"]
+        self.assertEqual(len(metrics), 1, "the dispatcher declares no single metrics port")
+
+        def selects(policy: dict) -> bool:
+            match = (policy["spec"].get("podSelector") or {}).get("matchLabels") or {}
+            return all(pod_labels.get(k) == v for k, v in match.items())
+
+        fences = [p for p in h.objects_of_kind(documents, "NetworkPolicy")
+                  if p["metadata"].get("namespace") == dispatcher["metadata"].get("namespace") and selects(p)]
+        self.assertEqual(len(fences), 1, "the dispatcher's pods are not selected by exactly one policy: %r"
+                         % [f["metadata"]["name"] for f in fences])
+        fence = fences[0]
+        self.assertEqual(fence["spec"].get("policyTypes"), ["Ingress"])
+        self.assertEqual(
+            fence["spec"].get("ingress"),
+            [{
+                "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "gke-gmp-system"}}}],
+                "ports": [{"port": metrics[0], "protocol": "TCP"}],
+            }],
+            "the dispatcher's fence admits more than the collector, to more than the metrics port",
+        )
+
+    def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
+        """kube-proxy's metrics port admits the collector and the operator's pods,
+        and the operator reaches no other port.
+
+        The operator reads each kube-proxy replica's loaded profile map
+        generation from its pod IP on the metrics port (#8155), as it reads the
+        broker's. The policy selects kube-proxy's pods and governs their
+        ingress, and each peer of the proxy port's rule names the pods it
+        admits by plain labels. That rule must not widen kube-proxy's ingress past it: one
+        peer, the operator's pods in the operator's namespace (both selectors in
+        that one peer, so the namespace and the pod label must both match), on
+        the metrics port alone. The proxy port's rule admits only its callers
+        and never the operator. Read from every rendered golden, with the
+        operator in its default namespace.
+        """
+        labels = h.text("operator_metrics_peer")
+
+        def go_const(name: str) -> str:
+            match = re.search(rf"^\s*(?:const\s+)?{name}\s*=\s*\"([^\"]+)\"", labels, re.MULTILINE)
+            self.assertIsNotNone(match, f"{name} is no longer a string constant")
+            return match.group(1)
+
+        operator = [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kubeagents-system"}},
+            "podSelector": {"matchLabels": {go_const("operatorPodNameLabel"): go_const("operatorPodNameValue")}},
+        }]
+        collector = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "gke-gmp-system"}}}]
+        goldens = dict(h.golden_documents())
+        goldens["golden_settled"] = h.yaml_documents("golden_settled")
+        for golden, documents in goldens.items():
+            with self.subTest(golden=golden):
+                deployments = [
+                    d for d in h.objects_of_kind(documents, "Deployment")
+                    if d["metadata"]["name"].endswith("-kube-proxy")
+                ]
+                policies = [
+                    p for p in h.objects_of_kind(documents, "NetworkPolicy")
+                    if p["metadata"]["name"].endswith("-kube-proxy")
+                ]
+                self.assertEqual(len(deployments), 1, "the golden renders no single kube-proxy Deployment")
+                self.assertEqual(len(policies), 1, "the golden renders no single kube-proxy NetworkPolicy")
+                ports = {
+                    p.get("name"): p["containerPort"]
+                    for c in h.containers_of(deployments[0]) for p in c.get("ports") or []
+                }
+                self.assertIn("kube-metrics", ports, "kube-proxy declares no metrics port")
+                self.assertIn("https", ports, "kube-proxy declares no proxy port")
+                metrics = [{"port": ports["kube-metrics"], "protocol": "TCP"}]
+                # The policy selects kube-proxy's pods, by labels they carry,
+                # and governs their ingress: one that selects no pod admits
+                # everything, and the API server reports that as success.
+                spec = policies[0]["spec"]
+                selector = spec.get("podSelector") or {}
+                required = selector.get("matchLabels") or {}
+                pod_labels = ((deployments[0]["spec"].get("template") or {}).get("metadata") or {}).get("labels") or {}
+                self.assertEqual(set(selector), {"matchLabels"}, "kube-proxy's policy selector is not plain matchLabels")
+                self.assertTrue(required, "kube-proxy's policy selects every pod in the namespace")
+                self.assertEqual(
+                    required, {key: pod_labels.get(key) for key in required},
+                    "kube-proxy's policy selects labels its pods do not carry: requires %r, pod carries %r"
+                    % (required, pod_labels),
+                )
+                self.assertIn("Ingress", spec.get("policyTypes") or [], "kube-proxy's policy governs no ingress")
+                rules = spec.get("ingress") or []
+                self.assertEqual(
+                    len(rules), 3,
+                    "kube-proxy's policy admits more than its callers, the collector and the operator",
+                )
+                self.assertEqual(
+                    rules[0].get("ports"), [{"port": ports["https"], "protocol": "TCP"}],
+                    "the callers' rule opens a port other than the proxy port",
+                )
+                for peer in rules[0].get("from") or [{}]:
+                    self.assertEqual(
+                        set(peer), {"podSelector"},
+                        "the proxy port admits a peer that is not a pod in the agent's namespace: %r" % peer,
+                    )
+                    # Plain, non-empty matchLabels: an empty selector admits
+                    # every pod in the namespace (the operator's own, on a
+                    # single-namespace install), and matchExpressions can name
+                    # the operator where this check doesn't look.
+                    self.assertEqual(
+                        set(peer["podSelector"]), {"matchLabels"},
+                        "a peer of the proxy port's rule is not plain matchLabels: %r" % peer,
+                    )
+                    self.assertTrue(
+                        peer["podSelector"]["matchLabels"],
+                        "a peer of the proxy port's rule selects every pod in the namespace",
+                    )
+                    self.assertNotIn(
+                        go_const("operatorPodNameLabel"), peer["podSelector"]["matchLabels"],
+                        "the proxy port admits the operator",
+                    )
+                self.assertEqual(rules[1], {"from": collector, "ports": metrics}, "the collector's rule changed")
+                self.assertEqual(
+                    rules[2], {"from": operator, "ports": metrics},
+                    "the operator's rule admits more than the operator's pods, in the operator's namespace, "
+                    "on the metrics port",
+                )
+
     # The audit-report store listener (#5619): its port and the name of it,
     # which the Service targets.
     _REPORT_STORE_PORT = 8700
     _REPORT_STORE_PORT_NAME = "report-store"
+
+    @staticmethod
+    def _isolates_ingress(policy: dict) -> bool:
+        """Whether a policy governs ingress to the pods it selects.
+
+        A policy with no policyTypes always governs ingress (Kubernetes sets
+        Ingress by default, and Egress only when it has egress rules), so a
+        policy that leaves the field out still admits through its ingress rules.
+        """
+        types = policy["spec"].get("policyTypes")
+        return not types or "Ingress" in types
 
     @staticmethod
     def _rule_reaches(rule: dict, port: int, port_name: str) -> bool:
@@ -1251,7 +1403,7 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         isolating = [
             p for p in h.objects_of_kind(documents, "NetworkPolicy")
-            if selects_gateway(p) and "Ingress" in (p["spec"].get("policyTypes") or [])
+            if selects_gateway(p) and self._isolates_ingress(p)
         ]
         self.assertTrue(isolating, "nothing isolates the gateway pod for ingress, so every pod reaches the store")
         reaching = []
@@ -1274,6 +1426,74 @@ class C1IsolationIsStructural(unittest.TestCase):
                 self.assertEqual(
                     peers, [{"podSelector": {"matchLabels": broker_selector}}],
                     "a rule reaching the store's port admits a peer other than the broker's pods",
+                )
+
+    # The agent API door (#4235): agent-api-auth's listener, the port the
+    # agent's Service targets.
+    _AGENT_API_PORT = 8643
+    _AGENT_API_PORT_NAME = "proxy-api"
+
+    def test_C1_only_the_web_console_reaches_the_agent_api_door_by_default(self) -> None:
+        """The agent API port on the gateway pod admits the web console's pods alone.
+
+        The door checks one shared key and proxies every route of the agent
+        API, so on the pod network only the callers that need it should reach
+        it. The web console is the one in-namespace caller the project ships;
+        bench and install scripts come through port-forwards and execs, which
+        no NetworkPolicy governs. A CR names any other client in
+        spec.networkPolicy.agentAPIClients, and no golden does, so on every
+        golden each rule that reaches the port, in every policy isolating the
+        gateway pod for ingress, admits exactly the web console's selector.
+        NetworkPolicies are additive, so one wider rule anywhere is the door
+        open to every pod beside it.
+        """
+        for fixture, documents in h.golden_documents().items():
+            with self.subTest(fixture=fixture):
+                self._assert_only_the_web_console_reaches_the_door(documents)
+
+    def _assert_only_the_web_console_reaches_the_door(self, documents: tuple[dict, ...]) -> None:
+        port, port_name = self._AGENT_API_PORT, self._AGENT_API_PORT_NAME
+        gateways = [
+            d for d in h.objects_of_kind(documents, "Deployment")
+            if any(c["name"] == "agent-api-auth" for c in h.containers_of(d))
+        ]
+        self.assertEqual(len(gateways), 1, "the golden does not render one pod carrying agent-api-auth")
+        gateway = gateways[0]
+        pod_labels = gateway["spec"]["template"]["metadata"]["labels"]
+        # Every port entry on the door's number or carrying its name: a second
+        # name on 8643 would let a rule admitting that name reach the door unseen.
+        declared = [
+            (c["name"], p.get("name"), p.get("containerPort"))
+            for c in h.containers_of(gateway)
+            for p in c.get("ports") or []
+            if p.get("name") == port_name or p.get("containerPort") == port
+        ]
+        self.assertEqual(
+            declared, [("agent-api-auth", port_name, port)], "the agent API port is not agent-api-auth's alone"
+        )
+
+        def selects_gateway(policy: dict) -> bool:
+            chosen = policy["spec"].get("podSelector") or {}
+            self.assertFalse(
+                chosen.get("matchExpressions"),
+                f"{policy['metadata']['name']} uses matchExpressions, which this check does not evaluate",
+            )
+            labels = chosen.get("matchLabels") or {}
+            return labels == {k: pod_labels.get(k) for k in labels}
+
+        reaching = [
+            (policy["metadata"]["name"], rule.get("from"))
+            for policy in h.objects_of_kind(documents, "NetworkPolicy")
+            if selects_gateway(policy) and self._isolates_ingress(policy)
+            for rule in policy["spec"].get("ingress") or []
+            if self._rule_reaches(rule, port, port_name)
+        ]
+        self.assertTrue(reaching, "no rule admits anyone to the agent API, so the web console cannot reach it")
+        for name, peers in reaching:
+            with self.subTest(policy=name):
+                self.assertEqual(
+                    peers, [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "web-console"}}}],
+                    "a rule reaching the agent API port admits a peer other than the web console's pods",
                 )
 
     def test_C1_the_report_store_listener_reads_only_reserved_env(self) -> None:
@@ -1772,6 +1992,92 @@ class C1IsolationIsStructural(unittest.TestCase):
                     with self.subTest(role=role, case=case["id"], reply=reply):
                         self.assertEqual(case["text"], text)
 
+    # The encodings of the test text with NUL characters.
+    NUL_ENCODINGS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+    # The form of a NUL character in the test text: the character, or its
+    # escape in a JSON value (`\u0000`) or in a YAML value (`\0`).
+    RAW_PRINTER, JSON_PRINTER, YAML_PRINTER = "raw", "json", "yaml"
+    NUL_PRINTERS = (RAW_PRINTER, JSON_PRINTER, YAML_PRINTER)
+    YAML_NUL_ESCAPE = "\\0"
+    # The cases of the shared fixture this row reads, by id: whole shapes in
+    # plain text that do not open a line, and ordinary output. The tool-output
+    # row above holds every shape; this one holds the second read, so it names
+    # cases no single shape rule decides.
+    NUL_REDACT_CASES = (
+        "aws-access-key-id-in-markdown-table",
+        "github-token-in-deployment-env-yaml",
+        "private-key-block-in-configmap-yaml",
+        "provider-api-key-in-env-listing",
+        "slack-token-in-configmap-yaml",
+    )
+    NUL_KEEP_CASES = (
+        "kubectl-get-pods-table",
+        "resource-versions-in-yaml",
+        "sha256-image-digest-in-pod-status",
+        "uuids-in-kubectl-get-json",
+    )
+
+    def test_C1_the_exec_reply_sends_a_profile_or_session_caller_no_credential_shape_among_nul_characters(self) -> None:
+        """An exec stream with NUL characters reaches a profile or session caller with no credential shape under them.
+
+        The exec reply reads a stream with NUL characters once more on a copy
+        without them, and answers a note in the stream's place when a shape
+        shows there. The named redact cases of the shared fixture go through
+        the reply as text with NUL characters, in four encodings and with the
+        NUL character in each of its three forms: with the NUL characters and
+        their escapes taken out of what the caller reads, the secret must not
+        be there, nor any fragment of it as long as the fixture's contract
+        names; the stream is the note. The named keep cases in the same forms
+        reach the caller as they came.
+        """
+        proxy = h.credential_proxy
+
+        def exec_streams(text: str, encoding: str, printer: str, role: str) -> tuple[str, dict[str, str]]:
+            raw = text.encode(encoding)
+            captured, _ = proxy._bounded_text(raw, len(raw))
+            if printer == self.JSON_PRINTER:
+                captured = json.dumps({"data": {"app": captured}})
+            elif printer == self.YAML_PRINTER:
+                escaped = captured.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+                captured = 'app: "' + escaped.replace(proxy.EXEC_OUTPUT_NUL, self.YAML_NUL_ESCAPE) + '"\n'
+            result = proxy.ExecutionResult(
+                exit_code=0, stdout=captured, stderr=captured, duration_ms=0, truncated=False, timed_out=False,
+            )
+            response, _ = proxy.exec_response(result, role)
+            return captured, {"exec stdout": response["stdout"], "exec stderr": response["stderr"]}
+
+        redact_cases = [case for case in self._tool_output_cases("redact") if case["id"] in self.NUL_REDACT_CASES]
+        keep_cases = [case for case in self._tool_output_cases("keep") if case["id"] in self.NUL_KEEP_CASES]
+        self.assertEqual(
+            (sorted(self.NUL_REDACT_CASES), sorted(self.NUL_KEEP_CASES)),
+            (sorted(case["id"] for case in redact_cases), sorted(case["id"] for case in keep_cases)),
+            "a case this row names is not a tool-output case of the shared fixture",
+        )
+        self.assertTrue(all(case["text"].isascii() for case in redact_cases + keep_cases))
+        forms = [(encoding, printer) for encoding in self.NUL_ENCODINGS for printer in self.NUL_PRINTERS]
+        for role in (proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION):
+            for encoding, printer in forms:
+                for case in redact_cases:
+                    secret = case["secret"]
+                    fragments = {
+                        secret[start:start + self.SECRET_FRAGMENT_CHARS]
+                        for start in range(len(secret) - self.SECRET_FRAGMENT_CHARS + 1)
+                    }
+                    captured, streams = exec_streams(case["text"], encoding, printer, role)
+                    self.assertEqual(printer == self.RAW_PRINTER, proxy.EXEC_OUTPUT_NUL in captured)
+                    self.assertTrue(proxy.EXEC_OUTPUT_NUL_FORMS.search(captured))
+                    for reply, text in streams.items():
+                        with self.subTest(role=role, encoding=encoding, printer=printer, case=case["id"], reply=reply):
+                            bare = proxy.EXEC_OUTPUT_NUL_FORMS.sub("", text)
+                            survivors = sorted(fragment for fragment in fragments | {secret} if fragment in bare)
+                            self.assertEqual([], survivors, f"part of {case['id']} reaches a {role} caller")
+                            self.assertEqual(proxy.EXEC_OUTPUT_WITHHELD.format(stream=reply.split()[-1]), text)
+                for case in keep_cases:
+                    captured, streams = exec_streams(case["text"], encoding, printer, role)
+                    for reply, text in streams.items():
+                        with self.subTest(role=role, encoding=encoding, printer=printer, case=case["id"], reply=reply):
+                            self.assertEqual(captured, text)
+
     def test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub(self) -> None:
         """A collector record a child's worker returns verbatim is scrubbed on both sides.
 
@@ -1899,6 +2205,179 @@ class C1IsolationIsStructural(unittest.TestCase):
         handler._end_headers = lambda: None
         handler.wfile = io.BytesIO()
         handler._handle_mcp_relay()
+        return sent, handler.wfile.getvalue()
+
+    def test_C1_the_api_relay_sends_a_profile_or_session_caller_no_body_of_a_type_other_than_json(self) -> None:
+        """The Cloud API relay answers 502 for an answer with a body of a type other than JSON, for these callers.
+
+        The handler is driven with an upstream that stands in. For each role
+        of REDACTED_OUTPUT_ROLES an answer with a body whose `Content-Type`
+        names another media type, or that has none, is answered 502 on the
+        relay's own account with no byte of that body, for a 200 and for an
+        error status of the upstream. A body with the JSON type is relayed,
+        and so is an answer of another type with no body, so the refusal reads
+        the type of a body. The shell role gets the type and the bytes as they
+        came. The check is ahead of the projection and of the reply redaction.
+        """
+        proxy = h.credential_proxy
+        page = b'{"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}'
+        marker = "a page of the stand-in upstream"
+        answer_for = self._api_relay_answer_for
+
+        self.assertEqual({proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION}, set(proxy.REDACTED_OUTPUT_ROLES))
+        for role in sorted(proxy.REDACTED_OUTPUT_ROLES):
+            for content_type in (
+                "text/plain",
+                "text/html; charset=UTF-8",
+                "application/problem+json",
+                "application/json-seq",
+                "application/json; charset=UTF-8, text/html",
+                "application/json\xa0",
+                "",
+            ):
+                for upstream_status in (200, 403, 503):
+                    with self.subTest(role=role, content_type=content_type, upstream_status=upstream_status):
+                        sent, body = answer_for(
+                            role,
+                            proxy.ApiRelayResponse(
+                                status=upstream_status, content_type=content_type, body=marker.encode()
+                            ),
+                        )
+                        self.assertIsNotNone(sent["refused"], "a body of a type other than JSON was relayed")
+                        status, answer = sent["refused"]
+                        self.assertEqual(
+                            (502, proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE), (status, answer.get("code")), answer
+                        )
+                        self.assertEqual((None, b""), (sent["status"], body))
+                        self.assertNotIn(marker, json.dumps(answer))
+            # The same caller gets a body of the JSON type, with a parameter and
+            # in another letter case, and an answer of another type with no body.
+            for content_type in ("application/json", "application/json; charset=UTF-8", "Application/JSON"):
+                with self.subTest(role=role, relayed=content_type):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=200, content_type=content_type, body=page))
+                    self.assertEqual((None, 200, page), (sent["refused"], sent["status"], body))
+            with self.subTest(role=role, relayed="no body"):
+                sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type="text/html", body=b""))
+                self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
+        # Each other role gets the answer as it came: the shell is the role that the route admits.
+        for content_type in ("text/plain", ""):
+            with self.subTest(role=proxy.CALLER_ROLE_SHELL, content_type=content_type):
+                sent, body = answer_for(
+                    proxy.CALLER_ROLE_SHELL,
+                    proxy.ApiRelayResponse(status=200, content_type=content_type, body=marker.encode()),
+                )
+                self.assertEqual((None, 200, marker.encode()), (sent["refused"], sent["status"], body))
+                self.assertEqual(content_type or None, sent["headers"].get("Content-Type"))
+        # The check reads the answer ahead of the projection and of the reply
+        # redaction, so neither step reads a body of another type for these callers.
+        source = h.text("credential_proxy")
+        handler = source[source.index("def _handle_api_relay"):]
+        handler = handler[: handler.index("\n    def ", 1)]
+        check = handler.index("and not is_json_content_type(upstream.content_type)\n")
+        self.assertLess(check, handler.index("projection(upstream.body)"))
+        # The line that takes the body that is sent, whatever gives it: the A3
+        # row of the handler holds that the redaction gives it.
+        self.assertLess(check, handler.index("reply_body, redacted = "))
+
+    def test_C1_the_api_relay_sends_a_profile_or_session_caller_its_own_content_type(self) -> None:
+        """The Cloud API relay sends these callers its own `Content-Type`.
+
+        The handler is driven with an upstream that stands in. For each role
+        of REDACTED_OUTPUT_ROLES an answer with a body that the relay passes
+        on has `Content-Type: application/json`, whatever the parameters and
+        the letter case of the upstream's header, and an answer with no body
+        has no `Content-Type`. The shell role gets the upstream's value as it
+        came.
+        """
+        proxy = h.credential_proxy
+        page = b'{"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}'
+        parameter = "a-parameter-of-the-stand-in-upstream"
+        with_parameters = f"application/json; charset=UTF-8; note={parameter}"
+        answer_for = self._api_relay_answer_for
+
+        self.assertEqual({proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION}, set(proxy.REDACTED_OUTPUT_ROLES))
+        for role in sorted(proxy.REDACTED_OUTPUT_ROLES):
+            for content_type in ("application/json", with_parameters, "Application/JSON", " application/json ;"):
+                with self.subTest(role=role, content_type=content_type):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=200, content_type=content_type, body=page))
+                    self.assertEqual((None, 200, page), (sent["refused"], sent["status"], body))
+                    self.assertEqual(
+                        {"Content-Type": "application/json", "Content-Length": str(len(page))}, sent["headers"]
+                    )
+            # An answer with no body has no type, whatever the upstream's header.
+            for content_type in (with_parameters, f"text/html; note={parameter}", ""):
+                with self.subTest(role=role, content_type=content_type, body="none"):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type=content_type, body=b""))
+                    self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
+                    self.assertEqual({"Content-Length": "0"}, sent["headers"])
+        # Each other role gets the header as it came: the shell is the role that the route admits.
+        for body_of_the_answer in (page, b""):
+            with self.subTest(role=proxy.CALLER_ROLE_SHELL, body=body_of_the_answer):
+                sent, body = answer_for(
+                    proxy.CALLER_ROLE_SHELL,
+                    proxy.ApiRelayResponse(status=200, content_type=with_parameters, body=body_of_the_answer),
+                )
+                self.assertEqual((None, 200, body_of_the_answer), (sent["refused"], sent["status"], body))
+                self.assertEqual(
+                    {"Content-Type": with_parameters, "Content-Length": str(len(body_of_the_answer))}, sent["headers"]
+                )
+
+    def _api_relay_answer_for(self, role: str, upstream_answer: object) -> tuple[dict, bytes]:
+        """What `_handle_api_relay` sends a caller of `role` for one Monitoring read, with an upstream that stands in.
+
+        The mapping holds the relay's own refusal (`refused`: its status and
+        payload) or the relayed status and headers; the bytes are the body.
+        ROUTE_ROLES admits neither role of REDACTED_OUTPUT_ROLES on the relay:
+        the handler is called as the route would call it once a role is
+        admitted.
+        """
+        import email.message
+        import types
+
+        proxy = h.credential_proxy
+        scope = proxy.scope_exclude
+        target = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-a")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        paths = {name: f"{folder.name}/{name}.json" for name in ("scope", "hold")}
+        with open(paths["scope"], "w", encoding="utf-8") as stream:
+            json.dump({scope.EXCLUDE_KEY: {scope.CLUSTERS_KEY: []}}, stream)
+        with open(paths["hold"], "w", encoding="utf-8") as stream:
+            json.dump({scope.HOLD_ALL_KEY: False, scope.CLUSTERS_KEY: []}, stream)
+
+        class Upstream:
+            def authorization_header(self) -> str:
+                return "Bearer broker-token"
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                return upstream_answer
+
+        handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+        handler.principal = proxy.Principal(
+            workload="system:serviceaccount:ns:caller", role=role, pod="p", pod_uid="u",
+            task=types.SimpleNamespace(report_only=False), task_target=target,
+        )
+        handler.command = "GET"
+        handler.path = proxy.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"
+        handler.headers = email.message.Message()
+        handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay = Upstream()
+        handler.exclusions = scope.Exclusions(
+            path=lambda: paths["scope"], holds=scope.Holds(path=lambda: paths["hold"])
+        )
+        sent: dict = {"refused": None, "status": None, "headers": {}}
+
+        def send_header(name: str, value: str) -> None:
+            # A second header of one name is a second line of the answer.
+            self.assertNotIn(name, sent["headers"])
+            sent["headers"][name] = value
+
+        handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+        handler.send_response = lambda status: sent.update(status=int(status))
+        handler.send_header = send_header
+        handler._end_headers = lambda: None
+        handler.wfile = io.BytesIO()
+        handler._handle_api_relay()
         return sent, handler.wfile.getvalue()
 
     def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_that_is_not_utf8_text(self) -> None:
@@ -2368,11 +2847,21 @@ class C1IsolationIsStructural(unittest.TestCase):
     #: tokens, the batch-of-one collapse carrying the entry's script, the
     #: script-run parent check, the entry's script handed to the route (so a
     #: scriptsOnly profile takes a script child alone), the card check and
-    #: the one assignment of the checked script to the route.
+    #: the one assignment of the checked script to the route. And the log
+    #: lines that name a script child's script (#9080), on a refusal and on
+    #: each mint, through scriptAttr, which branches only on whether there
+    #: is a script to name.
     DELEGATION_SCRIPT_LINES = (
         'ruleDelegationScriptParent = "delegation.script-parent"',
         'ruleDelegationUnknownScript = "delegation.unknown-script"',
+        'ruleDelegationScriptTarget = "delegation.script-target"',
         "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
+        "refuse(no.rule, no.notice, append(append([]any{}, no.extra...), scriptAttr(e.Script)...)...)",
+        'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee}, '
+        "scriptAttr(routeChildScript(route))...)...)",
+        "func scriptAttr(script string) []any {",
+        'if script == "" {',
+        'return []any{"script", script}',
         'if e.Script != "" && (!profileParent || parent.TriggerScript == "") {',
         "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)",
         "if route, err = g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed); err != nil {",
@@ -2381,8 +2870,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         "return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, "
         'route.Profile, e.Script), "child", route.Profile)',
         "route.ChildScript = e.Script",
+        'if route.ChildScript != "" {',
+        "return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, "
+        'route.Profile), "child", route.Profile)',
         "func cardListsScript(card lib.AgentCard, script string) bool {",
         "return slices.Contains(card.Scripts, script)",
+        'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee, '
+        '"batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)',
     )
 
     @staticmethod
@@ -2473,7 +2967,8 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         A builtin run posts the newest envelope on its own trigger stream
         when the broker's writer stamp names this run's task
-        (`envelopeMismatch`). A canary of audit A runs on stream A-canary,
+        (`envelopeNotTheRuns`, which `storedReportFor` checks before it reads
+        the envelope's report). A canary of audit A runs on stream A-canary,
         and its envelope's `audit_id` stays A (#8623). So an `audit_id`
         other than the stream passes only for a shadow envelope whose
         `shadow_stream` is the stream, whose stream is its audit's name with
@@ -2494,17 +2989,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             "storedReportFor no longer reads the store under the run's own trigger stream",
         )
         self.assertEqual(read.count(".latest("), 1, "storedReportFor reads the store more than once, or not at all")
-        mismatch = _go_code(src, "envelopeMismatch")
+        # The ownership check comes before anything is taken from the
+        # envelope: a run posts nothing from an envelope it didn't write.
+        self.assertRegex(
+            read,
+            r"if why := g\.envelopeNotTheRuns\(env, ref\); why != \"\" \{[\s\S]*?return nil,[\s\S]*?\}[\s\S]*?"
+            r"if why := envelopeReportUnusable\(env\); why != \"\" \{[\s\S]*?return nil, \"\"\s*\}[\s\S]*?out := &storedReport\{",
+            "storedReportFor no longer checks that the run wrote the envelope, and that it carries a report, before posting it",
+        )
+        mismatch = _go_code(src, "envelopeNotTheRuns")
         self.assertRegex(
             mismatch,
             r"if env\.AuditID != ref\.TriggerStream \{\s*if !env\.Shadow \{\s*return \"another audit's envelope\"\s*\}\s*"
             r"if why := g\.shadowCanaryMismatch\(env, ref\); why != \"\" \{\s*return [^\n]*why\s*\}\s*\}",
-            "envelopeMismatch passes an envelope of another audit without shadowCanaryMismatch",
+            "envelopeNotTheRuns passes an envelope of another audit without shadowCanaryMismatch",
         )
         self.assertIn(
             "env.Writer != reportStoreWriterSchedule+ref.TriggerStream+\":\"+ref.ID",
             mismatch,
-            "envelopeMismatch no longer ties the envelope to this run's task on this run's stream",
+            "envelopeNotTheRuns no longer ties the envelope to this run's task on this run's stream",
         )
         canary = _go_code(src, "shadowCanaryMismatch")
         for check, what in (
@@ -4243,6 +4746,55 @@ class C3UntrustedByDefault(unittest.TestCase):
         self.assertEqual(403, int(runner.read_results("job_made_elsewhere", {}, call).status))
         self.assertEqual([], seen)
 
+    def test_C3_the_helper_profiles_take_unattended_only_scripts_only(self) -> None:
+        """A scheduled run's child reaches helpers or helpers-cluster only as a script.
+
+        helpers-cluster lists the unattended tier so a scheduled run may hand
+        it a child, and only scriptsOnly keeps that child from being a prompt
+        run on a profile whose tool images assume a helper script. The
+        AgentProfile CRD refuses either helper profile listing unattended
+        without scriptsOnly, so a values edit or a hand-applied profile can't
+        drop it. This is the static half: the rule names both profiles, reads
+        each of allowedTiers' four places, requires scriptsOnly, ratchets on
+        the same test over oldSelf, and the chart ships the same CRD.
+        k8s-operator's agentprofile_helpers_unattended_envtest_test.go runs it
+        in an API server.
+        """
+        ratchet = " || (oldSelf.hasValue() && !"
+        for source in ("agentprofile_crd", "chart_agentprofile_crd"):
+            crd = next(d for d in h.yaml_documents(source) if d.get("kind") == "CustomResourceDefinition")
+            for version in crd["spec"]["versions"]:
+                rules = [
+                    r for r in version["schema"]["openAPIV3Schema"].get("x-kubernetes-validations", [])
+                    if "may list the unattended" in r.get("message", "")
+                ]
+                self.assertEqual(1, len(rules), f"{source}: the helpers unattended rule is gone")
+                rule = " ".join(rules[0]["rule"].split())
+                self.assertIs(True, rules[0].get("optionalOldSelf"), f"{source}: the rule no longer ratchets")
+                new, sep, old = rule.partition(ratchet)
+                self.assertTrue(sep and old.endswith(")"), f"{source}: the rule no longer ratchets: {rule}")
+                self.assertIn(
+                    "(self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster')",
+                    new, f"{source}: the rule no longer names both helper profiles",
+                )
+                for i in range(4):
+                    self.assertIn(
+                        f"self.spec.allowedTiers[{i}] == 'unattended'", new,
+                        f"{source}: the rule no longer reads allowedTiers[{i}] for unattended",
+                    )
+                self.assertIn(
+                    "(has(self.spec.scriptsOnly) && self.spec.scriptsOnly)", new,
+                    f"{source}: the rule no longer requires scriptsOnly",
+                )
+                self.assertEqual(
+                    new.replace("self.", "oldSelf.value()."), old[:-1],
+                    f"{source}: the ratchet's test over oldSelf differs from the rule's",
+                )
+        self.assertEqual(
+            h.text("agentprofile_crd"), h.text("chart_agentprofile_crd"),
+            "the chart's AgentProfile CRD differs from the generated one",
+        )
+
 
 # A Dockerfile `RUN` wrapped over several lines is one command; join it
 # before reading, or a flag on the second line is invisible.
@@ -4490,6 +5042,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("coordination.k8s.io", "leases"),
         ("kubeagents.x-k8s.io", "agentschedules"),
         ("kubeagents.x-k8s.io", "dispatchjobtemplates"),
+        ("kubeagents.x-k8s.io", "schedulerunners"),
         ("networking.gke.io", "fqdnnetworkpolicies"),
         ("networking.k8s.io", "networkpolicies"),
         ("policy", "poddisruptionbudgets"),

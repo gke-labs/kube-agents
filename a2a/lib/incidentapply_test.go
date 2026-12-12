@@ -1,85 +1,60 @@
 package lib
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"unicode"
 )
 
-// incidentApplyReport is test_incident_context.py's ApplyRecordingTest.REPORT.
-const incidentApplyReport = "## Triage\nOOMKilled at 64Mi.\n\n" +
-	"**Option A: Raise the memory limit to 128Mi** (recommended)\n" +
-	"**Option B: Restore the secret**\n" +
-	"**Option C: Scale & wait**\n"
+// applyCasesPath is the table of replies incident_context._is_apply and
+// IsIncidentApply are both tested on (test_incident_context.py reads it too).
+var applyCasesPath = filepath.Join("..", "..", "agents", "platform", "plugins", "incident_context", "testdata", "apply_cases.json")
 
-// The hook's own tables (test_every_form_an_apply_arrives_in_is_recorded and
-// test_a_reply_that_only_mentions_apply_is_not_recorded), so the two copies
-// answer every case alike, plus this gateway's option-button replies.
+type applyCases struct {
+	Reports map[string]string `json:"reports"`
+	Cases   []struct {
+		Text    string `json:"text"`
+		Report  string `json:"report"`
+		Hook    bool   `json:"hook"`
+		Gateway *bool  `json:"gateway"`
+	} `json:"cases"`
+}
+
+func readApplyCases(t *testing.T) applyCases {
+	t.Helper()
+	raw, err := os.ReadFile(applyCasesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases applyCases
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases.Cases) == 0 {
+		t.Fatalf("%s: no cases; the reader is not reading it", applyCasesPath)
+	}
+	return cases
+}
+
+// Every case answers as the hook does, except where the table gives this
+// gateway an answer of its own: an option led by its label.
 func TestIsIncidentApply(t *testing.T) {
-	applies := []string{
-		"apply",
-		"Apply.",
-		"apply please",
-		"please apply",
-		"yes, apply Option B",
-		"ok apply b, thanks",
-		"<@U123> apply",
-		"@kube-agents apply",
-		"*apply*",
-		"`apply`",
-		"&gt; apply",
-		":+1: apply",
-		"~not that one~ apply Option B",
-		"apply Option B: Restore the secret",
-		"apply b: restore  the *secret*.",
-		"apply: Raise the memory limit to 128Mi",
-		"apply Option A: Raise the memory limit to 128Mi (recommended)",
-		"apply C: Scale &amp; wait",
-		// The next presenter's option buttons (chat_message.TRIAGE_REPLY).
-		"Restore the secret — apply Option B",
-		"Option A: Raise the memory limit to 128Mi — apply Option A",
-		"Raise the memory limit to… — apply Option A",
-		"Scale & wait — apply",
-		// The button shape with a label that is no option: read as typed.
-		"yes — apply",
-		"ok — apply Option B",
-		// An empty label leaves only a lead of a dash and spaces, which the
-		// hook's _APPLY_LEAD consumes too: incident_context._is_apply answers
-		// true for " — apply Option B".
-		" — apply Option B",
-		// Leads RE2 needed spelling out for.
-		"@bot\u00a0apply",
-		"ok<@U1>apply",
-		"yes:+1: apply",
-	}
-	for _, text := range applies {
-		if !IsIncidentApply(text, incidentApplyReport) {
-			t.Errorf("IsIncidentApply(%q) = false, want true", text)
+	table := readApplyCases(t)
+	for _, c := range table.Cases {
+		report, ok := table.Reports[c.Report]
+		if !ok {
+			t.Fatalf("case %q names report %q, which the table does not hold", c.Text, c.Report)
 		}
-	}
-	notApplies := []string{
-		"apply the change",
-		"can you apply option B?",
-		"do not apply",
-		"applying now",
-		"what would apply do?",
-		"I am not sure — apply",
-		"~apply~",
-		"apply: no wait",
-		"apply B: actually no, hold off",
-		"apply Option B:",
-		"Apply B: Restore the secret?",
-		"apply B: will it restart the pods?",
-		"apply: no wait, open a PR to bump the log level instead",
-		"",
-		// A button reply whose label is not this report's option.
-		"Delete the namespace — apply Option B",
-		"Restore the secret — apply Option B please",
-	}
-	for _, text := range notApplies {
-		if IsIncidentApply(text, incidentApplyReport) {
-			t.Errorf("IsIncidentApply(%q) = true, want false", text)
+		want := c.Hook
+		if c.Gateway != nil {
+			want = *c.Gateway
+		}
+		if got := IsIncidentApply(c.Text, report); got != want {
+			t.Errorf("IsIncidentApply(%q) on the %s report = %v, want %v (the hook answers %v)", c.Text, c.Report, got, want, c.Hook)
 		}
 	}
 }
@@ -87,9 +62,55 @@ func TestIsIncidentApply(t *testing.T) {
 // A question the report itself asks is still a question (the hook's
 // test_a_question_is_not_an_apply_even_when_the_report_asks_it_too).
 func TestIsIncidentApplyRefusesAQuestionTheReportAsks(t *testing.T) {
-	report := incidentApplyReport + "\nWill it restart the pods?\n"
+	report := readApplyCases(t).Reports["options"] + "\nWill it restart the pods?\n"
 	if IsIncidentApply("apply B: will it restart the pods?", report) {
 		t.Error("a question the report asks was read as an apply")
+	}
+}
+
+// pythonSpace is every character Python's `\s` matches in a str pattern,
+// read from CPython 3.13 (Unicode 15.1) over the whole code space.
+var pythonSpace = []rune{
+	0x9, 0xa, 0xb, 0xc, 0xd, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x85, 0xa0, 0x1680,
+	0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
+	0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+}
+
+// The space class the patterns use and the function the scanner and the
+// option text use are each exactly Python's `\s`.
+func TestPySpaceIsPythonsSpace(t *testing.T) {
+	want := map[rune]bool{}
+	for _, r := range pythonSpace {
+		want[r] = true
+	}
+	class := regexp.MustCompile(`^[` + pySpace + `]$`)
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if r >= 0xd800 && r < 0xe000 {
+			continue
+		}
+		if got := class.MatchString(string(r)); got != want[r] {
+			t.Errorf("pySpace matches %U: %v, want %v", r, got, want[r])
+		}
+		if got := isPySpace(r); got != want[r] {
+			t.Errorf("isPySpace(%U) = %v, want %v", r, got, want[r])
+		}
+	}
+}
+
+// Option text folds case as Python's casefold does, Cherokee included,
+// which x/text's Fold alone swaps rather than folds.
+func TestIncidentOptionTextFoldsAsCasefold(t *testing.T) {
+	for in, want := range map[string]string{
+		"Restore THE Secret": "restore the secret",
+		"Straße":             "strasse",
+		"ꭰꮝꭶꮿ":               "ᎠᏍᎦᏯ",
+		"ᎠᏍᎦᏯ":               "ᎠᏍᎦᏯ",
+		"ᏸᏹᏽ":                "ᏰᏱᏵ",
+		"ᏰᏱᏵ":                "ᏰᏱᏵ",
+	} {
+		if got := incidentOptionText(in); got != want {
+			t.Errorf("incidentOptionText(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -144,12 +165,44 @@ func TestIncidentApplyMirrorsTheHook(t *testing.T) {
 		t.Skipf("chat_message source not beside this module: %v", err)
 	}
 	for _, line := range []string{
-		`TRIAGE_REPLY = "{label} — {action}"`,
-		`TRIAGE_OPTION_ACTION = "apply Option {letter}"`,
-		`TRIAGE_SINGLE_ACTION = "apply"`,
+		`FIXED_OPTION_REPLY = re.compile(r"apply(?: Option [A-Z])?")`,
+		`TRIAGE_OFFER = "{label} — {reply}"`,
 	} {
 		if !strings.Contains(string(msg), line) {
-			t.Errorf("chat_message no longer carries %s; update triageButtonLabel to match", line)
+			t.Errorf("chat_message no longer carries %s; update triageButton to match", line)
+		}
+	}
+	incident, err := os.ReadFile(filepath.Join("..", "..", "deploy", "docker", "patches", "slack_ux_incident.py"))
+	if err != nil {
+		t.Skipf("slack_ux_incident source not beside this module: %v", err)
+	}
+	for _, line := range []string{
+		`TITLE = r"\(((?:[^()\n]|\([^()\n]*\))+)\)"`,
+		`OPTION_LINE = re.compile(r"^\s*[-*]\s+[*_]*Option ([A-Z])\s*" + TITLE)`,
+		`PROPOSED_FIX_LINE = re.compile(r"^\s*[-*]\s+[*_]*Proposed fix\s*" + TITLE)`,
+		`RECOMMENDED_SUFFIX = " (recommended)"`,
+		`HEADING = re.compile(r"^ {0,3}#{1,6} +(.+?)[ #]*$")`,
+		`WHAT_TO_DO = re.compile(r"what to do", re.IGNORECASE)`,
+		`            choices.append((SINGLE_LABEL.format(title=title), SINGLE_REPLY, True))`,
+		`label = _presenter._clip(label, _presenter.BUTTON_TEXT_MAX - len(RECOMMENDED_SUFFIX)) + RECOMMENDED_SUFFIX`,
+	} {
+		if !strings.Contains(string(incident), line) {
+			t.Errorf("slack_ux_incident no longer carries %s; update triageTitles, triageOptionLine, triageProposedFixLine, triageTitleText or buttonClipMin to match", line)
+		}
+	}
+	presenter, err := os.ReadFile(filepath.Join("..", "..", "agents", "platform", "scripts", "slack_presenter.py"))
+	if err != nil {
+		t.Skipf("slack_presenter source not beside this module: %v", err)
+	}
+	for _, line := range []string{
+		"FENCE = re.compile(r\"^ {0,3}(`{3,}|~{3,})\")",
+		`BUTTON_TEXT_MAX = 75`,
+		`ELLIPSIS = "…"`,
+		`CLIP_MIN_SHARE = 2`,
+		`    if len(cut) * CLIP_MIN_SHARE < len(hard):`,
+	} {
+		if !strings.Contains(string(presenter), line) {
+			t.Errorf("slack_presenter no longer carries %s; update nextFence or buttonClipMin to match", line)
 		}
 	}
 }

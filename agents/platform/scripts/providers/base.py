@@ -53,6 +53,12 @@ from .validate import repo_segments
 # under, where the forge counts the states in separate queries.
 TALLY_TOTAL = "total"
 
+# The seconds a forge's request limit is counted over unless the forge says otherwise.
+QUOTA_WINDOW_SECONDS = 3600.0
+# The name of the request quota a forge has when it has one, and of the main
+# one where it has several.
+QUOTA_RESOURCE_CORE = "core"
+
 # Re-exported so a forge package can refuse a request without importing outside
 # the shared contract. `WorkspaceError` is the broker's "the caller sent
 # something wrong" with an HTTP status attached; a forge raises it for anything
@@ -286,6 +292,13 @@ class Forge:
     # that guards its output against terminal escape sequences needs to be
     # told that this side returns the text, never prints it.
     cli_raw_read_args: tuple[str, ...] = ()
+    # The argument that makes the CLI print the answer's status line and
+    # headers before the body, which is where the request quota is reported.
+    # Empty for a CLI that has none: its calls then report no quota.
+    cli_headers_args: tuple[str, ...] = ()
+    # The API route the CLI's identity lookup asks on, when that route spends
+    # a quota of its own (`quota_resource`); empty when it spends the main one.
+    cli_whoami_route = ""
     scheme = "https"
     schemes: tuple[str, ...] = ("https",)
     accepts_port = False
@@ -394,6 +407,36 @@ class Forge:
         keeps the latest reading (`HttpTransport.quota`).
         """
         return None
+
+    # The seconds the limit `quota_from_headers` reports is counted over. The
+    # broker's forge-call budget (`forge_budget`) spreads the limit evenly
+    # through it. `quota_windows` names the quotas counted over another
+    # length, by the resource name `quota_resource` gives them.
+    quota_window_seconds = QUOTA_WINDOW_SECONDS
+    quota_windows: Mapping[str, float] = {}
+    # Every quota name `quota_resource` or an answer may give. A reading under
+    # any other name is not kept.
+    quota_resources: frozenset[str] = frozenset({QUOTA_RESOURCE_CORE})
+
+    @staticmethod
+    def quota_resource(path: str) -> str:
+        """Which of the credential's quotas a call to `path` spends.
+
+        `QUOTA_RESOURCE_CORE` is the one quota most forges have. A forge that
+        counts some routes apart (a search, a GraphQL endpoint) names that
+        quota, so the budget counts the call where the forge does.
+        """
+        return QUOTA_RESOURCE_CORE
+
+    @classmethod
+    def resource_quota_from_headers(cls, headers: Mapping[str, Any]) -> tuple[str, QuotaReading] | None:
+        """`(resource, reading)` for the quota one answer's headers describe.
+
+        The default is what `quota_from_headers` reads, under the one name. A
+        forge whose answers say which quota they describe reads that name.
+        """
+        reading = cls.quota_from_headers(headers)
+        return None if reading is None else (QUOTA_RESOURCE_CORE, reading)
 
     @staticmethod
     def quota_scope(path: str) -> str:

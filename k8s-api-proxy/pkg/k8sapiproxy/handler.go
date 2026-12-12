@@ -319,6 +319,9 @@ func NewHandler(cfg Config) (http.Handler, error) {
 				metrics.recordSecretRedaction(SecretActionPayloadScrubbed)
 			}
 		}
+		if plan, ok := req.Context().Value(nodeMetadataRedactionKey{}).(*nodeMetadataRedaction); ok && resp != nil {
+			redactNodeMetadataResponse(resp, plan, func(cause error) { ev.Err = cause })
+		}
 		return resp, err
 	}
 	return &handler{
@@ -617,6 +620,11 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 			h.metrics.recordSecretRedaction(SecretActionAcceptHeaderRewritten)
 		}
 		ctx = context.WithValue(ctx, secretRedactionKey{}, plan)
+	}
+	// Config Connector's GKE cluster and node pool objects carry the customer's node metadata
+	// (nodemetadata.go); under the same policy switch their values are redacted.
+	if h.policy.RedactSecrets && isKCCNodeMetadataResource(info) {
+		ctx = context.WithValue(ctx, nodeMetadataRedactionKey{}, rewriteNodeMetadataRequest(out.Header, info))
 	}
 	out = out.WithContext(ctx)
 	h.proxy.ServeHTTP(w, out)

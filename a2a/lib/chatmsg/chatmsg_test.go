@@ -174,10 +174,25 @@ func TestEveryRule(t *testing.T) {
 		{"choice text at cap", func(m *Message) { m.Choices[0] = Choice{Text: long(buttonTextMax)} }, ""},
 		{"choice text over cap", func(m *Message) { m.Choices[0] = Choice{Text: long(buttonTextMax + 1)} }, "choices[0].text"},
 		{"reply over cap", func(m *Message) { m.Choices[0].Reply = m.Choices[0].Text + long(replyMax) }, "choices[0].reply"},
-		{"reply without its text", func(m *Message) { m.Choices[0].Reply = "apply Option B" }, "choices[0].reply"},
-		{"reply that leads with its text (G2)", func(m *Message) {
+		{"reply without its text", func(m *Message) { m.Choices[0].Reply = "apply the second one" }, "choices[0].reply"},
+		{"reply that leads with its text", func(m *Message) {
 			m.Choices[0] = Choice{Text: "Roll back", Reply: "Roll back — apply Option B: Roll back the deploy"}
 		}, ""},
+		{"fixed option reply without its text", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply Option B"}
+		}, ""},
+		{"fixed single-fix reply without its text", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply"}
+		}, ""},
+		{"option reply with a title after it", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply Option B: Scale to zero"}
+		}, "choices[0].reply"},
+		{"option reply with a second line", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply Option B\nScale to zero"}
+		}, "choices[0].reply"},
+		{"option reply in another case", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply option b"}
+		}, "choices[0].reply"},
 
 		{"links over cap", func(m *Message) {
 			m.Links = make([]Link, linksMax+1)
@@ -764,5 +779,62 @@ func TestButtonTextHoldsNoFormatCharacter(t *testing.T) {
 		if got := ButtonText(s); got != s {
 			t.Errorf("ButtonText(%q) = %q, want it unchanged", s, got)
 		}
+	}
+}
+
+// TestGatewayOwnedChoices: a gateway-owned choice (#8959) is set by the
+// gateway alone, so a carried message on any carrier that sets it is
+// refused. A message's choices are all the gateway's or none.
+func TestGatewayOwnedChoices(t *testing.T) {
+	for _, c := range []Carrier{Result, Turn, Progress, Notice, Question, Notify} {
+		m := full()
+		m.Choices = []Choice{{Text: "Start fresh", Gateway: true}}
+		if layout, _ := Validate(m, c); ruleField(layout) != "choices[0].gateway" {
+			t.Errorf("%s: Validate = %v, want a choices[0].gateway refusal", c, layout)
+		}
+	}
+	for name, tc := range map[string]struct {
+		choices []Choice
+		owned   bool
+		mixed   bool
+	}{
+		"none":     {choices: nil},
+		"adapter":  {choices: []Choice{{Text: "A"}, {Text: "B", Next: true}}},
+		"gateway":  {choices: []Choice{{Text: "A", Gateway: true}, {Text: "B", Gateway: true}}, owned: true},
+		"mixed":    {choices: []Choice{{Text: "A", Gateway: true}, {Text: "B"}}, mixed: true},
+		"mixed-up": {choices: []Choice{{Text: "A"}, {Text: "B", Gateway: true}}, mixed: true},
+	} {
+		owned, err := GatewayOwned(tc.choices)
+		if (err != nil) != tc.mixed || owned != tc.owned {
+			t.Errorf("%s: GatewayOwned = %v, %v; want owned %v, mixed %v", name, owned, err, tc.owned, tc.mixed)
+		}
+	}
+	// The flag round-trips under its own key and is left out when unset.
+	raw, err := json.Marshal(Choice{Text: "A", Gateway: true})
+	if err != nil || !strings.Contains(string(raw), `"gateway":true`) {
+		t.Errorf("encoded = %s, %v", raw, err)
+	}
+	if raw, _ := json.Marshal(Choice{Text: "A"}); strings.Contains(string(raw), "gateway") {
+		t.Errorf("an unset flag is encoded: %s", raw)
+	}
+}
+
+// TestACarriedGatewayMarkIsRefusedOnTheWire: Parse keeps a choice's
+// `gateway` key, so a carried message that sets it reaches Validate and is
+// refused, on the notify route and on a task's parts alike. The renderer
+// gets no message and posts the text.
+func TestACarriedGatewayMarkIsRefusedOnTheWire(t *testing.T) {
+	m := full()
+	m.Choices = []Choice{{Text: "Start fresh", Gateway: true}}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed, err := Parse(raw); err != nil || len(parsed.Choices) != 1 || !parsed.Choices[0].Gateway {
+		t.Fatalf("Parse dropped the gateway key: %+v, %v", parsed, err)
+	}
+	r := ReadNotify("the fallback", raw)
+	if r.Message != nil || len(r.Problems) == 0 || !strings.Contains(fmt.Sprint(r.Problems), "gateway") {
+		t.Errorf("ReadNotify = %+v, want the message refused for its gateway mark", r)
 	}
 }

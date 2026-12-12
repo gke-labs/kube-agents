@@ -609,15 +609,17 @@ func (w *profileWorker) hold(ctx context.Context, m lib.DispatchMessage, origin 
 			case <-renewCtx.Done():
 				return
 			case <-t.C:
-				w.renew(m.TaskID, false)
+				w.renew(m.TaskID, false, "")
 			}
 		}
 	}()
 	return h
 }
 
-func (w *profileWorker) renew(task string, final bool) {
-	if err := w.publish(lib.DispatchLeaseSubject(w.cfg.Profile, w.pw.Tier, w.cfg.PodName), lib.LeaseRenewal{TaskID: task, Final: final}); err != nil {
+// renew sends a renewal; a final one carries the terminal state the worker
+// published (LeaseRenewal.State), "" on every other.
+func (w *profileWorker) renew(task string, final bool, state lib.TaskState) {
+	if err := w.publish(lib.DispatchLeaseSubject(w.cfg.Profile, w.pw.Tier, w.cfg.PodName), lib.LeaseRenewal{TaskID: task, Final: final, State: state}); err != nil {
 		w.cfg.Logger.Warn("lease renewal not sent", "task", task, "final", final, "err", err)
 	}
 }
@@ -894,7 +896,7 @@ func (w *profileWorker) finish(h *held, out turnOutcome) error {
 	// Renewals stop before the final one, so Final is the last word.
 	h.stopRenew()
 	<-h.renewDone
-	w.renew(h.offer.TaskID, true)
+	w.renew(h.offer.TaskID, true, out.res.State)
 	err := w.b.nc.Flush()
 	if err != nil {
 		w.cfg.Logger.Warn("flushing the final renewal", "task", h.offer.TaskID, "err", err)
