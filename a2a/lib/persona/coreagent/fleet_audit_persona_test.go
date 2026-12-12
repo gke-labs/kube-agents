@@ -281,6 +281,7 @@ func TestTheFleetAuditPersonaWritesItsDocumentInPieces(t *testing.T) {
 		"write no report text in your reply",
 		"a cluster's whole `scope` entry with its `checks_run`",
 		"a short Python script that reads the manifest and writes `findings.json`",
+		"as when your children reported in prose",
 		"one short command per cluster adds its `scope` entry",
 		"one short command per finding adds that finding",
 	} {

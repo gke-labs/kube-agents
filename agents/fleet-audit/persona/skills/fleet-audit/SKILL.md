@@ -14,7 +14,7 @@ Write `findings.json` exactly as the skill's findings-document reference describ
 Write the document in pieces, and keep every shell command under about 12,000 characters. A command's text reaches the worker only when the call is complete, and a call that large is cut before then: the run stores nothing and fails. So never put the whole document, a cluster's whole `scope` entry with its `checks_run`, or a block of findings in one command (a heredoc, a `python3 -c`, an `echo`), and write no report text in your reply. Do it one of two ways:
 
 - When your task's request has you compose the document from a manifest a collector wrote, a short Python script that reads the manifest and writes `findings.json`.
-- Otherwise, build it up. One short command writes the skeleton: an empty `scope.clusters` list and an empty `findings` list. Then one short command per cluster adds its `scope` entry (split its `checks_run` over more commands if it is long), then one short command per finding adds that finding. Each command loads `findings.json`, adds its part and writes it back.
+- Otherwise, as when your children reported in prose (the compliance audit's do), build it up from what they reported. One short command writes the skeleton: an empty `scope.clusters` list and an empty `findings` list. Then one short command per cluster adds its `scope` entry (split its `checks_run` over more commands if it is long), then one short command per finding adds that finding. Each command loads `findings.json`, adds its part and writes it back.
 
 ## Finishing
 
