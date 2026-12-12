@@ -12,8 +12,9 @@ each `tools/call` from a person's own turn that names no cluster (a
 claims-only credential) to the A2A gateway, which verifies the credential
 again and acts with its own ServiceAccount (decided on #4685). The gateway
 serves list, get, history, pause, resume and delete on the person's own
-schedules, and refuses run (until #9233), create and update (until the
-person's confirm of the exact schedule lands). The broker's ServiceAccount is
+schedules. Create and update write nothing on the call: the gateway posts the
+exact schedule for the person to confirm, and writes it once they do. Run is
+refused until the gateway's run-now exemption is enabled (#9233). The broker's ServiceAccount is
 shared with the exec tier, so it can't hold AgentSchedule RBAC itself. A call
 it can't relay (no relay, no answer, a timeout) is SCHEDULE_NOT_AVAILABLE: the
 route fails closed.
@@ -84,8 +85,10 @@ RULE_METHOD = "schedule.method"
 RULE_UNREADABLE = "schedule.unreadable-request"
 
 _TOOL_DESCRIPTION = (
-    "Manage your own scheduled agent runs (AgentSchedule): list, get, history, pause, resume "
-    "and delete. Running a schedule now, create and update aren't available yet."
+    "Manage your own scheduled agent runs (AgentSchedule): list, get, history, pause, resume, "
+    "delete, create and update. Create and update write nothing yet: they post the exact "
+    "schedule for the person to confirm, and it is written only once they confirm it. "
+    "Running a schedule now isn't available yet."
 )
 _ALIAS_DESCRIPTION = "An alias of the schedule tool. " + _TOOL_DESCRIPTION
 

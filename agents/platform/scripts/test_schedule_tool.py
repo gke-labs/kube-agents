@@ -103,8 +103,9 @@ class ScheduleToolReplyTest(unittest.TestCase):
         self.assertFalse(schema["additionalProperties"])
         for tool in tools:
             # The model is told what the tool does now: the actions it serves,
-            # and that the others aren't available yet.
-            for word in ("list", "pause", "resume", "delete", "aren't available yet"):
+            # that create and update go through the person's confirm, and that
+            # running a schedule now isn't available yet.
+            for word in ("list", "pause", "resume", "delete", "create", "confirm", "isn't available yet"):
                 self.assertIn(word, tool["description"])
             self.assertNotIn(schedule_tool.SCHEDULE_NOT_AVAILABLE, tool["description"])
 
