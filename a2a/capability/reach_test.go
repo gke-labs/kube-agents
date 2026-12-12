@@ -449,11 +449,11 @@ func TestAConnectionDropMidAskRetriesWithoutWaitingOutTheAskTimeout(t *testing.T
 	}
 }
 
-// When kvStore.GetRevision loses its reply across a connection drop under a
+// When the store's GetRevision loses its reply across a connection drop under a
 // long caller deadline, it bounds the attempt by storeGetAttemptTimeout and
 // retries inside storeGetTimeout rather than blocking until the caller's
 // deadline or failing closed on the first lost reply.
-func TestKVStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *testing.T) {
+func TestStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *testing.T) {
 	srv, err := natsserver.NewServer(&natsserver.Options{
 		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
 	})
@@ -520,8 +520,8 @@ func TestKVStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *test
 		t.Fatalf("GetRevision took %s across a mid-request drop, want under storeGetTimeout (%s)", elapsed, storeGetTimeout)
 	}
 
-	// Deterministic local key-validation errors return ErrNotFound immediately
-	// without retrying for storeGetTimeout.
+	// A key that isn't the entry's returns ErrNotFound at once, without
+	// retrying for storeGetTimeout.
 	invalidStart := time.Now()
 	_, err = store.GetRevision(ctx, "invalid key with spaces", 1)
 	invalidElapsed := time.Since(invalidStart)

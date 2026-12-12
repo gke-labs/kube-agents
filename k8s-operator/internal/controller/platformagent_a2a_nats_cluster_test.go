@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -2039,7 +2040,7 @@ func TestTheJszReportDecodesEachStreamsState(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := a2aBusStream{Bytes: 55, Msgs: 1, FirstTime: time.Date(2026, 11, 12, 0, 20, 12, 227001000, time.UTC)}
-	if got["TASKS"] != want {
+	if !reflect.DeepEqual(got["TASKS"], want) {
 		t.Errorf("TASKS = %+v, want %+v", got["TASKS"], want)
 	}
 }

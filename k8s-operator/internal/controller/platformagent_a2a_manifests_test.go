@@ -5003,26 +5003,13 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 }
 
 // subjectPatternsOverlap reports whether some concrete subject matches both
-// NATS subject patterns a and b. It walks the two token by token: "*" on
-// either side matches any single token, ">" on either side matches the
-// remainder (one or more tokens, whatever the other side holds there), and
-// two literals overlap only when they are equal. Unlike subjectMatches, both
-// sides may carry wildcards, so a literal grant (chat.console.abc.in), a
-// partial wildcard (chat.*.*.in) and a tail wildcard (chat.>) all register
-// against the pattern chat.console.*.in.
-func subjectPatternsOverlap(a, b string) bool {
-	at := strings.Split(a, ".")
-	bt := strings.Split(b, ".")
-	for i := 0; i < len(at) && i < len(bt); i++ {
-		if at[i] == ">" || bt[i] == ">" {
-			return true
-		}
-		if at[i] != "*" && bt[i] != "*" && at[i] != bt[i] {
-			return false
-		}
-	}
-	return len(at) == len(bt)
-}
+// NATS subject patterns a and b, by the operator's own subjectsOverlap: "*"
+// on either side matches any single token, ">" on either side matches the
+// remainder, and two literals overlap only when they are equal. Unlike
+// subjectMatches, both sides may carry wildcards, so a literal grant
+// (chat.console.abc.in), a partial wildcard (chat.*.*.in) and a tail wildcard
+// (chat.>) all register against the pattern chat.console.*.in.
+func subjectPatternsOverlap(a, b string) bool { return subjectsOverlap(a, b) }
 
 func TestSubjectPatternsOverlap(t *testing.T) {
 	cases := []struct {

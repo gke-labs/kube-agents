@@ -1970,6 +1970,17 @@ type a2aBusStream struct {
 	// MaxAge is the stream's configured max_age, read the same way; zero
 	// is no age, or no config reported.
 	MaxAge time.Duration
+	// RePublishDest is the destination of the stream's republish, "" for
+	// none; Sources counts the streams it sources from, and Mirror is true
+	// when it mirrors one. Read the same way, for A2ACapBucketHealthy.
+	RePublishDest string
+	Sources       int
+	Mirror        bool
+	// SubjectTransform is true when the stream rewrites the subjects of the
+	// messages it stores.
+	SubjectTransform bool
+	// Origins names the streams it mirrors or sources from.
+	Origins []string
 }
 
 // busMigrationStreamsOverCap says why a one to three migration can't start,
@@ -2072,6 +2083,12 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 				Config struct {
 					MaxConsumers int           `json:"max_consumers"`
 					MaxAge       time.Duration `json:"max_age"`
+					RePublish    *struct {
+						Dest string `json:"dest"`
+					} `json:"republish"`
+					Sources          []json.RawMessage `json:"sources"`
+					Mirror           json.RawMessage   `json:"mirror"`
+					SubjectTransform json.RawMessage   `json:"subject_transform"`
 				} `json:"config"`
 				State struct {
 					Bytes     int64     `json:"bytes"`
@@ -2087,10 +2104,35 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 	streams := map[string]a2aBusStream{}
 	for _, account := range jsz.AccountDetails {
 		for _, stream := range account.Streams {
-			streams[stream.Name] = a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge}
+			st := a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge,
+				Sources: len(stream.Config.Sources), Mirror: jszObjectSet(stream.Config.Mirror), SubjectTransform: jszObjectSet(stream.Config.SubjectTransform)}
+			if stream.Config.RePublish != nil {
+				st.RePublishDest = stream.Config.RePublish.Dest
+			}
+			st.Origins = jszOriginNames(stream.Config.Mirror, stream.Config.Sources)
+			streams[stream.Name] = st
 		}
 	}
 	return streams, nil
+}
+
+// jszObjectSet is true when a /jsz config field holds an object rather than
+// being absent or null.
+func jszObjectSet(raw json.RawMessage) bool { return len(raw) != 0 && string(raw) != "null" }
+
+// jszOriginNames is the names of the streams a /jsz stream config's mirror and
+// sources name, mirror first; one it can't decode is left out.
+func jszOriginNames(mirror json.RawMessage, sources []json.RawMessage) []string {
+	var names []string
+	for _, raw := range append([]json.RawMessage{mirror}, sources...) {
+		var origin struct {
+			Name string `json:"name"`
+		}
+		if jszObjectSet(raw) && json.Unmarshal(raw, &origin) == nil && origin.Name != "" {
+			names = append(names, origin.Name)
+		}
+	}
+	return names
 }
 
 // reasonA2ABusMigrationLegUnknown is the Warning for a run whose leg this
