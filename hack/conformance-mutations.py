@@ -7766,6 +7766,20 @@ Mutation(
         "allow a label column's header anywhere, so it can stand in for a printer column the CRD adds later",
     ),
     Mutation(
+        "A3-kcc-script-list-items-kept",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\t\titems[i] = redactedNodeMetadataValue\n", "\t\t\t_ = i\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "keep each script of a list of scripts (the Slurm prolog and epilog scripts) through kube-proxy",
+    ),
+    Mutation(
+        "A3-kcc-broker-script-list-items-kept",
+        "agents/platform/scripts/config_connector_metadata.py",
+        ("            value[index] = REDACTED\n", "            pass\n"),
+        "test_A3_every_path_of_every_kind_comes_back_redacted",
+        "keep each script of a list of scripts in the broker's reads",
+    ),
+    Mutation(
         "A3-instance-metadata-bytes-written-before-redaction",
         "agents/platform/scripts/credential_proxy.py",
         ("                        stdout_bytes=len(metadata_stdout.encode(\"utf-8\")),\n", ""),

@@ -4453,6 +4453,29 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
                 self.assertIsNone(ccm.kubectl_refusal(argv))
         self.assertFalse(ccm.kubectl_reaches(["kubectl", "get", "pods", "-n", "gcp", "-o", jsonpath]))
 
+    def test_A3_every_path_of_every_kind_comes_back_redacted(self) -> None:
+        ccm = h.config_connector_metadata
+        for (group, kind), (plural, paths) in ccm.METADATA_KINDS.items():
+            obj: dict = {"apiVersion": f"{group}/v1beta1", "kind": kind, "metadata": {"name": "o"}}
+            for path, shape in paths:
+                node = obj
+                steps = path.split(".")
+                for step in steps[:-1]:
+                    if step.endswith(ccm.EACH_ITEM):
+                        item: dict = {}
+                        node.setdefault(step[: -len(ccm.EACH_ITEM)], []).append(item)
+                        node = item
+                    else:
+                        node = node.setdefault(step, {})
+                node[steps[-1]] = {
+                    ccm.SHAPE_MAP: {"k": self.PLANTED}, ccm.SHAPE_PAIRS: [{"key": "k", "value": self.PLANTED}],
+                    ccm.SHAPE_STRING: self.PLANTED, ccm.SHAPE_STRINGS: [self.PLANTED, self.PLANTED],
+                }[shape]
+            with self.subTest(kind=kind):
+                got, outcome = ccm.kubectl_redact_output(["kubectl", "get", plural, "-o", "json"], json.dumps(obj), False)
+                self.assertEqual("redacted", outcome)
+                self.assertNotIn(self.PLANTED, got)
+
     def test_A3_json_or_yaml_that_names_a_group_of_the_kinds_is_redacted_whatever_the_word(self) -> None:
         ccm = h.config_connector_metadata
         instance = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
@@ -7630,6 +7653,16 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
         self.assertIn(
             '_, ok := kccMetadataByResource[info.APIGroup+"/"+info.Resource]\n\treturn info.IsResourceRequest && ok\n',
             h.go_function_body(source, "isKCCNodeMetadataResource"),
+        )
+        # A list of scripts: each item replaced, any item that isn't a string refused.
+        self.assertIn(
+            "\t\tfor i, it := range items {\n"
+            "\t\t\tif _, ok := it.(string); !ok {\n"
+            '\t\t\t\treturn false, fmt.Errorf("%s holds an item that is not a string", at)\n'
+            "\t\t\t}\n"
+            "\t\t\titems[i] = redactedNodeMetadataValue\n"
+            "\t\t}\n",
+            h.go_function_body(source, "redactKCCValue"),
         )
         # The annotation values a read keeps: Config Connector's settings, by exact key.
         kept = re.search(r"var kccSettingAnnotations = sets\.New\(\n(.*?)\n\)\n", source, re.S)
