@@ -566,6 +566,9 @@ type Gateway struct {
 	// the per-person cap is counted and the schedule written as one step
 	// (schedule_confirm.go). The elected gateway alone commits.
 	scheduleCommitLocks sync.Map // requester key -> *sync.Mutex
+	// scheduleKindGeneration counts schedule-kind registrations, under
+	// proposals.mu, so a lease's end unregisters only its own.
+	scheduleKindGeneration uint64
 	// schedulePub is the session-signing seed's public half, derived once
 	// per version of the seed file (sessionPubCache).
 	schedulePub sessionPubCache

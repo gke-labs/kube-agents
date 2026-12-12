@@ -358,13 +358,32 @@ func (g *Gateway) registerScheduleProposals(ctx context.Context) {
 		g.log.Info("schedule create and update stay refused: the creator policy's uid isn't known to this gateway", "env", EnvCreatorPolicyUID)
 		return
 	}
+	g.proposals.mu.Lock()
+	g.scheduleKindGeneration++
+	generation := g.scheduleKindGeneration
+	g.proposals.mu.Unlock()
 	g.RegisterProposalKind(ProposalSchedule, g.commitScheduleProposal, scheduleProposalLabels)
 	go func() {
 		<-ctx.Done()
 		g.proposals.mu.Lock()
-		delete(g.proposals.kinds, ProposalSchedule)
-		g.proposals.mu.Unlock()
+		defer g.proposals.mu.Unlock()
+		// A quick re-election registers again before this one's lease
+		// ends are seen: only the registration still current is removed.
+		if g.scheduleKindGeneration == generation {
+			delete(g.proposals.kinds, ProposalSchedule)
+		}
 	}()
+}
+
+// scheduleConfirmAllowedOn is whether a schedule's create or update may be
+// put to the person to confirm in conversation, and if not, the one line the
+// tool answers instead. It is the one place that choice lives: whether a
+// conversation on the A2A door (MCP send_message), where the card goes out
+// as text and the confirm is typed, may confirm a schedule is the
+// maintainers' to decide, and today every conversation may.
+func scheduleConfirmAllowedOn(conversation string) (bool, string) {
+	_ = conversation
+	return true, ""
 }
 
 // scheduleCall is who asks, in which task and conversation.
@@ -379,6 +398,9 @@ type scheduleCall struct {
 func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, action string, raw json.RawMessage) lib.ScheduleAnswer {
 	if !g.scheduleConfirmReady() {
 		return scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, scheduleConfirmNotAvailableText)
+	}
+	if ok, line := scheduleConfirmAllowedOn(call.conversation); !ok {
+		return scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, line)
 	}
 	var args scheduleWriteArguments
 	if len(raw) > 0 {
