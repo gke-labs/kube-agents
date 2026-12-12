@@ -4261,6 +4261,14 @@ type taskStart struct {
 	WakeDelegate bool
 }
 
+// scheduledChild reports whether the task is delegated below a schedule: it
+// has a parent task (ParentTaskID), and its chain runs below a built-in
+// schedule's run or an event's (Scheduled) or a user schedule's
+// (ScheduledRun). A schedule's own run is its chain's root and never one.
+func (ts taskStart) scheduledChild() bool {
+	return ts.ParentTaskID != "" && (ts.Scheduled || ts.ScheduledRun != "")
+}
+
 // childKeepsLine reports whether a task keeps its rolling line on a backend
 // that shows task status itself (StatusShower): a single child delegated to
 // an AgentProfile by a session turn (#6532). The backend's own status says
@@ -4509,9 +4517,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A task to the project planner carries the project records its
 	// question recalls, kept to those whose sources its asker could already
 	// see (project_recall.go). Only a profile task the gateway holds a grant
-	// for qualifies; every miss attaches nothing.
+	// for qualifies, and no child delegated below a schedule; every miss
+	// attaches nothing.
 	if ts.Route != nil {
-		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)...)
+		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {

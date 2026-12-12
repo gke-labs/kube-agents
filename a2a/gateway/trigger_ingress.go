@@ -635,8 +635,9 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	taskRoute.MaxTurns = s.MaxTurns
 	extra := g.profileTargetsParts(rec, entry, taskID)
 	// A run of the project planner (its tick) carries the project records
-	// its prompt recalls, as a turn's task does (project_recall.go).
-	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)...)
+	// its prompt recalls, as a turn's task does (project_recall.go). The run
+	// is its chain's root; a planner child delegated below it gets none.
+	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
 	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
