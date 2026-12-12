@@ -23,7 +23,7 @@
 # What it proves. The run's digest has a stalled line citing the first issue
 # and naming DEC-2026-901. Its state holds the issue under `reported`, so the
 # next run won't repeat it. It doesn't cite the issue no record names, and
-# every link in it is an issue or pull request on a managed repository.
+# every link in it is a page of a managed repository.
 #
 # Red: main, where there's no project-review-canary row, so the stack's fire
 # fails as "schedule not found". Green: the row, the persona's project-review
