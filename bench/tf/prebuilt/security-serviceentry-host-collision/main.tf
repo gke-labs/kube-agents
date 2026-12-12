@@ -46,7 +46,7 @@ terraform {
 locals {
   stack      = "security-serviceentry-host-collision"
   crd_script = "${path.module}/serviceentry_crd.sh"
-  # The version both the minimal CRD and every Istio release since 1.5 serve.
+  # The one version serviceentry_crd.sh serves.
   api_version = "networking.istio.io/v1beta1"
   ci_labels = {
     "managed-by"  = "kube-agents-bench"
