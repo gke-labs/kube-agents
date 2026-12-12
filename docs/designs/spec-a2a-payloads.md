@@ -1112,6 +1112,8 @@ and are run when the delegation arrives, so a cluster on the page can still be r
 profile it is sent to. A parent the delegation refuses outright, or an install whose scope file
 can't be read, gets an empty page with a known `count` of 0.
 
+A session turn carries the part too, beside its own `delegateTargets` list, when that list names a profile that takes a cluster target, the turn is not below a schedule and it is under the depth bound. A session parent has no scope of its own, so its page is the install's scope page with one more check per cluster: at least one target-taking profile on the list accepts that cluster for everyone whose text reached the session, as the delegation would (the route at their tier, a pinned profile's tiers on the cluster, and the lists of the profile it resolves to). The page offers no cluster a session's delegation would refuse for those people. A turn with no target-taking profile they may delegate to, with its people unknown, or whose page would be empty (no cluster, none unknown, no project listed elsewhere) carries no part. Like the list, the page is a hint: a steer during the turn, a child still running, or a scope refresh is checked only when the delegation arrives.
+
 - The page is the first `min(A2A_DELEGATION_WIDTH_MAX, 16)` accepted clusters in (project, location,
   cluster) order, so it is one batch of targets. `count` is every accepted cluster with a published
   listing, and `truncated` is `count` past the page.

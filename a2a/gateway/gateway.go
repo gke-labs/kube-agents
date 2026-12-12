@@ -4420,11 +4420,23 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			// it is told there is no one instead.
 			g.log.Info("delegate targets not attached: the record's people pass the author cap before the primer's turns are known", "taskId", taskID)
 			extra = appendWakeNoTargets(extra, ts.Role)
-		} else if part, err := lib.DelegateTargetsPart(g.delegateTargetsFor(ts.Role, ts.Requester, authors, unknown, g.profiles)); err != nil {
-			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform (a wake is told there is no one)", "taskId", taskID, "err", err)
-			extra = appendWakeNoTargets(extra, ts.Role)
 		} else {
-			extra = append(extra, part)
+			targets := g.delegateTargetsFor(ts.Role, ts.Requester, authors, unknown, g.profiles)
+			if part, err := lib.DelegateTargetsPart(targets); err != nil {
+				g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform (a wake is told there is no one)", "taskId", taskID, "err", err)
+				extra = appendWakeNoTargets(extra, ts.Role)
+			} else {
+				extra = append(extra, part)
+				// Beside the list, the clusters a target-taking profile on it
+				// would accept for this turn (sessionScopeClusters, #7877), so
+				// a fleet question can go one child per cluster rather than to
+				// platform. None for a turn that can't delegate to one: below
+				// a schedule (delegateEntryCheck refuses it outright), at the
+				// depth bound, or with its people unknown (the list is empty).
+				if sessionTurnCarriesScopePage(ts, unknown, g.cfg.DelegationDepthMax) {
+					extra = append(extra, g.sessionScopeClustersParts(append([]TaskRequester{ts.Requester}, authors...), targets, taskID)...)
+				}
+			}
 		}
 	}
 	// A person's own turn on the conversation's own session pod carries a

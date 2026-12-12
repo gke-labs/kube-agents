@@ -2244,6 +2244,12 @@
 # runs, with profiles.cluster, from #5394.
 ./tasks/session-delegates-to-the-profile-asked-for/task.yaml
 
+# #7877: a session's read-only fleet question goes to the cluster profile, one
+# child per in-scope cluster from the session's scopeClusters page, not to
+# platform, and the answer names the planted OOM kill and its limit. Needs a
+# resolved-scope clusters map listing the seeded fleet (#7825).
+./tasks/session-fleet-read-fans-out-to-the-cluster-profile/task.yaml
+
 # #6882: at the session cap, a new conversation gets the queued notice, then
 # its answer (the session-cap directive, bench/kube_agents_bench/session_cap.py).
 # It needs a session cap of at most 2, which the nightly install does not

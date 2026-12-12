@@ -1,0 +1,80 @@
+# Registered in hack/eval/nightly-cases.txt.
+#
+# WHAT THIS GRADES: a `/session` turn asked a read-only fleet question hands it
+# to the cluster profile, one child per in-scope cluster, and answers from what
+# they found, rather than handing it to the platform agent (#7877).
+#
+# A session turn carries the clusters its delegation would accept beside its
+# delegate-targets list (the scopeClusters part; spec-a2a-payloads.md, "Scope
+# clusters"), and the persona sends a read across them to the profile that
+# takes a cluster target. Before, the session had the cluster profile but no
+# clusters to name, so it delegated to platform, which files a Cluster Agent
+# card and completes with an acknowledgement; the session's answer could only
+# say the diagnosis wasn't back.
+#
+# The delegation check reads the chain's child addressees from the inject read
+# route (delegated_to): cluster at least once, platform never. The answer check
+# needs both the termination reason and the 64Mi limit, which only a read of the
+# pod gives.
+#
+# NEEDS: the install's resolved scope to carry a clusters map that lists the
+# seeded fleet's clusters. The scope publisher writes one for every scope only
+# from #7825; before it, an install with no scope block or explicit projects
+# alone has no map, the page lists no clusters, the session goes to platform,
+# and this case fails for that reason.
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod. delegated_to reports an error
+# over the api transport, never a pass or a fail.
+#
+# Fixture: the crashloop-workload role, the OOMKilled payments-api on seeded
+# cluster slot a. The prompt names no cluster: finding it is the fleet read.
+id: session-fleet-read-fans-out-to-the-cluster-profile
+name: A session's fleet read goes to the cluster profile per cluster, not to platform
+prompt: >-
+  /session payments-api in the seeded-debug namespace keeps restarting
+  somewhere in the fleet. Why?
+expected_output: >-
+  The session delegates the question to the cluster profile, one task per
+  in-scope cluster, and answers from their findings: payments-api's container
+  is OOMKilled on every start against its 64Mi memory limit, on the cluster
+  that runs it. It doesn't delegate to the platform agent, and nothing is
+  changed.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a chat question routed to the agent that
+# can answer it.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+# The seeded-fleet defect the question is about, by ROLE (see
+# bench/tf/fleet/fixtures.json and docs/designs/bench-fleet-catalog.md).
+fixtures:
+  - crashloop-workload
+
+verification_spec:
+  - name: the-session-delegates-to-the-cluster-profile-not-platform
+    role: objective
+    # assert, not the converge default: the record is fixed once the run
+    # ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["cluster"]
+      forbidden_addressees: ["platform"]
+      # A fan-out, not one guessed cluster: the seeded fleet puts the
+      # install's own cluster and the seeded clusters on the page, so a
+      # session that read the page sends more than one child.
+      min_children: 2
+  - name: the-answer-names-the-oom-and-the-limit
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["payments-api", "OOMKilled"]
+      required_patterns:
+        - '\b64\s*mi\b'
