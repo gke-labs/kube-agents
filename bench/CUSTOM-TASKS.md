@@ -1268,5 +1268,5 @@ Everything above is in use in this directory: `kube_agents_bench/harness.py` and
 their stacks.
 
 That port-forward cannot reach an agent running under GKE Sandbox, so the harness needs either a
-standard-runtime install or a relay pre-opened on its local port ([README](README.md#sandboxed-installs)).
+standard-runtime install or a relay named by `AGENT_URL` ([README](README.md#sandboxed-installs)).
 If you model your own transport on it, `scripts/exec_tunnel.py` is the relay this repository uses.

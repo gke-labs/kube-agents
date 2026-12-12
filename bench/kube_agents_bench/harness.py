@@ -6097,10 +6097,10 @@ class KubeAgentsHarness(AgentHarness):
                 if transport_failures >= _MAX_TRANSPORT_FAILURES:
                     # Not AgentResult.errored: see _infra_failure. This is the
                     # run class, not an answer.
+                    tunnel_log = f"; tunnel log: {_tail(_pf_log_path(local_port))}" if own_tunnel else ""
                     return _infra_failure(
                         f"the opening turn failed in transport {transport_failures} times "
-                        f"running; last failure: {exc}; "
-                        f"tunnel log: {_tail(_pf_log_path(local_port))}"
+                        f"running; last failure: {exc}{tunnel_log}"
                     )
                 if not own_tunnel:
                     continue
