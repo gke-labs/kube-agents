@@ -67,7 +67,8 @@ it can't read. A read counts as one of these two kinds when a word in it that is
 either kind, `gcp` or `all`, or when any word names their group, so a few reads of other objects
 are refused too. It reads the arguments as kubectl's flag parser does, so the token after a flag that
 takes a value is that flag's value. A help request passes, since kubectl then reads nothing. A raw
-API path to them is already refused by the broker's raw path rule. Output it can't read, or that
+read of their collections, which the broker's raw path rule admits for Config Connector groups,
+is parsed as JSON and redacted, and must name its kind. Output it can't read, or that
 was cut short, is withheld: the command's output is replaced by a note.
 
 The rule is a list of two kinds. It is not a walk of every custom resource, and other Config

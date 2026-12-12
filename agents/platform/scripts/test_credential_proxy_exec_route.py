@@ -948,6 +948,25 @@ class ExecConfigConnectorTest(unittest.TestCase):
                 self.assertIn("cnrm.cloud.google.com/project-id: p", body["stdout"])
                 self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
 
+    def test_an_admitted_raw_page_comes_back_without_values(self):
+        # The raw path rule admits a paged collection read in a Config Connector
+        # group; the page comes back with the rule applied.
+        page = json.dumps({
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList",
+            "metadata": {"continue": ""},
+            "items": [{"metadata": {"name": "c", "namespace": "infra"},
+                       "spec": {"nodeConfig": {"metadata": {"startup-script": self.VALUE}}}}],
+        })
+        self.recorded(page)
+        for path in ("/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500",
+                     "/apis/container.cnrm.cloud.google.com/v1beta1/namespaces/infra/containernodepools?limit=500"):
+            for role in self.ROLES:
+                with self.subTest(path=path, role=role):
+                    status, body = self.exec_as(role, ["kubectl", "get", "--raw", path])
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertIn("startup-script", body["stdout"])
+
     def test_a_table_read_runs_with_its_kinds_and_header_and_drops_the_header_after(self):
         args = self.recorded(self.TABLE)
         status, body = self.exec_as(self.ROLES[1], ["kubectl", "get", "containerclusters", "--no-headers"])
