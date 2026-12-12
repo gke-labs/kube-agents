@@ -2963,6 +2963,66 @@ MUTATIONS: list[Mutation] = [
         "give a chart-shipped product role a verb on tiers, outside the operator's goldens",
     ),
     Mutation(
+        # A binding gives a team its namespaces (#3009): the operator reads
+        # bindings and writes nothing to one.
+        "A4-operator-writes-teambindings",
+        "charts/kube-agents/templates/operator-rbac.yaml",
+        ("  # END GENERATED RULES",
+         "  # END GENERATED RULES\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"
+         "    resources:\n      - teambindings\n    verbs:\n      - update"),
+        "test_A4_the_operator_only_reads_teambindings",
+        "let the operator update a TeamBinding, to write a status on it as it "
+        "does on a Tier, so a compromised operator sets a team's namespaces",
+    ),
+    Mutation(
+        "A4-leader-election-role-writes-teambindings",
+        "k8s-operator/config/rbac/leader_election_role.yaml",
+        ("rules:\n",
+         "rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"
+         "    resources:\n      - teambindings/status\n    verbs:\n      - patch\n"),
+        "test_A4_the_operator_only_reads_teambindings",
+        "give the kustomize leader-election Role a verb on a subresource of "
+        "the kind, which the chart's copy of that Role then carries too",
+    ),
+    Mutation(
+        "A4-web-console-reads-teambindings",
+        "charts/kube-agents/templates/web-console.yaml",
+        ('    resources: ["nodes", "namespaces", "pods"]\n    verbs: ["list"]',
+         '    resources: ["nodes", "namespaces", "pods"]\n    verbs: ["list"]\n'
+         '  - apiGroups: ["kubeagents.x-k8s.io"]\n    resources: ["teambindings"]\n    verbs: ["list"]'),
+        "test_A4_the_operator_only_reads_teambindings",
+        "let the web console list the bindings, to show a team its namespaces, "
+        "which gives a product role a read of each team's people and namespaces",
+    ),
+    Mutation(
+        # `patch` on tiers/status is a grant of today, so the tiers test stays
+        # green; for teambindings the rule is a verb on a subresource.
+        "A4-operator-patches-each-status-by-wildcard",
+        "charts/kube-agents/templates/operator-rbac.yaml",
+        ("  # END GENERATED RULES",
+         "  # END GENERATED RULES\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"
+         "    resources:\n      - '*/status'\n    verbs:\n      - patch"),
+        "test_A4_the_operator_only_reads_teambindings",
+        "fold the status patches of the group into one wildcard rule, which "
+        "a resource-name match misses and which reaches a kind with no status",
+    ),
+    Mutation(
+        # No role of the A2A stack names the kind. A builder that gives the
+        # gateway the objects shows up in the settled golden when it is
+        # regenerated, which is what this edits.
+        "A4-gateway-reads-teambindings",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - pods\n    verbs:\n"
+         "      - create\n      - get\n      - list\n      - watch\n      - delete",
+         "rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - teambindings\n"
+         "    verbs:\n      - get\n      - list\n      - watch\n"
+         "  - apiGroups:\n      - \"\"\n    resources:\n      - pods\n    verbs:\n"
+         "      - create\n      - get\n      - list\n      - watch\n      - delete"),
+        "test_A4_the_operator_only_reads_teambindings",
+        "let the A2A gateway read the bindings from the API server, the way "
+        "that the design did not take, which gives the gateway a role on the kind",
+    ),
+    Mutation(
         # The chart half was three literal string scans until #1319; this is
         # the spelling that walked past them. Flow style is not exotic -- it is
         # what `helm create` scaffolds and what a hand-edit reaches for.

@@ -208,6 +208,9 @@ var requiredPermissions = []requiredPermission{
 	// write.
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"tiers"}, Verbs: rbacReadVerbs},
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"tiers/status"}, Verbs: []string{"get", "update", "patch"}},
+	// teambindings: the TeamBinding reconciler reads each binding. No write
+	// and no status: the operator writes nothing to a TeamBinding.
+	{Group: "kubeagents.x-k8s.io", Resources: []string{"teambindings"}, Verbs: rbacReadVerbs},
 	// agentschedules: the AgentSchedule reconciler reads each schedule and
 	// writes its run state (gke-labs/kube-agents#5617), and the PlatformAgent
 	// reconciler renders the built-in schedules: create, rewrite, delete
@@ -704,6 +707,23 @@ func TierAccessDenied(c *RBACChecker) []string {
 	var out []string
 	for _, tuple := range flattenRequiredPermissions() {
 		if tuple.resource == "tiers" && slices.Contains(denied, tuple.label) {
+			out = append(out, tuple.label)
+		}
+	}
+	return out
+}
+
+// TeamBindingAccessDenied returns the boot probe's denials on teambindings,
+// as TierAccessDenied does for tiers: an operator image deployed ahead of its
+// ClusterRole skips the TeamBinding controller rather than crashloop.
+func TeamBindingAccessDenied(c *RBACChecker) []string {
+	denied := c.Denied()
+	if len(denied) == 0 {
+		return nil
+	}
+	var out []string
+	for _, tuple := range flattenRequiredPermissions() {
+		if tuple.resource == "teambindings" && slices.Contains(denied, tuple.label) {
 			out = append(out, tuple.label)
 		}
 	}

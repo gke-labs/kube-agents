@@ -20,7 +20,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// No component reads a TeamBinding yet: the kind and its rules come first.
+// The operator reads a TeamBinding and reports a refused one
+// (teambinding_controller.go). No task uses a binding yet.
 
 // TeamBindingSpec is the people of one team, and the team's namespaces on its
 // clusters (docs/designs/profile-namespace-bound.md, "The profile and the
