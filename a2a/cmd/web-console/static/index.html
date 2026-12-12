@@ -372,6 +372,57 @@
       .badge-amber .badge-dot {
         background: var(--amber-text);
       }
+      .active-turns-pill {
+        border: 1px solid rgba(180, 83, 9, 0.25);
+        cursor: pointer;
+        font: inherit;
+        max-width: 340px;
+      }
+      .active-turns-pill #active-turns-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .active-turns-pill .badge-dot,
+      .active-turn-banner .badge-dot {
+        animation: pulse-busy 1.4s ease-in-out infinite;
+      }
+      @keyframes pulse-busy {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.35;
+        }
+      }
+      .active-turn-banner {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 14px;
+        background: var(--amber-bg);
+        color: var(--amber-text);
+        border-top: 1px solid rgba(180, 83, 9, 0.22);
+        font-size: 12.5px;
+        line-height: 1.35;
+      }
+      .active-turn-banner[hidden] {
+        display: none;
+      }
+      .active-turn-banner .badge-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--amber-text);
+        flex-shrink: 0;
+      }
+      .active-turn-banner-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1;
+      }
       .badge-red {
         background: var(--red-bg);
         color: var(--red-text);
@@ -2347,6 +2398,16 @@
                 </button>
               </div>
             </div>
+            <button
+              type="button"
+              class="badge badge-amber active-turns-pill"
+              id="active-turns-pill"
+              hidden
+              title="Click to jump to the running turn"
+            >
+              <span class="badge-dot"></span>
+              <span id="active-turns-text"></span>
+            </button>
             <div class="badge badge-grey" id="agent-badge" title="">
               <span class="badge-dot"></span>
               <span id="agent-status-text">Checking agent&hellip;</span>
@@ -2540,6 +2601,12 @@
                 hidden
               ></div>
               <div class="chat-stream" id="chat-stream"></div>
+              <div
+                class="active-turn-banner"
+                id="active-turn-banner"
+                role="status"
+                hidden
+              ></div>
               <div class="composer">
                 <div class="composer-Ac" id="centre-ac" hidden></div>
                 <textarea
@@ -2615,6 +2682,12 @@
             <div class="view" id="side-thread">
               <div class="active-skills-bar" id="side-skills-bar" hidden></div>
               <div class="side-body" id="side-body"></div>
+              <div
+                class="active-turn-banner"
+                id="side-active-turn-banner"
+                role="status"
+                hidden
+              ></div>
               <div class="composer">
                 <div class="composer-Ac" id="side-ac" hidden></div>
                 <textarea
@@ -4136,8 +4209,107 @@
         };
       }
 
+      // Server-reported turns in flight across all tabs/sessions, keyed by
+      // session_id, refreshed by checkStatus().
+      let serverActiveTurns = {};
+
+      function activeTurnForSession(id) {
+        if (!id) return null;
+        if (inflight[id]) return inflight[id];
+        const st = serverActiveTurns[id];
+        if (!st) return null;
+        return {
+          text: st.status || "Working on it…",
+          startedAt: st.started_at || nowSeconds(),
+          lastEventAt: st.updated_at || st.started_at || nowSeconds(),
+          prompt: st.prompt || "",
+          fromServer: true,
+        };
+      }
+
+      function allRunningTurnEntries() {
+        const merged = {};
+        Object.keys(serverActiveTurns).forEach((id) => {
+          merged[id] = activeTurnForSession(id);
+        });
+        Object.keys(inflight).forEach((id) => {
+          merged[id] = inflight[id];
+        });
+        return Object.entries(merged);
+      }
+
+      function renderActiveTurnsUI() {
+        const entries = allRunningTurnEntries();
+        const pill = $("active-turns-pill");
+        const pillText = $("active-turns-text");
+        if (pill && pillText) {
+          if (entries.length === 0) {
+            pill.hidden = true;
+            pill.dataset.sessionId = "";
+          } else {
+            const [firstId, firstTurn] = entries[0];
+            const label =
+              entries.length === 1
+                ? `1 turn running · ${formatStatusWithTimer(firstTurn)}`
+                : `${entries.length} turns running · ${formatStatusWithTimer(firstTurn)}`;
+            pillText.innerText = label;
+            pill.dataset.sessionId = firstId;
+            pill.title = entries
+              .map(
+                ([id, t]) =>
+                  `${id}: ${formatStatusWithTimer(t)}${t.prompt ? " — " + t.prompt : ""}`,
+              )
+              .join("\n");
+            pill.hidden = false;
+          }
+        }
+        renderSessionTurnBanner("active-turn-banner", activeId);
+        renderSessionTurnBanner(
+          "side-active-turn-banner",
+          pane.mode === "post" ? pane.id : "",
+        );
+      }
+
+      function renderSessionTurnBanner(elId, sid) {
+        const el = $(elId);
+        if (!el) return;
+        const turn = activeTurnForSession(sid);
+        if (!turn) {
+          el.hidden = true;
+          el.innerHTML = "";
+          return;
+        }
+        const statusLine = formatStatusWithTimer(turn);
+        const promptHint = turn.prompt ? ` · “${turn.prompt}”` : "";
+        el.innerHTML = `<span class="badge-dot"></span><span class="active-turn-banner-text"><strong>Turn running:</strong> ${escapeHtml(statusLine)}${escapeHtml(promptHint)}</span>`;
+        el.hidden = false;
+      }
+
+      function jumpToRunningSession(sid) {
+        if (!sid) return;
+        if (findThread(sid)) {
+          selectThread(sid);
+          return;
+        }
+        for (const ch of CHANNEL_NAMES) {
+          const post = (channelPosts[ch] || []).find((p) => p.id === sid);
+          if (post) {
+            selectChannel(ch);
+            openPost(post);
+            return;
+          }
+        }
+        openRoster();
+      }
+
       function isThreadBusy(t) {
-        return !!(t && (inflight[t.id] || (t.busyUntil || 0) > nowSeconds()));
+        return !!(
+          t &&
+          (inflight[t.id] ||
+            (typeof serverActiveTurns !== "undefined" &&
+              serverActiveTurns[t.id]) ||
+            (t.busyUntil || 0) > nowSeconds())
+        );
       }
 
       function parseThreads(raw) {
@@ -5299,6 +5471,9 @@
 
       function tickInflight() {
         Object.keys(inflight).forEach((id) => statusChanged(id));
+        if (allRunningTurnEntries().length > 0) {
+          renderActiveTurnsUI();
+        }
       }
 
       function updateComposer() {
@@ -5309,13 +5484,28 @@
         document.querySelectorAll(".chip[data-prompt]").forEach((c) => {
           c.disabled = busy;
         });
+        if (typeof renderSessionTurnBanner === "function") {
+          renderSessionTurnBanner("active-turn-banner", activeId);
+        }
       }
 
       function updateSideComposer() {
-        const busy = pane.mode === "post" && !!inflight[pane.id];
+        const busy =
+          pane.mode === "post" &&
+          !!(
+            inflight[pane.id] ||
+            (typeof serverActiveTurns !== "undefined" &&
+              serverActiveTurns[pane.id])
+          );
         const input = $("side-input");
         $("side-send").disabled =
           busy && !isLocalSlashCommand(input ? input.value : "");
+        if (typeof renderSessionTurnBanner === "function") {
+          renderSessionTurnBanner(
+            "side-active-turn-banner",
+            pane.mode === "post" ? pane.id : "",
+          );
+        }
       }
 
       function syncComposerButton(input) {
@@ -6341,9 +6531,9 @@
         const c =
           (lastInsights && lastInsights.cluster && lastInsights.cluster.name) ||
           "cluster";
-        const runningTurns = Object.keys(inflight);
-        const platformBusy = runningTurns.length > 0;
-        const activeTurn = platformBusy ? inflight[runningTurns[0]] : null;
+        const runningEntries = allRunningTurnEntries();
+        const platformBusy = runningEntries.length > 0;
+        const activeTurn = platformBusy ? runningEntries[0][1] : null;
         const clusterHandle = `@cluster-${c}`;
         const list = [
           {
@@ -6925,6 +7115,17 @@
             badge.className = "badge badge-amber";
             label.innerText = "Agent unreachable";
           }
+          const nextTurns = {};
+          if (Array.isArray(data.active_turns)) {
+            data.active_turns.forEach((t) => {
+              if (t && t.session_id) nextTurns[t.session_id] = t;
+            });
+          }
+          serverActiveTurns = nextTurns;
+          renderActiveTurnsUI();
+          updateComposer();
+          updateSideComposer();
+          renderRail();
         } catch (e) {
           badge.className = "badge badge-red";
           badge.title = e.message;
@@ -11597,10 +11798,24 @@
           renderRail();
         }
         if (e.key === PINNED_KEY) {
-          loadPinned();
+          if ($("active-turns-pill")) {
+        $("active-turns-pill").addEventListener("click", () => {
+          const sid = $("active-turns-pill").dataset.sessionId;
+          jumpToRunningSession(sid);
+        });
+      }
+
+      loadPinned();
           renderRail();
         }
       });
+
+      if ($("active-turns-pill")) {
+        $("active-turns-pill").addEventListener("click", () => {
+          const sid = $("active-turns-pill").dataset.sessionId;
+          jumpToRunningSession(sid);
+        });
+      }
 
       loadPinned();
       applyDensity(localStorage.getItem(DENSE_KEY) === "on");
