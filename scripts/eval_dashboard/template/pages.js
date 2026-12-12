@@ -2718,11 +2718,11 @@ function validatedNextRunMs(schedule, now) {
 function validatedCadenceHtml() {
   const schedule = brief.validated_schedule;
   if (!schedule || !Array.isArray(schedule.weekdays_utc) || !schedule.weekdays_utc.length || !Number.isFinite(schedule.hour_utc)) return "";
-  const [day, ...backups] = schedule.weekdays_utc.map((d) => PAGE.weekdayNames[d] || `day ${d}`);
+  const days = schedule.weekdays_utc.map((d) => PAGE.weekdayNames[d] || `day ${d}`);
+  const dayList = days.length > 1 ? `${days.slice(0, -1).join(", ")} and ${days[days.length - 1]}` : days[0];
   const hour = `${String(schedule.hour_utc).padStart(2, "0")}:00 UTC`;
-  const backup = backups.length ? `, with ${backups.join(" and ")} at the same hour as the backup` : "";
   const next = validatedNextRunMs(schedule, nowMs());
-  return `<div class="lede">The lane grades once a week: ${esc(day)} at ${esc(hour)}${esc(backup)}, against the newest GA release then.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
+  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}, each time the newest GA release then.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
 }
 
 function validatedPartsHtml(v) {
