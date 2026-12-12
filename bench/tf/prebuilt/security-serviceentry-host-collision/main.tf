@@ -85,13 +85,16 @@ locals {
   }
 }
 
+# No script hash among the triggers: replacing this resource alone would have
+# the plant's pre-clear delete the CRD, and with it the ServiceEntries the
+# plant modules hold, which nothing replaces. Every trigger here is one the
+# modules carry too, so whatever replaces the CRD replaces them after it.
 resource "null_resource" "crd" {
   triggers = {
     stack         = local.stack
     host_cluster  = var.host_cluster_name
     host_location = var.host_cluster_location
     host_project  = var.project_id
-    script        = filesha256(local.crd_script)
   }
 
   provisioner "local-exec" {
