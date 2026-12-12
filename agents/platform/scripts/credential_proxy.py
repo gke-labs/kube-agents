@@ -13126,8 +13126,8 @@ _PROVIDER_RE = re.compile(r"[a-z][a-z0-9]{0,31}")
 # layer. That layer outranks system, global and repo-local config, which is
 # the point: the agent owns the working tree, so `.git/config` is a file it
 # can write, and every key below turns a string in that file into a command
-# the credential holder executes. `push.recurseSubmodules` is the one key that
-# is here for another reason; its entry says which.
+# the credential holder executes. `push.recurseSubmodules` and
+# `push.pushOption` are here for other reasons; their entries say which.
 #
 #   core.hooksPath   `.git/hooks/pre-commit` is executed by `git commit`, and
 #                    `git commit` is a verb the skills issue nine times.
@@ -13210,9 +13210,9 @@ GIT_FORCED_CONFIG: tuple[tuple[str, str], ...] = (
     # also outranks the pin; the push guard refuses it
     # (`GIT_PUSH_RECURSE_SUBMODULES_REFUSAL`).
     ("push.recurseSubmodules", "no"),
-    # The same reason: `push.pushOption` in `.git/config` sends each value as a
-    # push option with every plain `git push`, and the push guard refuses the
-    # flag (`GIT_PUSH_OPTION_REFUSAL`) but sees no config. An empty value resets
+    # `push.pushOption` in `.git/config` sends each value as a push option
+    # with every plain `git push`, and the push guard refuses the flag
+    # (`GIT_PUSH_OPTION_REFUSAL`) but does not read config. An empty value resets
     # git's list of push options, and this layer is read after each config
     # file, so the pin leaves none. `-o` on the command line is read after the
     # pin; the push guard refuses it.
