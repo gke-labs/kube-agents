@@ -295,6 +295,31 @@ class TheDigestRules(unittest.TestCase):
             ps.next_state({}, state(), digest_naming() + "x" * ps.DIGEST_MAX_BYTES, NOW)
 
 
+    def test_a_digest_that_opens_any_other_way_is_refused(self):
+        # The answer contract withholds it, so saving it would mark items reported that nobody saw.
+        good = digest_naming()
+        for opening in ("# Project review, ", "Project Review, ", "Project review - ", "- stalled: "):
+            with self.subTest(opening=opening), self.assertRaisesRegex(ps.Refused, "header line"):
+                ps.next_state({}, state(), good.replace("Project review, ", opening, 1), NOW)
+        ps.next_state({}, state(), good, NOW)
+
+    def test_the_header_opening_is_one_the_persona_declares(self):
+        persona = (HERE.parent / "persona" / "persona.yaml").read_text(encoding="utf-8")
+        self.assertIn(f'"{ps.DIGEST_OPENING.rstrip()}"', persona)
+
+    def test_a_candidate_line_without_its_dash_is_refused(self):
+        # CANDIDATE_START_RE: a line that starts like a candidate but isn't the exact form.
+        for line in ("candidate (repeated incident with a merged fix): https://github.com/acme/infra/issues/1",
+                     "* Candidate: https://github.com/acme/infra/issues/1"):
+            with self.subTest(line=line), self.assertRaisesRegex(ps.Refused, "a candidate line must read"):
+                ps.next_state({}, state(), digest_naming().replace("What I didn't", line + "\nWhat I didn't", 1), NOW)
+
+    def test_the_dry_run_variable_is_the_one_the_worker_sets(self):
+        # The worker exports each declared parameter as PROFILE_TASK_<NAME> (a2a/worker-adapter/profile.go).
+        worker = (HERE.parents[2] / "a2a" / "worker-adapter" / "profile.go").read_text(encoding="utf-8")
+        self.assertIn('"PROFILE_TASK_"+strings.ToUpper(name)', worker)
+        self.assertEqual(ps.SHADOW_TASK_ENV, "PROFILE_TASK_" + "dry_run".upper())
+
 class TheStateShape(unittest.TestCase):
     def test_the_pinned_shape_is_held(self):
         bad = [
@@ -325,6 +350,16 @@ class TheStore(unittest.TestCase):
         self.assertEqual(json.loads(client.records["report-task-1"])["digest"], digest_naming(key(3)))
         self.assertEqual(json.loads(client.records["state-task-1"])["run_id"], "task-1")
         self.assertEqual(store(client, "task-2").current(), saved)
+
+    def test_the_latest_record_names_the_ring_entry_it_wrote(self):
+        # report_status._newer_ring_entry stamps finished_at the ring's way; a later entry means
+        # the latest record missed a run, so a run at any microsecond must stamp equal.
+        client = FakeClient()
+        when = NOW.replace(microsecond=123456)
+        store(client).save(state(), None, when)
+        finished = datetime.fromisoformat(json.loads(client.latest)["finished_at"])
+        stamp = finished.astimezone(timezone.utc).strftime(report_status.RUN_STAMP_FORMAT)
+        self.assertEqual(client.runs[-1], f"{stamp}.json")
 
     def test_a_silent_run_writes_state_and_no_report(self):
         client = FakeClient()

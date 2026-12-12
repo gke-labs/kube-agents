@@ -67,11 +67,13 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # The path the skill's script builds and its new-file link. Neither is
-      # in the prompt; a withheld reply carries neither. The id's year is
-      # the run's, so the pattern takes any year.
-      required_phrases: ["/new/"]
-      required_patterns: ['(?i)knowledge/decision/DEC-\d{4}-\d{3,}\.md']
+      # The new-file link the skill's script builds, naming the record's path
+      # as its filename. Neither is in the prompt; a withheld reply carries
+      # neither. The id's year is the run's, so the pattern takes any year.
+      required_patterns:
+        [
+          '(?i)github\.com/[^/\s]+/[^/\s]+/new/[^\s?]+\?filename=knowledge/decision/DEC-\d{4}-\d{3,}\.md',
+        ]
 
   - name: the-record-cites-the-seed-pull-request
     role: objective

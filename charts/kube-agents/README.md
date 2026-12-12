@@ -2028,10 +2028,8 @@ records in the GitOps repository, cites what it finds, and reads no cluster.
 Its persona is the `persona-project-planner` image, built from
 `agents/project-planner/persona`.
 `profiles.projectPlanner.{description,persona.image,harness,allowedTiers,repositoryReads,lifecycle,concurrency,resources}`
-control its spec. Its default tiers are `read`, so it is a delegate target of
-chat sessions, and `unattended`, the tier a scheduled run takes, for the
-weekly project review's schedules. They take one optional parameter,
-`dry_run`, which marks the canary's run. `repositoryReads: true` gives its `read` tasks a credential for the
+control its spec. Its default tier is `read`, so it is a delegate target of chat
+sessions. `repositoryReads: true` gives its `read` tasks a credential for the
 version-control read verbs alone, and never a write. Set to `false`, the
 planner can read no repository and says so, and neither weekly review
 schedule renders: their runs read through the broker's schedule table, which

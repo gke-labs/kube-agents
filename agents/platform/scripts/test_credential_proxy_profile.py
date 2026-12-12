@@ -4005,6 +4005,24 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                     self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
         self.assertEqual([], self.executor.calls)
 
+    def test_a_store_write_with_no_task_reads_no_install_state(self):
+        # Refused for having no task before any key is looked at, so the
+        # install's repository list -- a read that can fall back to kubectl
+        # with a 30s timeout -- is never started for it (#9218).
+        writes = [("PUT", path) for _, path in REPORT_ROUTES] + [("DELETE", path) for _, path in REPORT_ROUTES]
+        with mock.patch.object(credential_proxy, "report_install_store_keys",
+                               side_effect=AssertionError("read the install's state")) as read:
+            for method, path in writes:
+                for token in (CLAIMS_ONLY["token"], None):
+                    with self.subTest(method=method, path=path, token=token is not None):
+                        status, body = self.request(method, path, token=token)
+                        if credential_proxy.report_credential_permits(method, path):
+                            self.assertEqual((403, credential_proxy.RULE_REPORT_NO_TASK),
+                                             (status, body.get("rule")), body)
+                        else:
+                            self.assertEqual(404, status, body)
+        read.assert_not_called()
+
     def test_refused_routes_with_split_header_and_body_writes_do_not_reset(self):
         # http.client sends headers and body in two writes; when the handler
         # refuses before reading the body (role check, report-credential gate,

@@ -3461,6 +3461,127 @@ class StaleScannerCleanupTest(unittest.TestCase):
         self.assertTrue((tmp / "elsewhere" / self._NAME).exists())
 
 
+_SHUTDOWN_DIAG_CLEANUP_OPENER = (
+    'for shutdown_diag in "$TARGET_DIR/logs/$SHUTDOWN_DIAG_LOG" '
+    '"$TARGET_DIR"/profiles/*/logs/"$SHUTDOWN_DIAG_LOG"; do'
+)
+_SHUTDOWN_DIAG_FORENSICS_APPLIER = _REPO / "deploy" / "docker" / "patches" / "apply_shutdown_diag_names.py"
+
+
+class ShutdownDiagCleanupTest(unittest.TestCase):
+    """Step 4.4c removes a shutdown diagnostic log an earlier image wrote command lines into.
+
+    The block runs extracted. The log sits on a volume the agent's workers can write, so
+    the block only reads it, and only a regular file of the exact name goes.
+    """
+
+    NAME = "gateway-shutdown-diag.log"
+    HEADER = "--- ps auxf (top 60 by cpu) ---"
+    OLD = (
+        "=== shutdown diagnostic @ SIGTERM ===\n"
+        "--- ps auxf (top 60 by cpu) ---\n"
+        "USER PID COMMAND\nhermes 1 ssh -o BatchMode=yes sandbox -- some-command --flag value\n"
+        "=== end ===\n"
+    )
+    NEW = (
+        "=== shutdown diagnostic @ SIGTERM ===\n"
+        "--- ps, names only (top 60 by cpu) ---\n"
+        "USER PID COMMAND\nhermes 1 ssh\n"
+        "=== end ===\n"
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls._BLOCK = _extract_shell_block(_SHUTDOWN_DIAG_CLEANUP_OPENER, closer="done")
+
+    def _run(self, seed, primary="1"):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        target = tmp / "data"
+        target.mkdir()
+        seed(target, tmp)
+        proc = subprocess.run(
+            ["sh", "-c", f"set -e\n{self._BLOCK}\necho REACHED-EXEC\n"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={
+                **os.environ,
+                "TARGET_DIR": str(target),
+                "IS_BOOTSTRAP_PRIMARY": primary,
+                "SHUTDOWN_DIAG_LOG": self.NAME,
+                "SHUTDOWN_DIAG_ARGV_HEADER": self.HEADER,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("REACHED-EXEC", proc.stdout)
+        return proc, target, tmp
+
+    def _plant(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def _seed_old(self, target, tmp):
+        self._plant(target / "logs" / self.NAME, self.OLD)
+        self._plant(target / "profiles" / "cluster-a" / "logs" / self.NAME, self.NEW + self.OLD)
+
+    def test_the_entrypoint_names_the_log_and_header_this_test_runs_with(self):
+        text = _ENTRYPOINT.read_text(encoding="utf-8")
+        self.assertIn(f"readonly SHUTDOWN_DIAG_LOG={self.NAME}\n", text)
+        self.assertIn(f'readonly SHUTDOWN_DIAG_ARGV_HEADER="{self.HEADER}"\n', text)
+
+    def test_the_header_is_the_one_the_patch_replaces(self):
+        """The header is upstream's; the applier's anchor is the shipped record of it."""
+        applier = _SHUTDOWN_DIAG_FORENSICS_APPLIER.read_text(encoding="utf-8")
+        self.assertIn(f'PS_HEADER_ANCHOR = "echo \'{self.HEADER}\'; "', applier)
+
+    def test_a_log_with_the_old_listing_is_removed_and_logged(self):
+        proc, target, _ = self._run(self._seed_old)
+        self.assertFalse((target / "logs" / self.NAME).exists())
+        self.assertFalse((target / "profiles" / "cluster-a" / "logs" / self.NAME).exists())
+        self.assertEqual(
+            proc.stdout.count("Removed a shutdown diagnostic log that lists process command lines:"), 2, proc.stdout
+        )
+
+    def test_a_log_this_image_wrote_stays(self):
+        def seed(target, tmp):
+            self._plant(target / "logs" / self.NAME, self.NEW)
+
+        proc, target, _ = self._run(seed)
+        self.assertEqual((target / "logs" / self.NAME).read_text(), self.NEW)
+        self.assertNotIn("Removed", proc.stdout)
+
+    def test_other_logs_stay(self):
+        def seed(target, tmp):
+            self._plant(target / "logs" / "gateway.log", self.OLD)
+            self._plant(target / "logs" / (self.NAME + ".1"), self.OLD)
+
+        _, target, _ = self._run(seed)
+        self.assertTrue((target / "logs" / "gateway.log").exists())
+        self.assertTrue((target / "logs" / (self.NAME + ".1")).exists())
+
+    def test_a_non_primary_replica_leaves_it(self):
+        _, target, _ = self._run(self._seed_old, primary="0")
+        self.assertTrue((target / "logs" / self.NAME).exists())
+        self.assertTrue((target / "profiles" / "cluster-a" / "logs" / self.NAME).exists())
+
+    def test_a_symlink_and_its_target_stay(self):
+        def seed(target, tmp):
+            real = self._plant(tmp / "elsewhere" / "keep.log", self.OLD)
+            link = target / "logs" / self.NAME
+            link.parent.mkdir(parents=True)
+            link.symlink_to(real)
+
+        _, target, tmp = self._run(seed)
+        self.assertTrue((target / "logs" / self.NAME).is_symlink())
+        self.assertTrue((tmp / "elsewhere" / "keep.log").exists())
+
+    def test_no_logs_directory_is_not_an_error(self):
+        proc, _, _ = self._run(lambda target, tmp: None)
+        self.assertNotIn("Removed", proc.stdout)
+
+
 _NPM_CACHE_SHARE_OPENER = 'if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] && [ -f "$SCAFFOLD" ]; then'
 _PROFILE_SCAFFOLD = _REPO / "agents" / "platform" / "scripts" / "profile_scaffold.py"
 

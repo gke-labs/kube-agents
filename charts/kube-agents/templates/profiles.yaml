@@ -353,7 +353,6 @@ harness:
   maxTurns: 90
 allowedTiers:
   - read
-  - unattended
 repositoryReads: true
 lifecycle:
   activeDeadlineSeconds: 1800
@@ -399,12 +398,6 @@ spec:
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.projectPlanner.enabled" "field" "repositoryReads") }}
   {{- end }}
   repositoryReads: {{ $pp.repositoryReads }}
-  {{- /* The persona's own parameters (agents/project-planner/persona/persona.yaml):
-  dry_run marks the weekly review's canary run, which the gateway's
-  declared-parameter check refuses unless the card names it. */}}
-  parameters:
-    - name: dry_run
-      required: false
   lifecycle:
     activeDeadlineSeconds: {{ $pp.lifecycle.activeDeadlineSeconds }}
     ttlSecondsAfterFinished: {{ $pp.lifecycle.ttlSecondsAfterFinished }}

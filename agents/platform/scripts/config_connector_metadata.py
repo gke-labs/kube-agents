@@ -6,7 +6,9 @@ returns each ``spec.nodeConfig.metadata`` value as ``[REDACTED]`` with its key
 kept, and every annotation value replaced, keys kept, except Config
 Connector's settings and the watch-list bookmark marker. kube-proxy applies it
 to ``kubectl``; this module applies it to the broker's MCP relay, for the gke
-server's ``get_k8s_resource`` and ``describe_k8s_resource``, for every caller.
+server's ``get_k8s_resource`` and ``describe_k8s_resource``, and to the
+``kubectl`` the broker runs (`kubectl_refusal`, `kubectl_argv`,
+`kubectl_redact_output`, at the end of this file), for every caller.
 
 A call reaches the two kinds when its ``resourceType`` is any spelling the
 server could resolve to them (`reaches_by_arguments`). For such a call:
@@ -44,6 +46,17 @@ reaches the two kinds, keys this module doesn't know are dropped, a JSON-RPC
 error keeps only its code, and any shape it can't read is refused.
 
 Every check returns None, or a refusal the relay answers with.
+
+The broker's ``kubectl`` is read the same way. A ``get``, ``describe`` or
+``wait`` reaches the two kinds when a word that isn't a flag is one of their
+spellings, or a token names their group (a ``--raw`` path). For such a read,
+``describe``, a format other than a table, ``wide``, ``name``, ``yaml`` or
+``json``, ``--template``, a watch, a sort on another field than name,
+namespace or creation time, and ``wait --for=jsonpath`` are refused. A table
+runs with ``--show-kind`` and its header, so its sections are judged as the
+MCP tables are, with the label columns kubectl adds allowed too. YAML, JSON
+and raw output is parsed and redacted. Output cut short, or that can't be
+read, is withheld.
 """
 
 from __future__ import annotations
@@ -60,6 +73,9 @@ TOOLS = frozenset({GET_TOOL, DESCRIBE_TOOL})
 RULE = "gcp.config-connector-node-metadata"
 
 GROUP = "container.cnrm.cloud.google.com"
+# The group as a word of its own: not the end of another group's name, such as
+# `edgecontainer.cnrm.cloud.google.com`.
+GROUP_WORD = re.compile(r"(?<![A-Za-z0-9-])" + re.escape(GROUP))
 KINDS = frozenset({"ContainerCluster", "ContainerNodePool"})
 LIST_KINDS = frozenset(kind + "List" for kind in KINDS)
 LIST_KIND = "List"
@@ -134,6 +150,130 @@ REFUSED_FORMAT = (
 REFUSED_REPLY = (
     "UPSTREAM_UNREADABLE",
     "the upstream reply for Config Connector clusters or node pools could not be read",
+)
+
+
+# The broker's kubectl (see the kubectl section below for how each is used).
+KUBECTL = "kubectl"
+KUBECTL_GET = "get"
+KUBECTL_DESCRIBE = "describe"
+KUBECTL_WAIT = "wait"
+KUBECTL_OBJECT_VERBS = frozenset({KUBECTL_GET, KUBECTL_DESCRIBE, KUBECTL_WAIT})
+# The output formats each verb may print the two kinds in: a table (""/wide),
+# names, or YAML or JSON that the broker parses. wait prints no table.
+KUBECTL_FORMATS = {
+    KUBECTL_GET: frozenset({"", "wide", "name", "yaml", "json"}),
+    KUBECTL_WAIT: frozenset({"", "name", "yaml", "json"}),
+}
+KUBECTL_TABLE_FORMATS = frozenset({"", "wide"})
+# The sort keys a read of the two kinds may take: a sort on another field
+# orders the rows by its value. kubectl takes both spellings.
+KUBECTL_SORT_KEYS = frozenset(
+    spelling
+    for field in ("metadata.name", "metadata.namespace", "metadata.creationTimestamp")
+    for spelling in (field, "." + field, "{." + field + "}", "{" + field + "}")
+)
+# pflag's shorthands, for the three verbs: those that take a value, and the
+# boolean ones. A shorthand in neither set makes the argv unreadable. `-v`
+# (klog's verbosity) is in neither: it is refused (KUBECTL_VERBOSITY_FLAGS).
+KUBECTL_VALUE_SHORTHANDS = frozenset("olLnsfk")
+KUBECTL_BOOLEAN_SHORTHANDS = frozenset("ARwh")
+KUBECTL_HELP_SHORTHAND = "h"
+KUBECTL_HELP_FLAG = "--help"
+# klog's verbosity flags. At level 8 and above client-go logs each response
+# body on stderr, which the broker returns as it came.
+KUBECTL_VERBOSITY_FLAGS = frozenset({"-v", "--v", "--vmodule"})
+# The long flags of kubectl get and wait, and kubectl's global ones, that take
+# a value or are boolean (k8s.io/kubectl v0.37). pflag gives a value-taking
+# flag written without `=` the next token, whatever it looks like. A long flag
+# in none of these sets, or in KUBECTL_READ_FLAGS below, makes the argv
+# unreadable.
+KUBECTL_VALUE_FLAGS = frozenset(
+    {
+        "--namespace", "--context", "--cluster", "--kubeconfig", "--server", "--user", "--token",
+        "--request-timeout", "--cache-dir", "--certificate-authority", "--client-certificate",
+        "--client-key", "--tls-server-name", "--username", "--password", "--kuberc", "--profile",
+        "--profile-output", "--log-flush-frequency",
+        "--selector", "--field-selector", "--filename", "--kustomize", "--chunk-size",
+        "--subresource", "--timeout",
+    }
+)
+KUBECTL_BOOLEAN_FLAGS = frozenset(
+    {
+        "--insecure-skip-tls-verify", "--disable-compression", "--match-server-version",
+        "--warnings-as-errors",
+        "--all-namespaces", "--ignore-not-found", "--show-managed-fields", "--server-print",
+        "--recursive", "--allow-missing-template-keys", "--output-watch-events", "--all", "--local",
+    }
+)
+KUBECTL_END_OF_FLAGS = "--"
+KUBECTL_WATCH_FLAGS = frozenset({"--watch", "--watch-only"})
+KUBECTL_WATCH_SHORTHAND = "w"
+KUBECTL_TEMPLATE_FLAG = "--template"
+KUBECTL_SORT_FLAG = "--sort-by"
+KUBECTL_FOR_FLAG = "--for"
+KUBECTL_FOR_JSONPATH = "jsonpath="
+KUBECTL_RAW_FLAG = "--raw"
+KUBECTL_NO_HEADERS_FLAG = "--no-headers"
+KUBECTL_SHOW_KIND_FLAG = "--show-kind"
+KUBECTL_SHOW_LABELS_FLAG = "--show-labels"
+KUBECTL_LABELS_COLUMN = "LABELS"
+# Long flags whose value this module reads, with the shorthand pflag gives them.
+KUBECTL_READ_FLAGS = {
+    "--output": "o",
+    "--label-columns": "L",
+    KUBECTL_TEMPLATE_FLAG: None,
+    KUBECTL_SORT_FLAG: None,
+    KUBECTL_FOR_FLAG: None,
+    KUBECTL_RAW_FLAG: None,
+}
+KUBECTL_BOOLEAN_READ_FLAGS = frozenset(
+    {KUBECTL_NO_HEADERS_FLAG, KUBECTL_SHOW_KIND_FLAG, KUBECTL_SHOW_LABELS_FLAG} | KUBECTL_WATCH_FLAGS
+)
+# strconv.ParseBool, as pflag reads a boolean flag's `=value`.
+TRUE_WORDS = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+FALSE_WORDS = frozenset({"0", "f", "F", "FALSE", "false", "False"})
+
+WITHHELD_KUBECTL_OUTPUT = (
+    "The output is withheld: it reads Config Connector clusters or node pools, and the broker "
+    "could not take their node metadata values out of it.\n"
+)
+REFUSED_KUBECTL_DESCRIBE = (
+    RULE,
+    "kubectl describe is refused for Config Connector clusters and node pools, since its free "
+    "text can carry node metadata values. Use kubectl get with -o yaml or -o json, which returns "
+    "them with those values redacted.",
+)
+REFUSED_KUBECTL_FORMAT = (
+    RULE,
+    "kubectl reads of Config Connector clusters and node pools take only a table, -o wide, "
+    "-o name, -o yaml or -o json, with no --template, since another format can print a node "
+    "metadata value.",
+)
+REFUSED_KUBECTL_WATCH = (
+    RULE,
+    "kubectl --watch is refused for Config Connector clusters and node pools. Read them once.",
+)
+REFUSED_KUBECTL_SORT = (
+    RULE,
+    "kubectl --sort-by is refused for Config Connector clusters and node pools on a field other "
+    "than .metadata.name, .metadata.namespace or .metadata.creationTimestamp, since the order "
+    "can tell a node metadata value.",
+)
+REFUSED_KUBECTL_WAIT = (
+    RULE,
+    "kubectl wait --for=jsonpath is refused for Config Connector clusters and node pools, since "
+    "its answer can tell a node metadata value. Wait for a condition instead.",
+)
+REFUSED_KUBECTL_VERBOSITY = (
+    RULE,
+    "kubectl -v, --v and --vmodule are refused for Config Connector clusters and node pools, since "
+    "a verbose log prints each response whole.",
+)
+REFUSED_KUBECTL_ARGUMENTS = (
+    RULE,
+    "kubectl reads of Config Connector clusters and node pools are refused when the broker can't "
+    "read every flag. Spell each flag out.",
 )
 
 
@@ -284,8 +424,8 @@ def _is_kind(obj: dict[str, Any], kinds: frozenset[str]) -> bool:
 def redact_document(doc: Any) -> int:
     """Redact every object of the two kinds in one parsed document, in place.
 
-    An object of the two kinds, their lists, and a generic List's items are
-    walked. Any other object passes as it came; one that names the two kinds'
+    An object of the two kinds, their lists (each item as the list's kind),
+    and a generic List's items are walked. Any other object passes as it came; one that names the two kinds'
     group as its own but isn't a kind this reads is unreadable. Returns how
     many objects of the two kinds it read.
     """
@@ -300,7 +440,15 @@ def redact_document(doc: Any) -> int:
             return 0
         if not isinstance(items, list):
             raise Unreadable("items is not a list")
-        return sum(redact_document(item) for item in items)
+        if doc.get("kind") == LIST_KIND:
+            return sum(redact_document(item) for item in items)
+        # A list of one of the two kinds: each item is that kind, whether or
+        # not it names its own (an API list's items can leave it out).
+        for item in items:
+            if not isinstance(item, dict):
+                raise Unreadable("a list item is not an object")
+            redact_object(item)
+        return len(items)
     api_version = doc.get("apiVersion")
     if isinstance(api_version, str) and api_version.split("/", 1)[0] == GROUP:
         raise Unreadable(f"unexpected kind {doc.get('kind')!r} in {api_version!r}")
@@ -329,6 +477,9 @@ def _yaml_loader() -> Any:
         )
 
     Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    # A bare `=` resolves to YAML 1.1's value tag, which SafeLoader can't
+    # construct; it is the string kubectl printed.
+    Loader.add_constructor("tag:yaml.org,2002:value", yaml.SafeLoader.construct_yaml_str)
     return Loader
 
 
@@ -370,8 +521,9 @@ def _cells_under(row: str, header: str) -> bool:
     return True
 
 
-def check_table(output: str) -> None:
-    """Refuse a table with a section of the two kinds whose columns aren't all TABLE_COLUMNS.
+def check_table(output: str, label_columns: frozenset[str] = frozenset()) -> None:
+    """Refuse a table with a section of the two kinds whose columns aren't all
+    TABLE_COLUMNS, or label columns kubectl added (`label_columns`).
 
     Sections are separated by blank lines. A section passes as it came only
     when every row names another kind (`kind/name`, as the server writes rows
@@ -382,11 +534,14 @@ def check_table(output: str) -> None:
         lines = [line for line in section.split("\n") if line.strip()]
         if not lines or (len(lines) == 1 and NO_RESOURCES.match(lines[0].strip())):
             continue
-        rows = [line.split(None, 1)[0] for line in lines[1:]]
+        # Under all namespaces the first column is the namespace, and the
+        # kind/name word is the second.
+        word = 1 if COLUMN_GAP.split(lines[0].strip())[0].strip() == "NAMESPACE" else 0
+        rows = [(line.split() + ["", ""])[word] for line in lines[1:]]
         if rows and all("/" in row and row.casefold().split(".", 1)[0].split("/", 1)[0] not in ROW_WORDS for row in rows):
             continue
         columns = [column.strip() for column in COLUMN_GAP.split(lines[0].strip())]
-        unexpected = [column for column in columns if column not in TABLE_COLUMNS]
+        unexpected = [column for column in columns if column not in TABLE_COLUMNS | label_columns]
         if unexpected:
             raise Unreadable(f"unexpected table columns {unexpected!r}")
         # The printer starts each cell where its column's header starts and
@@ -515,3 +670,349 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
         # Unreadable, a parse error, a repeated key, or input nested too deep.
         return None
     return json.dumps(reply).encode(), True
+
+
+# ---------------------------------------------------------------------------
+# kubectl, as the broker runs it for a /v1/exec caller (a profile worker with
+# no kube-proxy, or any role whose kubectl goes to the broker). The broker's
+# kubectl runs read verbs alone (command_policy.KUBECTL_READ_VERBS); of those,
+# get, describe and wait print an object. The same rule applies to them.
+
+
+
+class KubectlFlags:
+    """The flags of a kubectl get, describe or wait argv this module reads.
+
+    The argv is walked as pflag walks it: a value-taking flag written without
+    `=` takes the next token as its value, whatever it looks like, and `--`
+    ends the flags. A flag this doesn't know, a second output format, or a
+    value-taking flag with no value makes the argv unreadable.
+    """
+
+    def __init__(self, argv: list[str]) -> None:
+        import command_policy  # lazy: keeps the MCP half importable on its own
+
+        self.output = ""
+        self.template = False
+        self.watch = False
+        self.sort_keys: list[str] = []
+        self.for_values: list[str] = []
+        self.raw = False
+        self.no_headers = False
+        self.show_kind = False
+        self.show_labels = False
+        self.label_columns: list[str] = []
+        self.verbose = False
+        self.help = False
+        # Indexes in the argv of the --no-headers flags (not of a value spelled so).
+        self.no_headers_at: list[int] = []
+        self._outputs = 0
+        tokens = command_policy.kubectl_canonical_flag_names(argv)
+        index = 1
+        while index < len(tokens):
+            token = tokens[index]
+            following = tokens[index + 1] if index + 1 < len(tokens) else None
+            if token == KUBECTL_END_OF_FLAGS:
+                break
+            took = False
+            if token.startswith("--"):
+                took = self._long(token, following, index)
+            elif token.startswith("-") and len(token) > 1:
+                took = self._shorthands(token[1:], following)
+            index += 2 if took else 1
+
+    def _long(self, token: str, following: str | None, index: int) -> bool:
+        """Read one long flag; whether it took the next token as its value."""
+        name, separator, value = token.partition("=")
+        if name in KUBECTL_VERBOSITY_FLAGS:
+            self.verbose = True
+            return not separator and following is not None
+        if name in KUBECTL_READ_FLAGS or name in KUBECTL_VALUE_FLAGS:
+            if not separator:
+                if following is None:
+                    raise Unreadable(f"{name} has no value")
+                value = following
+            if name in KUBECTL_READ_FLAGS:
+                self._value(name, value)
+            return not separator
+        if name == KUBECTL_HELP_FLAG:
+            self.help = self._boolean(name, separator, value)
+            return False
+        if name in KUBECTL_BOOLEAN_FLAGS:
+            self._boolean(name, separator, value)
+            return False
+        if name not in KUBECTL_BOOLEAN_READ_FLAGS:
+            raise Unreadable(f"unknown flag {name}")
+        on = self._boolean(name, separator, value)
+        if name in KUBECTL_WATCH_FLAGS:
+            # Any spelling, even `=false`: no read of the two kinds needs one.
+            self.watch = True
+        elif name == KUBECTL_NO_HEADERS_FLAG:
+            self.no_headers = on
+            self.no_headers_at.append(index)
+        elif name == KUBECTL_SHOW_KIND_FLAG:
+            self.show_kind = on
+        else:
+            self.show_labels = on
+        return False
+
+    @staticmethod
+    def _boolean(name: str, separator: str, value: str) -> bool:
+        if not separator or value in TRUE_WORDS:
+            return True
+        if value in FALSE_WORDS:
+            return False
+        raise Unreadable(f"{name} takes true or false")
+
+    def _shorthands(self, cluster: str, following: str | None) -> bool:
+        """Read one cluster of shorthands; whether it took the next token as a value."""
+        for position, letter in enumerate(cluster):
+            if letter in KUBECTL_BOOLEAN_SHORTHANDS:
+                if letter == KUBECTL_WATCH_SHORTHAND:
+                    self.watch = True
+                elif letter == KUBECTL_HELP_SHORTHAND:
+                    self.help = True
+                continue
+            if "-" + letter in KUBECTL_VERBOSITY_FLAGS:
+                self.verbose = True
+                return position + 1 == len(cluster) and following is not None
+            if letter not in KUBECTL_VALUE_SHORTHANDS:
+                raise Unreadable(f"unknown shorthand -{letter}")
+            rest = cluster[position + 1:]
+            took = False
+            if rest.startswith("="):
+                value = rest[1:]
+            elif rest:
+                value = rest
+            elif following is None:
+                raise Unreadable(f"-{letter} has no value")
+            else:
+                value, took = following, True
+            for name, shorthand in KUBECTL_READ_FLAGS.items():
+                if shorthand == letter:
+                    self._value(name, value)
+            return took
+        return False
+
+    def _value(self, name: str, value: str) -> None:
+        if name == "--output":
+            # pflag keeps the last one; two are refused rather than judged.
+            self._outputs += 1
+            if self._outputs > 1:
+                raise Unreadable("more than one output format")
+            self.output = value
+        elif name == "--label-columns":
+            self.label_columns.extend(part.strip() for part in value.split(","))
+        elif name == KUBECTL_TEMPLATE_FLAG:
+            self.template = True
+        elif name == KUBECTL_SORT_FLAG:
+            self.sort_keys.append(value)
+        elif name == KUBECTL_FOR_FLAG:
+            self.for_values.append(value)
+        else:
+            self.raw = True
+
+    @property
+    def output_format(self) -> str:
+        return self.output.strip().casefold()
+
+    def label_headers(self) -> frozenset[str]:
+        """The headers kubectl may print for --show-labels and -L columns (the key, or its last segment, upper case)."""
+        headers = {column.rsplit("/", 1)[-1].upper() for column in self.label_columns if column}
+        headers |= {column.upper() for column in self.label_columns if column}
+        if self.show_labels:
+            headers.add(KUBECTL_LABELS_COLUMN)
+        return frozenset(headers)
+
+
+def _kubectl_verb(argv: list[str]) -> str | None:
+    """The verb of a kubectl argv when it is one of KUBECTL_OBJECT_VERBS, else None."""
+    if not argv or argv[0] != KUBECTL:
+        return None
+    import command_policy  # lazy: keeps the MCP half importable on its own
+
+    verb, _ = command_policy._kubectl_verb_and_flag(argv)  # noqa: SLF001 - the gate's own reading of the verb
+    if not verb or verb[0] not in KUBECTL_OBJECT_VERBS:
+        return None
+    return verb[0]
+
+
+def _decoded(token: str) -> str:
+    import urllib.parse
+
+    return urllib.parse.unquote(token).casefold()
+
+
+def kubectl_reaches(argv: list[str]) -> bool:
+    """Whether a kubectl argv may read either kind.
+
+    Any word that isn't a flag is read as a resource type, as
+    `reaches_by_arguments` reads `resourceType`: comma-separated, before any
+    ``/name``, case-folded, cut at its first dot. So is one with a character
+    outside ASCII. A token that names the two kinds' API group reaches them too
+    (a ``--raw`` path), when the group is a word of its own and not the end of
+    another group's name.
+    """
+    for token in argv[1:]:
+        if not token.isascii():
+            return True
+        if GROUP_WORD.search(_decoded(token)):
+            return True
+        if token.startswith("-"):
+            continue
+        for part in token.split(","):
+            if part.split("/", 1)[0].strip().casefold().split(".", 1)[0] in RESOURCE_TYPES:
+                return True
+    return False
+
+
+def kubectl_refusal(argv: list[str]) -> tuple[str, str] | None:
+    """The refusal for a kubectl read of the two kinds in a form that can't be redacted, or None."""
+    verb = _kubectl_verb(argv)
+    if verb is None or not kubectl_reaches(argv):
+        return None
+    try:
+        flags = KubectlFlags(argv)
+    except Unreadable:
+        return REFUSED_KUBECTL_DESCRIBE if verb == KUBECTL_DESCRIBE else REFUSED_KUBECTL_ARGUMENTS
+    if flags.help:
+        # kubectl prints its usage and reads nothing.
+        return None
+    if verb == KUBECTL_DESCRIBE:
+        return REFUSED_KUBECTL_DESCRIBE
+    if flags.verbose:
+        return REFUSED_KUBECTL_VERBOSITY
+    if flags.watch:
+        return REFUSED_KUBECTL_WATCH
+    if flags.template or flags.output_format not in KUBECTL_FORMATS[verb]:
+        return REFUSED_KUBECTL_FORMAT
+    if any(key.strip() not in KUBECTL_SORT_KEYS for key in flags.sort_keys):
+        return REFUSED_KUBECTL_SORT
+    if any(value.strip().casefold().startswith(KUBECTL_FOR_JSONPATH) for value in flags.for_values):
+        return REFUSED_KUBECTL_WAIT
+    return None
+
+
+def _kubectl_table(argv: list[str]) -> KubectlFlags | None:
+    """The flags of a get the broker reads as a table, or None."""
+    if _kubectl_verb(argv) != KUBECTL_GET or not kubectl_reaches(argv):
+        return None
+    try:
+        flags = KubectlFlags(argv)
+    except Unreadable:
+        return None
+    if flags.help or flags.verbose or flags.raw or flags.output_format not in KUBECTL_TABLE_FORMATS:
+        return None
+    return flags
+
+
+def kubectl_argv(argv: list[str]) -> tuple[list[str], bool]:
+    """The argv the broker runs for a table read of the two kinds, and
+    whether the caller asked for no header.
+
+    The read runs with each row's kind (``--show-kind``) and its header (no
+    ``--no-headers``), so `kubectl_redact_output` can tell the rows of the two
+    kinds and judge their columns; it drops the header after when the caller
+    asked. Applied before task confinement, so a profile task's confined argv
+    is the one that runs. Any other argv as it came, and False.
+    """
+    flags = _kubectl_table(argv)
+    if flags is None:
+        return argv, False
+    dropped = set(flags.no_headers_at)
+    kept = [token for index, token in enumerate(argv) if index not in dropped]
+    end = kept.index("--") if "--" in kept else len(kept)
+    return kept[:end] + [KUBECTL_SHOW_KIND_FLAG] + kept[end:], flags.no_headers
+
+
+def _check_named(output: str, output_format: str) -> None:
+    if NO_RESOURCES.match(output.strip()):
+        return
+    if output_format == "json":
+        docs = [json.loads(output, object_pairs_hook=_no_duplicates)]
+    else:
+        import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+
+        docs = [doc for doc in yaml.load_all(output, Loader=_yaml_loader()) if doc is not None]  # noqa: S506 - a SafeLoader subclass
+    for doc in docs:
+        if not (isinstance(doc, dict) and isinstance(doc.get("kind"), str) and isinstance(doc.get("apiVersion"), str)):
+            raise Unreadable("a document that names no kind")
+
+
+def _json_documents(output: str) -> list[str]:
+    """The JSON documents in `output`, printed one after another.
+
+    `kubectl wait -o json` prints each object it waited for on its own, with no
+    List around them.
+    """
+    decoder = json.JSONDecoder()
+    documents: list[str] = []
+    index = 0
+    while True:
+        while index < len(output) and output[index].isspace():
+            index += 1
+        if index == len(output):
+            return documents
+        try:
+            _, end = decoder.raw_decode(output, index)
+        except ValueError as exc:
+            raise Unreadable("the output is not JSON") from exc
+        documents.append(output[index:end])
+        index = end
+
+
+def _without_headers(output: str) -> str:
+    sections = re.split(r"(\n\s*\n)", output)
+    return "".join(
+        part if index % 2 else part.split("\n", 1)[1] if "\n" in part else ""
+        for index, part in enumerate(sections)
+    )
+
+
+def kubectl_redact_output(
+    argv: list[str], stdout: str, cut: bool, drop_headers: bool = False,
+) -> tuple[str, str | None]:
+    """A kubectl read's stdout with the rule applied, and what was done.
+
+    `argv` is the argv that ran, after `kubectl_argv`; `drop_headers` is the
+    second value `kubectl_argv` returned. The second value is
+    None for a read that doesn't reach the two kinds (stdout as it came),
+    "kept" when nothing needed redacting, "redacted", or "withheld" when the
+    output can't be read (cut short, unparseable, or a table section of the
+    two kinds with a column this doesn't know).
+    """
+    verb = _kubectl_verb(argv)
+    if verb in (None, KUBECTL_DESCRIBE) or not kubectl_reaches(argv) or not stdout:
+        return stdout, None
+    try:
+        if cut:
+            raise Unreadable("the output was cut short")
+        flags = KubectlFlags(argv)
+        if flags.help:
+            return stdout, "kept"
+        if flags.verbose:
+            raise Unreadable("a verbose read")
+        output_format = "json" if flags.raw else flags.output_format
+        if verb == KUBECTL_WAIT and output_format == "json":
+            documents = _json_documents(stdout)
+            for document in documents:
+                _check_named(document, output_format)
+            redacted_documents = [_redact_parsed(document, output_format) for document in documents]
+            if all(after is before for after, before in zip(redacted_documents, documents)):
+                return stdout, "kept"
+            return "\n".join(redacted_documents) + "\n", "redacted"
+        if output_format in PARSED_FORMATS:
+            # kubectl and the API name the kind and apiVersion of every
+            # document they print; one that names neither (YAML cut inside a
+            # list's items, which sort before its kind) can't be judged.
+            _check_named(stdout, output_format)
+            redacted = _redact_parsed(stdout, output_format)
+            return redacted, "kept" if redacted is stdout else "redacted"
+        if verb == KUBECTL_GET and output_format in KUBECTL_TABLE_FORMATS:
+            check_table(stdout, flags.label_headers())
+            return (_without_headers(stdout) if drop_headers or flags.no_headers else stdout), "kept"
+        if output_format == "name" or (verb == KUBECTL_WAIT and output_format == ""):
+            return stdout, "kept"
+        raise Unreadable(f"unexpected output format {output_format!r}")
+    except Exception:  # noqa: BLE001 - every failure is the one answer, the output withheld
+        return WITHHELD_KUBECTL_OUTPUT, "withheld"
