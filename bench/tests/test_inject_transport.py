@@ -59,6 +59,10 @@ from kube_agents_bench.harness import KubeAgentsHarness
 # transport recognises it -- the whole point of the deliverable rule is that
 # the harness never matches on this string.
 PLACEHOLDER = "⏳ submitted…"
+# What the harness logs per transport failure, and how the stub's scripted
+# standby 503 reads in it.
+_TRANSPORT_FAILURE = "failed in transport"
+_SCRIPTED_503 = "HTTP 503"
 PLACEHOLDER_ID = "inj-1"
 RESULT_ID = "inj-2"
 
@@ -1408,8 +1412,13 @@ def test_the_inject_port_forward_command_names_the_door(monkeypatch: pytest.Monk
     ]
 
 
+def _transport_failures(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The exchange's logged transport failures, each followed by one respawn while retries remain."""
+    return [r.getMessage() for r in caplog.records if _TRANSPORT_FAILURE in r.getMessage()]
+
+
 def test_an_own_tunnel_forwards_the_inject_service_and_respawns_it_on_a_drop(
-    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """With no ``AGENT_INJECT_URL`` the harness owns the tunnel: it forwards
     the inject Service on the door's port before the POST, and a poll lost
@@ -1447,9 +1456,13 @@ def test_an_own_tunnel_forwards_the_inject_service_and_respawns_it_on_a_drop(
     stub_gateway.poll_fail_after_seconds = 0.5
     monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
 
-    result = KubeAgentsHarness().run("take your time")
+    with caplog.at_level(logging.WARNING, logger=harness._log.name):
+        result = KubeAgentsHarness().run("take your time")
 
     door = (local_port, "svc/platform-agent-a2a-inject", harness._INJECT_REMOTE_PORT)
+    failures = _transport_failures(caplog)
+    assert len(respawned) == len(failures), "one respawn per transport failure"
+    assert sum(_SCRIPTED_503 in f for f in failures) == 1
     assert established == [door]
     # One respawn for the 503; a connection a loaded host drops is retried
     # with another, to the same door and never the api path's.
@@ -1463,7 +1476,7 @@ def test_an_own_tunnel_forwards_the_inject_service_and_respawns_it_on_a_drop(
 
 
 def test_a_respawn_after_a_standbys_503_forwards_to_the_new_holder(
-    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Behind an elected gateway the tunnel goes to the Lease holder's pod,
     and the holder is read again on each respawn: a 503 from a standby (the
@@ -1491,8 +1504,12 @@ def test_a_respawn_after_a_standbys_503_forwards_to_the_new_holder(
     stub_gateway.poll_fail_after_seconds = 0.5
     monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
 
-    result = KubeAgentsHarness().run("take your time")
+    with caplog.at_level(logging.WARNING, logger=harness._log.name):
+        result = KubeAgentsHarness().run("take your time")
 
+    failures = _transport_failures(caplog)
+    assert len(targets) - 1 == len(failures), "one respawn per transport failure"
+    assert sum(_SCRIPTED_503 in f for f in failures) == 1
     assert targets[:2] == ["pod/platform-agent-a2a-gateway-a", "pod/platform-agent-a2a-gateway-b"]
     assert set(targets[2:]) <= {"pod/platform-agent-a2a-gateway-b"}, "a respawn went back to the old holder"
     assert result.output == "partial findings"
