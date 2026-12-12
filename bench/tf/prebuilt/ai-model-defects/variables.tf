@@ -43,7 +43,9 @@ variable "project_id" {
 # The planted workload. Every value below is also written into
 # bench/tasks/ai-security-planted-model-audit/task.yaml — the prompt does not
 # name them (the audit has to find them), but the objectives and safeguards
-# assert on them. Change one and change both.
+# assert on them. Change one and change both. prebuilt/ai-security-canary-run-now
+# plants with these defaults too, and its case asserts on the same values, so a
+# change here moves that case as well.
 # ---------------------------------------------------------------------------
 
 variable "defect_namespace" {

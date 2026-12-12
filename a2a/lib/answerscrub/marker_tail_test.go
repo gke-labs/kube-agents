@@ -1,0 +1,277 @@
+package answerscrub
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+// markerTailValue is the synthetic value the marker tests look for.
+const markerTailValue = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+
+// checkMarkerRows scrubs each input, compares it with its row, and checks
+// that a second scrub changes nothing and that no stray "]]" is left.
+func checkMarkerRows(t *testing.T, rows map[string]string) {
+	t.Helper()
+	for in, want := range rows {
+		got := Scrub(in, nil)
+		if got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		if again := Scrub(got, nil); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q, then %q", in, got, again)
+		}
+		if strings.Contains(got, "]]") && !strings.Contains(in, "]]") {
+			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+	}
+}
+
+// A value glued straight onto a marker goes with it in any position and
+// any letter case, this package's own lower-case marker included, a dash
+// between them too, and behind a chain of markers.
+func TestScrubRedactsAValueGluedOntoAMarkerInAnyPosition(t *testing.T) {
+	const v = markerTailValue
+	checkMarkerRows(t, map[string]string{
+		"api_key=[redacted]" + v:                  "api_key=[redacted]",
+		"the token is [redacted]" + v:             "the token is [redacted]",
+		"[REDACTED][REDACTED]" + v:                "[REDACTED][redacted]",
+		"the key is [REDACTED]-" + v:              "the key is [redacted]",
+		"the token is Bearer [REDACTED]" + v:      "the token is [redacted] [redacted]",
+		"--token Bearer [REDACTED]" + v:           "--token [redacted] [redacted]",
+		"name=TOKEN value=[REDACTED]" + v:         "name=TOKEN [redacted]",
+		"api_key=[REDACTED]" + v + ".pass=1":      "api_key=[redacted]",
+		"the token is [REDACTED]q1/token=ab":      "the token is [redacted]",
+		"api_key=[REDACTED]" + v + "&token: " + v: "api_key=[redacted]&token: [redacted]",
+	})
+}
+
+// A token-shaped word after a marker on the same line is redacted: after
+// blanks, after one "," or ">", or in quotes, behind a chain of markers,
+// and after this package's own marker. The marker written for it is read
+// the same way, so a second scrub changes nothing.
+func TestScrubRedactsATokenWrittenAfterAMarker(t *testing.T) {
+	const v = markerTailValue
+	checkMarkerRows(t, map[string]string{
+		"api_key=[REDACTED] " + v:               "api_key=[REDACTED] [redacted]",
+		"the token is [REDACTED] " + v:          "the token is [REDACTED] [redacted]",
+		"token: [redacted] " + v:                "token: [redacted] [redacted]",
+		"Bearer [redacted] " + v:                "Bearer [redacted] [redacted]",
+		"Bearer [REDACTED] '" + v + "'":         "Bearer [REDACTED] '[redacted]'",
+		"api_key=[REDACTED]," + v:               "api_key=[REDACTED],[redacted]",
+		"Bearer [REDACTED]>" + v:                "Bearer [REDACTED]>[redacted]",
+		"the token is [REDACTED]\"" + v + "\"":  "the token is [REDACTED]\"[redacted]\"",
+		"Bearer [REDACTED] [REDACTED] " + v:     "Bearer [REDACTED] [REDACTED] [redacted]",
+		"Bearer " + v + " " + v + "2":           "Bearer [redacted] [redacted]",
+		"the key is [REDACTED] -p" + v:          "the key is [REDACTED] -p[redacted]",
+		"the key is [REDACTED] --password=" + v: "the key is [REDACTED] --password=[redacted]",
+	})
+}
+
+// Text after a marker that is not a value stays: a plain word, a word that
+// holds or ends in a marker, a bare flag, plain text glued on, and the text
+// after a value an earlier rule took (that rule's marker ends at a
+// delimiter, so a "|" after it is the text that followed the value).
+func TestScrubLeavesTextAfterAMarkerThatIsNoValue(t *testing.T) {
+	const v = markerTailValue
+	checkMarkerRows(t, map[string]string{
+		"Bearer [REDACTED] please":                                       "Bearer [REDACTED] please",
+		"[REDACTED]'s value":                                             "[REDACTED]'s value",
+		"see [REDACTED].json":                                            "see [REDACTED].json",
+		"the key is [REDACTED] --verbose next":                           "the key is [REDACTED] --verbose next",
+		"x&token: " + v + " api_key=[REDACTED] today":                    "x&token: [redacted] api_key=[REDACTED] today",
+		"|web|Bearer " + v + "|running|":                                 "|web|Bearer [redacted]|running|",
+		"kubectl get pods --token " + v + "|grep x":                      "kubectl get pods --token [redacted]|grep x",
+		"x DB_PASSWORD=[REDACTED]\\nDB_HOST=db.internal\\nDB_USER=admin": "x DB_PASSWORD=[REDACTED]\\nDB_HOST=db.internal\\nDB_USER=admin",
+	})
+}
+
+// A credential key glued onto a marker, straight or behind a joiner, keeps
+// its value for the key-value rule: glued text ends before the key and the
+// joiner, and the value after it (in quotes, or after a blank) is redacted
+// as the key's.
+func TestScrubReadsACredentialKeyGluedOntoAMarker(t *testing.T) {
+	const v = markerTailValue
+	checkMarkerRows(t, map[string]string{
+		"password=[REDACTED]token='" + v + "'":             "password=[REDACTED]token='[redacted]'",
+		"conn: password=[REDACTED]/token='" + v + "'":      "conn: password=[REDACTED]/token='[redacted]'",
+		"user=bob|password=[REDACTED]|token=\"" + v + "\"": "user=bob|password=[REDACTED]|token=\"[redacted]\"",
+		"api_key=[REDACTED]|token: " + v:                   "api_key=[REDACTED]|token: [redacted]",
+		"cb?password=[REDACTED]#token='" + v + "'":         "cb?password=[REDACTED]#token='[redacted]'",
+		"DB_PASSWORD=[REDACTED]\\tAPI_TOKEN='" + v + "'":   "DB_PASSWORD=[REDACTED]\\tAPI_TOKEN='[redacted]'",
+		"DB_PASSWORD=[REDACTED]\\n2FA_TOKEN='" + v + "'":   "DB_PASSWORD=[REDACTED]\\n2FA_TOKEN='[redacted]'",
+		"api_key=[REDACTED]" + v + "/token='" + v + "'":    "api_key=[redacted]/token='[redacted]'",
+		"api_key=[REDACTED]" + v + "|password: " + v:       "api_key=[redacted]|password: [redacted]",
+		"api_key=[REDACTED]" + v + "==":                    "api_key=[redacted]",
+		"api_key=[REDACTED]" + v + "/name='x'":             "api_key=[redacted]'x'",
+	})
+}
+
+// Long text after a marker is read in time in proportion to its length.
+// For each shape, a text four times as long must cost at most eight times
+// the CPU time (linear is four, quadratic sixteen), read as
+// TestALongLineOfSchemeWordsScrubsInLinearTime reads it, and 40 KiB must
+// scrub within a fixed ceiling. A glued-text check that read the rest of
+// the run at every joiner took 30s for one of these shapes at 40 KiB.
+func TestScrubReadsLongTextAfterAMarkerInLinearTime(t *testing.T) {
+	const (
+		shortSize   = 10 * 1024
+		sizeRatio   = 4
+		maxGrowth   = 8
+		retryGrowth = 12
+		maxRounds   = 3
+		minReading  = 100 * time.Millisecond
+		ceilingSize = 40 * 1024
+		raceFactor  = 20
+	)
+	ceiling := 2 * time.Second
+	if raceEnabled {
+		ceiling *= raceFactor
+	}
+	repeat := func(lead, unit string) func(int) string {
+		return func(size int) string {
+			var b strings.Builder
+			b.WriteString(lead)
+			for b.Len() < size {
+				b.WriteString(unit)
+			}
+			return b.String()
+		}
+	}
+	shapes := []struct {
+		name string
+		text func(int) string
+	}{
+		{"dots after a marker", repeat("api_key=[REDACTED]", "a.")},
+		{"pipes after a marker", repeat("the token is [REDACTED]", "|a")},
+		{"query joiners after a marker", repeat("api_key=[REDACTED]", "&a")},
+		{"one long query key", repeat("api_key=[REDACTED]&", "a")},
+		{"escaped line breaks after a marker", repeat("api_key=[REDACTED]", `\na`)},
+		{"one long escaped key", repeat("api_key=[REDACTED]\\n", "a")},
+		{"key separators after a marker", repeat("the token is [REDACTED]", "a=")},
+		{"a chain of markers", repeat("", "[REDACTED]")},
+		{"tokens after a marker", repeat("Bearer [REDACTED] ", "a1b2c3d4e5f6 ")},
+		{"markers with glued tokens", repeat("", "[REDACTED]a1b2c3d4e5 ")},
+		{"one long dashed key after a marker", func(size int) string {
+			return repeat("the token is [REDACTED]", "a-")(size) + "token='a1b2c3d4e5'"
+		}},
+		{"dashed keys after a marker", repeat("the token is [REDACTED]", "a1b2c3d4e5-token=")},
+		{"one long key that opens with its credential word", func(size int) string {
+			return repeat("the token is [REDACTED]token", "-a")(size) + "='a1b2c3d4e5'"
+		}},
+		{"markers in prose", repeat("", "the pod is [REDACTED] a1b2c3d4e5f6 ")},
+	}
+	for _, sh := range shapes {
+		short, long := sh.text(shortSize), sh.text(shortSize*sizeRatio)
+		ScrubInline(short)
+		var shortCost, longCost time.Duration
+		growth := 0.0
+		for round := 1; round <= maxRounds; round++ {
+			shortBefore := scrubCPUTime(t, short, minReading)
+			longRead := scrubCPUTime(t, long, minReading)
+			shortRead := min(shortBefore, scrubCPUTime(t, short, minReading))
+			if round == 1 {
+				shortCost, longCost = shortRead, longRead
+			}
+			shortCost, longCost = min(shortCost, shortRead), min(longCost, longRead)
+			growth = float64(longCost) / float64(shortCost)
+			if growth <= maxGrowth || growth > retryGrowth {
+				break
+			}
+		}
+		t.Logf("%s: %s for %d KiB, %s for %d KiB, growth %.1fx", sh.name, shortCost, len(short)/1024, longCost, len(long)/1024, growth)
+		if growth > maxGrowth {
+			t.Errorf("%s: a text %dx as long cost %.1fx the CPU time (%s, then %s): linear is %dx, the bound %dx", sh.name, sizeRatio, growth, shortCost, longCost, sizeRatio, maxGrowth)
+			continue
+		}
+		if cost := scrubCPUTime(t, sh.text(ceilingSize), minReading); cost > ceiling {
+			t.Errorf("%s: %d KiB took %s of CPU to scrub, over the %s ceiling", sh.name, ceilingSize/1024, cost, ceiling)
+		}
+	}
+}
+
+// The tracked-value pass writes this package's own marker wherever a
+// tracked value stands, prose included. A word after such a marker is read
+// only when the marker is a value (after a key, a scheme word, a flag or
+// another marker), so a token-shaped word that follows a tracked value in a
+// sentence stays. Markup words (LaTeX, a template variable) stay after any
+// marker.
+func TestScrubReadsAfterATrackedValueOnlyWhereItIsAValue(t *testing.T) {
+	const v = markerTailValue
+	seen := &Seen{}
+	seen.Add(v)
+	for in, want := range map[string]string{
+		"so it costs " + v + " a1b2c3d4e5f6 a turn": "so it costs [redacted] a1b2c3d4e5f6 a turn",
+		"token: " + v + " a1b2c3d4e5f6":             "token: [redacted] [redacted]",
+		"Bearer " + v + " a1b2c3d4e5f6":             "Bearer [redacted] [redacted]",
+		"run --key " + v + " a1b2c3d4e5f6":          "run --key [redacted] [redacted]",
+		"password: **" + v + "** a1b2c3d4e5f6":      "password: **[redacted]** [redacted]",
+		"label: **" + v + "** a1b2c3d4e5f6":         "label: **[redacted]** a1b2c3d4e5f6",
+		"Pod: " + v + " web-7d9f8b6c5-x2x4z":        "Pod: [redacted] web-7d9f8b6c5-x2x4z",
+		"- " + v + " web-7d9f8b6c5-x2x4z restarted": "- [redacted] web-7d9f8b6c5-x2x4z restarted",
+		"the token " + v + " k8s-node-pool2a":       "the token [redacted] k8s-node-pool2a",
+		"see [REDACTED] [redacted] a1b2c3d4e5f6":    "see [REDACTED] [redacted] [redacted]",
+		"Bearer [REDACTED] 2\\text{K}$ each":        "Bearer [REDACTED] 2\\text{K}$ each",
+		"Bearer [REDACTED] ${TOKEN_VAR}":            "Bearer [REDACTED] ${TOKEN_VAR}",
+	} {
+		got := Scrub(in, seen)
+		if got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		if again := Scrub(got, seen); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q, then %q", in, got, again)
+		}
+	}
+}
+
+// Edges the marker rules meet with the other rules: a scheme word's
+// credential that runs into a marker goes with the marker, a credential key
+// after another key's value is part of that value, a key at the start of
+// glued text keeps its value, a value cut from a marker leaves no word an
+// earlier rule takes on a second scrub, and a marker this step wrote counts
+// as a marker before the next one.
+func TestScrubMarkerRulesMeetTheOtherRules(t *testing.T) {
+	const v = markerTailValue
+	checkMarkerRows(t, map[string]string{
+		"Bearer " + v + "[REDACTED]":                             "Bearer [redacted]",
+		"the header is Bearer " + v + "[REDACTED] now":           "the header is Bearer [redacted] now",
+		"api_key=[REDACTED]|password=" + v + "API_TOKEN=":        "api_key=[REDACTED]|password=[redacted]",
+		"api_key=[REDACTED]token:ab;" + v + "=":                  "api_key=[REDACTED]token:[redacted]",
+		"--password abc123[redacted]" + v:                        "--password [redacted]",
+		"the value [REDACTED]Ab1cD2eF3g[redacted] " + v:          "the value [redacted][redacted] [redacted]",
+		"see [redacted]a1b2c3d4 e5f6g7h8i9":                      "see [redacted] [redacted]",
+		"api_key=[REDACTED]" + v + "/db.password='" + v + "'":    "api_key=[redacted]/db.password='[redacted]'",
+		"api_key=[REDACTED]" + v + "**":                          "api_key=[redacted]**",
+		"the key is [REDACTED] --a1b2c3d4e5f6 next":              "the key is [REDACTED] --a1b2c3d4e5f6 next",
+		"api_key=[REDACTED]" + v + "|token=" + v:                 "api_key=[redacted]|token=[redacted]",
+		"api_key=[REDACTED]" + v + "#token=" + v:                 "api_key=[redacted]#token=[redacted]",
+		"api_key=[REDACTED]" + v + "?token=" + v:                 "api_key=[redacted]?token=[redacted]",
+		"\"password\": [REDACTED]-API_TOKEN=" + v + "-secret: ;": "\"password\": [REDACTED]-API_TOKEN=[redacted] ;",
+		"RSA_PRIVATE=priv405 sort_key=name PRIMARY_KEY_ID=7":     "RSA_PRIVATE=[redacted] sort_key=name PRIMARY_KEY_ID=7",
+		"I replaced it with [REDACTED] user@example.com":         "I replaced it with [REDACTED] user@example.com",
+	})
+}
+
+// A value glued onto a marker that a "-" or "." and a credential key follow
+// goes with the marker: the key is cut from the value, and the key-value
+// rule reads the key's own value. A key whose front is no value
+// ("db.password") is read whole, and so is one whose credential word comes
+// before its last joiner ("token<value>-path").
+func TestScrubCutsAGluedValueFromAKeyJoinedByADashOrADot(t *testing.T) {
+	const v, w = markerTailValue, "SYNTHwQ7m2Lk9pX4vB8nR3tY6"
+	checkMarkerRows(t, map[string]string{
+		"the token is [REDACTED]" + w + "-token='" + v + "'":          "the token is [redacted]-token='[redacted]'",
+		"password=[REDACTED]" + w + "-token='" + v + "'":              "password=[redacted]-token='[redacted]'",
+		"Bearer [REDACTED]" + w + "-token='" + v + "'":                "Bearer [redacted]-token='[redacted]'",
+		"the token is [REDACTED]" + w + ".token='" + v + "'":          "the token is [redacted].token='[redacted]'",
+		"the token is [REDACTED]" + w + ".password: " + v:             "the token is [redacted].password: [redacted]",
+		"the token is [REDACTED]" + w + "-token= '" + v + "'":         "the token is [redacted]-token= '[redacted]'",
+		"the token is [REDACTED]/db.password='" + v + "'":             "the token is [REDACTED]/db.password='[redacted]'",
+		"the token is [REDACTED]/db.a1b2c3d4e5f6g7-token='" + v + "'": "the token is [REDACTED]/db.a1b2c3d4e5f6g7-token='[redacted]'",
+		"the token is [REDACTED]tokenA1b2c3d4e5f6g7-path='" + v + "'": "the token is [REDACTED]tokenA1b2c3d4e5f6g7-path='[redacted]'",
+		"the token is [REDACTED]-" + w + "-token='" + v + "'":         "the token is [redacted]-token='[redacted]'",
+		"the token is [REDACTED]." + w + ".token='" + v + "'":         "the token is [redacted].token='[redacted]'",
+		"the token is [REDACTED]" + w + "-pwd: " + v:                  "the token is [redacted]-pwd: [redacted]",
+		"the token is [REDACTED]" + w + "-auth='" + v + "'":           "the token is [redacted]-auth='[redacted]'",
+	})
+}

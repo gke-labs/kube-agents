@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -665,6 +666,68 @@ func TestAPI_AConsoleTaskHandsOffACardCarriedPastItsLastWait(t *testing.T) {
 			got := art != nil && len(art.Parts) == 1 && art.Parts[0].Text == lib.HandoffCards
 			if got != tc.want {
 				t.Fatalf("handoff artifact = %+v, want present=%v", art, tc.want)
+			}
+		})
+	}
+}
+
+// A delegated child on a Slack route waits on its cards in turn (#8909), so
+// its turns clear cardsFiled as a console turn's do. When its final wait
+// gives up on the board while turn 1's card is carried, the terminal keeps
+// the ask marked, as the hand-off says a card is still running: the card's
+// post settles it. A carried card the final wait settles marks nothing.
+func TestAPI_ADelegatedSlackChildMarksACardCarriedPastItsLastWait(t *testing.T) {
+	t.Setenv(slackUXEnv, "1")
+	running := []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}
+	via := map[string]any{"taskId": "task-parent", "session": "session-abc", "waitCards": true}
+	const prompt = "check the fleet"
+	for _, tc := range []struct {
+		name  string
+		final func() ([]kanbanCardRow, error)
+		want  bool
+	}{
+		{"board gone", func() ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, true},
+		{"board unreadable", func() ([]kanbanCardRow, error) { return nil, errors.New("board unreadable") }, true},
+		{"carried card settled", func() ([]kanbanCardRow, error) {
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			_, url := startServer(t)
+			var b *Bridge
+			release := make(chan struct{})
+			stub := startCardRouteBridge(t, url, &b, http.StatusOK, map[int]<-chan struct{}{1: release}, 1)
+			readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+				if len(stub.seen()) >= 2 {
+					return tc.final()
+				}
+				return running, nil
+			})
+			c := gatewayClient(t, url)
+
+			origin := submitFromVia(t, c, "task-child-mark", "ctx-child-mark", "slack:C1/1.2", prompt, via)
+			waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+			sendSteer(t, c, origin, "thanks")
+			waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+			close(release)
+			task := waitTerminal(t, c, origin.TaskID)
+			if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+				t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+			}
+			art := task.Artifact(lib.ArtifactHandoff)
+			if handedOff := art != nil && len(art.Parts) == 1 && art.Parts[0].Text == lib.HandoffCards; handedOff != tc.want {
+				t.Fatalf("handoff artifact = %+v, want present=%v", art, tc.want)
+			}
+			terminal := chatData(t, terminalParts(t, url, origin.TaskID))
+			want := map[string]any{"ask": askKind(prompt)}
+			switch {
+			case !tc.want && terminal != nil:
+				t.Errorf("terminal chat = %v, want none: the carried card settled", terminal)
+			case tc.want:
+				if mark, _ := terminal["mark"].(map[string]any); len(terminal) != 2 || !maps.Equal(mark, want) {
+					t.Errorf("terminal chat = %v, want only mark %v: the carried card is still running", terminal, want)
+				}
 			}
 		})
 	}

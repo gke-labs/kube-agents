@@ -1406,11 +1406,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// observeEnded below and by the read route).
 	g.settleHandOff(rec, taskID, evidence)
 
-	// A schedule trigger's run, recorded before anything else of its end:
-	// nothing else is posted to the trigger's conversation (unpostableTrigger).
-	// A run the gateway canceled (a stop) delivers no report, as a canceled
-	// task posts nothing anywhere; its stop is its record.
-	if isScheduleConversation(rec.Key) && ref.Role != taskRoleChild && !muted {
+	// A schedule trigger's run, or an event trigger's thread delivery,
+	// recorded before anything else of its end: nothing else is posted to
+	// the trigger's conversation (unpostableTrigger). A run the gateway
+	// canceled (a stop) delivers no report, as a canceled task posts nothing
+	// anywhere; its stop is its record.
+	if deliversRunReport(rec, ref) && ref.Role != taskRoleChild && !muted {
 		if g.deliverScheduledReport(ctx, rec, ref, taskID, s, result, try) {
 			return true
 		}
@@ -1856,6 +1857,18 @@ func (g *Gateway) replayForTerminal(ctx context.Context, addressee, taskID strin
 	return g.client.TasksGet(ctx, addressee, taskID)
 }
 
+// replayForTerminalAt is replayForTerminal plus the subject the terminal
+// came on and when the stream stored it (lib.Client.TasksGetTerminal), zero
+// when the task is not final.
+func (g *Gateway) replayForTerminalAt(ctx context.Context, addressee, taskID string) (*lib.Task, string, time.Time, error) {
+	if g.terminalReplayHook != nil {
+		if err := g.terminalReplayHook(taskID); err != nil {
+			return nil, "", time.Time{}, err
+		}
+	}
+	return g.client.TasksGetTerminal(ctx, addressee, taskID)
+}
+
 // runReasonToken is the token a scheduled run's record carries for a
 // terminal message (lib.TriggerStatusReply.Reason): reasonToken's, when it is
 // one the gateway knows, in reasonSentences, reasonDetailShown,
@@ -2051,12 +2064,22 @@ func (g *Gateway) post(conversation, text string) {
 	if strings.TrimSpace(text) == "" || g.unpostableTrigger(conversation) {
 		return
 	}
-	for _, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
-		if _, err := g.adapter.Post(conversation, chunk); err != nil {
+	for i, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
+		if _, err := g.postChunk(conversation, chunk, i > 0); err != nil {
 			g.log.Error("post failed", "conversation", conversation, "err", err)
 			return
 		}
 	}
+}
+
+// postChunk posts one chunk of a message: as a continuation of the post
+// before it when continues is set and the backend records that
+// (ContinuationPoster), otherwise as a post.
+func (g *Gateway) postChunk(conversation, chunk string, continues bool) (string, error) {
+	if cp, ok := g.adapter.(ContinuationPoster); ok && continues {
+		return cp.PostContinuation(conversation, chunk)
+	}
+	return g.adapter.Post(conversation, chunk)
 }
 
 // sessionForTask resolves a task to its conversation: the in-memory cache

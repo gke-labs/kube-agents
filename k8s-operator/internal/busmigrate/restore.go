@@ -316,8 +316,9 @@ func restoreChecked(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, s
 	consumers, err := restore(ctx, nc, cfg, state, data, wantDigest)
 	if err != nil {
 		if errors.Is(err, ErrDigestMismatch) {
-			if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, cfg.Name), nil, nil); derr != nil {
-				return 0, fmt.Errorf("stream %s: %w, and freeing its name failed: %v", cfg.Name, err, derr)
+			derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, cfg.Name), nil, nil)
+			if isStreamNotFound(derr) {
+				derr = nil
 			}
 			// The abandoned restore is still open on the server until its
 			// stall timer fires, and that cleanup removes whatever
@@ -325,6 +326,9 @@ func restoreChecked(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, s
 			// started sooner would be deleted under its caller.
 			if werr := waitOutAbandonedRestore(ctx); werr != nil {
 				return 0, werr
+			}
+			if derr != nil {
+				return 0, fmt.Errorf("stream %s: %w, and freeing its name failed: %v", cfg.Name, err, derr)
 			}
 		}
 		return 0, fmt.Errorf("stream %s: %w", cfg.Name, err)

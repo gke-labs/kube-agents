@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1137,12 +1138,34 @@ API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s
 # the upstream wrote it. The relay sends no `Accept-Encoding` header and
 # decodes no body, so an answer in another coding is one it did not ask for.
 API_RELAY_IDENTITY_CODING = "identity"
-# The verdict line and the answer of the Cloud API relay for such an answer
-# with a body, for a caller of REDACTED_OUTPUT_ROLES: a 502 with the code of a
-# body that a projection cannot read. The line has identifiers and outcomes.
+# The code of the 502 that the Cloud API relay answers for these upstream
+# answers, which it does not relay: a body that a projection cannot read, and,
+# for a caller of REDACTED_OUTPUT_ROLES, a body in a content coding, a body of
+# a type other than JSON and a body that `redact_reply_body` cannot process.
+API_RELAY_UPSTREAM_UNEXPECTED_CODE = "UPSTREAM_UNEXPECTED"
+# The verdict line and the answer of the Cloud API relay for an answer with a
+# body in a content coding, for a caller of REDACTED_OUTPUT_ROLES: a 502 with
+# the code above. The line has identifiers and outcomes.
 API_RELAY_REPLY_CODED_LOG = "api reply coded request_id=%s host=%s rule=%s status=%d"
 API_RELAY_REPLY_CODED_MESSAGE = "the upstream answered with a content coding, which the relay does not ask for"
-API_RELAY_REPLY_CODED_CODE = "UPSTREAM_UNEXPECTED"
+# The one media type of an answer with a body that the Cloud API relay passes
+# on to a caller of REDACTED_OUTPUT_ROLES (`is_json_content_type`), and the
+# `Content-Type` that the relay sends to such a caller with that body.
+API_RELAY_REPLY_JSON_TYPE = "application/json"
+# What ends the media type in a `Content-Type` header and starts its parameters.
+CONTENT_TYPE_PARAMETER_SEPARATOR = ";"
+# What joins the values of a header that an answer sends more than one time:
+# a `Content-Type` value with it is read as more than one type.
+CONTENT_TYPE_LIST_SEPARATOR = ","
+# The optional white space of an HTTP header value: a space and a tab.
+HTTP_OPTIONAL_WHITESPACE = " \t"
+# The verdict line and the answer for an answer with a body of another type,
+# or of no type, for such a caller: a 502 with the code above. The line has
+# identifiers and outcomes, and the upstream's status.
+API_RELAY_REPLY_NOT_JSON_LOG = "api reply not json request_id=%s host=%s rule=%s status=%d"
+API_RELAY_REPLY_NOT_JSON_MESSAGE = (
+    "the upstream answered with a content type other than JSON, which the relay does not pass on to this caller"
+)
 # The MCP relay's refusal for a reply with a body in a content coding, for a
 # caller of REDACTED_MCP_RELAY_ROLES.
 MCP_RELAY_REPLY_CODED = (
@@ -1181,11 +1204,10 @@ API_RELAY_BLOCKED_LOG = "api blocked request_id=%s rule=%s"
 # audit mapping.
 API_RELAY_REPLY_REDACTED_LOG = "api reply redacted request_id=%s shapes=%d"
 # The verdict line and the answer for a body that `redact_reply_body` cannot
-# process: a 502 with the code of a body that a projection cannot read, and
-# the exception type, never its message.
+# process: a 502 with API_RELAY_UPSTREAM_UNEXPECTED_CODE, and the exception
+# type, never its message.
 API_RELAY_REPLY_UNREDACTABLE_LOG = "api reply unredactable request_id=%s host=%s rule=%s status=%d type=%s"
 API_RELAY_REPLY_UNREDACTABLE_MESSAGE = "the upstream answer could not pass the reply redaction of this route"
-API_RELAY_UPSTREAM_UNEXPECTED_CODE = "UPSTREAM_UNEXPECTED"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -4412,6 +4434,37 @@ REPORT_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
 REPORT_TRIGGER_ORIGIN = "builtin"
 REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 
+# The scheduled reads table (I-145): the built-in schedules whose report
+# credential also reaches the version-control read verbs a repository-read
+# credential reaches (REPO_READ_CREDENTIAL_ROUTES), keyed on the schedule's
+# report stream and naming the one profile its run must be. A report
+# credential whose trigger isn't a built-in ``schedule/<stream>`` run listed
+# here, on its listed profile, keeps the audit-report routes alone. Reads
+# only: a listed schedule reaches no write, no ``/v1/exec`` and no relay, and
+# on a project repository the planner-only gate (project_read_refusal) still
+# decides. Empty, so nothing reaches these reads until a later release lists
+# a schedule, a release after the broker and client learn to read it.
+REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})
+
+
+def report_vcs_read_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make this version-control read.
+
+    Its trigger must be a built-in run named ``schedule/<stream>`` of a
+    schedule REPORT_VCS_READ_SCHEDULES lists, its profile the one listed for
+    that schedule, and the request one REPO_READ_CREDENTIAL_ROUTES admits.
+    """
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", "") != REPORT_TRIGGER_ORIGIN:
+        return False
+    stream = getattr(trigger, "stream", "") or ""
+    if not stream or getattr(trigger, "name", "") != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}":
+        return False
+    profile = REPORT_VCS_READ_SCHEDULES.get(stream)
+    if not profile or (getattr(task, "profile", None) or "") != profile:
+        return False
+    return repo_read_credential_permits(method, path)
+
 # Each refusal's rule, one per condition, so a 403 says which one failed.
 RULE_REPORT_ROLE = "audit-report.role"
 RULE_REPORT_NO_TASK = "audit-report.no-task-credential"
@@ -4627,9 +4680,8 @@ def project_read_refusal(role: Any, profile: Any, planner: str, verb: Any) -> st
 
     - Only reads are served: a project repository is never written.
     - Nobody reads one while ``planner`` (PLANNER_PROFILE_ENV) is empty.
-    - The curator's `snapshot` is admitted, for the project store; until that
-      store exists the curator refuses to index a project repository
-      (a2a/memory/curator.go repoIsConfiguredProject).
+    - The curator's `snapshot` is admitted, for the project store
+      (a2a/memory/curator.go indexProjectRepo).
     - A profile caller reads one with `clone`, only with a task credential
       whose profile is ``planner`` exactly, after the same strip on both
       sides. It presents the read-only credential. The profile role reaches
@@ -7434,8 +7486,9 @@ class ProfileTaskWrites:
 # binding reaches the broker without a restart.
 PROFILE_IDENTITIES_FILE_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE"
 # When set beside the file, the hex SHA-256 the file must have to be loaded.
-# The operator renders it from the map it wrote, so a file edited in place of
-# the operator's is a bad file and the broker keeps the map it runs with.
+# The operator renders it, from the map it wrote, only on a broker in rollout
+# fallback; there a file edited in place of the operator's is a bad file and
+# the broker keeps the map it runs with.
 PROFILE_IDENTITIES_SHA256_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256"
 PROFILE_IDENTITIES_CHECK_SECONDS = 1.0
 # 1 for the map the profile role is bound to, labelled with its generation:
@@ -10122,6 +10175,22 @@ def named_content_coding(header: str) -> str:
     return ",".join(coding for coding in codings if coding and coding != API_RELAY_IDENTITY_CODING)
 
 
+def is_json_content_type(header: str) -> bool:
+    """Whether a `Content-Type` header names the one media type `application/json`.
+
+    The media type is the text ahead of the first `;`, with the spaces and the
+    tabs around it removed and in lower case, so a parameter such as
+    `charset=UTF-8` is not read. An empty header names no type. A type with a
+    structured suffix, such as `application/problem+json`, is another type. A
+    header with a `,` is read as more than one type (two `Content-Type` headers of
+    one answer arrive joined that way) and is not that one type.
+    """
+    if CONTENT_TYPE_LIST_SEPARATOR in header:
+        return False
+    media_type = header.split(CONTENT_TYPE_PARAMETER_SEPARATOR, 1)[0]
+    return media_type.strip(HTTP_OPTIONAL_WHITESPACE).lower() == API_RELAY_REPLY_JSON_TYPE
+
+
 class ApiRelayConnectTimeout(OSError):
     """The upstream did not accept a connection within API_RELAY_CONNECT_TIMEOUT_S.
 
@@ -10842,6 +10911,8 @@ class SlackRelay:
         def is_slack_url(value: str) -> bool:
             parsed = urllib.parse.urlparse(value)
             hostname = (parsed.hostname or "").lower()
+            if url_host_is_ip_literal(parsed):
+                return False
             return parsed.scheme == "https" and (
                 hostname == "slack.com" or hostname.endswith(".slack.com")
             )
@@ -10926,7 +10997,9 @@ TEAMS_SOCKET_URL_REFUSED_CHARS_RE = re.compile(r"[^\x21-\x7e]|\\")
 # An IP literal is not a name under TEAMS_SOCKET_SIGNALR_HOST, even when its
 # zone or its text ends with it, so a host that opens with the bracket or
 # holds one of these characters is refused. The receiver refuses the same
-# (socketHostIPLiteralPrefix, socketHostRefusedChars).
+# (socketHostIPLiteralPrefix, socketHostRefusedChars). url_host_is_ip_literal
+# reads both for the Slack file check and the Teams service URL check, and
+# refuses the bracket anywhere in the authority.
 TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX = "["
 TEAMS_SOCKET_HOST_REFUSED_CHARS = ":%["
 TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS = 32
@@ -11061,14 +11134,32 @@ TEAMS_MEMBER_ID_RE = re.compile(
 TEAMS_BOT_ID_PREFIX = "28:"
 
 
+def url_host_is_ip_literal(parsed: Any) -> bool:
+    """Whether a parsed URL names an IP literal as its host.
+
+    A host check that compares the end of the hostname would take an IP
+    literal whose zone or text ends with the allowed domain for a name under
+    it, so those checks refuse a URL this is true for.
+    """
+    host = (parsed.hostname or "").lower()
+    return TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX in parsed.netloc or any(
+        char in host for char in TEAMS_SOCKET_HOST_REFUSED_CHARS
+    )
+
+
 def is_trusted_teams_service_url(service_url: str) -> bool:
-    """Return True if service_url is HTTPS on an official Bot Framework host."""
+    """Return True if service_url is HTTPS on an official Bot Framework host.
+
+    An IP literal is refused, even when its zone or text ends with the domain.
+    """
     if not service_url or not isinstance(service_url, str):
         return False
     if "?" in service_url or "#" in service_url:
         return False
     parsed = urllib.parse.urlparse(service_url)
     if parsed.scheme != "https" or parsed.username or parsed.password:
+        return False
+    if url_host_is_ip_literal(parsed):
         return False
     host = (parsed.hostname or "").lower()
     return (
@@ -20006,9 +20097,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
-            # target never reaches a route that confines by one.
+            # target never reaches a route that confines by one. A schedule
+            # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
+            # read verbs (I-145).
             LOGGER.warning(
                 "refused a report credential outside the audit-report routes method=%s path=%s principal=%s",
                 _sanitize_for_logging(self.command),
@@ -20021,7 +20114,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, and the version-control read verbs for a schedule the broker lists.",
                 },
             )
             return False
@@ -21889,10 +21982,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         normal-form check on the caller's text, the `api_policy` decision, for
         a profile caller `profile_api_relay_refusal`, the upstream request with exactly the broker's two headers (and its own
         `Content-Type` on a read with a body), and the
-        passthrough of the upstream's status, `Content-Type` and body (a 2xx body
-        cut down by the route's projection, when it has one; for a caller of
-        REDACTED_OUTPUT_ROLES the body goes through `redact_reply_body`, and a
-        body that the function cannot process is answered 502). Two
+        passthrough of the upstream's status, `Content-Type` and body (for a
+        caller of REDACTED_OUTPUT_ROLES an answer with a body in a content
+        coding or of a type other than JSON is answered 502; a 2xx body is
+        cut down by the route's projection, when it has one; for such a
+        caller the body that is sent goes through `redact_reply_body`, a
+        body that the function cannot process is answered 502, and the
+        `Content-Type` is the relay's own, with none on an answer with no
+        body). Two
         audit lines per request, on the exec route's pattern: one before the
         decision and exactly one verdict -- rejected, blocked, forwarded, or
         one of the upstream failures. A read with a body that names one
@@ -22118,7 +22215,33 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             self._json(
                 HTTPStatus.BAD_GATEWAY,
-                {"error": API_RELAY_REPLY_CODED_MESSAGE, "code": API_RELAY_REPLY_CODED_CODE},
+                {"error": API_RELAY_REPLY_CODED_MESSAGE, "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE},
+            )
+            return
+        if (
+            upstream.body
+            and principal is not None
+            and principal.role in REDACTED_OUTPUT_ROLES
+            and not is_json_content_type(upstream.content_type)
+        ):
+            # For the callers whose model reads the answer, the relay passes on
+            # a body of the JSON type alone, so the reply redaction below reads
+            # a body of that type. An answer with a body of another type, or of
+            # no type, is answered 502 rather than relayed, for a 2xx and for
+            # an error status of the upstream; the line keeps that status. An
+            # answer with no body passes, and each other role gets its answer
+            # as before.
+            LOGGER.warning(
+                API_RELAY_REPLY_NOT_JSON_LOG,
+                request_id,
+                host,
+                decision.rule_id,
+                upstream.status,
+                extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": API_RELAY_REPLY_NOT_JSON_MESSAGE, "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE},
             )
             return
         projection = api_policy.response_projection(decision.rule_id)
@@ -22140,7 +22263,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     HTTPStatus.BAD_GATEWAY,
                     {
                         "error": "the upstream answer was not the shape this route relays",
-                        "code": "UPSTREAM_UNEXPECTED",
+                        "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE,
                     },
                 )
                 return
@@ -22198,7 +22321,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             extra=audit(AUDIT_STATUS_COMPLETED, duration_ms=duration_ms, upstream_status=upstream.status),
         )
         self.send_response(upstream.status)
-        if upstream.content_type:
+        if principal is not None and principal.role in REDACTED_OUTPUT_ROLES:
+            # For a caller of REDACTED_OUTPUT_ROLES the relay sends its own
+            # `Content-Type`. Each body that it passes on to them came with
+            # the JSON type in the upstream's header (the
+            # `is_json_content_type` check above), so the type that it sends
+            # is that one; an answer with no body has no type, as a reply of
+            # the MCP relay.
+            if reply_body:
+                self.send_header("Content-Type", API_RELAY_REPLY_JSON_TYPE)
+        elif upstream.content_type:
             self.send_header("Content-Type", sanitize_header(upstream.content_type))
         self.send_header("Content-Length", str(len(reply_body)))
         self._end_headers()
@@ -24345,6 +24477,22 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
 
+    def send_error(
+        self, code: int | HTTPStatus, message: str | None = None, explain: str | None = None
+    ) -> None:
+        """Drain any framed unread request body before flushing built-in error responses.
+
+        BaseHTTPRequestHandler.send_error calls end_headers() directly rather
+        than _end_headers(), so without draining first, a 501 (or other error)
+        is flushed to the peer while a split-write client is still sending its
+        request body, racing the client's body write against connection close.
+        """
+        if self._body_unread():
+            if self._body_length is not None:
+                drain_request_body(self, self._unread_body_drain_limit())
+            self.close_connection = True
+        super().send_error(code, message, explain)
+
     def handle_one_request(self) -> None:
         # The request is counted in flight by parse_request, once its request
         # line has arrived, and left in the finally below once its answer is
@@ -24388,14 +24536,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._disarm_request_read_deadline()
             self._leave_in_flight()
         if self._response_started and self._body_unread():
-            # A response written over a body no route read without going
-            # through _end_headers (such as send_error(501) on an unhandled
-            # method or a non-audit-report PUT/DELETE): drain a framed body
-            # within the cap before closing so the peer does not receive a TCP
-            # reset while its body is still arriving. When no response was
-            # written (e.g. a request read timeout in
-            # BaseHTTPRequestHandler.handle_one_request), _response_started is
-            # False and we do not wait on a second drain.
+            # Fallback for any response written over a body no route read
+            # without going through _end_headers or send_error (such as a route
+            # calling end_headers() directly): drain a framed body within the
+            # cap before closing so the peer does not receive a TCP reset while
+            # its body is still arriving. When no response was written (e.g. a
+            # request read timeout in BaseHTTPRequestHandler.handle_one_request),
+            # _response_started is False and we do not wait on a second drain.
             if self._body_length is not None:
                 drain_request_body(self, self._unread_body_drain_limit())
             if not self.close_connection:
