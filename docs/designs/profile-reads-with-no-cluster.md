@@ -284,8 +284,7 @@ For #6667:
    sweep that reads a project with no cluster runs as a profile task on a nightly lane, and its
    pair passes in 3 consecutive nightly runs. Not there today: a profile that takes a project
    target and lists `read` and `unattended`; the `fleet-audit` profile is off by default
-   (it sets `spec.delegates` since #5620); the built-in table holds only the shadow compliance-audit,
-   ai-security-audit and fleet drift canaries.
+   (it sets `spec.delegates` since #5620); the built-in table holds only shadow canary rows.
 5. These state the project target: `spec-subagent-profiles.md`, `spec-profiles-dispatch.md`,
    `multi-project-scope.md`, `09-capability-envelope.md` (the scope of a grant), the conformance
    README, the security page and the credential-isolation page of the site, and the AgentProfile

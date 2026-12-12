@@ -118,9 +118,10 @@ const (
 
 // The obtainability-audit canary (#5620): the obtainability audit in shadow on the fleet-audit
 // profile, on the compliance canary's terms above. Each child runs the stream's collector
-// (`collect.py obtainability-audit`, already in the worker image) for its one cluster. Its four
-// declarable postures are withheld in shadow until the parent can run a declared-intent search
-// (#7950), and its Cloud Monitoring check is a coverage gap, since the relay is closed to profiles.
+// (`collect.py obtainability-audit`, already in the worker image) for its one cluster. Its
+// declarable postures go through the declared-intent search the broker runs for a scheduled shadow
+// run (#7950), as the compliance canary's do. Its Cloud Monitoring check is a coverage gap, since
+// the relay is closed to profiles.
 // It runs at the Hermes job's time (agents/platform/cron/jobs.json: obtainability-audit,
 // "50 6 * * *") so the two runs see the same fleet.
 const (
