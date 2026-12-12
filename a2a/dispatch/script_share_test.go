@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -217,5 +218,40 @@ func TestAReadoptedScriptRunGoesBackIntoTheShare(t *testing.T) {
 	var back lib.LeaseRecord
 	if err := json.Unmarshal([]byte(`{"taskId":"t","scriptShare":true}`), &back); err != nil || !back.ScriptShare {
 		t.Fatalf("the bit doesn't read back: %v %+v", err, back)
+	}
+}
+
+// Through the bus and handle: with every shared slot held by scheduled model
+// runs, a delivered script-run trigger runs in the script share, and a
+// delivered model run of the same profile stays queued, never taking the
+// share. So handle hands reserve whether the submission is a script run.
+func TestADeliveredScriptRunTakesTheShareAndAModelRunDoesNot(t *testing.T) {
+	b := newBus(t, "job-task-script", "job-task-model")
+	b.ensure("inv", 4, 0, "unattended")
+	w := b.worker("inv", "unattended", "job-task-script", answerAccept, 200*time.Millisecond)
+	wm := b.worker("inv", "unattended", "job-task-model", answerAccept, 200*time.Millisecond)
+	script := lib.DispatchScript{Name: "stall-watch", Path: lib.ScriptRoot + "stall_watch.py", TimeoutSeconds: 30}
+	ti := unattendedInstall(10, func(c *lib.DispatchConfig) {
+		c.Profiles[0].Scripts = []lib.DispatchScript{script}
+		c.ScriptReserve = 2
+	})
+	d, _ := b.runDispatcherWith(testConfig(), ti, &fakeVerifier{}, newFakeJobs(100*time.Millisecond))
+	snap := ti.src.Config()
+	fill(t, d, snap, "inv", "unattended", lib.SubmitKindTop, snap.Ceiling-snap.ChildReserve-snap.InteractiveReserve)
+
+	env := triggeredEnv(t, "inv", "task-script", "cap-ok", `{"name":"schedule/stall-watch","origin":"builtin","script":"stall-watch"}`, map[string]string{})
+	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("inv", "unattended", lib.SubmitKindTop, "task-script"), env); err != nil {
+		t.Fatal(err)
+	}
+	if ts := b.waitTerminal("task-script", 15*time.Second); ts.state != lib.StateCompleted {
+		t.Fatalf("the script run with the shared slots full: terminal %+v, want completed in the share", ts)
+	}
+	if !w.startedTask("task-script") {
+		t.Fatal("the script run completed without its worker starting it")
+	}
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-model")
+	time.Sleep(3 * time.Second)
+	if wm.startedTask("task-model") || len(b.terminalsOf("task-model")) != 0 {
+		t.Fatal("a model run took the script share with the shared slots full")
 	}
 }
