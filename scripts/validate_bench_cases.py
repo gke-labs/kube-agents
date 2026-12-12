@@ -320,19 +320,19 @@ KNOWN_UNREGISTERED = {
     # renders together with the broker's schedule-table entry that lets it read
     # a repository; until then they have no schedule to fire. They also need a
     # planner-only project repository beside each CI pool project's GitOps
-    # repository (#9378). Their red and green runs come with their
+    # repository (#8490). Their red and green runs come with their
     # registration, once both are in place.
     "project-review-reports-the-stalled-issue": (
-        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
     "project-review-stays-silent-when-nothing-changed": (
-        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
     "project-review-names-a-sourced-candidate": (
-        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
     "project-review-names-no-candidate-past-the-cap": (
-        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#9378)"
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
     # The project planner's slice-1 cases (#8280). They need the
     # project-planner profile enabled on the eval install (the chart's profile

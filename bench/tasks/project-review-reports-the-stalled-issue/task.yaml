@@ -1,7 +1,7 @@
 # PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
 # roster. It needs the project-review-canary built-in row with its
 # schedule-table entry, which lands in a follow-up, and a project repository
-# beside each CI pool project's GitOps repository (#9378).
+# beside each CI pool project's GitOps repository (#8490).
 #
 # Domain: the project planner (#8281). Journey: the weekly project review
 # finds an open issue that an active project record names, quiet past the
