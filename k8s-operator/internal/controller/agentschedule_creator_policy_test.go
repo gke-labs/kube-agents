@@ -53,7 +53,13 @@ var agentScheduleCreatorPolicyFile = filepath.Join("..", "..", "config", "admiss
 // shippedCreatorPolicy is the policy and binding the source file ships.
 func shippedCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
 	t.Helper()
-	raw, err := os.ReadFile(agentScheduleCreatorPolicyFile)
+	return creatorPolicyFromFile(t, agentScheduleCreatorPolicyFile)
+}
+
+// creatorPolicyFromFile is the policy and binding in path.
+func creatorPolicyFromFile(t *testing.T, path string) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +88,7 @@ func shippedCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmi
 		}
 	}
 	if policy == nil || binding == nil {
-		t.Fatalf("%s holds no policy and binding", agentScheduleCreatorPolicyFile)
+		t.Fatalf("%s holds no policy and binding", path)
 	}
 	policy.UID = testPolicyUID
 	return policy, binding

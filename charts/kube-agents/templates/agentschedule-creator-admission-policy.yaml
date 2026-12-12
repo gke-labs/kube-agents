@@ -1,8 +1,10 @@
 {{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}
-# GENERATED from k8s-operator/config/admission/agentschedule-creator-policy.yaml — do not edit by hand; run `make chart-sync`.
+# GENERATED from k8s-operator/config/admission/agentschedule-creator-policy.yaml and k8s-operator/config/admission/fallback/agentschedule-creator-policy-paramless.yaml — do not edit by hand; run `make chart-sync`.
 # Rendered where kube-agents.agentScheduleCreatorPolicyEnabled (_helpers.tpl) holds: the
 # admissionPolicy values gate, on Kubernetes >= 1.30. The operator's A2A_AGENTSCHEDULE_CREATOR_POLICY
-# is set from the same helper.
+# is set from the same helper. The ScheduleRunners param shape renders only where the API server
+# serves that kind (its CRD applied; Helm never upgrades crds/), else the paramless fallback.
+{{- if .Capabilities.APIVersions.Has "kubeagents.x-k8s.io/v1alpha1/ScheduleRunners" }}
 # Admission control on a user AgentSchedule's creator: one ValidatingAdmissionPolicy and its
 # binding.
 #
@@ -176,4 +178,86 @@ spec:
   paramRef:
     name: kube-agents-schedule-runners
     parameterNotFoundAction: Deny
+{{- else }}
+# The AgentSchedule creator admission policy and its binding WITHOUT a param, the shape the
+# release before #9233's second step shipped. The chart renders this in place of
+# ../agentschedule-creator-policy.yaml while the API server doesn't serve the ScheduleRunners kind
+# (its CRD not applied yet: Helm never upgrades crds/), since a policy whose paramKind isn't served,
+# or a binding that asks for a param of it, fails to configure and refuses every AgentSchedule
+# write. Under this shape nobody but the operator may stamp a creator or run a creator's schedule
+# now, so run-from-chat and creator stamping are off until the CRD is applied. The operator reads
+# this shape as in place too (agentschedule_creator_policy.go). The kustomize path applies the CRD
+# bases with the admission config, so it uses the source file and needs no fallback.
+#
+# The rules are the source file's paramless rules word for word; see that file for what each one
+# checks and why. agentschedule_creator_policy_test.go holds the two equal.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-agentschedule-creator
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentschedules"]
+  matchConditions:
+    # One operator username, the install's own. This file names the kustomize path's
+    # (`kubeagents-controller` in kubeagents-system); the chart's copy names `<release>-operator-sa`
+    # in the release namespace instead, which hack/sync-chart-manifests.sh writes in its place.
+    # Unlike agentschedule-builtin-policy.yaml, the other path's name isn't exempt too: the
+    # operator checks the policy exempts exactly its own username before it trusts it.
+    - name: is-not-the-operator
+      expression: >-
+        !(request.userInfo.username in [
+          'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'])
+  variables:
+    - name: creatorKeys
+      expression: "['kubeagents.x-k8s.io/created-by-backend', 'kubeagents.x-k8s.io/created-by-subject', 'kubeagents.x-k8s.io/created-under-policy']"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnnotations
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ?
+        oldObject.metadata.annotations : {}
+    - name: specChanged
+      expression: >-
+        request.operation == 'UPDATE' &&
+        !(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+          oldObject.spec.all(k, k == 'suspend' || k in object.spec))
+  validations:
+    - expression: >-
+        variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||
+          (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k]))
+      message: "only the operator may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend, created-by-subject or created-under-policy annotation"
+      reason: Forbidden
+    - expression: >-
+        !variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations))
+      message: "a change to an AgentSchedule's spec (spec.suspend excepted) must remove its kubeagents.x-k8s.io/created-by-backend, created-by-subject and created-under-policy annotations: a run's tier is its creator's, and the creator is whoever last defined what it does"
+      reason: Forbidden
+    - expression: >-
+        'system:masters' in request.userInfo.groups ||
+        !variables.creatorKeys.exists(k, k in variables.newAnnotations || k in variables.oldAnnotations) ||
+        !('kubeagents.x-k8s.io/run-now' in variables.newAnnotations) ||
+        ('kubeagents.x-k8s.io/run-now' in variables.oldAnnotations &&
+          variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now'])
+      message: "only the operator or an admin may add or change kubeagents.x-k8s.io/run-now on an AgentSchedule that names a creator: a run-now fires the schedule at its creator's tier"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-agentschedule-creator
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-agentschedule-creator
+  validationActions: ["Deny"]
+{{- end }}
 {{- end }}
