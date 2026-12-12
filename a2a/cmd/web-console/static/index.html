@@ -2,7 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
     <title>kube-agents</title>
     <style>
       :root {
@@ -47,6 +50,7 @@
         background-color: var(--bg-page);
         color: var(--text-primary);
         height: 100vh;
+        height: 100dvh;
         display: flex;
         flex-direction: column;
         overflow: hidden;
@@ -2060,6 +2064,653 @@
         margin: 0;
         color: var(--text-primary);
       }
+
+      /* ---- Adaptive responsive layout (Desktop >= 1024px, Tablet 768-1023px, Phone <= 767px) ---- */
+      .topbar-leading {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 140px;
+        flex: 0 1 auto;
+      }
+
+      .repo-fields-grid {
+        display: grid;
+        grid-template-columns: 105px 1fr 110px;
+        gap: 6px;
+        align-items: center;
+      }
+
+      .custom-repo-fields {
+        display: grid;
+        grid-template-columns: 110px 100px 90px 1fr 100px 28px;
+        gap: 6px;
+        align-items: center;
+      }
+
+      .add-pr-fields {
+        display: grid;
+        grid-template-columns: 100px 100px 1fr;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+
+      .btn-nav-toggle,
+      .btn-rail-close,
+      .mobile-bar-right,
+      .rail-backdrop,
+      .side-backdrop {
+        display: none;
+      }
+
+      .btn-nav-toggle {
+        position: relative;
+        align-items: center;
+        justify-content: center;
+        width: 38px;
+        height: 38px;
+        border: 1px solid var(--border-color);
+        border-radius: 8px;
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        font-size: 18px;
+        line-height: 1;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      .btn-nav-toggle:hover {
+        background: var(--bg-page);
+      }
+
+      .btn-nav-toggle.has-unread::after {
+        content: "";
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #e8453c;
+        border: 1.5px solid var(--bg-surface);
+      }
+
+      .btn-rail-close {
+        margin-left: auto;
+        align-items: center;
+        justify-content: center;
+        width: 34px;
+        height: 34px;
+        border: 1px solid #3c4d66;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--rail-text);
+        font-size: 20px;
+        line-height: 1;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      .btn-rail-close:hover {
+        background: var(--rail-hover);
+        color: #ffffff;
+      }
+
+      .mobile-bar-right {
+        align-items: center;
+        gap: 6px;
+        margin-left: auto;
+        flex-shrink: 0;
+      }
+
+      .mobile-agent-badge {
+        font-size: 11.5px;
+        font-weight: 500;
+        padding: 4px 8px;
+        border-radius: 12px;
+        white-space: nowrap;
+        max-width: 150px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .btn-mobile-tools {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        min-width: 38px;
+        height: 38px;
+        padding: 0 10px;
+        border: 1px solid var(--border-color);
+        border-radius: 8px;
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      .btn-mobile-tools:hover,
+      body.mobile-tools-open .btn-mobile-tools {
+        background: var(--gcp-blue-light);
+        border-color: #aecbfa;
+        color: var(--gcp-blue);
+      }
+
+      .rail-backdrop,
+      .side-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(32, 33, 36, 0.42);
+      }
+
+      .rail-backdrop {
+        z-index: 89;
+      }
+
+      .side-backdrop {
+        z-index: 79;
+      }
+
+      /* Touch devices: reveal hover-only actions and size touch targets comfortably. */
+      @media (hover: none), (pointer: coarse) {
+        .thread-remove,
+        .thread-pin {
+          visibility: visible;
+        }
+        .msg-actions {
+          opacity: 1;
+        }
+        .kbd-hint {
+          display: none;
+        }
+        .rail-item {
+          min-height: 40px;
+          padding: 8px 16px;
+        }
+        .thread-remove {
+          min-width: 34px;
+          min-height: 34px;
+        }
+      }
+
+      /* Tablet & narrow desktop (<= 1023px): off-canvas navigation rail, collapsible controls tray, slide-over side pane. */
+      @media (max-width: 1023px) {
+        .app {
+          grid-template-columns: minmax(0, 1fr);
+          width: 100%;
+          max-width: 100%;
+        }
+
+        .workspace,
+        .panes,
+        .centre,
+        .view,
+        .feed,
+        .chat-stream,
+        .prompt-chips-bar {
+          min-width: 0;
+          max-width: 100%;
+        }
+
+        .rail {
+          position: fixed;
+          top: 0;
+          left: 0;
+          bottom: 0;
+          width: min(300px, 84vw);
+          z-index: 90;
+          visibility: hidden;
+          pointer-events: none;
+          transform: translateX(-100%);
+          transition:
+            transform 0.2s cubic-bezier(0.2, 0, 0, 1),
+            visibility 0s linear 0.2s;
+          padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom)
+            env(safe-area-inset-left);
+        }
+
+        body.nav-open .rail {
+          visibility: visible;
+          pointer-events: auto;
+          transform: translateX(0);
+          transition:
+            transform 0.2s cubic-bezier(0.2, 0, 0, 1),
+            visibility 0s;
+          box-shadow: 0 8px 32px rgba(0, 0, 0, 0.35);
+        }
+
+        body.nav-open .rail-backdrop {
+          display: block;
+        }
+
+        .btn-nav-toggle,
+        .btn-rail-close {
+          display: inline-flex;
+        }
+
+        .topbar {
+          flex-direction: column;
+          align-items: stretch;
+          justify-content: flex-start;
+          gap: 0;
+          padding: env(safe-area-inset-top)
+            max(12px, env(safe-area-inset-right)) 0
+            max(12px, env(safe-area-inset-left));
+        }
+
+        .topbar-leading {
+          width: 100%;
+          min-width: 0;
+          min-height: 52px;
+          flex: 0 0 auto;
+        }
+
+        .view-head {
+          min-width: 0;
+          flex: 1 1 auto;
+        }
+
+        .mobile-bar-right {
+          display: inline-flex;
+        }
+
+        .header-actions {
+          display: none;
+        }
+
+        body.mobile-tools-open .header-actions {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 8px;
+          width: 100%;
+          padding: 10px 0 12px;
+          border-top: 1px solid var(--border-subtle);
+          max-height: 62dvh;
+          overflow-y: auto;
+          align-items: stretch;
+          justify-content: stretch;
+        }
+
+        body.mobile-tools-open .header-actions > #header-model-wrap,
+        body.mobile-tools-open .header-actions > #header-reasoning-wrap {
+          grid-column: 1 / -1;
+          min-height: 40px;
+          padding: 4px 10px;
+          width: 100%;
+        }
+
+        body.mobile-tools-open .header-model-select,
+        body.mobile-tools-open .header-reasoning-select {
+          max-width: none;
+          width: 100%;
+          flex: 1 1 auto;
+        }
+
+        body.mobile-tools-open .header-actions > #agent-badge,
+        body.mobile-tools-open .header-actions > #release-badge,
+        body.mobile-tools-open .header-actions > #btn-cmdk {
+          grid-column: 1 / -1;
+          min-height: 38px;
+          padding: 6px 12px;
+          justify-content: flex-start;
+          width: 100%;
+        }
+
+        body.mobile-tools-open .header-actions > .btn-icon-toggle,
+        body.mobile-tools-open .header-actions > .btn-secondary,
+        body.mobile-tools-open
+          .header-actions
+          > .dropdown-wrap
+          > .btn-icon-toggle {
+          min-height: 38px;
+          width: 100%;
+          justify-content: center;
+          text-align: center;
+          padding: 6px 8px;
+        }
+
+        body.mobile-tools-open .header-actions > .dropdown-wrap {
+          width: 100%;
+          grid-column: 1 / -1;
+        }
+
+        body.mobile-tools-open .dropdown-menu {
+          position: static;
+          margin-top: 6px;
+          box-shadow: none;
+          min-width: 0;
+        }
+
+        .tile {
+          padding: 8px 12px;
+        }
+
+        .feed,
+        .chat-stream {
+          padding-left: max(16px, env(safe-area-inset-left));
+          padding-right: max(16px, env(safe-area-inset-right));
+        }
+
+        .composer,
+        .side-pane .composer {
+          padding: 10px max(16px, env(safe-area-inset-right))
+            calc(10px + env(safe-area-inset-bottom))
+            max(16px, env(safe-area-inset-left));
+        }
+
+        .panes.with-side {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .side-pane {
+          position: fixed;
+          top: 0;
+          right: 0;
+          bottom: 0;
+          width: min(460px, 86vw);
+          z-index: 80;
+          box-shadow: -8px 0 28px rgba(32, 33, 36, 0.22);
+          padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 0;
+        }
+
+        body.side-open .side-backdrop {
+          display: block;
+        }
+      }
+
+      /* Phone (<= 767px): compact single-row app bar, 2x2 metrics strip, full-screen side pane, iOS-safe 16px inputs. */
+      @media (max-width: 767px) {
+        .topbar {
+          padding: env(safe-area-inset-top)
+            max(10px, env(safe-area-inset-right)) 0
+            max(10px, env(safe-area-inset-left));
+        }
+
+        .topbar-leading {
+          gap: 8px;
+        }
+
+        .view-sub {
+          display: none;
+        }
+
+        .view-title {
+          font-size: 15px;
+        }
+
+        .btn-mobile-tools {
+          padding: 0;
+          width: 38px;
+        }
+
+        .btn-mobile-tools .tools-label {
+          display: none;
+        }
+
+        .mobile-agent-badge {
+          max-width: 112px;
+          padding: 4px 7px;
+          font-size: 11px;
+        }
+
+        body.mobile-tools-open .header-actions {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        body.mobile-tools-open .header-model-select,
+        body.mobile-tools-open .header-reasoning-select {
+          font-size: 16px;
+        }
+
+        .model-note {
+          margin: 8px 10px 0;
+          padding: 8px 10px;
+          font-size: 12px;
+        }
+
+        .model-note-head {
+          gap: 8px;
+        }
+
+        .insights {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        .tile {
+          padding: 6px 12px;
+          border-bottom: 1px solid var(--border-subtle);
+        }
+
+        .tile:nth-child(even) {
+          border-right: none;
+        }
+
+        .tile:nth-last-child(-n + 2) {
+          border-bottom: none;
+        }
+
+        .tile-label {
+          font-size: 9.5px;
+        }
+
+        .tile-value {
+          font-size: 13.5px;
+        }
+
+        .tile-sub {
+          font-size: 10.5px;
+        }
+
+        .active-skills-bar {
+          padding: 6px 12px;
+        }
+
+        .feed {
+          padding: 10px max(10px, env(safe-area-inset-right))
+            calc(24px + env(safe-area-inset-bottom))
+            max(10px, env(safe-area-inset-left));
+        }
+
+        .post {
+          padding: 8px 6px;
+          gap: 9px;
+        }
+
+        .post-head,
+        .post-foot {
+          flex-wrap: wrap;
+          gap: 6px;
+        }
+
+        .prompt-chips-bar {
+          padding: 8px 12px;
+          gap: 6px;
+          -webkit-overflow-scrolling: touch;
+          scrollbar-width: none;
+        }
+
+        .prompt-chips-bar::-webkit-scrollbar {
+          display: none;
+        }
+
+        .chip {
+          flex-shrink: 0;
+          min-height: 34px;
+          padding: 6px 12px;
+        }
+
+        .chat-stream {
+          padding: 12px max(12px, env(safe-area-inset-right)) 12px
+            max(12px, env(safe-area-inset-left));
+          gap: 14px;
+        }
+
+        .message-row {
+          gap: 8px;
+        }
+
+        .avatar {
+          width: 28px;
+          height: 28px;
+          font-size: 12px;
+        }
+
+        .message-header {
+          flex-wrap: wrap;
+          row-gap: 2px;
+        }
+
+        .message-bubble {
+          font-size: 14px;
+        }
+
+        .message-bubble pre {
+          max-width: 100%;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+        }
+
+        .message-bubble table {
+          display: block;
+          max-width: 100%;
+          overflow-x: auto;
+        }
+
+        .composer {
+          padding: 8px max(12px, env(safe-area-inset-right))
+            calc(8px + env(safe-area-inset-bottom))
+            max(12px, env(safe-area-inset-left));
+          gap: 8px;
+        }
+
+        .input-box {
+          font-size: 16px !important;
+          padding: 10px 12px;
+          min-height: 44px;
+        }
+
+        .btn-send {
+          height: 44px;
+          padding: 0 14px;
+        }
+
+        .composer-Ac {
+          left: 12px;
+          right: 12px;
+          width: auto;
+        }
+
+        .side-pane {
+          inset: 0;
+          width: 100%;
+          z-index: 85;
+          border-left: none;
+          box-shadow: none;
+          padding: env(safe-area-inset-top) env(safe-area-inset-right) 0
+            env(safe-area-inset-left);
+        }
+
+        .side-head {
+          padding: 10px 12px;
+          min-height: 52px;
+        }
+
+        .btn-close {
+          min-width: 40px;
+          min-height: 40px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 24px;
+        }
+
+        .side-tabs {
+          padding: 6px 8px 0;
+          overflow-x: auto;
+          flex-wrap: nowrap;
+          scrollbar-width: none;
+          -webkit-overflow-scrolling: touch;
+        }
+
+        .side-tabs::-webkit-scrollbar {
+          display: none;
+        }
+
+        .side-tab {
+          white-space: nowrap;
+          flex-shrink: 0;
+          padding: 8px 10px;
+        }
+
+        .side-body,
+        .about {
+          padding: 12px;
+        }
+
+        .side-pane .composer {
+          padding: 8px max(12px, env(safe-area-inset-right))
+            calc(8px + env(safe-area-inset-bottom))
+            max(12px, env(safe-area-inset-left));
+        }
+
+        .side-repos-head,
+        .quick-repo-row {
+          flex-wrap: wrap;
+          gap: 8px;
+        }
+
+        .modal-backdrop {
+          padding: calc(10px + env(safe-area-inset-top))
+            max(10px, env(safe-area-inset-right))
+            calc(10px + env(safe-area-inset-bottom))
+            max(10px, env(safe-area-inset-left));
+        }
+
+        .palette-box,
+        .artifact-modal-box {
+          width: 100%;
+          max-height: calc(
+            100dvh - 20px - env(safe-area-inset-top) -
+              env(safe-area-inset-bottom)
+          );
+        }
+
+        .artifact-modal-head {
+          padding: 10px 12px;
+          gap: 8px;
+        }
+
+        .artifact-modal-body {
+          padding: 12px;
+        }
+
+        .palette-input,
+        .skill-search-input,
+        #quick-repo-role {
+          font-size: 16px !important;
+        }
+
+        .skill-modal-grid {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 4px;
+        }
+
+        .repo-fields-grid,
+        .custom-repo-fields,
+        .add-pr-fields {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      /* Short landscape mobile screens: hide metrics strip so feed and composer keep usable vertical room. */
+      @media (max-height: 500px) and (max-width: 1023px) {
+        .insights {
+          display: none;
+        }
+      }
     </style>
   </head>
   <body>
@@ -2116,6 +2767,14 @@
             <div class="workspace-name">kube-agents</div>
             <div class="workspace-cluster" id="ws-cluster">&hellip;</div>
           </div>
+          <button
+            type="button"
+            class="btn-rail-close"
+            id="btn-rail-close"
+            aria-label="Close navigation"
+          >
+            &times;
+          </button>
         </div>
 
         <div class="rail-scroll">
@@ -2231,9 +2890,41 @@
 
       <div class="workspace">
         <header class="topbar">
-          <div class="view-head">
-            <div class="view-title" id="view-title"># alerts</div>
-            <div class="view-sub" id="view-sub"></div>
+          <div class="topbar-leading">
+            <button
+              type="button"
+              class="btn-nav-toggle"
+              id="btn-nav-toggle"
+              aria-label="Open navigation menu"
+              aria-expanded="false"
+            >
+              &#9776;
+            </button>
+            <div class="view-head">
+              <div class="view-title" id="view-title"># alerts</div>
+              <div class="view-sub" id="view-sub"></div>
+            </div>
+            <div class="mobile-bar-right">
+              <div
+                class="badge badge-grey mobile-agent-badge"
+                id="mobile-agent-badge"
+                title=""
+              >
+                <span class="badge-dot"></span>
+                <span id="mobile-agent-status-text">Checking&hellip;</span>
+              </div>
+              <button
+                type="button"
+                class="btn-mobile-tools"
+                id="btn-mobile-tools"
+                aria-label="Toggle workspace controls"
+                aria-expanded="false"
+                title="Model, tools, and workspace panels"
+              >
+                <span aria-hidden="true">&#9881;</span>
+                <span class="tools-label">Controls</span>
+              </button>
+            </div>
           </div>
           <div class="header-actions">
             <div
@@ -2661,6 +3352,7 @@
 
             <div class="about" id="side-repos" hidden>
               <div
+                class="side-repos-head"
                 style="
                   display: flex;
                   align-items: center;
@@ -2744,7 +3436,7 @@
                 >
                   <span>&#128269;</span> Find &amp; Connect Repositories
                 </div>
-                <div style="display: flex; gap: 6px">
+                <div class="quick-repo-row" style="display: flex; gap: 6px">
                   <input
                     type="text"
                     id="quick-repo-input"
@@ -2879,6 +3571,9 @@
         </div>
       </div>
     </div>
+
+    <div class="rail-backdrop" id="rail-backdrop" aria-hidden="true"></div>
+    <div class="side-backdrop" id="side-backdrop" aria-hidden="true"></div>
 
     <!-- Cmd/Ctrl+K Command Palette Modal -->
     <div
@@ -3337,15 +4032,7 @@
                 ServiceAccounts, and Kubernetes RBAC. The agent audits policy
                 drifts and opens least-privilege remediation PRs here.
               </p>
-              <div
-                id="repo-split-iam-fields"
-                style="
-                  display: grid;
-                  grid-template-columns: 105px 1fr 110px;
-                  gap: 6px;
-                  align-items: center;
-                "
-              >
+              <div id="repo-split-iam-fields" class="repo-fields-grid">
                 <select
                   class="input-box"
                   id="repo-split-iam-provider"
@@ -3427,15 +4114,7 @@
                 Target for cluster definitions, GKE nodepools, VPC networking,
                 and Config Connector resources.
               </p>
-              <div
-                id="repo-split-infra-fields"
-                style="
-                  display: grid;
-                  grid-template-columns: 105px 1fr 110px;
-                  gap: 6px;
-                  align-items: center;
-                "
-              >
+              <div id="repo-split-infra-fields" class="repo-fields-grid">
                 <select
                   class="input-box"
                   id="repo-split-infra-provider"
@@ -3521,15 +4200,7 @@
                 Target for application deployment manifests, Helm charts,
                 microservice specs, and ingress configs.
               </p>
-              <div
-                id="repo-split-workloads-fields"
-                style="
-                  display: grid;
-                  grid-template-columns: 105px 1fr 110px;
-                  gap: 6px;
-                  align-items: center;
-                "
-              >
+              <div id="repo-split-workloads-fields" class="repo-fields-grid">
                 <select
                   class="input-box"
                   id="repo-split-workloads-provider"
@@ -3604,14 +4275,7 @@
                 together in a single repository. The agent proposes all
                 remediation and update PRs to this repository.
               </p>
-              <div
-                style="
-                  display: grid;
-                  grid-template-columns: 105px 1fr 110px;
-                  gap: 6px;
-                  align-items: center;
-                "
-              >
+              <div class="repo-fields-grid">
                 <select
                   class="input-box"
                   id="repo-mono-provider"
@@ -4013,6 +4677,15 @@
       }
 
       const CONSOLE_HEADER = "X-Kube-Agents-Console";
+      const MOBILE_BREAKPOINT_PX = 767;
+      const TABLET_BREAKPOINT_PX = 1023;
+      const DEFAULT_VIEWPORT_WIDTH_PX = 1280;
+      const DESKTOP_PROMPT_PLACEHOLDER =
+        "Ask a question, type @ for agents, $ for skills, or / for commands";
+      const MOBILE_PROMPT_PLACEHOLDER = "Ask the agent (@, $, /)";
+      const DESKTOP_SIDE_PLACEHOLDER =
+        "Reply in this thread (@ for agents, $ for skills, / for commands)";
+      const MOBILE_SIDE_PLACEHOLDER = "Reply in thread (@, $, /)";
       const STATUS_POLL_MS = 15000;
       const CHANNELS_POLL_MS = 15000;
       const CHAT_LIST_POLL_MS = 30000;
@@ -5450,6 +6123,7 @@
         renderPinned();
         renderThreads();
         updateTitle();
+        if (typeof syncNavUnreadDot === "function") syncNavUnreadDot();
       }
 
       function renderPinned() {
@@ -5629,6 +6303,11 @@
       }
 
       function selectChannel(name) {
+        if (typeof setNavOpen === "function") setNavOpen(false);
+        if (typeof setMobileToolsOpen === "function") setMobileToolsOpen(false);
+        if (typeof closeSideForNarrowViewport === "function") {
+          closeSideForNarrowViewport();
+        }
         view = name;
         sessionStorage.setItem(VIEW_KEY, name);
         $("prompt-input").value = "";
@@ -5755,6 +6434,9 @@
       let paneToken = 0;
 
       function openSide(mode) {
+        if (typeof setNavOpen === "function") setNavOpen(false);
+        if (typeof setMobileToolsOpen === "function") setMobileToolsOpen(false);
+        if (document.body) document.body.classList.add("side-open");
         pane.mode = mode;
         $("side-pane").hidden = false;
         $("panes").classList.add("with-side");
@@ -5783,6 +6465,7 @@
         pending.side = null;
         $("side-pane").hidden = true;
         $("panes").classList.remove("with-side");
+        if (document.body) document.body.classList.remove("side-open");
         $("btn-roster").classList.remove("active");
         $("btn-about").classList.remove("active");
         $("btn-skills").classList.remove("active");
@@ -6513,6 +7196,11 @@
       async function selectThread(id) {
         const t = findThread(id);
         if (!t) return;
+        if (typeof setNavOpen === "function") setNavOpen(false);
+        if (typeof setMobileToolsOpen === "function") setMobileToolsOpen(false);
+        if (typeof closeSideForNarrowViewport === "function") {
+          closeSideForNarrowViewport();
+        }
         const token = ++switchToken;
         const wasUnread = t.unread;
         // The mark already sits past the unread messages (showUpdates moves
@@ -6693,6 +7381,9 @@
         text = (text || "").trim();
         if (!text) return;
         if (handleSlashCommand(text, "centre")) return;
+        if (typeof closeSideForNarrowViewport === "function") {
+          closeSideForNarrowViewport();
+        }
         let t = findThread(activeId);
         if (!t) {
           t = addThread(newSessionId(), "", false);
@@ -6910,25 +7601,139 @@
         }
       }
 
-      async function checkStatus() {
+      let agentBadgeState = {
+        tone: "badge-grey",
+        full: "Checking agent…",
+        compact: "Checking…",
+        title: "",
+      };
+
+      function getViewportMode() {
+        const w =
+          window.innerWidth ||
+          document.documentElement.clientWidth ||
+          DEFAULT_VIEWPORT_WIDTH_PX;
+        if (w <= MOBILE_BREAKPOINT_PX) return "mobile";
+        if (w <= TABLET_BREAKPOINT_PX) return "tablet";
+        return "desktop";
+      }
+
+      function closeSideForNarrowViewport() {
+        if (
+          typeof pane !== "undefined" &&
+          pane.mode &&
+          getViewportMode() !== "desktop" &&
+          typeof closeSide === "function"
+        ) {
+          closeSide();
+        }
+      }
+
+      function setNavOpen(open) {
+        const next = Boolean(open) && getViewportMode() !== "desktop";
+        document.body.classList.toggle("nav-open", next);
+        const btn = $("btn-nav-toggle");
+        if (btn) btn.setAttribute("aria-expanded", next ? "true" : "false");
+        if (next) setMobileToolsOpen(false);
+      }
+
+      function setMobileToolsOpen(open) {
+        const next = Boolean(open) && getViewportMode() !== "desktop";
+        document.body.classList.toggle("mobile-tools-open", next);
+        const btn = $("btn-mobile-tools");
+        if (btn) btn.setAttribute("aria-expanded", next ? "true" : "false");
+        if (!next) {
+          const exportMenu = $("export-menu");
+          if (exportMenu) exportMenu.hidden = true;
+        }
+        if (next) setNavOpen(false);
+      }
+
+      function syncNavUnreadDot() {
+        const btn = $("btn-nav-toggle");
+        if (!btn) return;
+        const hasUnreadChannel = CHANNEL_NAMES.some(
+          (n) => (channelUnread[n] || 0) > 0 && view !== n,
+        );
+        const hasUnreadThread = threads.some((t) => t.unread);
+        btn.classList.toggle("has-unread", hasUnreadChannel || hasUnreadThread);
+      }
+
+      function renderAgentBadge() {
         const badge = $("agent-badge");
         const label = $("agent-status-text");
+        if (badge && label) {
+          badge.className = `badge ${agentBadgeState.tone}`;
+          badge.title = agentBadgeState.title;
+          label.innerText = agentBadgeState.full;
+        }
+        const mobileBadge = $("mobile-agent-badge");
+        const mobileLabel = $("mobile-agent-status-text");
+        if (mobileBadge && mobileLabel) {
+          mobileBadge.className = `badge ${agentBadgeState.tone} mobile-agent-badge`;
+          mobileBadge.title = agentBadgeState.title;
+          mobileLabel.innerText =
+            getViewportMode() === "mobile"
+              ? agentBadgeState.compact
+              : agentBadgeState.full;
+        }
+      }
+
+      function applyResponsiveLayout() {
+        const mode = getViewportMode();
+        if (mode === "desktop") {
+          setNavOpen(false);
+          setMobileToolsOpen(false);
+        }
+        const promptInput = $("prompt-input");
+        if (promptInput) {
+          promptInput.placeholder =
+            mode === "mobile"
+              ? MOBILE_PROMPT_PLACEHOLDER
+              : DESKTOP_PROMPT_PLACEHOLDER;
+        }
+        const sideInput = $("side-input");
+        if (sideInput) {
+          sideInput.placeholder =
+            mode === "mobile"
+              ? MOBILE_SIDE_PLACEHOLDER
+              : DESKTOP_SIDE_PLACEHOLDER;
+        }
+        renderAgentBadge();
+      }
+
+      async function checkStatus() {
         try {
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
-          badge.title = data.agent ? data.agent.detail : "";
+          const detail = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
-            badge.className = "badge badge-green";
-            label.innerText = "Agent reachable";
+            agentBadgeState = {
+              tone: "badge-green",
+              full: "Agent reachable",
+              compact: "Reachable",
+              title: detail,
+            };
           } else {
-            badge.className = "badge badge-amber";
-            label.innerText = "Agent unreachable";
+            agentBadgeState = {
+              tone: "badge-amber",
+              full: "Agent unreachable",
+              compact: "Offline",
+              title: detail,
+            };
           }
         } catch (e) {
-          badge.className = "badge badge-red";
-          badge.title = e.message;
-          label.innerText = "Console unreachable";
+          agentBadgeState = {
+            tone: "badge-red",
+            full: "Console unreachable",
+            compact: "Offline",
+            title: e.message,
+          };
+        } finally {
+          if (typeof renderAgentBadge === "function") {
+            renderAgentBadge();
+          }
         }
       }
 
@@ -7742,6 +8547,9 @@
           $("side-input").focus();
         } else {
           if (view !== "thread") newChat();
+          if (typeof closeSideForNarrowViewport === "function") {
+            closeSideForNarrowViewport();
+          }
           $("prompt-input").value = text;
           updateComposer();
           $("prompt-input").focus();
@@ -8431,7 +9239,7 @@
         // Read-only roles: a context or project repository takes no base branch.
         const isContext = data.role === "context" || data.role === "project";
         row.innerHTML = `
-        <div style="display:grid;grid-template-columns:110px 100px 90px 1fr 100px 28px;gap:6px;align-items:center;">
+        <div class="custom-repo-fields">
           <select class="input-box custom-repo-cat" style="padding:4px 6px;font-size:11.5px;">
             <option value="iam" ${data.category === "iam" ? "selected" : ""}>🛡️ IAM</option>
             <option value="infra" ${data.category === "infra" ? "selected" : ""}>🏗️ Infra</option>
@@ -9442,7 +10250,7 @@
               <span>+ Record Applied PR / Patch</span>
             </button>
             <div id="add-pr-panel" hidden style="margin-top:8px;background:var(--bg-page);border:1px solid #dadce0;border-radius:6px;padding:10px;">
-              <div style="display:grid;grid-template-columns:100px 100px 1fr;gap:8px;margin-bottom:8px;">
+              <div class="add-pr-fields">
                 <div>
                   <label class="about-caption" style="display:block;margin-bottom:2px;">PR #</label>
                   <input type="number" class="skill-search-input" id="patch-input-pr" placeholder="e.g. 3352" style="font-size:12px;padding:4px 6px;" />
@@ -10156,6 +10964,7 @@
       }
 
       function openFeedback(kind, title) {
+        if (typeof setMobileToolsOpen === "function") setMobileToolsOpen(false);
         if (isFeedbackKind(kind)) feedbackKind = kind;
         $("feedback-body").dataset.template = "1";
         $("feedback-body").value = "";
@@ -11139,8 +11948,10 @@
           return;
         }
         const open = e.target.closest("[data-thread]");
-        if (open && !onScreen(open.dataset.thread))
-          selectThread(open.dataset.thread);
+        if (open) {
+          if (!onScreen(open.dataset.thread)) selectThread(open.dataset.thread);
+          else setNavOpen(false);
+        }
       });
       $("feed").addEventListener("click", (e) => {
         const starter = e.target.closest("[data-starter-prompt]");
@@ -11403,11 +12214,41 @@
       });
       const tileModel = $("tile-model");
       if (tileModel) {
-        tileModel.addEventListener("click", () =>
-          $("header-model-select").focus(),
+        tileModel.addEventListener("click", () => {
+          if (getViewportMode() !== "desktop") {
+            setMobileToolsOpen(true);
+          }
+          $("header-model-select").focus();
+        });
+      }
+      const btnNavToggle = $("btn-nav-toggle");
+      if (btnNavToggle) {
+        btnNavToggle.addEventListener("click", () =>
+          setNavOpen(!document.body.classList.contains("nav-open")),
+        );
+      }
+      const btnRailClose = $("btn-rail-close");
+      if (btnRailClose) {
+        btnRailClose.addEventListener("click", () => setNavOpen(false));
+      }
+      const railBackdrop = $("rail-backdrop");
+      if (railBackdrop) {
+        railBackdrop.addEventListener("click", () => setNavOpen(false));
+      }
+      const sideBackdrop = $("side-backdrop");
+      if (sideBackdrop) {
+        sideBackdrop.addEventListener("click", () => closeSide());
+      }
+      const btnMobileTools = $("btn-mobile-tools");
+      if (btnMobileTools) {
+        btnMobileTools.addEventListener("click", () =>
+          setMobileToolsOpen(
+            !document.body.classList.contains("mobile-tools-open"),
+          ),
         );
       }
       $("release-badge").addEventListener("click", () => {
+        setMobileToolsOpen(false);
         fetchRelease().then(renderUpgradeModal);
         openUpgrade();
       });
@@ -11453,15 +12294,32 @@
       $("btn-sound").addEventListener("click", toggleSound);
       $("btn-export").addEventListener("click", (e) => {
         e.stopPropagation();
-        $("export-menu").hidden = !$("export-menu").hidden;
+        const menu = $("export-menu");
+        menu.hidden = !menu.hidden;
+        if (
+          !menu.hidden &&
+          document.body.classList.contains("mobile-tools-open")
+        ) {
+          menu.scrollIntoView({ block: "nearest" });
+        }
       });
       $("export-menu").addEventListener("click", (e) => {
         const btn = e.target.closest("[data-export]");
-        if (btn) exportCurrentConversation(btn.dataset.export);
+        if (btn) {
+          exportCurrentConversation(btn.dataset.export);
+          setMobileToolsOpen(false);
+        }
       });
       document.addEventListener("click", (e) => {
         if (!$("export-menu").hidden && !e.target.closest(".dropdown-wrap"))
           $("export-menu").hidden = true;
+        if (
+          document.body.classList.contains("mobile-tools-open") &&
+          !e.target.closest(".topbar") &&
+          !e.target.closest("#tile-model")
+        ) {
+          setMobileToolsOpen(false);
+        }
         const useSkill = e.target.closest("[data-use-skill]");
         if (useSkill) {
           useSkillInChat(useSkill.dataset.useSkill);
@@ -11496,7 +12354,10 @@
           }
         }
       });
-      $("btn-cmdk").addEventListener("click", openPalette);
+      $("btn-cmdk").addEventListener("click", () => {
+        setMobileToolsOpen(false);
+        openPalette();
+      });
       $("palette-input").addEventListener("input", () => {
         paletteIdx = 0;
         renderPalette();
@@ -11581,7 +12442,17 @@
             closeSubmitPRModal();
             return;
           }
-          if (pane.mode) closeSide();
+          if (document.body.classList.contains("nav-open")) {
+            setNavOpen(false);
+            return;
+          }
+          if (pane.mode) {
+            closeSide();
+            return;
+          }
+          if (document.body.classList.contains("mobile-tools-open")) {
+            setMobileToolsOpen(false);
+          }
         }
       });
       document.addEventListener("visibilitychange", () => {
@@ -11603,6 +12474,19 @@
       });
 
       loadPinned();
+      applyResponsiveLayout();
+      window.addEventListener("resize", applyResponsiveLayout);
+      if (typeof window.matchMedia === "function") {
+        [
+          `(max-width: ${MOBILE_BREAKPOINT_PX}px)`,
+          `(max-width: ${TABLET_BREAKPOINT_PX}px)`,
+        ].forEach((query) => {
+          const mq = window.matchMedia(query);
+          if (typeof mq.addEventListener === "function") {
+            mq.addEventListener("change", applyResponsiveLayout);
+          }
+        });
+      }
       applyDensity(localStorage.getItem(DENSE_KEY) === "on");
       renderSoundButton();
       loadThreads();
