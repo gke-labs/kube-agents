@@ -224,7 +224,8 @@ The dispatcher serves its task counter and duration on a metrics-only listener, 
 scrapes it with `<name>-a2a-dispatcher-monitoring` (and `<name>-dispatch-metrics` for the
 Prometheus and VictoriaMetrics operators). The listener binds every interface, so the operator
 renders a fence on the dispatcher's pods, `<name>-a2a-dispatcher`: ingress from `gke-gmp-system`
-on 9098 and nothing else, as the A2A gateway's own fence does for its metrics port. With
+on 9098 and nothing else, as the A2A gateway's own fence does for its metrics port. It renders
+wherever the dispatcher's Deployment does, a refused or Degraded PlatformAgent included. With
 `monitoringScraperNamespace`, the chart's `<name>-disp-mon-netpol` admits that namespace on 9098
 too. Egress is not fenced.
 
