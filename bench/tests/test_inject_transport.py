@@ -33,6 +33,7 @@ message id, as the door does.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
@@ -1477,7 +1478,9 @@ def test_a_respawn_after_a_standbys_503_forwards_to_the_new_holder(
 
     monkeypatch.setattr(harness, "_ensure_port_forward", _forward)
     monkeypatch.setattr(harness, "_reset_port_forward", _forward)
-    holders = iter(["pod/platform-agent-a2a-gateway-a", "pod/platform-agent-a2a-gateway-b"])
+    # The lease stays on b once it moves: a further respawn (a connection a
+    # loaded host drops, retried like the 503) reads b again.
+    holders = itertools.chain(["pod/platform-agent-a2a-gateway-a"], itertools.repeat("pod/platform-agent-a2a-gateway-b"))
     monkeypatch.setattr(harness, "_gateway_door_target", lambda agent_service, service: next(holders))
     stub_gateway.entries = running_transcript(stub_gateway.task_id, "partial findings")
     stub_gateway.poll_status = 503
@@ -1487,7 +1490,8 @@ def test_a_respawn_after_a_standbys_503_forwards_to_the_new_holder(
 
     result = KubeAgentsHarness().run("take your time")
 
-    assert targets == ["pod/platform-agent-a2a-gateway-a", "pod/platform-agent-a2a-gateway-b"]
+    assert targets[:2] == ["pod/platform-agent-a2a-gateway-a", "pod/platform-agent-a2a-gateway-b"]
+    assert set(targets[2:]) <= {"pod/platform-agent-a2a-gateway-b"}, "a respawn went back to the old holder"
     assert result.output == "partial findings"
     assert not infra(result)
 
