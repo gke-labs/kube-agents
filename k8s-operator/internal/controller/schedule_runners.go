@@ -84,39 +84,59 @@ func a2aGatewayRendered(ctx context.Context, reader client.Reader, agent *agentv
 	return metav1.IsControlledBy(&sa, agent), nil
 }
 
-// scheduleRunnersFor is the sorted set of A2A gateway usernames of the
-// PlatformAgents in namespace whose gateway is rendered (a2aGatewayRendered),
-// read uncached, and the live agents. An agent on its way out (a deletion
-// timestamp) is left out, so its gateway stops being listed the moment it
-// starts to go. The set is empty when no agent here has a rendered gateway:
-// the list then names no one, and run-now has no runner.
+// scheduleRunnersFor is the A2A gateway username of the namespace's active
+// PlatformAgent, if its gateway is rendered (a2aGatewayRendered), read
+// uncached, and the live agents. The active agent is the oldest
+// (creationTimestamp, then name, a terminating one included), the rule for
+// one PlatformAgent per namespace (#9261): a newer agent is parked and its
+// gateway is never listed, so no gateway can stamp, change or run another
+// agent's schedules. The list names one gateway at most. While the active
+// agent is on its way out (a deletion timestamp) it names none: its gateway
+// stops being listed the moment it starts to go, and a newer agent's isn't
+// listed until the older one is gone. The set is empty with no rendered
+// active gateway: the list then names no one, and the gateway alternatives
+// have no runner.
 func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace string) ([]string, []agentv1alpha1.PlatformAgent, error) {
 	var agents agentv1alpha1.PlatformAgentList
 	if err := reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
 		return nil, nil, fmt.Errorf("list the PlatformAgents in namespace %s: %w", namespace, err)
 	}
 	var live []agentv1alpha1.PlatformAgent
-	usernames := []string{}
+	var active *agentv1alpha1.PlatformAgent
 	for i := range agents.Items {
 		agent := &agents.Items[i]
-		if !agent.DeletionTimestamp.IsZero() {
-			continue
+		if active == nil || olderPlatformAgent(agent, active) {
+			active = agent
 		}
-		live = append(live, *agent)
-		rendered, err := a2aGatewayRendered(ctx, reader, agent)
+		if agent.DeletionTimestamp.IsZero() {
+			live = append(live, *agent)
+		}
+	}
+	usernames := []string{}
+	if active != nil && active.DeletionTimestamp.IsZero() {
+		rendered, err := a2aGatewayRendered(ctx, reader, active)
 		if err != nil {
 			return nil, nil, err
 		}
 		if rendered {
-			usernames = append(usernames, scheduleRunnersUsername(agent))
+			usernames = append(usernames, scheduleRunnersUsername(active))
 		}
 	}
-	slices.Sort(usernames)
-	return slices.Compact(usernames), live, nil
+	return usernames, live, nil
+}
+
+// olderPlatformAgent is whether a was created before b: the earlier
+// creationTimestamp, then the lower name. #9434 carries the same rule for
+// the operator's one-agent-per-namespace park; the two agree.
+func olderPlatformAgent(a, b *agentv1alpha1.PlatformAgent) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return a.Name < b.Name
 }
 
 // reconcileScheduleRunners writes namespace's ScheduleRunners from the
-// PlatformAgents there: their gateway usernames, and an owner reference to
+// PlatformAgents there: the active agent's gateway username (scheduleRunnersFor), and an owner reference to
 // each (none a controller), so garbage collection removes the object once the
 // last of them is gone. With no live agent it deletes it. Run first on every
 // pass and on deletion, so a schedule reconcile never reads a list that names
@@ -199,7 +219,7 @@ func ownersEqual(a, b []metav1.OwnerReference) bool {
 }
 
 // scheduleRunnersInPlace is why namespace's ScheduleRunners doesn't list
-// exactly the gateway usernames of the PlatformAgents there, or "". Missing,
+// exactly the active agent's gateway username there (scheduleRunnersFor), or "". Missing,
 // unreadable or naming any other set is not in place: the creator policy's
 // run-now exemption reads it, so a list a namespace admin could have edited
 // must never be trusted.

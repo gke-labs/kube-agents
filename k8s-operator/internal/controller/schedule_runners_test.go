@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -156,6 +157,65 @@ func TestARunnersCreatorPolicyLoosenedIsNotInPlace(t *testing.T) {
 	}
 }
 
+// agedAgent is agent created at a fixed base time plus after, so the
+// namespace's active agent (the oldest) is the one a test means.
+func agedAgent(agent *agentv1alpha1.PlatformAgent, after time.Duration) *agentv1alpha1.PlatformAgent {
+	agent.CreationTimestamp = metav1.NewTime(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Add(after))
+	return agent
+}
+
+// The list names one gateway at most: the namespace's active agent's, the
+// oldest by creationTimestamp then name, a terminating one included (#9261,
+// one PlatformAgent per namespace). A newer agent's gateway is never listed,
+// so no gateway can stamp, change or run another agent's schedules. While the
+// active agent is terminating the list names no one: a newer agent's gateway
+// waits until the older one is gone.
+func TestTheListNamesOnlyTheActiveAgentsGateway(t *testing.T) {
+	const ns = "kubeagents-system"
+	gone := metav1.NewTime(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
+	for _, tc := range []struct {
+		name   string
+		agents func() []*agentv1alpha1.PlatformAgent
+		want   func(agents []*agentv1alpha1.PlatformAgent) []string
+	}{
+		{"two agents: the older's gateway alone", func() []*agentv1alpha1.PlatformAgent {
+			return []*agentv1alpha1.PlatformAgent{agedAgent(testAgent(ns, "zeta"), 0), agedAgent(testAgent(ns, "alpha"), time.Minute)}
+		}, func(a []*agentv1alpha1.PlatformAgent) []string { return []string{scheduleRunnersUsername(a[0])} }},
+		{"a timestamp tie: the lower name", func() []*agentv1alpha1.PlatformAgent {
+			return []*agentv1alpha1.PlatformAgent{agedAgent(testAgent(ns, "zeta"), 0), agedAgent(testAgent(ns, "alpha"), 0)}
+		}, func(a []*agentv1alpha1.PlatformAgent) []string { return []string{scheduleRunnersUsername(a[1])} }},
+		{"the older terminating: no one", func() []*agentv1alpha1.PlatformAgent {
+			older := agedAgent(testAgent(ns, "zeta"), 0)
+			older.DeletionTimestamp = &gone
+			older.Finalizers = []string{"kubeagents.x-k8s.io/finalizer"}
+			return []*agentv1alpha1.PlatformAgent{older, agedAgent(testAgent(ns, "alpha"), time.Minute)}
+		}, func([]*agentv1alpha1.PlatformAgent) []string { return []string{} }},
+		{"the newer terminating: the older's", func() []*agentv1alpha1.PlatformAgent {
+			newer := agedAgent(testAgent(ns, "alpha"), time.Minute)
+			newer.DeletionTimestamp = &gone
+			newer.Finalizers = []string{"kubeagents.x-k8s.io/finalizer"}
+			return []*agentv1alpha1.PlatformAgent{agedAgent(testAgent(ns, "zeta"), 0), newer}
+		}, func(a []*agentv1alpha1.PlatformAgent) []string { return []string{scheduleRunnersUsername(a[0])} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agents := tc.agents()
+			var objs []client.Object
+			for _, a := range agents {
+				objs = append(objs, a)
+				objs = append(objs, renderedGateway(a)...)
+			}
+			c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
+			got, _, err := scheduleRunnersFor(context.Background(), c, ns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := tc.want(agents); !slices.Equal(got, want) {
+				t.Fatalf("the list names %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func testAgent(ns, name string) *agentv1alpha1.PlatformAgent {
 	return &agentv1alpha1.PlatformAgent{
 		TypeMeta:   metav1.TypeMeta{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent"},
@@ -212,8 +272,9 @@ func TestTheListNamesTheRenderedA2AGatewaysAccountNeverTheModelPods(t *testing.T
 // leave it out.
 func TestTheListNamesOnlyAGatewayRenderedAsTheAgentsOwn(t *testing.T) {
 	const ns = "kubeagents-system"
-	agent := testAgent(ns, "platform-agent")
-	other := testAgent(ns, "other")
+	// The agent is the namespace's active one (the older); other is parked.
+	agent := agedAgent(testAgent(ns, "platform-agent"), 0)
+	other := agedAgent(testAgent(ns, "other"), time.Minute)
 	for _, tc := range []struct {
 		name   string
 		mutate func(dep *appsv1.Deployment, sa *corev1.ServiceAccount) []client.Object
@@ -257,16 +318,17 @@ func TestTheListNamesOnlyAGatewayRenderedAsTheAgentsOwn(t *testing.T) {
 }
 
 // With the runners shape, the policy is in place only while the schedule's
-// namespace's ScheduleRunners lists exactly that namespace's rendered A2A
-// gateways: with two agents (the singleton webhook off) both, in any order;
-// missing, with one left out, one more, or another namespace's gateway, it
-// isn't. An empty list where no gateway is rendered is in place (run-now
-// simply has no runner); a non-empty one there isn't. Another namespace's list
-// never enters this namespace's verdict.
+// namespace's ScheduleRunners lists exactly that namespace's active agent's
+// rendered A2A gateway: with two agents (the singleton webhook off) the older
+// one's alone, never both; missing, with it left out, one more, or another
+// namespace's gateway, it isn't. An empty list where no gateway is rendered
+// is in place (the gateway alternatives simply have no runner); a non-empty
+// one there isn't. Another namespace's list never enters this namespace's
+// verdict.
 func TestTheRunnersCreatorPolicyIsInPlaceOnlyWithThisNamespacesList(t *testing.T) {
 	const ns = "kubeagents-system"
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
-	a, b2 := testAgent(ns, "platform-agent"), testAgent(ns, "second")
+	a, b2 := agedAgent(testAgent(ns, "platform-agent"), 0), agedAgent(testAgent(ns, "second"), time.Minute)
 	gwA, gwB := scheduleRunnersUsername(a), scheduleRunnersUsername(b2)
 	elsewhere := testAgent("team-b", "platform-agent")
 	rendered := append(renderedGateway(a), renderedGateway(b2)...)
@@ -276,15 +338,16 @@ func TestTheRunnersCreatorPolicyIsInPlaceOnlyWithThisNamespacesList(t *testing.T
 		runners  []client.Object
 		inPlace  bool
 	}{
-		{"both gateways", rendered, []client.Object{testRunners(ns, gwA, gwB)}, true},
-		{"both gateways in another order", rendered, []client.Object{testRunners(ns, gwB, gwA)}, true},
-		{"another namespace's list drifted", rendered, []client.Object{testRunners(ns, gwA, gwB), testRunners("team-b", "system:serviceaccount:team-b:evil")}, true},
+		{"the active agent's gateway", rendered, []client.Object{testRunners(ns, gwA)}, true},
+		{"another namespace's list drifted", rendered, []client.Object{testRunners(ns, gwA), testRunners("team-b", "system:serviceaccount:team-b:evil")}, true},
+		{"both agents' gateways", rendered, []client.Object{testRunners(ns, gwA, gwB)}, false},
+		{"the parked agent's gateway", rendered, []client.Object{testRunners(ns, gwB)}, false},
 		{"a gateway rendered and no list", rendered, nil, false},
-		{"one gateway left out", rendered, []client.Object{testRunners(ns, gwA)}, false},
-		{"one more username", rendered, []client.Object{testRunners(ns, gwA, gwB, "system:serviceaccount:kubeagents-system:evil")}, false},
+		{"an empty list beside a rendered gateway", rendered, []client.Object{testRunners(ns)}, false},
+		{"one more username", rendered, []client.Object{testRunners(ns, gwA, "system:serviceaccount:kubeagents-system:evil")}, false},
 		{"another namespace's gateway", rendered, []client.Object{testRunners(ns, gwA, scheduleRunnersUsername(elsewhere))}, false},
-		{"the model pod's account", rendered, []client.Object{testRunners(ns, gwA, gwB, "system:serviceaccount:kubeagents-system:"+gatewayServiceAccountName(a))}, false},
-		{"a gateway twice", rendered, []client.Object{testRunners(ns, gwA, gwA, gwB)}, false},
+		{"the model pod's account", rendered, []client.Object{testRunners(ns, gwA, "system:serviceaccount:kubeagents-system:"+gatewayServiceAccountName(a))}, false},
+		{"a gateway twice", rendered, []client.Object{testRunners(ns, gwA, gwA)}, false},
 		{"no gateway rendered and an empty list", nil, []client.Object{testRunners(ns)}, true},
 		{"no gateway rendered and a listed one", nil, []client.Object{testRunners(ns, gwA)}, false},
 		{"no gateway rendered and no list", nil, nil, false},
@@ -402,7 +465,8 @@ func TestAListTheOperatorCantReachFailsNoPass(t *testing.T) {
 func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 	const ns = "kubeagents-system"
 	ctx := context.Background()
-	a, b2 := testAgent(ns, "zeta"), testAgent(ns, "alpha")
+	// zeta is created first, so it stays the active agent when alpha joins.
+	a, b2 := agedAgent(testAgent(ns, "zeta"), 0), agedAgent(testAgent(ns, "alpha"), time.Minute)
 	other := testAgent("team-b", "platform-agent")
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(a, other).Build()
 	r := &PlatformAgentReconciler{Client: c, APIReader: c}
@@ -443,7 +507,8 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 		t.Fatal("writing one namespace's list wrote another's")
 	}
 
-	// A second agent with its gateway: both, sorted.
+	// A second, newer agent with its gateway: still the active agent's alone,
+	// with both agents as owners.
 	if err := c.Create(ctx, b2); err != nil {
 		t.Fatal(err)
 	}
@@ -456,8 +521,7 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ = read()
-	want := []string{scheduleRunnersUsername(b2), scheduleRunnersUsername(a)}
-	slices.Sort(want)
+	want := []string{scheduleRunnersUsername(a)}
 	if !slices.Equal(got.Spec.Usernames, want) || len(got.OwnerReferences) != 2 {
 		t.Fatalf("usernames %v owners %d, want %v and 2", got.Spec.Usernames, len(got.OwnerReferences), want)
 	}
@@ -487,7 +551,8 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 		t.Fatalf("a hand edit stayed: %v", got.Spec.Usernames)
 	}
 
-	// The first agent starts to go: dropped at once.
+	// The active (older) agent starts to go: its gateway is dropped at once,
+	// and the newer agent's isn't listed until the older one is gone.
 	var leaving agentv1alpha1.PlatformAgent
 	if err := c.Get(ctx, client.ObjectKeyFromObject(a), &leaving); err != nil {
 		t.Fatal(err)
@@ -503,8 +568,24 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ = read()
+	if len(got.Spec.Usernames) != 0 || len(got.OwnerReferences) != 1 {
+		t.Fatalf("while the active agent is going: usernames %v owners %d, want none and 1", got.Spec.Usernames, len(got.OwnerReferences))
+	}
+
+	// Gone: the newer agent is active, and its gateway is listed.
+	if err := c.Get(ctx, client.ObjectKeyFromObject(a), &leaving); err != nil {
+		t.Fatal(err)
+	}
+	leaving.Finalizers = nil
+	if err := c.Update(ctx, &leaving); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = read()
 	if want := []string{scheduleRunnersUsername(b2)}; !slices.Equal(got.Spec.Usernames, want) || len(got.OwnerReferences) != 1 {
-		t.Fatalf("after an agent started to go: usernames %v owners %d, want %v and 1", got.Spec.Usernames, len(got.OwnerReferences), want)
+		t.Fatalf("after the older agent is gone: usernames %v owners %d, want %v and 1", got.Spec.Usernames, len(got.OwnerReferences), want)
 	}
 
 	// The last agent goes: the list goes.
