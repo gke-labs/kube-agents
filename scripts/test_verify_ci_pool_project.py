@@ -96,6 +96,11 @@ class DenialClassifierTest(unittest.TestCase):
     """
 
     REFUSALS = (
+        # Captured 2026-12-09 from a project the reading account holds nothing on.
+        "ERROR: (gcloud.pubsub.topics.list) [x@example.com] does not have permission to access projects instance "
+        "[p] (or it may not exist): User not authorized to perform this action.",
+        "ERROR: (gcloud.logging.sinks.list) [x@example.com] does not have permission to access projects instance "
+        "[p] (or it may not exist): Permission 'logging.sinks.list' denied on resource '//logging.googleapis.com/projects/p' (or it may not exist).",
         "ERROR: (gcloud.artifacts.repositories.describe) PERMISSION_DENIED: Permission "
         "'artifactregistry.repositories.get' denied on resource '...' (or it may not exist).",
         "ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message=Required "
@@ -551,7 +556,10 @@ class GkeAndCmekTest(unittest.TestCase):
             | checker.FORGE_FINDINGS
             | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
             | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"}
-            | {"apis/cloudquotas.googleapis.com"},
+            | {"apis/cloudquotas.googleapis.com"}
+            # The drift ingress feeds only the drift detector, which no seated
+            # case reads (test_no_drift_case_is_on_the_presubmit_roster).
+            | checker.DRIFT_INGRESS_FINDINGS,
         )
         # The reconciler's two backfill roles: no leased run uses them, so a
         # leased run passes without them.
@@ -566,6 +574,14 @@ class GkeAndCmekTest(unittest.TestCase):
         # The forge pieces serve the self-managed lanes alone (docs 5.8): the two
         # public lanes read none of them, so a leased run passes with any of them.
         # The Gemini key findings red runs (GeminiApiKeyCheckTest).
+
+    def test_no_drift_case_is_on_the_presubmit_roster(self):
+        # What makes the drift ingress findings lease-silent: a case that reads
+        # the drift detector's output is a gitops-drift case, and none is seated.
+        # If one ever is, those findings red presubmit leases and leave the set.
+        seated = set(eval_rosters.presubmit_cases()) | set(eval_rosters.blocking_roster())
+        self.assertTrue(seated, "no presubmit cases found")
+        self.assertFalse([case for case in seated if "gitops-drift" in case], sorted(seated))
 
     def test_the_calendar_mode_role_is_not_on_the_presubmit_roster(self):
         # What makes its finding lease-silent: the presubmit runs the blocking
@@ -6320,6 +6336,7 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3")
         # IAM, Artifact Registry and the warm-cache readers all need the
@@ -6349,6 +6366,7 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-6")
         dependent = [c for c in results if c.name in
@@ -6366,7 +6384,7 @@ class ChecksSelectionTest(unittest.TestCase):
     def _mocks(self):
         return {
             name: mock.patch.object(checker, name, return_value=checker.CheckResult(name, True))
-            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces")
+            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress")
         }
 
     def test_parse_checks_orders_and_refuses_unknown_ids(self):
@@ -6411,8 +6429,10 @@ class ChecksSelectionTest(unittest.TestCase):
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)) as minter, \
              mocks["check_codebase_mapping"] as mapping, mocks["check_gke_and_state"] as gke, mocks["check_seeded_fleet_fixtures"] as fleet, \
              mocks["check_github_repo_and_app"] as app, mocks["check_gitops_default_branch"] as branch, mocks["check_gitops_declaration"] as note, mocks["check_gitops_workload_manifest"] as manifest, mocks["check_gitlab_workload_manifest"] as gitlab_manifest, mocks["check_ledger_read_credential"] as ledger, mocks["check_gemini_api_key"] as gemini, mocks["check_post_merge_sync"] as post_merge, \
-             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
+             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mocks["check_drift_audit_ingress"] as drift_ingress, \
+             mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS))
+            drift_ingress.assert_called_once_with("kube-agents-evals-3")
             self.assertEqual(warm.call_count, 0, "the warm-cache check is not in the scan's set")
             branch.assert_called_once_with("kube-agents-evals-3")
             forge.assert_called_once_with("kube-agents-evals-3", "us-central1")
@@ -6531,6 +6551,7 @@ class ReportDocumentTest(unittest.TestCase):
              mock.patch.object(checker, "check_gitops_default_branch", return_value=checker.CheckResult("d", True)), \
              mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
              mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS), deadline=time.monotonic() + 60)
         self.assertEqual(iam.call_count, 1)
@@ -7573,6 +7594,173 @@ class PostMergeSyncCheckTest(unittest.TestCase):
         self.assertNotIn(checker.CHECK_POST_MERGE_SYNC, checker.DEFAULT_CHECKS)
         self.assertIn(checker.CHECK_POST_MERGE_SYNC, checker.CHECK_IDS)
         self.assertIn(checker.CHECK_POST_MERGE_SYNC, checker.GITHUB_CHECKS)
+
+
+class DriftAuditIngressTest(unittest.TestCase):
+    """check_drift_audit_ingress: the topic and the runners' publish grant, the
+    subscription and the detector's grants, the sink and its writer's grant
+    (#2424, #2616 step 4)."""
+
+    PROJECT = "kube-agents-evals-9"
+    TOPIC = f"projects/{PROJECT}/topics/{checker.DRIFT_INGRESS_TOPIC}"
+    SUB = f"projects/{PROJECT}/subscriptions/{checker.DRIFT_INGRESS_SUBSCRIPTION}"
+    WRITER = "serviceAccount:service-123@gcp-sa-logging.iam.gserviceaccount.com"
+    GSA = f"serviceAccount:kubeagents-platform-gsa@{PROJECT}.iam.gserviceaccount.com"
+    DENIED = "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: User not authorized to perform this action."
+    DISABLED = (
+        "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: Cloud Pub/Sub API has not been used in project "
+        f"{PROJECT} before or it is disabled. reason: SERVICE_DISABLED"
+    )
+
+    def answers(self, topics=True, sub_topic=True, sink=True, destination=True, disabled=False, writer_granted=True,
+                publishers=None, detector_roles=None, refuse=(), errors=None):
+        """A fake run_cmd for the reads. `refuse` names reads (by argv text) that
+        are denied; `errors` maps argv text to a stderr to fail with."""
+        publishers = checker.DRIFT_INGRESS_TOPIC_PUBLISHERS if publishers is None else publishers
+        detector_roles = checker.DRIFT_INGRESS_DETECTOR_ROLES if detector_roles is None else detector_roles
+        def run(cmd, *args, **kwargs):
+            what = " ".join(cmd[1:4])
+            for denied in refuse:
+                if denied in " ".join(cmd):
+                    return 1, "", self.DENIED
+            for key, err in (errors or {}).items():
+                if key in " ".join(cmd):
+                    return 1, "", err
+            if what == "pubsub topics list":
+                return 0, json.dumps([{"name": self.TOPIC}] if topics else [{"name": f"projects/{self.PROJECT}/topics/other"}]), ""
+            if what == "pubsub subscriptions list":
+                return 0, json.dumps([{"name": self.SUB, "topic": self.TOPIC if sub_topic else "_deleted-topic_"}]), ""
+            if what == "logging sinks list":
+                if not sink:
+                    return 0, "[]", ""
+                entry = {"name": checker.DRIFT_INGRESS_SINK, "destination": f"pubsub.googleapis.com/{self.TOPIC}" if destination else "storage.googleapis.com/b", "writerIdentity": self.WRITER}
+                if disabled:
+                    entry["disabled"] = True
+                return 0, json.dumps([entry]), ""
+            if what == "pubsub topics get-iam-policy":
+                members = list(publishers) + ([self.WRITER] if writer_granted else [])
+                return 0, json.dumps({"bindings": [{"role": checker.DRIFT_INGRESS_PUBLISHER_ROLE, "members": members}]}), ""
+            if what == "pubsub subscriptions get-iam-policy":
+                return 0, json.dumps({"bindings": [{"role": role, "members": [self.GSA]} for role in detector_roles]}), ""
+            raise AssertionError(f"unexpected command {cmd}")
+        return run
+
+    def check(self, **kwargs):
+        with mock.patch.object(checker, "run_cmd", side_effect=self.answers(**kwargs)):
+            return checker.check_drift_audit_ingress(self.PROJECT)
+
+    def ids(self, result):
+        return sorted(f.id for f in result.findings)
+
+    def test_a_complete_ingress_passes(self):
+        result = self.check()
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual((result.findings, result.read, result.message), ([], True, "Topic, subscription, sink and their grants in place"))
+
+    def test_each_missing_or_wrong_piece_is_its_own_finding(self):
+        prow, nightly = checker.DRIFT_INGRESS_TOPIC_PUBLISHERS
+        cases = {
+            "topic": ([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING], dict(topics=False)),
+            "subscription topic": ([checker.FINDING_DRIFT_INGRESS_SUBSCRIPTION_TOPIC], dict(sub_topic=False)),
+            "sink": ([checker.FINDING_DRIFT_INGRESS_SINK_MISSING], dict(sink=False)),
+            "destination": ([checker.FINDING_DRIFT_INGRESS_SINK_DESTINATION], dict(destination=False)),
+            "disabled sink": ([checker.FINDING_DRIFT_INGRESS_SINK_DISABLED], dict(disabled=True)),
+            "writer grant": ([checker.FINDING_DRIFT_INGRESS_SINK_WRITER], dict(writer_granted=False)),
+            "runner grant": ([checker.FINDING_DRIFT_INGRESS_PUBLISHER_PREFIX + nightly], dict(publishers=(prow,))),
+            "detector grant": ([checker.FINDING_DRIFT_INGRESS_DETECTOR_PREFIX + "roles/pubsub.subscriber"], dict(detector_roles=("roles/pubsub.viewer",))),
+        }
+        for label, (expected, kwargs) in cases.items():
+            with self.subTest(label):
+                result = self.check(**kwargs)
+                self.assertFalse(result.passed)
+                self.assertEqual(self.ids(result), expected)
+                for finding in result.findings:
+                    self.assertIn("enable_drift_pubsub", finding.repair)
+                    self.assertIn(finding.id, checker.LEASE_SILENT_FINDINGS)
+                    self.assertIn(finding.id, checker.DRIFT_INGRESS_FINDINGS)
+
+    def test_the_partial_apply_2616_found_is_a_missing_sink(self):
+        """Topic, subscription and grants made, the apply died before the sink:
+        the state six pool projects were left in, which a subscription-only
+        check read as done."""
+        self.assertEqual(self.ids(self.check(sink=False)), [checker.FINDING_DRIFT_INGRESS_SINK_MISSING])
+
+    def test_pubsub_disabled_here_is_the_topic_and_subscription_absent(self):
+        """The drift module enables Pub/Sub; a project it never reached refuses
+        both lists with SERVICE_DISABLED, which is absence, not a refused read."""
+        result = self.check(sink=False, errors={"pubsub topics list": self.DISABLED, "pubsub subscriptions list": self.DISABLED.replace("topics", "subscriptions")})
+        self.assertEqual(
+            self.ids(result),
+            sorted([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING, checker.FINDING_DRIFT_INGRESS_SUBSCRIPTION_MISSING, checker.FINDING_DRIFT_INGRESS_SINK_MISSING]),
+        )
+        self.assertEqual(result.warnings, [])
+
+    def test_a_refused_read_leaves_its_piece_unverified_not_missing(self):
+        result = self.check(refuse=("logging",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any("Log Router sinks" in w for w in result.warnings))
+        self.assertIn("the sink", result.message.split("verified;")[1])
+
+    def test_an_unread_list_does_not_claim_the_writer_grant_verified(self):
+        for refused in ("pubsub topics list", "logging sinks list"):
+            with self.subTest(refused=refused):
+                result = self.check(refuse=(refused,))
+                self.assertTrue(result.passed)
+                self.assertIn("the topic's publish grants", result.message.split("verified;")[-1], result.message)
+
+    def test_a_refused_policy_read_is_unverified(self):
+        result = self.check(refuse=("get-iam-policy",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        unchecked = result.message.split("verified;")[-1]
+        self.assertIn("the topic's publish grants", unchecked)
+        self.assertIn("the detector's grants", unchecked)
+
+    def test_a_policy_read_that_fails_otherwise_is_unverified_not_missing(self):
+        """The resource was just listed, so a policy read that fails for another
+        reason, or answers nothing, is the grants unverified, never all missing."""
+        for label, errors in (
+            ("invalid argument", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) INVALID_ARGUMENT: bad request"}),
+            ("not found", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) NOT_FOUND: Resource not found"}),
+        ):
+            with self.subTest(label):
+                result = self.check(errors=errors)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+                self.assertIn("the detector's grants", result.message.split("verified;")[-1])
+        for out in ("", "null"):
+            with self.subTest(empty=out):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return (0, out, "") if "get-iam-policy" in cmd else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_drift_audit_ingress(self.PROJECT)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+
+    def test_every_read_refused_is_not_checked(self):
+        result = self.check(refuse=("pubsub", "logging"))
+        self.assertEqual((result.passed, result.read, result.message), (True, False, "Not checked"))
+
+    def test_the_scan_runs_it_and_its_reads_need_no_new_role(self):
+        self.assertIn(checker.CHECK_DRIFT_INGRESS, checker.POOL_STATE_CHECKS)
+        for surface in ("pubsub", "logging"):
+            self.assertEqual(checker.GCLOUD_SURFACE_READ_ROLES[surface], ("roles/iam.securityReviewer",))
+        self.assertIn("roles/iam.securityReviewer", checker.POOL_STATE_READER_ROLES)
+
+    def test_the_names_and_grants_are_the_composition_s(self):
+        root = Path(__file__).resolve().parents[1]
+        variables = (root / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        for var, value in (("drift_pubsub_topic", checker.DRIFT_INGRESS_TOPIC), ("drift_pubsub_subscription", checker.DRIFT_INGRESS_SUBSCRIPTION), ("drift_pubsub_sink", checker.DRIFT_INGRESS_SINK)):
+            block = variables.split(f'variable "{var}" {{', 1)[1].split("\n}", 1)[0]
+            self.assertIn(f'default     = "{value}"', block, var)
+        self.assertIn(f'EVAL_DRIFT_SUBSCRIPTION="{checker.DRIFT_INGRESS_SUBSCRIPTION}"', (root / "hack" / "ci-deploy.sh").read_text())
+        module = (root / "terraform" / "modules" / "drift-pubsub" / "main.tf").read_text()
+        for role in checker.DRIFT_INGRESS_DETECTOR_ROLES:
+            self.assertIn(f'"{role}"', module, role)
+        provision = (root / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertIn('drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]', provision)
 
 
 if __name__ == "__main__":

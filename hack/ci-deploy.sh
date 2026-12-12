@@ -3046,8 +3046,8 @@ fi
 # Deliberately not a check that records are arriving. A project without the
 # ingress reaches the marker and then fails its pulls, and failing the deploy
 # for that would red the whole matrix over a gap only a drift case cares
-# about. Section 3 of docs/ci-pool-projects.md says which projects those are;
-# it is not every older one, and the set is not re-checked between leases.
+# about. The verifier's drift_audit_ingress check, in the hourly pool-state
+# scan, names those projects (docs/ci-pool-projects.md, section 3).
 # The CR's phase and Ready condition on one log line; its full status in the
 # artifacts under platformagent-status-<label>.yaml (see DEPLOY_ARTIFACT_DIR).
 report_cr_status() {
