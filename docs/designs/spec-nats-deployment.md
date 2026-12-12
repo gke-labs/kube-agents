@@ -1771,8 +1771,10 @@ and the property is what conformance tests.
   Each dial the server refuses is a callout request too. So once a rebuild's dials have
   been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
   redialed as before (#8752). The worker adapter's raw connection reconnects on the same curve
-  (`lib.RawRedial`), except while a profile worker holds a task, when it keeps the 5-second cap
-  so the task's lease renewals resume within the lease. Test: force a reconnect storm across N clients; assert
+  (`lib.RawRedial`), except while a profile worker holds a task. Then the pod connection keeps the
+  5-second cap until the task is released, after its final renewal is out, so the renewals resume
+  within the lease; and the task's own connection keeps it while the task runs, so its events and
+  terminal do too. Test: force a reconnect storm across N clients; assert
   attempt timestamps spread rather than align.
 
 ## Conformance

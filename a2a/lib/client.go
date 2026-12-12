@@ -345,8 +345,9 @@ func (r *RawRedial) Options() []nats.Option {
 // the returned release is called; release is safe to call more than once.
 // A caller holds it while a reconnect delayed to the longer cap would cost
 // more than the attempts it saves: a profile worker holding a task, whose
-// lease lapses after a gap in renewals as long as the lease. A nil RawRedial
-// holds nothing.
+// lease lapses after a gap in renewals as long as the lease, on its pod
+// connection until the task is released and on the task's own connection
+// while the task runs. A nil RawRedial holds nothing.
 func (r *RawRedial) Hold() (release func()) {
 	if r == nil {
 		return func() {}
