@@ -5158,6 +5158,8 @@ class KubeAgentsHarness(AgentHarness):
                 try:
                     _tunnel(reset=False)
                     break
+                except _ForeignListener as exc:
+                    return _infra_failure(str(exc))
                 except RuntimeError as exc:
                     failures += 1
                     if failures >= _MAX_TRANSPORT_FAILURES:
@@ -5421,6 +5423,8 @@ class KubeAgentsHarness(AgentHarness):
                 try:
                     _tunnel(reset=False)
                     break
+                except _ForeignListener as exc:
+                    return _infra_failure(str(exc))
                 except RuntimeError as exc:
                     failures += 1
                     if failures >= _MAX_TRANSPORT_FAILURES:
@@ -6696,6 +6700,8 @@ class KubeAgentsHarness(AgentHarness):
             try:
                 _tunnel(reset=False)
                 break
+            except _ForeignListener as exc:
+                return _infra_failure(str(exc))
             except RuntimeError as exc:
                 transport_failures += 1
                 _log.warning(
