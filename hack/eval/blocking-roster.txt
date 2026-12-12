@@ -46,5 +46,5 @@
 # cite what the record says about it. A held-out seat has no name here: it
 # is withdrawn by moving its line from presubmit-cases.txt back to
 # nightly-cases.txt, no roster edit.
-# DO NOT MERGE: twin-only, the obtainability canary case alone.
-obtainability-canary-shadow-run-stores-only
+# DO NOT MERGE: twin-only, the compliance canary case alone.
+fleet-audit-canary-shadow-run-stores-only
