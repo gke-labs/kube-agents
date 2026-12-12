@@ -1935,6 +1935,9 @@ SHELL_KUBECTL_REFUSAL_HINT = (
     "and the operator's AGENT_SANDBOX_IMAGE."
 )
 RULE_CALLER_KUBECTL_FLAG = "caller.kubectl-flag"
+# A project task (#6667) names no cluster, so it is given no kubeconfig, and a
+# request for one is refused rather than ignored.
+RULE_PROJECT_TASK_KUBECONFIG = "project-task-kubeconfig"
 RULE_CALLER_VCS_VERB = "caller.vcs-verb-role"
 # A profile caller at the version-control routes without a task credential,
 # or at a write verb without the permit its credential must carry (#3993).
@@ -3361,6 +3364,13 @@ PROFILE_API_RELAY_ENTRY_REFUSED = (
     " and no other entry"
 )
 PROFILE_API_RELAY_NO_TASK = "a profile caller needs a task credential that names a cluster for a Cloud API read"
+# A project target (#6667) gets no Cloud API relay read: what the relay grants a
+# project task is the broker-surface design's to decide
+# (docs/designs/profile-reads-with-no-cluster.md row 16).
+PROFILE_API_RELAY_PROJECT_TASK = (
+    "a profile task whose target is a project and no cluster gets no Cloud API relay read; its gcloud reads "
+    "of its project go through /v1/exec"
+)
 PROFILE_API_RELAY_NO_PROJECT = (
     "the broker can't read the project of this Cloud API read, so a profile caller doesn't get it"
 )
@@ -3471,6 +3481,8 @@ def profile_api_relay_refusal(
     target = getattr(principal, "task_target", None)
     if target is None:
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_TASK
+    if not isinstance(target, ClusterTarget):
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_PROJECT_TASK
     if scope_exclude.PROJECT_NUMBER.fullmatch(target.project):
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_TASK_PROJECT_NUMBER
     for pair in PROFILE_API_RELAY_QUERY_SEPARATORS.split(query):
@@ -7222,9 +7234,10 @@ class Principal:
     pod: str = ""
     pod_uid: str = ""
     # A profile caller's verified task credential (task_credential.TaskClaims)
-    # and its target as a cluster triple; None without one.
+    # and its target: a cluster triple, or a project alone (#6667,
+    # task_confinement.ProjectTarget); None without one.
     task: Any = None
-    task_target: ClusterTarget | None = None
+    task_target: "ClusterTarget | task_confinement.ProjectTarget | None" = None
     # The verified requester and interactive claims, on the schedule tool's
     # route alone (ScheduleClaims); None on every other route, and without a
     # credential that carries a requester.
@@ -8513,7 +8526,9 @@ class ProfileTaskGate:
 
         Raises TaskCredentialRefused for a credential that is present and
         fails: one that doesn't verify, is bound to another pod, UID, profile
-        or tier, or names a target that isn't a GKE cluster. A report
+        or tier, or names a target that isn't a GKE cluster or a project a
+        GKE context could name. A project target (#6667) is admitted with a
+        ``task_confinement.ProjectTarget``. A report
         credential (no target, ``report_only``) is admitted with no
         ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
         repository-read credential (no target, ``repo_read_only``, #8290) is
@@ -8578,9 +8593,28 @@ class ProfileTaskGate:
             raise TaskCredentialRefused(
                 f"the task credential's target has an attribute this broker does not read (jti {claims.jti})"
             )
+        if claims.target.is_project and claims.target.namespace is not None:
+            # A namespace is held only on a cluster target, so a project
+            # target with one is refused rather than admitted as a project.
+            raise TaskCredentialRefused(
+                f"the task credential's target names no cluster and has a namespace (jti {claims.jti})"
+            )
+        if claims.target.is_project:
+            # A project target (#6667): confined to its project, with no
+            # cluster (task_confinement.ProjectTarget).
+            project = task_confinement.project_target_from_claims(claims.target.project)
+            if project is None:
+                raise TaskCredentialRefused(
+                    f"the task credential's target project is not a GCP project id (jti {claims.jti})"
+                )
+            return _schedule_claims(
+                replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=project),
+                claims,
+                carry_schedule_claims,
+            )
         if not claims.target.is_cluster:
-            # A target that names a project alone (#6667) is confined by no
-            # rule here yet: refused, never read as a cluster.
+            # The verifier admits no third shape; refused here too, never read
+            # as a cluster.
             raise TaskCredentialRefused(f"the task credential's target names no cluster (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
@@ -21653,7 +21687,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if principal.task_target is not None:
                 try:
                     target = principal.task_target
-                    self.exclusions.check(target.project, target.location, target.cluster)
+                    if isinstance(target, task_confinement.ProjectTarget) and wants_kubeconfig:
+                        # Row 5: a project task names no cluster, so it is
+                        # given no kubeconfig, and asking for one is refused
+                        # rather than ignored.
+                        LOGGER.warning(
+                            "command outside the task's target request_id=%s principal=%s rule=%s",
+                            request_id, principal_label, RULE_PROJECT_TASK_KUBECONFIG,
+                            extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_PROJECT_TASK_KUBECONFIG),
+                        )
+                        count(TOOL_STATUS_BLOCKED)
+                        self._json(HTTPStatus.FORBIDDEN, {
+                            "status": "blocked",
+                            "code": "SECURITY_POLICY_BLOCKED",
+                            "rule": RULE_PROJECT_TASK_KUBECONFIG,
+                            "message": (
+                                f"this profile task's target is project {target.project} and no cluster, "
+                                "so it gets no kubeconfig."
+                            ),
+                        })
+                        return
+                    if isinstance(target, task_confinement.ProjectTarget):
+                        # Row 8 of profile-reads-with-no-cluster.md: an excluded
+                        # project, a number entry, or a hold on every cluster
+                        # refuses a project task; a hold on some doesn't.
+                        self.exclusions.check_project(
+                            target.project, os.getenv(scope_policy.MANAGEMENT_PROJECT_ENV, "").strip(),
+                        )
+                    else:
+                        self.exclusions.check(target.project, target.location, target.cluster)
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, count)
                     return

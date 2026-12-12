@@ -8204,6 +8204,158 @@ def _temporary_state_dir():
 
 
 
+class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
+    """A3: a profile task whose target is a project reads that project and no cluster.
+
+    The project target (#6667, docs/designs/profile-reads-with-no-cluster.md
+    rows 5 to 8) names a project and no location or cluster. The broker holds
+    each gcloud call to the project in every form it checks, pins no location,
+    refuses a call that would leave a location or cluster to a stored default,
+    runs no credentialed kubectl and mints no cluster credential, and refuses
+    the two member lookups. An excluded project runs no task, and neither does
+    any project while every cluster is held.
+    """
+
+    PROJECT = h.task_confinement.ProjectTarget("proj-a")
+    MANAGEMENT = "mgmt-proj"
+
+    def refused(self, argv: list[str], kubeconfig_context: str | None = None) -> str:
+        with self.assertRaises(h.task_confinement.ConfinementRefusal) as caught:
+            h.task_confinement.confine(argv, kubeconfig_context, self.PROJECT)
+        return str(caught.exception)
+
+    def test_A3_a_project_task_call_naming_another_project_is_refused(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--project=proj-b"],
+            ["gcloud", "compute", "instances", "list", "--billing-project=proj-b"],
+            ["gcloud", "projects", "get-iam-policy", "proj-b"],
+            ["gcloud", "asset", "search-all-resources", "--scope=projects/proj-b"],
+            ["gcloud", "artifacts", "docker", "images", "describe", "us-docker.pkg.dev/proj-b/r/i"],
+            ["gcloud", "container", "clusters", "describe", "projects/proj-b/locations/us-east1/clusters/c",
+             "--location=us-east1"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        confined = h.task_confinement.confine(["gcloud", "compute", "instances", "list"], None, self.PROJECT)
+        self.assertEqual(["gcloud", "compute", "instances", "list", "--project=proj-a"], confined.argv)
+
+    def test_A3_a_project_task_gets_no_kubectl_and_no_cluster_credential(self) -> None:
+        for argv, context in (
+            (["kubectl", "get", "secrets"], None),
+            (["kubectl", "get", "secrets", "--context=gke_proj-a_us-east1_c"], None),
+            (["gcloud", "container", "clusters", "get-credentials", "c", "--location=us-east1"], None),
+            (["gcloud", "compute", "instances", "list"], "gke_proj-a_us-east1_c"),
+        ):
+            with self.subTest(argv=argv, context=context):
+                self.refused(argv, context)
+
+    def test_A3_a_project_task_names_a_location_where_the_call_needs_one(self) -> None:
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "c"],
+            ["gcloud", "container", "node-pools", "list", "--location=us-east1"],
+            ["gcloud", "container", "get-server-config"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        # A listing with no location flag runs as written: every location.
+        confined = h.task_confinement.confine(["gcloud", "container", "clusters", "list"], None, self.PROJECT)
+        self.assertEqual(["gcloud", "container", "clusters", "list", "--project=proj-a"], confined.argv)
+
+    def test_A3_a_project_task_names_no_empty_location_or_cluster(self) -> None:
+        # gcloud reads an empty --location or --cluster as absent and falls
+        # back to a stored default.
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "c", "--location="],
+            ["gcloud", "container", "node-pools", "list", "--cluster=", "--location=us-east1"],
+            ["gcloud", "container", "clusters", "list", "--zone="],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_makes_no_member_lookup(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "shared-vpc", "list-associated-resources", "proj-a"],
+            ["gcloud", "beta", "monitoring", "metrics-scopes", "describe", "proj-a"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_reads_no_projectless_surface_and_no_scope_above_a_project(self) -> None:
+        for argv in (
+            ["gcloud", "storage", "ls"],
+            ["gcloud", "projects", "list"],
+            ["gcloud", "compute", "instances", "list", "--organization=1"],
+            ["gcloud", "config", "list"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_gets_no_cloud_api_relay_read(self) -> None:
+        principal = h.credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-profiles:agentprofile-auditor-read",
+            role=h.credential_proxy.CALLER_ROLE_PROFILE, task=object(), task_target=self.PROJECT,
+        )
+        rule = sorted(h.credential_proxy.PROFILE_API_RELAY_RULES)[0]
+        refusal = h.credential_proxy.profile_api_relay_refusal(
+            principal, rule, "/v1/projects/proj-a/x", "", "projects/proj-a",
+            h.scope_exclude.Exclusions(path=lambda: "", holds=h.scope_exclude.Holds(path=lambda: "")),
+        )
+        self.assertEqual(h.credential_proxy.PROFILE_API_RELAY_PROJECT_TASK, refusal[1] if refusal else None)
+
+    def _exclusions(self, directory: str, projects: list[str], hold: dict) -> object:
+        scope_file = Path(directory) / "scope.json"
+        hold_file = Path(directory) / "hold.json"
+        scope_file.write_text(json.dumps({"exclude": {"projects": projects, "clusters": []}}), encoding="utf-8")
+        hold_file.write_text(json.dumps(hold), encoding="utf-8")
+        return h.scope_exclude.Exclusions(
+            path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: str(hold_file)),
+        )
+
+    def test_A3_an_excluded_project_runs_no_project_task(self) -> None:
+        excluded = h.scope_exclude.ExcludedCluster
+        for entries, project, refused in (
+            (["proj-a"], "proj-a", True),
+            (["proj-*"], "proj-a", True),
+            (["proj-*"], self.MANAGEMENT, False),
+            ([self.MANAGEMENT], self.MANAGEMENT, False),
+            (["123456789012"], "proj-a", True),
+            (["123456789012"], self.MANAGEMENT, False),
+            (["other-*"], "proj-a", False),
+        ):
+            with self.subTest(entries=entries, project=project), tempfile.TemporaryDirectory() as directory:
+                exclusions = self._exclusions(directory, entries, {})
+                if refused:
+                    with self.assertRaises(excluded):
+                        exclusions.check_project(project, self.MANAGEMENT)
+                else:
+                    exclusions.check_project(project, self.MANAGEMENT)
+
+    def test_A3_a_project_task_lists_and_reads_no_excluded_cluster(self) -> None:
+        excluded = {"projectId": "proj-a", "location": "us-east1", "clusterName": "scratch"}
+        self.assertIn(h.credential_proxy.CALLER_ROLE_PROFILE, h.credential_proxy.LISTING_FILTERED_ROLES)
+        with tempfile.TemporaryDirectory() as directory:
+            scope_file = Path(directory) / "scope.json"
+            scope_file.write_text(json.dumps({"exclude": {"projects": [], "clusters": [excluded]}}), encoding="utf-8")
+            exclusions = h.scope_exclude.Exclusions(path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: ""))
+            listing = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "container", "clusters", "list"], exclusions)
+            self.assertTrue(any(arg.startswith("--filter=") and "scratch" in arg for arg in listing), listing)
+            # The broker checks a read that names a cluster on the argv that
+            # will run, the confined one, which carries the task's --project.
+            describe = h.task_confinement.confine(
+                ["gcloud", "container", "clusters", "describe", "scratch", "--location=us-east1"], None, self.PROJECT,
+            ).argv
+            with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                h.cluster_metadata_scope.check_cluster_reads(describe, exclusions)
+
+    def test_A3_a_hold_on_every_cluster_stops_a_project_task_and_one_on_a_cluster_does_not(self) -> None:
+        one = {"clusters": [{"projectId": "proj-a", "location": "us-east1", "clusterName": "c"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            self._exclusions(directory, [], one).check_project("proj-a", self.MANAGEMENT)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(h.scope_exclude.HeldCluster):
+                self._exclusions(directory, [], {"all": True}).check_project("proj-a", self.MANAGEMENT)
+
+
 class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
     """The web console server's bus principal (#9208) asks and nothing else.
 

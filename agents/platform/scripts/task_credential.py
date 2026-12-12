@@ -126,6 +126,9 @@ NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", 
 # this tier.
 REPORT_TIER = "unattended"
 TARGET_CLAIMS = frozenset({"project", "location", "cluster"})
+# The keys a target must carry: a project target is {project} alone (#6667).
+# The release before required every key of TARGET_CLAIMS.
+TARGET_REQUIRED = ("project",)
 TRIGGER_CLAIMS = frozenset({"name", "origin", "stream", "script"})
 TRIGGER_REQUIRED = frozenset({"name", "origin"})
 # taskcred.TriggerOriginBuiltin: the one origin a trigger may name today (#4685).
@@ -680,7 +683,7 @@ def verify(
             raise TaskCredentialError("task credential target is not an object")
         # Two key sets (#6667): {project, location, cluster} or {project}.
         # taskcred's checkTargetKeys; the values are checked below.
-        _exact_keys(target_claim, TARGET_CLAIMS, ("project",), "nats.target")
+        _exact_keys(target_claim, TARGET_CLAIMS, TARGET_REQUIRED, "nats.target")
         if ("location" in target_claim) != ("cluster" in target_claim):
             raise TaskCredentialError(
                 "task credential target carries one of location and cluster; a target names both or neither"

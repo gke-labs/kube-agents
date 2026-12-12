@@ -30,6 +30,7 @@ from unittest import mock
 
 import command_policy
 import credential_proxy
+import instance_metadata
 import task_confinement
 import task_credential
 import vcs_broker
@@ -329,6 +330,122 @@ class GcloudConfinementTest(unittest.TestCase):
 
     def test_an_unknown_flag_is_refused(self):
         self.refused(["gcloud", "container", "clusters", "list", "--some-new-flag", "x"])
+
+
+PROJECT = task_confinement.ProjectTarget("proj-a")
+
+
+class ProjectTargetConfinementTest(unittest.TestCase):
+    """A project target (#6667, docs/designs/profile-reads-with-no-cluster.md rows 5 and 6)."""
+
+    def refused(self, argv, kubeconfig_context=None):
+        with self.assertRaises(ConfinementRefusal) as caught:
+            confine(argv, kubeconfig_context, PROJECT)
+        return str(caught.exception)
+
+    def test_each_call_carries_the_target_project_and_no_location_or_cluster(self):
+        for argv, want in (
+            (["gcloud", "compute", "instances", "list"],
+             ["gcloud", "compute", "instances", "list", "--project=proj-a"]),
+            (["gcloud", "container", "clusters", "list"],
+             ["gcloud", "container", "clusters", "list", "--project=proj-a"]),
+            (["gcloud", "container", "operations", "list"],
+             ["gcloud", "container", "operations", "list", "--project=proj-a"]),
+            (["gcloud", "compute", "reservations", "list", "--zone=asia-east1-b"],
+             ["gcloud", "compute", "reservations", "list", "--project=proj-a", "--zone=asia-east1-b"]),
+            (["gcloud", "container", "get-server-config", "--region=us-east1"],
+             ["gcloud", "container", "get-server-config", "--project=proj-a", "--region=us-east1"]),
+            (["gcloud", "container", "node-pools", "list", "--cluster=cluster-b", "--location=europe-west1"],
+             ["gcloud", "container", "node-pools", "list", "--project=proj-a", "--cluster=cluster-b", "--location=europe-west1"]),
+            (["gcloud", "projects", "get-iam-policy", "proj-a"],
+             ["gcloud", "projects", "get-iam-policy", "--project=proj-a", "proj-a"]),
+        ):
+            with self.subTest(argv=argv):
+                confined = confine(argv, None, PROJECT)
+                self.assertEqual(want, confined.argv)
+                self.assertIsNone(confined.kubeconfig_context)
+                self.assertFalse(confined.get_credentials)
+                self.assertEqual(PROJECT, confined.target)
+
+    def test_a_call_naming_another_project_is_refused_in_each_form(self):
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--project=proj-b"],
+            ["gcloud", "compute", "instances", "list", "--billing-project=proj-b"],
+            ["gcloud", "projects", "get-iam-policy", "proj-b"],
+            ["gcloud", "asset", "search-all-resources", "--scope=projects/proj-b"],
+            ["gcloud", "artifacts", "docker", "images", "describe", "us-docker.pkg.dev/proj-b/repo/image"],
+            ["gcloud", "container", "clusters", "describe", "projects/proj-b/locations/us-central1/clusters/c",
+             "--location=us-central1"],
+            ["gcloud", "logging", "read", "logName=projects/proj-b/logs/x"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertRegex(self.refused(argv), "proj-a")
+
+    def test_kubectl_and_cluster_credentials_are_refused(self):
+        for argv, context in (
+            (["kubectl", "get", "pods"], None),
+            (["kubectl", "get", "pods", f"--context={CONTEXT}"], None),
+            (["kubectl", "version", "--client"], CONTEXT),
+            (["gcloud", "container", "clusters", "get-credentials", "cluster-a", "--location=us-central1"], None),
+            (["gcloud", "compute", "instances", "list"], CONTEXT),
+        ):
+            with self.subTest(argv=argv, context=context):
+                self.refused(argv, context)
+        self.assertTrue(confine(["kubectl", "version", "--client"], None, PROJECT).isolated)
+
+    def test_a_call_that_leaves_a_location_or_cluster_to_a_default_is_refused(self):
+        for argv, message in (
+            (["gcloud", "container", "clusters", "describe", "cluster-b"], "--location"),
+            (["gcloud", "container", "node-pools", "list", "--cluster=cluster-b"], "--location"),
+            (["gcloud", "container", "node-pools", "describe", "pool", "--location=us-east1"], "--cluster"),
+            (["gcloud", "container", "get-server-config"], "--location"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn(message, self.refused(argv))
+
+    def test_a_describe_names_exactly_one_cluster(self):
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "--location=us-east1"],
+            ["gcloud", "container", "clusters", "describe", "cluster-b", "cluster-c", "--location=us-east1"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("names one cluster", self.refused(argv))
+
+    def test_an_empty_location_or_cluster_value_is_refused(self):
+        # gcloud reads an empty --location (or --cluster) as absent and falls
+        # back to a stored default, which row 5 rules out.
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "cluster-b", "--location="],
+            ["gcloud", "container", "clusters", "describe", "cluster-b", "--location", ""],
+            ["gcloud", "container", "get-server-config", "--region="],
+            ["gcloud", "container", "node-pools", "list", "--cluster=cluster-b", "--zone="],
+            ["gcloud", "container", "node-pools", "list", "--cluster=", "--location=us-central1"],
+            ["gcloud", "container", "clusters", "list", "--location="],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("empty value", self.refused(argv))
+
+    def test_the_member_lookups_are_refused(self):
+        for argv in (
+            ["gcloud", "compute", "shared-vpc", "list-associated-resources", "proj-a"],
+            ["gcloud", "beta", "monitoring", "metrics-scopes", "describe", "proj-a"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("project task doesn't read", self.refused(argv))
+        # A cluster target keeps them for its own project.
+        confine(["gcloud", "compute", "shared-vpc", "list-associated-resources", "proj-a"], None, TARGET)
+
+    def test_a_projectless_read_and_a_scope_above_a_project_stay_refused(self):
+        for argv in (
+            ["gcloud", "storage", "ls"],
+            ["gcloud", "projects", "list"],
+            ["gcloud", "compute", "instances", "list", "--organization=123"],
+            ["gcloud", "compute", "instances", "list", "--folder=123"],
+            ["gcloud", "config", "list"],
+            ["gcloud", "auth", "list"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
 
 
 class ConfinedCommandTableTest(unittest.TestCase):
@@ -758,6 +875,65 @@ class ProfileRouteTest(unittest.TestCase):
                 status, body = self.post({"argv": argv})
                 self.assert_refused(status, body, scope_exclude.RULE_EXCLUDED_CLUSTER)
 
+    def test_a_project_task_is_held_to_the_exclusions_and_holds(self):
+        # Row 8 of profile-reads-with-no-cluster.md, end to end: an excluded
+        # project refuses every command; a hold on every cluster refuses and a
+        # hold on one doesn't; the listing filter stays on clusters list; a
+        # read naming an excluded cluster is refused.
+        import scope_exclude
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        scope_file = Path(directory.name) / "scope.json"
+        hold_file = Path(directory.name) / "hold.json"
+        excluded = {"projectId": "proj-a", "location": "us-east1", "clusterName": "scratch"}
+
+        def write(path, document):
+            text = json.dumps(document)
+            path.write_text(text, encoding="utf-8")
+            stamp = path.stat().st_mtime_ns + 1_000_000 * (1 + len(text))
+            os.utime(path, ns=(stamp, stamp))
+
+        write(scope_file, {"exclude": {"projects": [], "clusters": [excluded]}})
+        write(hold_file, {})
+        self.addCleanup(self._restore, "exclusions", "exclusions" in CredentialProxyHandler.__dict__,
+                        CredentialProxyHandler.__dict__.get("exclusions"))
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: str(scope_file), holds=scope_exclude.Holds(path=lambda: str(hold_file)),
+        )
+        project = CASES["a project target"]["token"]
+        listing = ["gcloud", "container", "clusters", "list"]
+
+        status, body = self.post({"argv": listing}, token=project)
+        self.assertEqual(200, status, body)
+        self.assertTrue(any(arg.startswith("--filter=") and "scratch" in arg for arg in self.executor.calls[-1][0]),
+                        self.executor.calls[-1][0])
+        self.executor.calls.clear()
+        status, body = self.post(
+            {"argv": ["gcloud", "container", "clusters", "describe", "scratch", "--location=us-east1"]}, token=project,
+        )
+        self.assert_refused(status, body, scope_exclude.RULE_EXCLUDED_CLUSTER)
+
+        write(hold_file, {"clusters": [excluded]})
+        status, body = self.post({"argv": listing}, token=project)
+        self.assertEqual(200, status, body)
+        self.executor.calls.clear()
+        write(hold_file, {"all": True})
+        status, body = self.post({"argv": listing}, token=project)
+        self.assert_refused(status, body, scope_exclude.RULE_HELD_CLUSTER)
+        write(hold_file, {})
+
+        with mock.patch.dict(os.environ, {credential_proxy.scope_policy.MANAGEMENT_PROJECT_ENV: "mgmt-proj"}):
+            for entries in (["proj-a"], ["proj-*"], ["123456789012"]):
+                with self.subTest(exclude_projects=entries):
+                    write(scope_file, {"exclude": {"projects": entries, "clusters": []}})
+                    status, body = self.post({"argv": ["gcloud", "compute", "instances", "list"]}, token=project)
+                    self.assert_refused(status, body, scope_exclude.RULE_EXCLUDED_CLUSTER)
+            write(scope_file, {"exclude": {"projects": ["other-*"], "clusters": []}})
+            status, body = self.post({"argv": ["gcloud", "compute", "instances", "list"]}, token=project)
+            self.assertEqual(200, status, body)
+
     def test_a_kubeconfig_context_outside_the_target_is_refused(self):
         status, body = self.post({"argv": ["kubectl", "get", "pods"], "kubeconfigContext": OTHER_CONTEXT})
         self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
@@ -897,27 +1073,47 @@ class ProfileRouteTest(unittest.TestCase):
         self.set_gate(lifetime="forever")
         self.assertIn("A2A_TASK_CREDENTIAL_MAX_LIFETIME", self.refused_credential())
 
-    def test_a_project_target_is_refused_whole_until_the_broker_confines_one(self):
-        # #6667: the verifier reads a project target, and nothing mints one
-        # yet. Until the broker has a project confinement, the gate refuses the
-        # credential itself, for a cluster's kubectl, a gcloud read of its own
-        # project and a local command alike; nothing reaches the executor, and
-        # no route of the broker admits it.
-        project = CASES["a project target"]
-        for argv in (
-            ["kubectl", "get", "pods"],
-            ["gcloud", "container", "clusters", "list"],
-            ["gcloud", "compute", "instances", "list", "--project=proj-a"],
-            ["kubectl", "version", "--client"],
+    def test_a_project_task_reads_its_project_and_no_cluster(self):
+        # #6667, docs/designs/profile-reads-with-no-cluster.md row 5, end to
+        # end: a project target's gcloud reads run with its --project and no
+        # location or cluster put in; kubectl reaches no cluster; a local
+        # command runs isolated.
+        project = CASES["a project target"]["token"]
+        for argv, want in (
+            (["gcloud", "compute", "instances", "list"],
+             ["gcloud", "compute", "instances", "list", "--project=proj-a", instance_metadata.FORCED_FORMAT]),
+            (["gcloud", "container", "clusters", "list"],
+             ["gcloud", "container", "clusters", "list", "--project=proj-a"]),
+            (["gcloud", "container", "clusters", "describe", "cluster-b", "--location=europe-west1"],
+             ["gcloud", "container", "clusters", "describe", "--project=proj-a", "--location=europe-west1", "cluster-b"]),
         ):
             with self.subTest(argv=argv):
-                status, body = self.post({"argv": argv}, token=project["token"])
-                self.assert_refused(status, body, credential_proxy.RULE_TASK_CREDENTIAL)
-                self.assertIn("target names no cluster", body["message"])
-        for path in broker_route_paths():
-            with self.subTest(path=path):
-                status, body = self.post({"argv": ["kubectl", "get", "pods"]}, token=project["token"], path=path)
-                self.assertEqual(403, status, body)
+                self.executor.calls.clear()
+                status, body = self.post({"argv": argv}, token=project)
+                self.assertEqual(200, status, body)
+                (ran, kwargs), = self.executor.calls
+                self.assertEqual(want, ran)
+                self.assertIsNone(kwargs["kubeconfig_context"])
+                self.assertEqual(task_confinement.ProjectTarget("proj-a"), kwargs["confined"].target)
+        self.executor.calls.clear()
+        status, body = self.post({"argv": ["kubectl", "version", "--client"]}, token=project)
+        self.assertEqual(200, status, body)
+        self.assertTrue(self.executor.calls[0][1]["confined"].isolated)
+        self.executor.calls.clear()
+        for payload in (
+            {"argv": ["kubectl", "get", "pods"]},
+            {"argv": ["gcloud", "container", "clusters", "get-credentials", "cluster-a", "--location=us-central1"]},
+            {"argv": ["gcloud", "compute", "instances", "list"], "kubeconfigContext": CONTEXT},
+            {"argv": ["gcloud", "compute", "instances", "list", "--project=proj-b"]},
+        ):
+            with self.subTest(payload=payload):
+                status, body = self.post(payload, token=project)
+                self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
+        # Asking for a kubeconfig is refused, not ignored: a project task
+        # names no cluster to build one for.
+        status, body = self.post({"argv": ["gcloud", "compute", "instances", "list"], "wantsKubeconfig": True}, token=project)
+        self.assertEqual(403, status, body)
+        self.assertEqual(credential_proxy.RULE_PROJECT_TASK_KUBECONFIG, body["rule"])
         self.assertEqual([], self.executor.calls)
 
     def test_a_namespace_target_is_refused_whole(self):
@@ -2056,6 +2252,17 @@ class ProfileVcsRouteTest(unittest.TestCase):
             with self.subTest(verb=verb):
                 self.reset()
                 status, body = self.vcs_post(verb, VALID["token"])
+                self.assert_ran(verb, status, body)
+
+    def test_a_project_task_runs_every_read_verb_as_a_cluster_task_does(self):
+        # Row 7 of profile-reads-with-no-cluster.md: no route but /v1/exec reads
+        # the target, so a project task reaches the read verbs a cluster task
+        # does, with no permit.
+        project = CASES["a project target"]["token"]
+        for verb in sorted(PROFILE_VCS_READS):
+            with self.subTest(verb=verb):
+                self.reset()
+                status, body = self.vcs_post(verb, project)
                 self.assert_ran(verb, status, body)
 
     def test_a_forge_read_answer_is_redacted_and_a_clone_is_not(self):
@@ -3259,6 +3466,21 @@ class ReportCredentialTest(unittest.TestCase):
                 status, body = self.request(method, path)
                 self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
 
+    def test_the_mcp_relay_gives_a_project_task_the_profile_reads(self):
+        # Row 7: a project task reaches the Developer Knowledge reads as a
+        # cluster task does, and no other server (no gke tool, row 16).
+        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", "read")}
+        self.set_gate()
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, CASES["a project target"]["token"])
+        self.assertEqual(task_confinement.ProjectTarget("proj-a"), principal.task_target)
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "search_documents", "arguments": {"query": "x"}}}
+        decision, offered = credential_proxy.mcp_relay_decision(principal, "developer_knowledge", call)
+        self.assertTrue(decision.allowed, decision)
+        decision, offered = credential_proxy.mcp_relay_decision(principal, "gke", call)
+        self.assertFalse(decision.allowed)
+        self.assertEqual(frozenset(), offered)
+
     def test_the_mcp_relay_treats_a_report_credential_as_no_task(self):
         # Unreachable past the route gate; held here so the relay's own check
         # never reads "has a task" as "is confined".
@@ -3919,7 +4141,6 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
         )
         gate = CredentialProxyHandler.profile_gate
         for name, target in (
-            ("a project alone", task_credential.TaskTarget("proj", "", "")),
             ("no cluster", task_credential.TaskTarget("proj", "us-central1", "")),
             ("no location", task_credential.TaskTarget("proj", "", "alpha")),
         ):
@@ -3933,6 +4154,47 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                     gate.admit(self.principal, CLAIMS_ONLY["token"])
                 stub.bind.assert_called()
         self.assertTrue(task_credential.TaskTarget("proj", "us-central1", "alpha").is_cluster)
+
+    def test_the_gate_admits_a_project_target_as_a_project_and_never_a_cluster(self):
+        # #6667: a project target is admitted as task_confinement.ProjectTarget,
+        # a type of its own, so no check written for a cluster reads it as one.
+        # A project id that no GKE context could carry is refused.
+        good = task_credential.verify(
+            CLAIMS_ONLY["token"], tuple(DOC["trusted"]), CLAIMS_ONLY["now"], DOC["max_lifetime_seconds"], DOC["skew_seconds"],
+        )
+        gate = CredentialProxyHandler.profile_gate
+        for project, want in (("proj", task_confinement.ProjectTarget("proj")), ("Proj_A", None)):
+            claims = dataclasses.replace(good, target=task_credential.TaskTarget(project, "", ""))
+            stub = mock.Mock(wraps=task_credential, TaskCredentialError=task_credential.TaskCredentialError)
+            stub.verify.return_value = claims
+            with self.subTest(project=project), mock.patch.object(gate, "_verifier", stub):
+                if want is None:
+                    with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "not a GCP project id"):
+                        gate.admit(self.principal, CLAIMS_ONLY["token"])
+                    continue
+                admitted = gate.admit(self.principal, CLAIMS_ONLY["token"])
+                self.assertEqual(want, admitted.task_target)
+                self.assertNotIsInstance(admitted.task_target, ClusterTarget)
+                self.assertIs(claims, admitted.task)
+                self.assertIsNone(admitted.schedule_claims)
+                stub.bind.assert_called()
+                # On the schedule tool's route a project target carries its
+                # requester's claims, as a cluster target does (#8970).
+                self.assertIsNotNone(claims.requester)
+                carried = gate.admit(self.principal, CLAIMS_ONLY["token"], carry_schedule_claims=True)
+                self.assertEqual(want, carried.task_target)
+                self.assertEqual(
+                    credential_proxy.ScheduleClaims(claims.requester, bool(claims.interactive)), carried.schedule_claims
+                )
+        # A namespace is held only on a cluster target: a project target with
+        # one, empty included, is refused rather than admitted as a project.
+        for namespace in ("ns", ""):
+            claims = dataclasses.replace(good, target=task_credential.TaskTarget("proj", "", "", namespace))
+            stub = mock.Mock(wraps=task_credential, TaskCredentialError=task_credential.TaskCredentialError)
+            stub.verify.return_value = claims
+            with self.subTest(namespace=namespace), mock.patch.object(gate, "_verifier", stub):
+                with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "names no cluster and has a namespace"):
+                    gate.admit(self.principal, CLAIMS_ONLY["token"])
 
     def test_a_stripped_request_never_passes_a_claim_gated_check(self):
         # The planner's three-layer test, layer 3 (layers 1 and 2 are Go's
