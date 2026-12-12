@@ -26,7 +26,8 @@ the `PlatformAgent` (the same registry path and tag): `platform-agent`, `credent
 `A2A_BRIDGE_IMAGE` or `CREDENTIAL_PROXY_IMAGE` set keeps that image for the sidecar. The fourth,
 `agent-sandbox`, the operator takes from its own release, so the script pins it with
 `spec.harness.experimental.shellSandbox.image`, because the agent runs skill scripts in the sandbox
-from that image's copy of the skills. The pin outlives operator and agent upgrades, and the operator reports
+from that image's copy of the skills, and it waits until `<agent>-shell-0` runs that image, so an eval
+run started after it finishes runs the branch's scripts. The pin outlives operator and agent upgrades, and the operator reports
 `ShellSandboxPinned` while it differs from the operator's own image, so returning the install to a
 release starts with `make dev-rebuild-agent ARGS="platform --clear-sandbox-pin"`, which removes every pin of the shape it writes (an `agent-sandbox` image at a `dev-` tag,
 in any registry) from every `PlatformAgent`, warns about and leaves any other pin, waits for the

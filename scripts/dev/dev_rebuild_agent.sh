@@ -27,9 +27,11 @@ readonly BRIDGE_BUILD_CONFIG="scripts/dev/cloudbuild-hermes-bridge.yaml"
 readonly SANDBOX_IMAGE_NAME="agent-sandbox"
 readonly SANDBOX_DOCKERFILE="deploy/sandbox/Dockerfile"
 readonly SANDBOX_BUILD_CONFIG="deploy/sandbox/cloudbuild.yaml"
+# The rebuild waits for the sandbox to roll onto the pinned image, and
 # --clear-sandbox-pin removes that pin and waits for the sandbox to roll back to
-# the operator's image. The sandbox is the StatefulSet <agent>-shell, its pod
-# <agent>-shell-0 and its container `shell` (shellSandboxName and
+# the operator's image; both read back the image its pod runs. The sandbox is
+# the StatefulSet <agent>-shell, its pod <agent>-shell-0 and its container
+# `shell` (shellSandboxName and
 # shellSandboxContainerName in k8s-operator/internal/controller/shell_sandbox_manifests.go).
 readonly SANDBOX_STATEFULSET_SUFFIX="-shell"
 readonly SANDBOX_POD_ORDINAL_SUFFIX="-0"
@@ -39,8 +41,8 @@ readonly SANDBOX_PIN_JSON_PATH="/spec/harness/experimental/shellSandbox/image"
 # registry, at a dev tag. The clear mode removes only pins of this shape, so a
 # pin of another shape that the rebuild did not overwrite stays.
 readonly DEV_TAG_PREFIX="dev-"
-# How long the operator gets to move the StatefulSet off the pinned image, and
-# the rollout after it.
+# How long the operator gets to move the StatefulSet's template to or off the
+# pinned image, and the rollout after it.
 readonly SANDBOX_TEMPLATE_WAIT_ATTEMPTS=60
 readonly SANDBOX_TEMPLATE_WAIT_INTERVAL_S=5
 readonly SANDBOX_ROLLOUT_TIMEOUT="300s"
@@ -289,6 +291,11 @@ execute_redeploy() {
         kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type='merge' -p '{"spec":{"deployment":{"image":"'"${IMAGE_BASE}"'","tag":"'"${DEV_TAG}"'"},"harness":{"experimental":{"shellSandbox":{"image":"'"${SANDBOX_IMAGE_URI}"'"}}}}}' || return 1
         cr_found=1
         SANDBOX_PINNED=1
+        # A run started before the sandbox rolls would use the old sandbox's
+        # skill scripts, so the redeploy ends only once it runs the dev image.
+        print_info "Waiting for the shell sandbox of '${name}' to run '${SANDBOX_IMAGE_URI}'..."
+        wait_for_sandbox_roll "${ns}" "${name}" "${SANDBOX_IMAGE_URI}" "" || return 1
+        print_success "Shell sandbox of '${name}' in '${ns}' runs '${SANDBOX_ROLLED_IMAGE}'."
       done
     fi
   fi
@@ -352,6 +359,41 @@ execute_redeploy() {
 # --clear-sandbox-pin: remove each PlatformAgent's shell sandbox pin, wait until
 # the operator has moved the sandbox StatefulSet off the pinned image and the
 # rollout is done, and read back the image the sandbox pod runs.
+# wait_for_sandbox_roll <namespace> <agent> <want> <avoid>: wait until the
+# operator has written the sandbox StatefulSet's template (to <want> when it is
+# set, else to anything but <avoid>), wait for its rollout, and check that pod
+# <agent>-shell-0 runs that image. Sets SANDBOX_ROLLED_IMAGE.
+wait_for_sandbox_roll() {
+  local ns="$1" name="$2" want="$3" avoid="$4"
+  local sts="${name}${SANDBOX_STATEFULSET_SUFFIX}" template="" image="" attempt
+  for ((attempt = 1; attempt <= SANDBOX_TEMPLATE_WAIT_ATTEMPTS; attempt++)); do
+    template=$(kubectl get statefulset "${sts}" -n "${ns}" \
+      -o jsonpath='{.spec.template.spec.containers[?(@.name=="'"${SANDBOX_CONTAINER_NAME}"'")].image}') || return 1
+    if [ -n "$want" ]; then
+      [ "$template" = "$want" ] && break
+    else
+      [ -n "$template" ] && [ "$template" != "$avoid" ] && break
+    fi
+    sleep "$SANDBOX_TEMPLATE_WAIT_INTERVAL_S"
+  done
+  if [ -n "$want" ] && [ "$template" != "$want" ]; then
+    print_error "StatefulSet '${sts}' in '${ns}' runs '${template:-nothing}', not '${want}'; the operator has not reconciled the pin."
+    return 1
+  fi
+  if [ -z "$want" ] && { [ -z "$template" ] || [ "$template" = "$avoid" ]; }; then
+    print_error "StatefulSet '${sts}' in '${ns}' still runs '${avoid}'; the operator has not reconciled the cleared pin."
+    return 1
+  fi
+  kubectl rollout status "statefulset/${sts}" -n "${ns}" --timeout="${SANDBOX_ROLLOUT_TIMEOUT}" || return 1
+  image=$(kubectl get pod "${sts}${SANDBOX_POD_ORDINAL_SUFFIX}" -n "${ns}" \
+    -o jsonpath='{.spec.containers[?(@.name=="'"${SANDBOX_CONTAINER_NAME}"'")].image}') || return 1
+  if [ "$image" != "$template" ]; then
+    print_error "Pod '${sts}${SANDBOX_POD_ORDINAL_SUFFIX}' in '${ns}' runs '${image}', not the StatefulSet's '${template}'."
+    return 1
+  fi
+  SANDBOX_ROLLED_IMAGE="$image"
+}
+
 verify_clear_sandbox_pin() {
   return 1
 }
@@ -362,7 +404,7 @@ execute_clear_sandbox_pin() {
   fi
   local instances
   instances=$(kubectl get "${CR_RESOURCE}" -A -o jsonpath='{range .items[*]}{.metadata.namespace}:{.metadata.name}:{.spec.harness.experimental.shellSandbox.image}{"\n"}{end}') || return 1
-  local inst ns rest name pinned sts template image attempt
+  local inst ns rest name pinned
   SANDBOX_PINS_CLEARED=0
   SANDBOX_PINS_LEFT=0
   for inst in $instances; do
@@ -382,26 +424,8 @@ execute_clear_sandbox_pin() {
     print_info "Removing the shell sandbox pin '${pinned}' from ${CR_KIND} '${name}' in '${ns}'..."
     kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type=json \
       -p '[{"op":"remove","path":"'"${SANDBOX_PIN_JSON_PATH}"'"}]' || return 1
-    sts="${name}${SANDBOX_STATEFULSET_SUFFIX}"
-    template="$pinned"
-    for ((attempt = 1; attempt <= SANDBOX_TEMPLATE_WAIT_ATTEMPTS; attempt++)); do
-      template=$(kubectl get statefulset "${sts}" -n "${ns}" \
-        -o jsonpath='{.spec.template.spec.containers[?(@.name=="'"${SANDBOX_CONTAINER_NAME}"'")].image}') || return 1
-      [ -n "$template" ] && [ "$template" != "$pinned" ] && break
-      sleep "$SANDBOX_TEMPLATE_WAIT_INTERVAL_S"
-    done
-    if [ -z "$template" ] || [ "$template" = "$pinned" ]; then
-      print_error "StatefulSet '${sts}' in '${ns}' still runs '${pinned}'; the operator has not reconciled the cleared pin."
-      return 1
-    fi
-    kubectl rollout status "statefulset/${sts}" -n "${ns}" --timeout="${SANDBOX_ROLLOUT_TIMEOUT}" || return 1
-    image=$(kubectl get pod "${sts}${SANDBOX_POD_ORDINAL_SUFFIX}" -n "${ns}" \
-      -o jsonpath='{.spec.containers[?(@.name=="'"${SANDBOX_CONTAINER_NAME}"'")].image}') || return 1
-    if [ "$image" != "$template" ]; then
-      print_error "Pod '${sts}${SANDBOX_POD_ORDINAL_SUFFIX}' in '${ns}' runs '${image}', not the StatefulSet's '${template}'."
-      return 1
-    fi
-    print_success "Shell sandbox of '${name}' in '${ns}' runs the operator's image '${image}'."
+    wait_for_sandbox_roll "${ns}" "${name}" "" "${pinned}" || return 1
+    print_success "Shell sandbox of '${name}' in '${ns}' runs the operator's image '${SANDBOX_ROLLED_IMAGE}'."
     SANDBOX_PINS_CLEARED=$((SANDBOX_PINS_CLEARED + 1))
   done
 }
