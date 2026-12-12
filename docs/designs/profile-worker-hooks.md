@@ -138,12 +138,20 @@ The security approver (bnaylor) decided rows 1, 3, 6, 7 and 15 on 2026-11-26
 His decision A is row 6, B is row 7, C is row 3, and D is rows 1 and 15. On 2026-12-09 he
 answered row 12
 ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)).
+In [the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)
+to items 3 and 4 of
+[the list of that day](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7626404598),
+the security approver decided two points of this design: line 9 of [Done when](#done-when), and the
+bound on the skill's name in the list under [The per-tool record](#the-per-tool-record). Row 2 has
+no answer under its own number: item 2 of the same answer is on question 4 of the telemetry design
+([`profile-pod-telemetry.md`](profile-pod-telemetry.md)), and that design says that row 2 is the
+same question. The list under the per-tool record holds both texts.
 The other rows wait for an answer.
 
 | Id  | Decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Where                                                                                                           |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
 | 1   | No hook mechanism for profile workers. The worker gives the harness no settings file and no hook configuration, and the persona format gets no `hooks` key. This follows the dispatch spec's rule that no persona depends on one harness's feature. Decided: yes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `a2a/lib/persona/README.md` says so; the tests stay                                                             |
-| 2   | The per-tool record. The worker adapter writes one structured log line when a tool call starts and one when its result is in: the task id, a call id, the tool's name, the status and the duration. It follows the approver's decision on the telemetry design (one line for a tool call, #7250) and the decision on row 3. See [The per-tool record](#the-per-tool-record).                                                                                                                                                                                                                                                                                                                                                                     | `a2a/worker-adapter` (the drivers and the adapter)                                                              |
+| 2   | The per-tool record. The worker adapter writes one structured log line when a tool call starts and one when its result is in: the task id, a call id, the tool's name, the status and the duration. It follows the approver's decision on the telemetry design (one line for a tool call, #7250) and the decision on row 3. See [The per-tool record](#the-per-tool-record), also for the answer of 2026-12-11 on the same question of the telemetry design.                                                                                                                                                                                                                                                                                     | `a2a/worker-adapter` (the drivers and the adapter)                                                              |
 | 3   | The per-tool record holds no input and no result. It holds the skill's name as a field of its own when the tool is the harness's skill tool. Decided: yes. See [The per-tool record](#the-per-tool-record) for what the readers get. A failed `read_file` also holds its path, bounded to the persona and workspace, and its failure's class (decided 2026-12-11, in the list under the per-tool record).                                                                                                                                                                                                                                                                                                                                        | the same                                                                                                        |
 | 4   | The approval lines and the message line of `tool_call_audit` have no counterpart on a worker. A worker has no approval prompt. The message line records an inbound chat message at the Hermes gateway; a worker receives a task, not a chat message. A record of the chat message is a front-door row (#6538).                                                                                                                                                                                                                                                                                                                                                                                                                                   | none                                                                                                            |
 | 5   | The `activity` artifact stays as it is. It is a live view on the bus and can lose an entry, so it is not the record. The subagent spec says the same.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | the `activity` row of the artifact table of `spec-subagent-profiles.md`                                         |
@@ -202,12 +210,29 @@ Limits of the record:
   agent. If the console reads a profile task's lines, which is a question of the telemetry work
   (#6674), it shows a tool call with its status and without its arguments; the status comes
   from the error flag, not from the result.
-- Proposed on this decided row, for the approver's answer: a bound on the skill's name. The name
-  comes from the tool's input. The adapter writes it only when it is the name of a skill of the
-  task's persona, and it writes `other` for each other value. So the field holds no free text.
-  The approver's words
+- On row 2: question 4 of the telemetry design
+  ([`profile-pod-telemetry.md`](profile-pod-telemetry.md)) is about the per-tool line, and that
+  design says: "row 2 of the hooks design is the same question." The answer of bnaylor to that
+  question, item 2 of the list
+  ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)):
+  "yes, with the same condition as last time. It's the worker's own word, so label it that way and
+  keep alerts and gates off it." The answer names question 4 of that design, not row 2 of this one.
+- Decided on row 3 by the approver, 2026-12-11
+  ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)):
+  two bounds on the skill's name, and both stay. The name comes from the tool's input. (a) The
+  adapter writes it only when it is the name of a skill of the task's persona, and it writes
+  `other` for each other value. So the field holds no free text. (b) The length cap
+  `ActiveSkillMaxBytes` of 128 bytes, which is a different path: it bounds the name in the
+  `active-skill` file. `core-agent-harness` writes that file with `WriteActiveSkill`; that
+  function and `ReadActiveSkill` (`a2a/worker-adapter/activeskill.go`) apply the cap, and the
+  per-tool line does not apply it. The answer of bnaylor of
+  2026-12-09
   ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
-  "I'm happy to ratify the skill-name length cap that's already built."
+  "I'm happy to ratify the skill-name length cap that's already built." The answer of 2026-12-11
+  to item 4 of the list, which asked which of the two bounds that sentence meant: "both, really. I
+  meant (b), the 128-byte `ActiveSkillMaxBytes` cap that's already built. (a) is also fine as this
+  design's bound, since it keeps the metric's label set to the persona's own skills. Please keep
+  both."
 - Decided on this row by the approver, 2026-12-11
   ([#9028](https://github.com/gke-labs/kube-agents/issues/9028)): a failed `read_file` call's end
   line also holds the path the call asked for and the failure's class. The path is bounded to the
@@ -223,8 +248,11 @@ Limits of the record:
   no free text. A gate refusal that wraps no sentinel error, such as core-agent's scope denial,
   is `other` until core-agent gives it one.
 - The metric reads the skill's name from the arguments of the Hermes tool `skill_view` today.
-  For a profile task it will read the skill's name field of the adapter's line. That reader
-  change is part of this group.
+  For a profile task, a log-based metric in Cloud Logging will count the `skill` key of the
+  adapter's line. Decided by the approver on 2026-12-11
+  ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)):
+  this is way (a) of item 3 of the list; way (b) was a count at the A2A gateway from the activity
+  entry on the bus, with no cloud resource. That metric is part of this group.
 
 ### The opened proposal
 
@@ -323,7 +351,7 @@ For the group issue (#6671):
    adapter's log line, and the comment of its worked `platform` profile does not list
    `mcp-platform_control`.
 8. The memory ask of the issue is recorded as moved to #2903.
-9. The skill-invocation metric counts a skill of a profile task from the skill's name field of
+9. A log-based metric in Cloud Logging counts a skill of a profile task from the `skill` key of
    the adapter's line, with a test.
 
 ## Checked, and not checked
@@ -352,7 +380,10 @@ client prints the token and that no worker code removes it; the profile's relay 
 harness type that the AgentProfile accepts (read again at `eedfe6622`, after the operator began
 to refuse `claude-code`) and the missing Antigravity adapter; that no profile
 controller names an AgentPlugin; that the worker's code names no trace or log shipper; that
-nothing in the bus code produces a `notice` artifact.
+nothing in the bus code produces a `notice` artifact; the length cap `ActiveSkillMaxBytes`, which
+`WriteActiveSkill` and `ReadActiveSkill` apply to the name in the `active-skill` file that
+`core-agent-harness` writes, and which the per-tool line does not apply, and the
+`skill` key of that line (read at `742e4dfb7`).
 
 Not checked: the hooks, the span kinds and the metrics of `hermes_otel` (its source is not in
 this repository); each reader of the `pr_opened` event and of `audit.jsonl` (taken from a code
@@ -361,6 +392,7 @@ call that succeeds (none was found by search; the success path of the version-co
 not read in full); if `proposal-create` can answer with a proposal that exists already; if a
 process in the worker can write to the harness's output pipe; that the pinned harness returns the
 stderr of a shell call to the model; if the text of a profile task's result can reach a terminal
-that `pr_opened` reads; how a worker's line reaches the reader of the skill metric, which follows
-the `audit.jsonl` files on the agent's volume today; if Antigravity has a hook mechanism; a
+that `pr_opened` reads; that a log-based metric in Cloud Logging counts the `skill` key of a
+worker's line (no such metric is in the tree at `742e4dfb7`; the reader of the skill metric follows
+the `audit.jsonl` files on the agent's volume today); if Antigravity has a hook mechanism; a
 running install.
