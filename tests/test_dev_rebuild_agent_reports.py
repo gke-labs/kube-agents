@@ -348,6 +348,9 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
             + [["rollout", "status", "statefulset/platform-agent-shell"], ["get", "pod", "platform-agent-shell-0"]],
         )
         self.assertIn(self.RELEASED, proc.stdout)
+        # An unpinned CR is not a pin left in place.
+        self.assertIn("Cleared 1 shell sandbox pin(s) for platform.", proc.stdout)
+        self.assertNotIn("left", proc.stdout)
         self.assertFalse([call for call in self.gcloud_calls.read_text().splitlines() if call.startswith("builds submit")])
         self.assertFalse([call for call in self.calls.read_text().splitlines() if call.startswith("set image")])
 
@@ -372,6 +375,10 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
                 self.assertIn(pin, proc.stdout)
                 waits = [c for c in self.calls.read_text().splitlines() if c.startswith(("get statefulset", "rollout status", "get pod"))]
                 self.assertEqual(waits, [])
+                # The summary must not claim a clear that did not happen.
+                self.assertIn("Cleared 0", proc.stdout)
+                self.assertIn("left 1", proc.stdout)
+                self.assertNotIn("Cleared 0 shell sandbox pin(s) for", proc.stdout)
 
     def test_clearing_patches_only_the_cr_with_a_dev_pin(self):
         crs = f"kubeagents-system:platform-agent:{self.PINNED}\\nmirror-ns:mirrored-agent:mirror.example/agent-sandbox:v1"
@@ -379,6 +386,8 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         [patch] = self.patches()
         self.assertEqual(patch[1:5], [CR_RESOURCE, "platform-agent", "-n", "kubeagents-system"])
+        self.assertIn("Cleared 1", proc.stdout)
+        self.assertIn("left 1", proc.stdout)
 
     def test_clearing_with_no_crd_warns_and_patches_nothing(self):
         proc = self.run_script("platform", "--clear-sandbox-pin")
