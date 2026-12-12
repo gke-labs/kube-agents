@@ -198,7 +198,7 @@ func StorageNameInvalid(storageName string) bool {
 // storage named after platform-agent-scope or platform-agent-resolved-scope
 // on a release before the operator rendered that volume (up to 0.6.0 and
 // 0.29.0): it did apply there, and after a one-step upgrade the webhook refuses
-// updates until it is renamed, as its refusal says.
+// an update that changes the spec until it is renamed, as its refusal says.
 func StorageDropped(agent *agentv1alpha1.PlatformAgent, storageName string) bool {
 	return StorageVolumeNameCollides(agent, storageName) || StorageNameInvalid(storageName)
 }

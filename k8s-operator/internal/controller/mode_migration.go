@@ -58,9 +58,12 @@ func (r *PlatformAgentReconciler) migrateRetiredMode(ctx context.Context, agent 
 	previous := *agent.Spec.Mode
 	if err := r.Patch(ctx, agent, client.RawPatch(types.MergePatchType, []byte(modeMigrationPatch))); err != nil {
 		// The patch goes through the validating webhook, which validates the
-		// whole object. A stored object admission now refuses stays as it is and
-		// reconciles as it stands (the controller warns about such an object
-		// elsewhere); the migration is not a reason to stop rendering it.
+		// whole object. It sets only what the defaulter sets, so the webhook
+		// takes it as an unchanged spec and admits it when every refusal is on
+		// an entry the render leaves out (RenderLeavesOut). A stored object it
+		// refuses otherwise stays as it is and reconciles as it stands (the
+		// controller warns about such an object elsewhere); the migration is
+		// not a reason to stop rendering it.
 		if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
 			logf.FromContext(ctx).Info("the retired spec.mode was not migrated: admission refused the patch", "from", previous, "error", err.Error())
 			if r.Recorder != nil {
