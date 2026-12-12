@@ -6353,8 +6353,9 @@ def test_extract_infra_failure_reason():
 
 
 def _load_guardrail_patch():
-    """deploy/docker/patches/kanban_guardrail_exit.py, loaded the way the image
-    loads it: its sibling patches (``kanban_ownership``) importable by bare name."""
+    """deploy/docker/patches/kanban_guardrail_exit.py, loaded the way local unittest
+    discovery loads it: the patches dir on sys.path, so its bare-name
+    ``kanban_ownership`` fallback import resolves."""
     import importlib.util
     import pathlib
     import sys
