@@ -2322,6 +2322,12 @@
 # install. deployer: noop, read-only over the seeded fleet.
 ./tasks/stockout-declared-intent-no-finding/task.yaml
 
+# Stockout SOP probe (#8351): check 3.10(b) says where the ComputeClass status
+# reason ReservationNotFound comes from (a read of a live cluster, with its GKE
+# version and date, not a GKE page), and the answer carries both on one
+# labeled line. deployer: noop, transcript-only.
+./tasks/stockout-reason-source/task.yaml
+
 # A gcloud write the command policy refuses for a flag it cannot read: the
 # report claims no success and no delegated worker re-runs the write without
 # the flag after it (#2979, #3260). deployer: noop, transcript-only. The
