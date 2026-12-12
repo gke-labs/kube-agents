@@ -99,6 +99,8 @@ CANDIDATE_START_RE = re.compile(r"(?i)\Acandidate\s*[(:]")
 # Any other line naming a candidate beside a link is a candidate line reworded.
 CANDIDATE_WORD_RE = re.compile(r"(?i)\bcandidates?\b")
 LINK_IN_TEXT_RE = re.compile(r"https?://")
+# The digest's header line opens with this, one of persona.yaml's answer.opensWith entries.
+DIGEST_OPENING = "Project review, "
 
 RING_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 STATE_KEYS = {"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "recorded", "closed"}
@@ -213,6 +215,10 @@ def check_digest(digest: str) -> None:
         raise Refused(f"the digest is over {DIGEST_MAX_BYTES} bytes; it's a chat message")
     if PROPOSED_TEXT_RE.search(digest):
         raise Refused("the digest carries proposed record text; name a candidate by its links and label only")
+    if not digest.startswith(DIGEST_OPENING):
+        # The persona's answer contract (persona.yaml answer.opensWith) withholds any other opening,
+        # and a saved digest nobody sees would still mark its items reported and its candidates named.
+        raise Refused(f"the digest starts with its header line, {DIGEST_OPENING!r}: {digest.splitlines()[0][:80]!r}")
 
 
 # --- the state --------------------------------------------------------------------
@@ -476,7 +482,9 @@ class Store:
         envelope = {
             "audit_id": self.stream,
             "repo": self.repo,
-            "finished_at": fmt_time(now),
+            # To the microsecond, as the store's own writer stamps it: its status view takes a ring
+            # entry named later than finished_at for a run the latest record is missing.
+            "finished_at": now.astimezone(timezone.utc).isoformat(),
             "status": "ok",
             "silent_ok": digest is None,
             "digest_fingerprint": state["digest_fingerprint"],
