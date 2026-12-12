@@ -884,7 +884,7 @@ const initialSyncGrace = 2 * time.Minute
 // Dispatch holds no dispatcher-wide lock, and does not need one. Each
 // cluster's watcher delivers from a single goroutine of its own (see Run in
 // watcher.go), so Dispatch is only ever entered by its own cluster's watcher,
-// one event at a time; the sweep (runSweepLoop) is the one other goroutine
+// one event at a time; the paced sweep loop (runPacedClusterLoop) is the one other goroutine
 // that enters a dispatcher, and everything the two share — the dedup cache,
 // the memos, the metrics — carries its own lock. Across clusters the
 // dispatchers share nothing mutable. A lock here would have served only to make
@@ -1375,7 +1375,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 }
 
 // Sweep ages the settle holds and sends the quiet follow-ups, as of now. It
-// runs every sweepInterval per cluster (runSweepLoop) and is safe to call
+// runs every sweepInterval per cluster (via runPacedClusterLoop) and is safe to call
 // from tests with a fixed clock.
 //
 // A held key unsighted for the settle period plus settleQuietSlack cleared on
@@ -1490,20 +1490,6 @@ func (d *dispatcher) followupPayload(q quietIncident) InjectPayload {
 		Project:      d.cluster.ProjectID,
 		Location:     d.cluster.Location,
 		Type:         eventTypeWarning,
-	}
-}
-
-// runSweepLoop calls Sweep every interval until ctx ends.
-func runSweepLoop(ctx context.Context, d *dispatcher, interval time.Duration) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			d.Sweep(ctx)
-		}
 	}
 }
 
@@ -1878,20 +1864,4 @@ func removeProfile(clusters []targetCluster, profile string) []targetCluster {
 		}
 	}
 	return kept
-}
-
-// runSnapshotLoop periodically triggers a cache persistence snapshot.
-func runSnapshotLoop(ctx context.Context, cache *dedupCache, interval time.Duration) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if err := cache.Snapshot(); err != nil {
-				log.Printf("dedup snapshot: %v", err)
-			}
-		}
-	}
 }
