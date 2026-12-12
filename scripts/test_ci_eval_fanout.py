@@ -815,6 +815,8 @@ EXEMPT_CASES = (
     "fleet-audit-scheduled-networking-run-files-the-finding",
     "fleet-audit-scheduled-patch-run-files-the-finding",
     "fleet-audit-scheduled-cost-run-files-the-finding",
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding",
+    "fleet-audit-scheduled-ai-security-run-files-the-finding",
     "fleet-audit-canary-shadow-run-stores-only",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
@@ -830,6 +832,8 @@ SCHEDULED_RUN_JOBS = {
     "fleet-audit-scheduled-networking-run-files-the-finding": "gcp-networking-fabric-audit",
     "fleet-audit-scheduled-patch-run-files-the-finding": "security-patch-orchestrator",
     "fleet-audit-scheduled-cost-run-files-the-finding": "fleet-wide-cost-analysis",
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": "gce-compute-fleet-audit",
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": "ai-security-audit",
 }
 # The stack whose cases share one state file, and the state lock they hold.
 AUDIT_CHAT_REPORT_STACK = "prebuilt/audit-chat-report"
@@ -842,6 +846,8 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "fleet-audit-scheduled-networking-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-patch-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-cost-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": ("own_wait", "run_wait"),
     # The fleet-audit lane's canary (#7832): its stack
     # (prebuilt/builtin-schedule-run-now) waits for the schedule to be idle,
     # out the fired run, and for its delivery, all in its apply.
