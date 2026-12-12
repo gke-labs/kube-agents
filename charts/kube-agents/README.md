@@ -1957,8 +1957,9 @@ at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
 `compliance-audit-canary` built-in on it daily and the
-`fleet-consistency-drift-canary` built-in weekly, shadow runs that keep their
-reports in the report store and post nothing. Its children go to the `cluster` profile,
+`fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
+weekly, shadow runs that keep their reports in the report store (and the
+retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,
 which must list `unattended` for a scheduled run's children.
 
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
