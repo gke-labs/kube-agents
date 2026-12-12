@@ -1559,6 +1559,7 @@ _MAX_TRANSPORT_FAILURES = 3
 # The pause before retrying a turn on a listener AGENT_URL names, where no
 # tunnel reset stands between attempts to give the relay time to recover.
 _AGENT_URL_RETRY_PAUSE = 2.0
+_AGENT_URL_SCHEMES = ("http://", "https://")
 
 
 def _predates_run(created_at: int | None, floor: int | None) -> bool:
@@ -5958,7 +5959,8 @@ class KubeAgentsHarness(AgentHarness):
         transport.
         """
         api_path = os.environ.get("AGENT_API_PATH", "/v1/responses")
-        base_url = os.environ.get("AGENT_URL", "").rstrip("/")
+        agent_url = os.environ.get("AGENT_URL", "").strip()
+        base_url = agent_url.rstrip("/")
         try:
             local_port = _numeric_env("AGENT_LOCAL_PORT", str(SERVICE_API_PORT), int)
             timeout = _numeric_env("AGENT_HTTP_TIMEOUT", _DEFAULT_HTTP_TIMEOUT, float)
@@ -5975,6 +5977,8 @@ class KubeAgentsHarness(AgentHarness):
         # another host and send the bearer token there.
         if not api_path.startswith("/"):
             return AgentResult.errored(f"AGENT_API_PATH must start with '/': {api_path!r}")
+        if agent_url and not agent_url.startswith(_AGENT_URL_SCHEMES):
+            return AgentResult.errored(f"AGENT_URL must start with http:// or https://: {agent_url!r}")
 
         # A tunnel that cannot be established is the same outage as one that
         # dies mid-run -- the gateway pod replaced, its node draining, its

@@ -78,12 +78,15 @@ What that leaves in `results.json` is an empty answer with `KUBE_AGENTS_INFRA_FA
 To run against a sandboxed install, open the `kubectl exec` relay on a port of your own and point `AGENT_URL` at it, in the shell that runs the eval:
 
 ```bash
+RELAY_PORT=18642 # any port nothing else listens on
 python3 ../scripts/hermes-dashboard-tunnel.py \
-  --container agent-api-auth --remote-port 8643 --local-port 18642 &
-export AGENT_URL=http://127.0.0.1:18642
+  --container agent-api-auth --remote-port 8643 --local-port "$RELAY_PORT" &
+RELAY_PID=$!
+sleep 3
+kill -0 "$RELAY_PID" && export AGENT_URL="http://127.0.0.1:$RELAY_PORT"
 ```
 
-Leave the relay running alongside the eval. With `AGENT_URL` set the harness spawns no forward and sends every agent API request to the relay. A listener on `AGENT_LOCAL_PORT` that the harness did not spawn is refused rather than ridden, because `PLATFORM_AGENT_TOKEN` would reach whatever install it forwards to. The script is named for the dashboard, but the relay under it ([`scripts/exec_tunnel.py`](../scripts/exec_tunnel.py)) is general, and these flags point it at the credential-proxy sidecar that fronts the agent API.
+The `kill -0` check sets `AGENT_URL` only while the relay is alive: a relay that could not bind the port (another process holds it) or find the pod has already exited, and exporting the URL anyway would send `PLATFORM_AGENT_TOKEN` to whatever holds the port. Leave the relay running alongside the eval and stop it with `kill "$RELAY_PID"`. With `AGENT_URL` set the harness spawns no forward and sends every agent API request to the relay. A listener on `AGENT_LOCAL_PORT` that the harness did not spawn is refused rather than ridden, because `PLATFORM_AGENT_TOKEN` would reach whatever install it forwards to. The script is named for the dashboard, but the relay under it ([`scripts/exec_tunnel.py`](../scripts/exec_tunnel.py)) is general, and these flags point it at the credential-proxy sidecar that fronts the agent API.
 
 The relay resolves the pod against whichever kubectl context is current, where the harness pins `AGENT_CLUSTER_CONTEXT` on every call, so point the current context at the agent's cluster before starting it. A task that provisions a cluster then repoints that context under you — `gcloud container clusters get-credentials`, the hazard `AGENT_CLUSTER_CONTEXT` exists for — and since the relay opens a `kubectl exec` per connection, every request from there on lands on the task cluster and fails the way the sandbox does. Give those tasks an unsandboxed agent.
 
