@@ -53,6 +53,24 @@ func RequesterBackendFromAuthority(raw json.RawMessage) (string, error) {
 	return block.Requester.Backend, nil
 }
 
+// DepthFromAuthority reads a child submission's delegation depth (#9355):
+// what the gateway stamped from its own record of the chain, 1 for a
+// top-level task's child, 2 for a grandchild. A block that carries none (an
+// older gateway's), carries less than 1, or doesn't parse reads as 1, the
+// depth that gets no extra slot.
+func DepthFromAuthority(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 1
+	}
+	var block struct {
+		Depth int `json:"depth"`
+	}
+	if err := json.Unmarshal(raw, &block); err != nil {
+		return 1
+	}
+	return max(1, block.Depth)
+}
+
 // Via is the authority block's `via`: the task and session on whose request
 // the gateway minted a child, and, for a child of an AgentProfile task, the
 // parent's carried profile chain and its scope (#5686). The gateway alone
