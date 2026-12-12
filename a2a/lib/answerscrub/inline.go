@@ -920,6 +920,9 @@ type markerTable struct {
 	// it keeps, so a marker written there on a later scrub changes
 	// nothing.
 	other []int
+	// indent is the header's indent: a row with another indent has
+	// shifted cells and keeps nothing.
+	indent int
 	// line and cells are the last line folded in and its cells.
 	line  int
 	cells [][2]int
@@ -931,9 +934,12 @@ type markerTable struct {
 // or neutral columns between, and reads as a resource's name
 // (markerTableResourceName), or nil.
 // It is not nil only when the marker is a whole cell of a row under a
-// header, its own column's header names a credential (tableSecretKeyClass),
-// and the cell before it does not key it (markerTableKeyed; a word kept
-// there, afterKept, does not either). A cell under a
+// header, at the header's indent, its own column's header names a
+// credential (tableSecretKeyClass), and neither its own cell nor the cell
+// before it, however far before, keys it (markerTableKeyed,
+// markerTableCellKeys; a word kept there, afterKept, does not). Once the
+// run redacts a word that is not a whole cell under a credential header,
+// the test keeps nothing more. A cell under a
 // neutral header is one of the row's other fields, not the value's rest;
 // every other word is read as before.
 func (t *markerTable) keptFields(start int, afterKept bool) func(lo, hi int) bool {
@@ -941,18 +947,44 @@ func (t *markerTable) keptFields(start int, afterKept bool) func(lo, hi int) boo
 	for t.next <= start {
 		t.fold()
 	}
-	if t.header == nil || (!afterKept && markerTableKeyed(s, start)) {
+	if t.header == nil || t.cells[0][0]-t.line != t.indent || (!afterKept && markerTableKeyed(s, start)) {
 		return nil
 	}
-	cells, neutral, other := t.cells, t.neutral, t.other
+	cells, credential, neutral, other := t.cells, t.credential, t.neutral, t.other
 	k := sort.Search(len(cells), func(c int) bool { return cells[c][0] >= start })
-	if k == len(cells) || cells[k] != [2]int{start, start + len(Redacted)} || !t.credential[k] {
+	if k == len(cells) || cells[k] != [2]int{start, start + len(Redacted)} || !credential[k] || (!afterKept && k > 0 && markerTableCellKeys(s, cells[k-1])) {
 		return nil
 	}
+	// Once the run redacts a word that is not a whole cell under a
+	// credential header, it keeps nothing more: the marker that word
+	// leaves would, on a second scrub, start a read with no keep test.
+	done := false
 	return func(lo, hi int) bool {
+		if done {
+			return false
+		}
 		c := sort.Search(len(cells), func(c int) bool { return cells[c][1] > lo })
-		return c > k && c < len(cells) && cells[c] == [2]int{lo, hi} && neutral[c] && other[c] == other[k+1] && markerTableResourceName(s[lo:hi])
+		whole := c < len(cells) && cells[c] == [2]int{lo, hi}
+		if c > k && whole && neutral[c] && other[c] == other[k+1] && markerTableResourceName(s[lo:hi]) {
+			return true
+		}
+		if !whole || !credential[c] {
+			done = true
+		}
+		return false
 	}
+}
+
+// markerTableCellKeys says whether a cell keys the marker in the cell after
+// it (markerIsKeyedValue, read on the cell's own text, so a wide gap does
+// not hide it). A marker there does not count (markerTableKeyed).
+func markerTableCellKeys(s string, cell [2]int) bool {
+	text := s[cell[0]:cell[1]]
+	if strings.HasSuffix(text, "]") && len(text) >= len(Redacted) && markerPrefix(text[len(text)-len(Redacted):]) {
+		return false
+	}
+	t := text + " " + Redacted
+	return markerIsKeyedValue(t, len(t)-len(Redacted))
 }
 
 // fold reads the line at t.next into the block state.
@@ -970,19 +1002,31 @@ func (t *markerTable) fold() {
 	switch {
 	case len(t.cells) < 2:
 		t.header, t.count = nil, 0
-	case len(t.cells) == t.count:
+	case len(t.cells) == t.count && !markerTableHeader(s, t.cells):
 		// The block goes on under its header, if it has one.
 	default:
+		// A new cell count, or a header line inside a block (a second
+		// listing straight after the first), starts a block. A line inside
+		// a block can be a data row of upper-case words, so a header there
+		// marks a column credential or neutral only where the header before
+		// it does too: it can narrow what the block keeps, never widen it.
+		inBlock := len(t.cells) == t.count
+		prevHeader, prevCredential, prevNeutral := t.header, t.credential, t.neutral
 		t.count = len(t.cells)
 		t.header = nil
-		if markerTableHeader(s, t.cells) {
+		if markerTableHeader(s, t.cells) && (!inBlock || prevHeader != nil) {
 			t.header = t.cells
+			t.indent = t.cells[0][0] - lo
 			t.credential = make([]bool, t.count)
 			t.neutral = make([]bool, t.count)
 			t.other = make([]int, t.count+1)
 			for c, cell := range t.header {
 				_, t.credential[c] = tableSecretKeyClass(s[cell[0]:cell[1]])
 				t.neutral[c] = markerTableNeutralHeader(s, cell)
+				if inBlock {
+					t.credential[c] = t.credential[c] && prevCredential[c]
+					t.neutral[c] = t.neutral[c] && prevNeutral[c]
+				}
 				t.other[c+1] = t.other[c]
 				if !t.credential[c] && !t.neutral[c] {
 					t.other[c+1]++
@@ -1024,13 +1068,13 @@ func markerTableCells(s string, lo, hi int) [][2]int {
 	return cells
 }
 
-// markerTableHeader says whether a line's cells are a header: each one a
-// label of letters, digits, blanks and _ . - ( ) /, none of them nor any
+// markerTableHeader says whether a line's cells are a header: each one an
+// upper-case label (markerTableLabelPattern) with at least one letter, none of them nor any
 // of their words token-shaped, and no marker among them.
 func markerTableHeader(s string, cells [][2]int) bool {
 	for _, c := range cells {
 		cell := s[c[0]:c[1]]
-		if !markerTableLabelPattern.MatchString(cell) || valueTokenShaped(cell) {
+		if !markerTableLabelPattern.MatchString(cell) || !strings.ContainsAny(cell, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") || valueTokenShaped(cell) {
 			return false
 		}
 		for _, w := range strings.Fields(cell) {
@@ -1042,7 +1086,10 @@ func markerTableHeader(s string, cells [][2]int) bool {
 	return true
 }
 
-var markerTableLabelPattern = regexp.MustCompile(`^[A-Za-z0-9_.()/ -]+$`)
+// markerTableLabelPattern is a header cell as a command prints it: upper
+// case, digits, blanks and _ . ( ) / -. A row of plain lower-case words is
+// not a header.
+var markerTableLabelPattern = regexp.MustCompile(`^[A-Z0-9_.()/ -]+$`)
 
 // markerTableNeutralHeader says whether a header cell names a column of a
 // listing that holds a resource's name or state, not free text or a
@@ -1064,13 +1111,14 @@ func markerTableNeutralHeader(s string, cell [2]int) bool {
 }
 
 // markerTableNeutralHeaderWords are the header words of a command's
-// listing whose column holds a resource's name, place or state.
+// listing whose column holds a resource's name, place or state. Columns
+// of counts, ages, ports and addresses are left out: the marker step does
+// not mask what they hold, and a word such as CURRENT can label a
+// credential.
 var markerTableNeutralHeaderWords = map[string]bool{
 	"name": true, "names": true, "namespace": true, "namespaces": true, "pod": true, "pods": true,
 	"node": true, "nodes": true, "nominated": true, "cluster": true, "clusters": true, "zone": true,
-	"region": true, "status": true, "state": true, "phase": true, "ready": true, "readiness": true,
-	"gates": true, "restarts": true, "age": true, "created": true, "health": true, "ip": true, "ips": true,
-	"kind": true, "port": true, "ports": true, "desired": true, "current": true, "available": true,
+	"region": true, "status": true, "state": true, "phase": true,
 }
 
 // markerTableResourceNamePattern is a resource's name or address as a
