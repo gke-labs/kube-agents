@@ -1,6 +1,7 @@
 /* The Brief (index.html), the PR view (run.html), the Grid (grid.html),
- * the Cases page (cases.html), the Nightly report (nightly.html) and the
- * Trend page (trend.html) share this script.
+ * the Cases page (cases.html), the Nightly report (nightly.html), the
+ * Trend page (trend.html) and the Validated page (validated.html) share
+ * this script.
  *
  * render.py inlines it into every page after two JSON data elements
  * (PAGE.inlineBrief and PAGE.inlineHealth): brief.json -- the per-run
