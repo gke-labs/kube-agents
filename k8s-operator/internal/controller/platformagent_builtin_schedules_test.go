@@ -824,6 +824,7 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 	want := map[string]string{
 		"compliance-audit-canary":        "20 6 * * *",
 		"fleet-consistency-drift-canary": "20 8 * * 1",
+		"ai-security-audit-canary":       "50 8 * * *",
 		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
@@ -838,6 +839,13 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 		}
 		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
 			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		}
+		audit := strings.TrimSuffix(row.Name, "-canary")
+		if !strings.Contains(row.Spec.Prompt, "(audit id "+audit+")") {
+			t.Errorf("%s prompt %q doesn't name audit id %s", row.Name, row.Spec.Prompt, audit)
+		}
+		if row.Spec.ActiveDeadlineSeconds == nil || *row.Spec.ActiveDeadlineSeconds != 3600 {
+			t.Errorf("%s deadline %v, want 3600", row.Name, row.Spec.ActiveDeadlineSeconds)
 		}
 		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
 		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
@@ -1067,5 +1075,36 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 	}
 	if updates != 0 {
 		t.Fatalf("a schedule matching its row was rewritten %d times", updates)
+	}
+}
+
+// With the shipped table and no fleet-audit profile (it's off by default), no built-in renders.
+func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
+	agent := builtinTestAgent()
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("with no fleet-audit profile, schedules %v were rendered", list.Items)
+	}
+	// The control: with the profile installed, every shipped row renders.
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+	if err := c.Create(context.Background(), profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range builtinScheduleNames(builtinSchedules(agent)) {
+		var sched agentv1alpha1.AgentSchedule
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched); err != nil {
+			t.Errorf("with the fleet-audit profile installed, %s wasn't rendered: %v", name, err)
+		}
 	}
 }

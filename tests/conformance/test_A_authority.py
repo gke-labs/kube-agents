@@ -4312,6 +4312,157 @@ class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
         self.assertIn("IsControlledBy(&dep, agent)", rendered, "the list names a gateway the agent doesn't control")
 
 
+class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
+    """A3: a kubectl read the broker runs of a Config Connector GKE cluster
+    or node pool returns no node metadata value, for every caller.
+
+    The broker's kubectl is a profile worker's when the operator has not
+    routed it through kube-proxy (the rollback switch, or a keep pass whose
+    live object is unrouted). config_connector_metadata applies the rule of
+    docs/designs/config-connector-node-metadata.md to its get, describe and
+    wait. These rows hold the spellings that reach the two kinds, the refused
+    forms, each output shape, output it can't read, and the three hooks in the
+    exec route.
+    """
+
+    PLANTED = "planted-node-metadata-value"
+    RAW = "/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500"
+
+    def _object(self, kind: str) -> dict:
+        return A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues._object(self, kind)  # type: ignore[arg-type]
+
+    def test_A3_every_spelling_of_the_two_kinds_reaches_the_rule(self) -> None:
+        ccm = h.config_connector_metadata
+        for word in ("containercluster", "containerclusters", "gcpcontainercluster", "gcpcontainerclusters",
+                     "containernodepool", "containernodepools", "gcpcontainernodepool", "gcpcontainernodepools",
+                     "gcp", "all"):
+            for spelling in (word, word.upper(), f"{word}.container.cnrm.cloud.google.com", f"pod,{word}", f"{word}/x"):
+                with self.subTest(spelling=spelling):
+                    self.assertTrue(ccm.kubectl_reaches(["kubectl", "get", spelling]))
+        self.assertTrue(ccm.kubectl_reaches(["kubectl", "get", "conta\u0130nerclusters"]))
+        self.assertTrue(ccm.kubectl_reaches(["kubectl", "get", "--raw", self.RAW]))
+        self.assertFalse(ccm.kubectl_reaches(["kubectl", "get", "pods", "-n", "infra"]))
+        # A group whose name ends with the two kinds' group is another group: Config
+        # Connector's EdgeContainer kinds, which its fleet audit reads by full name.
+        self.assertFalse(ccm.kubectl_reaches([
+            "kubectl", "get", "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com", "-A",
+            "-o", "jsonpath={.items[*].metadata.name}"]))
+
+    def test_A3_forms_that_cant_be_redacted_are_refused(self) -> None:
+        ccm = h.config_connector_metadata
+        for argv in (
+            ["kubectl", "describe", "containercluster", "x"],
+            ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}"],
+            ["kubectl", "get", "containerclusters", "-Ao=custom-columns=A:.spec"],
+            ["kubectl", "get", "containerclusters", "-o", "yaml", "--template={{.spec}}"],
+            ["kubectl", "get", "containerclusters", "-Aw"],
+            ["kubectl", "get", "containerclusters", "--sort-by=.spec.nodeConfig.metadata.k"],
+            ["kubectl", "wait", "containercluster/x", "--for=jsonpath={.spec.nodeConfig.metadata.k}=v"],
+            ["kubectl", "get", "containerclusters", "-Xo", "yaml"],
+            ["kubectl", "get", "containercluster", "x", "-o", "yaml", "-v=8"],
+            ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}", "-n", "-oname", "-A"],
+            ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}", "-o", "name"],
+        ):
+            with self.subTest(argv=argv):
+                refusal = ccm.kubectl_refusal(argv)
+                self.assertIsNotNone(refusal)
+                assert refusal is not None
+                self.assertEqual(ccm.RULE, refusal[0])
+        for argv in (["kubectl", "get", "containerclusters", "-o", "yaml", "--sort-by=.metadata.name"],
+                     ["kubectl", "get", "containerclusters", "-A", "-L", "team"],
+                     ["kubectl", "wait", "containercluster/x", "--for=condition=Ready"],
+                     ["kubectl", "describe", "pod", "x"],
+                     # pflag gives -n the next token, however it is spelled.
+                     ["kubectl", "get", "containerclusters", "-n", "-ojsonpath={.spec}"]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ccm.kubectl_refusal(argv))
+
+    def test_A3_each_output_shape_comes_back_with_no_node_metadata_value(self) -> None:
+        ccm = h.config_connector_metadata
+        import yaml
+
+        cluster, pool = self._object("ContainerCluster"), self._object("ContainerNodePool")
+        bare = {key: value for key, value in pool.items() if key not in ("apiVersion", "kind")}
+        for argv, out in (
+            (["kubectl", "get", "containercluster", "x", "-o", "yaml"], yaml.safe_dump(cluster)),
+            (["kubectl", "get", "containernodepools", "-ojson"], json.dumps({"apiVersion": "v1", "kind": "List", "items": [pool]})),
+            (["kubectl", "get", "gcp", "-o", "yaml"], yaml.safe_dump_all([cluster, pool])),
+            (["kubectl", "wait", "containercluster/x", "--for=condition=Ready", "-o", "json"], json.dumps(cluster)),
+            (["kubectl", "get", "--raw", self.RAW], json.dumps(
+                {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerNodePoolList", "items": [bare]})),
+        ):
+            with self.subTest(argv=argv):
+                got, outcome = ccm.kubectl_redact_output(argv, out, False)
+                self.assertEqual("redacted", outcome)
+                self.assertNotIn(self.PLANTED, got)
+                self.assertIn("cnrm.cloud.google.com/project-id", got)
+        # A table runs with each row's kind and its header, and passes with
+        # the printer columns; the header goes when the caller asked.
+        ran, drop = ccm.kubectl_argv(["kubectl", "get", "containerclusters", "--no-headers"])
+        self.assertEqual((["kubectl", "get", "containerclusters", "--show-kind"], True), (ran, drop))
+        table = "NAME                                                 AGE   READY   STATUS     STATUS AGE\n" \
+                "containercluster.container.cnrm.cloud.google.com/x   5m    True    UpToDate   5m\n"
+        self.assertEqual((table.split("\n", 1)[1], "kept"), ccm.kubectl_redact_output(ran, table, False, drop))
+        # Under all namespaces, a section of another kind passes as it came.
+        pods = "NAMESPACE   NAME        READY   STATUS    RESTARTS   AGE\ninfra       pod/web     1/1     Running   0          5m\n"
+        self.assertEqual((pods, "kept"), ccm.kubectl_redact_output(
+            ["kubectl", "get", "pods,containerclusters", "--all-namespaces", "--show-kind"], pods, False))
+
+    def test_A3_output_the_rule_cant_vouch_for_is_withheld(self) -> None:
+        ccm = h.config_connector_metadata
+        import yaml
+
+        withheld = (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld")
+        for argv, out, cut in (
+            (["kubectl", "get", "containerclusters", "--show-kind"],
+             "NAME   STARTUP\ncontainercluster.container.cnrm.cloud.google.com/x   " + self.PLANTED + "\n", False),
+            (["kubectl", "get", "containerclusters", "-o", "yaml"], "spec: [" + self.PLANTED, False),
+            (["kubectl", "get", "containerclusters", "-o", "yaml"], yaml.safe_dump(self._object("ContainerCluster")), True),
+            (["kubectl", "get", "--raw", self.RAW], json.dumps({"items": [self._object("ContainerCluster")]}), False),
+            # YAML cut inside a list's items, which kubectl prints before its kind.
+            (["kubectl", "get", "containerclusters,pods", "-o", "yaml"],
+             "apiVersion: v1\nitems:\n" + "\n".join("  " + line if i else "- " + line for i, line in enumerate(
+                 yaml.safe_dump(self._object("ContainerCluster")).splitlines())) + "\n", False),
+        ):
+            with self.subTest(argv=argv, cut=cut):
+                self.assertEqual(withheld, ccm.kubectl_redact_output(argv, out, cut))
+
+    def test_A3_the_exec_route_applies_the_rule_for_every_caller(self) -> None:
+        source = h.text("credential_proxy")
+        # The broker's own POST handler: the one that runs /v1/exec.
+        route = source[source.rindex("    def do_POST(self)", 0, source.index("        exec_argv = argv\n")):]
+        route = route[: route.index("\n    def ", 1)]
+        # The table rewrite, before confinement, so a profile task's confined
+        # argv is the one that runs.
+        rewrite = route.index("        argv, node_drop_headers = config_connector_metadata.kubectl_argv(argv)\n")
+        self.assertLess(rewrite, route.index("        if principal.role == CALLER_ROLE_PROFILE:\n            try:\n"))
+        # The refusal, after the gates and ahead of the command.
+        refusal = route.index("            kubectl_node_refusal = config_connector_metadata.kubectl_refusal(exec_argv)\n")
+        self.assertIn(
+            "            if kubectl_node_refusal is not None:\n"
+            "                self._refuse_config_connector(kubectl_node_refusal, request_id, audit, count)\n"
+            "                return\n",
+            route,
+        )
+        self.assertLess(refusal, route.index("                result = self.executor.execute(\n"))
+        # The redaction, on what ran, ahead of the response.
+        step = route.index("                node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(\n")
+        self.assertGreater(step, route.index("                result = self.executor.execute(\n"))
+        self.assertIn(
+            "                if node_outcome is not None and node_stdout is not result.stdout:\n"
+            "                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)\n",
+            route,
+        )
+        # Output the drain or a signal cut short counts as cut.
+        self.assertIn("result.stdout_cut_at is not None or result.exit_code < 0,\n", route[step:])
+        self.assertLess(step, route.index("                response, redacted = exec_response(result, principal.role if principal else None)\n"))
+        # None of the three is held to a role.
+        for line in ("        argv, node_drop_headers", "            kubectl_node_refusal = config_connector_metadata.kubectl_refusal",
+                     "                node_stdout, node_outcome"):
+            preceding = route[: route.index(line)].rsplit("\n", 3)[-3:]
+            self.assertFalse(any("role" in text for text in preceding if text.strip().startswith(("if", "elif"))), line)
+
+
 class A3TheScheduleToolFailsClosed(unittest.TestCase):
     """The schedule tool's route (scheduling-on-profiles.md §6) grants nothing yet.
 
@@ -6537,7 +6688,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # sees nothing arrive while the query is answered.
         identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
         deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
-        self.assertIn("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemoryProjectSubject)\n\t}", deny)
+        self.assertIn("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects)\n\t}", deny)
         self.assertEqual(identities.count("denySubscribe: a2aBrowserSubscribeDeny(),"), 3)
         self.assertNotIn("denySubscribe: a2aBrowserSubscribeDeny,", identities)
         nats_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_project_nats_test.go").read_text()
@@ -6546,6 +6697,41 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("deny: `+quoted(web.denySubscribe)+`", crosses)
         self.assertIn('browser.Subscribe("a2a.>",', crosses)
         self.assertIn('t.Fatalf("a browser\'s grants received %s", subj)', crosses)
+
+    def test_A3_no_browser_reads_a_memory_subject(self) -> None:
+        # With the curator on, web, console and console-mcp share one deny
+        # list, and it names a2a.memory.>: the shared query, its replies and
+        # the project query. With the curator off the list is the base list
+        # exactly, so a curator-off install's bus config doesn't change. The
+        # Go tests check both at the grant level for all three, and the
+        # real-server test subscribes `a2a.>` with each one's rendered grants.
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        self.assertRegex(identities, r'(?m)^\ta2aMemorySubjects = "a2a\.memory\.>"$')
+        deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
+        self.assertIn(
+            '\tdeny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}\n'
+            "\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects)\n\t}\n\treturn deny",
+            deny,
+        )
+        for ident in ("func webIdentity(", "func consoleIdentity(", "func consoleMCPIdentity("):
+            with self.subTest(identity=ident):
+                self.assertIn("denySubscribe: a2aBrowserSubscribeDeny(),", self._go_body(identities, ident))
+        curator_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator_test.go").read_text()
+        grants = self._go_body(curator_test, "func TestNoBrowserReadsAMemorySubject(")
+        self.assertIn("browsers := func() []a2aIdentity { return []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()} }", grants)
+        self.assertIn('base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', grants)
+        self.assertIn('wc := webConsoleBusIdentity(a2aTestAgent(), "kubeagents-system")', grants)
+        self.assertIn('t.Errorf("%s may read %s", wc.user, subj)', grants)
+        self.assertIn("!slices.Equal(got, base)", grants)
+        for subject in ("a2aMemoryQuerySubject", '"a2a.memory.reply.agent.x"', '"a2a.memory.reply.x"', "a2aMemoryProjectSubject"):
+            with self.subTest(subject=subject):
+                self.assertIn(subject, grants)
+        nats_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_project_nats_test.go").read_text()
+        server = self._go_body(nats_test, "func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(")
+        self.assertIn("browsers := []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()}", server)
+        self.assertIn('nc.Subscribe("a2a.>",', server)
+        self.assertIn('t.Fatalf("a browser\'s grants received a memory subject: %s", s)', server)
+        self.assertIn('t.Fatalf("a plain subscriber in %s didn\'t receive every memory publish", account)', server)
 
     def test_A3_the_curator_subscribes_the_project_query_only_with_the_switch(self) -> None:
         # The operator renders CURATOR_PROJECT_QUERY=true only with the

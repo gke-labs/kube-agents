@@ -184,16 +184,7 @@ func updateStream(ctx context.Context, nc *nats.Conn, name string, cfg nats.Stre
 // is.
 func UnpinFromServer(ctx context.Context, nc *nats.Conn, streams []string, replicas int) error {
 	for _, name := range streams {
-		info, err := streamInfo(ctx, nc, name)
-		if err != nil {
-			return fmt.Errorf("stream %s: %w", name, err)
-		}
-		if info.Config.Replicas == replicas {
-			continue
-		}
-		cfg := info.Config
-		cfg.Replicas = replicas
-		if err := updateStream(ctx, nc, name, cfg); err != nil {
+		if err := RaiseReplicas(ctx, nc, name, replicas); err != nil {
 			return fmt.Errorf("stream %s: %w", name, err)
 		}
 	}

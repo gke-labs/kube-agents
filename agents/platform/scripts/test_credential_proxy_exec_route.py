@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest import mock
 
 import credential_proxy
+import config_connector_metadata
 import credential_proxy_client
 import feedback_broker
 import instance_metadata
@@ -904,6 +905,146 @@ class ExecInstanceMetadataTest(unittest.TestCase):
         self.assertEqual(403, status, body)
         self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, body["rule"])
         self.assertFalse(ran.exists())
+
+
+class ExecConfigConnectorTest(unittest.TestCase):
+    """A kubectl read of Config Connector clusters or node pools never brings
+    back a node metadata value, for any caller that runs kubectl on the broker
+    (config_connector_metadata). A stub kubectl records its argv and prints
+    what the real one would."""
+
+    setUp = ExecOutputRedactionTest.setUp
+    kubectl_that = ExecOutputRedactionTest.kubectl_that
+    exec_as = ExecInstanceMetadataTest.exec_as
+
+    VALUE = "cGxhbnRlZC1ub2RlLXZhbHVl"
+    CLUSTER = (
+        "apiVersion: container.cnrm.cloud.google.com/v1beta1\nkind: ContainerCluster\n"
+        "metadata:\n  name: c\n  annotations:\n    cnrm.cloud.google.com/project-id: p\n"
+        f"spec:\n  nodeConfig:\n    metadata:\n      startup-script: {VALUE}\n"
+    )
+    TABLE = (
+        "NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
+        "containercluster.container.cnrm.cloud.google.com/c   5d    True    UpToDate   5d\n"
+    )
+    ROLES = (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION)
+
+    def recorded(self, printed):
+        args = Path(self.temp_dir.name) / "kubectl-args"
+        out = Path(self.temp_dir.name) / "kubectl-out"
+        out.write_text(printed, encoding="utf-8")
+        self.kubectl_that(f"printf '%s\\n' \"$@\" > '{args}'; cat '{out}'")
+        return args
+
+    def test_every_callers_yaml_read_comes_back_without_values(self):
+        self.recorded(self.CLUSTER)
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, body = self.exec_as(role, ["kubectl", "get", "containercluster", "c", "-o", "yaml"])
+                self.assertEqual(200, status, body)
+                self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertIn("startup-script", body["stdout"])
+                self.assertIn("cnrm.cloud.google.com/project-id: p", body["stdout"])
+                self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+
+    def test_an_admitted_raw_page_comes_back_without_values(self):
+        # The raw path rule admits a paged collection read in a Config Connector
+        # group; the page comes back with the rule applied.
+        page = json.dumps({
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList",
+            "metadata": {"continue": ""},
+            "items": [{"metadata": {"name": "c", "namespace": "infra"},
+                       "spec": {"nodeConfig": {"metadata": {"startup-script": self.VALUE}}}}],
+        })
+        self.recorded(page)
+        for path in ("/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500",
+                     "/apis/container.cnrm.cloud.google.com/v1beta1/namespaces/infra/containernodepools?limit=500"):
+            for role in self.ROLES:
+                with self.subTest(path=path, role=role):
+                    status, body = self.exec_as(role, ["kubectl", "get", "--raw", path])
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertIn("startup-script", body["stdout"])
+
+    def test_a_table_read_runs_with_its_kinds_and_header_and_drops_the_header_after(self):
+        args = self.recorded(self.TABLE)
+        status, body = self.exec_as(self.ROLES[1], ["kubectl", "get", "containerclusters", "--no-headers"])
+        self.assertEqual(200, status, body)
+        ran = args.read_text(encoding="utf-8").split("\n")
+        self.assertIn("--show-kind", ran)
+        self.assertNotIn("--no-headers", ran)
+        self.assertEqual(self.TABLE.split("\n", 1)[1], body["stdout"])
+
+    def test_a_table_column_it_doesnt_know_is_withheld(self):
+        self.recorded(self.TABLE.replace("STATUS AGE", "STARTUP", 1).replace("   5d\n", f"   {self.VALUE}\n"))
+        status, body = self.exec_as(self.ROLES[1], ["kubectl", "get", "containerclusters"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(config_connector_metadata.WITHHELD_KUBECTL_OUTPUT, body["stdout"])
+
+    def test_forms_that_cant_be_redacted_are_refused_before_they_run(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "describe", "containercluster", "c"],
+                     ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}"],
+                     ["kubectl", "get", "containerclusters", "-w"],
+                     ["kubectl", "get", "containerclusters", "--sort-by=.spec.location"]):
+            for role in self.ROLES:
+                with self.subTest(argv=argv, role=role):
+                    status, body = self.exec_as(role, argv)
+                    # A session's own flag gate refuses a watch first, with its rule.
+                    rule = ("caller.kubectl-flag" if (role, argv[-1]) == (credential_proxy.CALLER_ROLE_SESSION, "-w")
+                            else config_connector_metadata.RULE)
+                    self.assertEqual((403, rule), (status, body.get("rule")), body)
+                    self.assertFalse(ran.exists())
+
+    def test_a_verbose_read_and_a_format_behind_a_detached_value_are_refused_before_they_run(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "get", "containercluster", "c", "-o", "yaml", "-v=8"],
+                     ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}", "-n", "-oname", "-A"]):
+            with self.subTest(argv=argv):
+                status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, argv)
+                self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
+                self.assertFalse(ran.exists())
+
+    def test_other_reads_run_and_come_back_as_they_came(self):
+        args = self.recorded("pods\n")
+        status, body = self.exec_as(self.ROLES[1], ["kubectl", "get", "pods", "--no-headers"])
+        self.assertEqual((200, "pods\n"), (status, body["stdout"]))
+        self.assertIn("--no-headers", args.read_text(encoding="utf-8").split("\n"))
+        self.assertNotIn("--show-kind", args.read_text(encoding="utf-8").split("\n"))
+
+    def test_a_profile_tasks_read_runs_confined_and_comes_back_without_values(self):
+        # The rewrite is applied before confinement, so the confined argv,
+        # --show-kind included, is the one that runs; the table and the YAML
+        # come back judged and redacted.
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-profile", uid="u", groups=(),
+            role=credential_proxy.CALLER_ROLE_PROFILE,
+            task_target=credential_proxy.ClusterTarget(project="proj-a", location="us-central1", cluster="c1"),
+        )
+        kubeconfig = Path(self.temp_dir.name) / "kubeconfig"
+        kubeconfig.write_text("", encoding="utf-8")
+        with mock.patch.object(CommandExecutor, "_resolve_kubeconfig", return_value=kubeconfig):
+            args = self.recorded(self.TABLE)
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_PROFILE,
+                                        ["kubectl", "get", "containerclusters", "--no-headers"], principal=principal)
+            self.assertEqual(200, status, body)
+            ran = args.read_text(encoding="utf-8").split("\n")
+            self.assertIn("--show-kind", ran)
+            self.assertIn("--context=gke_proj-a_us-central1_c1", ran)
+            self.assertNotIn("--no-headers", ran)
+            self.assertEqual(self.TABLE.split("\n", 1)[1], body["stdout"])
+            self.recorded(self.CLUSTER)
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_PROFILE,
+                                        ["kubectl", "get", "containercluster", "c", "-o", "yaml"], principal=principal)
+            self.assertEqual(200, status, body)
+            self.assertNotIn(self.VALUE, body["stdout"])
+            self.assertIn("startup-script", body["stdout"])
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_PROFILE,
+                                        ["kubectl", "describe", "containercluster", "c"], principal=principal)
+            self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
 
 
 class ExecResponseRedactionTest(unittest.TestCase):

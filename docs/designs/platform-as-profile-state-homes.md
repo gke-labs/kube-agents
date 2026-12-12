@@ -558,7 +558,7 @@ For #6669:
 - A person's accept, snooze and dismiss of a finding, given in chat, reach the queue after the
   findings tools move, with a test. This holds for each answer to question 6.
 
-What these lines need from other work: the built-in table ships only the compliance-audit and fleet drift canaries (#5620), shadow rows, so the third and
+What these lines need from other work: the built-in table ships only the compliance-audit, ai-security-audit and fleet drift canaries (#5620), shadow rows, so the third and
 fourth lines need a row of our own there, agreed with the owner of that table, and the script run of
 the schedule track ([#4685](https://github.com/gke-labs/kube-agents/issues/4685)). The fourth line
 also needs the store-only finish ([#6956](https://github.com/gke-labs/kube-agents/pull/6956)). By

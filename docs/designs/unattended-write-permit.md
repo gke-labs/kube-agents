@@ -35,7 +35,7 @@ A run that a schedule starts never has the first: the trigger ingress passes a f
 scheduled audit cannot publish a fix proposal. This is the scheduled-audit part of blocker 12 of
 [`platform-as-profile-inventory.md`](platform-as-profile-inventory.md).
 
-Three built-in schedule rows ship, the compliance-audit, fleet drift and upgrade-retrospective canaries (#5620), and none reaches a forge
+Four built-in schedule rows ship, the compliance-audit, fleet drift, ai-security-audit and upgrade-retrospective canaries (#5620), and none reaches a forge
 write path: each parent's credential is a report-only one the broker takes on the audit-report
 routes alone, and their delegated children run at read with no permit. So no unattended profile run
 reaches a forge write path yet. The audits of today run through the agent's own role, which this design does not change.
@@ -186,17 +186,17 @@ gets today's report credential and no permit. Row 17 proposes the three steps wi
 A run that the inject door starts cannot show this permit: its requester is not a trigger, so it
 holds no trigger claim. The proof is a run that a built-in schedule starts.
 
-- The row. The rows that ship, the compliance-audit, fleet drift and upgrade-retrospective canaries (#5620), are not write rows, and
+- The row. The rows that ship, the compliance-audit, fleet drift, ai-security-audit and upgrade-retrospective canaries (#5620), are not write rows, and
   neither is the run-now-only onboarding row (#5623) that the schedule design also names, so the
   proof needs a row of its own: row 18.
 - The lane. The proof needs one CI lane. Schedules are on by default (#5617), so it sets no
   flag for them. The lane opts in through the PlatformAgent override of its own
   install, with an entry that has only `writes`;
   no environment variable, chart default or build flag sets `writes`. The stack
-  `bench/tf/prebuilt/builtin-schedule-run-now` sets the run-now annotation; no bench case uses
-  it yet.
+  `bench/tf/prebuilt/builtin-schedule-run-now` sets the run-now annotation; the fleet-audit
+  canary cases use it.
 - Before the proof. Five things are not there today, and the proof needs each: the row (the
-  table's one row, the canary, is not a write row); the fleet-audit profile on the lane's install (it is off by default);
+  table's rows, the fleet-audit canaries, are not write rows); the fleet-audit profile on the lane's install (it is off by default);
   that profile's images named by digest (row 4);
   the schedules switch on the lane; and `unattended` on the card of that install's cluster
   profile, because the child of a scheduled run needs it and the chart's default card lists only
@@ -261,7 +261,7 @@ and in the worker's client; the per-task bar and its in-memory record; the branc
 ownership bar; the fields of a profile's `proposal-update`; the auto-merge label rule and the dial's part in it; the client's prefix rule for a credential
 with no target; the card rule for the child of a scheduled run and the chart's default cards;
 the child
-rule; the fleet-audit profile's description; the canary rows and the built-in table's one shadow row; the
+rule; the fleet-audit profile's description; the canary rows and the built-in table's shadow rows; the
 override type, whose `suspend` is required today; the built-in admission policy and the chart's
 condition for it; that no admission policy names AgentProfiles; that the agent's role only reads
 PlatformAgents and the web console's ServiceAccount can patch one; that the broker's command
