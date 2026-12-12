@@ -197,6 +197,30 @@ def test_a_missing_required_finding_is_named_before_a_forbidden_one(root):
     assert "no finding in its document has an id containing ['debug-binding']" in result.reason
 
 
+def test_a_missing_required_finding_lists_the_ids_the_document_holds(root):
+    """A miss says what was stored, so a misspelt or shortened id is told from a missing finding."""
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
+    result = _verify()
+    assert result.status == "fail"
+    assert f"; its finding ids are {SCOPED_ID}" in result.reason
+
+
+def test_an_empty_document_says_it_holds_no_finding(root):
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=())
+    result = _verify()
+    assert result.status == "fail"
+    assert "its document holds no finding" in result.reason
+
+
+def test_the_listed_ids_are_capped_with_a_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 7)]
+    note = verifiers.stored_ids_note(ids)
+    assert ids[verifiers.STORED_IDS_LISTED - 1] in note
+    assert ids[verifiers.STORED_IDS_LISTED] not in note
+    assert f"and 7 more ({len(ids)} in all)" in note
+    assert verifiers.stored_ids_note(ids[:3]) == "; its finding ids are " + ", ".join(ids[:3])
+
+
 EVIDENCE = "They differ in addresses 10.0.0.1 in team-a/x, 10.0.0.2 in team-b/x."
 
 
