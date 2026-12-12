@@ -403,6 +403,8 @@ func TestScrubStillReadsAfterAMarkerOutsideATable(t *testing.T) {
 		"USER   PASSWORD     OTP SEED\nNAME   PASSWORD     STATE\nbob    [REDACTED]   " + "a1b2c3d4-e5f6a7b8-c9d0e1f2":                                       "USER   PASSWORD     OTP SEED\nNAME   PASSWORD     STATE\nbob    [REDACTED]   " + r,
 		"NAME    TOKEN        AGE\napp-a   [REDACTED]   " + pod:                                                                                              "NAME    TOKEN        AGE\napp-a   [REDACTED]   " + r,
 		"  NAME    TOKEN        POD\n    app-a   [REDACTED]   " + pod:                                                                                        "  NAME    TOKEN        POD\n    app-a   [REDACTED]   " + r,
+		"1.      TOKEN        POD\napp-a   [REDACTED]   " + pod:                                                                                              "1.      TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"[REDACTED]   TOKEN        POD\napp-a        [REDACTED]   " + pod:                                                                                    "[REDACTED]   TOKEN        POD\napp-a        [REDACTED]   " + r,
 		"The password is [REDACTED] " + pod + " restarted.":                                                                                                  "The password is [REDACTED] " + r + " restarted.",
 	}
 	checkMarkerRows(t, rows)
