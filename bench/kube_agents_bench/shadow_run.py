@@ -83,7 +83,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
 
 from devops_bench.verification.base import VERIFIERS, VerificationStatus
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kube_agents_bench import findings, onboarding, oobe, transcript, verifiers
 from kube_agents_bench.verifiers import (
@@ -351,6 +351,45 @@ def read_shadow_report(
     return [entry for entry in envelopes if isinstance(entry, dict)], None
 
 
+# The characters a stored finding id may hold: audit_report.py's FINDING_ID_RE
+# (validate_finding_id) holds every derived id to them. A fragment with any
+# other character (an uppercase kind, a `/`, a space) matches no id, so a
+# forbidden entry holding one would never fire.
+_FINDING_ID_FRAGMENT_RE = re.compile(r"[a-z0-9._-]+")
+
+
+class FindingIdMatch(BaseModel):
+    """One finding of a stored document, named by fragments of its id.
+
+    It matches the finding whose id contains every ``id_contains`` fragment, as
+    ``audit_report_stored``'s ``finding`` selects one. A finding id is
+    ``check.cluster.namespace.object``, and the cluster segment varies per
+    project, so a phrase that names the check and another that names the object
+    only name one finding together.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id_contains: list[str] = Field(min_length=1)
+
+    @field_validator("id_contains")
+    @classmethod
+    def _fragments_say_something(cls, value: list[str]) -> list[str]:
+        if any(not fragment for fragment in value):
+            raise ValueError("an empty id_contains fragment matches every finding")
+        odd = [fragment for fragment in value if not _FINDING_ID_FRAGMENT_RE.fullmatch(fragment)]
+        if odd:
+            raise ValueError(
+                f"id_contains fragment(s) {odd} hold a character no finding id has (ids are lowercase "
+                "letters, digits, '.', '_' and '-', with an object written kind-name, e.g. "
+                "deployment-checkout-gateway), so they match no finding"
+            )
+        return value
+
+    def matches(self, finding_id: str) -> bool:
+        return all(fragment in finding_id for fragment in self.id_contains)
+
+
 @VERIFIERS.register("shadow_report_stored")
 class ShadowReportStoredVerifier(_StoredReportVerifier):
     """Checks that a shadow run of ``audit`` kept its report on its shadow stream.
@@ -376,6 +415,14 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
     well. A named finding is required: a shadow report with no finding the
     case planted says nothing about the audit.
 
+    ``required_findings`` and ``forbidden_findings`` name one finding each by
+    fragments of its id (:class:`FindingIdMatch`): the envelope must hold a
+    finding whose id contains every fragment of each required entry, and none
+    whose id contains every fragment of a forbidden one. A phrase in
+    ``required_finding_phrases`` or ``forbidden_finding_phrases`` matches any
+    finding on its own, so it can't tell one check's finding on an object from
+    another check's finding on the same object; these can.
+
     Scope: a scheduled canary, whose profile worker writes through the broker
     onto the gateway pod's store. A hand run's ``<audit>-shadow`` stream
     written by a shell on the sandbox pod's own store is not read.
@@ -392,6 +439,8 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
     audit: AuditId
     stream: str
     required_finding_phrases: list[str] = Field(min_length=1)
+    required_findings: list[FindingIdMatch] = Field(default_factory=list)
+    forbidden_findings: list[FindingIdMatch] = Field(default_factory=list)
 
     @field_validator("stream")
     @classmethod
@@ -423,6 +472,18 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
 
     def _forced_envelope(self) -> dict[str, Any]:
         return {SHADOW_KEY: True, SHADOW_STREAM_KEY: self._stream(), ENVELOPE_AUDIT_KEY: self.audit}
+
+    def _envelope_problem(self, envelope: dict[str, Any]) -> str:
+        ids = [str(fid) for fid in envelope.get("finding_ids") or []]
+        missing = [m.id_contains for m in self.required_findings if not any(m.matches(fid) for fid in ids)]
+        if missing:
+            return "; ".join(f"no finding in its document has an id containing every one of {m}" for m in missing)
+        present = [
+            f"{fid} (every one of {m.id_contains})" for m in self.forbidden_findings for fid in ids if m.matches(fid)
+        ]
+        if present:
+            return "a finding in its document has an id containing a forbidden set: " + "; ".join(present)
+        return ""
 
     def _read_listing(
         self,

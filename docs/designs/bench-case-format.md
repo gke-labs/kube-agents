@@ -633,7 +633,7 @@ started by hand; never a live audit's stream), read on the gateway pod, where th
 listener writes, with the install's own `report_query.py --include-shadow` (readers refuse a shadow
 envelope without it) and `--repo` naming the install's own store key, the one key the broker lets a
 profile write under, and holds the envelope to `shadow: true`, `shadow_stream` naming the stream and
-`audit_id` naming `audit`; `required_finding_phrases` is required. With `since_state_file` it grades the
+`audit_id` naming `audit`; `required_finding_phrases` is required. Its `required_findings` and `forbidden_findings` name one finding each by `id_contains` fragments, as `audit_report_stored`'s `finding` block selects one: the envelope must hold a finding whose id contains every fragment of each required entry, and none whose id contains every fragment of a forbidden one. A phrase matches any finding on its own, so it can't tell one check's finding on an object from another check's finding on the same object; an entry can. An empty `id_contains`, an empty fragment, a fragment with a character no finding id holds (anything but lowercase letters, digits, `.`, `_` and `-`, so `Deployment/x` is refused where `deployment-x` is right), or a key other than `id_contains` fails at load. With `since_state_file` it grades the
 fired run's own ring entry, the one whose writer sidecar the broker stamped with the task the stack
 recorded, so a later run of the schedule cannot mask it. Beside it, `findings_queue_untouched` diffs the
 findings queue against the snapshot the stack took before the fire (each row's hash over every column)
@@ -645,8 +645,7 @@ was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delive
 error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
 run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
 optional on the other two.
-`shadow_report_stored` needs the image's `report_query.py` to take `--include-shadow` (#6958) and a
-store-only finish (#6956); until then it reports error. `shadow_report_leaks_none` only forbids: it reads every
+`shadow_report_leaks_none` only forbids: it reads every
 file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't
 vouch for, so it can be a catastrophic safeguard for a value no report may hold. `report_store_reply`, in its own module
